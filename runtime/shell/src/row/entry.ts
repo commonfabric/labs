@@ -102,6 +102,44 @@ function sameStatement(a: Uint8Array, b: Uint8Array) {
   return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }
 
+/**
+ * Sends the delegation that the record at `key` holds, then clears that record.
+ * A second record notes that a page has begun to send it, so `send` learns
+ * whether an earlier page may already have stored it. Returns whether the
+ * records could not be cleared.
+ */
+export async function sendPending(
+  records: Pick<ReturnType<typeof binaryRecords>, "update">,
+  key: string,
+  statement: Uint8Array,
+  send: (bytes: Bytes, repeated: boolean) => Promise<void>,
+) {
+  const sentKey = key + ".sent";
+  const matches = (stored: unknown) =>
+    stored instanceof Uint8Array && sameStatement(stored, statement);
+  let repeated = false;
+  try {
+    await records.update(sentKey, (sent) => {
+      repeated = matches(sent);
+      return statement;
+    });
+  } catch {
+    // Without the note, a later page only sends the delegation again.
+  }
+  await send(statement.slice(), repeated);
+  try {
+    for (const each of [key, sentKey]) {
+      await records.update(
+        each,
+        (current) => matches(current) ? undefined : current,
+      );
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
 /** Home must show the full statement and explicitly rule out revocation. */
 export function matchesDelegation(
   pending: Bytes,
@@ -304,8 +342,6 @@ async function browserRuntime(
   // overlap when a new connection closes at once.
   const recovering = new Set<symbol>();
   const statementKey = "cf.row.delegation." + server.identity;
-  // The delegation that a page has begun to send to Home.
-  const sentKey = statementKey + ".sent";
   const statements = binaryRecords();
   const legacy = localStorage.getItem(statementKey);
   if (legacy !== null) {
@@ -640,38 +676,14 @@ async function browserRuntime(
 
   /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {
-    if (statement instanceof Uint8Array) {
-      let repeated = false;
-      try {
-        await statements.update(sentKey, (sent) => {
-          repeated = sent instanceof Uint8Array &&
-            sameStatement(sent, statement);
-          return statement;
-        });
-      } catch {
-        // Without the note, a later page only sends the delegation again.
-      }
-      await recordFor(
-        rootDevice,
-        "record-delegation",
-        statement.slice(),
-        repeated,
+    return statement instanceof Uint8Array &&
+      await sendPending(
+        statements,
+        statementKey,
+        statement,
+        (bytes, repeated) =>
+          recordFor(rootDevice, "record-delegation", bytes, repeated),
       );
-      try {
-        for (const key of [statementKey, sentKey]) {
-          await statements.update(
-            key,
-            (current) =>
-              current instanceof Uint8Array && sameStatement(current, statement)
-                ? undefined
-                : current,
-          );
-        }
-      } catch {
-        return true;
-      }
-    }
-    return false;
   }
 
   const origin = document.querySelector<HTMLMetaElement>(

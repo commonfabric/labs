@@ -11,7 +11,7 @@ import {
 import { DirectoryBusy, type RowDriver } from "@commonfabric/lib-shell/row";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { storeStatement } from "../src/row/entry.ts";
+import { sendPending, storeStatement } from "../src/row/entry.ts";
 
 const instance = "0a".repeat(32);
 const statement = Uint8Array.of(1, 2, 3);
@@ -173,5 +173,86 @@ describe("storeStatement()", () => {
       storeStatement(driver, instance, "revoke-delegation", statement),
     ).rejects.toThrow("Space action refused");
     expect(sent.length).toBe(1);
+  });
+});
+
+describe("sendPending()", () => {
+  const key = "delegation";
+
+  /** Records in memory. An update of `broken` fails. */
+  function records(entries: [string, unknown][], broken?: string) {
+    const held = new Map(entries);
+    return {
+      held,
+      update(at: string, change: (value: unknown) => unknown) {
+        if (at === broken) return Promise.reject(new Error("No storage"));
+        const value = change(held.get(at));
+        if (value === undefined) held.delete(at);
+        else held.set(at, value);
+        return Promise.resolve(value);
+      },
+    };
+  }
+
+  /** Runs `sendPending()` and lists whether each send was a repetition. */
+  async function run(stored: ReturnType<typeof records>) {
+    const sent: boolean[] = [];
+    const kept = await sendPending(
+      stored,
+      key,
+      statement,
+      (bytes, repeated) => {
+        expect(bytes).toEqual(statement);
+        sent.push(repeated);
+        return Promise.resolve();
+      },
+    );
+    return { sent, kept };
+  }
+
+  it("clears both records after the first send", async () => {
+    const stored = records([[key, statement]]);
+    expect(await run(stored)).toEqual({ sent: [false], kept: false });
+    expect(stored.held.size).toBe(0);
+  });
+
+  it("says that an earlier page has sent the same delegation", async () => {
+    const stored = records([[key, statement], [key + ".sent", statement]]);
+    expect(await run(stored)).toEqual({ sent: [true], kept: false });
+  });
+
+  it("does not take another delegation for a repetition", async () => {
+    const other = Uint8Array.of(1, 2, 4);
+    const stored = records([[key, statement], [key + ".sent", other]]);
+    expect(await run(stored)).toEqual({ sent: [false], kept: false });
+  });
+
+  it("keeps the note of a send that fails", async () => {
+    const stored = records([[key, statement]]);
+    await expect(
+      sendPending(
+        stored,
+        key,
+        statement,
+        () => Promise.reject(new Error("Lost connection")),
+      ),
+    ).rejects.toThrow("Lost connection");
+    expect(stored.held.get(key + ".sent")).toEqual(statement);
+    expect(await run(stored)).toEqual({ sent: [true], kept: false });
+  });
+
+  it("keeps a newer delegation that arrived during the send", async () => {
+    const newer = Uint8Array.of(9);
+    const stored = records([[key, statement]]);
+    await sendPending(stored, key, statement, () => {
+      stored.held.set(key, newer);
+      return Promise.resolve();
+    });
+    expect([...stored.held]).toEqual([[key, newer]]);
+  });
+
+  it("sends without the note if it cannot be stored", async () => {
+    const stored = records([[key, statement]], key + ".sent");
+    expect(await run(stored)).toEqual({ sent: [false], kept: true });
   });
 });
