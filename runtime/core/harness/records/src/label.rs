@@ -206,6 +206,20 @@ kernel_form!(AtomForm, "Atom", |generator| {
                 "redacted",
                 object(json!({ "digest": bytes32() }), &["digest"], false),
             ),
+            variant(
+                "unknown",
+                object(
+                    json!({
+                        "name": string(),
+                        "body": {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+                        },
+                    }),
+                    &["name", "body"],
+                    false,
+                ),
+            ),
         ],
     })
 });

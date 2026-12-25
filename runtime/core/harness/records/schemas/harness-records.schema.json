@@ -179,6 +179,35 @@
             "redacted"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "unknown": {
+              "properties": {
+                "body": {
+                  "items": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "body"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "unknown"
+          ],
+          "type": "object"
         }
       ]
     },

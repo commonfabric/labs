@@ -153,6 +153,10 @@ carried in the plan and stored in the `policies` table.
 - **LABEL-10.** A confidentiality clause keeps its alternatives. "Either of
   two tasters, until Friday" is one clause with two alternative principals
   and a separate expiry clause, and each taster alone satisfies it.
+  A server reads an atom that a later version added as one that admits
+  nobody. It stores it and sends it on unchanged, so that the later version
+  finds it again. A version that adds an atom gives it a name and bytes for
+  this purpose. A page or an agent gets a commitment in its place (CLIENT-89).
 - **LABEL-11.** Authorship, the principal a row represents, and the
   principal authorized to write it are three separate declarations and stay
   separate through to the check.

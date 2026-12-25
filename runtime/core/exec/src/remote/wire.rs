@@ -495,6 +495,11 @@ impl Wire for Atom {
                 w.put(&[6])?;
                 x.write(w)
             }
+            Self::Unknown { name, body } => {
+                w.put(&[8])?;
+                name.write(w)?;
+                body.write(w)
+            }
         }
     }
     fn read(r: &mut Reader<'_>) -> Outcome<Self> {
@@ -508,6 +513,10 @@ impl Wire for Atom {
                 environment: Wire::read(r)?,
             },
             6 => Self::Space(Wire::read(r)?),
+            8 => Self::Unknown {
+                name: Wire::read(r)?,
+                body: Wire::read(r)?,
+            },
             _ => return Err(Refusal),
         })
     }
@@ -698,6 +707,10 @@ fn every_claim_that_may_travel_arrives_unchanged() {
             },
         },
         Atom::Space([4; 32]),
+        Atom::Unknown {
+            name: text(),
+            body: vec![0, 255],
+        },
     ];
     let label = Label {
         confidentiality: readers.map(|atom| vec![atom]).into(),

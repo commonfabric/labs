@@ -97,6 +97,12 @@ pub enum Atom {
     Redacted {
         digest: [u8; 32],
     },
+    /// An atom of a later version. It admits nobody here, and is stored and sent
+    /// on as it came. A version that adds an atom writes it in this form.
+    Unknown {
+        name: String,
+        body: Vec<u8>,
+    },
 }
 
 /// Standard runtime principal environments from §4.1.2.

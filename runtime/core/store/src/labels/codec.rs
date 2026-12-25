@@ -71,6 +71,20 @@ impl Record<'_> {
         if self.bytes == encoded {
             return Ok(());
         }
+        self.mismatch(encoded, check)
+    }
+
+    /// As `check_canonical`, for a label. The atoms of a later version have
+    /// another place in its order, so only the length has to agree. Decoding adds
+    /// no atom, and a label is shorter without one that it removes.
+    fn check_label(self, encoded: &[u8], check: &'static str) -> Result<()> {
+        if self.bytes.len() == encoded.len() {
+            return Ok(());
+        }
+        self.mismatch(encoded, check)
+    }
+
+    fn mismatch(self, encoded: &[u8], check: &'static str) -> Result<()> {
         let offset = self
             .bytes
             .iter()
@@ -191,7 +205,7 @@ pub(super) fn decode_class(
             .copied()
             .ok_or_else(|| record.error(1, "canonical class atom missing"))
     })?;
-    record.check_canonical(&encoded, "noncanonical class encoding")?;
+    record.check_label(&encoded, "noncanonical class encoding")?;
     Ok(class)
 }
 
@@ -315,7 +329,7 @@ pub(super) fn decode_deadlines(record: Record<'_>) -> Result<FactoredLabel> {
     let BoundLabel { plain, exchanges } = reader.payload("deadline binding")?;
     let label = factored(plain, exchanges)
         .map_err(|_| record.error(2, "invalid deadline binding structure"))?;
-    record.check_canonical(&encode_deadlines(&label)?, "noncanonical deadline binding")?;
+    record.check_label(&encode_deadlines(&label)?, "noncanonical deadline binding")?;
     Ok(label)
 }
 
@@ -518,6 +532,45 @@ mod exchange_tests {
         Operation, PolicyRef, decisions::exchange::derive_transformed_label,
     };
 
+    fn later() -> Atom {
+        Atom::Unknown {
+            name: "group".into(),
+            body: vec![0, 127, 128, 255],
+        }
+    }
+
+    #[test]
+    fn a_label_keeps_an_atom_of_a_later_version_in_any_order() {
+        // The later version writes its atom before the person, and this one after.
+        let atoms = [later(), Atom::User("ada".into())].map(StoredAtom::Confidentiality);
+        let ids = atoms.iter().cloned().zip(0..).collect();
+        let mut classes = [[0, 1], [1, 0]].map(|order: [u32; 2]| {
+            let mut bytes = vec![VERSION];
+            for number in [1, 2, order[0], order[1], 0, 0] {
+                bytes.extend(u32::to_le_bytes(number));
+            }
+            let record = Record {
+                table: "label_dict",
+                id: 1,
+                bytes: &bytes,
+            };
+            let class = decode_class(record, &atoms, &ids).unwrap();
+            (bytes, class.label)
+        });
+        assert_eq!(classes[0].1, classes[1].1);
+        assert_eq!(classes[0].1.confidentiality()[0].len(), 2);
+
+        // An atom that is there twice is still an error.
+        let bytes = &mut classes[0].0;
+        bytes[9..13].copy_from_slice(&1u32.to_le_bytes());
+        let record = Record {
+            table: "label_dict",
+            id: 1,
+            bytes,
+        };
+        assert!(decode_class(record, &atoms, &ids).is_err());
+    }
+
     #[test]
     fn module_references_and_ordered_witnesses_round_trip_but_access_facts_stay_ephemeral() {
         let policy = Atom::ModulePolicy(Box::new(PolicyRef {
@@ -543,7 +596,7 @@ mod exchange_tests {
             .integrity
             .into_iter()
             .map(StoredAtom::Integrity)
-            .chain([policy, Atom::Space([4; 32])].map(StoredAtom::Confidentiality))
+            .chain([policy, Atom::Space([4; 32]), later()].map(StoredAtom::Confidentiality))
         {
             let bytes = encode_atom(&atom).unwrap();
             assert_eq!(

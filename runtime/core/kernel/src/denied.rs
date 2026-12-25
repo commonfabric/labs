@@ -262,6 +262,40 @@ mod tests {
     }
 
     #[test]
+    fn an_atom_of_a_later_version_admits_nobody() {
+        let unknown = Atom::Unknown {
+            name: "group".into(),
+            body: vec![1, 2, 3],
+        };
+        let mut labels = LabelDictionary::new();
+        let mut label = |clause: &[Atom]| {
+            labels
+                .intern(Label {
+                    confidentiality: vec![clause.to_vec()],
+                    ..Label::default()
+                })
+                .unwrap()
+        };
+        let alone = label(std::slice::from_ref(&unknown));
+        let shared = label(&[user("ada"), unknown.clone()]);
+        let public = labels.public();
+        // Also not for somebody who states the same atom as a fact.
+        let ben = person(&[user("ben"), unknown], &[]);
+        let ada = person(&[user("ada")], &[]);
+        for (who, value, check) in [
+            (&ben, &alone, Some(Check::Readers)),
+            (&ben, &shared, Some(Check::Readers)),
+            (&ada, &alone, Some(Check::Readers)),
+            (&ada, &shared, None),
+        ] {
+            assert_eq!(check_of(labels.check_read(who, value)), check);
+        }
+        for (field, check) in [(&alone, None), (&public, Some(Check::FieldReaders))] {
+            assert_eq!(check_of(labels.check_write(&alone, field)), check);
+        }
+    }
+
+    #[test]
     fn a_missing_answer_comes_before_missing_evidence() {
         let space = [1; 32];
         let mut labels = LabelDictionary::new();
