@@ -9,7 +9,7 @@ use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::*,
 };
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason};
 use std::{
     cell::RefCell,
@@ -461,7 +461,7 @@ impl Evaluator<'_> {
     fn wish_integrity<'a>(
         &self,
         policy: Option<PolicyId>,
-        mut observations: impl Iterator<Item = &'a commonfabric_core_kernel::TimedLabel>,
+        mut observations: impl Iterator<Item = &'a TimedLabel>,
         labels: &mut LabelDictionary,
     ) -> Result<(), Unavailable> {
         let Some(policy) = policy else {

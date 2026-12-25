@@ -988,12 +988,10 @@ impl Chosen {
     fn new(flag: bool, readers: &'static [&'static str]) -> Arc<Self> {
         let compiled = compile_pattern(
             r#"
-import {pattern, type Confidential, type Default, type PatternState} from "@commonfabric/pattern-language";
-type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "Alice" }];
-type Bob = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "Bob" }];
+import {pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
 interface State {
-    note: Confidential<Default<string, "">, Owner>;
-    flag: Confidential<Default<boolean, false>, Bob>;
+    note: Default<string, "">;
+    flag: Default<boolean, false>;
     count: Default<number, 0>;
 }
 export const Page = pattern((s: PatternState<State>) => ({
