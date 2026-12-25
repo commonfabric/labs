@@ -1,0 +1,269 @@
+{
+ "root": ".",
+ "pages": [
+  {
+   "name": "list 10000",
+   "entry": "list.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 20
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Mark *",
+    "Mark *"
+   ]
+  },
+  {
+   "name": "open 10000",
+   "entry": "open.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 20
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Open *",
+    "Close",
+    "Mark *",
+    "Mark *"
+   ]
+  },
+  {
+   "name": "search 10000",
+   "entry": "search.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 20
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Search",
+    "Clear"
+   ]
+  },
+  {
+   "name": "mail 10000",
+   "entry": "mail.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 20
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Open *",
+    "Close",
+    "Search",
+    "Clear",
+    "Mark *",
+    "Mark *"
+   ]
+  },
+  {
+   "name": "list 40000",
+   "entry": "list.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 80
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Mark *",
+    "Mark *"
+   ]
+  },
+  {
+   "name": "open 40000",
+   "entry": "open.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 80
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Open *",
+    "Close",
+    "Mark *",
+    "Mark *"
+   ]
+  },
+  {
+   "name": "search 40000",
+   "entry": "search.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 80
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Search",
+    "Clear"
+   ]
+  },
+  {
+   "name": "mail 40000",
+   "entry": "mail.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 80
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Open *",
+    "Close",
+    "Search",
+    "Clear",
+    "Mark *",
+    "Mark *"
+   ]
+  },
+  {
+   "name": "list 60000",
+   "entry": "list.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 120
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Mark *",
+    "Mark *"
+   ]
+  },
+  {
+   "name": "open 60000",
+   "entry": "open.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 120
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Open *",
+    "Close",
+    "Mark *",
+    "Mark *"
+   ]
+  },
+  {
+   "name": "search 60000",
+   "entry": "search.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 120
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Search",
+    "Clear"
+   ]
+  },
+  {
+   "name": "mail 60000",
+   "entry": "mail.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 120
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Open *",
+    "Close",
+    "Search",
+    "Clear",
+    "Mark *",
+    "Mark *"
+   ]
+  },
+  {
+   "name": "list 100000",
+   "entry": "list.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 200
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Mark *",
+    "Mark *"
+   ]
+  },
+  {
+   "name": "open 100000",
+   "entry": "open.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 200
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Open *",
+    "Close",
+    "Mark *",
+    "Mark *"
+   ]
+  },
+  {
+   "name": "search 100000",
+   "entry": "search.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 200
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Search",
+    "Clear"
+   ]
+  },
+  {
+   "name": "mail 100000",
+   "entry": "mail.tsx",
+   "calls": [
+    {
+     "verb": "fill",
+     "times": 200
+    }
+   ],
+   "presses": [
+    "Count for me",
+    "Open *",
+    "Close",
+    "Search",
+    "Clear",
+    "Mark *",
+    "Mark *"
+   ]
+  }
+ ]
+}

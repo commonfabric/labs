@@ -1,0 +1,60 @@
+# Counts the rows that a press on a page of generated mail reads, with main and
+# with a higher limit for the rows that a reader keeps. Nothing is deployed. The
+# branch is deleted after the measurement.
+name: Measurement of a mail page (not a release)
+
+on:
+  push:
+    branches: [claude/measure-mail-page]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out the branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Deno
+        uses: ./.github/actions/deno-setup
+
+      - name: Install dependencies
+        uses: ./.github/actions/deno-install
+
+      - name: Install the Rust toolchain
+        working-directory: runtime/core
+        run: rustup show
+
+      - name: Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: compiled-row-release
+          cache-bin: "false"
+          save-if: "false"
+
+      - name: Measure with the lookups
+        run: |
+          nproc; free -m; df -h .
+          deno task bench-pages --iterations 5 --pages "$PWD/measure/pages/pages.json" \
+            --only "open 10000,mail 10000,list 40000,open 40000,mail 40000,open 60000,mail 60000,open 100000,mail 100000" \
+            --output "$RUNNER_TEMP/lookups.json" || true
+
+      - name: Measure with main
+        run: |
+          git fetch -q --depth 1 origin e4bca4d28717ed7ddc0d0ecccd365dda60d086dc
+          git checkout -q e4bca4d28717ed7ddc0d0ecccd365dda60d086dc -- runtime/core
+          git diff --cached --stat | tail -1
+          deno task bench-pages --iterations 5 --pages "$PWD/measure/pages/pages.json" \
+            --only "open 10000,mail 10000,list 40000,open 40000,mail 40000,open 60000,mail 60000" \
+            --output "$RUNNER_TEMP/main.json" || true
+
+      - name: Print the figures
+        if: always()
+        run: |
+          for side in lookups main; do echo "RESULT $side"; cat "$RUNNER_TEMP/$side.json" || true; done
