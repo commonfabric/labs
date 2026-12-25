@@ -1,16 +1,79 @@
 [
     {
         "pulls": [
-            11064
+            11374
         ],
         "kinds": [
-            "previous deployment",
+            "clippy",
+            "rust 1/2",
+            "rust 2/2",
+            "previous deployment"
+        ],
+        "previous": [
+            "0bb94ca639",
+            "ada0fd8007"
+        ]
+    },
+    {
+        "pulls": [
+            11362
+        ],
+        "kinds": [
+            "clippy",
+            "rust 1/2",
+            "rust 2/2",
+            "previous deployment"
+        ],
+        "previous": [
+            "0bb94ca639"
+        ]
+    },
+    {
+        "pulls": [
+            11348
+        ],
+        "kinds": [
             "clippy",
             "rust 1/2",
             "rust 2/2"
+        ]
+    },
+    {
+        "pulls": [
+            11355
+        ],
+        "kinds": [
+            "clippy",
+            "rust 1/2",
+            "rust 2/2",
+            "previous deployment"
         ],
         "previous": [
-            "a138c4a3e7"
+            "0bb94ca639"
+        ]
+    },
+    {
+        "pulls": [
+            11334
+        ],
+        "kinds": [
+            "clippy",
+            "rust 1/2",
+            "rust 2/2",
+            "previous deployment"
+        ],
+        "previous": [
+            "0bb94ca639"
+        ]
+    },
+    {
+        "pulls": [
+            11301
+        ],
+        "kinds": [
+            "clippy",
+            "rust 1/2",
+            "rust 2/2"
         ]
     }
 ]
