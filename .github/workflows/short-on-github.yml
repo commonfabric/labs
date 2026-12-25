@@ -73,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       # The organization's runners are shared with every pull request.
-      max-parallel: 5
+      max-parallel: 3
       matrix:
         entry: ${{ fromJSON(needs.plan.outputs.jobs) }}
     env:

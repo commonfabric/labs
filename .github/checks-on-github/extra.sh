@@ -105,6 +105,8 @@ for name in "$@"; do
       run=(python3 -I "$here/rows/branch_refusal.py" "$old" "$cf") ;;
     open-tab) what="A tab that stays open while the program changes, with $commit as the release before"
       run=(deno run -A "$here/open-tab/open_tab.ts" "$old" "$cf" "$out") ;;
+    open-tab-strict) what="The same, where each difference of the sub-pattern is a fault"
+      run=(deno run -A "$here/open-tab/open_tab.ts" "$old" "$cf" "$out" --strict-part) ;;
     open-tab-frames | open-tab-text) what="The same with a damaged tab (${name#open-tab-})"
       run=(damaged "${name#open-tab-}" "^== RESULT: [0-9]* faults" "$old" "$cf" "$out") ;;
     open-tab-reload) what="The same with a tab that is loaded again"
