@@ -394,6 +394,8 @@ struct PreparedExports {
     /// Spaces read through images. A new image reaches this reader, but the
     /// prepared fields answer no later read.
     remote: std::collections::BTreeSet<Space>,
+    /// All spaces that the provider read, also where it got no value.
+    read: std::collections::BTreeSet<Space>,
     /// The number of edges on the longest path the provider followed.
     height: usize,
     #[cfg(test)]
@@ -826,6 +828,37 @@ impl Drop for SourceTurn<'_> {
     }
 }
 
+/// The spaces that a view opened together before it reads them. Each is
+/// reserved from the time all are open until its last read, so that no other
+/// work on the space can make it busy in between.
+struct OpenedSources<'a> {
+    worker: &'a Worker,
+    /// How many reads of each space are still to come.
+    reads: BTreeMap<Space, usize>,
+}
+
+impl OpenedSources<'_> {
+    /// Gives `space` back after the last read that was planned.
+    fn finish(&mut self, space: Space) {
+        if let Some(reads) = self.reads.get_mut(&space) {
+            *reads -= 1;
+            if *reads == 0 {
+                self.reads.remove(&space);
+                self.worker.sources.borrow_mut().remove(&space);
+            }
+        }
+    }
+}
+
+impl Drop for OpenedSources<'_> {
+    fn drop(&mut self) {
+        let mut sources = self.worker.sources.borrow_mut();
+        for space in self.reads.keys() {
+            sources.remove(space);
+        }
+    }
+}
+
 impl Live {
     // A cold miss may need installation metadata. The lookup gives the turn
     // back before the consumer is evaluated, even on refusal.
@@ -870,6 +903,47 @@ impl Live {
         })
     }
 
+    /// A commit in one of `spaces`, which a provider has read, changes what this
+    /// space reads from the provider too.
+    fn read_through(&self, spaces: &std::collections::BTreeSet<Space>) {
+        let mut asked = self.application.remote_dependencies.borrow_mut();
+        asked.extend(spaces);
+    }
+
+    /// Whether a view for `peer` has to open `space` here to read it.
+    fn opens(&self, peer: &Peer, space: Space) -> bool {
+        let worker = &self.application;
+        space != self.core.space_id()
+            && peer.verified.covers(&space)
+            && !worker.held.borrow().contains(&space)
+            && !worker.sources.borrow().contains_key(&space)
+            && worker.directory.upgrade().is_some_and(|directory| {
+                directory.heads.get(space).is_none() && !directory.elsewhere(space)
+            })
+    }
+
+    /// Opens the spaces of `reads` at the same time if there are several. It
+    /// decides nothing: a read opens a space that is missing here, and reports
+    /// why it cannot.
+    fn open_together(&self, reads: BTreeMap<Space, usize>) -> OpenedSources<'_> {
+        let worker = &self.application;
+        let mut opened = OpenedSources {
+            worker,
+            reads: BTreeMap::new(),
+        };
+        if worker.held.borrow().len() < super::super::wave::MAX_DERIVATION_HOPS
+            && reads.len() > 1
+            && let Some(directory) = worker.directory.upgrade()
+        {
+            let spaces: Vec<_> = reads.keys().copied().collect();
+            for turn in directory.wake_together(&spaces) {
+                opened.reads.insert(turn.id, reads[&turn.id]);
+                worker.sources.borrow_mut().insert(turn.id, turn);
+            }
+        }
+        opened
+    }
+
     /// Marks a provider as busy if a space it asked for could not be read, and
     /// returns whether it did.
     fn blocked_by(&self, provider: Space, read: &Attempt) -> bool {
@@ -894,7 +968,7 @@ impl Live {
         self.application.record_observation(
             space,
             Observation {
-                cut: SourceCut::Local(Arc::downgrade(head)),
+                cut: SourceCut::local(head),
                 basis: head.basis(),
             },
         )
@@ -972,6 +1046,9 @@ impl Live {
                 };
                 if let Some(exports) = &source.exports {
                     exports.record_sources(worker, address.space)?;
+                    let mut dependencies = worker.remote_dependencies.borrow_mut();
+                    dependencies.extend(&exports.read);
+                    drop(dependencies);
                     worker.rise(exports.height);
                     #[cfg(test)]
                     if let Some(write) = exports.after_read.take() {
@@ -1554,6 +1631,8 @@ impl Live {
             exports.height = live.application.height.replace(height);
             self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
+            exports.read.extend(attempt.all());
+            self.read_through(&exports.read);
             if self.blocked_by(address.space, &attempt) {
                 return None;
             }
@@ -1642,6 +1721,8 @@ impl Live {
             exports
                 .sources
                 .extend(live.application.observed.replace(previous));
+            exports.read.extend(attempt.all());
+            self.read_through(&exports.read);
             if self.blocked_by(live.core.space_id(), &attempt) {
                 return None;
             }
@@ -2044,8 +2125,9 @@ impl Live {
         trail: &Trail,
     ) -> Option<ProviderExpiry> {
         let mut expires = ProviderExpiry::default();
+        let mut targets = Vec::with_capacity(handles.len());
+        let mut reads = BTreeMap::new();
         for (id, contracts) in handles {
-            dependencies.insert(*id.as_bytes());
             let external = self
                 .reader
                 .borrow_mut()
@@ -2058,6 +2140,16 @@ impl Live {
                         id,
                     )
                 });
+            if let Some(address) = external
+                && self.opens(peer, address.space)
+            {
+                *reads.entry(address.space).or_default() += 1;
+            }
+            targets.push((id, contracts, external));
+        }
+        let mut opened = self.open_together(reads);
+        for (id, contracts, external) in targets {
+            dependencies.insert(*id.as_bytes());
             if let Some(address) = external {
                 dependencies.insert(address.space);
             }
@@ -2086,6 +2178,9 @@ impl Live {
                         self.withhold_busy(&mut host.world, id, external);
                     }
                 }
+            }
+            if let Some(address) = external {
+                opened.finish(address.space);
             }
         }
         Some(expires)
@@ -2221,6 +2316,29 @@ impl Live {
             trail,
         )?;
         current.provider_expiry.include(expiry);
+        let ids: Vec<_> = targets.keys().copied().collect();
+        let addresses = self
+            .reader
+            .borrow_mut()
+            .read(|s| s.external_instances(&ids))
+            .ok()?;
+        let mut reads = BTreeMap::new();
+        for (id, edges) in &targets {
+            let Some(address) = addresses
+                .get(id)
+                .filter(|address| self.opens(peer, address.space))
+            else {
+                continue;
+            };
+            for (row, field, _) in edges {
+                let clearance = host.session.clearance();
+                if readable_field(&host.world, row, *field, clearance, &mut current.labels).ok()? {
+                    *reads.entry(address.space).or_default() += 1;
+                    break;
+                }
+            }
+        }
+        let mut opened = self.open_together(reads);
         let mut execution = self.execution();
         execution.render_positions = current.historical.as_ref().map(|render| render.positions);
         let reader = Referrer {
@@ -2256,11 +2374,7 @@ impl Live {
                 continue;
             }
             current.dependencies.insert(*id.as_bytes());
-            let external = self
-                .reader
-                .borrow_mut()
-                .read(|s| s.external_instance(id))
-                .ok()?;
+            let external = addresses.get(&id).copied();
             if let Some(address) = external {
                 current.dependencies.insert(address.space);
                 for (_, _, interface) in edges {
@@ -2279,6 +2393,8 @@ impl Live {
                         Err(reason) => {
                             let world = &mut members.host.world;
                             unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                            // This comes before `external_arguments`, which also
+                            // withholds the arguments of a withheld instance.
                             self.withhold_busy(world, id, external);
                         }
                     }
@@ -2293,6 +2409,7 @@ impl Live {
                             .ok()?,
                     );
                 }
+                opened.finish(address.space);
                 continue;
             }
             let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
@@ -3433,12 +3550,20 @@ export const Note = pattern((s: PatternState<State>) => ({{
 
 #[cfg(test)]
 fn two_spaces(root: &std::path::Path) -> (crate::directory::Directory, [Space; 2]) {
+    some_spaces(root, [1, 2])
+}
+
+#[cfg(test)]
+fn some_spaces<const N: usize>(
+    root: &std::path::Path,
+    seeds: [u8; N],
+) -> (crate::directory::Directory, [Space; N]) {
     use commonfabric_core_abi::space::{CreateResult, Genesis};
     use commonfabric_core_identity::SigningKey;
     let directory = crate::directory::Directory::open(
         root,
         CreationPolicy {
-            default: Some(2),
+            default: Some(N),
             ..Default::default()
         },
     )
@@ -3461,7 +3586,7 @@ fn two_spaces(root: &std::path::Path) -> (crate::directory::Directory, [Space; 2
         ));
         id
     };
-    let spaces = [1, 2].map(create);
+    let spaces = seeds.map(create);
     (directory, spaces)
 }
 
@@ -3483,6 +3608,155 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     drop(held);
     assert_eq!(live.source(provider).unwrap().id, provider);
     assert!(directory.shared.available(provider).is_ok());
+}
+
+#[tokio::test]
+async fn spaces_opened_together_stay_reserved_until_their_last_read() {
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    let (directory, [target, twice, once, busy]) = some_spaces(root.path(), [1, 2, 3, 4]);
+    let shared = &directory.shared;
+    directory.park_idle(Duration::ZERO).unwrap();
+    let held = shared.available(busy).unwrap();
+    let mut turn = shared.turn(target).await.unwrap();
+    turn.slot.wake(shared, target).unwrap();
+    let live = turn.slot.live.as_ref().unwrap();
+    let mut opened = live.open_together([(twice, 2), (once, 1), (busy, 1)].into());
+    // The space that was in use is left for the read to report.
+    let reserved: Vec<_> = opened.reads.keys().copied().collect();
+    assert_eq!(reserved, {
+        let mut open = [twice, once];
+        open.sort_unstable();
+        open
+    });
+    for space in [twice, once] {
+        assert!(shared.available(space).is_err());
+        assert!(live.source(space).unwrap().slot.live.is_some());
+    }
+    opened.finish(twice);
+    opened.finish(once);
+    assert!(shared.available(twice).is_err());
+    assert!(shared.available(once).is_ok());
+    // A view that fails gives back the rest.
+    drop(opened);
+    assert!(shared.available(twice).is_ok());
+    drop(held);
+}
+
+/// A view that reads many spaces can take seconds to open them. A press in one
+/// that is already open must not wait for the others.
+#[tokio::test]
+async fn an_open_space_is_free_while_the_others_open() {
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    let (directory, spaces) = some_spaces(root.path(), [1, 2, 3]);
+    let shared = &directory.shared;
+    directory.park_idle(Duration::ZERO).unwrap();
+    let free = std::sync::Mutex::new(vec![]);
+    let opened = shared.wake_each(&spaces, |id| {
+        let turn = shared.available(id);
+        free.lock()
+            .unwrap()
+            .push(turn.is_ok_and(|turn| turn.slot.live.is_some()));
+    });
+    assert_eq!(opened.len(), spaces.len());
+    assert_eq!(free.into_inner().unwrap(), [true; 3]);
+
+    // An event that still runs keeps its space. The view gets the others.
+    let running = shared.available(spaces[1]).unwrap();
+    let turns = shared.wake_together(&spaces);
+    let mut kept: Vec<_> = turns.iter().map(|turn| turn.id).collect();
+    let mut others = vec![spaces[0], spaces[2]];
+    kept.sort_unstable();
+    others.sort_unstable();
+    assert_eq!(kept, others);
+    drop(running);
+}
+
+#[tokio::test]
+async fn a_space_that_becomes_a_projection_while_others_open_is_left_out() -> HostResult<()> {
+    let root = tempfile::tempdir()?;
+    let (directory, spaces) = some_spaces(root.path(), [1, 2, 3]);
+    let [bound, others @ ..] = spaces;
+    let shared = &directory.shared;
+    directory.park_idle(std::time::Duration::ZERO)?;
+    let opened = shared.wake_each(&spaces, |id| {
+        if id == bound {
+            directory.bind_test_input(id).unwrap();
+        }
+    });
+    assert_eq!(opened.len(), spaces.len());
+    let turns = shared.take_open(opened);
+    let taken: std::collections::BTreeSet<_> = turns.iter().map(|turn| turn.id).collect();
+    assert_eq!(taken, others.into());
+    Ok(())
+}
+
+/// Opening a cold projection takes the turns of the projections in its chain. A
+/// view that reads several spaces of one chain must not hold one of those turns
+/// while it still has to open another space of the chain.
+#[tokio::test]
+async fn a_view_reads_the_spaces_of_a_cold_chain_in_any_order() -> HostResult<()> {
+    use std::time::Duration;
+    // Each chain lists positions in `spaces`, from the source to the end. The
+    // view reads the first two of `spaces`, and `chain` can pass through the
+    // third, which the view does not read.
+    let chains: [&[usize]; 4] = [&[0, 1], &[1, 0], &[0, 2, 1], &[1, 2, 0]];
+    for chain in chains {
+        let root = tempfile::tempdir()?;
+        let (directory, [target, mut spaces @ ..]) = some_spaces(root.path(), [1, 2, 3, 4, 5, 6]);
+        spaces.sort_unstable();
+        let [first, last, _, plain @ ..] = spaces;
+        let shared = &directory.shared;
+        directory.park_idle(Duration::ZERO)?;
+        directory.bind_test_input(spaces[chain[0]])?;
+        for link in chain.windows(2) {
+            directory.bind_test_projection(spaces[link[1]], spaces[link[0]])?;
+        }
+        // Without a helper the spaces open one at a time, in ascending order.
+        let helpers = shared.openers.available_permits() as u32;
+        let _helpers = shared.openers.try_acquire_many(helpers)?;
+        let mut turn = shared.turn(target).await.unwrap();
+        turn.slot.wake(shared, target)?;
+        for order in [[last, first], [first, last]] {
+            directory.park_idle(Duration::ZERO)?;
+            let live = turn.slot.live.as_ref().unwrap();
+            // Each pass is a view of its own. One view refuses a space that it
+            // finds at two heads, and these spaces have just reopened.
+            live.application.forget_reads();
+            let reads = order.into_iter().chain(plain).map(|space| (space, 1));
+            let mut opened = live.open_together(reads.collect());
+            let together: Vec<_> = opened.reads.keys().copied().collect();
+            for space in order {
+                let read = live.source(space);
+                assert!(
+                    read.is_some_and(|source| source.slot.live.is_some()),
+                    "chain {chain:?}, reads {:?}, failed at {}",
+                    order.map(|read| usize::from(read == last)),
+                    usize::from(space == last)
+                );
+                opened.finish(space);
+            }
+            // The spaces outside the chain still open together.
+            assert_eq!(together, plain);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn spaces_open_without_a_helper() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, spaces) = some_spaces(root.path(), [1, 2, 3]);
+    let shared = &directory.shared;
+    directory.park_idle(std::time::Duration::ZERO).unwrap();
+    let all = shared.openers.available_permits();
+    let taken = shared.openers.try_acquire_many(all as u32).unwrap();
+    assert_eq!(shared.wake_together(&spaces).len(), spaces.len());
+    drop(taken);
+    directory.park_idle(std::time::Duration::ZERO).unwrap();
+    assert_eq!(shared.wake_together(&spaces).len(), spaces.len());
+    assert_eq!(shared.openers.available_permits(), all);
 }
 
 #[tokio::test]
@@ -3913,6 +4187,8 @@ enum Check {
     Diamond,
     Triangle,
     Between,
+    /// As above, where a rule of the space in the middle copies the title.
+    Rule,
     /// A page with a request and the title of a note in another space, which can be
     /// private to the reader. The request `reads` the title or has a text of its
     /// own. The service is `admitted` if it may have a private title.
@@ -3973,6 +4249,12 @@ fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
 async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome() -> HostResult<()>
 {
     foreign_windows(RENAMED, Check::Press { rule: true }).await
+}
+
+/// Nobody has a page of the space in the middle open. Its rule copies the title.
+#[tokio::test]
+async fn a_page_follows_what_a_rule_of_another_space_changes() -> HostResult<()> {
+    foreign_windows(RENAMED, Check::Rule).await
 }
 
 /// The prompt is the title of an instance in another space. A new title asks
@@ -4782,8 +5064,20 @@ export const Rooms = pattern((s:PatternState<State>)=>{
     }
     if matches!(
         check,
-        Check::Between | Check::Prompt { .. } | Check::Press { .. }
+        Check::Between | Check::Rule | Check::Prompt { .. } | Check::Press { .. }
     ) {
+        if matches!(check, Check::Rule) {
+            use commonfabric_core_store::{members::Subject, schema::Role};
+            // The rule stores the title in a public field.
+            let mut turn = shared.turn(space(&note)?).await.unwrap();
+            turn.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+                live.core =
+                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+                Ok(live)
+            })?;
+        }
         if let Check::Prompt {
             private,
             admitted,
@@ -5112,7 +5406,7 @@ export const Page=pattern((s:PatternState<State>)=>({
             next.arguments.clear();
             let count = Value::Text("0 rows".into());
             let count = Datum::new(count, LabelDictionary::new().public());
-            next.session_values.insert((row, field), count);
+            next.session_values.fields.insert((row, field), count);
             let bytes = commonfabric_core_abi::Core::encode_event(&next).unwrap();
             let ClientMessage::Event(next) = ClientMessage::decode(&bytes)? else {
                 panic!("Expected an event")
@@ -5161,12 +5455,29 @@ export const Page=pattern((s:PatternState<State>)=>({
         let (between, _) = install_bound(
             &mut client,
             20,
-            r#"
+            match check {
+                Check::Rule => {
+                    r#"
+import {pattern, handler, once, type PatternState, type InstanceRef, type Default} from "@commonfabric/pattern-language";
+interface State {card?:InstanceRef<{title:string}>; saved:Default<string,"">}
+const save=handler<{text:string},State>(({text},s)=>{s.saved=text;});
+export const Page=pattern((s:PatternState<State>)=>{
+    const {card}=s;
+    const send=save(s);
+    const title=card===undefined?"":card.title;
+    return {title:s.saved, send, saving:once(send,title!==""?{text:title}:undefined,`${title}`).pending};
+});
+"#
+                }
+                _ => {
+                    r#"
 import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
 export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
     title:s.card.title+" here"
 }));
-"#,
+"#
+                }
+            },
             &note,
         )
         .await?;
@@ -5185,6 +5496,16 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         let Some(Entity::Row(instance)) = page.entity() else {
             panic!()
         };
+        if matches!(check, Check::Rule) {
+            // The first commit after the one that made the instance runs its rule.
+            let send = parse_lenient(&format!("{between}/send"), None)?;
+            let reply = client
+                .call(&send, json!({"text": "Before"}), [59; 32], &mut |_| {
+                    Ok(false)
+                })
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+        }
         let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
         let (mut reader, first) = socket::subscription(
             reader,
@@ -5194,11 +5515,35 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             lock.views.active["entry#Page.[UI]"],
         )
         .await;
+        let rename = parse_lenient(&format!("{note}/rename"), None)?;
+        if matches!(check, Check::Rule) {
+            assert!(has_text(&first.rows, false, "Before"));
+            // The rule runs after the wave of the new title has reached the page.
+            let all = shared.rule_runs.available_permits() as u32;
+            let permits = shared.rule_runs.acquire_many(all).await?;
+            let reply = client
+                .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            drop(shared.turn(space(&note)?).await.unwrap());
+            drop(permits);
+            loop {
+                let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                    panic!("Expected the renamed title")
+                };
+                let mut deltas = update.deltas.iter();
+                if deltas.any(|delta| has_text(&delta.delta, true, "After")) {
+                    break;
+                }
+            }
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         assert!(has_text(&first.rows, false, "Before here"));
 
         let held = shared.turn(space(&between)?).await.unwrap();
         let mut consumer = shared.turn(space(&page)?).await.unwrap();
-        let rename = parse_lenient(&format!("{note}/rename"), None)?;
         let reply = client
             .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
             .await?;

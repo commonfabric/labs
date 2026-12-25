@@ -18,6 +18,17 @@ enum EventSource {
     Guest,
 }
 
+/// The argument fields that hold a value which the event sends, with its name.
+fn payloads(event: &EventBinding) -> impl Iterator<Item = (FieldId, &Text)> {
+    event
+        .arguments
+        .iter()
+        .filter_map(|(&field, argument)| match argument {
+            EventArgument::Payload { name } => Some((field, name)),
+            _ => None,
+        })
+}
+
 /// One template with the results of two searches that its events share.
 struct Scene<'t> {
     id: TemplateId,
@@ -1739,8 +1750,7 @@ impl Schema<'_> {
                         require(
                             (name.index_key() == b"cf-change"
                                 || tag.index_key() == b"cf-person-input")
-                                && event.arguments.len() == 1
-                                && self.row(event.argument_row_type)?.len() == 1,
+                                && payloads(event).count() == 1,
                             InvalidEventBinding,
                         )?;
                     }
@@ -1756,8 +1766,9 @@ impl Schema<'_> {
                         require(
                             tag.index_key() == b"cf-file"
                                 && event.prediction == Prediction::ConfirmedOnly
-                                && event.arguments.len() == 1
-                                && matches!(event.arguments.get(&FieldId(0)), Some(EventArgument::Payload { name }) if name.index_key() == b"files"),
+                                && payloads(event)
+                                    .map(|(_, name)| name.index_key())
+                                    .eq([b"files"]),
                             InvalidEventBinding,
                         )?;
                     }
@@ -1765,28 +1776,9 @@ impl Schema<'_> {
                         require(
                             tag.index_key() == b"cf-code-editor"
                                 && matches!(node, TemplateNode::Component { .. })
-                                && event.arguments.len() == 1
-                                && matches!(event.arguments.get(&FieldId(0)),Some(EventArgument::Payload{name}) if name.index_key()==b"detail"),
+                                && self.selection_data(event)?,
                             InvalidEventBinding,
                         )?;
-                        let detail = self.row_field(event.argument_row_type, FieldId(0))?;
-                        let TypeDef::Record { fields } = self.ty(detail.ty)? else {
-                            return Err(InvalidEventBinding);
-                        };
-                        // Record columns are ordered by their field names.
-                        require(!detail.optional && fields.len() == 4, InvalidEventBinding)?;
-                        for (i, ty) in [
-                            TypeDef::Number,
-                            TypeDef::Bool,
-                            TypeDef::Number,
-                            TypeDef::Number,
-                        ]
-                        .iter()
-                        .enumerate()
-                        {
-                            let f = fields.get(&(i as u32)).ok_or(InvalidEventBinding)?;
-                            require(!f.optional && self.ty(f.ty)? == ty, InvalidEventBinding)?;
-                        }
                     }
                 }
                 let editor = self.editor(node);
@@ -2128,7 +2120,7 @@ impl Schema<'_> {
                                 }
                                 _ => false,
                             },
-                            InvalidEventBinding,
+                            UndisclosedArgument(scene.id, *node),
                         )?;
                     }
                 }
@@ -2170,7 +2162,8 @@ impl Schema<'_> {
         };
         for (&field, binding) in &event.arguments {
             let expected = self.row_field(event.argument_row_type, field)?;
-            if source == EventSource::File {
+            let payload = matches!(binding, EventArgument::Payload { .. });
+            if source == EventSource::File && payload {
                 require(
                     !expected.optional
                         && expected.requires_integrity.is_none()
@@ -2193,7 +2186,7 @@ impl Schema<'_> {
                         && expected.requires_integrity.is_none(),
                     InvalidEventBinding,
                 )?;
-            } else if source == EventSource::Principal {
+            } else if source == EventSource::Principal && payload {
                 require(
                     matches!(binding, EventArgument::Payload { name } if name.index_key() == b"value")
                         && !expected.optional
@@ -2445,6 +2438,45 @@ impl Schema<'_> {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Whether an event takes a selection as the editor sends it: the whole
+    /// record, or some of its fields, each in a field of the argument.
+    fn selection_data(&self, event: &EventBinding) -> Check<bool> {
+        // Record columns are ordered by their field names.
+        let sent: [(&[u8], _); 4] = [
+            (b"from", TypeDef::Number),
+            (b"hasUnconfirmedBefore", TypeDef::Bool),
+            (b"to", TypeDef::Number),
+            (b"version", TypeDef::Number),
+        ];
+        let mut taken = 0;
+        for (field, name) in payloads(event) {
+            taken += 1;
+            let field = self.row_field(event.argument_row_type, field)?;
+            if name.index_key() == b"detail" {
+                let TypeDef::Record { fields } = self.ty(field.ty)? else {
+                    return Ok(false);
+                };
+                let columns = fields.keys().copied().eq(0..sent.len() as u32);
+                if field.optional || !columns || event.arguments.len() != 1 {
+                    return Ok(false);
+                }
+                for (field, (_, ty)) in fields.values().zip(&sent) {
+                    if field.optional || self.ty(field.ty)? != ty {
+                        return Ok(false);
+                    }
+                }
+                continue;
+            }
+            let Some((_, ty)) = sent.iter().find(|(sent, _)| name.index_key() == *sent) else {
+                return Ok(false);
+            };
+            if self.ty(field.ty)? != ty {
+                return Ok(false);
+            }
+        }
+        Ok(taken > 0)
     }
 
     fn event_argument(&self, binding: &EventArgument, row: TypeId, expected: &FieldType) -> Check {

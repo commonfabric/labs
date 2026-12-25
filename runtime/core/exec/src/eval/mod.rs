@@ -8,7 +8,7 @@ use crate::{
     cfc::{self, Session},
 };
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod composition;
@@ -77,6 +77,51 @@ pub struct EvalCounters {
 }
 
 impl EvalCounters {
+    /// Separates the failure of a list from every other end of its query, so
+    /// that a page can show the reason in the place of the list (VIEW-79).
+    /// `result` is what the last query of these counters returned.
+    ///
+    /// A wish whose offer is unavailable fails a list as another failed value
+    /// does. A wish that is not there yet, or that nothing answers, ends the page.
+    ///
+    /// Every reader must be allowed to know what the failure depends on.
+    /// Otherwise the page ends, as it does for a list that is withheld: a page
+    /// with a gap in one case and no page in the other would tell the reader
+    /// something about a value that the reader may not see.
+    pub fn listed<T>(
+        &mut self,
+        result: Result<T, Refusal>,
+        readers: [&Clearance; 2],
+        labels: &mut LabelDictionary,
+    ) -> Result<crate::availability::Outcome<T>, Refusal> {
+        let refused_wish = self.refused_wish.is_some();
+        if matches!(result, Err(Refusal::Refused))
+            && !self.clearance_denied
+            && let Some(outcome) = self.unavailable.take_if(|outcome| {
+                use crate::availability::Reason;
+                let failed = matches!(outcome.reason, Reason::Error { .. });
+                (failed || !refused_wish && outcome.reason != Reason::Refused)
+                    && readers
+                        .iter()
+                        .all(|reader| labels.can_access_id(reader, &outcome.label) == Ok(true))
+            })
+        {
+            return Ok(Err(outcome));
+        }
+        result.map(Ok)
+    }
+
+    /// Gives a delivered list, or fails as the query of the list did.
+    pub(crate) fn delivered<'a>(
+        &mut self,
+        list: &'a crate::availability::Outcome<QueryOutput>,
+    ) -> Result<&'a QueryOutput, Refusal> {
+        self.clearance_denied = false;
+        self.refused_wish = None;
+        self.unavailable = list.as_ref().err().cloned();
+        list.as_ref().map_err(|_| Refusal::Refused)
+    }
+
     /// Takes the failed value that left a view without a result.
     pub fn take_failure(&mut self) -> Option<Datum> {
         let outcome = self.unavailable.take()?;
@@ -277,6 +322,21 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Requires a live row and readable existence for every nested row argument.
+    pub fn may_name(&self, value: &Datum, labels: &mut LabelDictionary) -> bool {
+        match &*value.value {
+            Value::Reference(
+                crate::Reference::Row(key) | crate::Reference::Field { row: key, .. },
+            ) => {
+                self.in_scope(key)
+                    && self.world.rows.get(key).is_some_and(|row| {
+                        labels.can_access_id(self.session.clearance(), &row.existence) == Ok(true)
+                    })
+            }
+            _ => value.children().all(|value| self.may_name(value, labels)),
+        }
+    }
+
     /// Returns the verified executable used for this snapshot.
     pub fn plan(&self) -> &'a VerifiedPlan<'a> {
         self.plan
@@ -287,7 +347,7 @@ impl<'a> Evaluator<'a> {
         query: QueryId,
         slot: u32,
         arguments: &[Datum],
-    ) -> Result<Option<&QueryOutput>, Refusal> {
+    ) -> Result<Option<&crate::availability::Outcome<QueryOutput>>, Refusal> {
         let Some((outputs, params)) = self.delivered else {
             return Ok(None);
         };
@@ -335,7 +395,7 @@ impl<'a> Evaluator<'a> {
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
         if let Some(output) = self.delivered_slot(query, 0, arguments)? {
-            return Ok(output.clone());
+            return counters.delivered(output).cloned();
         }
         self.query_with_branch(query, arguments, labels.public(), labels, budget, counters)
     }
@@ -794,6 +854,21 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// The row `key` of this tab, if everybody may know that it exists.
+    pub(crate) fn public_session_row(
+        &self,
+        key: &RowKey,
+        labels: &mut LabelDictionary,
+    ) -> Option<&crate::Row> {
+        let relation = &self.plan.relations[&key.relation];
+        if relation.scope != Scope::PerSession || relation.presence() || !self.in_scope(key) {
+            return None;
+        }
+        let row = self.world.rows.get(key)?;
+        let membership = cfc::row_membership(self.world, key, labels).ok()?;
+        (labels.is_public(&row.existence) && labels.is_public(&membership)).then_some(row)
+    }
+
     /// Captures a declared session input independently of a failed prediction.
     /// The wire carries no labels, so only public values qualify on this path.
     /// The integrity of a value may be lost, because the server takes each value
@@ -804,15 +879,8 @@ impl<'a> Evaluator<'a> {
         field: FieldId,
         labels: &mut LabelDictionary,
     ) -> Option<Datum> {
+        let row = self.public_session_row(key, labels)?;
         let relation = &self.plan.relations[&key.relation];
-        if relation.scope != Scope::PerSession || relation.presence() || !self.in_scope(key) {
-            return None;
-        }
-        let row = self.world.rows.get(key)?;
-        let public = labels.public();
-        if row.existence != public || cfc::row_membership(self.world, key, labels).ok()? != public {
-            return None;
-        }
         let value = cfc::project_field(
             self.world,
             (key.relation, field),

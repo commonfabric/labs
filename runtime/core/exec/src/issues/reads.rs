@@ -85,6 +85,25 @@ pub fn markers(
     Some(found.into_inner())
 }
 
+/// Whether a function, or one that it calls, can read a field of an instance
+/// through a reference with this interface.
+pub fn reads_instance(plan: &ExecutablePlan, function: FunctionId, interface: InterfaceId) -> bool {
+    plan.reachable([function]).is_none_or(|functions| {
+        functions.iter().any(|id| {
+            plan.functions[id.0 as usize].body.contains_op(|op| {
+                let Operation::Library { op, .. } = op else {
+                    return false;
+                };
+                op.member_parts().is_some_and(|(_, receiver, _)| {
+                    matches!(plan.types.get(receiver.0 as usize), Some(TypeDef::Reference {
+                        kind: RefKind::Instance { interface: read },
+                    }) if *read == interface)
+                })
+            })
+        })
+    })
+}
+
 /// Whether the rows of its relations decide the result of `query` for every
 /// reader. Other operators read presence, another pattern, or an index that
 /// can change without a commit. A lookup in the result of another query would

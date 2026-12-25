@@ -1350,58 +1350,44 @@ impl BrowserBindings {
         } else {
             None
         };
-        let Some(values) = commonfabric_core_abi::Core::session_inputs(
-            &message.session_values,
-            &supplied,
-            &created,
-        ) else {
+        let Some(values) =
+            commonfabric_core_abi::Core::tab_values(&message.session_values, &supplied, &created)
+        else {
             return unnamed(ReasonClass::Invalid);
         };
         let definition = &plan.handlers[&handler];
-        let declared = client::session_reads(plan, definition, &policy);
-        for ((row, field), value) in &values {
-            let use_field = FieldUse {
-                relation: row.relation,
-                field: *field,
-            };
-            if !declared.contains(&use_field)
-                || !plan
-                    .relations
-                    .get(&row.relation)
-                    .is_some_and(|r| r.scope == Scope::PerSession)
-                || !world
-                    .inputs
-                    .values()
-                    .any(|pair| pair == &(row.clone(), *field))
-                || !crate::resolve::valid_principals(value)
-                || !client::valid_input(
-                    plan,
-                    &plan.relations[&row.relation].fields[field].ty,
-                    value,
-                )
-            {
-                return decline(ReasonClass::Invalid);
-            }
+        if !crate::resolve::valid_tab_values(plan, definition, &policy, world, &values) {
+            return decline(ReasonClass::Invalid);
+        }
+        // Later events of the batch find a projection without these rows.
+        let mut stated = std::borrow::Cow::Borrowed(&*world);
+        if !values.lists.is_empty() {
+            let world = stated.to_mut();
+            client::tab_lists::state_lists(world, &values.lists, &session, &supplied);
         }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let allocations = Default::default();
         let mut evaluator = Evaluator::new(
             &verified,
-            world,
+            &stated,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
             &bindings,
             &authority,
         );
-        if owner.is_some_and(|id| !evaluator.may_name_owner(&id, dictionary)) {
+        if owner.is_some_and(|id| {
+            client::tab_lists::has_row(&values.lists, &id)
+                || !evaluator.may_name_owner(&id, dictionary)
+        }) || !client::tab_lists::may_name(&evaluator, &values.lists, dictionary)
+        {
             return decline(ReasonClass::NotFound);
         }
         if rule.is_none() {
             evaluator.origin = EventOrigin::Session;
         }
         evaluator.allocations = Some(&allocations);
-        evaluator.session_inputs = Some(&values);
+        evaluator.session_inputs = Some(&values.fields);
         let mut fuel = request.fuel();
         let event = if let Some(rule) = rule {
             let mut counters = Default::default();
@@ -1463,9 +1449,9 @@ impl BrowserBindings {
         )) {
             return decline(ReasonClass::Policy);
         }
-        if run.observations.fields.keys().any(|key| {
-            plan.relations[&key.0.relation].scope == Scope::PerSession && !values.contains_key(key)
-        }) {
+        if !client::tab_lists::knew_reads(plan, &run, &values)
+            || client::tab_lists::leaves_row(plan, &run)
+        {
             return decline(ReasonClass::Invalid);
         }
         if let Some(disposition) =
@@ -2236,25 +2222,43 @@ impl BrowserBindings {
                     demand.cache.park();
                 }
                 let mut reset = removed.then_some(Reset::Retire);
-                if !demand.remote.is_empty() {
+                let read = projection::Read {
+                    roots: &self.roots,
+                    sites: &self.sites,
+                    assets: &self.assets,
+                    host: self,
+                    root,
+                    actor: peer.actor,
+                    session: &peer.session,
+                    labels,
+                    policy: &policy,
+                    identity: self.identity.as_ref().ok_or("Missing identity")?,
+                    revisions: &self.revisions,
+                    store,
+                };
+                let settles = demand.projected_only
+                    && frame
+                        .settlements
+                        .iter()
+                        .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
+                let silent = edits.is_empty() && !settles && !returned.contains_key(&sub);
+                // The rows beside the views come with a projection, and a
+                // delta of the page has to name them.
+                let kept = request.is_none()
+                    && !unavailable
+                    && !role_changed
+                    && demand.withdrawn.is_none()
+                    && peer.recipient.policy_position(sub) == Some(policy.position)
+                    && (silent || demand.released_relations().next().is_none())
+                    && read.unchanged(&verified, demand, peer.recipient.views(sub));
+                if kept && silent {
+                    continue;
+                }
+                if !demand.remote.is_empty() && !kept {
                     let projected = if unavailable {
                         Err(projection::UnavailableProjection.into())
                     } else {
-                        projection::Read {
-                            roots: &self.roots,
-                            sites: &self.sites,
-                            assets: &self.assets,
-                            host: self,
-                            root,
-                            actor: peer.actor,
-                            session: &peer.session,
-                            labels,
-                            policy: &policy,
-                            identity: self.identity.as_ref().ok_or("Missing identity")?,
-                            revisions: &self.revisions,
-                            store,
-                        }
-                        .project(&verified, demand, worlds)
+                        read.project(&verified, demand, worlds)
                     };
                     let (current, applied, mounts) = match projected {
                         // Withdraw the old values, keeping the demand live so a
@@ -2350,11 +2354,6 @@ impl BrowserBindings {
                     })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;
-                let settling_projection = demand.projected_only
-                    && frame
-                        .settlements
-                        .iter()
-                        .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
                 // A browser without a result replays the handler.
                 let mut session = returned.remove(&sub).unwrap_or_default();
                 if unavailable {
@@ -2389,7 +2388,7 @@ impl BrowserBindings {
                     && edits.is_empty()
                     && session.is_empty()
                     && !projections.contains_key(&sub)
-                    && !settling_projection
+                    && !settles
                     && demand.applied == policy.members
                 {
                     continue;
@@ -2519,6 +2518,12 @@ impl BrowserBindings {
                         &**error,
                     );
                 }
+            }
+        }
+        if result.is_err() {
+            // The browser may not have what was computed.
+            for demand in peer.demand.values_mut() {
+                demand.read = None;
             }
         }
         if result.is_err()
@@ -3231,7 +3236,7 @@ impl Bindings for BrowserBindings {
                     self.peers.remove(&actor.id);
                 }
                 diagnostics::subscription(&request, "subscribe", &*error);
-                ViewReply::Refusal(Refusal::Refused)
+                ViewReply::Refusal(diagnostics::refusal(&*error))
             }
         })
     }
@@ -3247,7 +3252,7 @@ impl Bindings for BrowserBindings {
         let Ok(delivery_time) = policy_time(read.sequencer) else {
             return Ok(ViewReply::Refusal(Refusal::Refused));
         };
-        let Ok(delivery) = self.refresh(
+        let delivery = match self.refresh(
             actor.id,
             read.sequencer,
             read.labels,
@@ -3257,8 +3262,9 @@ impl Bindings for BrowserBindings {
             &[],
             read.worlds,
             &mut Vec::new(),
-        ) else {
-            return Ok(ViewReply::Refusal(Refusal::Refused));
+        ) {
+            Ok(delivery) => delivery,
+            Err(error) => return Ok(ViewReply::Refusal(diagnostics::refusal(&*error))),
         };
         let demand = self
             .peers
