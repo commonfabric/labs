@@ -43,15 +43,16 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 37 | A plan from an older compiler is compiled again |  | session "updates-server-recompile" | | ☐ | | | ☐ | ☐ | after #11237; the owner first counts which compiler changes save work |
 | 38 | The rows of a short list go to the page |  | session "incremental-views" | | ☐ | | | ☐ | ☐ | being examined; step 1 of the plan in #11304; the largest effect on presses; waits for the ruling of REPLICA-10 |
 | 39 | A verb that a parent passes in can be predicted |  |  | | ☐ | | | ☐ | ☐ | not started; part of step 2 of #11304 |
-| 40 | The first view is drawn from the server's list of changes |  |  | | ☐ | | | ☐ | ☐ | not started; measure the gain with `bench-pages` first |
-| 41 | The first message is smaller |  |  | | ☐ | | | ☐ | ☐ | not started; compression waits for an answer in the specification |
+| 40 | The first view is drawn from the server's list of changes |  | Showcase confirmer | `claude/first-view-drawn-at-once` | ☐ | #11361 | | ☐ | ☐ | building: a draft, in CI; the server uses the plans that it has verified, and the worker computes the view once instead of twice |
+| 41 | The first message is smaller |  | Showcase confirmer | | ☐ | | | ☐ | ☐ | not started; compression waits for an answer in the specification |
 | 42 | Unchanged views and parts are not computed again |  |  | | ☐ | | | ☐ | ☐ | not started; largest effect on the server; count the parts first |
 | 43 | A finished view is checked once |  |  | | ☐ | | | ☐ | ☐ | not started; CFC code |
-| 44 | A first opening does not open spaces one after another |  |  | | ☐ | | | ☐ | ☐ | not started |
+| 44 | A first opening does not open spaces one after another |  | Showcase confirmer | | ☐ | | | ☐ | ☐ | not started |
 | 45 | The shell asks once for what it needs after the content |  |  | | ☐ | | | ☐ | ☐ | not started |
 | 46 | A handler bound directly to `oncf-selection-change` gets the selection, or is refused |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
 | 47 | A child may read a field that only one handler writes |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
 | 48 | A child with a handler may take an object written in place |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after item 47 |
+| 49 | The evaluator spends less on labels and memory |  | Showcase confirmer | `claude/evaluator-label-joins` | ☐ | #11363 | | ☐ | ☐ | building: a draft, in CI; the same code computes views on the server and in the browser |
 
 Items 34 to 45 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
 [latency.md](latency.md).
