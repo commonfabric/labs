@@ -44,14 +44,16 @@ async fn a_part_shows_the_record_that_its_page_gives() {
     tab.follow("Page", vec!["part second", "made first"]).await;
 }
 
-/// Offers a record with a field that only the first person may read.
+/// Offers a record with a field that only its writer may read.
 const ROOT: &str = r#"
-import {pattern,handler,type PatternState,type Default,type Confidential} from "@commonfabric/pattern-language";
-type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"PERSON"}];
+import {pattern,handler,type PatternState,type Default,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
 interface Item {text:string;hidden:Confidential<string,Mine>}
 type State = {items:Default<Item[],[]>};
 const write = handler<{text:string},State>(({text},s)=>{s.items.push({text,hidden:"private"});});
-export const Root = pattern((s:PatternState<State>)=>({write:write(s),item:s.items.at(-1)}));
+export const Root = pattern((s:PatternState<State>)=>({
+    write:write(s),item:s.items.map(({text,hidden})=>({text,hidden})).at(-1)
+}));
 "#;
 
 /// Gives a part the record that the root of the space offers.
@@ -66,14 +68,15 @@ export const Page = pattern((s:PatternState<{item?:Wish<Item,"space","item">}>)=
 }));
 "#;
 
+/// The part follows the record. Someone who may not read one of its fields does
+/// not get the record, so the page shows no part.
 #[tokio::test]
-async fn a_part_follows_a_wished_record_without_what_its_viewer_may_not_read() {
+async fn a_part_follows_a_wished_record_that_its_viewer_may_read() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
-    let root = ROOT.replace("PERSON", &did(&id(1)));
-    let modules = [("main.tsx", root.as_str())];
+    let modules = [("main.tsx", ROOT)];
     let (frame, _, space) =
         install_instance(&server, 12, "main.tsx", &modules, |_| [].into(), true).await;
     let Value::Bytes(root) = result(&frame) else {
@@ -101,13 +104,11 @@ async fn a_part_follows_a_wished_record_without_what_its_viewer_may_not_read() {
         let texts = ["Page", "text open", "hidden private"];
         assert_eq!(
             texts.map(|text| paints(&shown, text)),
-            [true, true, reads],
+            [true, reads, reads],
             "{signer}"
         );
         tabs.push(tab);
     }
     call(&mut owner, root, "write", 30, text("changed")).await;
-    for tab in &mut tabs {
-        tab.follow("Page", vec!["text changed"]).await;
-    }
+    tabs[0].follow("Page", vec!["text changed"]).await;
 }
