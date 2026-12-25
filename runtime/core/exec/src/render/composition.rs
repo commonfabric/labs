@@ -404,7 +404,19 @@ impl Frame<'_> {
                             return Ok(());
                         };
                         target = bound.target.clone();
-                        inputs = bindings.clone();
+                        let SubPlanTarget::Plan { hash } = target else {
+                            self.slot_error(&address, old);
+                            return Ok(());
+                        };
+                        // A reference numbers its inputs by the contract.
+                        for (field, value) in bindings {
+                            let field = ExportFieldId(field.0);
+                            let Some(input) = self.snapshot.slot_input(hash, field) else {
+                                self.slot_error(&address, old);
+                                return Ok(());
+                            };
+                            inputs.insert(input, value.clone());
+                        }
                     }
                 }
                 for (input, binding) in &sub.bindings {

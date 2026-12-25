@@ -228,8 +228,9 @@ opens them and takes their events. A value whose declared label names the
 current person can be undone and shown on a branch. The undo leaves its readers
 as they were. On a branch, a value that is declared for somebody else withholds
 only itself, as on the main line. Not built: labels that name the people of an
-input, and an event on a branch that creates an instance, which is refused as
-`policy`.
+input, and an event on a branch that creates an instance, sends to another
+instance or stores a new reference to a pattern. No label asks for these three
+refusals, so their reason is `unsupported`.
 
 **8. Later: a version that cannot be read takes only its own pattern from a
 branch.** Opening a branch replays its events in order. If one of them saved a

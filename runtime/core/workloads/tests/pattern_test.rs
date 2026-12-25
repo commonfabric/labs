@@ -958,12 +958,13 @@ fn private_values_refuse_the_first_rows() {
 }
 
 #[test]
-fn nested_instance_arguments_check_the_contract_even_when_the_handler_ignores_them() {
+fn a_handler_takes_an_instance_that_gives_less_than_it_declares() {
     let book = r#"import {handler, pattern, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
 type Card = { title:string };
 type State = {count:Default<number,0>};
 const append = handler<{items:{piece:InstanceRef<Card>}[]}, State>((_,s)=>{s.count++;});
-export const Book = pattern((s:PatternState<State>)=>({append:append(s),count:s.count}));"#;
+const read = handler<{piece:InstanceRef<Card>}, State>(({piece},s)=>{if(piece.title==="A")s.count+=10;});
+export const Book = pattern((s:PatternState<State>)=>({append:append(s),read:read(s),count:s.count}));"#;
     let test = r#"import {test} from "@commonfabric/pattern-language/test";
 import {Book} from "./book.tsx";
 import {Note} from "./note.tsx";
@@ -972,9 +973,12 @@ export const nested = test("nested providers", t=>{
     const note = Note({title:"A"});
     const book = Book({});
     return [
-        ada.sends(book.append, {items:[{piece:note},{piece:book}]}).refused("not-found"),
-        ada.sends(book.append, {items:[{piece:note}]}),
-        ada.sees(book.count, 1)
+        ada.sends(book.append, {items:[{piece:note},{piece:book}]}),
+        ada.sees(book.count, 1),
+        ada.sends(book.read, {piece:note}),
+        ada.sees(book.count, 11),
+        ada.sends(book.read, {piece:book}).refused("handler"),
+        ada.sees(book.count, 11)
     ];
 });"#;
     let plan = compile_test_bundle(&CompileRequest {

@@ -944,9 +944,11 @@ impl Live {
         let Ok(candidate) = verify_plan(candidate) else {
             return Ok(Vec::new());
         };
-        let store = self.core.store();
-        let calls =
-            commonfabric_core_exec::upgrade::unmatched_calls(store, &current.plan, &candidate)?;
+        let calls = commonfabric_core_exec::upgrade::unmatched_calls(
+            &self.core,
+            &current.plan,
+            &candidate,
+        )?;
         if calls.is_empty() {
             return Ok(Vec::new());
         }

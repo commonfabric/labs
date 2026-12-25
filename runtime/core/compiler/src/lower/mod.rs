@@ -409,15 +409,8 @@ pub(crate) fn build(
                     )
                 }
                 lock::LockError::Ambiguous { section, missing, added } => format!(
-                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>{}",
-                    edit_names(&missing),
-                    edit_names(&added),
-                    if section == "exports" && missing.iter().all(|name| lock::is_contract(name)) {
-                        ". An `interface:` name stands for the fields that this pattern expects of \
-                         another one. A type has several of them if it contains another such type"
-                    } else {
-                        ""
-                    }
+                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
+                    edit_names(&missing), edit_names(&added)
                 ),
                 lock::LockError::Invalid(reason) => reason,
             };

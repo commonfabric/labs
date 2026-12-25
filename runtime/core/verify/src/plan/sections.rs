@@ -1147,7 +1147,7 @@ impl Schema<'_> {
                 )?;
                 for (&id, binding) in bindings {
                     let expected = remote.inputs.get(&id).ok_or(UnknownInput(id))?;
-                    self.import_type(self.binding(binding, row, bound)?, remote, expected.ty)?;
+                    self.export_type(self.binding(binding, row, bound)?, remote, expected.ty)?;
                 }
             }
         }

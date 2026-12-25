@@ -270,6 +270,11 @@ struct Pending {
 }
 
 impl Administration {
+    /// Whether an event removed this top-level instance.
+    pub(super) fn has_removed(&self, id: Id) -> bool {
+        self.removed.contains_key(&id)
+    }
+
     // Once the first managed update replaces the configured head, neither
     // source history nor the active plan identifies the old head reliably.
     // Keep its exact prefix with that update, including plan-only installs.
@@ -796,7 +801,7 @@ impl SpaceInstance {
     /// Whether an event removed this top-level instance. An instance that is
     /// neither live nor removed has a record that this space could not adopt.
     pub fn removed_instance(&self, id: Id) -> bool {
-        self.admin.removed.contains_key(&id)
+        self.admin.has_removed(id)
     }
 
     /// Enumerates the top-level instances that events have removed.
@@ -1552,7 +1557,8 @@ impl SpaceInstance {
         };
         let broken_binding = |plan: &VerifiedPlan<'_>| {
             if branch.is_none() {
-                return crate::upgrade::broken_binding(&self.store, verified, plan);
+                let removed = |id| self.removed_instance(id);
+                return crate::upgrade::broken_binding(&self.store, &removed, verified, plan);
             }
             crate::upgrade::broken_branch_binding(self, base, &removed, verified, plan, |peer| {
                 peers
