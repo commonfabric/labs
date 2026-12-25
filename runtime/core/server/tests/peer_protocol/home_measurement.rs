@@ -204,10 +204,26 @@ impl Real {
         let TypeDef::Row { fields } = &plan.types[definition.argument_row_type.0 as usize] else {
             panic!("A handler takes a row")
         };
-        assert_eq!(arguments.len(), fields.len(), "{fields:?}");
-        // The fields have their numbers in the order of their names.
-        let ids = fields.keys().map(|id| id.0);
-        let arguments = ids.zip(arguments.into_values());
+        // An instance goes to the field that takes one. The others have their
+        // numbers in the order of their names.
+        let takes_instance = |mut ty: commonfabric_core_ir::plan::TypeId| {
+            loop {
+                match &plan.types[ty.0 as usize] {
+                    TypeDef::Optional { value } => ty = *value,
+                    def => return matches!(def, TypeDef::Reference { .. }),
+                }
+            }
+        };
+        let mut sent = BTreeMap::new();
+        for argument in arguments.into_values() {
+            let instance = matches!(argument, Argument::ExternalInstance { .. });
+            let mut free = fields.iter().filter(|(id, field)| {
+                !sent.contains_key(&id.0) && takes_instance(field.ty) == instance
+            });
+            let (id, _) = free.next().unwrap_or_else(|| panic!("{fields:?}"));
+            let id = id.0;
+            sent.insert(id, argument);
+        }
         session.sequence += 1;
         let mut signed = Signed {
             request_id: session.sequence,
@@ -227,7 +243,7 @@ impl Real {
                     plan_hash: hash.0,
                     after_burst_id: None,
                     sealed_burst: None,
-                    arguments: encode_arguments(&arguments.collect()).unwrap(),
+                    arguments: encode_arguments(&sent).unwrap(),
                     dependencies: vec![],
                     session_scope_values: vec![],
                     authority: Authority::Ordinary,
