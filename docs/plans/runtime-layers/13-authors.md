@@ -95,7 +95,7 @@ An ordinary pattern needs only these declarations:
 - In a field that declares its readers, only a value that somebody stored has
   that limit. A default comes from the source of the pattern, so whoever may
   know the row may read it, and may know whether there is a value. So nothing
-  private may decide whether there is one. An author who wants to hide that too
+  private may decide that one appears. An author who wants to hide that too
   keeps the values as rows of a list that leaves rows out.
 - A declaration of readers on a collection says that its rows may be hidden, and
   adding a row is never refused because of it. Without one, plan 2 refuses a row
@@ -247,39 +247,48 @@ An ordinary pattern needs only these declarations:
       value that is there. A field that declares its readers and gets no value
       in `push` or at the installation stays without one, and a read gives the
       default with the label of a missing value.
-    - _Writing:_ if a write gives such a field its first value or clears it,
-      what decided the write has to fit the existence of the row, and not only
-      the declared readers. Otherwise the others see what decided it. Example: a
+    - _Writing:_ if a write gives such a field its first value, the others see
+      that the default is gone. So what decided the write has to fit the label
+      of the missing value, and not only the declared readers. Example: a
       handler of the baker writes a note only if a private text of the baker
-      says "x". That is refused where there is no note yet. The handler can
-      write `secret === "x" ? "Too dry" : ""` instead, because then there is a
-      value either way. A `PerUser` or `PerSession` field needs no such check,
-      since nobody else can see whether it has a value.
+      says "x". That is refused where there is no note yet. If a private reason
+      clears a note, nothing is refused: the missing value then has the label of
+      that reason, so the others see "Not shown to you" before and after.
+    - _Not part of this change:_ a field whose readers name `CurrentPrincipal`.
+      Change 5 of plan 2 compares what decided a write there with the old value,
+      or with the missing one. That covers an old value that more people could
+      read, too. A `PerUser` or `PerSession` field needs no check, since nobody
+      else can see whether it has a value.
     - _What requires the refusal:_ rule 1 of CFC §8.12.5, which specs#173 adds:
       what decided a write has to fit the declared label of every path that the
       write changes. Whether there is a value is the `shape` of the path
-      (§4.6.3). That rule 1 compares with `shape` where a value appears or is
-      cleared is not in specs#173 yet, and is asked for there. Until it merges,
-      a `SPEC-PENDING` marker names it.
-    - _What the author sees:_ `cf check` and saving give the notice of change 2
+      (§4.6.3). That rule 1 compares with `shape` where a value appears is not
+      in specs#173 yet, and is asked for there. Until it merges, a
+      `SPEC-PENDING` marker names it.
+    - _What the author can do:_ write a value in both cases, as in
+      `item.note = secret === "x" ? "Too dry" : ""`. Today the condition decides
+      the whole event there too. So this change needs the conditional expression
+      under "Later" in plan 2. `cf check` and saving give the notice of change 2
       with the field and the private value that decides. The refusal of the
       press names both too, to whoever may read that value.
     - _Installed patterns:_ a pattern that does this keeps running, and that one
       press is refused once the server has this change. No pattern in
-      `patterns/` does it. Each of its stored fields with declared readers is
-      `PerUser`, `PerSession` or `PerSpace`, is a list, or gets its value
-      together with its row. Before building this, count again, also in the
-      patterns that are installed on the team's servers, and tell the owner if
-      there is one.
+      `patterns/` has a stored field with named readers that can be without a
+      value. Before building this, count again, also in the patterns that are
+      installed on the team's servers, and tell the owner if there is one.
     - _Tests:_ a pattern test (`workloads/tests/pattern_test.rs`) with
       `UserRole<"baker">` and with `CurrentPrincipal`, for `?` and for a
       default, in a single field and in a row. Somebody else reads the fallback,
       then "Not shown to you" once there is a value, and the fallback again
-      after it was cleared. The write of the example is refused, and its second
-      form is stored. _Person:_ Ben sees "No note yet" where there is no note.
-      Depends on 1 and on change 5 of plan 1: until then one hidden note refuses
-      the whole page. The notice waits for 2. Fields stored before with their
-      default keep it, and others see "Not shown to you" there.
+      after it was cleared for a reason that everybody may know. The write of
+      the example is refused, and its second form is stored. A private draft
+      that the baker stores as the first note is stored. _Person:_ Ben sees "No
+      note yet" where there is no note. Depends on 1, on change 5 of plan 1 and
+      on change 5 of plan 2. Without the first of these two, one hidden note
+      refuses the whole page. Without the second, a private draft also counts as
+      what decided the write, and could not become the first note. The notice
+      waits for 2. Fields stored before with their default keep it, and others
+      see "Not shown to you" there.
 
 ## Stored data and running clients
 
@@ -306,4 +315,4 @@ CFC: a declaration that names `CurrentPrincipal` is bound at the write. For
 change 10, CFC §4.6.3 takes the label of a path also for whether there is a
 value (`shape` defaults to `label`). The declaration of a field's readers has to
 be its `value` label only, and rule 1 of specs#173 has to compare what decided a
-write with `shape` if the write adds or clears the value.
+write with `shape` if the write gives the path its first value.

@@ -280,7 +280,10 @@ query that does not read the price stays on the index
 (`exec/src/eval/indexed.rs`) with 0, 1 and 100 private prices. In a shared field
 whose readers name the acting person, a private note of Ana's decides that
 something is written: refused if the field has Ben's value or none, and stored
-if it has Ana's. With `PerUser` it is stored in each case. An event whose text
+if it has Ana's. With `PerUser` it is stored in each case. A value without a
+name, from before change 1 of plan 13, counts as one that every reader of the
+space could read: refused in a shared space, and stored in a Home, which only
+its owner reads (`toggleTask` of Home on an old row). An event whose text
 only Ana may read replaces Ben's value there: stored, and until this change
 refused. In `live_multi_space.rs`, the rule that follows the orders, before and
 after Carl joins the list. _Person:_ the private price. +500 −250. Depends on 2,
@@ -291,8 +294,10 @@ without its limits. Change 3 of plan 4 follows.
 ## Later
 
 When a real pattern meets the refusal of `x = condition ? next : x` under a
-private `condition`: let a conditional expression whose arms only compute a
-value add the label of the condition to its result, and not to the branch label.
+private `condition`, and at the latest with change 10 of plan 13, whose notice
+names this form: let a conditional expression add the label of the condition to
+its result, and not to the branch label. This holds if each arm only passes on a
+constant or a stored value. Otherwise an amount can depend on the condition.
 
 ## Stored data and running clients
 
