@@ -115,6 +115,9 @@ describe("fileReaders()", () => {
     expect(await names('"runtime"', file, "tasks/a.test.ts")).toBe(false);
     // It is a package.
     expect(await names('"runtime/client"', file, "tasks/a.test.ts")).toBe(true);
+    expect(await names('"runtime/client"', file, "tasks/a.test.mts")).toBe(
+      true,
+    );
     await Deno.writeTextFile(path.join(root, "runtime/client/deno.json"), "{}");
     expect(await names('"runtime/client"', file, "tasks/a.test.ts")).toBe(
       false,

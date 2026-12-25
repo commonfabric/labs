@@ -6,6 +6,7 @@
 import { existsSync } from "@std/fs";
 import * as path from "@std/path";
 import ts from "typescript";
+import { isTestModule } from "./typecheck.ts";
 
 /** A literal that can be a path, or one part of a path. */
 const PART = /^[\w@.+-]+(\/[\w@.+-]*)*$/;
@@ -13,8 +14,8 @@ const PART = /^[\w@.+-]+(\/[\w@.+-]*)*$/;
 /** The files that make a directory a package, or a workspace of packages. */
 const MANIFESTS = ["deno.json", "deno.jsonc", "Cargo.toml", "package.json"];
 
-/** A test, or what is written for tests alone. */
-const FOR_TESTS = /(^|\/)tests?\/|\.test\.tsx?$/;
+/** A directory for what is written for tests alone. */
+const FOR_TESTS = /(^|\/)tests?\//;
 
 /** What a module's literals say of paths. */
 interface Named {
@@ -117,7 +118,7 @@ export function fileReaders(
     }
     const literalsFrom = new Map<string, string[]>();
     const names = (module: string): boolean => {
-      const forTests = FOR_TESTS.test(module);
+      const forTests = isTestModule(module) || FOR_TESTS.test(module);
       const { parts, starts } = namedBy(module);
       const reached = new Set(starts);
       for (const from of reached) {

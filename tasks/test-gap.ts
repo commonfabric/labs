@@ -10,8 +10,9 @@
  * tests chosen by score, so a test that imports a changed module can go
  * unrun until the default branch runs everything. This reads which test
  * files the change reaches through their imports or the data files they open,
- * and which Rust tests it reaches through the crates they are built from, packs the pull request's
- * plan with the lanes' own code, and takes away every test that plan runs.
+ * and which Rust tests it reaches through the crates they are built from. It
+ * packs the pull request's plan with the lanes' own code, and takes away every
+ * test that plan runs.
  * What is left is chosen nearest the change first, passing over each unit
  * that would take the run past `--seconds` of what the manifest says the
  * work costs. The run ends with a summary of what ran, what failed, and what was
