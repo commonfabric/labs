@@ -81,7 +81,7 @@ const WISHES: [(&str, &Form); 6] = [
 ];
 
 /// A server whose root offers one item with the title "Ann".
-async fn with_root(server: &Server) -> (Socket, [u8; 32]) {
+async fn with_root(server: &Server) -> (Socket, ([u8; 32], [u8; 32])) {
     let mut owner = server.connect(1).await;
     let space = space_for_root(&mut owner).await;
     let lock = save_as(&mut owner, space, ROOT, 1, true).await;
