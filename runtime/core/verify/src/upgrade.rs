@@ -1172,11 +1172,27 @@ pub fn same_parameters(
         })
 }
 
+/// Compares what a caller passes to a query. The core binds the other parameters
+/// (PLAN-21), such as a list that the plan of the query has itself.
+fn same_arguments(
+    old: &PlanSchema<'_>,
+    before: &QueryDef,
+    new: &PlanSchema<'_>,
+    after: &QueryDef,
+) -> bool {
+    let [before, after] = [before, after].map(|query| {
+        let parameters = query.parameters.iter();
+        let passed = parameters.filter(|p| p.source == ParameterSource::Caller);
+        passed.cloned().collect::<Vec<_>>()
+    });
+    same_parameters(old, &before, new, &after)
+}
+
 fn same_query(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: QueryId) -> bool {
     let (a, b) = (&old.queries[&from], &new.queries[&to]);
     a.identity == b.identity
         && a.row_set_mode == b.row_set_mode
-        && same_parameters(old, &a.parameters, new, &b.parameters)
+        && same_arguments(old, a, new, b)
         && order(old, a).eq(order(new, b))
 }
 

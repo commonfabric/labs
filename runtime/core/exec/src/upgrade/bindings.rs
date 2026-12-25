@@ -362,7 +362,11 @@ fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBi
         Source::Query { query_id, .. } => {
             let id = QueryId(*query_id);
             let columns = edge.binding.fields.values().copied().map(FieldId).collect();
-            query_fits(old, id, new, id, &columns)
+            // The reader's own plan has the parameters of the query, also those that
+            // the core binds.
+            let parameters = old.queries.get(&id).zip(new.queries.get(&id));
+            parameters.is_some_and(|(a, b)| same_parameters(old, &a.parameters, new, &b.parameters))
+                && query_fits(old, id, new, id, &columns)
                 && old
                     .interface
                     .queries

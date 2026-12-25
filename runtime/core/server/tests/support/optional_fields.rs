@@ -141,6 +141,31 @@ async fn a_stored_field_becomes_optional() {
     assert_eq!([times(&render, "red"), times(&render, "no tag")], [0, 4]);
 }
 
+/// Another instance shows the page and reads one of its lists. It passes nothing to
+/// the views of the page, so they can start to read more.
+#[tokio::test]
+async fn a_page_that_another_instance_shows_can_read_another_list() {
+    let (source, _) = versions();
+    let mut page = Page::new(&source).await;
+    let (reader, lock) = page.reader(&["tag:string"]).await;
+    let more = source
+        .replace(
+            "type State = {",
+            "type State = {more:Default<{text:string}[],[]>;",
+        )
+        .replace(
+            "s.items.push({title:\"item\",tag:\"red\"});",
+            "s.items.push({title:\"item\",tag:\"red\"}); s.more.push({text:\"more\"});",
+        )
+        .replace("[UI]: <div>", "[UI]: <div>{s.more.map(m=><i>{m.text}</i>)}");
+    let saved = upgrade(&mut page.owner, page.space, &more, &page.lock, 7, 1).await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    page.call("add", 8).await;
+    page.shows(1, &[("more", 1), ("red", 2)]).await;
+    let (_, render) = Tab::open(&page.server, "the reader", reader, &lock).await;
+    assert_eq!(times(&render, "red"), 2);
+}
+
 /// The other instance would read no value where its pattern expects one.
 #[tokio::test]
 async fn a_field_that_another_instance_requires_stays_required() {
