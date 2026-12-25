@@ -77,7 +77,9 @@ deployment closed the session, for the `reason` the result names, and gives
 deployment carried the request to an answer: it was refused, reset or timed
 out. When a call ends with either status, whether its event committed is
 unknown, and `cf outcome ID` finds out. `error` covers failures without a status of their
-own.
+own. A committed call has `not_kept` in its result if the instance runs an
+earlier version of its pattern and wrote a value for a field that the installed
+version no longer has. That value is lost, and the rest is saved.
 
 ### Bind a space to a connector
 

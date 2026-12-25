@@ -4192,9 +4192,9 @@ impl Execution<'_> {
                         _ => false,
                     })
                 };
-                let time = event.admitted_at_seconds();
-                let clearance = crate::describe::clearance_at(actor, &classes, time);
                 let reads = |label| {
+                    let time = event.admitted_at_seconds();
+                    let clearance = crate::describe::clearance_at(actor, &classes, time);
                     labels.resolve(label).is_ok_and(|shape| {
                         shape.exchange_units().is_empty()
                             && clearance.allows(shape)
