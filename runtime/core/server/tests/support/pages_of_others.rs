@@ -344,3 +344,73 @@ async fn count_computed_pages() {
     }
     server.stop().await;
 }
+
+/// Prints who can open a page with a list that leaves out rows, for each way to
+/// name its reader. It is not a check.
+#[tokio::test]
+#[ignore = "an experiment and not a check"]
+async fn who_opens_a_page_with_a_hidden_list() {
+    const PAGE: &str = r#"
+import {pattern,handler,listWithSkip,UI,type AllowListingSkip,type Confidential,type CurrentPrincipal,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Only = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:SUBJECT}];
+type State = {rows:LIST};
+const add = handler<void,State>((_,s)=>{s.rows.push({text:"hidden"});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), [UI]:<main><p>open</p><ul>{listWithSkip(s.rows).map(r=><li>{r.text}</li>)}</ul></main>
+}));
+"#;
+    let on_list = "AllowListingSkip<Confidential<Default<{text:string}[],[]>,Only>>";
+    let on_text = "AllowListingSkip<Default<{text:Confidential<string,Only>}[],[]>>";
+    let owner_did = format!("{:?}", key(1).did().to_string());
+    let cases = [
+        ("the list, current person", on_list, "CurrentPrincipal"),
+        ("the list, the owner", on_list, owner_did.as_str()),
+        ("the text, the owner", on_text, owner_did.as_str()),
+    ];
+    for (name, list, subject) in cases {
+        let source = PAGE.replace("LIST", list).replace("SUBJECT", subject);
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let modules = [("main.tsx", source.as_str())];
+        let made = install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
+        let (frame, lock, space) = made;
+        let Value::Bytes(root) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        let root = (space.0, root.as_slice().try_into().unwrap());
+        let mut owner = server.connect(1).await;
+        let grant = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut owner, space, 1, grant).await;
+        let added = pattern(&mut owner, space, &format!("{source} "), 2).await;
+        let added = (instance(&mut owner, space, &added, 3, &[]).await, added);
+        let pages = [("main", root, &lock), ("added", added.0, &added.1)];
+        for rows in 0..2 {
+            for (page, app, lock) in pages {
+                for person in 1..=2 {
+                    let url = format!("ws://{}/ws", server.addr);
+                    let mut socket = socket::authenticate_url(url, person).await;
+                    let view = lock.views.active["entry#Page.[UI]"];
+                    let request = subscription(app.0, app.1, view);
+                    let first = open_view(&mut socket, request).await;
+                    let shown = if let ServerMessage::First(_) = &first {
+                        let painted = paint(&mut Core::default(), &first.encode().unwrap());
+                        format!(
+                            "opens, open {}, hidden {}",
+                            paints(&painted, "open"),
+                            paints(&painted, "hidden")
+                        )
+                    } else {
+                        format!("{first:?}")
+                    };
+                    println!("RESULT {name}; {rows} rows; {page} page; person {person}: {shown}");
+                }
+            }
+            if rows == 0 {
+                invoke_unit(&mut owner, root, "add", 20).await;
+                invoke_unit(&mut owner, added.0, "add", 21).await;
+            }
+        }
+        server.stop().await;
+    }
+}
