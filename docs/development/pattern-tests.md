@@ -248,8 +248,8 @@ ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
   who may write can start it. What the step of somebody else makes due starts
   after the next step of a person who may write. With `agent<PerUser<Result>>`
   each of them has a run. A test cannot show the label that a run's own reading
-  would add to its result, or that a deployment refuses to send a labeled prompt
-  to its harness.
+  would add to its result, that a deployment refuses to send a labeled prompt to
+  its harness, or which text of a prompt is a command (LABEL-129).
 - A refused event reads as `error` in the call's value and is not sent again.
   If the refusal depends on something that a person may not read, that person
   may not read the error either. If a later step of the test fails, its

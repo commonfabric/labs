@@ -266,6 +266,8 @@ impl Delivery {
                 actor: self.principal(),
                 session: None,
                 proof: self.call.provenance.clone(),
+                presses: vec![],
+                limits: None,
             }),
         }
     }
@@ -1033,9 +1035,8 @@ impl Live {
             generation: self.generation,
             principal: queued.principal,
             session_key: did(&peer.session.session_signing_key),
-            limited: peer.session.acts_for
-                || !peer.verified.unrestricted()
-                || peer.verified.has_read_grant(),
+            // The call also reads what the session alone may read.
+            limited: peer.verified.limits().is_some() || peer.verified.has_read_grant(),
             provenance: peer.provenance(),
             delegate: peer.creator_delegate(),
             caller: target.instance,
@@ -1454,6 +1455,9 @@ impl Live {
             issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
         }
         issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
+        if !requests.is_empty() {
+            RuleWriter::new(actor, person.1).awaits(self.core.store(), &queued)?;
+        }
         let report;
         (self, report, _) = self.commit_alone(
             Some(&installed.plan),

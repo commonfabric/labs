@@ -8,7 +8,10 @@ use super::{
     layout,
     restore::read_restore,
 };
-use crate::lifecycle::{Sessions, chain::Revocations};
+use crate::lifecycle::{
+    Sessions,
+    chain::{Revocations, SessionLimits},
+};
 use crate::peers::watch::RuleWatch;
 use crate::{HostResult, auth::decode_hex};
 use commonfabric_core_identity::{DelegationId, MlDsa65Did, Revocation, Target};
@@ -67,6 +70,11 @@ impl PendingRule {
     fn read(mut rows: rusqlite::Rows<'_>) -> HostResult<Vec<Self>> {
         let mut rules = Vec::new();
         while let Some(row) = rows.next()? {
+            let mut writer: super::routing::RuleWriter =
+                rmp_serde::from_slice(&row.get::<_, Vec<u8>>(5)?)?;
+            writer.presses = stored_presses(row.get(7)?)?;
+            let limits = writer.session.zip(row.get(8)?);
+            writer.limits = limits.and_then(|(name, bytes)| SessionLimits::read(name, bytes));
             rules.push(Self {
                 id: row.get(0)?,
                 consumer: row.get(1)?,
@@ -75,11 +83,32 @@ impl PendingRule {
                     generation: row.get(3)?,
                     position: row.get(4)?,
                 },
-                writer: rmp_serde::from_slice(&row.get::<_, Vec<u8>>(5)?)?,
+                writer,
                 depth: row.get(6)?,
             });
         }
         Ok(rules)
+    }
+}
+
+/// The presses in a column of the rule queue. A server that knows no presses
+/// leaves it empty.
+fn stored_presses(column: Option<Vec<u8>>) -> HostResult<Vec<String>> {
+    let presses = column.map(|bytes| rmp_serde::from_slice(&bytes));
+    Ok(presses.transpose()?.unwrap_or_default())
+}
+
+fn presses_to_store(presses: &[String]) -> HostResult<Option<Vec<u8>>> {
+    let some = Some(presses).filter(|presses| !presses.is_empty());
+    Ok(some.map(rmp_serde::to_vec).transpose()?)
+}
+
+/// Adds the `more` presses that `presses` does not have.
+pub(super) fn add_presses(presses: &mut Vec<String>, more: &[String]) {
+    for press in more {
+        if !presses.contains(press) {
+            presses.push(press.clone());
+        }
     }
 }
 
@@ -185,12 +214,12 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS rule_intents(
                 consumer BLOB NOT NULL, source BLOB NOT NULL, generation INTEGER NOT NULL,
                 position INTEGER NOT NULL, writer BLOB NOT NULL,
-                depth INTEGER NOT NULL DEFAULT 0,
+                depth INTEGER NOT NULL DEFAULT 0, presses BLOB, limits BLOB,
                 UNIQUE(consumer,source,generation,position));
             CREATE TABLE IF NOT EXISTS rule_queue(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, consumer BLOB NOT NULL, source BLOB NOT NULL,
                 generation INTEGER NOT NULL, position INTEGER NOT NULL, writer BLOB NOT NULL,
-                depth INTEGER NOT NULL DEFAULT 0,
+                depth INTEGER NOT NULL DEFAULT 0, presses BLOB, limits BLOB,
                 UNIQUE(consumer,source,generation,position));
             CREATE INDEX IF NOT EXISTS pending_rules ON rule_queue(consumer,id);
             CREATE TABLE IF NOT EXISTS rule_cuts(
@@ -201,6 +230,15 @@ impl Catalog {
                 PRIMARY KEY(peer,source_space,consumer,watch,upstream)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS watched_sources ON rule_watches(source_space);
         ")?;
+        for table in ["rule_intents", "rule_queue"] {
+            for column in ["presses", "limits"] {
+                let named = "SELECT 1 FROM pragma_table_info(?) WHERE name=?";
+                if !tx.prepare(named)?.exists([table, column])? {
+                    let add = format!("ALTER TABLE {table} ADD COLUMN {column} BLOB");
+                    tx.execute_batch(&add)?;
+                }
+            }
+        }
         if migrate {
             tx.execute_batch(
                 "INSERT INTO mounted_sources SELECT consumer,source_space,kind FROM dep_edges;
@@ -1075,14 +1113,17 @@ impl Catalog {
             return Ok(());
         }
         let bytes = rmp_serde::to_vec(writer)?;
+        let presses = presses_to_store(&writer.presses)?;
+        let limits = writer.limits.as_ref().map(|limits| &limits.bytes);
         let mut db = self.db();
         let tx = db.transaction()?;
         for target in targets {
             tx.execute(
-                "INSERT INTO rule_intents(consumer,source,generation,position,writer,depth)
-                 VALUES(?,?,?,?,?,?)
+                "INSERT INTO rule_intents(
+                    consumer,source,generation,position,writer,depth,presses,limits)
+                 VALUES(?,?,?,?,?,?,?,?)
                  ON CONFLICT(consumer,source,generation,position) DO NOTHING",
-                params![target, source, cut.0, cut.1, bytes, depth],
+                params![target, source, cut.0, cut.1, bytes, depth, presses, limits],
             )?;
             record_cut(&tx, *target, source, cut)?;
         }
@@ -1094,8 +1135,8 @@ impl Catalog {
 
     /// Queues the rules of `consumer` for the change `cut` because of a later act
     /// in `consumer` itself. If they already wait for that change, they now run
-    /// for this act, which is the last one that the rows contain. The caller has
-    /// the turn of `consumer`.
+    /// for this act, which is the last one that the rows contain, and also have
+    /// the presses of the acts before it. The caller has the turn of `consumer`.
     pub(super) fn queue_later(
         &self,
         consumer: SpaceId,
@@ -1106,18 +1147,29 @@ impl Catalog {
         // Earlier changes whose insertion failed come first.
         Self::enqueue_intents(&mut db, Some(cut.source))?;
         let tx = db.transaction()?;
+        let waiting = "SELECT presses FROM rule_queue
+            WHERE consumer=? AND source=? AND generation=? AND position=?";
+        let key = params![consumer, cut.source, cut.generation, cut.position];
+        let waiting: Option<Option<Vec<u8>>> =
+            tx.query_row(waiting, key, |row| row.get(0)).optional()?;
+        let mut presses = stored_presses(waiting.flatten())?;
+        add_presses(&mut presses, &writer.presses);
         tx.execute(
-            "INSERT INTO rule_queue(consumer,source,generation,position,writer,depth)
-             VALUES(?,?,?,?,?,?)
+            "INSERT INTO rule_queue(
+                consumer,source,generation,position,writer,depth,presses,limits)
+             VALUES(?,?,?,?,?,?,?,?)
              ON CONFLICT(consumer,source,generation,position) DO UPDATE
-             SET writer=excluded.writer,depth=min(depth,excluded.depth)",
+             SET writer=excluded.writer,depth=min(depth,excluded.depth),presses=excluded.presses,
+                limits=excluded.limits",
             params![
                 consumer,
                 cut.source,
                 cut.generation,
                 cut.position,
                 rmp_serde::to_vec(writer)?,
-                depth
+                depth,
+                presses_to_store(&presses)?,
+                writer.limits.as_ref().map(|limits| &limits.bytes)
             ],
         )?;
         record_cut(&tx, consumer, cut.source, (cut.generation, cut.position))?;
@@ -1158,8 +1210,9 @@ impl Catalog {
     fn enqueue_intents(db: &mut Connection, source: Option<SpaceId>) -> HostResult<()> {
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT INTO rule_queue(consumer,source,generation,position,writer,depth)
-             SELECT consumer,source,generation,position,writer,depth FROM rule_intents
+            "INSERT INTO rule_queue(
+                consumer,source,generation,position,writer,depth,presses,limits)
+             SELECT consumer,source,generation,position,writer,depth,presses,limits FROM rule_intents
              WHERE ?1 IS NULL OR source=?1 ORDER BY rowid
              ON CONFLICT(consumer,source,generation,position) DO NOTHING",
             [source],
@@ -1175,7 +1228,7 @@ impl Catalog {
     pub(super) fn pending_rules(&self, cut: Option<RuleCut>) -> HostResult<Vec<PendingRule>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(
-            "SELECT id,consumer,source,generation,position,writer,depth FROM rule_queue
+            "SELECT id,consumer,source,generation,position,writer,depth,presses,limits FROM rule_queue
              WHERE ?1 IS NULL OR (source=?1 AND generation=?2 AND position=?3) ORDER BY id",
         )?;
         PendingRule::read(stmt.query(params![
@@ -1194,7 +1247,7 @@ impl Catalog {
     ) -> HostResult<Vec<PendingRule>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(
-            "SELECT id,consumer,source,generation,position,writer,depth FROM rule_queue
+            "SELECT id,consumer,source,generation,position,writer,depth,presses,limits FROM rule_queue
              WHERE consumer=? AND source=? ORDER BY generation,position",
         )?;
         PendingRule::read(stmt.query([consumer, source])?)
@@ -1205,6 +1258,15 @@ impl Catalog {
     pub(super) fn keep_depth(&self, id: i64, depth: u32) -> HostResult<()> {
         let update = "UPDATE rule_queue SET depth=min(depth,?) WHERE id=?";
         self.db().execute(update, params![depth, id])?;
+        Ok(())
+    }
+
+    /// Records that the rule with this ID also runs for the changes that these
+    /// `presses` began.
+    pub(super) fn keep_presses(&self, id: i64, presses: &[String]) -> HostResult<()> {
+        let update = "UPDATE rule_queue SET presses=? WHERE id=?";
+        self.db()
+            .execute(update, params![presses_to_store(presses)?, id])?;
         Ok(())
     }
 
@@ -1616,7 +1678,9 @@ mod tests {
         let [space, board] = [[1u8; 32], [2u8; 32]];
         let catalog = Catalog::open(dir.path(), false).unwrap();
         let person = |n| crate::directory::routing::RuleWriter::ended(PrincipalId([n; 32]));
-        let (first, second) = (person(8), person(9));
+        let (mut first, mut second) = (person(8), person(9));
+        first.presses = vec!["first".into()];
+        second.presses = vec!["second".into()];
         let cut = |position| RuleCut {
             source: board,
             generation: 0,
@@ -1636,10 +1700,16 @@ mod tests {
             .iter()
             .map(|rule| (rule.cut.position, rule.writer == second, rule.depth));
         assert_eq!(waits.collect::<Vec<_>>(), [(5, true, 3), (6, true, 7)]);
+        // Both acts made the first evaluation due.
+        assert_eq!(waiting[0].writer.presses, ["first", "second"]);
+        assert_eq!(waiting[1].writer.presses, ["second"]);
         catalog.keep_depth(waiting[1].id, 3).unwrap();
         catalog.keep_depth(waiting[1].id, 4).unwrap();
-        let waiting = catalog.waiting_rules(space, board).unwrap();
-        assert_eq!(waiting[1].depth, 3);
+        let both = &waiting[0].writer.presses;
+        catalog.keep_presses(waiting[1].id, both).unwrap();
+        let kept = catalog.waiting_rules(space, board).unwrap();
+        assert_eq!(kept[1].depth, 3);
+        assert_eq!(&kept[1].writer.presses, both);
     }
 
     /// After a restart the rules run for a change only if nothing evaluated them
@@ -1789,6 +1859,38 @@ mod tests {
             !catalog.reserve(w, a, 2).unwrap(),
             "creator must not hold 3 live spaces against limit 2"
         );
+    }
+
+    /// The queue of an older server has no column for presses, and an older
+    /// server writes none.
+    #[test]
+    fn an_upgraded_queue_keeps_its_rules_and_can_hold_a_press() {
+        let dir = tempfile::tempdir().unwrap();
+        let person = commonfabric_core_store::events::PrincipalId([1; 32]);
+        let mut writer = super::super::routing::RuleWriter::new(person, None);
+        let (source, consumer) = ([2; 32], [[3; 32]].into());
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let old = "ALTER TABLE rule_queue DROP COLUMN presses;
+            ALTER TABLE rule_intents DROP COLUMN presses;
+            ALTER TABLE rule_queue DROP COLUMN limits;
+            ALTER TABLE rule_intents DROP COLUMN limits;";
+        catalog.db().execute_batch(old).unwrap();
+        let bytes = rmp_serde::to_vec(&writer).unwrap();
+        let insert = "INSERT INTO rule_queue(consumer,source,generation,position,writer)
+            VALUES(?,?,0,5,?)";
+        let row = params![[3u8; 32], source, bytes];
+        catalog.db().execute(insert, row).unwrap();
+        drop(catalog);
+
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        writer.presses = vec!["a press".into()];
+        let queued = catalog.queue_rules(source, (0, 6), &writer, &consumer);
+        queued.unwrap();
+        drop(catalog);
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let rules = catalog.pending_rules(None).unwrap().into_iter();
+        let rules: Vec<_> = rules.map(|r| (r.cut.position, r.writer.presses)).collect();
+        assert_eq!(rules, [(5, vec![]), (6, writer.presses)]);
     }
 
     /// Regression test for A7 (kills `A7_NORECORDS`): a pre-upgrade catalog

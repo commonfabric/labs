@@ -184,23 +184,20 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    `agent` run, the event of a `once` for one person, the answer of a connector.
    What makes the event due and the person that it runs as stay as they are: a
    `once` for one person runs as that person, and only their own act or first
-   read makes it due. New is that the server runs it in a session of its own,
-   like the one that it has for the creator of an instance (VIEW-90). When
-   labs#10985 has merged, the handler can also read the members of another
-   instance in that session. What the session may do depends on who acted:
-   - _A tab on the person's own device_ has no limits (`Peer::has_limits` in
-     labs#11154). `RuleWriter::new` counts it as limited, because it has a
-     chain. The work belongs to the person and not to the device. So nothing
-     about the device is stored, and the event needs only the person's access
-     when it runs, as a call into another space does (XSPACE-70). It also runs
-     if the person has unlinked the device since.
-   - _A session with limits,_ for example that of an agent, or one that also
-     reads for somebody else (`has_read_grant`): the server stores its signed
-     `open` with the event, and the public keys that the connection had
-     presented before. When the event runs, `reopened` verifies the chain again
-     and gives the new session the same limits. A delegation that ended or was
-     revoked refuses the event with the reason `session`. If nobody can say
-     whether it was revoked, the event waits.
+   read makes it due. What the session may do depends on who acted:
+   - _A session with limits,_ for example that of an agent: the server stores
+     the limits with the event (VIEW-90). They hold after the session has ended
+     and after a restart. What the person may do when the event runs limits it
+     too. A delegation that ended or was revoked refuses the event with the
+     reason `session`. If nobody can say whether it was revoked, the event
+     waits. This is done.
+   - _A tab on the person's own device_ has no limits, so nothing about it is
+     stored. The event needs only the person's access when it runs, as a call
+     into another space does (XSPACE-70). It also runs if the person has
+     unlinked the device since, or if its link has expired. Still missing is an
+     event whose rule reads the exports of another instance after the tab has
+     closed. The server has to run it in a session of its own, like the one that
+     it has for the creator of an instance.
 
    An act of an agent also keeps the request that its run carries out, so the
    count of steps (VIEW-70) goes on from there and does not start again. Agents
@@ -209,11 +206,6 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    service still starts the count again, and what an agent does or records does
    not. A waiting event keeps the request and the count beside what this change
    stores.
-
-   Before change 1 of plan 1, these reasons read `unavailable`, and `policy` for
-   a person without access. The stored `open` is no credential, because its
-   signature covers the nonces of one connection. XSPACE-70 and VIEW-90 change
-   with the code.
 
    _3b._ `outgoing` accepts every `Input`. A rule's call runs as the creator of
    its instance, and a merge sends the calls of a branch. `Call` stores what 3a
@@ -234,6 +226,13 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    own. `deliver_along` sends the call where it now takes the turn. Remove
    `hosts`: a space that no server is known to have is "not found", any other
    waits.
+   Work of an agent whose session has ended waits until the server can say
+   whether the person has revoked the delegation (IDENT-20). A server knows that
+   only for a person whose Home it has. So also ask the server that has the
+   Home, and send the person's space to `Shared::arrived` when an answer comes.
+   The waiting work then looks at once. `RevocationMirror` in `peers/node.rs`
+   holds such answers, but nothing in the server uses it, and change 10 would
+   delete it.
 8. Remove `Pass::display` and the withheld instances. Rows go with a label each,
    a record states each failed field, and `Watch` accepts arguments. An image
    that cannot be renewed stays on the page for one day; one whose renewal is

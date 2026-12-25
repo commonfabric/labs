@@ -238,8 +238,10 @@ pub(super) fn agent_request(
     let RulePrincipal::Writer { ceiling, .. } = plan.rules[&RuleId(effect.0)].principal else {
         return Err(ReasonClass::Policy);
     };
-    let bytes =
-        agent_bytes(payload, labels, space, ceiling.is_none()).ok_or(ReasonClass::Invalid)?;
+    // A test does not record which press began a chain, so no text is a command.
+    let presses = &[];
+    let bytes = agent_bytes(payload, labels, space, presses, ceiling.is_none())
+        .ok_or(ReasonClass::Invalid)?;
     let Some(policy) = ceiling else {
         return Ok((bytes, payload.label.clone()));
     };

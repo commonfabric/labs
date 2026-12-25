@@ -261,11 +261,11 @@ code it tests.
 | [Releases and following](25-releases-and-following.md#tests) | `T-FOLLOW-1` to `T-FOLLOW-16` | 16 | M11.9, with the statement vectors (T-FOLLOW-1) at C.1 and the commands (T-FOLLOW-16) at C.12 |
 | [The agent harness](26-agent-harness.md#tests) | `T-AGENT-1` to `T-AGENT-20` | 20 | The harness lane: H.3 for the readings of the source, H.5, H.6 and H.8 for the parts that need a sandbox or a space, H.10 for the research profile |
 | [Tool providers](27-tool-providers.md#tests) | `T-TOOL-1` to `T-TOOL-18` | 18 | The harness lane: H.5, H.6, H.7, H.9, H.10, and H.11, each for its provider. No package holds T-TOOL-18 |
-| [Harness runs and records](28-harness-runs-and-records.md#tests) | `T-RUN-1` to `T-RUN-17` | 17 | The harness lane: H.1 for schemas, H.5, H.8 for the audit, H.13 for the worker, H.14 for the console |
+| [Harness runs and records](28-harness-runs-and-records.md#tests) | `T-RUN-1` to `T-RUN-18` | 18 | The harness lane: H.1 for schemas, H.5, H.8 for the audit, H.13 for the worker, H.14 for the console |
 | [Harness targets and conformance](29-harness-targets-and-conformance.md#tests) | `T-HTEST-1` to `T-HTEST-8` | 8 | The harness lane: H.2 for behavior that is kept, H.4 for the adapters, H.5 for the kit's own tests, H.6, H.15 for the figures |
 | [Client replica](30-client-replica.md#tests) | `T-REPLICA-1` to `T-REPLICA-14` | 14 | No milestone of the implementation plan holds this work yet. It follows M8, and T-REPLICA-12 follows M11 |
 
-There are 575 tests in all. The six tests of this module run for every
+There are 576 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules

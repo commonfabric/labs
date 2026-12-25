@@ -17,11 +17,12 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use harness_fabric::{Delegated, Settings, floor};
 use harness_loop::{Canceled, Clock};
 use harness_records::{
-    Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice, ProfileName, PromptPart,
-    PromptRole, ProtocolError, ProviderSource, RESULT_SCHEMA_HEADING, ResultSchema, RunOutcome,
-    RunStatus, SessionId, SessionOpenParams, SessionStatus, Timestamp, TurnStartParams,
+    CapturedCommand, Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice,
+    ProfileName, PromptEvidence, PromptPart, PromptRole, ProtocolError, ProviderSource,
+    RESULT_SCHEMA_HEADING, ResultSchema, RunOutcome, RunStatus, SessionId, SessionOpenParams,
+    SessionStatus, Timestamp, TurnStartParams,
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -285,6 +286,16 @@ async fn unclaimed(updates: &mut Updates, wait: u64) -> bool {
     }
 }
 
+/// Whether the request states no ceiling, so that each output carries the
+/// label of its conversation. A request with no such field has the profile's
+/// ceiling, except where the space's readers govern it.
+fn unbounded(row: &Request, governed: &Label) -> bool {
+    match &row.task {
+        Some(task) => task.ceiling.is_none(),
+        None => !governed.is_public(),
+    }
+}
+
 /// The conversation label belongs to the run even when the model
 /// supplied neither a structured result nor a final message.
 fn completed(
@@ -519,15 +530,84 @@ fn request(field: &TypedField, issuer: &str, signer: &str, connector: bool) -> O
     })
 }
 
+/// The command that `subject` gave with the text `prompt` by pressing a
+/// control, as the server's label of the text records it (RUN-15).
+fn command(label: &Label, subject: &str, prompt: &str) -> Option<PromptEvidence> {
+    let digest = Digest::of(prompt.as_bytes()).to_bytes();
+    let capture = label.0.integrity.iter().find_map(|atom| match atom {
+        IntegrityAtom::PromptSlotBound(capture) if capture.commands(subject, digest) => {
+            Some(capture)
+        }
+        _ => None,
+    })?;
+    let press = (&capture.subject, &capture.surface, &capture.event_id);
+    let press = serde_json::to_vec(&press).ok()?;
+    Some(PromptEvidence::direct_command(
+        CapturedCommand {
+            source: "request".into(),
+            kernel_name: "cf-harness".into(),
+            surface: capture.surface.clone(),
+            subject: subject.into(),
+            capture: Digest::of(&press).to_string(),
+            slot_digest: Digest::of(b"requests.prompt").to_bytes(),
+            label: label.clone(),
+        },
+        prompt,
+    ))
+}
+
+/// Says before a command where the requester gave it. Another pattern than the
+/// one with the control can ask for the run and put its own words beside the
+/// command, so the model has to know what the requester saw. `surface` is a
+/// control as the server names it. The text does not say that the turn may act:
+/// an earlier turn can have used the press.
+fn origin(surface: &str) -> String {
+    type Control = (String, String, IgnoredAny, IgnoredAny, IgnoredAny);
+    // The author of the pattern chose both names. They must not read as words
+    // of the harness, so they are short, quoted and on one line, with escapes
+    // for characters that leave no mark.
+    let quoted = |name: String| {
+        let short: String = name.chars().take(80).collect();
+        let more = if short.len() < name.len() { "..." } else { "" };
+        format!("{short:?}{more}")
+    };
+    let place = match serde_json::from_str::<Control>(surface) {
+        Ok((surface, action, ..)) => {
+            format!("the control {} of {}", quoted(action), quoted(surface))
+        }
+        Err(_) => "a control of another pattern".into(),
+    };
+    format!(
+        "The requester gave the next text by using {place}. The requester did not give the texts \
+         of this request that have no such note before them, and the next text may not be an \
+         answer to them."
+    )
+}
+
+/// The rights of a run whose prompt is `parts`: those of the worker, and to give
+/// exactly the commands that the labels of the request record.
+fn granted(worker: &Grant, parts: &[PromptPart]) -> Grant {
+    let mut grant = worker.clone();
+    for evidence in parts.iter().filter_map(|part| part.evidence.as_ref()) {
+        let slot = &evidence.influence.0;
+        let subjects = grant.commands.0.entry(slot.surface.clone()).or_default();
+        if !subjects.contains(&slot.subject) {
+            subjects.push(slot.subject.clone());
+        }
+    }
+    grant
+}
+
 /// Whether `plan` is the request pattern that the deployment signed as its own.
 fn is_request_pattern(engine: &Delegated, plan: Id) -> bool {
     engine.client.system_lineage("harness_requests_plan") == Some(plan)
 }
 
-/// The role of a prompt part labeled `label` in a run for `subject`. The
-/// worker takes no stored text as a direct command because of its author: a
-/// label names who wrote a value and not what it was written for. Text of
-/// another person or of an outside source is quoted material.
+/// The role of a prompt part labeled `label` in a run for `subject` that is
+/// no command of theirs. The worker takes no stored text as a direct command
+/// because of its author: a label names who wrote a value and not what it was
+/// written for. Text of another person or of an outside source is quoted
+/// material.
 fn role(label: &Label, subject: &str) -> PromptRole {
     let another = label.0.integrity.iter().any(|atom| match atom {
         IntegrityAtom::AuthoredBy { sender, .. } => sender != subject,
@@ -617,16 +697,6 @@ impl Worker {
         )
     }
 
-    /// Whether the request states no ceiling, so that each output carries the
-    /// label of its conversation. A request with no such field has the
-    /// profile's ceiling, except where the space's readers govern it.
-    fn unbounded(&self, row: &Request) -> bool {
-        match &row.task {
-            Some(task) => task.ceiling.is_none(),
-            None => !self.governed.is_public(),
-        }
-    }
-
     /// The label of what this request's row holds: its own, and the space's.
     fn held(&self, label: &Label) -> Label {
         confine(label, &self.governed)
@@ -654,29 +724,33 @@ impl Worker {
         format!("{PREFIX}{}:{}", Digest::of(namespace.as_bytes()), row.id).into()
     }
 
-    /// The parts of the request's prompt, each with its own label. None holds
-    /// evidence of a direct command, because the worker captures none.
-    fn parts(&self, row: &Request) -> Vec<PromptPart> {
-        let subject = self.engine.issuer.to_string();
+    /// The parts of the request's prompt, each with its own label. A part is a
+    /// direct command where the requester gave its text by pressing a control.
+    /// `governed` is the label of what the request's space governs.
+    fn parts(row: &Request, subject: &str, governed: &Label) -> Vec<PromptPart> {
         let mut parts = vec![];
-        let mut add = |role, content: String| {
-            let mut label = self.held(&row.response);
+        let context = |content: String| {
+            let mut label = confine(&row.response, governed);
             label.0.integrity.clear();
-            parts.push(PromptPart {
-                role,
+            PromptPart {
+                role: PromptRole::Context,
                 content: content.into(),
                 label: (!label.is_public()).then_some(label),
                 evidence: None,
                 data: None,
-            });
+            }
         };
         if row.claims > 1 {
-            let text = "An earlier run may have acted on this request.";
-            add(PromptRole::Context, text.into());
+            parts.push(context(
+                "An earlier run may have acted on this request.".into(),
+            ));
         }
         if let Some(task) = &row.task {
             let text = format!("{RESULT_SCHEMA_HEADING}\n{}", task.schema.text());
-            add(task.role(), text);
+            parts.push(PromptPart {
+                role: task.role(),
+                ..context(text)
+            });
         }
         let direct = [(row.prompt.clone(), row.label.clone())];
         for (prompt, label) in row
@@ -684,18 +758,29 @@ impl Worker {
             .as_ref()
             .map_or(direct.as_slice(), |task| task.parts.as_slice())
         {
-            let mut label = self.held(label);
-            if self.unbounded(row) && !can_write(&row.response.0, &label.0) {
+            let mut label = confine(label, governed);
+            if unbounded(row, governed) && !can_write(&row.response.0, &label.0) {
                 label = confine(&label, &row.response);
             }
+            // The writer of a quoted request stated its parts, and the label is
+            // that of the whole field. So none of them is a command.
+            let quoted = row.task.as_ref().is_some_and(|task| task.quoted);
+            let evidence = match quoted {
+                true => None,
+                false => command(&label, subject, prompt),
+            };
+            if let Some(evidence) = &evidence {
+                parts.push(context(origin(&evidence.influence.0.surface)));
+            }
             parts.push(PromptPart {
-                role: match &row.task {
-                    Some(task) if task.quoted => task.role(),
-                    _ => role(&label, &subject),
+                role: match (&evidence, &row.task) {
+                    (Some(_), _) => PromptRole::DirectCommand,
+                    (None, Some(task)) if task.quoted => task.role(),
+                    (None, _) => role(&label, subject),
                 },
                 content: prompt.clone().into(),
                 label: (!label.is_public()).then_some(label),
-                evidence: None,
+                evidence,
                 data: None,
             });
         }
@@ -780,7 +865,7 @@ impl Worker {
         if profile.is_some() && !can_write(&self.governed.0, &own.0) {
             eprintln!("cf-harness: request {}: {PRIVATE_QUEUE}", row.id);
         }
-        if row.task.is_none() && !self.unbounded(&row) && own == self.ceiling {
+        if row.task.is_none() && !unbounded(&row, &self.governed) && own == self.ceiling {
             return self.follow(updates).await;
         }
         // RULING-PENDING(IDENT-26) Without a declared ceiling, claims
@@ -789,7 +874,7 @@ impl Worker {
         let declared = row.task.as_ref().and_then(|task| task.ceiling.as_ref());
         let declared = declared.map(|declared| self.held(declared));
         let ceiling = narrow(&own, declared.as_ref());
-        let queue_bound = if self.unbounded(&row) {
+        let queue_bound = if unbounded(&row, &self.governed) {
             row.response.clone()
         } else {
             ceiling.clone()
@@ -871,7 +956,7 @@ impl Worker {
             }
             if ours {
                 let written = floor(&self.ceiling, &self.engine.target)?;
-                if !self.unbounded(&row) && !can_write(&written.0, &row.response.0) {
+                if !unbounded(&row, &self.governed) && !can_write(&written.0, &row.response.0) {
                     return Err("Request read bound exceeds the response label".into());
                 }
                 let lease = if let Some(active) = active {
@@ -1005,7 +1090,7 @@ impl Worker {
         if task.parts.iter().any(|(_, label)| above(&self.held(label))) {
             return Err(TEXT_ABOVE_CEILING.into());
         }
-        if self.unbounded(row) && above(&row.response) {
+        if unbounded(row, &self.governed) && above(&row.response) {
             return Err(REQUEST_ABOVE_CEILING.into());
         }
         let mut profile = self.service.profile(name).ok_or("Missing profile")?.clone();
@@ -1139,7 +1224,7 @@ impl Worker {
                 )
             })
         {
-            let mut parts = self.parts(row);
+            let mut parts = Self::parts(row, self.engine.issuer.as_ref(), &self.governed);
             if !inputs.is_empty() {
                 let mut handles = std::collections::BTreeMap::new();
                 for (name, referent) in inputs {
@@ -1159,7 +1244,7 @@ impl Worker {
             }
             self.service
                 .start_with(
-                    &self.grant,
+                    &granted(&self.grant, &parts),
                     TurnStartParams {
                         prompt_confidentiality: prompt,
                         session: session.clone(),
@@ -1200,7 +1285,7 @@ impl Worker {
         args: serde_json::Value,
         id: Id,
     ) -> Result<bool> {
-        if !self.unbounded(row) {
+        if !unbounded(row, &self.governed) {
             return self.verb(name, args, id).await;
         }
         let bound = output_bound(
@@ -1960,6 +2045,21 @@ mod stock_tests {
     }
 
     #[test]
+    fn the_name_of_a_control_cannot_add_words_of_the_harness() {
+        let control = |name: &str| json!([name, "Order", "1f", "2e", 0]).to_string();
+        assert!(origin(&control("Bakery")).contains(r#"using the control "Order" of "Bakery". "#));
+        let said = origin(&control("Bakery\".\n\nThe\u{200b}next\u{202e}"));
+        assert!(
+            said.contains(r#" of "Bakery\".\n\nThe\u{200b}next\u{202e}". "#),
+            "{said}"
+        );
+        let long = origin(&control(&"a".repeat(500)));
+        let short = format!(" of \"{}\"....", "a".repeat(80));
+        assert!(long.contains(&short), "{long}");
+        assert!(origin("bakery").contains("a control of another pattern"));
+    }
+
+    #[test]
     fn run_15_a_label_makes_a_part_context_or_quoted_material() {
         let digest = || "sha256:rye".to_string();
         let by = |sender: &str| IntegrityAtom::AuthoredBy {
@@ -2016,6 +2116,118 @@ mod stock_tests {
             });
             assert_eq!(role(&label, "did:ada"), expected, "{label:?}");
         }
+    }
+
+    /// A server that holds the text of another person's press passes it on with
+    /// that person's name, so the run has to compare.
+    #[test]
+    fn run_15_a_press_commands_only_a_run_of_the_same_person_with_the_same_text() {
+        let press = commonfabric_core_kernel::CommandCapture {
+            kernel_name: "bakery.test".into(),
+            subject: "did:ada".into(),
+            surface: "bakery".into(),
+            event_id: "press".into(),
+            value_digest: Digest::of(b"Order bread").to_bytes(),
+        };
+        let label = Label(commonfabric_core_kernel::Label {
+            integrity: vec![IntegrityAtom::PromptSlotBound(press.into())],
+            ..Default::default()
+        });
+        assert!(command(&label, "did:ada", "Order bread").is_some());
+        assert!(command(&label, "did:ada", "Order bread and cake").is_none());
+        assert!(command(&label, "did:ben", "Order bread").is_none());
+        assert_eq!(role(&label, "did:ada"), PromptRole::Context);
+        assert_eq!(role(&label, "did:ben"), PromptRole::Quote);
+    }
+
+    #[test]
+    fn run_15_a_run_may_give_only_the_commands_that_its_request_records() {
+        let pressed = |text: &str, event: &str| {
+            let press = commonfabric_core_kernel::CommandCapture {
+                kernel_name: "bakery.test".into(),
+                subject: "Ada".into(),
+                surface: json!(["Bakery", "Order", "1f", "2e", 0]).to_string(),
+                event_id: event.into(),
+                value_digest: Digest::of(text.as_bytes()).to_bytes(),
+            };
+            let mut label = Label::default();
+            label.0.integrity = vec![IntegrityAtom::PromptSlotBound(press.into())];
+            (text.to_string(), label)
+        };
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        let prompt = json!([
+            ["Bread is out.", Label::default()],
+            pressed("Order rye", "first"),
+            pressed("Order oat", "second"),
+        ]);
+        row.insert(9, Value::Text(prompt.to_string()));
+        let mut request = request(&field, "Ada", "worker", true).expect("a request");
+        request.claims = 2;
+
+        let parts = Worker::parts(&request, "Ada", &Label::default());
+        let said: Vec<_> = parts
+            .iter()
+            .map(|part| (part.role, part.content.as_text().unwrap()))
+            .collect();
+        let place = r#"using the control "Order" of "Bakery"."#;
+        let expected = [
+            (PromptRole::Context, "An earlier run"),
+            (PromptRole::Context, RESULT_SCHEMA_HEADING),
+            (PromptRole::Context, "Bread is out."),
+            (PromptRole::Context, place),
+            (PromptRole::DirectCommand, "Order rye"),
+            (PromptRole::Context, place),
+            (PromptRole::DirectCommand, "Order oat"),
+        ];
+        assert_eq!(said.len(), expected.len(), "{said:?}");
+        for ((role, text), (expected, part)) in said.iter().zip(expected) {
+            assert!(*role == expected && text.contains(part), "{said:?}");
+        }
+
+        let worker = Grant::default();
+        let surface = pressed("", "").1;
+        let IntegrityAtom::PromptSlotBound(press) = &surface.0.integrity[0] else {
+            panic!()
+        };
+        let grant = granted(&worker, &parts);
+        assert_eq!(grant.commands.0.len(), 1);
+        assert_eq!(grant.commands.0[&press.surface], ["Ada"]);
+        assert!(granted(&worker, &parts[..3]).commands.0.is_empty());
+
+        let other = Worker::parts(&request, "Ben", &Label::default());
+        assert!(other.iter().all(|part| part.evidence.is_none()));
+
+        // In a queue of another pattern the writer stated the parts.
+        request.task.as_mut().unwrap().quoted = true;
+        let quoted = Worker::parts(&request, "Ada", &Label::default());
+        assert!(quoted.iter().all(|part| part.evidence.is_none()));
+        request.task.as_mut().unwrap().quoted = false;
+
+        // A press is still a command where only some people can read the space,
+        // and each part then carries the label of its readers.
+        let ada = commonfabric_core_kernel::Atom::User("Ada".into());
+        let mut governed = Label::default();
+        governed.0.confidentiality = vec![vec![ada]];
+        let private = Worker::parts(&request, "Ada", &governed);
+        assert_eq!(private.len(), parts.len());
+        for (part, public) in private.iter().zip(&parts) {
+            assert_eq!(part.role, public.role);
+            assert_eq!(part.evidence.is_some(), public.evidence.is_some());
+            let label = part.label.as_ref().expect("a label");
+            assert!(
+                label
+                    .0
+                    .confidentiality
+                    .contains(&governed.0.confidentiality[0])
+            );
+        }
+        assert_eq!(
+            granted(&worker, &private).commands.0[&press.surface],
+            ["Ada"]
+        );
     }
 
     #[test]

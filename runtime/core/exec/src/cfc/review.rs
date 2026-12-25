@@ -2,9 +2,13 @@
 
 use super::{Session, ir};
 use crate::{Datum, Reference, RowKey, Value};
+use commonfabric_core_identity::sha256;
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::trusted::{self, Refusal, Request, SessionCrypto, Transaction};
+use commonfabric_core_kernel::{CommandCapture, IntegrityAtom};
+use commonfabric_core_oplib::text::is_whitespace;
+use commonfabric_core_verify::VerifiedPlan;
 
 /// Host snapshot for the reviewed action. The template commits to the
 /// handler and the ordered tuple, independently of the plan hash.
@@ -28,6 +32,36 @@ pub struct TemplateTarget {
     pub node: u32,
     pub owner: [u8; 32],
     pub contract: ir::UiContract,
+}
+
+/// The texts that a person gave as commands with one press.
+pub struct GivenCommand {
+    /// The capture of each text, by the digest of the text.
+    captures: std::collections::BTreeMap<[u8; 32], CommandCapture>,
+}
+
+impl GivenCommand {
+    /// Binds each of `texts` to a press, also without the white space around it,
+    /// which a handler may trim. `press` has the facts that they share.
+    pub fn new(press: &CommandCapture, texts: impl IntoIterator<Item = String>) -> Self {
+        let captures = texts
+            .into_iter()
+            .flat_map(|text| {
+                let trimmed = text.trim_matches(|c: char| is_whitespace(c.into()));
+                [trimmed.to_owned(), text]
+            })
+            .filter(|text| !text.is_empty())
+            .map(|text| {
+                let value_digest = sha256(text.as_bytes());
+                let capture = CommandCapture {
+                    value_digest,
+                    ..press.clone()
+                };
+                (value_digest, capture)
+            })
+            .collect();
+        Self { captures }
+    }
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -266,6 +300,7 @@ impl Session {
     ) -> Result<(), Refusal> {
         self.template_review = None;
         self.review = None;
+        self.command = None;
         let evidence = crypto
             .decode(&request.gesture.ok_or(Refusal::Missing)?.payload)
             .ok_or(Refusal::Missing)?;
@@ -295,6 +330,39 @@ impl Session {
         Ok(())
     }
 
+    /// Records the commands of the press that `verify_template` just admitted.
+    pub fn give_command(&mut self, command: GivenCommand) {
+        self.command = Some(command.into());
+    }
+
+    /// Whether the press that `handler` answers in this event gives a command in
+    /// `column`. The field has to declare this control with `CommandByAction`.
+    pub(crate) fn commands_in(
+        &self,
+        plan: &VerifiedPlan<'_>,
+        handler: ir::HandlerId,
+        ingress: u64,
+        column: &ir::FieldUse,
+    ) -> bool {
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/169
+        self.command.is_some()
+            && self.template_review.as_ref().is_some_and(|(p, h, i, c)| {
+                (*p, *h, *i) == (plan.hash(), handler, ingress)
+                    && plan
+                        .interface
+                        .commands_in(&ir::CommandControl::new(handler, c), column)
+            })
+    }
+
+    /// The claim that the sender gave exactly this text as a command, with the
+    /// press of this event.
+    pub(crate) fn command(&self, text: &ir::Text) -> Option<IntegrityAtom> {
+        let command = self.command.as_ref()?;
+        let text = String::from_utf16(&text.to_utf16()).ok()?;
+        let capture = command.captures.get(&sha256(text.as_bytes()))?;
+        Some(IntegrityAtom::PromptSlotBound(Box::new(capture.clone())))
+    }
+
     pub(crate) fn permits_template(
         &self,
         plan: ir::PlanHash,
@@ -322,5 +390,40 @@ impl Session {
                 && &r.row == row
                 && &r.contract == contract
         })
+    }
+}
+
+#[test]
+fn a_press_gives_each_text_as_it_is_and_trimmed() {
+    let press = CommandCapture {
+        kernel_name: "commonfabric-server".into(),
+        subject: "did:ada".into(),
+        surface: "bakery".into(),
+        event_id: "e1".into(),
+        value_digest: [0; 32],
+    };
+    // JavaScript's `trim()` also removes a byte order mark.
+    let texts = ["\u{feff} Order rye\n", "Order rye", "", "  "];
+    let given = GivenCommand::new(&press, texts.map(String::from));
+    let digests: std::collections::BTreeSet<_> = ["\u{feff} Order rye\n", "Order rye", "  "]
+        .iter()
+        .map(|text| sha256(text.as_bytes()))
+        .collect();
+    assert_eq!(
+        given
+            .captures
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        digests
+    );
+    for (digest, capture) in given.captures {
+        assert_eq!(
+            capture,
+            CommandCapture {
+                value_digest: digest,
+                ..press.clone()
+            }
+        );
     }
 }
