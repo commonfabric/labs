@@ -681,6 +681,14 @@ impl Block {
         })
     }
 
+    /// Reads anything that the instance that a handle names provides. That
+    /// includes parts of an export and whether the instance can be drawn.
+    fn reads_member(&self) -> bool {
+        self.contains_op(
+            |op| matches!(op, Operation::Library { op, .. } if op.member_parts().is_some()),
+        )
+    }
+
     pub fn contains_op(&self, mut test: impl FnMut(&Operation) -> bool) -> bool {
         let mut pending = vec![self];
         while let Some(block) = pending.pop() {
@@ -904,10 +912,25 @@ impl ExecutablePlan {
     /// instance that a row names or an input holds, or whether that export is
     /// available.
     pub fn shows_member_exports(&self, views: impl IntoIterator<Item = ViewId>) -> bool {
+        (!self.interface.member_inputs.is_empty() || self.reads_member_exports())
+            && self.reaches_member(views, Block::reads_member_export)
+    }
+
+    /// Whether one of `views`, or a view that it reads, reads anything that an
+    /// instance provides that a row names or an input holds. The viewer's role
+    /// in that instance does not count.
+    pub fn reads_through_references(&self, views: impl IntoIterator<Item = ViewId>) -> bool {
+        self.reaches_member(views, Block::reads_member)
+    }
+
+    /// Whether `views` read an input that holds an export, or reach a function
+    /// that `reads` accepts.
+    fn reaches_member(
+        &self,
+        views: impl IntoIterator<Item = ViewId>,
+        reads: impl Fn(&Block) -> bool,
+    ) -> bool {
         let passed = &self.interface.member_inputs;
-        if passed.is_empty() && !self.reads_member_exports() {
-            return false;
-        }
         let mut shown = false;
         let mut pending = Vec::from_iter(views);
         let mut seen = PlanKeys::new();
@@ -934,7 +957,7 @@ impl ExecutablePlan {
         shown
             || self.reachable(functions).is_some_and(|functions| {
                 let mut functions = functions.iter();
-                functions.any(|id| self.functions[id.0 as usize].body.reads_member_export())
+                functions.any(|id| reads(&self.functions[id.0 as usize].body))
             })
     }
 

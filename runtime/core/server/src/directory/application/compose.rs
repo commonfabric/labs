@@ -2010,7 +2010,7 @@ impl Execution<'_> {
         let views = outputs.filter(|(_, output)| taken(&output.name));
         below.alone = !installed
             .plan
-            .shows_member_exports(views.map(|(&view, _)| view));
+            .reads_through_references(views.map(|(&view, _)| view));
         // A frame that has read a withheld member withholds all that is read of
         // it later.
         let usable = |c: &std::rc::Rc<Composed>| c.frame.world.withheld.read().is_none();

@@ -1069,6 +1069,47 @@ fn a_view_shows_the_exports_that_it_reaches() {
     assert!(shown(&plan));
 }
 
+// Such a value shows no export, but it needs the instance all the same.
+#[test]
+fn a_view_that_asks_whether_an_instance_can_be_drawn_reads_through_the_reference() {
+    let mut plan = generated_plan(0).executable;
+    let reader = FunctionId(plan.functions.len() as u32);
+    let mut function = plan.functions[1].clone();
+    function.calls.clear();
+    function.effects = Default::default();
+    plan.functions.push(function);
+    let node = QueryNode {
+        row_type: ROW,
+        operator: Operator::Sort {
+            from: edge(2),
+            compare: reader,
+        },
+    };
+    plan.queries.get_mut(&QUERY).unwrap().nodes.push(node);
+    assert!(!plan.reads_through_references([VIEW]));
+    for kind in [
+        LibraryOpId::MEMBER_VERSION,
+        LibraryOpId::VIEW_UNAVAILABLE,
+        LibraryOpId::MEMBER_VIEW,
+    ] {
+        let mut plan = plan.clone();
+        let op = LibraryOpId::member(kind, ROW, ExportFieldId(0)).unwrap();
+        let read = Instruction {
+            result: Some(TypeId(6)),
+            operation: Operation::Library {
+                op,
+                arguments: vec![ValueId(0)],
+                regex: None,
+            },
+        };
+        let body = &mut plan.functions[reader.0 as usize].body;
+        body.instructions.push(read);
+        assert!(plan.reads_through_references([VIEW]));
+        assert!(!plan.reads_through_references([]));
+        assert!(!plan.shows_member_exports([VIEW]));
+    }
+}
+
 // A part gets the exports of an instance that its page passes as inputs.
 #[test]
 fn a_view_shows_the_exports_that_its_page_passes() {
@@ -1082,11 +1123,12 @@ fn a_view_shows_the_exports_that_its_page_passes() {
     let mut shown = |input| {
         let query = plan.queries.get_mut(&QUERY).unwrap();
         query.inputs.insert(ViewInput::Binding { input });
-        plan.shows_member_exports([VIEW])
+        let reads = plan.reads_through_references([VIEW]);
+        (plan.shows_member_exports([VIEW]), reads)
     };
     // A link reads only the instance.
-    assert!(!shown(instance));
-    assert!(shown(title));
+    assert_eq!(shown(instance), (false, false));
+    assert_eq!(shown(title), (true, true));
 }
 
 /// The first type a test appends to the generated plan.

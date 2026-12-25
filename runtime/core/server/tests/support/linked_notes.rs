@@ -154,6 +154,25 @@ async fn notes_that_link_back_show_each_other() {
     server.stop().await;
 }
 
+/// A value can depend on whether a linked note has a page, and not read any of
+/// its values.
+#[tokio::test]
+async fn a_value_can_ask_whether_a_linked_note_can_be_drawn() {
+    let asks = NOTE.replace(
+        "isUnavailable(n.note.shown)?\"-\"",
+        "isUnavailable(n.note[UI])?\"-\"",
+    );
+    assert_ne!(asks, NOTE);
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut notes = Notes::new(&server, &asks, 3).await;
+    notes.link(1, [2]).await;
+    notes.link(0, [1]).await;
+    let (rows, _) = notes.open(&server, 0).await;
+    assert_value(&rows, text("note 1 +"));
+    server.stop().await;
+}
+
 /// A page reads one note through an open reference and through one that only its
 /// owner may know of. What each path gives keeps the label of that path.
 #[tokio::test]
