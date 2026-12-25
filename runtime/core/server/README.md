@@ -325,8 +325,9 @@ the rows loaded for a rule with a full load of the instance. The server panics
 if the two evaluations disagree on rows, labels, positions, dependencies,
 bounds, or the events of the rule. It also evaluates each rule that a commit
 skips because nothing that its query reads has changed, and panics if that rule
-has an event to send. It computes the pages that a change of another person's
-own rows leaves out, and panics if one of them changes or ends. The comparison
+has an event to send. It also computes each open page that a commit leaves out,
+because nothing that the page shows has changed or because only another person's
+own rows have, and panics if the page would change or end. The comparison
 deliberately scans relations and disables page reuse. Leave it unset when
 measuring indexed read costs. It does not apply to projections over already
 resident inputs. The server reads the setting once at startup. It has no field
