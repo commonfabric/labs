@@ -436,6 +436,7 @@ export class Renderer {
   readonly #startComposition: EventListener;
   readonly #endComposition: EventListener;
   readonly #afterComposition: EventListener;
+  readonly #leaveComposition: EventListener;
   #composing: DomNode | null = null;
   #applying = false;
   #disposed = false;
@@ -475,6 +476,21 @@ export class Renderer {
     // The control reports the composed text between these two listeners, so
     // the value that waited cannot replace it first.
     this.#afterComposition = () => this.#writeDeferred();
+    // Not every input method ends its composition when the person leaves the
+    // field. The bindings then get the event that they wait for, before the
+    // field reports its text for the last time.
+    this.#leaveComposition = (event) => {
+      if (event.target !== this.#composing) return;
+      const field = event.composedPath()[0] as Element | undefined;
+      const root = field?.getRootNode() as Document | ShadowRoot | undefined;
+      // The field keeps the focus while the person uses another window.
+      if (event.type === "blur" && root?.activeElement === field) return;
+      field?.dispatchEvent(
+        new Event("compositionend", { bubbles: true, composed: true }),
+      );
+    };
+    root.addEventListener("change", this.#leaveComposition, true);
+    root.addEventListener("blur", this.#leaveComposition, true);
     root.addEventListener("compositionstart", this.#startComposition, true);
     root.addEventListener("compositionend", this.#endComposition, true);
     root.addEventListener("compositionend", this.#afterComposition);
@@ -581,6 +597,8 @@ export class Renderer {
       true,
     );
     this.#root.removeEventListener("compositionend", this.#afterComposition);
+    this.#root.removeEventListener("change", this.#leaveComposition, true);
+    this.#root.removeEventListener("blur", this.#leaveComposition, true);
     this.#templates.clear();
   }
 

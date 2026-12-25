@@ -140,7 +140,9 @@ dedicated worker.
   it is applied after the field has reported the composed text, so the value
   cannot replace that text first. Not every browser sends an event for the
   text that a composition leaves in an element with `onInput`, so the client
-  reports that text itself. The binding of a text field is required to do
+  reports that text itself. When a person leaves the field and no event has
+  ended the composition, the client ends it, so that this text and what they
+  type in the next field are sent. The binding of a text field is required to do
   three things, and where a kept component does not, the component is changed.
   It neither submits nor replaces text while an input-method composition is in
   progress. It shows a value that arrives from the core, a reset to the empty
