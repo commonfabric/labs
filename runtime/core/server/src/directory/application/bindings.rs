@@ -176,10 +176,14 @@ pub(super) fn portable(shape: &FactoredLabel) -> Option<Label> {
     })
 }
 
+/// The rows of a page's own inputs and those that they reference. A row that
+/// `admits` leaves out adds no references, because they can depend on a field that
+/// the viewer may not read.
 pub(super) fn local_rows(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     rows: &[ConfirmedRow],
+    mut admits: impl FnMut(&ConfirmedRow) -> bool,
 ) -> Vec<ConfirmedRow> {
     fn references(value: &Value, ids: &mut BTreeSet<[u8; 32]>) {
         match value {
@@ -208,17 +212,38 @@ pub(super) fn local_rows(
         }
         available.insert(row.row.id, row);
     }
-    let mut local = vec![];
+    let mut local: Vec<ConfirmedRow> = vec![];
+    let mut withheld = vec![];
+    // The rows that refer to each row.
+    let mut referrers = BTreeMap::<[u8; 32], Vec<[u8; 32]>>::new();
     while let Some(id) = pending.pop_first() {
-        if let Some(row) = available.remove(&id) {
-            for value in row.row.fields.values() {
-                references(value, &mut pending);
-            }
-            let mut row = row.clone();
-            row.row.visibility.clear();
-            local.push(row);
+        let Some(row) = available.remove(&id) else {
+            continue;
+        };
+        if !admits(row) {
+            withheld.push(id);
+            continue;
+        }
+        let mut targets = BTreeSet::new();
+        for value in row.row.fields.values() {
+            references(value, &mut targets);
+        }
+        for &target in &targets {
+            referrers.entry(target).or_default().push(id);
+        }
+        pending.extend(targets);
+        let mut row = row.clone();
+        row.row.visibility.clear();
+        local.push(row);
+    }
+    // The browser refuses a page with a reference to a row that it does not get.
+    let mut left_out = BTreeSet::new();
+    while let Some(id) = withheld.pop() {
+        if left_out.insert(id) {
+            withheld.extend(referrers.remove(&id).unwrap_or_default());
         }
     }
+    local.retain(|entry| !left_out.contains(&entry.row.id));
     local
 }
 
@@ -1511,6 +1536,23 @@ impl Subscription {
         {
             crate::exec_core::mounts::Places::deliver(Some(windows.places), &mut policy);
         }
+        let release = Release {
+            plan: verified,
+            session,
+            policy: &projection.policy,
+        };
+        let mut admission = if projection.local.is_empty() {
+            None
+        } else {
+            let (viewer, display) = release.policy.session(session, 0, labels).ok()?;
+            let class = |id| portable(super::cursor::resolved_class(&projection.classes, id)?);
+            Some(
+                release
+                    .admission([viewer.clearance(), &display], class)
+                    .ok()?,
+            )
+        };
+        let mut admits = |entry: &ConfirmedRow| admission.as_mut().is_some_and(|a| a.admits(entry));
         let rows = if !browser {
             // A row export checks direct editor copies against session
             // defaults and never receives durable singleton state.
@@ -1519,7 +1561,13 @@ impl Subscription {
             });
             vec![]
         } else if installed.branch.is_some() && !project {
-            projection.local
+            let rows = local_rows(plan, &policy, &projection.local, admits);
+            // A press that needs a row which the browser lacks waits for the server.
+            policy.inputs.retain(|_, field| {
+                plan.relations[&field.relation].scope == Scope::PerSession
+                    || rows.iter().any(|row| row.relation == field.relation)
+            });
+            rows
         } else {
             // The checked view already contains the selected fields. Shipping
             // entire singleton rows would require access to unrelated columns.
@@ -1537,6 +1585,7 @@ impl Subscription {
             for (slot, output) in &image {
                 for shown in &output.rows {
                     if let Some(entry) = candidates.remove(shown.id.as_bytes())
+                        && admits(&entry)
                         && !entry.row.fields.is_empty()
                         && entry.row.fields.values().all(|v| {
                             shown.fields.iter().any(|(&field, f)| {
@@ -2040,6 +2089,46 @@ mod tests {
             Some(&Value::Opaque(vec![])),
             Some(&target)
         ));
+    }
+
+    #[test]
+    fn a_row_is_left_out_with_every_row_that_leads_to_it() {
+        let (plan, lock) = compile_links(
+            r#"
+import {pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = {items: Default<{title: string}[], []>};
+export const Page = pattern((s: PatternState<State>) => ({count: s.items.length}));
+"#,
+        );
+        let relation = RelationId(lock.relations.active["entry#Page.items"]);
+        let field = FieldId(lock.fields[&relation.0].active["title"]);
+        let mut policy = BrowserPolicy::default();
+        policy
+            .inputs
+            .insert(InputId(1), FieldUse { relation, field });
+        // Row 4 refers to something that is no row, such as an instance. Rows 5
+        // and 6 refer to each other and to row 3, and rows 7 and 8 only to each
+        // other.
+        let targets: [&[u8]; 8] = [&[2], &[3], &[4], &[9], &[6], &[5, 3], &[8], &[7]];
+        let rows: Vec<_> = (1..)
+            .zip(targets)
+            .map(|(id, targets)| {
+                let targets = targets.iter().map(|&id| Some(Value::Ref([id; 32])));
+                ConfirmedRow {
+                    relation,
+                    row: commonfabric_core_store::image::Row {
+                        id: [id; 32],
+                        fields: [(field.0, Value::Array(targets.collect()))].into(),
+                        ..Default::default()
+                    },
+                }
+            })
+            .collect();
+        for (withheld, expected) in [(0, (1..=8).collect()), (3, vec![4, 7, 8])] {
+            let local = local_rows(&plan, &policy, &rows, |entry| entry.row.id[0] != withheld);
+            let ids: Vec<_> = local.iter().map(|entry| entry.row.id[0]).collect();
+            assert_eq!(ids, expected);
+        }
     }
 
     #[test]
