@@ -360,11 +360,14 @@ fn a_press_does_only_the_accepted_work_for_each_item() {
         [10, 100],
         |n| count(log, ROWS, &presses, n, 0),
     );
+    // The server computes open pages in groups and takes readers of the store for
+    // each group. The size of a group depends on the number of processors. Five
+    // pages are one group on four processors or more.
     measure(
         &mut found,
         &["hit"],
         ("an open page", "other person"),
-        [1, 10],
+        [1, 4],
         |n| count(log, ROWS, &["hit"], 10, n),
     );
 

@@ -215,14 +215,16 @@ shows whether a press does more work because the page lists more or because more
 people have it open. It starts the real server, opens a page on a socket, sends
 the same press at two sizes, and divides the difference between the counts by the
 number of added items. A press that does not depend on the size has a growth of 0.
-The counts are the same on a busy machine, so the comparison is exact.
+The counts are the same on a busy machine, so the comparison is exact. It needs at
+least four processors: with fewer, the server computes the pages of several people
+in more groups, which changes `writer_rows_read`.
 
 | Page | Presses | Grows with |
 | --- | --- | --- |
 | Lists cards and shows only their titles, which the page holds itself. Each card is an instance with rows of its own. | Adds 1 to a number of the page (`hit`), adds a plain row (`note`), makes a card (`add`) | The cards, 10 and 100 |
 | Lists the same cards and shows a number that each card holds | The three above, and one that adds 1 to the number of one card (`like`) | The cards, 10 and 100 |
 | Lists plain rows | Adds 1 to a number of the page (`hit`), adds a row (`add`) | The rows, 10 and 100 |
-| Lists ten plain rows | Adds 1 to a number of the page (`hit`) | The other people who have the page open, 1 and 10 |
+| Lists ten plain rows | Adds 1 to a number of the page (`hit`) | The other people who have the page open, 1 and 4 |
 
 The first page shows the work that a press does for cards which its handler does
 not read. The second adds the work of showing the page again. `hit` on the page of
