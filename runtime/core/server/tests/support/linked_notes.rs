@@ -2,7 +2,7 @@
 //! between them doubles with each note.
 
 use super::{
-    instance_bindings::{instance, invoke_when_free, items, pattern, text},
+    instance_bindings::{database, instance, invoke_when_free, items, pattern, text},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -131,6 +131,43 @@ async fn a_cycle_is_cut_for_the_path_that_it_is_on_and_for_no_other() {
     for shown in ["note 2 -+", "note 3 "] {
         assert_value(&rows, text(shown));
     }
+    server.stop().await;
+}
+
+/// A note that cannot be loaded is unavailable to each note that links to it.
+/// These notes, and a third one that both of them link to, keep their texts.
+#[tokio::test]
+async fn a_note_that_cannot_be_loaded_leaves_the_notes_that_link_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut notes = Notes::new(&server, NOTE, 4).await;
+    let damaged = NOTE.replace("gone", "lost");
+    let damaged = pattern(&mut notes.owner, notes.space, &damaged, 2).await;
+    let title = [("title", text("note 4 "))];
+    let damaged = instance(&mut notes.owner, notes.space, &damaged, 14, &title).await;
+    notes.apps.push(damaged);
+    for (from, to) in [(1, vec![3, 4]), (2, vec![3, 4]), (0, vec![1, 2, 3, 4])] {
+        notes.link(from, to).await;
+    }
+    let (rows, _) = notes.open(&server, 0).await;
+    for whole in ["note 1 ++", "note 2 ++", "note 3 ", "note 4 "] {
+        assert_value(&rows, text(whole));
+    }
+
+    server.stop().await;
+    let db = rusqlite::Connection::open(database(dir.path(), damaged.0)).unwrap();
+    let changed = db.execute(
+        "UPDATE plans SET has_files = 0 WHERE hash = (SELECT plan FROM instances WHERE id = ?)",
+        [damaged.1],
+    );
+    assert_eq!(changed.unwrap(), 1);
+    drop(db);
+    let server = Server::start(dir.path(), 99).await;
+    let (rows, _) = notes.open(&server, 0).await;
+    for shown in ["note 1 +-", "note 2 +-", "note 3 "] {
+        assert_value(&rows, text(shown));
+    }
+    assert!(!contains_value(&rows, text("note 4 ")));
     server.stop().await;
 }
 
