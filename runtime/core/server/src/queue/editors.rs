@@ -388,3 +388,124 @@ impl Running {
         streams.get(&key).is_some_and(|s| s.joined)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_ir::plan::{LineageId, RelationId};
+    use commonfabric_core_store::events::PrincipalId;
+    use std::sync::Mutex;
+
+    /// A tab that keeps what it receives.
+    struct Tab(ActingSession, Mutex<Vec<Update>>);
+
+    impl Recipient for Tab {
+        type Key = SessionId;
+        fn key(&self) -> SessionId {
+            self.0.id
+        }
+        fn actor(&self) -> ActingSession {
+            self.0
+        }
+        fn closed(&self) -> bool {
+            false
+        }
+        fn deliver_editor(&self, delivery: Delivery) {
+            self.1.lock().unwrap().push(delivery.update);
+        }
+    }
+
+    #[test]
+    fn a_caret_concerns_only_the_editors_of_its_text() {
+        let editor = Editor {
+            sub_id: 1,
+            view: 0,
+            hole: 0,
+        };
+        // Two tabs show the first text, and one shows the second.
+        let tabs = [1, 2, 3].map(|n| {
+            Arc::new(Tab(
+                ActingSession {
+                    id: SessionId(n),
+                    principal: PrincipalId([n as u8; 32]),
+                },
+                Default::default(),
+            ))
+        });
+        let mut relay = Relay::default();
+        let mut act = |tab: usize, action, denied: Option<usize>| {
+            let mut read = vec![];
+            let key = (tabs[tab].key(), editor);
+            relay.request(&tabs[tab], Control { editor, action });
+            relay.refresh_with(Some(key), |session, _, _| {
+                let n = tabs.iter().position(|t| t.key() == session.key()).unwrap();
+                read.push(n);
+                (Some(n) != denied).then(|| crate::exec_core::Stream {
+                    field: Field {
+                        relation: RelationKey {
+                            lineage: LineageId([0; 32]),
+                            relation: RelationId(1),
+                        },
+                        row: [n as u8 / 2; 32],
+                        field: 0,
+                    },
+                    version: 0,
+                    len: 9,
+                    updates: vec![],
+                })
+            });
+            let sent = tabs
+                .iter()
+                .map(|tab| std::mem::take(&mut *tab.1.lock().unwrap()))
+                .collect::<Vec<_>>();
+            (read, sent)
+        };
+        let caret = |at| Selection {
+            version: 0,
+            from: at,
+            to: at,
+            name: vec![],
+        };
+        let shown = |carets: &[(usize, u32)]| {
+            let records = carets
+                .iter()
+                .map(|&(tab, at)| Record {
+                    session: tabs[tab].0.id.0,
+                    principal: tabs[tab].0.principal.0,
+                    selection: caret(at),
+                })
+                .collect();
+            Update::Presence {
+                admitted: true,
+                records,
+            }
+        };
+        for tab in 0..3 {
+            act(tab, Action::Join, None);
+        }
+        let (read, sent) = act(0, Action::Publish(caret(1)), None);
+        assert_eq!(read, [0, 1]);
+        assert_eq!(sent, [vec![shown(&[])], vec![shown(&[(0, 1)])], vec![]]);
+        // A caret that stays where it was changes nothing for the others.
+        let (read, sent) = act(0, Action::Publish(caret(1)), None);
+        assert_eq!(read, [0]);
+        assert_eq!(sent, [vec![], vec![], vec![]]);
+        let (_, sent) = act(1, Action::Publish(caret(2)), None);
+        assert_eq!(
+            sent,
+            [vec![shown(&[(1, 2)])], vec![shown(&[(0, 1)])], vec![]]
+        );
+        // A reader who lost the text is left out before the others hear of a
+        // caret.
+        let (read, sent) = act(0, Action::Publish(caret(3)), Some(1));
+        assert_eq!(read, [0, 1]);
+        let refused = Update::Presence {
+            admitted: false,
+            records: vec![],
+        };
+        assert_eq!(sent, [vec![shown(&[])], vec![refused], vec![]]);
+        let (read, sent) = act(2, Action::Publish(caret(4)), None);
+        assert_eq!(read, [2]);
+        assert_eq!(sent, [vec![], vec![], vec![shown(&[])]]);
+    }
+}

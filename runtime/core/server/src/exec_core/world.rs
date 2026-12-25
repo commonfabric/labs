@@ -592,6 +592,8 @@ impl ProjectionScan<'_> {
 thread_local! {
     /// How often this thread loaded the rows of a page.
     pub(super) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many rows this thread decoded for readers of a space.
+    pub(crate) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn loaded_relations(plan: &ExecutablePlan, root: &image::Root) -> BTreeSet<RelationId> {
@@ -1400,6 +1402,8 @@ impl Projection {
         mut changed: Vec<ConfirmedRow>,
         incremental: bool,
     ) -> HostResult<()> {
+        #[cfg(test)]
+        DECODED.set(DECODED.get() + changed.len());
         if let Some(only) = self.only {
             for ConfirmedRow { relation, row } in &mut changed {
                 let kept = |field: &u32| only == (*relation, FieldId(*field));

@@ -85,6 +85,8 @@ pub(crate) use text::PublishedText;
 pub(crate) use text::tests::{assert_matches_scan, search_plan};
 mod world;
 use commonfabric_core_exec::client::views;
+#[cfg(test)]
+pub(crate) use world::DECODED;
 pub use world::Worlds;
 
 use crate::{
