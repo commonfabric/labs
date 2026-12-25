@@ -2313,8 +2313,9 @@ pub(crate) fn input_columns(
 }
 
 /// Labels each required field without a value that has its value `elsewhere`,
-/// and removes the label of the others. The store takes a row without a
-/// required value only if it has a label for it (STORE-23).
+/// as with a wish or a value for each person, and removes the label of the
+/// others. The store takes a row without a required value only if it has a label
+/// for it (STORE-23).
 pub(crate) fn label_absent(
     def: &RelationDef,
     row: &mut commonfabric_core_store::binding::Row,

@@ -447,9 +447,9 @@ async fn a_name_does_not_tell_which_branch_ran() {
     app.shutdown().await;
 }
 
-/// A tab can put the name of any row into an event, and into the values that it
-/// brings to a new connection. The answer is the same for a row that its person
-/// may not know of and for one that is not there.
+/// A tab can put the name of any row into an event. The answer is the same for a
+/// row that its person may not know of and for one that is not there. A new
+/// connection takes no name of a row from the tab (CLIENT-7).
 #[tokio::test]
 async fn an_answer_does_not_tell_whether_a_named_row_exists() {
     let source = r#"
@@ -478,6 +478,7 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     let compiled = compile(source);
     let name = format!("{}.rows", compiled.root);
     let list = compiled.updated_lock.relations.active[&name].to_le_bytes();
+    let hash = compiled.plan_hash;
     let mut app = Harness::install(compiled, &[1, 2]).await;
     let hidden = created(&app.fire(0, click("Add")).await.outcome);
     let own = created(&app.fire(1, click("Add")).await.outcome);
@@ -510,17 +511,20 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
         [never, other],
     ];
     let mut answers = vec![];
+    let mut sent = vec![];
     // The first press changes the report, so its answer has another size.
     for rows in std::iter::once([never, [0x77; 32]]).chain(absent) {
         let mut press = app.submit(1, click("Report"));
         let values = &mut press.event.as_mut().unwrap().session_values;
         *values = naming(std::mem::take(values), rows);
+        sent.push(values.clone());
         let done = app.settle(press).await;
         let committed = matches!(done.outcome, Some(Outcome::Committed { .. }));
         let answer = told(&ServerMessage::Frame(done.answer.unwrap()), rows);
         answers.push((committed, answer, app.view(0).one("p").text.clone()));
     }
     answers.remove(0);
+    sent.remove(0);
     assert!(!answers[0].1.1.contains(&0), "{answers:?}");
     assert!(
         answers.iter().all(|answer| *answer == answers[0]),
@@ -528,13 +532,12 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     );
     assert_eq!(app.view(0).one("p").text, "none");
 
-    let values = app.resumed_values(1).unwrap();
     let mut pages = vec![];
-    for rows in absent {
-        let values = Some(naming(values.clone(), rows));
-        pages.push(told(&app.reconnect_with(1, vec![], values).await, rows));
+    for (values, rows) in sent.into_iter().zip(absent) {
+        let page = app.reconnect_with(1, vec![hash], Some(values)).await;
+        pages.push(told(&page, rows));
     }
-    assert!(!pages[0].1.contains(&0), "{pages:?}");
+    assert_eq!(pages[0].1, [0, 0], "{pages:?}");
     assert!(pages.iter().all(|page| *page == pages[0]), "{pages:?}");
 
     // The page still has the row that it chose, and says so with its own values.
