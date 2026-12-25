@@ -123,6 +123,9 @@ the wire protocol, that client may not be able to talk to the previous server.
 The report then names the parts that the previous server did not write, and the
 exit code is 2.
 
+No command of `cf` records a grant to send to a web service. The check writes
+that grant into the store of its own space while the server is stopped.
+
 ## Changing the content
 
 The previous compiler compiles the check's own patterns in
