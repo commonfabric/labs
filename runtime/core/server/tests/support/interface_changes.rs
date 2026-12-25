@@ -2,7 +2,7 @@
 //! or that are bound to it.
 
 use super::{
-    instance_bindings::{instance, pattern, upgrade},
+    instance_bindings::{database, instance, pattern, upgrade},
     part_lookups::{Tab, call, times},
     *,
 };
@@ -54,7 +54,7 @@ fn with_notes() -> String {
 }
 
 struct Room {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     server: Server,
     owner: Socket,
     space: Space,
@@ -80,7 +80,7 @@ impl Room {
         let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
         let lock = pattern(&mut owner, space, PAGE, 1).await;
         let mut room = Self {
-            _dir: dir,
+            dir,
             server,
             owner,
             space,
@@ -233,5 +233,66 @@ async fn an_optional_field_of_another_type_is_not_absent() {
             let notes = room.lock.views.active["entry#Page.notes"];
             assert_hidden(&mut room.owner, room.app, notes).await;
         }
+    }
+}
+
+/// The page stores the rows that its cards give, so it asks for references to them.
+/// A card gives such references only for a whole list that is the page's own.
+#[tokio::test]
+async fn a_card_can_give_a_list_that_its_page_cannot_read() {
+    const LINES: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
+interface Line {text:string;rank:number}
+interface Shown {texts:Line[];[UI]:JSX.Element}
+type Lines = {lines:Line[]};
+type State = {lines:Default<Line[],[]>;cards:Default<{card:InstanceRef<Shown>}[],[]>};
+const note = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text,rank:0});});
+const Card = pattern((s:PatternState<Lines>)=>({
+    note:note(s), texts:TEXTS, all:s.lines.map(l=>({text:l.text})), [UI]:<b>card of {s.lines.length}</b>
+}));
+const fill = handler<{text:string},State>(({text},s)=>{s.lines.push({text,rank:1});});
+const make = handler<{text:string},State>(({text},s)=>{
+    const card:InstanceRef<Shown> = Card({lines:GIVEN});
+    s.cards.push({card});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    fill:fill(s), make:make(s), mine:s.lines.map(l=>({text:l.text})),
+    texts:s.cards.map(c=>({texts:c.card.texts.map(l=>({text:l.text}))})),
+    [UI]:<ul>{s.lines.map(l=><i>{l.text}</i>)}{s.cards.map(c=><li>{c.card}</li>)}</ul>
+}));
+"#;
+    let top = "s.lines.toSorted((a,b)=>b.rank-a.rank).slice(0,3)";
+    for (given, texts) in [
+        ("[{text,rank:2}]", "s.lines"),
+        ("s.lines", top),
+        ("[{text,rank:2}]", top),
+    ] {
+        let source = LINES.replace("GIVEN", given).replace("TEXTS", texts);
+        let mut room = Room::new(PEER).await;
+        room.lock = pattern(&mut room.owner, room.space, &source, 90).await;
+        room.app = instance(&mut room.owner, room.space, &room.lock, 91, &[]).await;
+        for (verb, text) in [("fill", "first"), ("make", "own")] {
+            room.call(verb, "text", Argument::Text(text.into())).await;
+        }
+        assert_eq!(room.read("mine", ["first"]).await, [1], "{given} {texts}");
+        assert_eq!(room.page(["first", "card of "]).await, [1, 1]);
+        let view = room.lock.views.active["entry#Page.texts"];
+        assert_hidden(&mut room.owner, room.app, view).await;
+
+        // The card works too, by itself.
+        let path = database(room.dir.path(), room.app.0);
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let db = rusqlite::Connection::open_with_flags(path, flags).unwrap();
+        let card = "SELECT id FROM linked_instances";
+        let card = (
+            room.app.0,
+            db.query_row(card, [], |row| row.get(0)).unwrap(),
+        );
+        let n = room.next();
+        let text = vec![("text", Argument::Text("noted".into()))];
+        call(&mut room.owner, card, "note", n, text).await;
+        let all = room.lock.views.active["entry#Card.all"];
+        let all = rows(&mut room.owner, card, all, None).await;
+        assert_eq!(times(&all, "noted"), 1, "{given} {texts}");
     }
 }

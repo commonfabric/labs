@@ -463,6 +463,7 @@ impl Frame {
                 .iter()
                 .find(|(_, out)| out.name.accepts(&required.name));
             let value = if !fits {
+                diagnostics::ungiven(reader.hash(), provider.hash(), field);
                 Err(Unreadable::Refused(audience.clone()))
             } else if let Some((view, output)) = output {
                 let column = output

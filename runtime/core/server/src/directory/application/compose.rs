@@ -2466,6 +2466,10 @@ impl Live {
                     fields
                         .filter(|(_, required)| !d.plan.gives_field(required, &pd.plan))
                         .map(|(&export, _)| export)
+                        .inspect(|&export| {
+                            use crate::exec_core::diagnostics::ungiven;
+                            ungiven(d.plan.hash(), target.hash, export)
+                        })
                         .collect::<std::collections::BTreeSet<_>>()
                 });
                 for (&export, required) in &contract.outputs {

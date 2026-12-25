@@ -1,6 +1,6 @@
 //! Reports execution sites without formatting application data or host errors.
 
-use super::{InputId, PlanHash, SubscribeMessage, ViewId};
+use super::{ExportFieldId, InputId, PlanHash, SubscribeMessage, ViewId};
 use commonfabric_core_exec::Refusal;
 use std::{error::Error, fmt};
 
@@ -116,6 +116,20 @@ pub(super) fn misfit(plan: PlanHash, input: InputId) {
     eprintln!("{}", misfit_line(plan, input));
 }
 
+/// Reports a field that an instance does not give as its reader asks for it. The
+/// reader's page shows only a gap.
+pub(crate) fn ungiven(reader: PlanHash, provider: PlanHash, field: ExportFieldId) {
+    eprintln!("{}", ungiven_line(reader, provider, field));
+}
+
+fn ungiven_line(reader: PlanHash, provider: PlanHash, field: ExportFieldId) -> String {
+    let [reader, provider] = [reader, provider].map(|plan| crate::auth::hex(&plan.0[..6]));
+    format!(
+        "Export unavailable plan={provider} reader={reader} export={} reason=shape",
+        field.0
+    )
+}
+
 fn misfit_line(plan: PlanHash, input: InputId) -> String {
     let hash = crate::auth::hex(&plan.0[..6]);
     format!(
@@ -147,6 +161,10 @@ mod tests {
         assert_eq!(
             misfit_line(PlanHash([0xab; 32]), InputId(3)),
             "Wish unavailable plan=abababababab input=3 reason=shape"
+        );
+        assert_eq!(
+            ungiven_line(PlanHash([0xab; 32]), PlanHash([0xcd; 32]), ExportFieldId(4)),
+            "Export unavailable plan=cdcdcdcdcdcd reader=abababababab export=4 reason=shape"
         );
         let private = std::io::Error::other("private row value");
         assert_eq!(
