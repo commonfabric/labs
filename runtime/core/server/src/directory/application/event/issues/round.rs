@@ -7,16 +7,19 @@ use std::time::Duration;
 /// How long a round for which nobody waits sends events at least.
 const LEAST: Duration = Duration::from_millis(50);
 
-/// How much longer than its trigger queries such a round sends events. A round
-/// evaluates each query twice, so a shorter one would mostly run queries.
+/// How much longer than everything else that it does such a round sends events.
+/// It evaluates each trigger query at least twice, so a shorter one would mostly
+/// run queries.
 const SHARE: u32 = 4;
+
+/// How long such a round sends events at most.
+const MOST: Duration = Duration::from_millis(500);
 
 /// One turn of a space in which its rules send events.
 pub(super) struct Round {
     began: Instant,
-    /// How long it sends events, where the queries do not decide it.
+    /// How long it sends events, where its other work does not decide it.
     limit: Option<Duration>,
-    queries: Duration,
     sending: Duration,
     /// The rules that have sent an event, each with its instance.
     served: BTreeSet<([u8; 32], RuleId)>,
@@ -33,18 +36,9 @@ impl Round {
         Self {
             began: Instant::now(),
             limit,
-            queries: Duration::ZERO,
             sending: Duration::ZERO,
             served: BTreeSet::new(),
         }
-    }
-
-    /// Runs a trigger query.
-    pub(super) fn query<T>(&mut self, run: impl FnOnce() -> T) -> T {
-        let began = Instant::now();
-        let result = run();
-        self.queries += began.elapsed();
-        result
     }
 
     /// Records that `rule` has sent an event, which it began at `began`.
@@ -55,10 +49,14 @@ impl Round {
 
     /// Whether the round has sent events for long enough.
     pub(super) fn is_over(&self) -> bool {
-        let limit = self
-            .limit
-            .unwrap_or_else(|| LEAST.max(self.queries * SHARE));
-        !self.served.is_empty() && self.sending >= limit
+        if self.served.is_empty() {
+            return false;
+        }
+        let limit = self.limit.unwrap_or_else(|| {
+            let other = self.began.elapsed().saturating_sub(self.sending);
+            (other * SHARE).clamp(LEAST, MOST)
+        });
+        self.sending >= limit
     }
 
     /// Whether `rule` leaves its other events to the next round. Every rule can

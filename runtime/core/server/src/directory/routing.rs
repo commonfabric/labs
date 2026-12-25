@@ -1204,7 +1204,8 @@ impl RuleCause {
     }
 }
 
-/// What caused the events that wait for their rule's allowance.
+/// What caused the events that wait for their rule's allowance or for the next
+/// round (VIEW-112).
 #[derive(Clone, Copy)]
 pub(super) enum HeldBy {
     /// The commit whose scan has this ingress. The scan is stored.
@@ -1302,6 +1303,17 @@ impl Waves {
 }
 
 type Ranks = Vec<BTreeMap<SpaceId, BTreeSet<SpaceId>>>;
+
+/// Which part of the wave for a change runs again.
+#[derive(Clone, Copy, PartialEq)]
+enum Resumed {
+    All,
+    /// The rules that no wave runs at the moment.
+    Stalled,
+    /// The next round of the rules that left events (VIEW-112). The other
+    /// readers of the change have seen it.
+    Held,
+}
 
 pub(super) struct EnginePublication {
     directory: Arc<Shared>,
@@ -3077,7 +3089,7 @@ impl Shared {
             }
         }
         for (cut, peer) in cuts {
-            self.resume(cut, peer, true)?;
+            self.resume(cut, peer, Resumed::Stalled)?;
         }
         Ok(())
     }
@@ -3087,23 +3099,27 @@ impl Shared {
         cut: RuleCut,
         peer: Option<Arc<Peer>>,
     ) -> HostResult<()> {
-        self.resume(cut, peer, false)
+        self.resume(cut, peer, Resumed::All)
     }
 
     fn resume(
         self: &Arc<Self>,
         cut: RuleCut,
         peer: Option<Arc<Peer>>,
-        stalled: bool,
+        resumed: Resumed,
     ) -> HostResult<()> {
         let (mut ranks, mut targets) = self.delivery_graph(cut.source, true)?;
         let mut waves = self.waves.lock().unwrap();
         let mut pending = self.catalog.pending_rules(Some(cut))?;
-        if stalled {
+        if resumed == Resumed::Stalled {
             pending.retain(|item| !waves.owned.contains(&item.id));
         }
         if pending.is_empty() {
             return Ok(());
+        }
+        if resumed == Resumed::Held {
+            let consumers = pending.iter().map(|item| item.consumer).collect();
+            super::wave::WaveCoordinator::keep_related(&mut ranks, &consumers);
         }
         // A live subscription can disappear before its durable cause is drained.
         for item in &pending {
@@ -3511,7 +3527,7 @@ impl Shared {
                 tokio::select! {
                     _ = directory.stop.cancelled() => (),
                     _ = directory.next_round(delay) => {
-                        if let Err(e) = directory.resume_cut(cut, peer) {
+                        if let Err(e) = directory.resume(cut, peer, Resumed::Held) {
                             crate::auth::log_error("Cannot resume deferred rule", e);
                         }
                     }
@@ -3993,7 +4009,7 @@ impl Shared {
         Ok(held)
     }
 
-    /// Sends the events of a read when their allowance renews. A session has
+    /// Sends the events of a read that were held, at `at`. A session has
     /// one timer for a view, which goes on until nothing is held.
     fn schedule_read(
         self: &Arc<Self>,
@@ -4008,7 +4024,7 @@ impl Shared {
         }
     }
 
-    /// Sends the events over their allowance at `at`, when it renews.
+    /// Sends the events that were held, at `at`.
     pub(super) fn schedule_issue(
         self: &Arc<Self>,
         id: SpaceId,
@@ -17565,6 +17581,97 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// T-VIEW-31: a second person makes a change while the events of the first
+    /// one's are sent in rounds. The last of these events makes an agent's run
+    /// due, which works for the second person. Nothing is refused for the first.
+    #[tokio::test]
+    async fn the_last_events_of_a_change_can_make_an_agent_work_for_a_later_one() -> HostResult<()>
+    {
+        use super::super::catalog::PendingRule;
+        use commonfabric_core_store::{members::Subject, schema::Value};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {agent,pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; told:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const tell=handler<{text:string},State>(({text},s)=>{s.told.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=tell(s);
+ return {add:add(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending})),
+ summary:agent<string>(s.told.length===3?{prompt:"Sum up",key:"told"}:undefined).pending};
+});"#;
+        let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.submit(shared, &mut turn, 1, &first, "add")?;
+        space.edit(shared, &mut turn, |store| {
+            let person = Subject::Principal(second.session.principal);
+            Ok(store.set_member(person, Some(Role::Writer))?)
+        })?;
+        space.copies(shared, &mut turn, space.relation("text"), 0..2, true)?;
+        *shared.rounds.lock().unwrap() = Some(Arc::new(TestRounds {
+            limit: std::time::Duration::ZERO,
+            due: Default::default(),
+            permits: tokio::sync::Semaphore::new(0),
+        }));
+        let file = super::super::sharded_path(&dir.path().join("data"), space.id);
+        let database = rusqlite::Connection::open(file.join("space.sqlite"))?;
+        let personal = commonfabric_core_exec::firing::personal;
+        let mut rules = space.plan.rules.iter();
+        let (agent, _) = rules.find(|(_, rule)| personal(&rule.principal)).unwrap();
+        let person = Value::Bytes(second.session.principal.0.to_vec());
+        for (id, peer, current, sent, runs, waits) in [
+            (7, &first, true, 2, 0, true),
+            (8, &second, true, 2, 0, true),
+            (7, &first, false, 3, 0, false),
+            (8, &second, true, 3, 1, false),
+        ] {
+            let cause = PendingRule {
+                id,
+                consumer: space.id,
+                cut: RuleCut {
+                    source: [9; 32],
+                    generation: 0,
+                    position: id as u64,
+                },
+                writer: RuleWriter::new(peer.session.principal, Some(peer)),
+            };
+            let mut waited = None;
+            turn.slot.update(|live| {
+                let held = BTreeSet::new();
+                let live =
+                    live.fire_space_issues(&cause, Some(peer), current, &held, &shared.policy)?;
+                waited = Some(live.1.is_some());
+                Ok(live.0)
+            })?;
+            assert_eq!(waited, Some(waits), "{id} {sent}");
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let told = store.read(|s| s.scan_relation(space.relation("note")))?;
+            assert_eq!(told.len(), sent, "{id}");
+            let asked = store.read(|s| s.scan_relation(space.key(agent.0)))?;
+            assert_eq!(asked.len(), runs, "{id} {sent}");
+            assert!(asked.iter().all(|row| row.fields[&7] == person));
+        }
+        // The refusal of a rule as a whole names no handler of the plan.
+        let refusals: usize = database.query_row(
+            "SELECT count(*) FROM events WHERE substr(target,33)=? AND retry_key NOT NULL",
+            [(u32::MAX - 4).to_le_bytes()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(refusals, 0);
+        Ok(())
+    }
+
     /// A session causes an event over the allowance. It ends, and its person
     /// leaves the space. The retry sends the event as the creator. Another space
     /// learns who caused the change: the session, if it acts for its person, and
@@ -18707,7 +18814,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         live.application.issue_time = None;
         let mut retained = vec![];
         for (&ingress, &at) in &live.application.issue_deadlines {
-            assert_eq!(at, (start / 1000 + 1) * 1000);
+            // The allowance renews then. The round before it can take longer.
+            assert!(at >= (start / 1000 + 1) * 1000);
             let scan = super::super::restore::deferred_scan(&path, ingress)?.unwrap();
             assert_eq!(scan.targets.len(), 1);
             retained.push((scan.writer.actor, scan.targets.into_iter().next().unwrap()));

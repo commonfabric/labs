@@ -155,6 +155,10 @@ fn runs(plan: &ExecutablePlan, personal: bool, scoped: impl Fn(Scope) -> bool) -
 const ISSUE_SCAN: u32 = u32::MAX - 4;
 const RESTRICTED_SCAN: u32 = u32::MAX - 3;
 
+/// How long the last change of another space waits before it looks again whether
+/// the events of earlier changes have been sent, in milliseconds.
+const OLDER_ISSUES: u64 = 1_000;
+
 impl Live {
     pub(super) fn stage_issues(
         &mut self,
@@ -435,7 +439,10 @@ impl Live {
                 p.access(&self).is_some_and(Role::can_write) && p.verified.live(now()).is_ok()
             });
         let mut retry = None;
-        let mut unrun = !current;
+        let served = self.application.served_causes.contains(&cause.id);
+        let mut unrun = !current && !served;
+        // Whether a rule here can send events that run as this person.
+        let mut asked = false;
         let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
         let mut round = Round::new(&self.application, false);
@@ -455,7 +462,7 @@ impl Live {
                 |plan: &ExecutablePlan| runs(plan, true, |scope| scope == Scope::PerSpace);
             let mut fires = |plan: &ExecutablePlan| {
                 let personal = personal(plan);
-                unrun |= personal && !admitted;
+                unrun |= personal && !admitted && !served;
                 personal && person.is_some() || runs(plan, false, |_| true)
             };
             let installed = match installed {
@@ -473,6 +480,7 @@ impl Live {
             if !fires(&installed.plan) {
                 continue;
             }
+            asked |= person.is_some() && personal(&installed.plan);
             // A later change refuses the events that still wait to run as a
             // person, so these do not wait for another round (VIEW-95).
             if round.is_over() && (person.is_none() || !personal(&installed.plan)) {
@@ -481,6 +489,7 @@ impl Live {
                 continue;
             }
             let target = *id.as_bytes();
+            let occupied = busy.len();
             let changed;
             let deferred;
             (self, changed, deferred) = self.evaluate_issues(
@@ -500,9 +509,25 @@ impl Live {
                 settings,
             )?;
             retry = retry.into_iter().chain(deferred).min();
+            if busy.len() > occupied {
+                // It runs before the others can end the round in which the
+                // space that it needs is reserved.
+                self.application.next_instance.get_or_insert(id);
+            }
             if changed {
                 self.publish_response(target)?;
             }
+        }
+        // An event that an earlier change caused can make another one due that
+        // runs as a person. It can only run as this one (VIEW-95).
+        if asked {
+            let older = self.core.store().older_issues(cause.id)?;
+            if older.iter().any(|instance| !waiting.contains(instance)) {
+                retry = retry.into_iter().chain([now() + OLDER_ISSUES]).min();
+            }
+        }
+        if admitted && busy.is_empty() && waiting.is_empty() {
+            self.application.served_causes.insert(cause.id);
         }
         if let Some(at) = retry {
             return Ok((self, Some(RuleRetry::At(at)), busy));
@@ -510,6 +535,7 @@ impl Live {
         if !busy.is_empty() {
             return Ok((self, None, busy));
         }
+        self.application.served_causes.remove(&cause.id);
         if !self.core.store().queued_issues(cause.id)?.is_empty() {
             let holder = Holder::Cause(cause.id);
             restore::release_creator_issues(self.core.store().path(), holder)?;
@@ -848,21 +874,19 @@ impl Live {
                 });
                 let time = now() / 1000;
                 let before = self.application.busy_sources.take();
-                let rows = round.query(|| {
-                    binding::Reader::with_snapshot(&self.reader, time, || {
-                        let place = (instance, installed);
-                        let evaluate =
-                            |whole| self.rule_events(&verified, peer, actor, place, id, whole);
-                        let rows = evaluate(false);
-                        if crate::exec_core::cursor::check_loads() {
-                            let [some, all] = [&rows, &evaluate(true)].map(|rows| {
-                                let (projected, sent) = rows.as_ref()?;
-                                Some(comparable(plan, id, sent, &projected.labels))
-                            });
-                            assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
-                        }
-                        rows
-                    })
+                let rows = binding::Reader::with_snapshot(&self.reader, time, || {
+                    let place = (instance, installed);
+                    let evaluate =
+                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                    let rows = evaluate(false);
+                    if crate::exec_core::cursor::check_loads() {
+                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
+                            let (projected, sent) = rows.as_ref()?;
+                            Some(comparable(plan, id, sent, &projected.labels))
+                        });
+                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                    }
+                    rows
                 })?;
                 let busy = self.application.busy_sources.replace(before);
                 if let Some(remote) = &mut remote
@@ -1064,7 +1088,7 @@ impl Live {
                     }
                     // A refused commit leaves no marker. A second pass records
                     // the refusal, so the call reads as an error (LANG-136).
-                    let began = Instant::now();
+                    let start = Instant::now();
                     let mut refused = None;
                     let user = did(&actor.0);
                     loop {
@@ -1266,7 +1290,7 @@ impl Live {
                         let reason = report.outcomes.iter().find_map(|(_, o)| refusal(o));
                         refused = Some((reason.unwrap_or(ReasonClass::Policy), observed));
                     }
-                    round.sent(place, began);
+                    round.sent(place, start);
                 }
             }
             if !passes.advance() {

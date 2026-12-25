@@ -1693,10 +1693,6 @@ Write the callback so that this does not stop the other rows:
 - **Compute texts inside the callback.** In a list that the pattern returns, as
   `waiting` above, a constant that is computed before the `map` and used in the
   callback joins all rows too. A list on the page does not have this limit.
-- **Let a condition last as long as the calls need.** One change can make the
-  calls of many orders due. The server sends them in groups, so that people can
-  use the space in between. An order whose event is `undefined` again when its
-  turn comes sends nothing.
 - **Keep the work for one row small in a long list.** Each of up to eight
   orders may do as much work as a call without a list. The orders of a longer
   list divide the work of eight equally. With 1,000 orders, each can put
@@ -1704,6 +1700,11 @@ Write the callback so that this does not stop the other rows:
   250. Orders that not every reader of the list may see are done last, with the
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
+
+One change can make the calls of many orders due. The server sends them in
+groups, so that people can use the space in between. An order whose event is
+`undefined` again when its turn comes sends nothing, so let the condition last as
+long as the calls need.
 
 ## Name requests, searches and pattern references
 

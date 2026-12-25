@@ -100,6 +100,9 @@ pub(super) struct Worker {
     /// The instance whose rules the next round starts with, because the last one
     /// ended before it.
     next_instance: Option<commonfabric_core_ir::identity::Id>,
+    /// The queued changes of other spaces for which the rules that run as a
+    /// person have run. The rest of their events is sent in later rounds.
+    served_causes: std::collections::BTreeSet<i64>,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
     /// The plan and the cause that the operator was told of each failed rule.
@@ -429,6 +432,7 @@ impl Worker {
             #[cfg(test)]
             issue_step: 0,
             next_instance: None,
+            served_causes: Default::default(),
             changed: None,
 
             plans: Default::default(),

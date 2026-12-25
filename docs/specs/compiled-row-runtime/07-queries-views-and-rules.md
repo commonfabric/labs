@@ -829,15 +829,20 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   label class in a round, also where the round lasts longer than the interval.
   A round that a commit or a read asks for sends all of that. Nobody waits for a
   round that a change in another space causes, or that sends held events. Such a
-  round ends when its events have taken 50 milliseconds, or four times as long as
-  its trigger queries where that is longer. In each round every rule of an
+  round ends when its events have taken 50 milliseconds, or four times as long
+  as its other work, such as the trigger queries, where that is longer. It ends
+  after 500 milliseconds of events at the latest. In each round every rule of an
   instance can send one event, and the round begins with the instance that the
-  last one did not reach. After a change in another space, an event that runs as a
-  person does not wait for another round, because a later change would refuse it
-  (VIEW-95). After a round that left events, the next one starts after a pause of
-  at least the same length, in which all spaces of the round are free. If the
-  server stops between two rounds, it sends the rest after its start, and no
-  event twice.
+  last one did not reach. After a round that left events, the next one starts
+  after a pause of at least the same length, in which all spaces of the round
+  are free.
+  After a change in another space, an event that runs as a person does not wait
+  for another round, because a later change would refuse it (VIEW-95). An event
+  that an earlier change left can make one due that runs as a person. That one
+  runs as the person who made the last change.
+  If the server stops between two rounds, it sends the rest after its start, and
+  no event twice. The rest of the events that a read asked for is sent when the
+  person reads again.
 - **VIEW-95.** Where the trigger query of an issue (VIEW-90) is refused, or its
   rows cannot be loaded, the rule fires nothing.
   The operator's instrumentation receives the space, the plan, the rule, and
@@ -880,9 +885,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   page leaves out such a row (LABEL-40). Every other row sends its event all the
   same, in a first run, after a change of a single value, and in a retry.
   A row has the whole fuel of the rule's budget, and all rows together have the
-  fuel of eight, so that one evaluation takes less than the second after which
-  held events are tried again. The rows of a collection with more than eight
-  rows divide this equally. The common rows, whose existence everyone who may
+  fuel of eight, so that the time of one evaluation has a limit. The rows of a
+  collection with more than eight rows divide this equally. The common rows, whose existence everyone who may
   read the collection may know, divide it among themselves and are evaluated
   first. For any other row, the share counts the common rows and those with the
   same readers. So neither the number nor the cost of rows with fewer readers
