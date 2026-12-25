@@ -249,6 +249,7 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
         "visibility:hidden",
         "display:none",
         "width:30px;height:20px;overflow:hidden;white-space:nowrap",
+        "width:60px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis",
         "position:absolute;left:-900px",
       ]
     ) {
