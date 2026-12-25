@@ -1,7 +1,10 @@
 //! Accessible names and event arguments from the active template projection.
 
 use super::*;
-use commonfabric_core_exec::eval::{OutputRow, constant_datum};
+use commonfabric_core_exec::{
+    availability::Reason,
+    eval::{OutputRow, constant_datum},
+};
 
 /// Submit fields are addressed by name. A message belongs to one mounted input.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,6 +56,10 @@ struct PressEvent<'a> {
     /// keeps itself.
     kept: Option<(Toggle, bool)>,
 }
+
+/// What a page shows in the place of a list that could not be computed. The
+/// renderer in `runtime/client` uses the same words.
+const FAILED_LIST: &str = "This list is not available.";
 
 /// What a part of the view gives to the element around it.
 #[derive(Default)]
@@ -265,8 +272,9 @@ impl<'a> Tree<'a> {
     ) -> Result<Self> {
         let t = plan.views[&view].template.ok_or("missing template")?;
         let row = projection[&(plan.views[&view].query, 0)]
-            .rows
-            .first()
+            .iter()
+            .flat_map(|output| &output.rows)
+            .next()
             .ok_or("empty view")?;
         let mut tree = Self {
             plan,
@@ -335,6 +343,14 @@ impl<'a> Tree<'a> {
                     .projection
                     .get(&(query, slot))
                     .ok_or("missing list projection")?;
+                let output = match output {
+                    Ok(output) => output,
+                    // The page still waits for these (VIEW-79).
+                    Err(failure) if matches!(failure.reason, Reason::Pending | Reason::Syncing) => {
+                        return Ok(Shown::default());
+                    }
+                    Err(_) => return default_text(FAILED_LIST.into()),
+                };
                 let mut content = Shown::default();
                 for item_row in &output.rows {
                     content.push(self.visit(
@@ -708,16 +724,18 @@ impl Runner<'_> {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let hit = hit.ok_or_else(|| format!("control not found; received [{}]", visible()))?;
         let RenderedControl {
             tag,
             template,
             attributes,
+            role,
             events,
             row,
             name,
             presses,
             ..
-        } = hit.ok_or_else(|| format!("control not found; received [{}]", visible()))?;
+        } = hit;
         if matches!(action, Activation::Lacks) || found.next().is_some() {
             return Err(format!(
                 "unexpected or ambiguous control; received [{}]",
@@ -725,7 +743,8 @@ impl Runner<'_> {
             ));
         }
         if let Some(contract) = review {
-            let root = &projection[&(plan.views[&view].query, 0)].rows[0];
+            let output = projection[&(plan.views[&view].query, 0)].as_ref();
+            let root = &output.map_err(|_| "missing view")?.rows[0];
             let declared = events.get(&Text::from("click")).and_then(|event| {
                 let EventBindingTarget::Reviewed { node, .. } = event.target else {
                     return None;
@@ -817,6 +836,17 @@ impl Runner<'_> {
                 }
             }
             return Ok(outcome);
+        }
+        // A control whose value its viewer may not see takes no input (VIEW-83).
+        let entered = matches!(role.as_str(), "textbox" | "combobox") || tag == "cf-checkbox";
+        for property in ["value", "checked"] {
+            if entered
+                && attributes.contains_key(&Text::from(property))
+                && *tree.attribute(hit, property)?.1.value
+                    == Value::Reason(commonfabric_core_ir::plan::UnavailableReason::Refused)
+            {
+                return Ok(None);
+            }
         }
         let send = tag == "cf-message-input" && events.contains_key(&Text::from("cf-send"));
         let draft = if send {

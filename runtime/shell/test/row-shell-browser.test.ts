@@ -347,14 +347,14 @@ type Cut =
 /**
  * Ends the page's connections one after the other as `cuts` says, and passes
  * the later ones to the server. The lists that this returns get the time at
- * which each connection opened, its socket, and the target instance of each
- * action that the page sent on any of them.
+ * which each connection opened, its socket, and the identifier and the target
+ * instance of each action that the page sent on any of them.
  */
 async function cutConnections(page: Page, cuts: Iterable<Cut> = []) {
   const next = cuts[Symbol.iterator]();
   const opened: number[] = [];
   const sockets: WebSocketRoute[] = [];
-  const actions: string[] = [];
+  const actions: { id: string; instance: string }[] = [];
   await page.routeWebSocket(/\/ws$/, (socket) => {
     opened.push(performance.now());
     sockets.push(socket);
@@ -365,7 +365,12 @@ async function cutConnections(page: Page, cuts: Iterable<Cut> = []) {
       if (ended) return;
       if (typeof bytes !== "string" && bytes[5] === 41) {
         const event = decodeSigned(new Uint8Array(bytes));
-        if (event.kind === "event") actions.push(event.target.instance.toHex());
+        if (event.kind === "event") {
+          actions.push({
+            id: event.clientEventId.toHex(),
+            instance: event.target.instance.toHex(),
+          });
+        }
       }
       server.send(bytes);
     });
@@ -659,9 +664,16 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await item.waitFor();
         expect(await item.count()).toBe(1);
         expect(later.opened).toHaveLength(3);
+        // The letters go out again too if their answers had not arrived. Only
+        // the press is new, and nothing goes out twice.
         const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
-        expect(later.actions.filter((target) => target === instance))
-          .toHaveLength(1);
+        const sent = (actions: typeof later.actions) =>
+          actions.filter((action) => action.instance === instance)
+            .map((action) => action.id);
+        const ids = sent(later.actions);
+        expect(new Set(ids).size).toBe(ids.length);
+        expect(new Set(ids).difference(new Set(sent(earlier.actions))).size)
+          .toBe(1);
       },
     );
   });
@@ -981,6 +993,62 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await page.locator("cf-input input").inputValue()).toBe("");
         await page.reload();
         await item.waitFor();
+      },
+    );
+  });
+  it("shows its own message and navigation over a view that tries to cover them", async () => {
+    await exerciseInstance(
+      new URL("./covering-view.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByRole("button", { name: "grant…" }).press("Enter");
+        const message = page.locator("body > p");
+        await message.waitFor();
+        await message.scrollIntoViewIfNeeded();
+        for (const own of [message, page.locator("nav a").first()]) {
+          expect(
+            await own.evaluate((element) => {
+              const { x, y, width, height } = element.getBoundingClientRect();
+              const top = document.elementFromPoint(
+                x + width / 2,
+                y + height / 2,
+              );
+              return element.contains(top);
+            }),
+          ).toBe(true);
+        }
+      },
+    );
+  });
+
+  it("takes no input in a control whose text the person may not see, until they may", async () => {
+    await exerciseInstance(
+      new URL("./withheld-controls.fixture.tsx", import.meta.url),
+      async (page) => {
+        const note = page.getByText("Not shown to you");
+        await note.first().waitFor();
+        const names = [
+          "cf-input input",
+          "cf-textarea textarea",
+          "select",
+          "cf-checkbox",
+          "main > input",
+          "main > textarea",
+        ];
+        const fields = names.map((name) => page.locator(name).first());
+        for (const field of fields) {
+          await field.evaluate((element: HTMLElement) => element.focus());
+          await page.keyboard.type("p ");
+        }
+        await page.getByRole("button", { name: "Pear" }).click();
+        await page.locator('p:text-is("pear")').waitFor();
+        // Only the button wrote.
+        await page.locator('h2:text-is("1 writes")').waitFor();
+        expect(await note.count()).toBe(0);
+        for (const field of fields) expect(await field.isEnabled()).toBe(true);
+        expect(await fields[0].inputValue()).toBe("pear");
+        await fields[0].press("End");
+        await fields[0].pressSequentially("s");
+        await page.locator('p:text-is("pears")').waitFor();
       },
     );
   });

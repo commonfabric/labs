@@ -1681,18 +1681,11 @@ async fn a_delegate_fetches_only_from_the_spaces_that_its_session_covers() -> Ho
     let fetched = host.fetch(&inside, &seen, &[]).await?;
     assert!(matches!(fetched, Fetched::File { .. }), "{fetched:?}");
 
-    // One that covers only the album's space sees the album without the file.
+    // One that covers only the album's space cannot open a view of the file.
     host.place = album;
     let mut outside = host.open_session(AuthorityCase::Within(host.home));
-    let hash = commonfabric_core_ir::bundle::content_hash(b"picture");
-    for (client, seen) in [(&mut owner, true), (&mut outside, false)] {
-        let shown = host.answer(client, "picture").await?;
-        let ServerMessage::First(first) = shown else {
-            panic!("{shown:?}")
-        };
-        let mut parts = first.rows.windows(hash.len());
-        assert_eq!(parts.any(|part| part == hash), seen);
-    }
+    let shown = host.answer(&mut outside, "picture").await?;
+    assert!(matches!(shown, ServerMessage::Refusal(_)), "{shown:?}");
     let fetched = host.fetch(&outside, &at, &[source]).await?;
     assert!(matches!(fetched, Fetched::Refused), "{fetched:?}");
     Ok(())

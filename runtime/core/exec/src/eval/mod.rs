@@ -8,7 +8,7 @@ use crate::{
     cfc::{self, Session},
 };
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod composition;
@@ -77,6 +77,51 @@ pub struct EvalCounters {
 }
 
 impl EvalCounters {
+    /// Separates the failure of a list from every other end of its query, so
+    /// that a page can show the reason in the place of the list (VIEW-79).
+    /// `result` is what the last query of these counters returned.
+    ///
+    /// A wish whose offer is unavailable fails a list as another failed value
+    /// does. A wish that is not there yet, or that nothing answers, ends the page.
+    ///
+    /// Every reader must be allowed to know what the failure depends on.
+    /// Otherwise the page ends, as it does for a list that is withheld: a page
+    /// with a gap in one case and no page in the other would tell the reader
+    /// something about a value that the reader may not see.
+    pub fn listed<T>(
+        &mut self,
+        result: Result<T, Refusal>,
+        readers: [&Clearance; 2],
+        labels: &mut LabelDictionary,
+    ) -> Result<crate::availability::Outcome<T>, Refusal> {
+        let refused_wish = self.refused_wish.is_some();
+        if matches!(result, Err(Refusal::Refused))
+            && !self.clearance_denied
+            && let Some(outcome) = self.unavailable.take_if(|outcome| {
+                use crate::availability::Reason;
+                let failed = matches!(outcome.reason, Reason::Error { .. });
+                (failed || !refused_wish && outcome.reason != Reason::Refused)
+                    && readers
+                        .iter()
+                        .all(|reader| labels.can_access_id(reader, &outcome.label) == Ok(true))
+            })
+        {
+            return Ok(Err(outcome));
+        }
+        result.map(Ok)
+    }
+
+    /// Gives a delivered list, or fails as the query of the list did.
+    pub(crate) fn delivered<'a>(
+        &mut self,
+        list: &'a crate::availability::Outcome<QueryOutput>,
+    ) -> Result<&'a QueryOutput, Refusal> {
+        self.clearance_denied = false;
+        self.refused_wish = None;
+        self.unavailable = list.as_ref().err().cloned();
+        list.as_ref().map_err(|_| Refusal::Refused)
+    }
+
     /// Takes the failed value that left a view without a result.
     pub fn take_failure(&mut self) -> Option<Datum> {
         let outcome = self.unavailable.take()?;
@@ -277,6 +322,21 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Requires a live row and readable existence for every nested row argument.
+    pub fn may_name(&self, value: &Datum, labels: &mut LabelDictionary) -> bool {
+        match &*value.value {
+            Value::Reference(
+                crate::Reference::Row(key) | crate::Reference::Field { row: key, .. },
+            ) => {
+                self.in_scope(key)
+                    && self.world.rows.get(key).is_some_and(|row| {
+                        labels.can_access_id(self.session.clearance(), &row.existence) == Ok(true)
+                    })
+            }
+            _ => value.children().all(|value| self.may_name(value, labels)),
+        }
+    }
+
     /// Returns the verified executable used for this snapshot.
     pub fn plan(&self) -> &'a VerifiedPlan<'a> {
         self.plan
@@ -287,7 +347,7 @@ impl<'a> Evaluator<'a> {
         query: QueryId,
         slot: u32,
         arguments: &[Datum],
-    ) -> Result<Option<&QueryOutput>, Refusal> {
+    ) -> Result<Option<&crate::availability::Outcome<QueryOutput>>, Refusal> {
         let Some((outputs, params)) = self.delivered else {
             return Ok(None);
         };
@@ -335,7 +395,7 @@ impl<'a> Evaluator<'a> {
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
         if let Some(output) = self.delivered_slot(query, 0, arguments)? {
-            return Ok(output.clone());
+            return counters.delivered(output).cloned();
         }
         self.query_with_branch(query, arguments, labels.public(), labels, budget, counters)
     }
@@ -862,7 +922,7 @@ impl<'a> Evaluator<'a> {
                 binding,
             ));
         }
-        let data = data.ok_or(Refusal::Missing)?;
+        data.ok_or(Refusal::Missing)?;
         if let InputKind::Reference { writes, .. } = &def.kind
             && !matches!(
                 self.plan.types[def.ty.0 as usize],
@@ -884,33 +944,68 @@ impl<'a> Evaluator<'a> {
                 binding,
             ));
         }
+        let value = self.stored_input(row, *field, &binding, labels)?;
+        Ok(with_presence(self.plan(), def.ty, value))
+    }
+
+    /// Reads the field that holds an input. `binding` is the label of the link to it.
+    fn stored_input(
+        &self,
+        row: &RowKey,
+        field: FieldId,
+        binding: &TimedLabel,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
         let declared = self
             .world
             .field_labels
-            .get(&(row.relation, *field))
+            .get(&(row.relation, field))
             .ok_or(Refusal::Refused)?;
-        let value = data.fields.get(field);
+        let data = self.world.rows.get(row).ok_or(Refusal::Missing)?;
+        let value = data.fields.get(&field);
         let value = self
             .session_inputs
-            .and_then(|inputs| inputs.get(&(row.clone(), *field)))
+            .and_then(|inputs| inputs.get(&(row.clone(), field)))
             .or(value);
         let mut value = value
             .cloned()
             .unwrap_or_else(|| Datum::new(Value::Undefined, labels.public()));
         value.label = cfc::declare(labels, &value.label, declared)?;
-        value.label = cfc::observe(labels, &value.label, &binding)?;
+        value.label = cfc::observe(labels, &value.label, binding)?;
         // A view goes on without an input that its reader may not read. Whether
         // the instance is there, its label says itself (VIEW-83).
         if self.isolated {
             let clearance = self.session.clearance();
             let refused = |_| Refusal::Refused;
-            if labels.can_access_id(clearance, &binding).map_err(refused)?
-                && !cfc::readable(&value, clearance, labels).map_err(refused)?
-            {
-                return cfc::withheld(&binding, self.session, labels).map_err(refused);
+            if labels.can_access_id(clearance, binding).map_err(refused)? {
+                if !cfc::readable(&value, clearance, labels).map_err(refused)? {
+                    return cfc::withheld(binding, self.session, labels).map_err(refused);
+                }
+                // A child can take the value in an input that requires no evidence
+                // (LABEL-92).
+                let relation = self.plan.relations.get(&row.relation);
+                let column = relation.and_then(|r| r.fields.get(&field));
+                if column.is_some_and(|column| {
+                    cfc::has_evidence(self.world, &column.ty, &value.label, labels) != Ok(true)
+                }) {
+                    cfc::Cause::Integrity.refused();
+                    let reason = Value::Reason(UnavailableReason::Refused);
+                    return Ok(Datum::new(reason, value.label));
+                }
             }
         }
-        Ok(with_presence(self.plan(), def.ty, value))
+        Ok(value)
+    }
+
+    /// Reads the field that `link` names, for a child that takes its value. The
+    /// reader of the view may lack the value, and the child then goes on without it.
+    pub fn passed_field(
+        &self,
+        (row, field): (&RowKey, FieldId),
+        link: &TimedLabel,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
+        self.as_view().stored_input(row, field, link, labels)
     }
 
     /// Reads an input that a view passes to its child.

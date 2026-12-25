@@ -209,7 +209,7 @@ fn child_resolves_the_second_hop_without_extending_the_parent_window() {
     assert_eq!(packed.rows[0].id, key(1).id);
     let image = [((VIEW, 0), packed)].into();
     let delivered = views::restore(&f.parent, &image, &mut f.labels).unwrap();
-    assert_eq!(delivered[&(LIST, 0)].rows.len(), 1);
+    assert_eq!(delivered[&(LIST, 0)].as_ref().unwrap().rows.len(), 1);
     let mut first = baseline(&f.parent);
     first.rows.clear();
     first.plans.push(PlanBytes {

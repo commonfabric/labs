@@ -32,9 +32,15 @@ import type {
 import { bindPicker, type FileSession, fileWriter } from "./files.ts";
 import type { HoleId, TemplateDef, TemplateKey, ValueShape } from "./ir.ts";
 import { namedWriter, restoreNames } from "./names.ts";
-import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
+import {
+  type ComponentBindingRegistry,
+  makeWriter,
+  UnavailableValue,
+} from "./sinks.ts";
+import { svgNamespace } from "./svg.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
 import { type UrlParameters, urlParameterWriter } from "./url-parameter.ts";
+import { isClosed, withholding } from "./withheld.ts";
 
 type Blueprint = ReturnType<typeof compileTemplate>;
 type SinkIssue = Extract<RenderIssue, { kind: "sink-violation" }>;
@@ -148,6 +154,26 @@ interface Region extends MountSlot {
   selection?: { readonly arm: number | undefined };
 }
 
+/**
+ * Stands in the place of a list that could not be computed (VIEW-79). A drawing
+ * and a selection show text only in an element of their own.
+ */
+function failedList(host: DomHost, parent: DomNode, drawing: boolean): DomNode {
+  const text = host.createTextNode("This list is not available.");
+  const { localName } = parent as Partial<DomElement>;
+  const choices = localName === "select" || localName === "optgroup";
+  if (!choices && (!drawing || localName === "text" || localName === "tspan")) {
+    return text;
+  }
+  const element = choices
+    ? host.createElement("option")
+    : host.createElementNS(svgNamespace, "text");
+  if (choices) element.setAttribute("disabled", "");
+  else element.setAttribute("y", "1em");
+  element.insertBefore(text, null);
+  return element;
+}
+
 interface List {
   readonly windowId: number;
   readonly anchor: DomNode;
@@ -156,6 +182,9 @@ interface List {
   readonly drawing: boolean;
 
   readonly items: Map<ListKey, Mounted>;
+
+  /** What the page shows in the place of a list that failed. */
+  notice?: DomNode;
 }
 
 interface Mounted {
@@ -600,6 +629,18 @@ export class Renderer {
           gesture,
         );
       }
+      case "ListReason": {
+        const list = this.#list(change.list);
+        const parent = list?.anchor.parentNode;
+        if (!list || !parent) return "unknown-target";
+        list.notice?.parentNode?.removeChild(list.notice);
+        list.notice = undefined;
+        if (change.reason === "failed") {
+          list.notice = failedList(this.#document, parent, list.drawing);
+          parent.insertBefore(list.notice, list.anchor);
+        }
+        return;
+      }
       case "ListInsert":
       case "ListMove":
       case "ListRemove":
@@ -857,13 +898,16 @@ export class Renderer {
                 styleChanged,
               );
           if (dispose) cleanups.push(dispose);
+          const named = shape ? namedWriter(shape, write) : write;
           return {
             node,
             editingValue: sink.kind === "ComponentProperty"
               ? sink.property === "value"
               : name?.toLowerCase() === "value",
             shape,
-            write: shape ? namedWriter(shape, write) : write,
+            write: sink.kind === "ComponentProperty"
+              ? withholding(node, sink.property, named)
+              : named,
             refused,
           };
         }),
@@ -897,7 +941,11 @@ export class Renderer {
         holes.set(hole, [...holes.get(hole) ?? [], {
           node: element,
           editingValue: false,
-          write: (value) => guest.write(hole, value),
+          write: (value) =>
+            guest.write(
+              hole,
+              value instanceof UnavailableValue ? undefined : value,
+            ),
         }]);
       }
     }
@@ -1246,8 +1294,12 @@ export class Renderer {
     for (const writer of writers) {
       const { node, editingValue, refused } = writer;
       if (editingValue) writer.latest = value;
-      // Other destinations of this hole still show the value.
-      if (this.#isOlder(writer, gesture) || this.#isComposing(writer)) {
+      // Other destinations of this hole still show the value. A withheld value
+      // does not wait, because the control takes no more text.
+      if (
+        !(value instanceof UnavailableValue) &&
+        (this.#isOlder(writer, gesture) || this.#isComposing(writer))
+      ) {
         this.#deferredWrites.set(writer, {
           value,
           issue: deferredIssue,
@@ -1499,9 +1551,10 @@ export class Renderer {
     reviewed: boolean,
     send: RendererOptions["onEvent"],
   ): void {
-    if (this.#disposed || this.#applying || !this.#root.contains(element)) {
-      return;
-    }
+    if (
+      this.#disposed || this.#applying || isClosed(element) ||
+      !this.#root.contains(element)
+    ) return;
     if (event.type === "click") {
       const owns = ownsClick(element, event);
       if (reviewed && (!owns || element.localName === "label")) return;
