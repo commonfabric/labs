@@ -6,7 +6,7 @@ use crate::{
     compile::{CompileConfig, CompileMode},
     directory::Directory,
     exec_core::fixture,
-    protocol::{EventMessage, SubscribeMessage, ViewWindow},
+    protocol::{EventMessage, FirstMessage, SubscribeMessage, ViewWindow},
 };
 use commonfabric_core_client::{
     Address, Client, Condition, Credentials, Entity, Journal, Save, SourceBundle, at,
@@ -20,6 +20,8 @@ use serde_json::json;
 use socket::key;
 use tokio_tungstenite::tungstenite::Message;
 
+#[path = "first_drawing.rs"]
+mod first_drawing;
 #[allow(dead_code)]
 #[expect(
     clippy::duplicate_mod,
@@ -134,8 +136,21 @@ async fn an_unsubscribed_call_returns_its_result_through_the_engine() -> HostRes
 }
 
 const PRIVATE: &str = r#"
-import {pattern,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
-type State = {team:Principal[]; title:Confidential<string,readonly [UserRole<"team">]>};
+import {pattern,type Default,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
+type State = {team:Principal[]; others:Principal[]; title:Confidential<string,readonly [UserRole<"team">]>;
+  link:Confidential<Default<string,"https://example.org/restricted">,readonly [UserRole<"others">]>};
+export const Page = pattern((s:PatternState<State>)=>({[UI]: <p>{s.title}<a href={s.link}>Link</a></p>}));
+"#;
+/// The rule adds each reader of the space to the label of the title.
+const RELEASED: &str = r#"
+import {cfcPattern,exchangeRule,exchangeRules,pattern,THIS_POLICY,v,type Confidential,type PatternState,type PolicyOf,UI} from "@commonfabric/pattern-language";
+export const read = exchangeRule({
+  appliesTo: THIS_POLICY,
+  pre: {integrity: [cfcPattern.hasRole(v("who"), THIS_POLICY.subject, "reader")]},
+  post: {addAlternatives: [cfcPattern.user(v("who"))]},
+});
+export const rules = exchangeRules([read]);
+type State = {title:Confidential<string,readonly [PolicyOf<typeof rules>]>};
 export const Page = pattern((s:PatternState<State>)=>({[UI]: <p>{s.title}</p>}));
 "#;
 const LIST: &str = r#"
@@ -156,6 +171,13 @@ async fn same_lineage_keeps_inputs_and_writes_separate() -> HostResult<()> {
 #[tokio::test]
 async fn role_rosters_limit_the_same_view_independently() -> HostResult<()> {
     exercise(PRIVATE, false).await
+}
+
+// The directory never draws a value whose label is a module policy, because it
+// refuses to create the instance that would hold the value.
+#[tokio::test]
+async fn a_page_with_a_module_policy_cannot_be_created() -> HostResult<()> {
+    exercise(RELEASED, false).await
 }
 
 #[tokio::test]
@@ -288,7 +310,10 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
     for (i, text) in ["first-title", "second-title"].into_iter().enumerate() {
         let bindings = match source {
             PRIVATE => {
-                json!({(input("team")):[key(i as u8+1).did().to_string()],(input("title")):text})
+                // The first person may read only the first title, which the
+                // second may read too, and neither link.
+                let people = [1, 2, 3].map(|n| key(n).did().to_string());
+                json!({(input("team")):people[i..2],(input("others")):people[2..],(input("title")):text})
             }
             LIST => json!({(input("cards")):[],(input("items")):[],(input("title")):text}),
             _ => json!({(input("title")):text}),
@@ -301,6 +326,13 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
                 &mut |_| Ok(false),
             )
             .await?;
+        if source == RELEASED {
+            assert_eq!(app["status"], "refused", "{app}");
+            assert_eq!(app["class"], "invalid", "{app}");
+            drop(client);
+            stop.cancel();
+            return server.await?;
+        }
         assert_eq!(app["status"], "committed", "{app}");
         let target = parse_lenient(app["instance"].as_str().unwrap(), None)?;
         let Some(Entity::Row(instance)) = target.entity() else {
@@ -329,7 +361,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
                 },
                 held_plan_hashes: vec![],
                 positions: None,
-                include_changes: false,
+                include_changes: true,
                 session_values: vec![],
             })
             .encode()?
@@ -337,6 +369,15 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         ))
         .await?;
         let reply = socket::receive(&mut tab).await;
+        if let ServerMessage::First(first) = &reply {
+            assert!(first.changes.is_some());
+            // The page numbers the deliveries of a core from 1.
+            let first = FirstMessage {
+                seq: 1,
+                ..first.clone()
+            };
+            first_drawing::check(&ServerMessage::First(first).encode()?);
+        }
         Ok((tab, reply))
     };
     let mut sockets = vec![];
@@ -354,6 +395,10 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             assert!(contains(&first.rows, ["first-title", "second-title"][i]));
             assert!(!contains(&first.rows, ["second-title", "first-title"][i]));
             assert!(!contains(&first.rows, "restricted"));
+            if source == PRIVATE {
+                assert!(first_drawing::redacts(&first.rows, key(1).did().as_str()));
+                assert!(first_drawing::withholds_an_address(&first.rows));
+            }
         }
         sockets.push(tab);
     }

@@ -2,10 +2,15 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "support/first_drawing.rs"]
+mod first_drawing;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
+};
 use commonfabric_core_exec::{
     roles::{Role, Subject},
     space_instance::PublishedRoles,
@@ -18,7 +23,7 @@ use commonfabric_core_kernel::{
 use commonfabric_core_server::{
     HostResult,
     auth::{did, hex},
-    exec_core::{PublishedExport, SpaceEngine, Worlds},
+    exec_core::{Bootstrap, PublishedExport, SpaceEngine, Worlds},
     http::PlanAssets,
     protocol::{SubscribeMessage, ViewWindow},
     queue::{CoreRead, SpaceCore, SpaceResources, ViewReply},
@@ -2314,9 +2319,16 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
         .count();
     assert_eq!(placed, 1);
     assert!(first.changes.is_some());
+    // The policy of the plan names nobody. The delivery names this reader, whom
+    // the rule of the policy admits, and hides the policy.
+    assert!(first_drawing::redacts(
+        &first.rows,
+        &did(&actor.principal.0)
+    ));
     let mut browser = commonfabric_core_abi::Core::default();
     let positions = first.positions;
     let message = ServerMessage::First(first);
+    first_drawing::check(&message.encode()?);
     let reply = browser.deliver(&message.encode()?);
     assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
     assert_eq!(ServerMessage::decode(&message.encode()?)?, message);
@@ -2475,6 +2487,112 @@ fn stale_authority_after_revocation_blocks_publication_until_rebuilt() -> HostRe
     Ok(())
 }
 
+fn compile(source: &str) -> Box<CompiledPlan> {
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    compiled
+}
+
+/// Installs a compiled `Page` and binds its shared `inputs`.
+fn page(
+    dir: &std::path::Path,
+    compiled: &CompiledPlan,
+    inputs: &[&str],
+) -> HostResult<(Arc<PlanAssets>, Bootstrap)> {
+    let write = |hash: &[u8; 32], bytes: &[u8]| {
+        let path = dir.join(format!("{}.plan", hex(hash)));
+        std::fs::write(&path, bytes).map(|()| path)
+    };
+    let root = write(&compiled.plan_hash, &compiled.plan_bytes)?;
+    let mut parts = vec![];
+    for link in &compiled.links {
+        parts.push(write(&link.plan_hash, &link.plan_bytes)?);
+    }
+    let lock = &compiled.updated_lock;
+    let relation = lock.relations.active["entry#Page/PerSpace"];
+    let bind = |&input: &&str| {
+        let export = lock.exports.active[&format!("input:entry#Page.{input}")];
+        [export, relation, lock.fields[&relation].active[input]]
+    };
+    let seed = Bootstrap {
+        inputs: inputs.iter().map(bind).collect(),
+        ..Default::default()
+    };
+    let assets = PlanAssets::with_libraries(&[root], &parts)?;
+    Ok((Arc::new(assets), seed))
+}
+
+/// Two people may read the title, and only the other one the address.
+const SHARED: &str = r#"
+import {pattern,UI,type AnyOf,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+type User<S> = {type:"https://commonfabric.org/cfc/atom/User";subject:S};
+type State = {
+    title:Confidential<Default<string,"For two people">,readonly [AnyOf<readonly [User<"VIEWER">,User<"OTHER">]>]>;
+    link:Confidential<Default<string,"https://example.org/hidden">,readonly [User<"OTHER">]>;
+};
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<p>{s.title}<a href={s.link}>Link</a></p>
+}));
+"#;
+
+#[test]
+fn the_browser_core_draws_a_partly_hidden_page_as_the_engine_does() -> HostResult<()> {
+    use commonfabric_core_server::protocol::ServerMessage;
+
+    let actor = ActingSession {
+        id: SessionId(1),
+        principal: principal(1),
+    };
+    let viewer = did(&actor.principal.0);
+    let source = SHARED
+        .replace("VIEWER", &viewer)
+        .replace("OTHER", &did(&principal(2).0));
+    let compiled = compile(&source);
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::open(dir.path().join("space"))?;
+    db.set_member(Subject::Principal(actor.principal), Some(Role::Owner))?;
+    let (assets, seed) = page(dir.path(), &compiled, &["title", "link"])?;
+    let mut engine = SpaceEngine::new(assets, vec![actor.principal], seed).with_space([8; 32]);
+    engine.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+    engine.open(&mut db)?;
+    let lineage = decode_executable(&compiled.plan_bytes)?.header.lineage;
+    let mut labels = LabelStore::open(&db)?;
+    let request = SubscribeMessage {
+        view: compiled.updated_lock.views.active["entry#Page.[UI]"],
+        include_changes: true,
+        ..request(*db.configured_instance(lineage)?.as_bytes())
+    };
+    engine.prepare_view(&mut db, &labels, actor, &request)?;
+    let sequencer = Sequencer::open(&mut db, Default::default())?;
+    let mut worlds = Worlds::default();
+    let read = CoreRead {
+        sequencer: &sequencer,
+        labels: &mut labels,
+        worlds: &mut worlds,
+    };
+    let ViewReply::Delivery(first) = engine.subscribe(read, actor, request)? else {
+        panic!("expected a baseline")
+    };
+    assert!(first_drawing::redacts(&first.rows, &viewer));
+    assert!(first_drawing::withholds_an_address(&first.rows));
+    assert!(first.changes.is_some());
+    first_drawing::check(&ServerMessage::First(first).encode()?);
+    Ok(())
+}
+
 /// The root of the space offers a motto, and a part of its page looks it up.
 const MOTTO: &str = r#"
 import {pattern,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
@@ -2488,50 +2606,11 @@ export const Page = pattern((s:PatternState<{line:Default<string,"Festina lente"
 
 #[test]
 fn a_refused_export_empties_only_the_part_that_looks_it_up() -> HostResult<()> {
-    use commonfabric_core_compiler::{
-        CompileRequest, CompileResponse, LockMode, compile_in_process,
-    };
-    use commonfabric_core_server::{
-        exec_core::Bootstrap,
-        protocol::{FrameMessage, ServerMessage},
-    };
+    use commonfabric_core_server::protocol::{FrameMessage, ServerMessage};
 
-    let response = compile_in_process(&CompileRequest {
-        entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), MOTTO.into())].into(),
-        lock: None,
-        edits: Default::default(),
-        lock_mode: LockMode::Init,
-        limits: Default::default(),
-    });
-    let CompileResponse::Analyzed {
-        executable: Some(compiled),
-        ..
-    } = response
-    else {
-        panic!("{response:?}")
-    };
-    let dir = tempfile::tempdir()?;
-    let write = |hash: &[u8; 32], bytes: &[u8]| {
-        let path = dir.path().join(format!("{}.plan", hex(hash)));
-        std::fs::write(&path, bytes).map(|()| path)
-    };
-    let root = write(&compiled.plan_hash, &compiled.plan_bytes)?;
-    let mut parts = vec![];
-    for link in &compiled.links {
-        parts.push(write(&link.plan_hash, &link.plan_bytes)?);
-    }
+    let compiled = compile(MOTTO);
     let lock = &compiled.updated_lock;
-    let relation = lock.relations.active["entry#Page/PerSpace"];
-    let field = lock.fields[&relation].active["line"];
-    let seed = Bootstrap {
-        inputs: vec![[
-            lock.exports.active["input:entry#Page.line"],
-            relation,
-            field,
-        ]],
-        ..Default::default()
-    };
+    let dir = tempfile::tempdir()?;
     let principal = principal(1);
     let actor = ActingSession {
         id: SessionId(1),
@@ -2539,7 +2618,7 @@ fn a_refused_export_empties_only_the_part_that_looks_it_up() -> HostResult<()> {
     };
     let mut db = Store::open(dir.path().join("space"))?;
     db.set_member(Subject::Principal(principal), Some(Role::Owner))?;
-    let assets = Arc::new(PlanAssets::with_libraries(&[root], &parts)?);
+    let (assets, seed) = page(dir.path(), &compiled, &["line"])?;
     let mut engine = SpaceEngine::new(assets, vec![principal], seed).with_space([8; 32]);
     engine.bind_deployment(&SigningKey::from_seed(&[99; 32]));
     engine.open(&mut db)?;
