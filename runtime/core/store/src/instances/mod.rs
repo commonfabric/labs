@@ -1,6 +1,6 @@
 //! Composition metadata and sparse state share the space writer and snapshot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_ir::{
     identity::{Cause, Id, SiteId, SpaceIdentity, mint},
@@ -705,6 +705,13 @@ impl Snapshot<'_> {
     /// Returns the installed identity without evaluating any input.
     pub fn instance(&self, id: Id) -> Result<Option<Instance>> {
         stored_instance(self.db(), id)
+    }
+
+    /// Returns which of `ids` are instances of this space.
+    pub fn held_instances(&self, ids: &[Id]) -> Result<BTreeSet<Id>> {
+        let prefix = "SELECT id FROM instances WHERE id";
+        let held = read_window(self.db(), prefix, &[], ids, |_, _| Ok(()))?;
+        Ok(held.into_keys().collect())
     }
 
     /// Returns the physical owners sharing a schema, including retained rows
