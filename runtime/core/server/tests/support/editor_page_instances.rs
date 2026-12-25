@@ -243,3 +243,58 @@ async fn a_text_editor_does_not_change_which_instances_a_page_draws() {
     assert_eq!(answers[1], answers[2]);
     server.stop().await;
 }
+
+/// A page that the browser composes, because its part has a field of its own that
+/// the page does not bind. `EDITOR` stands for a text editor or nothing, and
+/// `PLACE` for the place of an instance.
+const COMPOSED: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession,type Text} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{title:string}>;
+type State = { body:Default<Text,"">; must:Card; card?:Card; rows:Default<{card:Card}[],[]> };
+const take = handler<{card:Card},State>(({card},s)=>{ s.card = card; s.rows.push({card}); });
+const Own = pattern((s:PatternState<{own:PerSession<Default<string,"own">>}>)=>({[UI]:<i>{s.own}</i>}));
+export const Page = pattern((s:PatternState<State>)=>({
+    take:take(s), [UI]:<main>EDITOR<Own/><h1>PLACE</h1><p>the rest</p></main>
+}));
+export default Page;
+"#;
+
+// An instance that the page cannot draw leaves the rest of the page (LANG-84).
+#[tokio::test]
+async fn an_instance_leaves_the_rest_of_a_page_that_the_browser_composes() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let source = pattern(&mut owner, space, CARD, 1).await;
+    let title = [("title", Value::text(&"Ann".into()))];
+    let ann = instance(&mut owner, space, &source, 2, &title).await;
+    let mut n = 3;
+    let mut seen = vec![];
+    for (place, shows) in [
+        ("a required field", "{s.must}"),
+        ("an optional field", "{s.card}"),
+        ("a field of a row", "{s.rows.map((row)=><b>{row.card}</b>)}"),
+    ] {
+        for editor in ["<cf-code-editor $value={s.body}/>", ""] {
+            let page = COMPOSED.replace("EDITOR", editor).replace("PLACE", shows);
+            let lock = pattern(&mut owner, space, &page, n).await;
+            let must = [("must", Value::Ref(ann.1))];
+            let app = instance(&mut owner, space, &lock, n + 1, &must).await;
+            let card = vec![("card", Argument::Handle(ann.1))];
+            call(&mut owner, app, "take", n + 2, card).await;
+            n += 3;
+            let (_, first) = Tab::open(&server, place, app, &lock).await;
+            let texts = ["Ann", UNDRAWN, "own", "the rest"];
+            let texts: Vec<_> = texts.into_iter().filter(|t| paints(&first, t)).collect();
+            seen.push((place, !editor.is_empty(), texts));
+        }
+    }
+    server.stop().await;
+    let wrong: Vec<_> = seen
+        .iter()
+        .filter(|(.., texts)| *texts != ["Ann", "own", "the rest"])
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
