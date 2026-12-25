@@ -314,10 +314,11 @@ impl<'a> Checker<'a, '_> {
             && let Expression::Identifier(id) = member.object().get_inner_expression()
         {
             self.application(s.start, id, None);
-            if let Some(T::Pattern(i, o)) = expected {
+            // An optional field can take the reference too.
+            if let Some(T::Pattern(i, o)) = expected.map(T::without_absence) {
                 self.facts
                     .bound_contracts
-                    .insert((self.file.clone(), s.start), ((**i).clone(), (**o).clone()));
+                    .insert((self.file.clone(), s.start), ((*i).clone(), (*o).clone()));
             }
         }
         self.facts.calls.insert(
