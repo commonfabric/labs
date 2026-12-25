@@ -38,7 +38,8 @@ pinShuffleSeed();
 const githubToken = takeGithubToken();
 const [kind, base, detail, dryRun] = Deno.args;
 if (
-  !["typescript", "rust", "again", "files", "servers"].includes(kind!) || !base || !detail
+  !["typescript", "rust", "again", "files", "servers"].includes(kind!) ||
+  !base || !detail
 ) {
   throw new Error("tests.ts typescript|rust|again|files|servers BASE DETAIL");
 }
@@ -283,6 +284,13 @@ function folded(title: string, entries: string[]): string[] {
 
 let ok = true;
 try {
+  // A job without a test proves nothing, so it does not end green.
+  if (!dryRun && kind !== "again" && gap.chosen.length === 0) {
+    ok = false;
+    lines.push(
+      "**Failed: 0 tests were executed.** No test program was chosen.",
+    );
+  }
   if (!dryRun && gap.chosen.length > 0) {
     ok = false;
     const run = await gaps.runGap(gap, {
@@ -296,8 +304,11 @@ try {
       registry: LABS.capabilities,
       rerun: LABS.rerunCommand(root),
     });
-    ok = run.ok;
+    ok = run.ok && (kind === "again" || run.summary.tests.length > 0);
     printSummary(run.summary);
+    if (run.summary.tests.length === 0) {
+      lines.push("**0 tests were executed.**");
+    }
     console.log(gaps.afterSummaryLines(gap, run).join("\n"));
     const excused = new Set(run.excused);
     const failed: Result[] = run.summary.tests.filter(({ record }: Result) =>

@@ -210,7 +210,7 @@ jobs:
           export FAILED_TESTS="$RUNNER_TEMP/failed.json"
           exec deno run -A --no-check --unstable-lazy-dynamic-imports \
             --config deno.jsonc "$CHECKS/tests.ts" servers "$MAIN" \
-            withDeployment,startDeployment,withServer
+            withDeployment,startDeployment,withServer,buildFixture
 
       # A tree that does not compile gives its place to the next one.
       - name: 🏗️ Compile every crate
