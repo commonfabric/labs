@@ -13102,6 +13102,57 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         Ok(())
     }
 
+    /// Old history does not add to the work of a press.
+    #[tokio::test]
+    async fn a_press_beside_old_history_writes_only_its_own_change() -> HostResult<()> {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, owner, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
+interface State {total:Default<number,0>; open:PerSession<Default<boolean,false>>}
+const look=handler<void,Pick<State,"open">>((_,s)=>{s.open=!s.open;});
+const add=handler<void,Pick<State,"total">>((_,s)=>{s.total=s.total+1;});
+export const Tally=pattern((s:PatternState<State>)=>({look:look(s),add:add(s),total:s.total,open:s.open}));"#;
+        let space = RuleSpace::install(&directory, &owner, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        // The first event of a person can add what later ones find.
+        space.submit(shared, &mut turn, 1, &owner, "add")?;
+        let application = &mut turn.slot.live.as_mut().unwrap().application;
+        application.trim_time = Some(crate::lifecycle::now() as i64 + 2 * DAY_MS);
+
+        let mut work = vec![];
+        for (n, name) in [(2, "look"), (3, "add"), (4, "look"), (5, "add")] {
+            let message = space.call(n, name, None);
+            turn.slot.update(|live| {
+                assert!(live.application.has_old_history());
+                live.core.store().take_work();
+                let effects = live.application.effects.clone();
+                let (live, outcome, _) =
+                    live.application_event(&owner, &message, &shared.policy, &effects, None)?;
+                let failed = matches!(
+                    outcome,
+                    None | Some(Outcome::Refused { .. } | Outcome::Rejected { .. })
+                );
+                assert!(!failed, "{name}: {outcome:?}");
+                let done = live.core.store().take_work();
+                work.push((name, done.transactions, done.syncs));
+                Ok(live)
+            })?;
+        }
+        let expected = [("look", 0, 0), ("add", 1, 1)];
+        assert_eq!(work, [expected, expected].concat());
+        Ok(())
+    }
+
     enum BranchChange {
         UnrelatedWrites,
         Timed,
@@ -16168,11 +16219,28 @@ export const Pages=pattern((s:PatternState<State>)=>{
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<()> {
+            let message = self.call(n, name, argument);
+            turn.slot.update(|live| {
+                let effects = live.application.effects.clone();
+                let (live, outcome, publication) =
+                    live.application_event(peer, &message, &shared.policy, &effects, None)?;
+                assert!(publication.is_some(), "{name}: {outcome:?}");
+                Ok(live)
+            })
+        }
+
+        /// Event `n`, which calls the verb `name` with a value for its first field.
+        fn call(
+            &self,
+            n: u8,
+            name: &str,
+            argument: Option<commonfabric_core_protocol::argument::Argument>,
+        ) -> crate::protocol::EventMessage {
             let mut verbs = self.plan.interface.verbs.iter();
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
                 .unwrap();
-            let message = crate::protocol::EventMessage {
+            crate::protocol::EventMessage {
                 space: self.id.to_vec(),
                 instance: self.instance.to_vec(),
                 handler: verb.0,
@@ -16187,14 +16255,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 session_values: vec![0; 4],
                 owning_row: None,
                 dependencies: vec![],
-            };
-            turn.slot.update(|live| {
-                let effects = live.application.effects.clone();
-                let (live, outcome, publication) =
-                    live.application_event(peer, &message, &shared.policy, &effects, None)?;
-                assert!(publication.is_some(), "{name}: {outcome:?}");
-                Ok(live)
-            })
+            }
         }
 
         /// Adds copies of a row of `relation` under the identifiers in
