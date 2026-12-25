@@ -847,7 +847,7 @@ impl Live {
         });
         if crate::exec_core::is_refresh(message) && ui.is_some() {
             let Some(controls) = controls else {
-                return Ok((self, Some(rejected(ReasonClass::NotFound)), None));
+                return Ok((self, Some(rejected(nf())), None));
             };
             let Some((edits, position)) =
                 self.refresh_controls(peer, message, instance, &installed, branch)
@@ -1881,7 +1881,7 @@ impl Live {
             .ok_or(ReasonClass::Invalid)?;
         let mut edges = Default::default();
         let mut external = BTreeMap::new();
-        let ty = p.plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?;
+        let ty = p.plan.handlers.get(&handler).ok_or_else(|| nf())?;
         super::inputs::instance_arguments(
             &p.plan,
             ty.argument_row_type,
@@ -1940,7 +1940,7 @@ impl Live {
     ) -> Result<([u8; 32], InstancePlan, HandlerId, Role), ReasonClass> {
         let nothing = ReasonClass::NotFound;
         let instance = m.instance.as_slice().try_into().map_err(|_| nothing)?;
-        let installed = self.instance_plan(peer, instance, branch).ok_or(nothing)?;
+        let installed = self.instance_plan(peer, instance, branch).ok_or_else(|| nf())?;
         let bound = HandlerId(m.handler);
         if peer.engine
             && !peer.verified.calls_export(m)
@@ -1956,7 +1956,7 @@ impl Live {
         {
             return self
                 .authorize_mount(peer, m, branch, instance, installed)
-                .ok_or(nothing);
+                .ok_or_else(|| nf());
         }
         let (handler, required) = self.verb_access(peer, m.handler, &installed.plan)?;
         Ok((instance, installed, handler, required))
@@ -2245,11 +2245,11 @@ impl ExecSpaceCore {
         let instance = message.instance.as_slice().try_into()?;
         let Some(installed) = live.instance_plan(peer, instance, None) else {
             if live.withheld(peer, instance, None).is_none() {
-                return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
+                return Ok((live, Some(rejected(nf())), None));
             }
             return live.settled(peer, message, rejected(ReasonClass::Unavailable));
         };
-        let mut refusal = rejected(ReasonClass::NotFound);
+        let mut refusal = rejected(nf());
         let target = match invocation {
             Invocation::Action => {
                 // A stale click on an active mount needs a new view before
@@ -2382,7 +2382,7 @@ fn verb_access(
                 .get(id)
                 .is_some_and(|def| def.exported_verb == Some(verb))
         })
-        .ok_or(ReasonClass::NotFound)?;
+        .ok_or_else(|| nf())?;
     if !crate::directory::follow::permits(core, &peer.verified, plan, verb) {
         // Only a session that can read learns which verbs there are (DATA-61).
         let members = SpaceRoles::new(members);
@@ -2392,7 +2392,7 @@ fn verb_access(
         return Err(if reads {
             ReasonClass::SCOPE
         } else {
-            ReasonClass::NotFound
+            nf()
         });
     }
     Ok((handler, verb_role(plan, handler)))
@@ -2510,7 +2510,7 @@ impl Execution<'_> {
             Input::Verb(peer, m, required, _) => {
                 let definition = verified
                     .session_handler(handler)
-                    .ok_or(ReasonClass::NotFound)?;
+                    .ok_or_else(|| nf())?;
                 if m.plan.is_some_and(|hash| hash != installed.hash.0) {
                     return declined(Disposition::PlanChanged);
                 }
@@ -2518,17 +2518,17 @@ impl Execution<'_> {
             }
             Input::Issue(peer, _, _, _, _) => (
                 peer,
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
+                plan.handlers.get(&handler).ok_or_else(|| nf())?,
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Response(_) | Input::Member(..) | Input::Demand(..) | Input::Notice(..) => (
                 None,
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
+                plan.handlers.get(&handler).ok_or_else(|| nf())?,
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Call(call) => (
                 call.session.or(unlimited.as_deref()),
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
+                plan.handlers.get(&handler).ok_or_else(|| nf())?,
                 verb_role(plan, handler),
             ),
         };
@@ -2595,7 +2595,7 @@ impl Execution<'_> {
                 self.project_with(actor, peer, instance, installed, false, labels, named)
             }
         }
-        .ok_or(ReasonClass::NotFound)?;
+        .ok_or_else(|| nf())?;
         if let Some(rows) = prefix {
             if !projection.seeks.is_empty()
                 || !projection.borrowed.is_empty()
@@ -2930,7 +2930,7 @@ impl Execution<'_> {
                 let live = self
                     .live
                     .filter(|_| installed.branch.is_none())
-                    .ok_or(ReasonClass::NotFound)?;
+                    .ok_or_else(|| nf())?;
                 let mut host = crate::exec_core::composition::Frame::directory(
                     installed.hash,
                     commonfabric_core_ir::identity::Id::from_bytes(instance),
@@ -2987,7 +2987,7 @@ impl Execution<'_> {
                         // An argument does not say that its instance is protected.
                         // A handler could store it where others can read it.
                         .filter(|_| target.is_some() || wished || labels.is_public(&audience))
-                        .ok_or(ReasonClass::NotFound)
+                        .ok_or_else(|| nf())
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
                         if let Some((world, observed, missing)) = before {
@@ -3192,7 +3192,7 @@ impl Execution<'_> {
                 })
                 || !client::tab_lists::may_name(&evaluator, &values.lists, &mut labels)
             {
-                return Err(ReasonClass::NotFound);
+                return Err(nf());
             }
             evaluator.session_inputs = Some(&values.fields);
             evaluator.allocations = Some(&allocations);
@@ -3270,7 +3270,7 @@ impl Execution<'_> {
                     .rows
                     .into_iter()
                     .find(|row| row.id == key)
-                    .ok_or(ReasonClass::NotFound)?
+                    .ok_or_else(|| nf())?
                     .record
             }
             Input::Demand(reader, activation) => {
@@ -3591,7 +3591,7 @@ impl Execution<'_> {
                 refused.0.commit_decision.record_observation(observation);
                 return Ok(refused);
             }
-            let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
+            let (id, owner) = passed.owner.ok_or_else(|| nf())?;
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {
@@ -3636,7 +3636,7 @@ impl Execution<'_> {
                 .ok_or(ReasonClass::Policy)?;
             let verb = forwarded.plan.handlers[&receiver.export.handler]
                 .exported_verb
-                .ok_or(ReasonClass::NotFound)?;
+                .ok_or_else(|| nf())?;
             let (_, role) = live.verb_access(peer, verb.0, &forwarded.plan)?;
             if peer.access(live).is_none_or(|r| r < role)
                 || !live.core.admits_verb(actor, Some(role))
@@ -4082,7 +4082,7 @@ impl Execution<'_> {
                 .core
                 .ok_or(ReasonClass::Invalid)?
                 .branch_rows(actor, view.branch_id, &clearance, keys)
-                .map_err(|_| ReasonClass::NotFound)?;
+                .map_err(|_| nf())?;
             contextual.extend(rows.into_iter().map(|(key, row)| ((key, row.id), row)));
             Some(contextual)
         } else {
@@ -4157,7 +4157,7 @@ impl Execution<'_> {
                 (r.owner != owner && !(configured && def.scope == Scope::PerSpace))
                     || r.partition != partition
             }) {
-                return Err(ReasonClass::NotFound);
+                return Err(nf());
             }
             let Some(row) = world.rows.get(&k) else {
                 if previous.is_some() {
@@ -5919,7 +5919,7 @@ impl super::Worker {
             }
             installed.ui = Some(
                 Ui::load(store, &installed.plan, installed.hash, instance)
-                    .ok_or(ReasonClass::NotFound)?,
+                    .ok_or_else(|| nf())?,
             );
             (handler, Role::Owner)
         } else {
@@ -6292,4 +6292,11 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
     let site = site.for_owners([[0; 32]].into());
     assert_matches_scan(&store, &plan, &[(QUERY, site)].into(), Some(1));
     Ok(())
+}
+
+// Temporary: names the place of a refusal in CI's log.
+#[track_caller]
+fn nf() -> ReasonClass {
+    eprintln!("NOTFOUND at {}", std::panic::Location::caller());
+    ReasonClass::NotFound
 }
