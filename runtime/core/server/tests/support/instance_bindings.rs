@@ -1925,7 +1925,7 @@ export const Page = pattern((s:PatternState<State>)=>({lend:lend(s), [UI]:<p>{s.
     let rule = r#"Words<T> = Confidential<T,readonly [UserRole<"title">]>;"#;
     let stricter = source.replace("Words<T> = T;", rule);
     let options = options(7, Condition::ExpectedRevision(1));
-    let saved = save_next(&mut owner, target, &stricter, &page, options).await;
+    let (saved, _) = save_next(&mut owner, target, &stricter, &page, options).await;
     assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
     let mut open_page = socket::authenticate_url(url.clone(), 2).await;
     let first = open_view(&mut open_page, request.clone()).await;
