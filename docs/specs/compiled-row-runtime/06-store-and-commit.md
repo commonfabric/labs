@@ -434,8 +434,8 @@ keeps.
   from the head through only the batches $B > B_{\text{base}}$ (reading
   nothing of $B_{\text{base}}$'s own record, and reading current tables
   directly when no batch committed after $B_{\text{base}}$). Undo, a
-  rehearsal branch, reviewed-render reconstruction (CLIENT-72), and recovery
-  read prior values from here.
+  rehearsal branch, reviewed-render reconstruction (CLIENT-72), recovery, and
+  a view that missed a few batches (VIEW-58) read prior values from here.
 - **STORE-32.** Running the logged events again from a retained position,
   with their recorded times and seeds, on a core with the data versions they
   ran with (CORE-113), reproduces the rows and labels of the

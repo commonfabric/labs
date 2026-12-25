@@ -1,6 +1,9 @@
 //! Captures durable prior values and applies them in reverse batch order.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::BufReader,
+};
 
 use crate::{
     binding::{
@@ -298,7 +301,12 @@ pub fn last_time(snapshot: &Snapshot<'_>) -> Result<i64> {
 
 /// Reads only a batch header, without decoding its changes or inputs.
 pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Header> {
-    let header = db.run(|connection| {
+    Ok(read_sized_header(db, batch)?.0)
+}
+
+/// Reads a batch header and the size of the whole record in bytes.
+pub(super) fn read_sized_header(db: &Database, batch: u64) -> Result<(Header, u64)> {
+    let (header, size) = db.run(|connection| {
         let mut record = connection.blob_open(
             DatabaseName::Main,
             "batch_log",
@@ -306,16 +314,19 @@ pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Header> {
             sql_position(batch)?,
             true,
         )?;
-        let header = super::codec::decode_header(&mut record)?;
+        // A header has an entry for every partition. Without the buffer, each
+        // number of it would be a read of its own.
+        let header = super::codec::decode_header(&mut BufReader::new(&mut record))?;
+        let size = record.len() as u64;
         record.close()?;
-        Ok(header)
+        Ok((header, size))
     })?;
     if header.batch != batch {
         return Err(Error::Format(
             "Batch record number differs from its table key",
         ));
     }
-    Ok(header)
+    Ok((header, size))
 }
 
 /// Reconstructs the latest state within both clocks of a delivered render.
@@ -607,7 +618,7 @@ fn check_generation(db: &Database, expected: u64) -> Result<()> {
     Ok(())
 }
 
-fn decode_at(batch: u64, bytes: &[u8]) -> Result<(BatchRecord, bool)> {
+pub(super) fn decode_at(batch: u64, bytes: &[u8]) -> Result<(BatchRecord, bool)> {
     let (record, external) = super::codec::decode_stored(bytes)?;
     if record.header.batch != batch {
         return Err(Error::Format(

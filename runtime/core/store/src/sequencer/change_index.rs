@@ -12,11 +12,14 @@ use crate::{
         BLOB_THRESHOLD, BlobCache, Database, Error, Result, Row, Snapshot, Writer, column_hash,
         column_key, external_hash, load_column, retain_blob, retire_blob,
     },
-    log::{encode_index, sql_position},
+    log::{encode_index, meta, recent, sql_position},
     schema::{Access, Column, Index, RelationKey, Schema, Value, index_id, index_name, key},
 };
 
 use super::{RowId, SpacePositions, commit::load_schema};
+
+/// Visiting this many entries costs about as much as one step in the log.
+const ENTRIES_PER_STEP: u64 = 256;
 
 /// An inclusive window of full keys in the index's declared order.
 pub struct ChangeWindow<'a> {
@@ -29,7 +32,8 @@ pub struct ChangeWindow<'a> {
     pub after: u64,
 }
 
-/// A row's departure from or write into an indexed position.
+/// A row's departure from or write into an indexed position. A row that moves
+/// inside a window gives both from the index, and only the write from the log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IndexedChange {
     pub id: RowId,
@@ -49,6 +53,8 @@ pub fn read_changes(
 
 /// Seeks a parked window. An empty lower or upper bound denotes the open
 /// end of this lineage's index, including arrivals beyond a short page.
+/// Without bounds, a few missed batches are read from the batch log instead
+/// (VIEW-58).
 pub fn read_change_range(
     snapshot: &Snapshot<'_>,
     relation: RelationKey,
@@ -61,7 +67,8 @@ type Resume = (Vec<u8>, u64, RowId);
 
 impl Snapshot<'_> {
     /// Continue after the last physical key, even when long-value
-    /// disambiguation excluded every entry in this page.
+    /// disambiguation excluded every entry in this page. A page from the batch
+    /// log holds every change, and none follows.
     pub fn change_page(
         &self,
         relation: RelationKey,
@@ -127,6 +134,16 @@ fn read_range(
     upper_exclusive[last] += 1;
     upper_exclusive.truncate(last + 1);
 
+    if prefix.is_some_and(<[_]>::is_empty)
+        && window.lower.is_empty()
+        && window.upper.is_empty()
+        && resume.is_none()
+        && let Some(changes) =
+            read_log(snapshot, relation, &window, lower.seek(), &upper_exclusive)?
+    {
+        return Ok(changes);
+    }
+
     let mut changes = Vec::new();
     let mut boundary = Vec::new();
     let mut remaining = if cursor.is_some() { 16 } else { usize::MAX };
@@ -181,6 +198,65 @@ fn read_range(
         }
     }
     Ok(changes)
+}
+
+/// Reads the changes of a window without key bounds from the batch log, if its
+/// range holds so many entries that this is less work. The range grows with
+/// every change that the store retains, and the missed batches do not.
+fn read_log(
+    snapshot: &Snapshot<'_>,
+    relation: RelationKey,
+    window: &ChangeWindow<'_>,
+    lower: &[u8],
+    upper: &[u8],
+) -> Result<Option<Vec<IndexedChange>>> {
+    let db = snapshot.db();
+    let head = match window.partition {
+        0 => meta(db, "space_position")?,
+        part => db
+            .query(
+                "SELECT position FROM partitions WHERE part = ?",
+                [part],
+                |row| row.get(0),
+            )?
+            .pop()
+            .unwrap_or(0),
+    };
+    let positions = head.saturating_sub(window.after);
+    if positions == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let worth = |steps: u64| {
+        db.query(
+            "SELECT 1 FROM change_index
+             WHERE relation = ? AND idx = ? AND part = ? AND vis = ?
+               AND key > ? AND key < ?
+             LIMIT 1 OFFSET ?",
+            params![
+                relation.relation.0,
+                encode_index(window.index) as i64,
+                window.partition,
+                window.visibility,
+                lower,
+                upper,
+                sql_position(steps.saturating_mul(ENTRIES_PER_STEP))?,
+            ],
+            |_| Ok(()),
+        )
+        .map(|found| !found.is_empty())
+    };
+    // Every position is a batch of its own, so a short range ends here.
+    if positions > recent::BATCHES || !worth(positions)? {
+        return Ok(None);
+    }
+    // Asking costs up to as much as it saves, so ask once for the whole sum.
+    let Some((batches, steps)) = recent::missed_batches(snapshot, window)? else {
+        return Ok(None);
+    };
+    if !worth(steps)? {
+        return Ok(None);
+    }
+    recent::recent_changes(snapshot, relation, window, batches).map(Some)
 }
 
 impl Snapshot<'_> {
