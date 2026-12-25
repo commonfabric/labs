@@ -45,6 +45,10 @@ impl User {
             .args(arguments)
             .env_clear()
             .env("HOME", self.root.path());
+        // An instrumented binary writes its coverage there.
+        if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", file);
+        }
         command
     }
 
