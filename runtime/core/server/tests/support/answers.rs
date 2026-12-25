@@ -389,7 +389,7 @@ async fn a_waiting_event_is_refused_when_its_session_loses_its_authority() -> Ho
     drop(turn);
     let refused = page.author.answer(31).await;
     assert!(
-        matches!(&refused.outcomes[0].kind, Outcome::Rejected { reason }
+        matches!(&refused.outcomes[0].kind, Outcome::Refused { reason }
             if reason.class() == ReasonClass::Policy),
         "{refused:?}"
     );
