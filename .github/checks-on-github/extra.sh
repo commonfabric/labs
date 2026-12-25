@@ -16,6 +16,16 @@ failed=0
 # Runs "CF test" for each of two files.
 both() { "$1" "$2" "$3" && "$1" "$2" "$4"; }
 
+# Runs all pattern tests of the checkout. If one fails, all run again with the
+# release before, to see which of the two programs is right.
+patterns() { # CF BEFORE
+  "$1" test "$GITHUB_WORKSPACE/patterns/" && return 0
+  echo "== The same tests with the release before"
+  "$2" test "$GITHUB_WORKSPACE/patterns/" &&
+    echo "== RESULT: all pass with the release before"
+  return 1
+}
+
 # Succeeds if the check of the commands finds a fault with 57846c0882, which
 # has no evidence of a press.
 earlier() {
@@ -63,6 +73,8 @@ for name in "$@"; do
       run=(python3 -I "$here/rows/older_card.py" "$old" "$cf") ;;
     optional-field) what="An optional field, with $commit as the release before"
       run=(python3 -I "$here/rows/optional_field.py" "$old" "$cf") ;;
+    patterns) what="All pattern tests"
+      run=(patterns "$cf" "$old") ;;
     spaces) what="The time to open 1,000 spaces"
       run=(python3 -I "$here/rows/spaces.py" "$cf" 1000 --services) ;;
     *) echo "No check has the name $name"; exit 2 ;;

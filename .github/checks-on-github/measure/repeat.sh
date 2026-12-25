@@ -2,7 +2,8 @@
 # Usage: repeat.sh CHECKOUT OUT_DIR
 # Repeats the measurement of waiting writers in one checkout and keeps the log
 # of every round that fails or does not end. PROBE_CASE names the case, MINUTES
-# the time for all rounds, and LIMIT the seconds for one round.
+# the time for all rounds, and LIMIT the seconds for one round. With
+# STOP=first the first round that does not end is the last one.
 set -uo pipefail
 mkdir -p "$2"
 out=$(cd "$2" && pwd)
@@ -29,6 +30,7 @@ while ((SECONDS < end)); do
     stuck=$((stuck + 1))
     echo "== Round $rounds did not end in $LIMIT s"
     grep -v '^PROBE' "$log" | cut -c1-400 | head -140
+    [ "$STOP" = first ] && break
   elif ! grep -q 'test result: ok. 1 passed' "$log"; then
     failed=$((failed + 1))
     echo "== Round $rounds failed with status $status"

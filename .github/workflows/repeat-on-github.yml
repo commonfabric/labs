@@ -13,6 +13,13 @@ permissions:
 
 jobs:
   repeat:
+    name: Repeat, stop ${{ matrix.stop }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The first job ends at the first round that does not end, so that its
+        # log can be read. The second one goes on for the whole time.
+        stop: [first, never]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -40,11 +47,13 @@ jobs:
         run: rustup show
 
       - name: ⏱️ Repeat the measurement
+        env:
+          STOP: ${{ matrix.stop }}
         run: bash .github/checks-on-github/measure/repeat.sh "$RUNNER_TEMP/commit" "$RUNNER_TEMP/out"
 
       - name: 📤 Keep the logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rounds
+          name: rounds-${{ matrix.stop }}
           path: ${{ runner.temp }}/out
