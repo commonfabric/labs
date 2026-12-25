@@ -8,6 +8,7 @@ import {
   controlTest,
   field,
   test,
+  wait,
 } from "@commonfabric/pattern-language/test";
 
 import { FabriChat } from "./main.tsx";
@@ -169,6 +170,70 @@ export const editor = controlTest(
     ];
   },
 );
+
+/** An edit starts from the message and leaves the unsent text alone. */
+export const drafted = controlTest(
+  "edits the message's own text and keeps the unsent draft",
+  (t) => {
+    const ada = t.owner("Ada");
+    const people = People({});
+    const room = FabriChat({ attachments: [], profile: people });
+    return [
+      ada.sends(people.rename, { displayName: "Ada" }),
+      ada.fills(field("Message", room), "Hello"),
+      ada.presses(button("Send", room)),
+      ada.fills(field("Message", room), "Not sent yet"),
+      ada.presses(button("Edit", room)),
+      ada.sees(field("Message", room).value, "Hello"),
+      ada.presses(button("Save", room)),
+      ada.sees(room.messages, [{ body: { text: "Hello" } }]),
+      ada.sees(field("Message", room).value, "Not sent yet"),
+      ada.presses(button("Edit", room)),
+      ada.fills(field("Message", room), "Hello, all"),
+      ada.presses(button("Save", room)),
+      ada.sees(room.messages, [{ body: { text: "Hello, all" } }]),
+      ada.sees(field("Message", room).value, "Not sent yet"),
+      ada.presses(button("Edit", room)),
+      ada.fills(field("Message", room), "Discarded"),
+      ada.presses(button("Cancel edit", room)),
+      ada.sees(field("Message", room).value, "Not sent yet"),
+      ada.presses(button("Edit", room)),
+      ada.sees(field("Message", room).value, "Hello, all"),
+    ];
+  },
+);
+
+/** The test clock starts at 2023-11-14 22:13:20 UTC. */
+export const times = test("shows when each message was sent", (t) => {
+  const ada = t.owner("Ada");
+  const people = People({});
+  const room = FabriChat({
+    attachments: [],
+    profile: people,
+    messages: [{
+      room: "studio",
+      stamp: "Just now",
+      status: "live",
+      edited: false,
+      sent: 1690000000,
+      replies: 0,
+    }],
+  });
+  return [
+    ada.sends(people.rename, { displayName: "Ada" }),
+    wait({ minutes: 5 }),
+    ada.fills(field("Message", room), "Hello"),
+    ada.presses(button("Send", room)),
+    wait({ hours: 1 }),
+    ada.sees(
+      control("small", "", room).all.textContent,
+      (texts) =>
+        texts.some((text) => text === "2023-07-22 04:26 UTC") &&
+        texts.some((text) => text === "2023-11-14 22:18 UTC") &&
+        texts.every((text) => text !== "Just now"),
+    ),
+  ];
+});
 
 /** The save applies to the message chosen last. */
 export const switched = controlTest(
