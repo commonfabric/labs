@@ -304,10 +304,13 @@ A relation is in one of three scopes, as
   does not change the shared row, even if the field is a `Text`. An anchor in such a field does not move with the text (DATA-84).
   An input cannot be linked to such a field, because a link gives every reader
   one value. For the same reason, an update is refused if it gives such a scope
-  to a linked field (LIFE-12). It is also refused if it changes the scope of a
-  field of a list that a handler passed to an instance it created, because that
-  instance reads the list as its own pattern declares it. A read of the row by
-  its address (READ-13) gives the principal of the session their own value of a
+  to a linked field (LIFE-12). An instance that has such a link nevertheless
+  reads the declared default through it. It stays closed if the field has no
+  default, or if the type of the field requires evidence, which a default does
+  not have. An update is also refused if it changes the scope of a field of a
+  list that a handler passed to an instance it created, because that instance
+  reads the list as its own pattern declares it. A read of the row by its
+  address (READ-13) gives the principal of the session their own value of a
   field in the user scope, and the default of a field in the session scope. The
   value that a handler assigns to such a field, or gives it in a new row, is
   stored for the person or the session that the handler runs for. A field with
