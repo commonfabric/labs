@@ -422,7 +422,8 @@ that space's queue.
   names the plan hash its events ran under, so a replay of the log runs each
   event under the plan it had.
 - **LIFE-14.** A client's pending event that arrives after the cutover is
-  matched to its handler by identifier. It runs under the new plan if the
+  matched to its handler by identifier, and its arguments are matched by name
+  ([CALL-8](20-invocation-and-outcomes.md)). It runs under the new plan if the
   handler is still exported or bound and its argument contract still accepts
   the event. Otherwise the refusal tells the client to load the new plan.
 - **LIFE-15.** All instances of a pattern in a space run one version of its
@@ -431,6 +432,22 @@ that space's queue.
   holds one layout of the pattern's relations and one set of its handlers.
   This is not built for an instance that another instance creates. It keeps
   the plan that it was created with when its lineage is saved.
+  Where such an instance runs an earlier plan, the tables of the lists that
+  both plans declare have the fields and the indexes of the installed one. The
+  instance does not see a field that only the installed plan has. A row that
+  it changes keeps the value and the label of such a field. A row that it adds
+  has the default, with the confidentiality that the installed plan declares
+  for the field. An event that would add a row without a value for a required
+  field is refused with `unavailable`. A field that the save removed has the
+  default of the earlier plan in every row, unless the label of that default
+  depends on the reader. What the instance writes there is dropped, and the
+  server's log names the field. A removed field without such a default is
+  unavailable. A view then shows the rest of the row (VIEW-79), and an event
+  whose handler takes the row whole is refused. Where a table lacks an index
+  that the earlier plan declares, the instance reads the rows without it. The
+  result, its order and its label are the ones that the index would give. It
+  never reads an index with another key. A row that the instance writes gets an
+  entry in each index of the installed plan.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
@@ -1040,6 +1057,9 @@ an outcome, a retry key, and a place in the batch log
   holds, each handler input, an empty value, and each text-matching rule of
   the original.
 - **T-LIFE-10. Migration cases.** Each case in the migration table passes.
+  After each save that adds or removes a field or an index, an instance that
+  still runs the earlier plan shows its rows, follows their changes in an open
+  view, and its handlers find, change and add some (LIFE-15).
 - **T-LIFE-11. Tools.** A tool's session reads only what its principal may
   read. A write by a tool has an ingress identifier and an outcome. The
   inspector's output for a space equals what the server reads for an
