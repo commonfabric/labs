@@ -672,7 +672,10 @@ async function browserRuntime(
   const record: RecordStatement = (verb, bytes) =>
     recordFor(rootDevice, verb, bytes);
   const registerPending = () =>
-    registrationStatus(statements.read(statementKey).then(register));
+    registrationStatus(
+      statements.read(statementKey).then(register),
+      () => primary,
+    );
 
   /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {

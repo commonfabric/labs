@@ -9,6 +9,7 @@ use commonfabric_core_exec::{
         ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, RowEdit,
         SessionFields, Settlement, TabLists, TabValues, tab_lists::TabRow,
     },
+    render::{Change, InstanceRef},
     subs::ViewWindow,
 };
 use commonfabric_core_ir::plan::*;
@@ -127,6 +128,34 @@ impl Core {
             Ok(output)
         })();
         self.page_reply(result)
+    }
+
+    /// Renders the first screen that the host has already drawn from `drawn`,
+    /// the server's changes, so that the next frame has nothing to add. A
+    /// server of another version can draw a screen in another way. The next
+    /// frame then starts with an `Unmount`, which has the host remove what it
+    /// drew, and contains this render.
+    fn take_over(&mut self, drawn: &[u8], now_ms: f64) -> Result<()> {
+        let mut differs = false;
+        let taken = self.browser.tick_with(now_ms, |batch| {
+            let mut rendered = Writer::payload();
+            // The next frame encodes this render again and reports an error
+            // that keeps it from being encoded.
+            differs = render::batch(&mut rendered, &batch).is_err() || rendered.finish() != drawn;
+            // A refused publication leaves the render for the next frame.
+            if differs {
+                Err(Refusal::Refused)
+            } else {
+                Ok(())
+            }
+        });
+        if differs {
+            self.retired.push(Change::Unmount {
+                instance: InstanceRef::Explicit(0),
+            });
+            return Ok(());
+        }
+        taken.map_err(refusal)
     }
 
     /// Flushes the browser's staged changes for the next frame.
@@ -288,19 +317,8 @@ impl Core {
                     plans,
                 };
                 let classes = labels(label_bytes)?;
-                if let Some(changes) = changes {
-                    let mut verified = Writer::payload();
-                    render::batch(
-                        &mut verified,
-                        &first
-                            .initial_render_with_views(&classes, &support, projected.clone())
-                            .map_err(refusal)?,
-                    )?;
-                    if verified.finish() != changes {
-                        return Err(Error::Encoding);
-                    }
-                }
-                let adopt = sequence == 1 && changes.is_some();
+                // The host applies a change list only with the first delivery.
+                let adopted = changes.filter(|_| sequence == 1);
                 let time = first.policy.time;
                 // A host-local history reset retires rows and predictions before
                 // applying a baseline whose counters may have moved backward.
@@ -311,10 +329,8 @@ impl Core {
                     .first_with_views(first, support, classes, projected)
                     .map_err(refusal)?;
                 shown = Some(id);
-                if adopt {
-                    self.browser
-                        .tick_composed(time as f64 * 1000.)
-                        .map_err(refusal)?;
+                if let Some(changes) = adopted {
+                    self.take_over(changes, time as f64 * 1000.)?;
                 }
             }
             5 => {
@@ -1748,6 +1764,25 @@ mod tests {
             let mut core = overfull();
             assert_eq!(call(&mut core, &[]), Error::Version.reply());
             assert_eq!(core.page_reply(Err(Error::Limit)), Error::Limit.reply());
+        }
+    }
+
+    #[test]
+    fn the_next_frame_replaces_a_first_drawing_only_if_the_core_renders_another() {
+        let nothing = [0; 8];
+        let unmount = [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+        let time = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+        let cases: [(&[u8], &[u8]); 3] =
+            [(&nothing, &nothing), (&[0; 9], &unmount), (&[], &unmount)];
+        for (drawn, frame) in cases {
+            // A core without views renders nothing.
+            let mut core = Core::default();
+            core.take_over(drawn, 0.).unwrap();
+            for expected in [frame, &nothing] {
+                let reply = core.tick(&time);
+                let payload = reply.strip_prefix(b"CRAB\x01\x00").unwrap();
+                assert!(payload.starts_with(expected), "{payload:?}");
+            }
         }
     }
 
