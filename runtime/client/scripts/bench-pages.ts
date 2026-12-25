@@ -36,7 +36,8 @@ The first opening after a start of the server is reported on its own.
 --assets reuses the shell's packaged files. CF_RELEASE_DIR reuses release builds.
 --check compares the work with the accepted work in the file NAME.work.json
 beside the list, and fails when a page or a press needs more. It does not check
-times. --accept writes that file.`;
+times. --accept writes that file. A page that cannot be timed fails the run after
+the others.`;
 
 /** The time in which a page should show its content, and a press its effect. */
 const targets = { loadMs: 300, pressMs: 50 };
@@ -372,7 +373,7 @@ export function table(pages: Record<string, Samples>): string {
       lines.push([
         `${name}: ${label}`,
         ms(l.shellMs),
-        ms(l.contentMs, label === "open" ? targets.loadMs : undefined),
+        ms(l.contentMs, targets.loadMs),
         ms(l.lastMs),
         "-",
         ms(w.serverMs),
@@ -465,6 +466,16 @@ async function main() {
   );
   const temp = await Deno.makeTempDir({ prefix: "bench-pages-" });
   const results: Record<string, Samples> = {};
+  // A page that fails does not stop the others.
+  const failed: string[] = [];
+  const attempt = async (name: string, step: () => Promise<void>) => {
+    try {
+      await step();
+    } catch (error) {
+      failed.push(name);
+      console.error(name + " failed:", error);
+    }
+  };
   try {
     const assets = flags.assets
       ? resolve(flags.assets)
@@ -498,8 +509,10 @@ async function main() {
       );
       await cf("home", "setup");
       for (const page of pages) {
-        paths[page.name] = await install(cf, root, page, did);
-        console.error("Installed " + page.name);
+        await attempt(page.name, async () => {
+          paths[page.name] = await install(cf, root, page, did);
+          console.error("Installed " + page.name);
+        });
       }
     });
 
@@ -516,35 +529,39 @@ async function main() {
         await file.waitFor({ state: "detached" });
         await quiet(page);
       };
-      for (const listed of pages) {
+      for (const listed of pages.filter(({ name }) => name in paths)) {
         // A server that has just started holds nothing of the space in memory.
-        await serve(async (local) => {
-          await signIn(local);
-          const url = urlOf(local, listed.name);
-          const timed = async <T>(step: () => Promise<T>) => {
-            await log.take();
-            const value = await step();
-            return { ...value, work: await log.take() };
-          };
-          const first = await timed(() => open(page, url));
-          for (const step of listed.setup) {
-            if ("press" in step) await press(page, step.press);
-            else await fill(page, step.fill, step.text);
-            await quiet(page, true);
-          }
-          const samples: Samples = { first, loads: [], presses: {} };
-          for (let i = 0; i < iterations; i++) {
-            samples.loads.push(await timed(() => open(page, url)));
-          }
-          for (const name of listed.presses) samples.presses[name] = [];
-          for (let i = 0; i < iterations; i++) {
-            for (const name of listed.presses) {
-              samples.presses[name].push(await timed(() => press(page, name)));
+        const visit = () =>
+          serve(async (local) => {
+            await signIn(local);
+            const url = urlOf(local, listed.name);
+            const timed = async <T>(step: () => Promise<T>) => {
+              await log.take();
+              const value = await step();
+              return { ...value, work: await log.take() };
+            };
+            const first = await timed(() => open(page, url));
+            for (const step of listed.setup) {
+              if ("press" in step) await press(page, step.press);
+              else await fill(page, step.fill, step.text);
+              await quiet(page, true);
             }
-          }
-          results[listed.name] = samples;
-          console.error("Timed " + listed.name);
-        });
+            const samples: Samples = { first, loads: [], presses: {} };
+            for (let i = 0; i < iterations; i++) {
+              samples.loads.push(await timed(() => open(page, url)));
+            }
+            for (const name of listed.presses) samples.presses[name] = [];
+            for (let i = 0; i < iterations; i++) {
+              for (const name of listed.presses) {
+                samples.presses[name].push(
+                  await timed(() => press(page, name)),
+                );
+              }
+            }
+            results[listed.name] = samples;
+            console.error("Timed " + listed.name);
+          });
+        await attempt(listed.name, visit);
       }
     });
   } finally {
@@ -562,7 +579,7 @@ async function main() {
   const workPath = listPath.replace(/(\.json)?$/, ".work.json");
   const readAccepted = async () =>
     parsed(acceptedSchema, await Deno.readTextFile(workPath));
-  if (flags.accept) {
+  if (flags.accept && !failed.length) {
     // The pages that were not selected keep their accepted work.
     const others = names ? await readAccepted() : {};
     await Deno.writeTextFile(
@@ -570,11 +587,10 @@ async function main() {
       JSON.stringify({ ...others, ...work }, null, 2) + "\n",
     );
   }
-  if (flags.check) {
-    const found = regressions(await readAccepted(), work);
-    for (const line of found) console.error(line);
-    if (found.length) Deno.exit(1);
-  }
+  if (failed.length) console.error("Failed: " + failed.join(", "));
+  const found = flags.check ? regressions(await readAccepted(), work) : [];
+  for (const line of found) console.error(line);
+  if (failed.length || found.length) Deno.exit(1);
 }
 
 if (import.meta.main) await main();

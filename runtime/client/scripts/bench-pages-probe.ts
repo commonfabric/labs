@@ -14,7 +14,10 @@ export interface Change {
   /** Whether the shell's navigation is on the page. */
   shell: boolean;
 
-  /** The number of characters that the pattern shows after it. */
+  /**
+   * The number of characters that the pattern then has, including labels. Text
+   * that only a style hides is counted too.
+   */
   characters: number;
 
   /** Whether it only marks a control as waiting for an answer. */
@@ -65,18 +68,31 @@ export function observe(waitingNames: string[]) {
     node instanceof Element && /^(NAV|ASIDE)$/.test(node.nodeName) &&
     !!node.parentElement?.classList.contains("row-shell");
 
-  /** The characters in a tree, without those of styles, scripts and the shell. */
+  /** Whether a person can see nothing of this node, without computing styles. */
+  const isHidden = (node: Node) =>
+    node instanceof HTMLElement && node.hidden ||
+    node.parentNode instanceof HTMLDetailsElement && !node.parentNode.open &&
+      node.nodeName !== "SUMMARY";
+
+  /**
+   * The characters that a tree shows or gives as labels, without those of the
+   * shell. A page of drawings may have only labels.
+   */
   function characters(node: Node): number {
-    if (node instanceof Text) return node.data.replace(/\s+/g, "").length;
+    if (node instanceof Text && !isHidden(node)) {
+      return node.data.replace(/\s+/g, "").length;
+    }
     if (
       node instanceof HTMLStyleElement || node instanceof HTMLScriptElement ||
-      isFrame(node)
+      isFrame(node) || isHidden(node)
     ) {
       return 0;
     }
     let sum = 0;
-    if (node instanceof Element && node.shadowRoot) {
-      sum += characters(node.shadowRoot);
+    if (node instanceof Element) {
+      const label = node.getAttribute("aria-label") ?? node.getAttribute("alt");
+      sum += label?.replace(/\s+/g, "").length ?? 0;
+      if (node.shadowRoot) sum += characters(node.shadowRoot);
     }
     for (const child of node.childNodes) sum += characters(child);
     return sum;
@@ -202,7 +218,10 @@ export interface Press {
   /** The first message from the server after the page had sent one. */
   answerMs?: number;
 
-  /** Whether the first change came without waiting for the server. */
+  /**
+   * Whether the page changed before the server's answer arrived. A busy machine
+   * can draw that change later than the answer.
+   */
   local: boolean;
 
   /** The socket bytes in both directions. */

@@ -36,6 +36,7 @@
         }
       ],
       "presses": [
+        "Toggle Read",
         "Toggle Read"
       ]
     },
