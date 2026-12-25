@@ -24,7 +24,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | | ☐ | | | ☐ | ☐ | open again: goes away when `{ref}` in JSX draws an instance in the same tree, which that session builds next. The confirmation of `25cb7e1188` was for a version that does not merge |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ✅ | #10995 | `1ce6a62552` | ✅ | ✅ | merged as `e12c58f59d` (head `a7ddd3ce00`, `main` taken in twice without a conflict); the Two Sleeves chart has 23% of the elements and is not slower |
 | 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | #11167 | | ☐ | ☐ | building: green at `a79d64177f` with `main`; the checks in Chrome are left and wait for a build on the Mac |
-| 6 | An event arrow can use what the event sends |  | Showcase builder | `claude/showcase-event-arrow` | ☐ | | | ☐ | ☐ | reproducing: read the code, and asked two questions in the Topic; merges after item 5 |
+| 6 | An event arrow can use what the event sends |  | Showcase builder | `claude/showcase-event-arrow` | ☐ | #11259 | | ☐ | ☐ | building: draft pull request; CI is its first build; checks in `cf test` and Chrome are left; merges after item 5 |
 | 7 | Where a press or a drop happened |  | | | ☐ | | | ☐ | ☐ | not started; after 6 |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
 | 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ✅ | #11024 | `a8dd398ca1` | ✅ | ✅ | works at `db9bcb85f0` |
