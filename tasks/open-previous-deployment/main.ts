@@ -245,7 +245,9 @@ async function use(
   await started("the server starts", async (run) => {
     for (const part of parts) await part.waiting(run, check);
     for (const part of parts) {
-      await reread(run, [part], new Map(), "after the start", check);
+      if (!part.unopened) {
+        await reread(run, [part], new Map(), "after the start", check);
+      }
       await whole(
         `${part.name}: everything was tried`,
         () => part.use(run, check),

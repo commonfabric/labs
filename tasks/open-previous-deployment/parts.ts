@@ -78,6 +78,11 @@ export abstract class Part {
     return false;
   }
 
+  /** Whether `use()` has to be the first on a server to open the space. */
+  get unopened(): boolean {
+    return false;
+  }
+
   /** Changes the files of the deployment after the first stop. */
   stopped(_folder: Folder): Promise<void> {
     return Promise.resolve();
@@ -332,8 +337,13 @@ export class Quiet extends Part {
     this.pages.push({ name: "quiet bakery", person: "ada", instance });
   }
 
+  override get unopened() {
+    return true;
+  }
+
   async use(run: Run, check: Check) {
     const { instance } = this.#app;
+    const [{ before }] = this.pages;
     await check("a space that nobody opened takes a write", async () => {
       await run.call("ada", `${instance}/order`, {
         cakes: ["Quince"],
@@ -341,8 +351,14 @@ export class Quiet extends Part {
         ready: true,
       });
       await run.reaches("ada", instance, "noticeCount", 3);
-      return (await run.rows("ada", instance, "orders")).length;
-    }, 4);
+      const orders = await run.rows("ada", instance, "orders");
+      const shown = new Set(orders.map((order) => JSON.stringify(order)));
+      const earlier: unknown[] = JSON.parse(before?.get("orders") ?? "[]");
+      return {
+        orders: orders.length,
+        earlier: earlier.filter((o) => shown.has(JSON.stringify(o))).length,
+      };
+    }, { orders: 4, earlier: 3 });
   }
 }
 
