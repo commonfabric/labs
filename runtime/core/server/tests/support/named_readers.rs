@@ -3,7 +3,7 @@
 
 use super::{
     cross_space_verbs::{holds, refused},
-    instance_bindings::{fork_now, instance, pattern, text},
+    instance_bindings::{fork_now, instance, open, pattern, text},
     *,
 };
 
@@ -62,20 +62,6 @@ async fn space_for_all(server: &Server) -> (Socket, Space) {
         commit(&mut ana, space, 10 + member, grant).await;
     }
     (ana, space)
-}
-
-/// Everything that a view brings its reader. A drawn instance has its text
-/// outside of the rows of the page.
-async fn page(socket: &mut Socket, app: Space, view: u32, branch: Option<u64>) -> Vec<u8> {
-    let ServerMessage::First(first) = read(socket, app, view, vec![], branch).await else {
-        return vec![];
-    };
-    [
-        first.rows,
-        first.support_rows,
-        first.dictionaries.identifiers,
-    ]
-    .concat()
 }
 
 /// The label of a pair is new to the space in each case, because the second
@@ -220,10 +206,13 @@ export const Page = pattern((s: PatternState<State>) => ({{
         let lock = pattern(&mut ana, space, &drawing, nonce).await;
         let input = [("board", Value::Ref(board.1))];
         let app = instance(&mut ana, space, &lock, nonce + 1, &input).await;
-        let view = lock.views.active["entry#Page.[UI]"];
         for who in [ANA, 2, OUTSIDER] {
-            let mut reader = server.connect(who).await;
-            let found = page(&mut reader, app, view, None).await;
+            let ServerMessage::First(first) = open(&server, who, app, &lock).await else {
+                panic!("{who} {shown}")
+            };
+            // A drawn instance has its values outside of the rows of the page.
+            let mounts = first.dictionaries.identifiers;
+            let found = [first.rows, first.support_rows, mounts].concat();
             assert!(holds(&found, "Board"), "{who} {shown}");
             assert!(!holds(&found, "hidden"), "{who} {shown}");
         }
