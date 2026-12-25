@@ -145,11 +145,6 @@ four functions for nested values.
 
 ## Changes
 
-1. **One pair of operations.** Add `Observed`, `computed` and `passed_on` to the
-   kernel, and a test that enumerates every `IntegrityAtom`. Move the machine
-   (`branch`, `operands`, `fuel_label`) and `Read` (`observation`, `shared`) to
-   `Observed`. No label changes. *A person notices* nothing. About +250, −200.
-   Depends on nothing.
 2. **Values from other instances, and choices in a query.** Starts when
    [#11066](https://github.com/commonfabric/labs/pull/11066) has landed. Replace
    its label code and `without_authorship` by `passed_on`. Convert the rows
@@ -165,7 +160,8 @@ four functions for nested values.
    second person; `workloads/tests/pattern_test.rs` shows a text of another
    instance. From this change on, `attest` adds nothing to a value that carries
    another person's authorship. *A person notices:* an embedded board, and
-   "latest note", say who wrote each text. About +450, −250. Depends on 1.
+   "latest note", say who wrote each text. About +450, −250. Depends on
+   nothing.
 3. **A person's own copy.** `write_field`, `create_row`, `commit`, `stamp_field`
    and `stage_editor` call `cfc::write`. Remove `passed_authorship`,
    `join_write` and `copied_integrity`. `attest` looks for another person's
@@ -184,9 +180,9 @@ four functions for nested values.
    checks the trimmed address of a link, stores it as entered, and draws it as a
    link. *A person notices:* a pinned message says who wrote it, and a link that
    somebody typed into a topic opens in a private space. About +350, −420.
-   Depends on 1; on change 5 of plan 3, because a click would otherwise store
-   Ada's text as Bea's in every field; and on the change of plan 2 that gives
-   each write its own label, which itself needs only change 1 of this plan.
+   Depends on change 5 of plan 3, because a click would otherwise store Ada's
+   text as Bea's in every field, and on the change of plan 2 that gives each
+   write its own label.
 4. **One read.** This and change 5 can wait until everything else has landed: no
    refusal and no leak depends on them. Replace the rows "read" of the table by
    `cfc::read`, one file for each commit. `first_rows` uses `cfc::write`; its
@@ -198,8 +194,8 @@ four functions for nested values.
 5. **Close the old way.** Make `join_ids`, `observe` and `declare` private.
    Convert `outbox/dialog.rs`, `client/presence.rs`, `client/local_model.rs` and
    `client/prediction.rs`. Keep `Datum::joined_label` alone. About +120, −250.
-   Depends on 4. Changes 1 to 5: about +1,520, −1,670.
-6. **The mark is set when the text arrives.** This comes before change 1. The
+   Depends on 4. Changes 2 to 5: about +1,270, −1,470.
+6. **The mark is set when the text arrives.** This comes before change 2. The
    server and the browser's prediction put `cf:direct-event` on each typed field
    of an event, by the rule of `person_input` (`verify/src/plan.rs`). In place
    of `exported_verb.is_none()` they ask whether this event was selected by an
@@ -226,11 +222,8 @@ which ones those are. Plans do not change.
 
 ## Cost
 
-- *Per event and per page:* `join_ids` has a memo and `observe` has none, and
-  more values will have integrity. Give `passed_on` a memo in change 1, without
-  labels that have a deadline, as in `join_ids`. The key holds everything that
-  the result depends on: the class numbers of all sources, the one of `by`, and
-  whether that is data or a declaration.
+- *Per event and per page:* more values will have integrity. `passed_on` has a
+  memo, as `join_ids` does.
 
 - *Per stored row:* one class number for a field whose label differs from the
   row's. The table of classes grows with pairs of author and readers.
@@ -238,7 +231,7 @@ which ones those are. Plans do not change.
   when they are read. `eval/query/rows.rs` groups by readers alone. Check that
   `ProviderIndexes` and shared views do.
 - *Measure* processor time and allocations for one event and one delivery with
-  1,000 rows by 1, 10 and 100 authors, before and after changes 1, 2 and 3. Stop
+  1,000 rows by 1, 10 and 100 authors, before and after changes 2 and 3. Stop
   if a delivery takes more than 3% longer.
 
 ## Risks
