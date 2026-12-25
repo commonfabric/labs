@@ -24,10 +24,11 @@ jobs:
       # The organization's runners are shared with every pull request.
       max-parallel: 6
       matrix:
-        round: [1, 2, 3, 4, 5, 6]
+        round: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         chrome: [cold]
         tree:
-          - { name: repaired, commit: 7bac219e85fa0af97d142c7c80095177e231518f }
+          - { name: main, commit: 314a2cb28d67a8be0f228cb266a213d809b0e452 }
+          - { name: "#11155", commit: 0d780d84d98353d0b78c9e7fa2f20d6621ce3ce2 }
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
