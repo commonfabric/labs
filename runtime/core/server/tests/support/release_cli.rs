@@ -28,7 +28,12 @@ impl Drop for Server<'_> {
 }
 impl<'a> Server<'a> {
     pub fn start(root: &'a Path, cli: &'a Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
+        let program = Path::new(env!("CARGO_BIN_EXE_commonfabric-row-server"));
+        Self::start_program(program, root, cli)
+    }
+
+    pub fn start_program(program: &Path, root: &'a Path, cli: &'a Path) -> Self {
+        let mut child = Command::new(program)
             .args(["--compile-mode", "in-process"])
             .arg(root.join("config.json"))
             .env_remove("CF_AUTHORITY")

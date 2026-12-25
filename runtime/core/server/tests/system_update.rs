@@ -260,6 +260,128 @@ fn the_versions_of_the_base_commit_are_updated() {
     assert!(complete);
 }
 
+/// Runs one command, and returns its reply or what it printed.
+fn tried(s: &Server, n: u8, args: &[&str]) -> Result<Value, String> {
+    let output = s
+        .command(n, args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().replace('\n', " | ");
+    if output.status.success() {
+        serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())
+    } else {
+        Err(format!("{} {}", text(&output.stdout), text(&output.stderr)))
+    }
+}
+
+/// A trial: a space that the server of an older commit made and used is opened
+/// by this server, and takes this server's release.
+#[test]
+#[ignore = "a trial"]
+fn a_space_of_an_older_server_opens_and_takes_the_release() {
+    let setting = |name| env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let commit = setting("CF_OLD_COMMIT");
+    let old_server = setting("CF_OLD_SERVER");
+    let old_cli = setting("CF_OLD_CLI");
+    let (old_server, old_cli) = (Path::new(&old_server), Path::new(&old_cli));
+    for (name, pattern) in patterns() {
+        let say = |what: &str| println!("OLDER {commit} {name} {what}");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cli = setup(root);
+        let lineage = hex::encode(pattern.plan.header.lineage.0);
+        let steps = || -> Result<(), String> {
+            let s = Server::start_program(old_server, root, old_cli);
+            let catalog = format!("cf://{}/{}", &s.origin[5..], did(9));
+            let space = tried(&s, 1, &["create"])?["address"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let publisher = did(9);
+            let follow = [
+                "follow",
+                &space,
+                &lineage,
+                "--source",
+                &catalog,
+                "--publisher",
+                &publisher,
+                "--mode",
+                "auto",
+                "--hold-ms",
+                "0",
+                "--keep-source",
+            ];
+            tried(&s, 1, &follow)?;
+            tried(&s, 1, &["wake-followers", &catalog, &lineage])?;
+            let owner = pattern.compiled.updated_lock.principal_input("owner");
+            let bindings = owner.map_or(json!({}), |_| json!({"owner": did(1)}));
+            let bindings = bindings.to_string();
+            let instantiate = ["instantiate", &space, &lineage, "--bindings", &bindings];
+            let app = tried(&s, 1, &instantiate)?["instance"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let before = tried(&s, 1, &["describe", &app])?;
+            say(&format!("made with the plan {}", before["plan_hash"]));
+            for export in before["exports"].as_array().unwrap() {
+                let Some(arguments) = arguments(&export["event"]) else {
+                    continue;
+                };
+                let verb = format!("{app}/{}", export["name"].as_str().unwrap());
+                let called = tried(&s, 1, &["call", &verb, &arguments.to_string()]);
+                say(&format!("old call {} {}", export["name"], called.is_ok()));
+            }
+            let read = |s: &Server, app: &str| {
+                let value = tried(s, 1, &["read", &format!("{app}/profile")]);
+                let text = value.map_or_else(|e| format!("error {e}"), |v| v.to_string());
+                text.chars().take(1500).collect::<String>()
+            };
+            if name == "profile" {
+                say(&format!("old read {}", read(&s, &app)));
+            }
+            drop(s);
+            // The journal of the older command line can have another format.
+            let _ = fs::remove_file(root.join("journal-1"));
+            let _ = fs::remove_dir_all(root.join("journal-1"));
+
+            let s = Server::start(root, &cli);
+            let [space, catalog, app] = [&space, &catalog, &app].map(|at| s.address(at));
+            let opened = tried(&s, 1, &["describe", &app])?;
+            say(&format!("opened with the plan {}", opened["plan_hash"]));
+            if name == "profile" {
+                say(&format!("read at the start {}", read(&s, &app)));
+            }
+            let woken = tried(&s, 1, &["wake-followers", &catalog, &lineage]);
+            say(&format!("woken {woken:?}"));
+            let after = tried(&s, 1, &["describe", &app])?;
+            let heads = tried(&s, 9, &["publications", &catalog])?;
+            let mut heads = heads["edits"].as_array().unwrap().iter();
+            let head = heads.find(|edit| edit["fields"]["1"] == lineage);
+            let released = head.map(|head| head["fields"]["5"].clone());
+            let current = Some(&after["plan_hash"]) == released.as_ref();
+            say(&format!(
+                "runs {}, the release is {released:?}, current: {current}",
+                after["plan_hash"]
+            ));
+            say(&format!("follows {:?}", tried(&s, 1, &["follows", &space])));
+            if name == "profile" {
+                say(&format!("read after {}", read(&s, &app)));
+                let verb = format!("{app}/rename");
+                let renamed = tried(&s, 1, &["call", &verb, r#"{"displayName":"later"}"#]);
+                say(&format!("rename {renamed:?}"));
+                say(&format!("read last {}", read(&s, &app)));
+            }
+            Ok(())
+        };
+        if let Err(error) = steps() {
+            say(&format!("stopped: {error}"));
+        }
+    }
+}
+
 /// Checks the earlier plan as an update checks the installed one. This has
 /// fewer rules than an install, so a server can update a plan that it would not
 /// install any more.
@@ -392,6 +514,8 @@ fn arguments(event: &Value) -> Option<Value> {
     }
     let fields = event["record"].as_array()?.iter().map(|field| {
         let value = match field["type"].as_str()? {
+            // The key that signs the session of the command line.
+            "string" if field["name"] == "delegate" => json!(did(1)),
             "string" => json!("used"),
             "number" | "int" => json!(1),
             "bool" => json!(true),

@@ -136,45 +136,41 @@ async function update(compiler: string, patterns: string): Promise<Result[]> {
   return found;
 }
 
+/** Only for this branch, which is never merged. */
 async function main() {
-  const named = Deno.args[0] ?? await defaultBase(git);
-  const base = (await git("merge-base", named, "HEAD")).trim();
-  const name = base.slice(0, 10);
-  const changed = async (sources: string[]) =>
-    (await git("diff", "--name-only", base, "--", ...sources)) !== "";
-  const sources = await systemPatternSources(REPO_ROOT);
-  if (!await changed(sources)) {
-    console.log(`The server's patterns are those of ${name}.`);
-    return;
-  }
-  const other = await changed(await compilerSources(REPO_ROOT));
-  const refused: Parameters<typeof fault>[0] = [];
-  await withBaseTree(base, async (tree) => {
-    const after = await compilerPath();
-    const before = other ? await baseCompiler(base, tree) : after;
-    for (const result of await update(before, join(tree, SYSTEM))) {
-      const { directory, pattern, outcome, reason } = result;
-      if (!sources.includes(`${SYSTEM}/${directory}/`)) {
-        throw new Error(`Add ${directory} to systemPatternInputs()`);
-      }
-      console.log(`${pattern}, from the version of ${name}: ${outcome}`);
-      if (outcome === "unchecked" && Deno.env.get("GITHUB_ACTIONS")) {
-        console.log(`::warning title=Update of ${pattern}::${reason}`);
-      }
-      if (outcome !== "refused") continue;
-      const directories = [tree, REPO_ROOT].map((root) =>
-        join(root, SYSTEM, directory)
-      ) as [string, string];
-      const differences = await declaredDifferences(
-        directories,
-        [before, after],
-      );
-      refused.push({ refusal: result, differences });
+  for (const older of ["08fa7a23e2", "267d2f1d37"]) {
+    const tree = await Deno.makeTempDir({ prefix: "older-server-" });
+    try {
+      const archive = join(tree, "older.tar");
+      await git("archive", `--output=${archive}`, older);
+      await must("tar", ["-xf", archive, "-C", tree]);
+      await Deno.remove(archive);
+      const core = join(tree, "runtime/core");
+      const packages = ["commonfabric-core-server", "commonfabric-core-cf"];
+      const build = await new Deno.Command("cargo", {
+        args: ["build", "--locked", ...packages.flatMap((p) => ["-p", p])]
+          .concat("--bins", "--target-dir", join(core, "target")),
+        cwd: core,
+        stdout: "inherit",
+        stderr: "inherit",
+      }).output();
+      if (!build.success) throw new Error(`Cannot build ${older}`);
+      const test = await new Deno.Command("cargo", {
+        args: ["test", "--locked", "--workspace", "--test", "system_update"]
+          .concat("--", "--ignored", "--nocapture", "a_space_of_an_older"),
+        cwd: join(REPO_ROOT, "runtime/core"),
+        env: {
+          CF_OLD_COMMIT: older,
+          CF_OLD_SERVER: join(core, "target/debug/commonfabric-row-server"),
+          CF_OLD_CLI: join(core, "target/debug/cf"),
+        },
+        stdout: "inherit",
+        stderr: "inherit",
+      }).output();
+      console.log(`OLDER ${older} test ${test.success}`);
+    } finally {
+      await Deno.remove(tree, { recursive: true });
     }
-  });
-  if (refused.length > 0) {
-    console.error(fault(refused, name));
-    Deno.exit(1);
   }
 }
 
