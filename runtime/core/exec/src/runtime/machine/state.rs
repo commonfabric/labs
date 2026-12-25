@@ -331,6 +331,9 @@ impl Machine<'_, '_, '_> {
             .get(&key.relation)
             .and_then(|relation| relation.fields.get(&field))
             .ok_or_else(Failure::invalid_plan)?;
+        if self.isolated && crate::cfc::lost(self.plan, &definition.ty, Some(&value)) {
+            return Err(Failure::unavailable());
+        }
         // RULING-PENDING(LABEL-95) Moving a stored position can reveal
         // a later edit whose label differs from the original selection.
         if let Some((address, version)) = self.position_binding(&(key.clone(), field)) {
