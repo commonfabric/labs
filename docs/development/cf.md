@@ -740,9 +740,10 @@ can be sent back unchanged. The Rust client returns such text as
   - `cf session --recover` replaces a lost connection instead. It requires a
     pinned deployment. It starts without a connection and writes a line with ID 0
     and the status `ready`. `connect` opens a new connection, and every follow
-    is interrupted and continues there. With `"keep":true`, it leaves an open
-    connection in place, so it only tells whom the session acts as. Each
-    connection reads the key and delegation files again.
+    is interrupted and continues there. With `"keep":true`, it uses the connection
+    that the session has, and opens one only if there is none. Use it to learn
+    whom the session acts as. Each connection reads the key and delegation files
+    again.
     After a loss, the session makes one attempt to connect if there is a follow
     to reopen or a request to run again. If that fails, or nothing needs the
     connection, it waits for the next request or `connect`. It does not retry on
