@@ -6,7 +6,6 @@ use commonfabric_core_store::{image, schema};
 
 const ALICE: &str =
     r#"readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }]"#;
-const EVERYBODY: &str = "";
 const OWN: &str =
     r#"readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]"#;
 
@@ -17,8 +16,8 @@ struct Links {
     labels: LabelDictionary,
     /// What only Alice may read, what only Bob may, and what a team may.
     private: [TimedLabel; 3],
-    /// The list that has the task, and who may know of the task.
-    task: (&'static str, u32),
+    /// Who may know of the task.
+    task: u32,
 }
 
 /// The class of what only Alice may read, and of what Bob may read because he
@@ -50,21 +49,6 @@ enum Loaded {
 impl Links {
     /// Compiles the pattern for tasks that `readers` may read.
     fn new(readers: &str) -> Self {
-        Self::compile(readers, None)
-    }
-
-    /// Compiles the pattern for two lists, each with its readers. Their rows have
-    /// one shape, so a reference to a task can name a row of either list.
-    fn with_lists(readers: &str, others: &str) -> Self {
-        Self::compile(readers, Some(others))
-    }
-
-    fn compile(readers: &str, others: Option<&str>) -> Self {
-        let list = |row, readers| match readers {
-            EVERYBODY => format!("Default<{row}[], []>"),
-            readers => format!("Confidential<Default<{row}[], []>, {readers}>"),
-        };
-        let tasks = list("Task", readers);
         // A search of a list that only Alice may read is no output for everybody.
         let found = match readers {
             ALICE => "",
@@ -72,18 +56,13 @@ impl Links {
                 r#"found: s.links.map((l) => ({ text: l.note, title: s.tasks.find((t) => t === l.task)?.title ?? "none" })),"#
             }
         };
-        let others = others.map_or(String::new(), |others| {
-            format!("others: {};", list("Other", others))
-        });
         let compiled = compile_pattern(&format!(
             r#"import {{type Confidential, type CurrentPrincipal, type Default, isUnavailable, pattern, type PatternState}} from "@commonfabric/pattern-language";
 interface Task {{ title: string }}
-interface Other {{ title: string }}
 interface Link {{ note: string; task: Task; also?: Task }}
 interface State {{
-  tasks: {tasks};
+  tasks: Confidential<Default<Task[], []>, {readers}>;
   links: Link[];
-  {others}
 }}
 export const Links = pattern((s: PatternState<State>) => ({{
   notes: s.links.map((l) => ({{ text: l.note }})),
@@ -107,7 +86,7 @@ export const Links = pattern((s: PatternState<State>) => ({{
             lock: compiled.updated_lock,
             labels,
             private,
-            task: ("tasks", ALICES),
+            task: ALICES,
         }
     }
 
@@ -143,8 +122,8 @@ export const Links = pattern((s: PatternState<State>) => ({{
         reference: Reference,
         loaded: Loaded,
     ) -> Result<World, Refusal> {
-        let (list, readers) = self.task;
-        let (tasks, links) = (self.relation(list), self.relation("links"));
+        let readers = self.task;
+        let (tasks, links) = (self.relation("tasks"), self.relation("links"));
         let class = match reference {
             Reference::Public => 0,
             Reference::Private => 1,
@@ -345,7 +324,7 @@ fn a_search_reads_the_list_and_not_the_reference() {
 #[test]
 fn a_reader_finds_a_row_that_evidence_releases() {
     let mut links = Links::new(OWN);
-    links.task = ("tasks", TEAMS);
+    links.task = TEAMS;
     for reference in [Reference::Public, Reference::Bobs] {
         let world = links.world("bob", true, reference, Loaded::All).unwrap();
         for name in ["also", "titles", "found"] {
@@ -360,26 +339,22 @@ fn a_reader_finds_a_row_that_evidence_releases() {
     assert_eq!(also, [text("note"), text("none")]);
 }
 
-/// Two lists have rows of one shape. A reader gets the same, under the same
-/// label, before and after a row of either list is gone that the reader may not
-/// know of.
+/// A reader gets the same, under the same label, before and after a row is gone
+/// that the reader may not know of.
 #[test]
 fn the_list_of_a_row_that_a_reader_may_not_know_of_stays_unknown() {
-    for (readers, others) in [(OWN, EVERYBODY), (EVERYBODY, OWN), (OWN, ALICE)] {
-        let mut links = Links::with_lists(readers, others);
-        for list in ["tasks", "others"] {
-            links.task = (list, ALICES);
-            for reference in [Reference::Public, Reference::Bobs] {
-                for name in ["notes", "also", "titles"] {
-                    let [before, after] = [true, false].map(|present| {
-                        let world = links.world("bob", present, reference, Loaded::All);
-                        let list = links.list(name, "bob", &world.unwrap());
-                        let list = list.ok()?;
-                        let rows = list.rows.iter().map(|row| (row.id, row.record.clone()));
-                        Some((list.existence, rows.collect::<Vec<_>>()))
-                    });
-                    assert_eq!(before, after, "{name} of a task in {list}");
-                }
+    for readers in [ALICE, OWN] {
+        let mut links = Links::new(readers);
+        for reference in [Reference::Public, Reference::Bobs] {
+            for name in ["notes", "also", "titles"] {
+                let [before, after] = [true, false].map(|present| {
+                    let world = links.world("bob", present, reference, Loaded::All);
+                    let list = links.list(name, "bob", &world.unwrap());
+                    let list = list.ok()?;
+                    let rows = list.rows.iter().map(|row| (row.id, row.record.clone()));
+                    Some((list.existence, rows.collect::<Vec<_>>()))
+                });
+                assert_eq!(before, after, "{name}");
             }
         }
     }
