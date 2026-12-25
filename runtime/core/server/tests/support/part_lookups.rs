@@ -852,10 +852,11 @@ async fn an_instance_without_a_page_gives_no_private_value_to_others() {
         let mut own = socket::authenticate_url(url.clone(), 1).await;
         let shown = open_view(&mut own, subscription(app.0, app.1, view)).await;
         assert!(has(&shown.encode().unwrap(), private), "{fields}");
-        let mut other = socket::authenticate_url(url, 2).await;
+        let mut other = socket::authenticate_url(url.clone(), 2).await;
         let shown = open_view(&mut other, subscription(app.0, app.1, view)).await;
         assert!(!has(&shown.encode().unwrap(), private), "{fields}");
         if !link.is_empty() {
+            let other = socket::authenticate_url(url, 2).await;
             let (_, first) = Tab::show(other, link, app, &lock).await;
             assert_eq!(times(&first, "Hello Ada"), 1);
         }
@@ -869,10 +870,14 @@ async fn an_instance_without_a_page_works_beside_a_list_of_instances() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
-    let greeting = GREETING.replace("type Default,", "type Default,type Members,");
+    let greeting = GREETING
+        .replace("type Default,", "type Default,type Members,")
+        .replace(
+            "type State = {",
+            "interface Named {label:string}\ntype State = {cards:Members<Named>;",
+        );
     let source = format!(
-        "{greeting}interface Named {{label:string}}\
-         export const Page = pattern((s:PatternState<State & {{cards:Members<Named>}}>)=>{{\
+        "{greeting}export const Page = pattern((s:PatternState<State>)=>{{\
          const greeting = Greeting({{name:s.name}});\
          return {{[UI]:<main><Shown greeting={{greeting}}/>\
          {{s.cards.map(card=><b>{{card.label}}</b>)}}</main>}};}});export default Page;"
