@@ -424,16 +424,14 @@ fn require_bob(plan: &mut ExecutablePlan, data: &mut World) {
             authorized_writers: None,
         },
     );
-    data.integrity.insert(
-        FLOOR,
-        Clearance::new(
-            &make_principal(0, &[]),
-            &[IntegrityPattern::RepresentsPrincipal {
-                subject: "Bob".into(),
-            }],
-            MemoPosition::default(),
-        ),
-    );
+    data.integrity.insert(FLOOR, from_bob());
+}
+
+fn from_bob() -> Clearance {
+    let pattern = IntegrityPattern::RepresentsPrincipal {
+        subject: "Bob".into(),
+    };
+    Clearance::new(&make_principal(0, &[]), &[pattern], MemoPosition::default())
 }
 
 #[test]
@@ -471,13 +469,33 @@ fn rule_outcomes(
     sent: &str,
     roots: Vec<Option<Arc<Source>>>,
 ) -> Vec<Result<usize, commonfabric_core_exec::issues::Failure>> {
+    let roots = roots
+        .into_iter()
+        .map(|root| root.map(|root| root as Arc<dyn Root>));
+    let outcomes = rule_events(wishes, sent, roots.collect());
+    let count = |events: Result<Vec<_>, _>| events.map(|events| events.len());
+    outcomes.into_iter().map(count).collect()
+}
+
+/// The events of such a rule, each as the clauses of its label.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::type_complexity)]
+fn rule_events(
+    wishes: &str,
+    sent: &str,
+    roots: Vec<Option<Arc<dyn Root>>>,
+) -> Vec<Result<Vec<Vec<Vec<Atom>>>, commonfabric_core_exec::issues::Failure>> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
 
     let source = format!(
         r#"
-        import {{ handler, once, pattern, type Default, type PatternState, type Wish }} from "@commonfabric/pattern-language";
+        import {{
+            handler, isUnavailable, once, pattern, type CurrentPrincipal, type Default, type PatternState,
+            type RequiresIntegrity, type Wish,
+        }} from "@commonfabric/pattern-language";
+        type Attested = RequiresIntegrity<string, readonly [{{ kind: "represents-principal"; subject: CurrentPrincipal }}]>;
         interface State {{ saved: Default<{{ note: string }}[], []>; {wishes} }}
         const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});
         export const Notes = pattern((s: PatternState<State>) => {{
@@ -508,8 +526,12 @@ fn rule_outcomes(
     let viewer = session(&labels, "Bob", 2);
     let identity = SpaceIdentity::new(&[7; 32]);
     let local = [7; 32];
-    let evaluate = |root: Option<Arc<Source>>| {
+    let evaluate = |root: Option<Arc<dyn Root>>| {
         let mut data = world(&labels);
+        // The one policy that such a pattern can declare is that of `Attested`.
+        for &policy in plan.policies.keys() {
+            data.integrity.insert(policy, from_bob());
+        }
         data.wishes.reset(local);
         match root {
             Some(root) => data.wishes.designate(local, root),
@@ -523,7 +545,13 @@ fn rule_outcomes(
             rule,
             &mut labels,
         )
-        .map(|sent| sent.events.len())
+        .map(|sent| {
+            let label = |event: commonfabric_core_exec::issues::Event| {
+                let label = labels.resolve(&event.value.label).unwrap();
+                label.confidentiality().to_vec()
+            };
+            sent.events.into_iter().map(label).collect()
+        })
     };
     roots.into_iter().map(evaluate).collect()
 }
@@ -830,7 +858,7 @@ impl Root for Flagged {
         let own = labels.intern(readers(&["Bob"])).unwrap();
         let public = labels.public();
         labels.join_ids(&public, &own).unwrap();
-        let row = data.rows.get_mut(&key(self.identity(), 1)).unwrap();
+        let row = data.rows.values_mut().next().unwrap();
         row.existence = labels.intern(readers(&["Alice", "Bob"])).unwrap();
         Ok(data)
     }
@@ -869,6 +897,63 @@ fn the_absence_of_a_withheld_wish_has_the_label_of_what_its_reader_read() {
         let absent = eval.wish(ID, &mut labels).unwrap();
         assert_eq!(*absent.value, Value::Undefined);
         assert_eq!(absent.label, both);
+    }
+}
+
+/// DATA-93: a rule of Bob sends that it found no offer. If something for Alice and Bob
+/// decided this, the event tells it, and nobody else may read the event. If nothing
+/// private decided it, everybody may.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_rule_that_finds_no_offer_keeps_the_label_of_what_decided_this() {
+    let offer = |audience: &[&str], evidence: bool| {
+        let label = Label {
+            confidentiality: match audience {
+                [] => vec![],
+                names => readers(names).confidentiality,
+            },
+            integrity: match evidence {
+                true => vec![IntegrityAtom::RepresentsPrincipal {
+                    subject: "Bob".into(),
+                }],
+                false => vec![],
+            },
+        };
+        offered_profile(Payload::Text("Hello"), label)
+    };
+    let plain =
+        |audience: &[&str], evidence| -> Option<Arc<dyn Root>> { Some(offer(audience, evidence)) };
+    let flagged = |audience: &[&str]| -> Option<Arc<dyn Root>> {
+        Some(Arc::new(Flagged(offer(audience, false))))
+    };
+    let both = readers(&["Alice", "Bob"]).confidentiality;
+    for (wish, note, cases) in [
+        (
+            r#"offer?: Wish<Attested, "space", "profile">"#,
+            r#"s.offer === undefined ? "none" : "some""#,
+            vec![
+                (None, vec![]),
+                (plain(&[], false), vec![]),
+                (plain(&[], true), vec![]),
+                (plain(&["Alice", "Bob"], false), both.clone()),
+                (flagged(&[]), both.clone()),
+            ],
+        ),
+        (
+            r#"offer: Wish<string, "space", "profile">"#,
+            r#"isUnavailable(s.offer) ? "none" : "some""#,
+            vec![
+                (None, vec![]),
+                (plain(&["Alice"], false), vec![]),
+                (flagged(&["Alice"]), both),
+            ],
+        ),
+    ] {
+        let (roots, expected): (Vec<_>, Vec<_>) = cases.into_iter().unzip();
+        let sent = format!("once(send, {{ note: {note} }}).pending");
+        let outcomes = rule_events(wish, &sent, roots);
+        let expected: Vec<_> = expected.into_iter().map(|l| Ok(vec![l])).collect();
+        assert_eq!(outcomes, expected, "{wish}");
     }
 }
 
