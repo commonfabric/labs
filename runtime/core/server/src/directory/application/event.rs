@@ -2823,50 +2823,26 @@ impl Execution<'_> {
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
                     let target = self.foreign_instance(&external, id);
-                    // Only a handler that reads what a lookup found needs it (LANG-114).
-                    let wished = !edges.contains(&(id, interface));
-                    let absent = |world: &mut commonfabric_core_exec::World, audience| {
-                        let reason = live.absence(target);
-                        // One in a space that is closed is there once the space reopens.
-                        if let Some(target) = target
-                            && matches!(reason, UnavailableReason::Syncing)
-                        {
-                            world.withheld.instance(id, target.space);
-                        }
-                        unavailable_instance(world, plan, id, interface, audience, reason);
-                    };
                     if let Some(target) = target
                         && let Some(directory) = self.application.directory.upgrade()
                         && directory.elsewhere(target.space)
                     {
-                        let mut project = || {
-                            live.project_argument(
-                                &directory,
-                                peer,
-                                &mut host,
-                                &verified,
-                                (id, interface),
-                                target,
-                                &mut labels,
-                            )
-                        };
-                        if !wished {
-                            project()?;
-                            continue;
-                        }
-                        // The server of the space can answer later.
-                        let (projected, later) = live.application.without_waiting(project);
-                        if let Some(space) = later {
-                            host.world.withheld.instance(id, space);
-                        }
-                        if later.is_some() || projected.is_err() {
-                            absent(&mut host.world, labels.public());
-                        }
+                        let edge = (id, interface);
+                        live.project_argument(
+                            &directory,
+                            peer,
+                            &mut host,
+                            &verified,
+                            edge,
+                            target,
+                            &mut labels,
+                        )?;
                         continue;
                     }
+                    let wished = !edges.contains(&(id, interface));
                     let mut audience = labels.public();
-                    let mut project = || {
-                        live.project_handle(
+                    let projected = live
+                        .project_handle(
                             peer,
                             &mut host,
                             &verified,
@@ -2876,24 +2852,18 @@ impl Execution<'_> {
                             // An event can name the instance that it is sent to.
                             &Trail::outside(),
                         )
-                    };
-                    let (projected, later) = if wished {
-                        live.application.without_waiting(project)
-                    } else {
-                        (project(), None)
-                    };
-                    if let Some(space) = later {
-                        host.world.withheld.instance(id, space);
-                    }
-                    let projected = projected
                         // An argument does not say that its instance is protected.
                         // A handler could store it where others can read it.
                         .filter(|_| target.is_some() || wished || labels.is_public(&audience))
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
-                        if wished {
-                            absent(&mut host.world, audience);
+                        // Only a handler that reads what a lookup found needs it
+                        // (LANG-114). One that is away for now still ends the event.
+                        let reason = live.absence(target);
+                        if wished && !matches!(reason, UnavailableReason::Syncing) {
+                            let world = &mut host.world;
+                            unavailable_instance(world, plan, id, interface, audience, reason);
                             continue;
                         }
                         self.application.remote.borrow_mut().missing.clear();

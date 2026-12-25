@@ -296,26 +296,6 @@ impl Worker {
         !remote.missing.is_empty() || !remote.touched.is_disjoint(&self.busy_sources.borrow())
     }
 
-    /// Reads an instance that only a lookup found. The event does not wait for it,
-    /// because only a handler that reads the instance needs it (LANG-114). Also
-    /// returns a space that could not be read now, if there was one. The host then
-    /// withholds the instance.
-    pub(super) fn without_waiting<T>(&self, read: impl FnOnce() -> T) -> (T, Option<Space>) {
-        let busy = self.busy_sources.take();
-        let missing = std::mem::take(&mut self.remote.borrow_mut().missing);
-        let found = read();
-        let busy = self.busy_sources.replace(busy);
-        let missing = std::mem::replace(&mut self.remote.borrow_mut().missing, missing);
-        let awaited = missing.keys().next().map(|key| key.space);
-        let space = busy.first().copied().or(awaited);
-        if let Some(directory) = self.directory.upgrade() {
-            missing
-                .into_keys()
-                .for_each(|key| directory.remote.need(key));
-        }
-        (found, space)
-    }
-
     /// Classifies a failure in a world whose remote values are withheld. A
     /// failure after a read of one says nothing about the event, so it stays
     /// unsettled.
