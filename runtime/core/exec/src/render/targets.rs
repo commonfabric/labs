@@ -71,11 +71,12 @@ fn text(datum: &Datum) -> &Datum {
     value
 }
 
-/// Whether a text is no more confidential than its field and has the integrity
-/// that the field declares. A wrapper can carry the confidentiality of an
-/// optional text. The sink check demands that the viewer can read the wrapper.
+/// Whether a text is no more confidential than its field. The projection of the
+/// stored value checks the integrity that the field requires. A wrapper can
+/// carry the confidentiality of an optional text. The sink check demands that
+/// the viewer can read the wrapper.
 fn fits_field(text: &TimedLabel, declared: &TimedLabel, labels: &mut LabelDictionary) -> bool {
-    labels.join_ids(text, declared).as_ref() == Ok(declared)
+    labels.declare(declared, text).as_ref() == Ok(declared)
 }
 
 /// The label of an optional value and of its wrappers.
@@ -290,9 +291,10 @@ mod tests {
         for (text, expected) in cases {
             assert_eq!(fits_field(&text, &field, &mut labels), expected, "{text:?}");
         }
-        // A field that asks for an author takes no text without one.
-        assert!(fits_field(&authored, &authored, &mut labels));
-        assert!(!fits_field(&field, &authored, &mut labels));
+        // The label of a field can have an author too.
+        for text in [&field, &authored] {
+            assert!(fits_field(text, &authored, &mut labels));
+        }
     }
 
     #[test]
