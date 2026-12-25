@@ -24,12 +24,16 @@ struct Pipeline {
     ready: Set<InputId>,
     wishes: Set<String>,
     guards: Vec<GuardedInput>,
+    /// The inputs whose availability an earlier stage tests. Rows reach a later stage
+    /// although such an input has no value, so that stage gets the reason as well.
+    tested: Set<InputId>,
 }
 
 pub(super) struct PipelineOutput {
     pub nodes: Vec<QueryNode>,
     pub inputs: Set<ViewInput>,
     pub parameters: Vec<Parameter>,
+    pub guards: Vec<GuardedInput>,
     pub edge: QueryEdge,
     pub value: Value,
     pub mapped: bool,
@@ -640,12 +644,6 @@ impl<'a> Lower<'a, '_> {
         Ok(Some(found))
     }
 
-    /// Whether the input is a list of stored rows.
-    fn is_collection(&self, input: InputId) -> bool {
-        let mut slots = self.state.values();
-        slots.any(|slot| slot.input == input && slot.field.is_none())
-    }
-
     fn pipeline_arguments(
         &self,
         pipe: &mut Pipeline,
@@ -673,14 +671,13 @@ impl<'a> Lower<'a, '_> {
             .filter_map(|param| match param.source {
                 ParameterSource::Input { input } => Some(input),
                 _ => None,
-            })
-            .collect::<Set<_>>();
+            });
+        pipe.tested.extend(tested);
         for param in params.iter().filter(is_live) {
             let wrapper = is_wrapper(param);
             let mut guarded = guards.contains(&ValueId(param.id.0));
             if let ParameterSource::Input { input } = param.source
-                && tested.contains(&input)
-                && (wrapper || !self.is_collection(input))
+                && pipe.tested.contains(&input)
             {
                 pipe.inputs.insert(ViewInput::Binding { input });
                 guarded = true;
@@ -701,8 +698,10 @@ impl<'a> Lower<'a, '_> {
             }
             match param.source {
                 ParameterSource::Input { input } => {
+                    // The rows of a wished list are not stored in this instance.
                     if let Some(slot) = self.state.values().find(|s| s.input == input)
                         && slot.field.is_none()
+                        && self.plan.inputs[&input].wish.is_none()
                     {
                         let TypeDef::Array { element } = self.plan.types[param.ty.0 as usize]
                         else {
@@ -1531,6 +1530,7 @@ impl<'a> Lower<'a, '_> {
             nodes: pipe.nodes,
             inputs: pipe.inputs,
             parameters: pipe.parameters,
+            guards: pipe.guards,
             edge,
             value,
             mapped,

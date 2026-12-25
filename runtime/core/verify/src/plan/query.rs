@@ -407,13 +407,22 @@ impl QueryCheck<'_, '_> {
         require(self.query.inputs.contains(&required), UndeclaredQueryInput)
     }
 
-    // A guard list alone cannot account for refusal. The output must
-    // actually pass the availability argument to the named consumer.
+    // A guard list alone cannot account for refusal. The output, or a stage of a
+    // list, must actually pass the availability argument to the named consumer.
     fn guarded_wish(&self, input: InputId) -> Check<bool> {
-        let Some(output) = self.query.nodes.get(self.query.output.node.0 as usize) else {
-            return Ok(false);
-        };
-        let (function, arguments) = match &output.operator {
+        for (index, node) in self.query.nodes.iter().enumerate() {
+            let output = index == self.query.output.node.0 as usize;
+            if (output || matches!(node.operator, Operator::Project { .. }))
+                && self.guards_wish(node, input)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn guards_wish(&self, node: &QueryNode, input: InputId) -> Check<bool> {
+        let (function, arguments) = match &node.operator {
             Operator::ApplyWithArguments {
                 function,
                 arguments,

@@ -4128,7 +4128,15 @@ export default pattern((s:PatternState<State>)=>(RESULT));
             ),
             (
                 r#"{[UI]:<ul>{s.rows.map(row=><li>{isReady(s.board)?s.board.length:0}</li>)}</ul>}"#,
+                2,
+            ),
+            (
+                r#"{[UI]:<ul>{s.rows.filter(row=>isReady(s.board)).map(row=><li>{row.text}</li>)}</ul>}"#,
                 1,
+            ),
+            (
+                r#"{[UI]:<ul>{s.rows.filter(row=>isReady(s.own)).map(row=><li>{s.own}</li>)}</ul>}"#,
+                2,
             ),
         ] {
             let source = source.replace("own:", own).replace("RESULT", result);

@@ -1322,13 +1322,22 @@ impl Read<'_, '_> {
                     arguments,
                     function,
                     ..
+                }
+                | Operator::Project {
+                    arguments,
+                    function,
+                    ..
                 } = &node.operator
             {
                 self.charge(arguments.len())?;
+                // The function that the rows share gets the same arguments.
+                let shared = QueryArgument::shared_function(arguments);
                 for argument in arguments {
                     if let QueryArgument::GuardedParameter { id, path, .. } = argument {
-                        self.charge(path.len())?;
-                        explicit.push((*function, *id, path.as_slice()));
+                        for function in shared.iter().chain([function]) {
+                            self.charge(path.len())?;
+                            explicit.push((*function, *id, path.as_slice()));
+                        }
                     }
                 }
             }

@@ -2108,6 +2108,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     [UI]: <main>
         <ul>{s.rows.map(row=><li>{isUnavailable(s.name) ? "no name" : s.name}</li>)}</ul>
         <ol>{s.rows.filter(row=>isReady(s.name)).map(row=><li>{row.text}</li>)}</ol>
+        <ol>{s.rows.filter(row=>!isReady(s.name)).map(row=><li>{`${row.text} without`}</li>)}</ol>
     </main>
 }));
 "#;
@@ -2117,8 +2118,16 @@ export const Page = pattern((s:PatternState<State>)=>({
     let branch = fork_now(&mut owner, wishing.space, 23).await;
     let view = page.views.active["entry#Page.[UI]"];
     for (branch, seen, unseen) in [
-        (None, ["shared", "row"].as_slice(), ["no name"].as_slice()),
-        (Some(branch), &["no name"], &["shared", "row"]),
+        (
+            None,
+            ["shared", "row"].as_slice(),
+            ["no name", "row without"].as_slice(),
+        ),
+        (
+            Some(branch),
+            &["no name", "row without"],
+            &["shared", "row"],
+        ),
     ] {
         let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
         let request = request.encode_scoped(branch).unwrap();
