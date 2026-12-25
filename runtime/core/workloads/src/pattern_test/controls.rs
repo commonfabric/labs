@@ -726,9 +726,12 @@ impl Runner<'_> {
                 visible()
             ));
         }
-        if matches!(action, Activation::Press(Some(_))) && tag.contains('-') {
+        // The remove button that a chip draws has no tag.
+        let component = tag.is_empty() || tag.contains('-');
+        if matches!(action, Activation::Press(Some(_))) && component {
             return Err(format!(
-                "`at` needs a native element, and {} {name:?} is a `{tag}`, which sends no place",
+                "`at` needs a native element, and {} {name:?} belongs to a component, which sends \
+                 no place",
                 target.role
             ));
         }

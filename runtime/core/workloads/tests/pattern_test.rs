@@ -1514,10 +1514,15 @@ export const reviewed = test("a reviewed button", t => {
           onClick={keep(s)}>Keep</button>"#;
     let component = r#"<cf-button data-ui-action="Keep" discloses={[s.log]}
           onClick={keep(s)}>Keep</cf-button>"#;
+    // A chip draws its remove button itself.
+    let chip = r#"<cf-chip label="Keep" removable oncf-remove={fold(s)} />"#;
+    let removed = tests.replace(r#"button("Keep")"#, r#"button("Remove Keep")"#);
     assert!(main.contains(native));
-    let report = list_test(&main.replace(native, component), tests);
-    let message = "`at` needs a native element";
-    assert!(report.to_string().contains(message), "{report}");
+    for (element, tests) in [(component, tests), (chip, removed.as_str())] {
+        let report = list_test(&main.replace(native, element), tests);
+        let message = "`at` needs a native element";
+        assert!(report.to_string().contains(message), "{report}");
+    }
 }
 
 #[test]
