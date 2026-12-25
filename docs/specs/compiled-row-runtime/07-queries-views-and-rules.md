@@ -822,6 +822,22 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   its handler does not run meanwhile. Every run is charged, including one
   that faults or is refused. A held firing is recorded and is visible to
   whoever installed the rule.
+- **VIEW-112.** The events of issues (VIEW-90) are sent in rounds, so that a
+  long list does not keep the other users of its space waiting. A round has the
+  turn of the space, and a round that a change in another space causes has that
+  space reserved too. A rule sends at most one allowance (VIEW-69) for each
+  label class in a round, also where the round lasts longer than the interval.
+  A round that a commit or a read asks for sends all of that. Nobody waits for a
+  round that a change in another space causes, or that sends held events. Such a
+  round ends when its events have taken 50 milliseconds, or four times as long as
+  its trigger queries where that is longer. In each round every rule of an
+  instance can send one event, and the round begins with the instance that the
+  last one did not reach. After a change in another space, an event that runs as a
+  person does not wait for another round, because a later change would refuse it
+  (VIEW-95). After a round that left events, the next one starts after a pause of
+  at least the same length, in which all spaces of the round are free. If the
+  server stops between two rounds, it sends the rest after its start, and no
+  event twice.
 - **VIEW-95.** Where the trigger query of an issue (VIEW-90) is refused, or its
   rows cannot be loaded, the rule fires nothing.
   The operator's instrumentation receives the space, the plan, the rule, and
@@ -958,6 +974,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A firing over budget still runs its handler, and neither it nor a faulted run is charged | VIEW-69 | T-VIEW-15 | C-139 |
 | A collection grows until its rule's trigger query passes a bound, the rule never fires again, and nothing reports it | VIEW-95 | T-VIEW-15 | |
 | A rule takes another space that is occupied for a moment for a refusal, and never fires for that change | VIEW-95 | T-VIEW-15 | |
+| A change in another space makes a long list send its events, and neither space answers anybody until the last one is sent | VIEW-112 | T-VIEW-31 | |
 | One row of a shared list that a writer may not read, that faults, or that is expensive stops the events of all rows, or shows in the event of another row | VIEW-110 | T-VIEW-30 | |
 | Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
 | Pending firings are kept in a journal that a second engine over the same store overwrites, so firings are lost and an identifier is reused | VIEW-65, STORE-13, STORE-19 | T-VIEW-15, T-STORE-4 | C-139 |
@@ -1236,6 +1253,12 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   and a later commit sends it once the row is mended. A list that is sorted and shortened, or whose callback reads the
   index, the array or another list, sends all of its events or none, each with
   the label of the whole list.
+- **T-VIEW-31. Rounds of events.** A change in another space makes two instances
+  send an event for each of their rows, and a round sends only one. After every
+  round both spaces answer, and neither instance waits for the other one to
+  finish. The server stops between two rounds. After its next start every row has
+  sent its event once. A commit whose events take longer than the interval sends
+  one allowance, and the events that it leaves are sent in rounds too.
 
 ## Interfaces to other modules
 

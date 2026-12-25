@@ -24,9 +24,12 @@ use commonfabric_core_verify::VerifiedPlan;
 use std::{
     collections::{BTreeSet, btree_map::Entry},
     sync::Arc,
+    time::Instant,
 };
 
+mod round;
 mod settled;
+use round::Round;
 pub(in crate::directory::application) use settled::{RuleKey, Settled};
 
 /// The identity, row, argument and label of each event, and the rows that failed,
@@ -307,11 +310,13 @@ impl Live {
             {
                 let fired;
                 let deferred;
+                let mut round = Round::new(&self.application, scan.retained.is_none());
                 (self, fired, deferred) = self.evaluate_issues(
                     (actor, admitted.then_some((actor, peer))),
                     (target.instance, &installed),
                     None,
                     (Some(&mut scan), None),
+                    &mut round,
                     settings,
                 )?;
                 changed |= fired;
@@ -326,6 +331,7 @@ impl Live {
                     "delivered"
                 };
                 if let Some(deadline) = deferred {
+                    let deadline = deadline.max(round.next());
                     restore::defer_scan(
                         self.core.store().path(),
                         ingress,
@@ -432,16 +438,23 @@ impl Live {
         let mut unrun = !current;
         let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
-        for instance in self.core.rule_instances().collect::<Vec<_>>() {
-            let id = instance.instance_id;
+        let mut round = Round::new(&self.application, false);
+        let mut instances: Vec<_> = self.core.rule_instances().map(|i| i.instance_id).collect();
+        let first = self.application.next_instance.take();
+        if let Some(first) = instances.iter().position(|id| Some(*id) == first) {
+            instances.rotate_left(first);
+        }
+        for id in instances {
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
                 continue;
             };
             let installed = self.installed_plan(id, row.plan)?;
             let readable = self.reads_instance(id, actor)?;
             let person = (admitted && readable).then_some((actor, peer));
+            let personal =
+                |plan: &ExecutablePlan| runs(plan, true, |scope| scope == Scope::PerSpace);
             let mut fires = |plan: &ExecutablePlan| {
-                let personal = runs(plan, true, |scope| scope == Scope::PerSpace);
+                let personal = personal(plan);
                 unrun |= personal && !admitted;
                 personal && person.is_some() || runs(plan, false, |_| true)
             };
@@ -460,6 +473,13 @@ impl Live {
             if !fires(&installed.plan) {
                 continue;
             }
+            // A later change refuses the events that still wait to run as a
+            // person, so these do not wait for another round (VIEW-95).
+            if round.is_over() && (person.is_none() || !personal(&installed.plan)) {
+                self.application.next_instance.get_or_insert(id);
+                retry = Some(now());
+                continue;
+            }
             let target = *id.as_bytes();
             let changed;
             let deferred;
@@ -476,6 +496,7 @@ impl Live {
                         busy: &mut busy,
                     }),
                 ),
+                &mut round,
                 settings,
             )?;
             retry = retry.into_iter().chain(deferred).min();
@@ -592,12 +613,14 @@ impl Live {
     }
 
     /// Sends the events of the calls in the user scope that `view` reads for
-    /// `peer`, and publishes what they changed. Returns whether they changed
-    /// anything, and when the next event over its allowance may be sent.
+    /// `peer`, and publishes what they changed. The read can have been `awaited`,
+    /// or its events were held. Returns whether they changed anything, and when to
+    /// send those that are still held.
     pub(in crate::directory) fn fire_read_issues(
         self,
         peer: &Peer,
         (instance, installed, view): ([u8; 32], &InstancePlan, ViewId),
+        awaited: bool,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         // A refusal would be recorded, and the person could write later.
@@ -605,13 +628,16 @@ impl Live {
             return Ok((self, false, None));
         }
         let actor = peer.session.principal;
+        let mut round = Round::new(&self.application, awaited);
         let (mut live, changed, held) = self.evaluate_issues(
             (actor, Some((actor, Some(peer)))),
             (instance, installed),
             Some(view),
             (None, None),
+            &mut round,
             settings,
         )?;
+        let held = held.map(|at| at.max(round.next()));
         if changed {
             live.publish_response(instance)?;
         }
@@ -729,7 +755,9 @@ impl Live {
         Ok(Some((creator, peer.clone())))
     }
 
-    /// Evaluates the trigger queries and sends the events that have no marker.
+    /// Evaluates the trigger queries and sends the events that have no marker, as
+    /// many as the `round` and the allowance of each rule permit (VIEW-112).
+    /// Returns whether this changed anything, and when to send the others.
     /// The event of the person who `began` the chain led to the evaluation. They
     /// are also the `person` whose own events it sends, unless they may not write.
     fn evaluate_issues(
@@ -738,6 +766,7 @@ impl Live {
         (instance, installed): ([u8; 32], &InstancePlan),
         view: Option<ViewId>,
         (mut local, mut remote): (Option<&mut LocalScan>, Option<Remote<'_>>),
+        round: &mut Round,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         let source = local.as_ref().map(|scan| scan.batch);
@@ -759,6 +788,9 @@ impl Live {
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let mut incomplete = BTreeMap::new();
         let mut batches = settled::Batches::default();
+        // The passes can last longer than an interval, and all of them hold the
+        // space. So a rule has one allowance for all of them.
+        let mut allowances = BTreeMap::new();
         let mut passes = if checking_withdrawal {
             Passes::retry(plan)
         } else {
@@ -816,19 +848,21 @@ impl Live {
                 });
                 let time = now() / 1000;
                 let before = self.application.busy_sources.take();
-                let rows = binding::Reader::with_snapshot(&self.reader, time, || {
-                    let place = (instance, installed);
-                    let evaluate =
-                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
-                    let rows = evaluate(false);
-                    if crate::exec_core::cursor::check_loads() {
-                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
-                            let (projected, sent) = rows.as_ref()?;
-                            Some(comparable(plan, id, sent, &projected.labels))
-                        });
-                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
-                    }
-                    rows
+                let rows = round.query(|| {
+                    binding::Reader::with_snapshot(&self.reader, time, || {
+                        let place = (instance, installed);
+                        let evaluate =
+                            |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                        let rows = evaluate(false);
+                        if crate::exec_core::cursor::check_loads() {
+                            let [some, all] = [&rows, &evaluate(true)].map(|rows| {
+                                let (projected, sent) = rows.as_ref()?;
+                                Some(comparable(plan, id, sent, &projected.labels))
+                            });
+                            assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                        }
+                        rows
+                    })
                 })?;
                 let busy = self.application.busy_sources.replace(before);
                 if let Some(remote) = &mut remote
@@ -922,11 +956,17 @@ impl Live {
                 };
                 let time = self.application.sequencing.event_time(self.core.store())?;
                 #[cfg(test)]
-                let time = self.application.issue_time.map_or(time, |at| at as i64);
-                let allowance = Allowance::at(&rule.budget, time);
+                let time = self.application.test_time().map_or(time, |at| at as i64);
                 // VIEW-69 charges independent intervals for each trigger
                 // class. Refused events consume the same allowance.
-                let mut usage = allowance.usage(id, &projected.world, &projected.labels)?;
+                let (allowance, usage) = match allowances.entry(id) {
+                    Entry::Occupied(slot) => slot.into_mut(),
+                    Entry::Vacant(slot) => {
+                        let allowance = Allowance::at(&rule.budget, time);
+                        let used = allowance.usage(id, &projected.world, &projected.labels)?;
+                        slot.insert((allowance, used))
+                    }
+                };
                 let mut unmarked = Vec::new();
                 for event in events {
                     let marker = *event.marker.as_bytes();
@@ -992,6 +1032,17 @@ impl Live {
                         continue;
                     }
                     let depth = pinned.depth.max(1);
+                    let place = (instance, id);
+                    // A later change in the other space refuses what still waits
+                    // to run as a person (VIEW-95).
+                    let urgent = remote.is_some() && firing::personal(&rule.principal);
+                    if !urgent && round.holds(place) {
+                        if let Some(scan) = local.as_mut() {
+                            scan.deferred.insert(target.encode());
+                        }
+                        retry = Some(now());
+                        continue;
+                    }
                     if passes.leaves(depth) {
                         // An event of an earlier pass can still withdraw it.
                         if let Some(scan) = local.as_mut()
@@ -1013,6 +1064,7 @@ impl Live {
                     }
                     // A refused commit leaves no marker. A second pass records
                     // the refusal, so the call reads as an error (LANG-136).
+                    let began = Instant::now();
                     let mut refused = None;
                     let user = did(&actor.0);
                     loop {
@@ -1214,6 +1266,7 @@ impl Live {
                         let reason = report.outcomes.iter().find_map(|(_, o)| refusal(o));
                         refused = Some((reason.unwrap_or(ReasonClass::Policy), observed));
                     }
+                    round.sent(place, began);
                 }
             }
             if !passes.advance() {

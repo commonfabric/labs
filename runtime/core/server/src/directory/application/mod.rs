@@ -93,7 +93,13 @@ pub(super) struct Worker {
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
+    /// By how much each reading of `issue_time` moves it on.
+    #[cfg(test)]
+    pub(super) issue_step: u64,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
+    /// The instance whose rules the next round starts with, because the last one
+    /// ended before it.
+    next_instance: Option<commonfabric_core_ir::identity::Id>,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
     /// The plan and the cause that the operator was told of each failed rule.
@@ -186,6 +192,28 @@ impl Sequencing {
 }
 
 impl Worker {
+    /// The time that a test has set for the events of rules.
+    #[cfg(test)]
+    fn test_time(&mut self) -> Option<u64> {
+        let time = self.issue_time?;
+        self.issue_time = Some(time + self.issue_step);
+        Some(time)
+    }
+
+    /// How long a round sends events for which nobody waits, if a test decides
+    /// it. Where the test sets the time, the events can take as long as they do.
+    fn round_limit(&self) -> Option<Duration> {
+        #[cfg(test)]
+        {
+            let directory = self.directory.upgrade();
+            let rounds = directory.and_then(|d| d.rounds.lock().unwrap().clone());
+            let limit = rounds.map(|rounds| rounds.limit);
+            limit.or(self.issue_time.and(Some(Duration::MAX)))
+        }
+        #[cfg(not(test))]
+        None
+    }
+
     pub(super) fn clear_page(&mut self) {
         self.plans.forget_roots();
         self.pages.get_mut().page.lock().expect("index page").take();
@@ -398,6 +426,9 @@ impl Worker {
             settled_rules: Default::default(),
             #[cfg(test)]
             issue_time: None,
+            #[cfg(test)]
+            issue_step: 0,
+            next_instance: None,
             changed: None,
 
             plans: Default::default(),
