@@ -385,7 +385,8 @@ impl Live {
             if !admitted && !held.is_empty() {
                 let calls = restore::held_calls(self.core.store().path(), &held)?;
                 let refusals;
-                (self, refusals) = self.refuse_issues(&scan.writer, None, calls, settings)?;
+                (self, refusals) =
+                    self.refuse_issues(&scan.writer, None, calls, |_| false, settings)?;
                 // The scan waits for a plan that this build accepts.
                 if !refusals.unloaded.is_empty() {
                     continue;
@@ -610,7 +611,8 @@ impl Live {
         let unrecorded = unrun && left.iter().all(|target| earlier.contains(target));
         let refusals;
         let change = Some(cause.cut);
-        (self, refusals) = self.refuse_issues(&cause.writer, change, left, settings)?;
+        let replaced = |target: &EventTarget| !current || earlier.contains(target);
+        (self, refusals) = self.refuse_issues(&cause.writer, change, left, replaced, settings)?;
         waiting.extend(&refusals.unloaded);
         if !refusals.instances.is_empty() {
             for instance in refusals.instances {
@@ -793,11 +795,14 @@ impl Live {
     /// the allowance of the rule as a run does, and waits for it too (VIEW-69).
     /// A target without an owning row stands for a rule as a whole, which can be
     /// evaluated many times for one `change`. The refusal is recorded once.
+    /// `replaced` tells whether a later change took the place of the one that a
+    /// target waited for.
     fn refuse_issues(
         mut self,
         writer: &RuleWriter,
         change: Option<RuleCut>,
         targets: Vec<EventTarget>,
+        replaced: impl Fn(&EventTarget) -> bool,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Refusals)> {
         let mut refusals = Refusals::default();
@@ -870,16 +875,18 @@ impl Live {
                     continue;
                 }
             }
-            // If the person still has access, only the session that had it has
-            // ended, or a later change took the place of theirs. The refusal of
-            // an event without a call says nothing about that.
+            // The refusal of an event without a call does not say why.
             let id = Id::from_bytes(target.instance);
-            let access = held
-                && self.core.role(actor).is_some_and(Role::can_write)
-                && self.reads_instance(id, actor)?;
-            let reason = match access {
-                true => ReasonClass::Unavailable,
-                false => ReasonClass::Policy,
+            let reason = if !held {
+                ReasonClass::Policy
+            } else if !self.core.role(actor).is_some_and(Role::can_write) {
+                ReasonClass::Role(Role::Writer)
+            } else if !self.reads_instance(id, actor)? {
+                ReasonClass::Policy
+            } else if replaced(&target) {
+                ReasonClass::Unavailable
+            } else {
+                ReasonClass::ENDED
             };
             self = self.with_ingress()?;
             let time = self.issue_time()?;

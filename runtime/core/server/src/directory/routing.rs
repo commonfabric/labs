@@ -15506,7 +15506,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         }
         let refused = (
             Value::Bytes(other.session.principal.0.to_vec()),
-            Value::Record([(0, Value::text(&"policy".into())), (1, Value::Bool(false))].into()),
+            Value::Record([(0, Value::text(&"role".into())), (1, Value::Bool(false))].into()),
         );
         let pending = (
             Value::Bytes(granted.session.principal.0.to_vec()),
@@ -16190,8 +16190,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             Ok((errors, store.read(|s| s.scan_relation(told))?.len()))
         };
         // The server has no agent, so a run that starts ends at once.
-        let [started, refused] =
-            ["policy", "unavailable"].map(|reason| Value::text(&reason.into()));
+        let reason = match held {
+            Held::Ended => "session",
+            _ => "unavailable",
+        };
+        let [started, refused] = ["policy", reason].map(|reason| Value::text(&reason.into()));
         if matches!(
             held,
             Held::Followed | Held::Overtaken | Held::Replaced | Held::Unrun
@@ -21143,7 +21146,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             if ended {
                 // The call of a person without access reads as an error.
                 let held = before.iter().find(|row| row.id == key[36..]).unwrap();
-                let error = [(0, Value::text(&"policy".into())), (1, Value::Bool(false))];
+                let error = [(0, Value::text(&"role".into())), (1, Value::Bool(false))];
                 assert_eq!(held.fields[&11], Value::Record(error.into()));
                 assert_eq!(
                     held.fields[&7],

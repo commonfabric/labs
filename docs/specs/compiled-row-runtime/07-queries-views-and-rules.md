@@ -793,30 +793,32 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   firing is written (VIEW-65), so no party chooses it afterwards. The check of
   VIEW-67 is made for that principal when the firing runs. A person whose
   access ended between the write and the firing causes a refusal, which is
-  recorded. An event of an `agent` call that the budget held back (VIEW-69)
-  then reads as the error `policy`. It reads as `unavailable` where the person
-  still has access and only the session that lent its authority has ended
-  (XSPACE-70). That also happens when the session of the person's own device
-  ends, because the runtime does not support the event without that session yet.
-  An event of a user-scope call is not refused then. The next act or read of the
-  same person sends it, but not while an open session whose read caused it waits
-  to send it. A page that reads the call meanwhile evaluates it again when the
-  budget renews, so it sends the event if the other session has ended by then.
-  Where the instance's creator may no longer write to the space or read the
-  instance, an event that would run as the creator is refused at the next
-  evaluation that a person who may write causes and in which the trigger has the
-  event for that person. The call then reads as the error `creator-lost-access`,
-  labeled with the trigger. The error tells whoever reads the call that its
-  creator has lost access. It needs no label for that, because everyone who
-  reads the space may read its member list (SPACE-16). As after every refusal,
-  that key sends nothing more, and events under other keys are sent once the
-  creator has access. An event that runs as the creator does not depend on the
-  act that caused it: where it was held (VIEW-69) and its retry does not send
-  it, or a newer change in another space replaced the one that caused it, the
-  next evaluation of the instance sends it. Where the causing event of a
-  person's firing came from a session with an `acts-for` link, the firing is
-  bound by that chain as the event was (IDENT-14) and records the same delegate
-  (IDENT-16).
+  recorded. An event of an `agent` call that the budget held back (VIEW-69) then
+  reads as an error: `role` where the person may no longer write to the space,
+  `policy` where they may no longer read the instance, and `session` where they
+  still have access and only the session that lent its authority has ended
+  (XSPACE-70). The error has the label of the event, so it tells this to those
+  who may see the event. That also happens when the session of the person's own
+  device ends, because the runtime does not support the event without that
+  session yet. An event of a user-scope call is not refused then. The next act
+  or read of the same person sends it, but not while an open session whose read
+  caused it waits to send it. A page that reads the call meanwhile evaluates it
+  again when the budget renews, so it sends the event if the other session has
+  ended by then. Where the instance's creator may no longer write to the space
+  or read the instance, an event that would run as the creator is refused at the
+  next evaluation that a person who may write causes and in which the trigger
+  has the event for that person. The call then reads as the error
+  `creator-lost-access`, labeled with the trigger. The error tells whoever reads
+  the call that its creator has lost access. It needs no label for that, because
+  everyone who reads the space may read its member list (SPACE-16). As after
+  every refusal, that key sends nothing more, and events under other keys are
+  sent once the creator has access. An event that runs as the creator does not
+  depend on the act that caused it: where it was held (VIEW-69) and its retry
+  does not send it, or a newer change in another space replaced the one that
+  caused it, the next evaluation of the instance sends it. Where the causing
+  event of a person's firing came from a session with an `acts-for` link, the
+  firing is bound by that chain as the event was (IDENT-14) and records the same
+  delegate (IDENT-16).
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an

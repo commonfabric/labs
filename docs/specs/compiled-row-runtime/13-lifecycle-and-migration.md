@@ -335,10 +335,10 @@ source with the plan.
   plan. A rule that runs as the person who made the change (VIEW-90) no longer
   does if that space has changed again without a person's event, for example by
   a release that it follows. History keeps the batch of a request only until the
-  request expires (STORE-64), so a reply that waits longer can be lost. An upgrade of the lineage treats waiting work as it treats that of
-  any instance: a reply to the replaced plan is refused, and its result is not
-  delivered. A rule on new members does not run for those who join while its
-  plan cannot run.
+  request expires (STORE-64), so a reply that waits longer can be lost. An
+  upgrade of the lineage treats waiting work as it treats that of any instance:
+  a reply to the replaced plan is refused, and its result is not delivered. A
+  rule on new members does not run for those who join while its plan cannot run.
 
   An owner can save a new version of an unavailable instance, or of one that
   is bound to it. The comparison (LIFE-10) needs the replaced plan and its
