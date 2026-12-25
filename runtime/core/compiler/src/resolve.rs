@@ -6,7 +6,10 @@ use crate::{
     frontend::Origin,
     limits::Budget,
     spans::{GetSpan, Span},
-    types::{Facts, Fields, Key, Source, Ty},
+    types::{
+        Facts, Fields, Key, Source, Ty,
+        complete::{Sight, Step},
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -184,34 +187,6 @@ impl<'a> Body<'a> {
             Statement::ReturnStatement(st) => st.argument.as_ref(),
             _ => self.returned(),
         }
-    }
-
-    /// Every value that the body can return, and the number of statements in it.
-    pub fn results(self) -> (Vec<&'a Expression<'a>>, usize) {
-        let mut found = vec![];
-        let mut count = 0;
-        let mut rest: Vec<&'a Statement<'a>> = self.body.statements.iter().collect();
-        while let Some(statement) = rest.pop() {
-            count += 1;
-            match statement {
-                Statement::ExpressionStatement(st) if self.expression => found.push(&st.expression),
-                Statement::ReturnStatement(st) => found.extend(&st.argument),
-                Statement::BlockStatement(st) => rest.extend(&st.body),
-                Statement::IfStatement(st) => {
-                    rest.push(&st.consequent);
-                    rest.extend(&st.alternate);
-                }
-                Statement::SwitchStatement(st) => {
-                    rest.extend(st.cases.iter().flat_map(|case| &case.consequent))
-                }
-                Statement::ForStatement(st) => rest.push(&st.body),
-                Statement::ForOfStatement(st) => rest.push(&st.body),
-                Statement::WhileStatement(st) => rest.push(&st.body),
-                Statement::DoWhileStatement(st) => rest.push(&st.body),
-                _ => {}
-            }
-        }
-        (found, count)
     }
 
     /// The value of a body that has only an expression or ends in a `return`.
@@ -549,6 +524,42 @@ impl<'a> Graph<'a, '_> {
             .expressions
             .get(&(file.into(), span.start, span.end))
             .ok_or_else(|| self.error(file, span, "PLAN-14", "missing checked expression type"))
+    }
+
+    /// The optional fields of `wanted` that the type of `e` leaves out and that
+    /// the compiler sees to be absent from its record. Also gives whether these
+    /// are all that the type leaves out.
+    pub fn absent(
+        &mut self,
+        file: &str,
+        e: &Expression<'a>,
+        wanted: &Ty,
+    ) -> Result<(Vec<Vec<Step>>, bool)> {
+        let Ok(given) = self.checked(file, e.get_inner_expression().span()) else {
+            return Ok((vec![], false));
+        };
+        let given = given.clone();
+        let sight = Sight {
+            sources: self.sources,
+            declared: &self.facts.declared,
+        };
+        sight.absent(self.budget, file, &[e], (&given, wanted))
+    }
+
+    /// Whether the type of `e` leaves out optional fields of `wanted`, and the
+    /// compiler sees that its record has none of them.
+    pub fn completes(&mut self, file: &str, e: &Expression<'a>, wanted: &Ty) -> Result<bool> {
+        let (absent, all) = self.absent(file, e, wanted)?;
+        Ok(all && !absent.is_empty())
+    }
+
+    /// Whether the compiler sees what the value of `e` has at `path`.
+    pub fn sees(&mut self, file: &str, e: &Expression<'a>, path: &[Step]) -> Result<bool> {
+        let sight = Sight {
+            sources: self.sources,
+            declared: &self.facts.declared,
+        };
+        sight.complete(self.budget, file, e, path)
     }
 
     pub fn operation(&self, file: &str, call: &CallExpression) -> Result<&Ty> {

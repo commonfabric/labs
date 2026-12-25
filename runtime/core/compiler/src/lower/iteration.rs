@@ -839,35 +839,18 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("use fixed callback parameters"));
             }
             let mut value = value.clone();
-            // As for the argument of a named function.
-            let place = (f.file.clone(), param.pattern.span().start);
-            if param.type_annotation.is_some()
-                && let Some(declared) = self.graph.facts.bindings.get(&place).cloned()
-            {
-                let declared = match param.initializer {
-                    Some(_) => declared.optional(),
-                    None => declared,
-                };
-                value = self.record_argument(f, value, &declared, None)?;
-            }
             if let Some(default) = &param.initializer
                 && let TypeDef::Optional { value: ty } = self.plan.types[value.ty.0 as usize]
             {
-                // The default can lack optional fields of the declared type.
-                let ty = match self.graph.facts.bindings.get(&place) {
-                    Some(declared)
-                        if param.type_annotation.is_some()
-                            && matches!(self.plan.types[ty.0 as usize], TypeDef::Record { .. }) =>
-                    {
-                        let declared = declared.clone();
-                        let declared = self.scalar(&declared)?;
-                        self.with_fields(&f.file, declared, ty, &[])?
-                    }
+                // The default is checked against the declared type, which can
+                // name further optional fields.
+                let place = (f.file.clone(), param.pattern.span().start);
+                let declared = self.graph.facts.bindings.get(&place).cloned();
+                let ty = match declared.filter(|ty| matches!(ty, Ty::Record(_))) {
+                    Some(declared) if param.type_annotation.is_some() => self.scalar(&declared)?,
                     _ => ty,
                 };
-                value = self.value_or(f, value, (ty, None), param.span, |this, inner| {
-                    this.expected(inner, default, ty)
-                })?;
+                value = self.with_default(f, value, default, ty, param.span)?;
             }
             self.bind_value(f, &param.pattern, value)?;
         }

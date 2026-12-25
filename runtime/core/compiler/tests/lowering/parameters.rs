@@ -60,154 +60,318 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
              const both = (row?: Row) => { const r: Row = row || { size: 3 }; return `${r.note ?? \"\"}${r.size ?? 0}`; };",
             "s.size = size() + size({ note: t }); s.text = `${note()}${note({ size: 1 })}${both()}${both({ note: t })}`;",
         ),
-        (
-            "type Row = { note?: string; size: number }; \
-             const note = (row: Row) => row.note ?? \"\";",
-            "const plain = { size: 2 }; const noted = { note: t, size: 1 }; \
-             s.text = note(i > 1 ? { size: i } : { note: t, size: 1 }) + note(i > 1 ? plain : noted);",
-        ),
-        (
-            "type Row = { size: number; note?: string }; \
-             const note = (row: Row) => row.note ?? \"\"; \
-             const pick = (row?: Row) => { const plain = { size: 1 }; return note(row ?? plain); }; \
-             const or = (row?: Row) => { const plain = { size: 1 }; return row || plain; }; \
-             const early = (row: Row, now: boolean) => { const plain = { size: 1 }; if (now) return row; return plain; };",
-            "const row: Row = { size: 2, note: t }; const plain = { size: 3 }; const list = [plain, row]; \
-             s.text = pick(row) + note(or(row)) + note(early(row, i > 1)) + list.map(note).join() + note(i > 1 ? row : plain);",
-        ),
-        (
-            "type Row = { size: number; note?: string }; \
-             const note = (row: Row) => row.note ?? \"\"; \
-             const size = (row: { size: number }) => note(row); \
-             const either = (row: { size: number } | null) => row ? note(row) : \"-\";",
-            "const row = { size: 2, note: t, color: \"red\" }; s.text = size(row) + either(row) + either(null);",
-        ),
-        (
-            "type Kind = \"a\" | \"b\"; \
-             const name = (n: number, t = n > 2 ? \"big\" : \"small\") => t; \
-             const only = (kind: Kind) => kind === \"a\" ? 1 : 2; \
-             const both = (kind: Kind, other = kind) => only(kind) + only(other);",
-            "s.text = name(i) + name(i, t); s.size = both(\"a\") + both(\"a\", \"b\");",
-        ),
-        (
-            "type Row = { size: number; note?: string };",
-            "s.text = [undefined, { size: 1, note: t }].map((row: Row = { size: 0 }) => row.note ?? \"\").join(); \
-             s.nums = [i > 1 ? 1 : undefined].map((x = 9) => x);",
-        ),
-        (
-            "type Row = { size: number; note?: string }; const note = (row: Row) => row.note ?? \"\";",
-            "const plain = { size: 1 }; const list = [plain, { size: 2, note: t }]; \
-             s.text = list.map(note).join();",
-        ),
-        // A spread can leave out a field that nothing reads later.
-        (
-            "type Row = { size: number; note?: string };",
-            "const row: Row = { size: 1, note: t }; const list: { size: number }[] = []; \
-             list.push({ ...row }); s.size = list.length;",
-        ),
-        // A helper returns more than its type says, and nothing reads it later.
-        (
-            "type Row = { size: number; note?: string }; \
-             const strip = (r: { size: number }) => ({ ...r, up: r.size + 1 });",
-            "const row: Row = { size: 1, note: t }; const box = { best: strip(row) }; \
-             const out: { size: number; up: number }[] = []; out.push(strip(row)); \
-             let best = strip({ size: 0 }); best = strip(row); \
-             const top = [row].map((r) => strip(r)).reduce((m, x) => x.up > m.up ? x : m, { size: 0, up: 0 }); \
-             s.size = box.best.up + out.length + best.up + top.up; s.text = JSON.stringify(strip(row));",
-        ),
-        // TypeScript knows that a record written in place lacks the field, at
-        // any depth, and names the field in the joined type.
-        (
-            "type Row = { size: number; note?: string }; type Box = { a: Row }; \
-             const pick = (first: boolean, row: Row) => { if (first) return { a: { size: 1 } }; return { a: row }; }; \
-             const note = (box: Box) => box.a.note ?? \"\";",
-            "const row: Row = { size: 1, note: t }; \
-             const list = [{ a: { size: 1 } }, { a: row }]; \
-             const deep = i > 1 ? { a: { b: { size: 1 } } } : { a: { b: row } }; \
-             const either = i > 1 ? { a: i > 2 ? { size: 1 } : { size: 2 } } : { a: row }; \
-             const c: Box = i > 1 ? { a: { size: 1 } } : { a: row }; \
-             s.text = list.map((x) => x.a.note ?? \"\").join() + (deep.a.b.note ?? \"\") \
-               + (either.a.note ?? \"\") + (c.a.note ?? \"\") \
-               + (pick(i > 1, row).a.note ?? \"\") + note(i > 1 ? { a: { size: 1 } } : { a: row }) \
-               + ns.map((n) => n > 1 ? { a: { size: n } } : { a: row }).map((x) => x.a.note ?? \"\").join(); \
-             s.size = [{ a: { size: 1 } }, { a: row }].length;",
-        ),
-        // `null` beside a record that is written in place changes nothing.
-        (
-            "type Row = { size: number; note?: string };",
-            "const row: Row | null = i > 3 ? { size: 1, note: t } : null; \
-             const either = i > 2 ? { a: i > 1 ? null : { size: 1 } } : { a: row }; \
-             s.text = either.a?.note ?? \"\";",
-        ),
-        // Nothing reads the copy that `JSON.stringify` gets.
-        (
-            "type Row = { size: number; note?: string }; \
-             const save = (r: { size: number }) => JSON.stringify(r); const note = (r: Row) => r.note ?? \"\";",
-            "const row: Row = { size: 1, note: t }; s.text = save(row) + note({ size: 1 });",
-        ),
-        // The declared type names a field that the joined type would leave out.
-        (
-            "type Row = { size: number; note?: string };",
-            "const row: Row = { size: 1, note: t }; const plain = { size: 2 }; \
-             const c: { a: Row } = i > 1 ? { a: plain } : { a: row }; s.text = c.a.note ?? \"\";",
-        ),
-        // The later field decides, whatever the first record has lost.
-        (
-            "type Row = { size: number; note?: string }; const note = (row: Row) => row.note ?? \"\";",
-            "const row: Row = { size: 1, note: t }; const list: { size: number }[] = []; \
-             list.push({ ...row }); s.text = list.map((a) => note({ ...a, note: \"z\" })).join();",
-        ),
-        // A guard leaves one case of a tagged union.
-        (
-            "type Round = { kind: \"round\"; r: number }; type Named = { kind: \"named\"; name: string }; \
-             type Shape = Round | Named; \
-             const pick = (x: Shape): Round | undefined => { if (x.kind === \"round\") return x; return undefined; }; \
-             const choose = (x: Shape) => x.kind === \"round\" ? x : null;",
-            "const shapes: Shape[] = [{ kind: \"round\", r: i }, { kind: \"named\", name: t }]; \
-             const out: Round[] = []; \
-             for (const x of shapes) { if (x.kind === \"round\") { \
-               out.push(x); const list = [x]; const both = { x, n: 1 }; const y: Round = x; \
-               s.size = list.length + both.n + both.x.r + y.r + (pick(x)?.r ?? 0) + (choose(x)?.r ?? 0); \
-             } } \
-             s.nums = out.map((x) => x.r).concat(choose({ kind: \"round\", r: 3 })?.r ?? 0);",
-        ),
-        (
-            "type Box = { nums: number[]; note?: string }; \
-             const grow = (box: Box): number => { box.nums.push(4); return box.nums.length; };",
-            "const own = [1]; const box = { nums: own }; s.size = grow(box); s.nums = own;",
-        ),
-        (
-            "",
-            "const plain = { size: 1 }; const list = [plain, { size: 2, note: t }]; s.size = list.length;",
-        ),
     ] {
         if let CompileResponse::Rejected(found) = parity(&source(declarations, body)) {
             refused.push(format!("{declarations} {body}: {found:?}"));
         }
     }
-    // One of two records keeps a field that the joined type does not name.
-    for size in [
-        "c.size",
-        "taken",
-        "(i > 1 ? plain : row).size",
-        "size(i > 1 ? plain : row)",
-        "pick(i > 1, plain, row).size",
-        "either(i > 1, plain, row).size",
-        "[i > 1 ? plain : row].length",
+    assert!(refused.is_empty(), "{refused:#?}");
+}
+
+const ROW: &str = "type Row = { size: number; note?: string }; type Box = { a: Row; b?: string }; \
+     const note = (row: Row) => row.note ?? \"\"; const deep = (box: Box) => box.a.note ?? \"\"; \
+     const notes = (rows: readonly Row[]) => rows.map(note).join();";
+
+/// The compiler sees which fields a record has that is written in place, or that
+/// a constant without a declared type holds.
+#[test]
+fn a_record_that_the_compiler_sees_can_leave_out_optional_fields() {
+    let mut refused = vec![];
+    for (declarations, body) in [
+        (
+            "",
+            "s.text = note({ size: 1 }) + deep({ a: { size: 1 } }) + notes([{ size: 1 }, row]);",
+        ),
+        (
+            "",
+            "const plain = { size: 1 }; s.text = note(plain) + deep({ a: plain }) + notes([plain, row]);",
+        ),
+        (
+            "",
+            "const box = { a: { size: 1 } }; s.text = deep(box) + deep({ ...box }) + note({ ...box.a, size: 2 });",
+        ),
+        (
+            "",
+            "const plain = { size: 1 }; const other = plain; s.text = note(other) + note({ ...plain }) + note((plain));",
+        ),
+        ("const plain = { size: 1 };", "s.text = note(plain);"),
+        (
+            "",
+            "const plain = { size: 1 }; const typed: Row = plain; const list: Row[] = [plain]; list.push(plain); \
+              s.text = note(typed) + list.map(note).join();",
+        ),
+        (
+            "",
+            "const chosen = i > 1 ? { size: 1 } : undefined; const none = i > 1 ? { size: 1 } : null; \
+              const either = (one?: Row, two: Row | null = null) => (one?.note ?? \"\") + (two === null ? \"\" : note(two)); \
+              s.text = either(chosen) + either(undefined, none);",
+        ),
+        // A choice with a wider record.
+        (
+            "",
+            "const plain = { size: 1 }; const noted = { note: t, size: 1 }; \
+              s.text = note(i > 1 ? { size: i } : row) + note(i > 1 ? row : plain) + note(i > 1 ? plain : row) \
+                + note(i > 1 ? { size: i } : { note: t, size: 1 }) + note(i > 1 ? plain : noted);",
+        ),
+        (
+            "const pick = (row?: Row) => { const plain = { size: 1 }; return note(row ?? plain); }; \
+          const or = (row?: Row) => row || { size: 1 }; const other = (row?: Row): Row => { const plain = { size: 1 }; return row || plain; }; \
+          const early = (row: Row, now: boolean) => { if (now) return row; return { size: 1 }; }; \
+          const typed = (row: Row, now: boolean): Row => { const plain = { size: 1 }; if (now) return plain; return row; };",
+            "s.text = pick(row) + pick() + note(or(row)) + note(other(row)) + note(early(row, i > 1)) + note(typed(row, i > 1));",
+        ),
+        // The type of the choice names the field, at any depth, as in TypeScript.
+        (
+            "const pick = (first: boolean, row: Row) => { if (first) return { a: { size: 1 } }; return { a: row }; };",
+            "const list = [{ size: 1 }, row]; const back = [row, { size: 1 }]; const boxes = [{ a: { size: 1 } }, { a: row }]; \
+          const three = i > 1 ? { a: { b: { size: 1 } } } : { a: { b: row } }; \
+          const either = i > 1 ? { a: i > 2 ? { size: 1 } : { size: 2 } } : { a: row }; \
+          const lists = i > 1 ? { rows: [{ size: 1 }] } : { rows: [row] }; \
+          s.text = (list[0]?.note ?? \"\") + (back[0]?.note ?? \"\") + boxes.map((x) => x.a.note ?? \"\").join() \
+            + (three.a.b.note ?? \"\") + (either.a.note ?? \"\") + (lists.rows[0]?.note ?? \"\") + (pick(i > 1, row).a.note ?? \"\") \
+            + ns.map((n) => n > 1 ? { a: { size: n } } : { a: row }).map((x) => x.a.note ?? \"\").join();",
+        ),
+        (
+            "",
+            "const maybe: Row | null = i > 3 ? { size: 1, note: t } : null; \
+              const either = i > 2 ? { a: i > 1 ? null : { size: 1 } } : { a: maybe }; s.text = either.a?.note ?? \"\";",
+        ),
+        (
+            "",
+            "const plain = { size: 2 }; const c: { a: Row } = i > 1 ? { a: plain } : { a: row }; s.text = c.a.note ?? \"\";",
+        ),
+        // The value of a field is not copied with the record.
+        (
+            "type Nums = { nums: number[]; note?: string }; \
+          const grow = (box: Nums): number => { box.nums.push(4); return box.nums.length; };",
+            "const own = [1]; const box = { nums: own }; s.size = grow(box); s.nums = own;",
+        ),
+        (
+            "",
+            "s.text = [undefined, { size: 1, note: t }].map((row: Row = { size: 0 }) => row.note ?? \"\").join(); \
+              s.nums = [i > 1 ? 1 : undefined].map((x = 9) => x);",
+        ),
+        (
+            "type Kind = \"a\" | \"b\"; \
+          const name = (n: number, t = n > 2 ? \"big\" : \"small\") => t; \
+          const only = (kind: Kind) => kind === \"a\" ? 1 : 2; \
+          const both = (kind: Kind, other = kind) => only(kind) + only(other);",
+            "s.text = name(i) + name(i, t); s.size = both(\"a\") + both(\"a\", \"b\");",
+        ),
+        // A narrower type can name fewer fields than the record has. Nothing
+        // reads the field where it is lost.
+        (
+            "const size = (r: { size: number }) => note(r);",
+            "const more = { size: 2, note: t, color: \"red\" }; s.text = size(more);",
+        ),
+        (
+            "",
+            "const list: { size: number }[] = []; list.push({ ...row }); s.size = list.length; \
+              s.nums = list.map((r) => r.size); s.text = list.map((r) => note({ ...r, note: \"z\" })).join();",
+        ),
+        (
+            "const strip = (r: { size: number }) => ({ ...r, up: r.size + 1 });",
+            "const box = { best: strip(row) }; const out: { size: number; up: number }[] = []; out.push(strip(row)); \
+          let best = strip({ size: 0 }); best = strip(row); \
+          const top = [row].map((r) => strip(r)).reduce((m, x) => x.up > m.up ? x : m, { size: 0, up: 0 }); \
+          s.size = box.best.up + out.length + best.up + top.up; s.text = JSON.stringify(strip(row));",
+        ),
+        (
+            "",
+            "const p: { x?: Row } = { x: row }; const c = { x: { size: 0 }, ...p }; s.text = c.x.note ?? \"\";",
+        ),
+        (
+            "",
+            "const plain = { size: i }; const filled = { note: \"none\", ...plain }; \
+              const list: { size: number }[] = []; list.push({ ...row }); s.text = filled.note; s.size = list.length;",
+        ),
     ] {
-        let declarations = "type Row = { size: number; note?: string }; \
-             const size = (r: { size: number }) => r.size; \
-             const pick = (first: boolean, a: { size: number }, b: Row) => first ? a : b; \
-             const either = (first: boolean, a: { size: number }, b: Row) => { if (first) return a; return b; };";
-        let body = format!(
-            "const row: Row = {{ size: 1, note: t }}; const plain = {{ size: i }}; \
-             const c = i > 1 ? plain : row; const {{ size: taken }} = i > 1 ? plain : row; s.size = {size};"
-        );
-        if let CompileResponse::Rejected(found) = parity(&source(declarations, &body)) {
-            refused.push(format!("{size}: {found:?}"));
+        let declarations = format!("{ROW} {declarations}");
+        let body = format!("const row: Row = {{ size: 1, note: t }}; {body}");
+        if let CompileResponse::Rejected(found) = parity(&source(&declarations, &body)) {
+            refused.push(format!("{declarations} {body}: {found:?}"));
         }
     }
     assert!(refused.is_empty(), "{refused:#?}");
+}
+
+/// A value from elsewhere can have a field that its type does not name, so it
+/// does not stand for a type that names the field.
+#[test]
+fn a_record_that_can_have_a_hidden_field_is_refused_where_the_field_is_read() {
+    let unknown = "does not name the field `note`. Declare the type of the value with `note?`, \
+                   or write the record in place with its fields";
+    let extra = "also has the field `note`, which the type expected here does not have. Declare \
+                 that type with `note?`";
+    let strip = "const strip = (r: { size: number }) => ({ ...r });";
+    let mut wrong = vec![];
+    for (declarations, body, reason) in [
+        // The record of a parameter, a call, a list or an annotated constant.
+        (
+            strip,
+            "s.text = [row].map((item) => note(strip(item))).join();",
+            unknown,
+        ),
+        (
+            strip,
+            "s.text = JSON.stringify([row].map((item) => note(strip(item))));",
+            unknown,
+        ),
+        (
+            strip,
+            "s.text = JSON.stringify({ all: note({ ...strip(row) }) });",
+            unknown,
+        ),
+        (
+            "const again = (r: { size: number }) => note({ ...r });",
+            "s.text = again({ size: 1 });",
+            unknown,
+        ),
+        (
+            "const again = (r: { size: number }) => { const c = { ...r }; return note(c); };",
+            "s.text = again({ size: 1 });",
+            unknown,
+        ),
+        (
+            "const again = (r: { size: number } | null) => r ? note(r) : \"-\";",
+            "s.text = again(null);",
+            unknown,
+        ),
+        (
+            "const again = (box: { a: { size: number } }) => note(box.a);",
+            "s.text = again({ a: { size: 1 } });",
+            unknown,
+        ),
+        (
+            "const save = (r: { size: number }) => JSON.stringify(r);",
+            "s.text = save(row);",
+            extra,
+        ),
+        (
+            "",
+            "const plain: { size: number } = { size: 1 }; s.text = note(plain);",
+            unknown,
+        ),
+        (
+            "",
+            "const list = [{ size: 1 }]; s.text = notes(list);",
+            unknown,
+        ),
+        (
+            "",
+            "const list = [{ size: 1 }]; s.text = list.map(note).join();",
+            unknown,
+        ),
+        (
+            "",
+            "const box = { rows: [{ size: 1 }] }; const all = (box: { rows: readonly Row[] }) => notes(box.rows); s.text = all(box);",
+            unknown,
+        ),
+        (
+            "",
+            "const list: { size: number }[] = []; list.push({ ...row }); s.text = list.map(note).join();",
+            unknown,
+        ),
+        (
+            "",
+            "const list: { size: number }[] = [{ size: 2 }]; s.text = list.map(note).join(); list.push({ ...row });",
+            unknown,
+        ),
+        (
+            "",
+            "let plain = { size: 1 }; plain = row; s.size = plain.size;",
+            extra,
+        ),
+        // A choice whose narrower record comes from elsewhere.
+        (
+            "const pick = (first: boolean, a: { size: number }, b: Row) => first ? a : b;",
+            "s.size = pick(i > 1, { size: 1 }, row).size;",
+            unknown,
+        ),
+        (
+            "const pick = (first: boolean, a: { size: number }, b: Row) => { if (first) return a; return b; };",
+            "s.size = pick(i > 1, { size: 1 }, row).size;",
+            unknown,
+        ),
+        (
+            "const pick = (a: { size: number }, b?: Row) => note(b ?? a);",
+            "s.text = pick({ size: 1 }, row);",
+            unknown,
+        ),
+        (
+            "type Dot = { kind: \"dot\"; note?: string }; type Shape = Dot | { kind: \"box\"; side: number }; \
+          const read = (x: Shape) => x.kind === \"dot\" ? x.note ?? \"\" : \"\"; const pick = (a: { size: number }) => read({ kind: \"dot\", ...a });",
+            "s.text = pick({ size: 1 });",
+            unknown,
+        ),
+        (
+            "const pick = (a: { size: number }, b: Row) => deep(a.size > 1 ? { a } : { a: b });",
+            "s.text = pick({ size: 1 }, row);",
+            unknown,
+        ),
+        // TypeScript reads such a choice with the fields that both types name.
+        (
+            "",
+            "const plain = { size: 1 }; const list = [plain, row]; s.size = list.length;",
+            unknown,
+        ),
+        (
+            "",
+            "const plain = { size: 1 }; const list = [row, plain]; s.size = list.length;",
+            extra,
+        ),
+        (
+            "",
+            "const plain = { size: 1 }; const c = i > 1 ? plain : row; s.size = c.size;",
+            unknown,
+        ),
+        (
+            "",
+            "const plain = { size: 1 }; const maybe: Row | undefined = i > 1 ? row : undefined; s.size = (maybe ?? plain).size;",
+            unknown,
+        ),
+        (
+            "",
+            "const plain = { size: 1 }; const list = [{ a: plain }, { a: row }]; s.size = list.length;",
+            unknown,
+        ),
+        (
+            "",
+            "const plain = { size: 1 }; const list = [plain, { size: 2, note: t }]; s.size = list.length;",
+            extra,
+        ),
+    ] {
+        let declarations = format!("{ROW} {declarations}");
+        let body = format!("const row: Row = {{ size: 1, note: t }}; {body}");
+        match parity(&source(&declarations, &body)) {
+            CompileResponse::Rejected(found) => {
+                if found[0].rule != "PLAN-61" || !found[0].message.contains(reason) {
+                    wrong.push(format!("{body}: {found:?}"));
+                }
+            }
+            _ => wrong.push(format!("compiled: {declarations} {body}")),
+        }
+    }
+    // A stored row, and the spread of one.
+    for read in [
+        "note(strip(item))",
+        "note({ ...strip(item) })",
+        "note(item.size > 1 ? strip(item) : item)",
+    ] {
+        let response = parity(&request(&format!(
+            r#"import {{ handler, pattern, type PatternState, type Default }} from '@commonfabric/pattern-language';
+type State = {{ items: Default<{{ size: number; note?: string }}[], []>; text: Default<string, ""> }};
+{ROW} {strip}
+const load = handler<{{ t: string }}, State>((_, s) => {{ s.text = s.items.map((item) => {read}).join(); }});
+export default pattern((s: PatternState<State>) => ({{ text: s.text, items: s.items, load: load(s) }}));"#
+        )));
+        match response {
+            CompileResponse::Rejected(found) if found[0].message.contains(unknown) => {}
+            CompileResponse::Rejected(found) => wrong.push(format!("{read}: {found:?}")),
+            _ => wrong.push(format!("compiled: {read}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The comparator of a view reads the defaults of the fields of both rows.
@@ -309,28 +473,6 @@ fn a_call_or_a_default_that_cannot_work_says_why() {
             "String is not assignable to Number",
         ),
         (
-            "type Row = { size: number; note?: string };",
-            "const row: Row = { size: 1, note: t }; let plain = { size: 1 }; plain = row; s.size = plain.size;",
-            "also has the field `note`",
-        ),
-        (
-            "type Row = { size: number; note?: string }; const note = (row: Row) => row.note ?? \"\";",
-            "const row: Row = { size: 1, note: t }; const list: { size: number }[] = []; \
-             list.push({ ...row }); s.text = list.map(note).join();",
-            "a type with only `size`",
-        ),
-        (
-            "type Row = { size: number; note?: string }; const note = (row: Row) => row.note ?? \"\";",
-            "const row: Row = { size: 1, note: t }; const list: { size: number }[] = [{ size: 2 }]; \
-             s.text = list.map(note).join(); list.push({ ...row }); s.size = list.length;",
-            "also has the field `note`",
-        ),
-        (
-            "const notes = (rows: readonly { size: number; note?: string }[]) => rows.map((row) => row.note ?? \"\").join();",
-            "const list = [{ size: 1 }]; s.text = notes(list);",
-            "made without the field `note`",
-        ),
-        (
             "const name = (t: string, size: number | undefined, unit?: string) => `${t}${size ?? 0}${unit ?? \"\"}`;",
             "s.text = name(t);",
             "no `?` and no default",
@@ -345,15 +487,6 @@ fn a_call_or_a_default_that_cannot_work_says_why() {
             "s.text = kind();",
             "`value?: string`",
         ),
-        // The rule goes by the fields of a type, and `plain` has those of the
-        // records in the list.
-        (
-            "type Row = { size: number; note?: string };",
-            "const row: Row = { size: 1, note: t }; const plain = { size: i }; \
-             const filled = { note: \"none\", ...plain }; const list: { size: number }[] = []; \
-             list.push({ ...row }); s.text = filled.note; s.size = list.length;",
-            "also has the field `note`",
-        ),
     ] {
         match parity(&source(declarations, body)) {
             CompileResponse::Rejected(found) if found[0].message.contains(reason) => {}
@@ -362,46 +495,6 @@ fn a_call_or_a_default_that_cannot_work_says_why() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    // A list whose records have lost a field, read through copies of them.
-    for read in [
-        "list.map((a) => ({ ...a, done: true })).map(note)",
-        "list.map(tint)",
-        "list.map((a) => { const b = { ...a }; return { ...b, n: 1 }; }).map(note)",
-        "list.map((a) => note({ note: \"z\", ...a }))",
-    ] {
-        let declarations = "type Row = { size: number; note?: string }; \
-             const note = (row: Row) => row.note ?? \"none\"; \
-             const tint = (b: { size: number; color?: string }) => note(b);";
-        let start = "const row: Row = { size: 1, note: t }; const list: { size: number }[] = [];";
-        for (first, last) in [
-            ("list.push({ ...row });", ""),
-            ("", "list.push({ ...row });"),
-        ] {
-            let body = format!("{start} {first} s.text = {read}.join(); {last}");
-            let found = problem(declarations, &body);
-            assert!(
-                found.message.contains("the field `note`"),
-                "{body}: {found:?}"
-            );
-        }
-    }
-    // TypeScript names no field that one of the two records leaves out.
-    for joined in [
-        "[{ a: plain }, { a: row }].map((x) => x.a.note)",
-        "[{ a: row }, { a: plain }].map((x) => x.a.note)",
-        "[(i > 1 ? { a: plain } : { a: row }).a.note]",
-        "[pick(i > 1).a.note]",
-    ] {
-        let declarations = "type Row = { size: number; note?: string }; \
-             const pick = (first: boolean) => { \
-               const row: Row = { size: 1, note: \"n\" }; const plain = { size: 2 }; \
-               if (first) return { a: plain }; return { a: row }; };";
-        let body = format!(
-            "const row: Row = {{ size: 1, note: t }}; const plain = {{ size: 2 }}; \
-             s.text = {joined}.map((x) => x ?? \"\").join();"
-        );
-        problem(declarations, &body);
-    }
     for (parameters, reason) in [
         (
             "(event = { t: \"\" }, s)",

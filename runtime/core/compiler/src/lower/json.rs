@@ -20,17 +20,7 @@ impl<'a> Lower<'a, '_> {
         } else {
             (LibraryOpId::JSON_STRINGIFY, ty, string)
         };
-        // The text has only the fields that the type names. No other code reads
-        // this copy of a value that already exists.
-        let unread = !parse
-            && matches!(
-                argument.get_inner_expression(),
-                Expression::Identifier(_) | Expression::StaticMemberExpression(_)
-            );
-        let outer = std::mem::replace(&mut self.unread, unread);
-        let value = self.expected(f, argument, operand);
-        self.unread = outer;
-        let value = value?;
+        let value = self.expected(f, argument, operand)?;
         let result = f.push(
             result,
             Operation::Library {

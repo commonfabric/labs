@@ -506,7 +506,7 @@ impl<'a> Checker<'a, '_> {
             && let [Statement::ExpressionStatement(st)] = body.statements.as_slice()
         {
             let ty = self.expr(&st.expression, expected.as_ref())?;
-            results.push((ty, in_place(&st.expression)));
+            results.push((ty, Some(&st.expression)));
             true
         } else {
             self.block(&body.statements, expected.as_ref(), &mut results)?
@@ -525,7 +525,7 @@ impl<'a> Checker<'a, '_> {
                      cannot be `undefined`. Return a value on every path.",
                 ));
             }
-            results.push((T::Undefined, vec![]))
+            results.push((T::Undefined, None))
         }
         let result = if let Some(t) = expected {
             for (x, _) in results {
@@ -534,11 +534,12 @@ impl<'a> Checker<'a, '_> {
             t
         } else {
             let mut it = results.into_iter();
-            let (first, mut all) = it.next().unwrap_or((T::Void, vec![]));
+            let (first, from) = it.next().unwrap_or((T::Void, None));
             let mut t = first.wide();
-            for (x, written) in it {
-                t = self.join_values((t, &all), (x.wide(), &written), body.span)?;
-                all = both(all, written);
+            let mut before = Vec::from_iter(from);
+            for (x, from) in it {
+                t = self.join_of((t, &before), (x.wide(), from.as_slice()), body.span)?;
+                before.extend(from);
             }
             t
         };
@@ -794,7 +795,7 @@ impl<'a> Checker<'a, '_> {
                     if let Some(w) = expected {
                         c.require(&t, w, r.span)?
                     }
-                    results.push((t, r.argument.as_ref().map(in_place).unwrap_or_default()));
+                    results.push((t, r.argument.as_ref()));
                     return Ok(true);
                 }
                 ThrowStatement(t) => {
@@ -940,9 +941,8 @@ fn single(ty: &Ty) -> bool {
     )
 }
 
-/// What the `return` statements of a function give, each with the expressions
-/// that write it there.
-type Results<'a> = Vec<(Ty, Written<'a, 'a>)>;
+/// What the `return` statements of a function give, each with its expression.
+type Results<'a> = Vec<(Ty, Option<&'a Expression<'a>>)>;
 
 /// The type of a default. A text that is written in it does not limit the
 /// parameter, or a field of it, to that text.
