@@ -1,0 +1,262 @@
+//! A stored value keeps the readers of its place if their declaration names
+//! the acting person. The engine and the reference store the same labels.
+
+use super::*;
+use commonfabric_core_exec::{
+    cfc,
+    runtime::{Change, Staged},
+};
+use commonfabric_core_ir::identity::Id;
+use commonfabric_core_kernel::TimedLabel;
+
+const ACTOR: &str = "alice";
+
+const SOURCE: &str = r#"import {handler, pattern, type Confidential, type CurrentPrincipal,
+  type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+type Team = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "team"}];
+interface Entry { size: number; done: Default<boolean, false>; hint?: Confidential<number, Own> }
+type State = {
+  own: Confidential<number, Own>;
+  open: number;
+  team: Confidential<number, Team>;
+  mine: PerUser<Confidential<number, Own>>;
+  list: Confidential<Default<Entry[], []>, Own>;
+  shared: Default<Entry[], []>;
+};
+const run = handler<{value: number}, State>(({value}, s) => { BODY });
+export const App = pattern((s: PatternState<State>) => ({run: run(s)}));"#;
+
+fn user(name: &str) -> Label {
+    Label {
+        confidentiality: vec![vec![Atom::User(name.into())]],
+        ..Default::default()
+    }
+}
+
+type Readers = Vec<Vec<Atom>>;
+
+fn only(name: &str) -> Readers {
+    user(name).confidentiality
+}
+
+fn everyone() -> Readers {
+    vec![]
+}
+
+/// The readers of each value that a handler stores.
+struct Stored {
+    /// Each field that the handler set, by its name in the pattern.
+    fields: BTreeMap<String, Readers>,
+
+    /// The existence of each row that it created, and the row's fields.
+    rows: Vec<(Readers, BTreeMap<String, Readers>)>,
+}
+
+/// Runs `body` as Alice in both machines. The field `own` holds a value with
+/// the label `earlier`.
+fn store(body: &str, earlier: Label) -> Stored {
+    let compiled = compile_pattern(&SOURCE.replace("BODY", body));
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let verified = verify_plan(&plan).unwrap();
+    let lock = &compiled.updated_lock;
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let previous = labels.intern(earlier).unwrap();
+
+    // The host binds each policy that names the acting person.
+    let classes = [(1, labels.intern(user(ACTOR)).unwrap())].into();
+    let named = |policy: &PolicyDef| {
+        let mut atoms = policy
+            .confidentiality
+            .clauses
+            .iter()
+            .flat_map(|clause| &clause.alternatives);
+        atoms.any(|atom| {
+            let person = AtomParameter::Context {
+                value: ContextValue::Principal,
+            };
+            atom.parameters == [person]
+        })
+    };
+    let policy = BrowserPolicy {
+        bindings: plan
+            .policies
+            .iter()
+            .filter(|(_, policy)| named(policy))
+            .map(|(&id, _)| (id, 1))
+            .collect(),
+        ..Default::default()
+    };
+    let mut world = World::default();
+    cfc::resolve(&plan, &policy, &classes, &mut labels, &mut world).unwrap();
+    for (&relation, names) in &lock.fields {
+        let relation = RelationId(relation);
+        let row = RowKey {
+            relation,
+            id: Id::from_bytes([relation.0 as u8 + 1; 32]),
+        };
+        let mut fields = BTreeMap::new();
+        for (name, &field) in &names.active {
+            let inputs = ["state", "input"].map(|kind| {
+                lock.exports
+                    .active
+                    .get(&format!("{kind}:{}.{name}", compiled.root))
+            });
+            let [Some(state), Some(input)] = inputs else {
+                continue;
+            };
+            let label = if name == "own" { &previous } else { &public };
+            let value = Value::Number(Number::new(1.));
+            fields.insert(FieldId(field), Datum::new(value, label.clone()));
+            for id in [state, input] {
+                world
+                    .inputs
+                    .insert(InputId(*id), (row.clone(), FieldId(field)));
+            }
+        }
+        if !fields.is_empty() {
+            let existence = public.clone();
+            world.rows.insert(row, Row { existence, fields });
+        }
+    }
+
+    let alice = session(&labels, ACTOR, 0);
+    let identity = SpaceIdentity::new(&[2; 32]);
+    let (bindings, authority) = Default::default();
+    let evaluator = Evaluator::new(&verified, &world, &alice, &identity, &bindings, &authority);
+    let (&handler, definition) = plan.handlers.iter().next().unwrap();
+    let TypeDef::Row { fields } = &plan.types[definition.argument_row_type.0 as usize] else {
+        panic!("{definition:?}")
+    };
+    let value = Value::Number(Number::new(7.));
+    let event = fields
+        .keys()
+        .map(|field| (field.0, Datum::new(value.clone(), public.clone())))
+        .collect();
+    let mut args = vec![Datum::new(Value::Record(event), public.clone())];
+    for input in definition.state.values() {
+        args.push(evaluator.input(*input, &mut labels).unwrap());
+    }
+
+    let mut oracle = oracle_world(&world);
+    let issuer = Value::Principal(ACTOR.into());
+    let issuer = oracle_value(&Datum::new(issuer, public.clone()));
+    oracle.context.insert(ContextValue::Principal, issuer);
+    for (destination, policy) in &world.destinations {
+        let destination = match destination {
+            Destination::Field(relation, field) => oracle::Destination::Field(*relation, *field),
+            Destination::Membership(relation) => oracle::Destination::Membership(*relation),
+            _ => continue,
+        };
+        let ceiling = policy.ceiling.clone();
+        let integrity = policy.integrity.clone();
+        oracle
+            .destinations
+            .insert(destination, oracle::WritePolicy { ceiling, integrity });
+    }
+    let expected = oracle::interpret_handler(
+        &plan,
+        handler,
+        args.iter().map(oracle_value).collect(),
+        &Environment {
+            delegate: None,
+            origin: Default::default(),
+            world: &oracle,
+            clearance: alice.clearance(),
+            reader: None,
+            library: &BTreeMap::new(),
+            identity: &identity,
+            ingress: 1,
+        },
+        &mut labels,
+        65_536,
+    )
+    .unwrap();
+    expected.result.unwrap();
+    let run = evaluator
+        .run_handler(handler, args, 1, &mut labels, 65_536)
+        .unwrap();
+
+    let readers = |label: &TimedLabel| labels.resolve(label).unwrap().confidentiality().to_vec();
+    let name = |relation: &RelationId, field: &FieldId| {
+        let names = lock.fields[&relation.0].active.iter();
+        let mut names = names.filter(|(_, id)| **id == field.0);
+        names.next().unwrap().0.clone()
+    };
+    let mut stored = Stored {
+        fields: BTreeMap::new(),
+        rows: vec![],
+    };
+    assert_eq!(run.changes.len(), expected.changes.len(), "{body}");
+    for (Staged { change, .. }, other) in run.changes.iter().zip(&expected.changes) {
+        match (change, &other.change) {
+            (Change::Set(row, field, value), oracle::Change::Set(_, _, other)) => {
+                assert_eq!(readers(&value.label), readers(&other.label), "{body}");
+                stored
+                    .fields
+                    .insert(name(&row.relation, field), readers(&value.label));
+            }
+            (Change::Create(key, row), oracle::Change::Create(_, other)) => {
+                assert_eq!(readers(&row.existence), readers(&other.existence), "{body}");
+                let fields = row.fields.iter().map(|(field, value)| {
+                    let other = readers(&other.fields[field].label);
+                    assert_eq!(readers(&value.label), other, "{body}");
+                    (name(&key.relation, field), other)
+                });
+                stored
+                    .rows
+                    .push((readers(&row.existence), fields.collect()));
+            }
+            changes => panic!("{body}: {changes:?}"),
+        }
+    }
+    stored
+}
+
+#[test]
+fn a_value_keeps_the_acting_person_as_the_reader_of_its_place() {
+    let stored = store("s.own = value;", Label::default());
+    assert_eq!(stored.fields["own"], only(ACTOR));
+
+    let stored = store("s.list.push({size: value});", Label::default());
+    let (existence, fields) = &stored.rows[0];
+    assert_eq!(*existence, only(ACTOR));
+    // The default of `done` belongs to the row as the given size does.
+    assert_eq!(fields["size"], only(ACTOR));
+    assert_eq!(fields["done"], only(ACTOR));
+
+    let body = "s.shared.push({size: value, hint: value});";
+    let stored = store(body, Label::default());
+    let (existence, fields) = &stored.rows[0];
+    assert_eq!(*existence, everyone());
+    assert_eq!(fields["size"], everyone());
+    assert_eq!(fields["hint"], only(ACTOR));
+}
+
+/// Each read adds a reader who is a constant. In a place of one person, whoever
+/// reads a value also stored it.
+#[test]
+fn a_value_keeps_no_readers_that_each_read_adds() {
+    let stored = store("s.team = value; s.mine = value;", Label::default());
+    assert_eq!(stored.fields["team"], everyone());
+    assert_eq!(stored.fields["mine"], everyone());
+}
+
+/// The readers of one place say nothing about the other values of the event.
+#[test]
+fn a_private_write_does_not_limit_a_shared_write_beside_it() {
+    for body in [
+        "s.own = value; s.open = value;",
+        "s.open = value; s.own = value;",
+        "s.list.push({size: value}); s.own = value; s.open = value;",
+        "s.shared.push({size: value, hint: value}); s.own = value; s.open = value;",
+    ] {
+        // What Alice replaces is her own value or the one of somebody else.
+        for earlier in [ACTOR, "bob"] {
+            let stored = store(body, user(earlier));
+            assert_eq!(stored.fields["own"], only(ACTOR), "{body} {earlier}");
+            assert_eq!(stored.fields["open"], everyone(), "{body} {earlier}");
+        }
+    }
+}

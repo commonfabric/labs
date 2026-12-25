@@ -48,17 +48,11 @@ interface State {
   draft: PerSession<Confidential<Default<string, "">, Readers>>;
 }
 
-/** The labels on the event's fields go with the values into the stored row. */
-type NewReview = {
-  text: Confidential<string, Readers>;
-  stars: Confidential<number, Readers>;
-};
-
 const edit = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
   s.draft = detail.value;
 });
 
-const add = handler<NewReview, State>(({ text, stars }, s) => {
+const add = handler<Review, State>(({ text, stars }, s) => {
   if (stars !== 1 && stars !== 5) throw new Error("Give one or five stars.");
   s.reviews.push({ text, stars });
   s.draft = "";

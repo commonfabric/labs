@@ -101,10 +101,10 @@ function listed(memberships: Membership[], deleted: boolean) {
 /** Reads an owner's directory without dereferencing any of its rooms. */
 export const RoomDirectory = pattern(
   (s: PatternState<Directory>, { viewer }) => {
-    const memberships = s.memberships.filter(() => viewer === s.owner);
+    // Only the owner may read the rows, so ask who reads before reading one.
     return {
-      rooms: listed(memberships, false),
-      deletedRooms: listed(memberships, true),
+      rooms: viewer === s.owner ? listed(s.memberships, false) : [],
+      deletedRooms: viewer === s.owner ? listed(s.memberships, true) : [],
     };
   },
 );

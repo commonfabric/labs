@@ -6333,6 +6333,8 @@ mod refused_plans;
 mod removed_instances;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
+#[path = "support/stored_readers.rs"]
+mod stored_readers;
 #[path = "support/wished_instances.rs"]
 mod wished_instances;
 

@@ -18,6 +18,7 @@ import {
   blockSender,
   dismissOffer,
   listedOffers,
+  type Offer,
   offer,
   pruneOffers,
   unblockSender,
@@ -56,19 +57,17 @@ const deliver = handler<
 export const InboxFixture = pattern((state: PatternState<Inbox>, {
   viewer,
 }) => {
-  const listed = new Set(
-    listedOffers(state.offers, state.choices, state.blocked),
-  );
-  const open = state.offers.filter((row) =>
-    viewer === state.owner && listed.has(row)
-  );
+  const listed = viewer === state.owner
+    ? new Set(listedOffers(state.offers, state.choices, state.blocked))
+    : new Set<Offer>();
+  const open = state.offers.filter((row) => listed.has(row));
   return {
     open,
     // Keep a reference available to simulate accepting a stale listing.
     deliveries: state.offers.filter(() => viewer === state.owner),
-    joins: state.protocolRuns.filter((r) =>
-      viewer === state.owner && r.kind === "join"
-    ).length,
+    joins: viewer === state.owner
+      ? state.protocolRuns.filter((r) => r.kind === "join").length
+      : 0,
     acceptOffer: acceptOffer(state),
     listed: open.map((row) => ({
       fromName: row.fromName,
@@ -77,11 +76,9 @@ export const InboxFixture = pattern((state: PatternState<Inbox>, {
       id: row.id,
       title: row.title,
     })),
-    blockedSenders: state.blocked.filter(() =>
-      viewer === state.owner
-    ).map((
-      row,
-    ) => ({ who: row.who })),
+    blockedSenders: viewer === state.owner
+      ? state.blocked.map((row) => ({ who: row.who }))
+      : [],
     offer: offer(state),
     deliver: deliver(state),
     dismissOffer: dismissOffer(state),
