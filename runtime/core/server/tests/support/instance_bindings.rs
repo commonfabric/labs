@@ -10091,12 +10091,13 @@ async fn a_read_back_in_an_event_is_the_same_in_every_space() {
 
     let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
     let board_source = r#"
-import {handler,pattern,type Confidential,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+import {handler,pattern,type Confidential,type Default,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
 type State = {card:InstanceRef<{author:string}>;seen:Confidential<Default<string,"nobody">,Owner>};
 const note = handler<{},State>((_,s)=>{s.seen=s.card.author;});
 const fail = handler<{},State>((_,s)=>{s.seen=s.card.author;if(s.card.author!=="") throw new Error("Not today.");});
-export const Page = pattern((s:PatternState<State>)=>({seen:s.seen,note:note(s),fail:fail(s)}));
+type Board = {seen:Confidential<string,Owner>;note:Verb<{}>;fail:Verb<{}>};
+export const Page = pattern((s:PatternState<State>):Board=>({seen:s.seen,note:note(s),fail:fail(s)}));
 "#
     .replace("OWNER", &did(&id(1)));
     let page_source = r#"
