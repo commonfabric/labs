@@ -26,6 +26,7 @@ pub mod presence;
 pub mod projected;
 mod slots;
 pub use slots::BrowserBatch;
+pub mod tab_lists;
 pub mod views;
 use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
@@ -36,6 +37,7 @@ pub use image::{
     storage_columns, update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
+pub use tab_lists::{TabLists, TabValues};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
@@ -115,6 +117,13 @@ pub struct BrowserSubscription {
     pub params: Vec<Literal>,
     pub window: ViewWindow,
 }
+
+/// A verified plan that several subscriptions use. The threads of a server
+/// share it, and a browser's core has one thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub type SharedPlan = std::sync::Arc<InstalledPlan>;
+#[cfg(target_arch = "wasm32")]
+pub type SharedPlan = Rc<InstalledPlan>;
 
 /// Authoritative rows and positions from the server.
 #[derive(Clone)]
@@ -204,7 +213,7 @@ pub struct Event {
     pub handler: HandlerId,
     pub target: Option<Target>,
     pub causes: PlanTable<Id, AllocationCause>,
-    pub session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
+    pub session_values: TabValues,
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
     pub arguments: PlanTable<u32, Datum>,
@@ -366,7 +375,8 @@ struct Pending {
     /// The session fields that the handler can write.
     session_writes: PlanKeys<FieldUse>,
     args: Vec<Datum>,
-    session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
+    session_values: SessionFields,
+    lists: TabLists,
     template: TemplateId,
     holes: PlanKeys<HoleId>,
     edits: Vec<Staged>,
@@ -426,7 +436,7 @@ pub struct BrowserCore {
     local_models: local_model::Controls,
     labels: LabelDictionary,
     classes: PlanTable<u32, TimedLabel>,
-    plans: PlanMap<PlanHash, Rc<InstalledPlan>>,
+    plans: PlanMap<PlanHash, SharedPlan>,
     snapshots: PlanMap<u32, Snapshot>,
     presence: PlanMap<(u32, FieldUse), presence::Entries>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
@@ -457,6 +467,8 @@ pub struct BrowserCore {
     /// The bound that refused the last delivery or paint, where the viewer
     /// may learn it.
     limit: Option<(&'static str, u64)>,
+    /// Whether the last delivery held a plan that this core does not admit.
+    unreadable: bool,
 }
 
 impl BrowserCore {
@@ -469,14 +481,22 @@ impl BrowserCore {
         self.limit.take()
     }
 
+    /// Whether the last call failed because this core does not admit a plan that
+    /// the server sent. A newer core may know what the plan contains.
+    pub fn take_unreadable_plan(&mut self) -> bool {
+        std::mem::take(&mut self.unreadable)
+    }
+
     fn install_plans(
         &mut self,
-        plans: &mut PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &mut PlanMap<PlanHash, SharedPlan>,
         incoming: Vec<PlanBytes>,
     ) -> Result<(), Refusal> {
         let result = install_plans(plans, incoming);
-        if result == Err(Refusal::Limit) {
-            self.limit = Some(("plans", MAX_PLANS as u64));
+        match result {
+            Err(Refusal::Limit) => self.limit = Some(("plans", MAX_PLANS as u64)),
+            Err(_) => self.unreadable = true,
+            Ok(()) => {}
         }
         result
     }
@@ -1192,10 +1212,12 @@ impl BrowserCore {
                 entry.dependencies.retain(|id| !completed.contains(id));
                 for (&old, &new) in &rekeys {
                     if entry.causes.remove(&old).is_some() {
+                        let rows = entry.lists.values_mut().flatten();
                         for arg in entry
                             .args
                             .iter_mut()
                             .chain(entry.session_values.values_mut())
+                            .chain(rows.flat_map(|row| row.fields.values_mut()))
                         {
                             rewrite_reference(arg, old, new);
                         }
@@ -1744,6 +1766,21 @@ impl BrowserCore {
                 }
             }
         }
+        let mut lists = TabLists::new();
+        if !session_local {
+            let handler = match &target {
+                Target::Handler(id, _) => Some(*id),
+                _ => None,
+            };
+            lists = tab_lists::collect(
+                &evaluator,
+                &policy,
+                handler,
+                &mut session_fields,
+                &mut observed,
+                &mut self.labels,
+            );
+        }
         // A paint shows a pending event only through the holes that its binding
         // predicts and through its presence fields.
         let predicts = matches!(&binding.prediction, Prediction::Predict { holes } if !holes.is_empty())
@@ -1815,7 +1852,10 @@ impl BrowserCore {
                 arguments: Default::default(),
                 dependencies: vec![],
                 causes: Default::default(),
-                session_values: values,
+                session_values: TabValues {
+                    fields: values,
+                    ..Default::default()
+                },
             });
             self.session_local.push(SessionOverlay {
                 ordinal,
@@ -1836,13 +1876,17 @@ impl BrowserCore {
                     session_values.insert((row.clone(), *field), value.clone());
                 }
             }
-            let (dependencies, causes) = prediction::dependencies(
+            let (dependencies, mut causes) = prediction::dependencies(
                 &candidates,
                 &observed,
                 row.as_ref().map(|row| row.id),
                 &args,
                 &target,
             );
+            // The event states these rows itself. No answer lists them.
+            for row in lists.values().flatten() {
+                causes.remove(&row.id);
+            }
             let (destination, routed) = match binding.target {
                 EventBindingTarget::Handler { handler }
                 | EventBindingTarget::Reviewed { handler, .. } => (handler, None),
@@ -1859,6 +1903,8 @@ impl BrowserCore {
                 session_values.clone(),
                 &mut self.labels,
             )?;
+            let stated =
+                tab_lists::payload(verified.executable(), lists.clone(), &mut self.labels)?;
             if !preview {
                 self.pending.push(Pending {
                     id: event_id.clone(),
@@ -1879,6 +1925,7 @@ impl BrowserCore {
                         .unwrap_or_default(),
                     args,
                     session_values,
+                    lists,
                     template,
                     holes: match &binding.prediction {
                         Prediction::Predict { holes } => holes.clone(),
@@ -1918,7 +1965,10 @@ impl BrowserCore {
                 arguments: fields,
                 dependencies,
                 causes,
-                session_values: payload,
+                session_values: TabValues {
+                    fields: payload,
+                    lists: stated,
+                },
             })
         };
         // Session-local edits have their own overlay, which every paint shows.
@@ -2266,7 +2316,7 @@ impl BrowserCore {
             let event = &self.pending[index];
             if event.handler.is_none() {
                 let plan = self.plans[&event.plan].verified();
-                image::bind_write_only(
+                image::bind_written(
                     &mut root,
                     &policy,
                     &plan,
@@ -2291,8 +2341,10 @@ impl BrowserCore {
         let identity = prediction_identity(&self.first_session);
         let bindings = PlanTable::new();
         let authority = PlanTable::new();
-        let mut evaluator =
-            Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
+        let world = tab_lists::as_stated(world, &event.lists, &session, &self.labels);
+        let mut evaluator = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
         evaluator.session_inputs = Some(&event.session_values);
         evaluator.committed_session = true;
         evaluator.origin = EventOrigin::Session;
@@ -2309,7 +2361,11 @@ impl BrowserCore {
                 )?);
             }
         }
-        evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)
+        let run = evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)?;
+        if event.handler.is_none() && tab_lists::reads_space(&verified, &run, &world) {
+            return Err(Refusal::Missing);
+        }
+        Ok(run)
     }
 
     /// Puts the session values of the server's run in the place of those that
@@ -2753,7 +2809,8 @@ impl BrowserCore {
                         }
                         result.include_fields(fields.values().flatten());
                     }
-                    views::Edit::Remove(_) | views::Edit::Place { .. } => {}
+                    views::Edit::Reason(_) | views::Edit::Remove(_) | views::Edit::Place { .. } => {
+                    }
                 }
             }
         }
@@ -2769,7 +2826,7 @@ fn advance(marks: &mut PlanMap<Vec<u8>, MemoPosition>, snapshot: &Snapshot) {
 }
 
 fn install_plans(
-    plans: &mut PlanMap<PlanHash, Rc<InstalledPlan>>,
+    plans: &mut PlanMap<PlanHash, SharedPlan>,
     incoming: Vec<PlanBytes>,
 ) -> Result<(), Refusal> {
     let mut missing = PlanMap::new();
@@ -2784,10 +2841,10 @@ fn install_plans(
     }
     while !incoming.is_empty() {
         let mut admitted = Vec::new();
-        let imports = crate::map_vec(plans.values(), Rc::as_ref);
+        let imports = crate::map_vec(plans.values(), SharedPlan::as_ref);
         for (&hash, bytes) in &incoming {
             if let Ok(plan) = InstalledPlan::install_with_imports(bytes, hash, &imports) {
-                admitted.push((hash, Rc::new(plan)));
+                admitted.push((hash, SharedPlan::new(plan)));
             }
         }
         if admitted.is_empty() {

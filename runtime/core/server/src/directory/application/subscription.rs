@@ -579,6 +579,12 @@ impl Subscription {
                 // contributors under the same snapshot and policy.
                 rendered = evaluate(None, &mut scan);
             }
+            // A lookup in a Home names the person, whose number is also that of
+            // the space. The root of the space answers it.
+            if dependencies.contains(&live.core.space_id()) {
+                let root = live.reader.borrow_mut().read(|s| s.root_instance());
+                dependencies.extend(root.ok().flatten().map(|root| *root.id.as_bytes()));
+            }
             (rendered, failure, dependencies)
         };
         // All deltas at one publication observe expiry at the same instant.
@@ -832,6 +838,9 @@ impl Subscription {
 }
 
 pub(super) fn admits_image(peer: &Peer, image: &views::Image) -> bool {
+    if !peer.verified.list_reason && views::has_reason(image) {
+        return false;
+    }
     for packed in image.values() {
         if !peer.verified.admits_label(&packed.existence)
             || packed.rows.iter().chain(packed.support.values()).any(|r| {
@@ -1318,6 +1327,8 @@ struct Group {
     instance: [u8; 32],
     hash: PlanHash,
     browser: bool,
+    /// Whether the page can show the reason in the place of a list.
+    list_reason: bool,
     view: ViewId,
     parameters: Vec<u8>,
     cursor: Vec<u8>,
@@ -1358,6 +1369,7 @@ impl Group {
             instance: request.instance.as_slice().try_into().ok()?,
             hash: installed.hash,
             browser,
+            list_reason: peer.verified.list_reason,
             view: request.view,
             parameters: demand.parameters.clone(),
             cursor: demand.window.cursor.clone(),

@@ -627,9 +627,12 @@ timing the engine reports, and an audit record.
   session that acts for a principal is the delegate's (LABEL-112), and an
   `ExternalIngest` atom that the server mints at the upload, bound to the
   hash, with the upload as its channel and the space as its audience, as the
-  atom registry of the CFC specification defines that atom. Stored, the
-  reference has the label of the field that holds it, joined with what
-  flowed into the write, and the bytes are released only as that value is
+  atom registry of the CFC specification defines that atom. A stored
+  reference can say that a server downloaded the file from a web address that
+  somebody gave. Its channel is then `picture-address`, which does not say
+  from where. A server reads such a reference, and none writes one yet.
+  Stored, the reference has the label of the field that holds it, joined with
+  what flowed into the write, and the bytes are released only as that value is
   (EFFECT-59). The media type and the size carry the reference's label. The
   same bytes held by two fields are released under each field's label apart,
   and whether one exists is not observable through the other (EFFECT-57).
@@ -767,7 +770,9 @@ timing the engine reports, and an audit record.
   inside a `map` has the label of its own row where the rows are evaluated one
   at a time ([VIEW-110](07-queries-views-and-rules.md#rules)), and the label of
   the whole list elsewhere. So has a request that is made for such an event, and
-  a row that fails does not hold back the requests of the others.
+  a row that fails does not hold back the requests of the others. Whether an
+  event is sent depends on the whole key, so the event and the answer of a call
+  of `once` or `agent` also have the label of each value in the key.
 - **LABEL-37.** A viewer who may read an order's flavor and not its delivery
   note can read a list of flavors, unless the note decided which orders are
   listed or how they are sorted.
@@ -1435,7 +1440,7 @@ correspondence procedure, which is where its text and its proof belong.
 | Delivering a person's gestures without a per-pattern cap, and rule wakes that are not shaped | A person's gestures have no cap per pattern and a bound per principal. Input a machine paces stays capped (D13). |
 | Release to cleared viewers | UI viewers can receive committed gesture updates immediately. Other deltas wait for the frame tick (LABEL-54). |
 | A request issued by a derived value | Permitted where the sink's binding allows requests that demand triggers. A response is keyed by the instance, the call site, the digest, the label class of the request, and the freshness bucket, within the budget of EFFECT-29 and charged to the payer of EFFECT-53 (D14). |
-| Verifying a trusted action by recomputing its disclosure set | The gesture signs `snapshot_digest` over the action's canonical labeled render slice at `rendered_positions` and `discloses_digest`, and at commit (requiring `render_seq`'s delivery age to lie within `render_validity_ms` so every later batch's prior values needed by STORE-31 remain retained under STORE-64 and STORE-65, and persisting the verified slice in `batch_log`) the core reconstructs that labeled slice from `(template_hash, action_node, instance, owning_row)` in the memory image in place of storing a full-page VDOM snapshot (§3.8.1, §6.3.1); ruled by the owner and pending filing with `commonfabric/specs` under the correspondence procedure (CLIENT-65, CLIENT-68, CLIENT-72). |
+| Verifying a trusted action by recomputing its disclosure set | The gesture signs `snapshot_digest` over the action's canonical labeled render slice at `rendered_positions` and `discloses_digest`, and at commit (requiring that the delivery of `render_seq` is the latest one of its subscription or was replaced at most `render_validity_ms` ago, as the owner ruled on 25 December 2026 ([specs#177](https://github.com/commonfabric/specs/pull/177)), and persisting the verified slice in `batch_log`) the core reconstructs that labeled slice from `(template_hash, action_node, instance, owning_row)` in the memory image in place of storing a full-page VDOM snapshot (§3.8.1, §6.3.1); ruled by the owner and pending filing with `commonfabric/specs` under the correspondence procedure (CLIENT-65, CLIENT-68, CLIENT-72). |
 | Gesture evidence signed by the session's signing key | Accepted as evidence at the assurance of the client shell and the session's key. It is recorded as that, and the server never mints it. |
 | A label check performed by the kernel in the browser | Accepted for a value derived from session-scope rows, from redacted label entries. |
 | Guest frames as opaque functions | A guest frame's output carries the join of everything delivered to it. |

@@ -50,6 +50,7 @@ mod effects;
 mod facts;
 mod flows;
 mod imports;
+pub(crate) use imports::StoredTypes;
 mod member_query;
 pub use member_query::{MemberColumn, MemberQuery, MemberResult, Translation};
 mod lookup;
@@ -621,6 +622,12 @@ impl InstalledPlan {
         }
         let checks = Checks::Owned(check_plan(&plan, hash, imports)?);
         Ok(Self { plan, hash, checks })
+    }
+
+    /// Whether this host endorsed an operation of the plan. Another host that
+    /// installs the same plan may not.
+    pub fn endorses_operations(&self) -> bool {
+        !self.checks.get().endorsed.is_empty()
     }
 
     /// Applies trusted host measurements for this exact executable. Each measurement
