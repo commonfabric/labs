@@ -333,5 +333,6 @@ fn starter(gateway: &str, model: String, provider: Option<ProviderEntry>) -> Pro
         attachments: None,
         idle_ms: None,
         pending_ms: None,
+        child_runs_at_once: None,
     }
 }
