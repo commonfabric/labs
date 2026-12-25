@@ -1,7 +1,9 @@
 //! What a text index holds of one stored row.
 //!
 //! A search over a `filter` or a `map` reads the index of the collection
-//! beneath it (SEARCH-38, SEARCH-39). The functions of the search then run
+//! beneath it (SEARCH-38, SEARCH-39). It scans the collection if one of its
+//! functions reads an optional reference, except to compare the reference
+//! itself with a row that exists. The functions of the search then run
 //! when a row is written, on that row alone. A change to the keys or to the
 //! classes that this module gives needs a new `search::FORMAT`.
 
@@ -139,10 +141,15 @@ impl Functions {
         })
     }
 
-    /// Whether a comparison selects rows whose reference is absent.
-    pub fn selects_absent(&self, parts: &[(FunctionId, Datum)]) -> bool {
+    /// Whether a comparison selects rows whose reference is absent, or names a
+    /// row that is gone. The index still has the references to that row.
+    pub fn selects_absent(&self, parts: &[(FunctionId, Datum)], world: &World) -> bool {
         let mut removable = self.removable.iter();
-        removable.any(|&at| matches!(*parts[at].1.value, Value::Undefined))
+        removable.any(|&at| match &*parts[at].1.value {
+            Value::Undefined => true,
+            Value::Reference(Reference::Row(key)) => world.tombstones.contains_key(key),
+            _ => false,
+        })
     }
 
     fn document(

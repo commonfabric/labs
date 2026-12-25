@@ -79,6 +79,7 @@ impl Row {
         };
         self.fields.retain(|id, _| keeps(id));
         self.field_labels.retain(|id, _| keeps(id));
+        self.reference_labels.retain(|id, _| keeps(id));
     }
 
     /// Whether the row has stored this field, also as absent. It has not if an

@@ -1145,7 +1145,9 @@ impl Worlds {
         }
         entry.dictionary.advance_positions(policy.position)?;
         if rebuild {
+            let reader = viewer.reader.principal;
             entry.load(plan, policy, labels, root, viewer, changed)?;
+            entry.settle(plan, policy, reader)?;
         } else {
             if !entry.world.integrity.is_empty()
                 && (entry.time != policy.time || position != Some(policy.position))
@@ -1246,6 +1248,9 @@ impl Projection {
         Ok(())
     }
 
+    /// The caller calls `settle` after the last row. Rows of relations that are
+    /// still read from the store can follow.
+    ///
     /// Registers all visible targets before decoding any fields. Input
     /// binding needs just the live singleton headers. Their fields, including
     /// references into later batches, go through the same decoder as the rest.
@@ -1362,7 +1367,6 @@ impl Projection {
         if !changed.is_empty() {
             self.update(plan, policy, labels, changed, true)?;
         }
-        self.settle(plan, policy, viewer.reader.principal)?;
         if viewer.session().is_some() && !plan.interface.field_scopes.is_empty() {
             // The VM requires evidence of an authenticated override lookup
             // even when a collection is empty or every value is the default.
@@ -2215,6 +2219,7 @@ export const Links = pattern((s: PatternState<State>) => ({
                 vec![],
             );
             result.unwrap();
+            projection.settle(&plan, &policy, principal).unwrap();
             if partition != 0 {
                 // The rows stay. The one that they refer to is gone for them.
                 let target = RowKey {

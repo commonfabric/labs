@@ -2081,11 +2081,13 @@ type State = {
   stops: Default<Stop[], []>;
   photos: Default<Photo[], []>;
   open?: PerSession<Stop>;
+  plan?: { stop: Stop };
 };
 const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
 const photo = handler<void, State>((_, s) => {
   const stop = s.stops.at(0);
   if (stop === undefined) return;
+  s.plan = { stop };
   s.photos.push({ caption: `Boats ${s.photos.length}`, stop, also: stop, after: s.photos.at(0) });
 });
 const remove = handler<void, State>((_, s) => {
@@ -2115,10 +2117,11 @@ async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
     let reads = r#"
   const without = searchText(s.photos.filter((p) => p.also === undefined), "boats", { fields: (p) => [p.caption] });
   const same = searchText(s.photos.filter((p) => p.also === s.open), "boats", { fields: (p) => [p.caption] });
+  const planned = searchText(s.photos.filter((p) => p.also === s.plan?.stop), "boats", { fields: (p) => [p.caption] });
   const first = searchText(s.photos, "first", { fields: (p) => [p.after === undefined ? "first" : "later"] });
   const reads = {
     b: s.photos.filter((p) => p.also === undefined).length,
-    i: without.length, em: same.length, strong: first.length,
+    i: without.length, em: `${same.length} ${planned.length}`, strong: first.length,
   };"#;
     let compiled = compile(&PHOTOS.replace("READS", reads));
     let texts = |app: &Harness, viewer: usize| {
@@ -2134,9 +2137,10 @@ async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
     }
     let all = "Boats 0, Boats 1, Boats 2";
     for (button, shown) in [
-        (None, ["0", "0", "0", "1", all]),
-        (Some("Remove"), ["3", "3", "3", "1", all]),
-        (Some("Drop"), ["2", "2", "2", "2", "Boats 1, Boats 2"]),
+        (None, ["0", "0", "0 3", "1", all]),
+        // The plan has a required reference, which still names the removed row.
+        (Some("Remove"), ["3", "3", "3 0", "1", all]),
+        (Some("Drop"), ["2", "2", "2 0", "2", "Boats 1, Boats 2"]),
     ] {
         if let Some(name) = button {
             let done = app.fire(0, click(name)).await;
@@ -2150,8 +2154,54 @@ async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
     for viewer in 0..2 {
         assert_eq!(
             texts(&app, viewer),
-            ["2", "2", "2", "2", "Boats 1, Boats 2"]
+            ["2", "2", "2 0", "2", "Boats 1, Boats 2"]
         );
+    }
+    app.shutdown().await;
+}
+
+/// The page reads nothing of the list whose row is removed, and only tests
+/// whether single values refer to one.
+#[tokio::test]
+async fn a_page_follows_whether_a_single_value_still_refers_to_a_row() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+type State = {
+  stops: Default<Stop[], []>;
+  shared?: Stop;
+  own?: PerUser<Stop>;
+  open?: PerSession<Stop>;
+};
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const choose = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  s.shared = stop;
+  s.own = stop;
+  s.open = stop;
+});
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={choose(s)}>Choose</button>
+  <button onClick={remove(s)}>Remove</button>
+  <b>{s.shared === undefined ? "none" : "chosen"}</b>
+  <i>{s.own === undefined ? "none" : "chosen"}</i>
+  <em>{s.open === undefined ? "none" : "chosen"}</em>
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    for viewer in 0..2 {
+        app.fire(viewer, click("Choose")).await;
+    }
+    for shown in ["chosen", "none"] {
+        for viewer in 0..2 {
+            let texts = ["b", "i", "em"].map(|tag| app.view(viewer).one(tag).text.clone());
+            assert_eq!(texts, [shown; 3], "{viewer}");
+        }
+        app.fire(0, click("Remove")).await;
     }
     app.shutdown().await;
 }

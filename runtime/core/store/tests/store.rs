@@ -651,11 +651,18 @@ fn a_row_that_is_written_again_starts_from_the_stored_fields_of_its_plan() {
     let fields = stored.fields.clone();
     stored.fields.insert(REMOVED, Value::number(1.0));
     stored.field_labels = [(2, WITHHELD), (REMOVED, GRANTED)].into();
+    let reference = ReferenceLabels {
+        link: GRANTED,
+        supplier: GRANTED,
+        requirement: GRANTED,
+    };
+    stored.reference_labels = [(2, reference), (REMOVED, reference)].into();
 
     let mut row = stored.clone();
     row.rewrite(relation, false);
     assert_eq!(row.fields, fields);
     assert_eq!(row.field_labels, [(2, WITHHELD)].into());
+    assert_eq!(row.reference_labels, [(2, reference)].into());
     row.fields.remove(&2);
     // A stored field can be absent. Its label says so.
     assert_eq!(
@@ -667,6 +674,7 @@ fn a_row_that_is_written_again_starts_from_the_stored_fields_of_its_plan() {
     let mut row = stored;
     row.rewrite(relation, true);
     assert_eq!([2, 25, REMOVED].map(|id| row.has_stored(id)), [false; 3]);
+    assert!(row.reference_labels.is_empty());
 }
 
 #[test]

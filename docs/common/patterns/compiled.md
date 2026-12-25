@@ -1251,11 +1251,11 @@ unambiguously, so use distinct interfaces for separate collections.
 - **Removed rows.** A stored reference stays when its row is removed. Make the
   field optional if people can remove the row, as in `lesson?: Lesson`. It is
   then `undefined`, so `note.lesson?.title ?? "No lesson"` works in a view and in
-  a handler. Through a required field, a view shows nothing in that one place,
-  and `isUnavailable(note.lesson.title)` is `true`. If the `filter` or the sort of
-  a list reads through it, the place is the whole list. A handler that reads
-  through it is refused. It can still compare the reference, replace it, or
-  remove the row that holds it.
+  a handler that runs on the server. Through a required field, a view shows
+  nothing in that one place, and `isUnavailable(note.lesson.title)` is `true`. If
+  the `filter` or the sort of a list reads through it, the place is the whole
+  list. A handler that reads through it is refused. It can still compare the
+  reference, replace it, or remove the row that holds it.
   - The optional field is `undefined` only for people who can know that the row
     was there. If a role or the signed-in person decides who sees the rows of
     that list, a shared reference stays, and reading through it shows nothing.

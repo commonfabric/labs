@@ -350,7 +350,8 @@ pub struct BatchReport {
     /// Net row keys published by this turn.
     pub changed: Vec<RowKey>,
     /// The relations of `changed` in which a row was made or removed, or got
-    /// other readers or another expiry.
+    /// other readers or another expiry. A report made from the log names every
+    /// relation of `changed`, because the log does not tell these apart.
     pub reshaped: BTreeSet<RelationKey>,
     /// Owners removed at this cut, including creations deleted in the batch.
     pub removed: BTreeSet<RowId>,
