@@ -309,7 +309,7 @@ mod tests {
         ]);
     }
 
-    /// IDENT-24.
+    /// What the grant admits is held to the limit of the grant only (IDENT-24).
     #[test]
     fn a_grant_adds_a_person_with_a_limit_of_its_own() {
         let profile = |own, grant: Option<&[&str]>| {
