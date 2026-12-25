@@ -1290,7 +1290,6 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<div><Picker who={s.who
     let compiled = |asked, given| match parity(&request(&source(asked, given))) {
         CompileResponse::Analyzed { executable, .. } => executable.is_some(),
         CompileResponse::Rejected(_) => false,
-        response => panic!("{response:?}"),
     };
     assert!(compiled("Thin", "Full"));
     assert!(!compiled("Full", "Thin"));
