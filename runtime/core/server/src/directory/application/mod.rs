@@ -998,7 +998,7 @@ impl Execution<'_> {
                     .scan_relation(key)?
                     .into_iter()
                     .map(Into::into)
-                    .collect::<Vec<commonfabric_core_store::image::Row>>())
+                    .collect())
             };
             let Some(live) = self.live else {
                 let mut rows = scan()?;
