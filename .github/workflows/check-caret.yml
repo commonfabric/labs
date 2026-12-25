@@ -1,0 +1,55 @@
+# Checks one branch. This file is on a branch of its own and is not for main.
+name: Check caret
+
+on:
+  push:
+    branches: [claude/check-caret]
+
+permissions:
+  contents: read
+
+jobs:
+  count:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - timeout-minutes: 10
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+      - timeout-minutes: 10
+        uses: ./.github/actions/deno-install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: Test carets
+        if: ${{ !cancelled() }}
+        working-directory: runtime/core
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib -- exec_core::world editor caret
+          cargo test --locked --no-fail-fast -p commonfabric-core-workloads --test compiled_execution
+      - name: Test carets against full loads
+        if: ${{ !cancelled() }}
+        working-directory: runtime/core
+        env:
+          CF_CHECK_LOADS: "1"
+          RUST_BACKTRACE: "1"
+        run: >-
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib --
+          exec_core::world editor caret
+          --skip a_page_keeps_the_private_text_of_a_conditional_editor_from_other_readers
+      - name: Check the changed crates
+        if: ${{ !cancelled() }}
+        working-directory: runtime/core
+        run: >-
+          cargo clippy --locked --all-targets
+          -p commonfabric-core-exec -p commonfabric-core-server
+          -p commonfabric-core-workloads -- -D warnings
