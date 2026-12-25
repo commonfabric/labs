@@ -57,7 +57,6 @@ impl Evaluator<'_> {
                 inputs.any(|input| !self.finds(input, self.gone, labels))
             })
         {
-            eprintln!("NOTFOUND names {:?} gone {:?}", args.first().map(|a| self.may_name(a, labels)), self.gone.map(|g| g.len()));
             return Err(refuse(ReasonClass::NotFound));
         }
         // State arguments are supplied by the installation. A caller cannot
