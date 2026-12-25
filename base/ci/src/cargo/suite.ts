@@ -13,6 +13,8 @@ import {
   claimsIdentity,
   type MeasuredSet,
   measuringInto,
+  type ReachedBy,
+  reachedByChange,
   type RecordSurface,
   type Suite,
   writeBatchSkipList,
@@ -111,6 +113,13 @@ export interface CargoSuiteOptions {
   /** What its coverage is gated on, where anything is. */
   measured?: readonly MeasuredSet[];
 
+  /**
+   * What makes every test of a unit mandatory, by unit. Of a unit that none
+   * of these names, a change makes mandatory only the tests that are written
+   * in a file it changes.
+   */
+  reachedBy?: ReadonlyMap<string, ReachedBy>;
+
   /** How far a change is from the workspace's crates. */
   reach?: CrateReach;
 
@@ -169,6 +178,15 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
       );
     }
   }
+  const reachedBy = options.reachedBy ?? new Map<string, ReachedBy>();
+  for (const unit of reachedBy.keys()) {
+    if (!byUnit.has(unit)) {
+      throw new Error(
+        `the suite ${options.id} says what reaches ${unit}, which it does ` +
+          "not run",
+      );
+    }
+  }
   const records = { ...options.records, qualifiedByFile: true };
   const targetOf = (unit: string): CargoTarget => {
     const target = byUnit.get(unit);
@@ -190,6 +208,12 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
       unit
     ),
     ...(options.measured === undefined ? {} : { measured: options.measured }),
+
+    unitsForChange(changed) {
+      return [...reachedBy].filter(([, paths]) =>
+        reachedByChange(paths, changed)
+      ).map(([unit]) => unit);
+    },
 
     sourcesOf(unit) {
       return byUnit.get(unit)?.sources ?? [];

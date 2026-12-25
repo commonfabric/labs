@@ -185,7 +185,8 @@ export interface Census {
  *
  * Two rules make a unit mandatory: the change touched what it covers, or
  * no manifest has ever seen it. Of a unit the change touched, the tests it
- * makes mandatory are those `touchedIn()` gives: every one, or where the
+ * makes mandatory are every one where the unit's suite maps the change onto
+ * the unit, and otherwise those `touchedIn()` gives: every one, or where the
  * unit's suite says which files each is written in, those written in a
  * changed file, with the cheapest of them where a changed file holding
  * tests has none of them written in it. The second is the rule the test-record
@@ -260,11 +261,12 @@ export function census(
     if (suite.judges !== undefined) continue;
     const unavailable = unavailableUnits(suite);
     // A suite that maps the diff onto its units itself — the type-check
-    // groups, the repository gates and the tests that start the compiler
-    // do, because only they know what each unit covers — says which it
-    // touched. Any suite's unit is also
-    // made mandatory by the diff naming it or a file it runs.
+    // groups, the repository gates, the integration tests of the runtime's
+    // crates and the tests that start the compiler do, because only they
+    // know what each unit covers — says which it touched. Any suite's unit
+    // is also made mandatory by the diff naming it or a file it runs.
     const touched = unitsTouched(suite, changed);
+    const mapped = new Set(suite.unitsForChange?.(changed) ?? []);
     for (const unit of suite.units) {
       if (unavailable.has(unit)) continue;
       const reason: SelectionReason | undefined = touched.has(unit)
@@ -302,7 +304,10 @@ export function census(
       }
       for (const entry of recorded) entries.push(entry);
       if (reason === undefined) continue;
-      for (const entry of touchedIn(suite, unit, recorded, changed)) {
+      const running = mapped.has(unit)
+        ? recorded
+        : touchedIn(suite, unit, recorded, changed);
+      for (const entry of running) {
         mandatory.set(testIdentityKey(entry.test), reason);
       }
     }
@@ -339,12 +344,12 @@ export function census(
 }
 
 /**
- * The recorded tests of `unit`, a unit `changed` touches, that the change
- * makes mandatory: all of them, or where `suite` says which files each is
- * written in, those written in a changed file. Where a changed file holding
- * tests has none of them written in it, and so may hold tests nothing has
- * recorded, which run only where the unit does, the cheapest of them runs
- * too, which runs the unit.
+ * The recorded tests of `unit`, a unit one of whose files `changed` names,
+ * that the change makes mandatory: all of them, or where `suite` says which
+ * files each is written in, those written in a changed file. Where a changed
+ * file holding tests has none of them written in it, and so may hold tests
+ * nothing has recorded, which run only where the unit does, the cheapest of
+ * them runs too, which runs the unit.
  */
 function touchedIn(
   suite: Suite,
