@@ -699,7 +699,7 @@ async fn a_chain_on_another_server_ends_at_the_same_level() {
     show(&mut owner, &pair.home.instance, &card, 50).await;
 
     let mut session = pair.session(OWNER).await;
-    pair.follow(&mut session).await;
+    session.follow("names").await;
     // The home is the first of seventeen levels.
     let before = session.shows(&format!("Ada {}.", "+".repeat(16))).await;
     assert!(
