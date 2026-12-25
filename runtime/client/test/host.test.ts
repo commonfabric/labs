@@ -39,7 +39,11 @@ import {
 } from "../src/mod.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
 import { EVENT_WINDOW } from "../src/host/pending-events.ts";
-import { baselineMode, readEnvelope } from "../src/protocol/binary.ts";
+import {
+  baselineMode,
+  readCoreReply,
+  readEnvelope,
+} from "../src/protocol/binary.ts";
 import { editorCodec } from "../src/boot/editors.ts";
 import {
   decodeSpaceMessage,
@@ -373,6 +377,7 @@ function fixture(
   }
   let heldPlanHashes = [oldHash];
   let releases = 0;
+  let redrawn = 0;
   const resumed = new Map<number, Bytes>();
   let onDeliver = (_message: KnownServerMessage): CoreReply => success();
   let onSessionUnsubscribe = (): CoreReply => success();
@@ -516,6 +521,7 @@ function fixture(
       for (const issue of batch) issues.push(issue);
     },
     onError: (error) => errors.push(error),
+    onRedrawn: () => redrawn++,
     ...limits,
     releaseCore: callerOwnedCore ? undefined : () => {
       releases++;
@@ -597,6 +603,9 @@ function fixture(
     get releases() {
       return releases;
     },
+    get redrawn() {
+      return redrawn;
+    },
     stage(batch: Change[]) {
       for (const change of batch) changes.push(change);
     },
@@ -627,6 +636,14 @@ function fixture(
         definition: rootTemplate,
         constants: new Map(),
       });
+    },
+    /** Sends a first view that carries the changes it leads to. */
+    paint(changes: Change[]) {
+      transport.receive({
+        ...first(transport.subscriptions()[0]!),
+        changes: readCoreReply(reply({ templates, changes })),
+      });
+      templates = [];
     },
     text: () => root.elements("span")[0]?.textContent,
   };
@@ -1420,6 +1437,28 @@ describe("host", () => {
   });
 
   describe("gestures and frames", () => {
+    it("draws a first view that carries its changes before the worker replies", async () => {
+      const delivered = Promise.withResolvers<void>();
+      const f = fixture(undefined, {
+        paired: true,
+        onLoadingChange: (_, loading) => loading || delivered.resolve(),
+      });
+      const worker = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => worker.promise);
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "sent")]);
+      expect(f.text()).toBe("sent");
+      // Unchanged state gives the worker nothing to draw again.
+      const drawn = f.root.elements("span")[0];
+      worker.resolve(success());
+      await delivered.promise;
+      f.scheduler.paint();
+      expect(f.text()).toBe("sent");
+      expect(f.root.elements("span")[0]).toBe(drawn);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
     it("renders an isolated worker delivery before the next animation frame", async () => {
       const painted = Promise.withResolvers<void>();
       const f = fixture(undefined, {
@@ -1439,6 +1478,27 @@ describe("host", () => {
       expect(f.times.at(-1)).toEqual({ entry: "tick", now: 1005 });
       f.scheduler.paint();
       expect(f.entries).toEqual(["deliver", "tick"]);
+      await f.host.close();
+    });
+
+    it("replaces the server's first view if the worker renders another one", async () => {
+      const f = fixture();
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "sent"), { kind: "Baseline" }]);
+      expect(f.text()).toBe("sent");
+      f.install(oldHash);
+      f.stage([
+        { kind: "Unmount", instance: 0 },
+        mountScreen,
+        setHole(1, 0, "rendered"),
+        { kind: "Baseline" },
+      ]);
+      f.scheduler.paint();
+      expect(f.root.elements("span")).toHaveLength(1);
+      expect(f.text()).toBe("rendered");
+      expect(f.redrawn).toBe(1);
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
       await f.host.close();
     });
 

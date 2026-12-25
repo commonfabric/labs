@@ -344,6 +344,8 @@ export async function mountPattern(
       onError: report,
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
+      onRedrawn: () =>
+        console.warn("The server's first screen differed and was drawn again"),
       onSubscriptionRefused(_, request, bound) {
         report(new Error(viewRefusalMessage(bound)));
         if (request === "subscribe" && !closed) withdraw();

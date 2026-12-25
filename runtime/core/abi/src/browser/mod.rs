@@ -9,6 +9,7 @@ use commonfabric_core_exec::{
         ConfirmedRow, Event, First, Frame, Gesture, GestureMode, Outcome, PlanBytes, RowEdit,
         SessionFields, Settlement,
     },
+    render::{Change, InstanceRef},
     subs::ViewWindow,
 };
 use commonfabric_core_ir::plan::*;
@@ -119,6 +120,32 @@ impl Core {
             Ok(output)
         })();
         self.page_reply(result)
+    }
+
+    /// Renders the first screen that the host has already drawn from `drawn`,
+    /// the server's changes, so that the next frame has nothing to add. A
+    /// server of another version can draw a screen in another way. The next
+    /// frame then starts with an `Unmount`, which has the host remove what it
+    /// drew, and contains this render.
+    fn take_over(&mut self, drawn: &[u8], now_ms: f64) -> Result<()> {
+        let mut differs = false;
+        let taken = self.browser.tick_with(now_ms, |batch| {
+            let mut rendered = Writer::payload();
+            differs = render::batch(&mut rendered, &batch).is_err() || rendered.finish() != drawn;
+            // A refused publication leaves the render for the next frame.
+            if differs {
+                Err(Refusal::Refused)
+            } else {
+                Ok(())
+            }
+        });
+        if differs {
+            self.retired.push(Change::Unmount {
+                instance: InstanceRef::Explicit(0),
+            });
+            return Ok(());
+        }
+        taken.map_err(refusal)
     }
 
     /// Flushes the browser's staged changes for the next frame.
@@ -293,17 +320,7 @@ impl Core {
                     .map_err(refusal)?;
                 shown = Some(id);
                 if let Some(changes) = adopted {
-                    // The host has already drawn these changes. This render takes
-                    // their place, so it must not differ from them.
-                    let batch = self
-                        .browser
-                        .tick_composed(time as f64 * 1000.)
-                        .map_err(refusal)?;
-                    let mut rendered = Writer::payload();
-                    render::batch(&mut rendered, &batch)?;
-                    if rendered.finish() != changes {
-                        return Err(Error::Encoding);
-                    }
+                    self.take_over(changes, time as f64 * 1000.)?;
                 }
             }
             5 => {

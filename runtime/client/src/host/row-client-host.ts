@@ -122,6 +122,12 @@ export interface RowClientHostOptions {
   /** Reports the number of changes applied at the end of a frame. */
   readonly onTick?: (changes: number) => void;
 
+  /**
+   * The core rendered the first screen in another way than the server, and its
+   * render has replaced the one that the page showed.
+   */
+  readonly onRedrawn?: () => void;
+
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   /**
@@ -393,6 +399,9 @@ export class RowClientHost {
   #dirty = false;
   /** How many new baselines of a shown view the page has painted. */
   #baselines = 0;
+
+  /** Whether the page shows the server's changes and the core has not ticked. */
+  #drawnByServer = false;
   #editorPaints = 0;
   #settlement?: PromiseWithResolvers<void>;
   #cancelSettlement?: () => void;
@@ -1898,6 +1907,7 @@ export class RowClientHost {
     const fragment = codec.encodeDelivery(input, ordinal, mode);
     if (ordinal === 1n && delivery.kind === "first" && delivery.changes) {
       this.#apply(codec.decodeChanges(delivery.changes));
+      this.#drawnByServer = true;
     }
     const accept = (payload: Bytes) => {
       this.#heldPlanHashes = [
@@ -2561,7 +2571,13 @@ export class RowClientHost {
         this.#requestPaint();
       }, Math.max(0, batch.deadlineMs - this.#clock.now()));
     }
-    this.#apply(batch);
+    const drawn = this.#drawnByServer;
+    this.#drawnByServer = false;
+    if (drawn && batch.changes[0]?.kind === "Unmount") {
+      this.#renderer.clear();
+      this.#apply({ ...batch, changes: batch.changes.slice(1) });
+      this.#options.onRedrawn?.();
+    } else this.#apply(batch);
     this.#options.onTick?.(batch.changes.length);
   }
 

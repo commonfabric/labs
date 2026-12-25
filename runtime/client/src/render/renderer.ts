@@ -517,6 +517,16 @@ export class Renderer {
     return issues;
   }
 
+  /** Removes all views and their templates, so that others can take their place. */
+  clear(): void {
+    this.#assertOpen();
+    if (this.#applying) {
+      throw new Error("Cannot clear the renderer during a batch");
+    }
+    for (const root of this.#roots) this.#unmount(root);
+    this.#templates.clear();
+  }
+
   /** Releases mounted content, event registrations, and template blueprints. */
   dispose(): void {
     if (this.#disposed) return;
