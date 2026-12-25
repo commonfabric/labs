@@ -28,13 +28,13 @@ impl Group {
         mut resolve: impl FnMut(u32, u32) -> Option<TimedLabel>,
     ) -> Result<TimedLabel, Refusal> {
         let mut parts = self.parts.iter();
-        let first = parts.next().ok_or(Refusal::InvalidInput)?;
-        let seed = resolve(first.class, first.integrity).ok_or(Refusal::Refused)?;
+        let first = parts.next().ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
+        let seed = resolve(first.class, first.integrity).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
         parts.try_fold(seed, |label, p| {
             labels
                 .join_ids(
                     &label,
-                    &resolve(p.class, p.integrity).ok_or(Refusal::Refused)?,
+                    &resolve(p.class, p.integrity).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?,
                 )
                 .map_err(|_| Refusal::Refused)
         })
@@ -56,7 +56,7 @@ pub fn top(
         .aggregate_has_expiries(target)
         .map_err(|_| Refusal::Missing)?
     {
-        return Err(Refusal::InvalidInput);
+        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
     }
     let classes = classes.iter().copied().collect::<BTreeSet<_>>();
     let score = |key: &[u8]| -> Result<Group, Refusal> {
@@ -105,7 +105,7 @@ pub fn top(
     }
     loop {
         if budget == 0 {
-            return combined(true)?.ok_or(Refusal::Missing);
+            return combined(true)?.ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing });
         }
         budget -= 1;
         let mut bound = 0i128;
@@ -228,7 +228,7 @@ pub(super) fn representatives(
         let first = seek
             .read(Source::Sqlite(snapshot, source), classes)?
             .pop()
-            .ok_or(Refusal::Missing)?;
+            .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
         counts.insert(
             commonfabric_core_ir::identity::Id::from_bytes(first.id),
             group.count,

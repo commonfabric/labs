@@ -196,7 +196,7 @@ impl Evaluator<'_> {
         page: Page,
         labels: &mut LabelDictionary,
     ) -> Result<Option<Prepared>, Refusal> {
-        let site = source.sites.get(&id).ok_or(Refusal::Missing)?;
+        let site = source.sites.get(&id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
         let query = &self.plan.queries[&id];
         let budget = 16_777_216;
         let mut read = Read {
@@ -281,7 +281,7 @@ impl Read<'_, '_> {
             }));
         }
         let Value::Text(text) = &*text.value else {
-            return Err(Refusal::InvalidInput);
+            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
         };
         let SearchSpec::Text {
             weights,
@@ -289,7 +289,7 @@ impl Read<'_, '_> {
             prefix,
         } = &site.spec
         else {
-            return Err(Refusal::InvalidInput);
+            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
         };
         let options = Options {
             weights: weights
@@ -348,7 +348,7 @@ impl Read<'_, '_> {
             let mut ids = Vec::with_capacity(input.len());
             for item in &input {
                 if let Some(fields) = self.row_texts(site, item, &parts)? {
-                    order.push(*numbers.get(item.id.as_bytes()).ok_or(Refusal::Missing)?);
+                    order.push(*numbers.get(item.id.as_bytes()).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?);
                     ids.push(item.id);
                     documents.push(fields);
                 }
@@ -456,7 +456,7 @@ impl Read<'_, '_> {
                     0 => None,
                     class => {
                         let next = source.classes.label(class, self.labels);
-                        Some(next.ok_or(Refusal::Refused)?)
+                        Some(next.ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?)
                     }
                 };
                 let declared = field.map(|field| {
@@ -495,7 +495,7 @@ impl Read<'_, '_> {
             Err(fts::SearchError::NeedsRebuild) if page.is_some() => return Ok(None),
             Err(fts::SearchError::NeedsRebuild) => return scan(self),
             Err(fts::SearchError::Operation(op)) => return Err(search::fault(op)),
-            Err(_) => return Err(Refusal::Refused),
+            Err(_) => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused }),
         };
         for key in &failed {
             let held = source.snapshot.text_presence(site.index, key);
@@ -512,7 +512,7 @@ impl Read<'_, '_> {
             let held = source.snapshot.text_presence(site.index, key);
             let held = held.map_err(|_| Refusal::Missing)?;
             for (class, _) in &held {
-                self.observe(readable.get(class).ok_or(Refusal::Refused)?)?;
+                self.observe(readable.get(class).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?)?;
             }
             if let Some(parameter) = parameter.filter(|_| !held.is_empty()) {
                 self.observe(&parameter.label)?;
@@ -540,7 +540,7 @@ impl Read<'_, '_> {
                 let at = hits
                     .iter()
                     .position(|hit| hit.cursor.row.id == after.as_bytes())
-                    .ok_or(Refusal::Missing)?;
+                    .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
                 hits.drain(..=at);
                 cursor_applied = true;
             }
@@ -621,7 +621,7 @@ impl Read<'_, '_> {
                     .world
                     .rows
                     .get(&key)
-                    .ok_or(Refusal::Refused)?;
+                    .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
                 self.scan_row(
                     &key,
                     row,

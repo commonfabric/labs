@@ -256,7 +256,7 @@ impl Read<'_, '_> {
             )?;
             self.value(&value)?;
             let Value::Text(t) = &*value.value else {
-                return Err(Refusal::InvalidInput);
+                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
             };
             fields.push(t.clone());
         }

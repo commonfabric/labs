@@ -51,7 +51,7 @@ pub fn encode_field(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<
         _ => datum,
     };
     crate::eval::types::check(plan, ty, datum)?;
-    stored(plan, ty, datum)?.ok_or(Refusal::InvalidInput)
+    stored(plan, ty, datum)?.ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })
 }
 
 /// Encodes what a handler returned. A result that is absent has the form of the
@@ -93,7 +93,7 @@ fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Sto
         (TypeDef::Reference { .. }, Value::Reference(r)) => Stored::Ref(*match r {
             Reference::Row(key) | Reference::Field { row: key, .. } => key.id.as_bytes(),
             Reference::Handle(id) => id.as_bytes(),
-            _ => return Err(Refusal::InvalidInput),
+            _ => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput }),
         }),
         (TypeDef::Record { fields }, Value::Record(values)) => {
             let mut record = BTreeMap::new();
@@ -124,7 +124,7 @@ fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Sto
                 components,
             },
         ) => Stored::Vector(crate::map_vec(components, |c| c.bits())),
-        _ => return Err(Refusal::InvalidInput),
+        _ => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput }),
     }))
 }
 
@@ -134,7 +134,7 @@ pub fn storage_columns(
     relation: RelationId,
 ) -> Result<image::RelationColumnSpec, Refusal> {
     let mut spec = image::RelationColumnSpec::default();
-    let definition = plan.relations.get(&relation).ok_or(Refusal::InvalidInput)?;
+    let definition = plan.relations.get(&relation).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
     for (&field, def) in &definition.fields {
         let kind = column(plan, def.ty.ty);
         spec.fields.insert(field.0, kind);
@@ -176,7 +176,7 @@ impl Confirmed {
         let mut principals = PlanSet::new();
         for ConfirmedRow { relation, row } in rows {
             if !plan.relations.contains_key(&relation) {
-                return Err(Refusal::InvalidInput);
+                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
             }
             grouped.entry(relation).or_default().push(row);
         }
@@ -373,7 +373,7 @@ fn row_classes(row: &image::Row) -> impl Iterator<Item = u32> + '_ {
 fn reference_map(rows: &[ConfirmedRow]) -> Result<PlanTable<[u8; 32], RelationId>, Refusal> {
     let references = crate::table(crate::map_vec(rows, |r| (r.row.id, r.relation)));
     if references.len() != rows.len() {
-        return Err(Refusal::InvalidInput);
+        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
     }
     Ok(references)
 }
@@ -427,7 +427,7 @@ impl Decoded {
             // The store ignores unloaded relations. Even an expired row
             // would otherwise reserve its ID in the reference map.
             if confirmed.relations.binary_search(&relation).is_err() {
-                return Err(Refusal::InvalidInput);
+                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
             }
         }
         if removed {
@@ -452,23 +452,23 @@ impl Decoded {
         let mut added = Vec::new();
         let mut rows = Vec::with_capacity(changes.len());
         for ((relation, id), row) in changes {
-            let row = row.ok_or(Refusal::InvalidInput)?;
+            let row = row.ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
             if let Some(&old) = self.index.references.get(&id) {
                 if old != relation {
-                    return Err(Refusal::InvalidInput);
+                    return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
                 }
                 if !self.index.classes.is_empty() {
                     let key = RelationKey {
                         relation,
                         lineage: confirmed.lineage,
                     };
-                    let image = confirmed.image.relation(key).ok_or(Refusal::InvalidInput)?;
+                    let image = confirmed.image.relation(key).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
                     let old = image
                         .slot(&id)
                         .and_then(|s| image.row(s))
-                        .ok_or(Refusal::InvalidInput)?;
+                        .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
                     for class in row_classes(&old) {
-                        let count = index.classes.get_mut(&class).ok_or(Refusal::InvalidInput)?;
+                        let count = index.classes.get_mut(&class).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
                         *count -= 1;
                         if *count == 0 {
                             index.classes.remove(&class);
@@ -494,7 +494,7 @@ impl Decoded {
             );
             index.references = Rc::new(crate::table(added));
             if index.references.len() != count {
-                return Err(Refusal::InvalidInput);
+                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
             }
         }
         Ok(Refresh {
@@ -640,7 +640,7 @@ pub fn update_rows(
         if class == 0 {
             Ok(public.clone())
         } else {
-            classes.get(&class).cloned().ok_or(Refusal::Refused)
+            classes.get(&class).cloned().ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })
         }
     };
     for confirmed in rows {
@@ -648,7 +648,7 @@ pub fn update_rows(
             continue;
         }
         let ConfirmedRow { relation, row } = confirmed;
-        let definition = plan.relations.get(&relation).ok_or(Refusal::InvalidInput)?;
+        let definition = plan.relations.get(&relation).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
         let existence = label(row.labels.existence)?;
         let key = RowKey {
             relation,
@@ -757,7 +757,7 @@ pub(super) fn bind_write_only(
             _ => false,
         })
     {
-        return Err(Refusal::Missing);
+        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing });
     }
     bind_missing(world, policy, plan, handler, public, Missing::WriteOnly)
 }
@@ -801,14 +801,14 @@ fn bind_missing(
             kind: RefKind::Writable { row_type, field },
         } = plan.types[input.ty.0 as usize]
         else {
-            return Err(Refusal::Missing);
+            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing });
         };
         let mut matches = plan
             .relations
             .iter()
             .filter(|(_, r)| r.row_type == row_type);
-        let (&relation, def) = matches.next().ok_or(Refusal::Missing)?;
-        let column = def.fields.get(&field).ok_or(Refusal::Missing)?;
+        let (&relation, def) = matches.next().ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
+        let column = def.fields.get(&field).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
         let eligible_scope = match mode {
             Missing::Unused => matches!(def.scope, Scope::PerSpace | Scope::PerUser),
             Missing::WriteOnly => def.scope == Scope::PerSpace,
@@ -826,12 +826,12 @@ fn bind_missing(
             || input.wish.is_some()
             || input.default.is_some()
         {
-            return Err(Refusal::Missing);
+            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing });
         }
         let key = session_key(policy.instance, relation, policy.partition);
         if scratch.insert(relation) {
             if world.rows.contains_key(&key) {
-                return Err(Refusal::Missing);
+                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing });
             }
             // Input resolution checks the partition even for an unused argument.
             if def.scope == Scope::PerUser {
@@ -862,9 +862,9 @@ fn bind_inputs(
         let relation = plan
             .relations
             .get(&field.relation)
-            .ok_or(Refusal::Missing)?;
+            .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
         if !relation.fields.contains_key(&field.field) || !plan.inputs.contains_key(&input) {
-            return Err(Refusal::InvalidInput);
+            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
         }
         // A singleton is decided by the first two keys of its own range.
         let existing = {
@@ -875,7 +875,7 @@ fn bind_inputs(
                 .take_while(|key| key.relation == field.relation);
             let first = rows.next().cloned();
             if rows.next().is_some() {
-                return Err(Refusal::InvalidInput);
+                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
             }
             first
         };
@@ -888,7 +888,7 @@ fn bind_inputs(
             for (&column, def) in &relation.fields {
                 if let Some(c) = def.default {
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
-                        return Err(Refusal::InvalidInput);
+                        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
                     };
                     // A plan literal has public provenance. Reads add the
                     // field floor. Storing that floor as prior data would taint
@@ -908,7 +908,7 @@ fn bind_inputs(
                 .insert(key.clone(), policy.partition.to_le_bytes().to_vec());
             key
         } else {
-            return Err(Refusal::Missing);
+            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing });
         };
         world.inputs.insert(input, (key, field.field));
     }
@@ -941,7 +941,7 @@ pub(super) fn decode(
         return Err(Refusal::Limit);
     }
     use schema::Value as S;
-    let ty = plan.types.get(ty.0 as usize).ok_or(Refusal::InvalidInput)?;
+    let ty = plan.types.get(ty.0 as usize).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
     let child = |ty, value| decode(plan, ty, value, label, references, depth + 1);
     let value = match (ty, value) {
         (TypeDef::Unit, S::Unit) => Value::Undefined,
@@ -974,13 +974,13 @@ pub(super) fn decode(
             },
             S::Ref(id),
         ) => {
-            let relation = *references.get(&id).ok_or(Refusal::Refused)?;
+            let relation = *references.get(&id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
             if plan
                 .relations
                 .get(&relation)
                 .is_none_or(|def| def.row_type != *row_type)
             {
-                return Err(Refusal::Refused);
+                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
             }
             Value::Reference(Reference::Row(RowKey {
                 relation,
@@ -997,15 +997,15 @@ pub(super) fn decode(
             let (RefKind::Writable { field, row_type } | RefKind::FieldRef { field, row_type }) =
                 kind
             else {
-                return Err(Refusal::Refused);
+                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
             };
-            let relation = *references.get(&id).ok_or(Refusal::Refused)?;
+            let relation = *references.get(&id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
             if plan
                 .relations
                 .get(&relation)
                 .is_none_or(|def| def.row_type != *row_type)
             {
-                return Err(Refusal::Refused);
+                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
             }
             Value::Reference(Reference::Field {
                 row: RowKey {
@@ -1024,7 +1024,7 @@ pub(super) fn decode(
             let mut record = try_map(values, |(id, value)| {
                 Ok((
                     id,
-                    child(fields.get(&id).ok_or(Refusal::InvalidInput)?.ty, value)?,
+                    child(fields.get(&id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?.ty, value)?,
                 ))
             })?;
             let populated = record.len();
@@ -1042,7 +1042,7 @@ pub(super) fn decode(
         }
         (TypeDef::Optional { value: inner }, value) => Value::Some(child(*inner, value)?),
         (TypeDef::Union { cases }, S::Union(tag, value)) => {
-            let ty = *cases.get(&tag).ok_or(Refusal::InvalidInput)?;
+            let ty = *cases.get(&tag).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
             let payload = value
                 .map(|value| child(ty, *value))
                 .transpose()?
@@ -1060,7 +1060,7 @@ pub(super) fn decode(
                 Component::new(f32::from_bits(value)).map_err(|_| Refusal::InvalidInput)
             })?,
         },
-        _ => return Err(Refusal::InvalidInput),
+        _ => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput }),
     };
     Ok(Datum::new(value, label.clone()))
 }

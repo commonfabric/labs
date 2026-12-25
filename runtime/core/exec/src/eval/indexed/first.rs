@@ -45,7 +45,7 @@ impl Evaluator<'_> {
         let relation = window.relation;
         let key = access.source.relation();
         if key.lineage != self.plan.header.lineage || key.relation != relation {
-            return Err(Refusal::InvalidInput);
+            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
         }
         let Index::Declared(grouped) = first.grouped else {
             return Ok(None);
@@ -65,12 +65,12 @@ impl Evaluator<'_> {
         let order_classes = access.source.classes(window.index, now)?;
         let mut observation = crate::cfc::membership(self.world, relation, labels)?;
         for class in classes.iter().chain(&order_classes) {
-            let label = access.classes.get(class).ok_or(Refusal::Refused)?;
+            let label = access.classes.get(class).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
             if !labels
                 .can_access_id(self.session.clearance(), label)
                 .map_err(|_| Refusal::Refused)?
             {
-                return Err(Refusal::Refused);
+                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
             }
             observation = labels
                 .join_ids(&observation, label)
@@ -103,7 +103,7 @@ impl Evaluator<'_> {
             };
             cursor = page.cursor;
             let Some(Value::Number(bits)) = candidate.fields.get(&rank.0) else {
-                return Err(Refusal::InvalidInput);
+                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
             };
             let score = f64::from_bits(*bits);
             if kept.len() >= count && boundary != Some(score) {
@@ -117,7 +117,7 @@ impl Evaluator<'_> {
                 candidate
                     .fields
                     .get(&group.0)
-                    .ok_or(Refusal::InvalidInput)?
+                    .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?
                     .clone(),
             )];
             let mut seek = WindowRead::new(first.grouped, 1);

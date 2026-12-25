@@ -20,9 +20,9 @@ struct Window<'a> {
 
 impl<'a> Window<'a> {
     fn new(args: &'a [Datum]) -> Result<Self, Refusal> {
-        let (bound, rest) = args.split_first().ok_or(Refusal::InvalidInput)?;
+        let (bound, rest) = args.split_first().ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
         let Value::Int(n) = *bound.value else {
-            return Err(Refusal::InvalidInput);
+            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
         };
         let count = usize::try_from(n).map_err(|_| Refusal::InvalidInput)?;
         if count > commonfabric_core_oplib::collections::MAX_ELEMENTS {
@@ -32,14 +32,14 @@ impl<'a> Window<'a> {
             [] => None,
             [column, key] => {
                 let (Value::Int(column), Value::Text(key)) = (&*column.value, &*key.value) else {
-                    return Err(Refusal::InvalidInput);
+                    return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
                 };
                 Some((
                     u32::try_from(*column).map_err(|_| Refusal::InvalidInput)?,
                     key,
                 ))
             }
-            _ => return Err(Refusal::InvalidInput),
+            _ => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput }),
         };
         Ok(Self { count, filter })
     }
@@ -60,7 +60,7 @@ impl<'a> Window<'a> {
         };
         *membership = join(labels, membership, &item.label)?;
         let Value::Record(fields) = &*item.value else {
-            return Err(Refusal::InvalidInput);
+            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
         };
         let column = match shape {
             Translation::Copy => column,
@@ -71,17 +71,17 @@ impl<'a> Window<'a> {
                 mapping
                     .iter()
                     .find(|c| c.target == column)
-                    .ok_or(Refusal::InvalidInput)?
+                    .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?
                     .source
             }
-            _ => return Err(Refusal::InvalidInput),
+            _ => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput }),
         };
-        let field = fields.get(&column).ok_or(Refusal::InvalidInput)?;
+        let field = fields.get(&column).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
         *membership = join(labels, membership, &field.label)?;
         let value = match &*field.value {
             Value::Text(value) => value,
             Value::Reason(reason) => return Ok(Err(*reason)),
-            _ => return Err(Refusal::InvalidInput),
+            _ => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput }),
         };
         *remaining = remaining
             .checked_sub(1 + (value.index_key().len() + needle.index_key().len()) as u64)
@@ -315,7 +315,7 @@ fn translate(
             tag: *tag,
             payload: translate(
                 payload,
-                cases.get(tag).ok_or(Refusal::InvalidInput)?,
+                cases.get(tag).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?,
                 labels,
                 remaining,
             )?,
@@ -346,12 +346,12 @@ fn translate(
                     None if column.optional => {
                         *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
                     }
-                    None => return Err(Refusal::Missing),
+                    None => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing }),
                 }
             }
             Value::Record(result)
         }
-        _ => return Err(Refusal::InvalidInput),
+        _ => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput }),
     };
     let label = labels
         .without_authorship(&value.label)
@@ -384,7 +384,7 @@ pub fn column(
     remaining: &mut u64,
 ) -> Result<Datum, Refusal> {
     if shape.sequence {
-        return Err(Refusal::InvalidInput);
+        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
     }
     let value = translate(value, &shape.value, labels, remaining)?;
     Ok(wrap(shape, value))
@@ -527,12 +527,12 @@ impl Selection {
                         if let Some(second) = output.rows.get(1) {
                             self.observe(&second.record.label, labels)?;
                         }
-                        return Err(Refusal::InvalidInput);
+                        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
                     };
                     let element = match &shape.value {
                         Translation::Array(element) => &**element,
                         Translation::Copy => &Translation::Copy,
-                        _ => return Err(Refusal::InvalidInput),
+                        _ => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput }),
                     };
                     for item in items {
                         *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
@@ -735,7 +735,7 @@ impl QuerySource {
                         .filter(|_| reader.isolated && refusal != Refusal::Limit);
                     // A query without a label failed to join one.
                     let label = failed.as_ref().map(|value| value.label.clone());
-                    let label = label.or(observed).ok_or(Refusal::Refused);
+                    let label = label.or(observed).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
                     let label = label.and_then(|label| match floor {
                         Some(floor) => join(dictionary, &label, floor),
                         None => Ok(label),

@@ -110,7 +110,7 @@ impl QueryBindings for Collection {
         params: &PlanTable<ParameterId, Datum>,
     ) -> Result<QueryOutput, Refusal> {
         if self.input != input || !params.is_empty() {
-            return Err(Refusal::InvalidInput);
+            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
         }
         Ok(QueryOutput {
             rows: self.rows.clone(),
@@ -126,15 +126,15 @@ impl QueryBindings for Collection {
     }
     fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal> {
         if !matches!(operator,Operator::Members{interface,..} if self.interface==*interface) {
-            return Err(Refusal::InvalidInput);
+            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
         }
         let rows = rows
             .iter()
             .map(|row| {
                 let Value::Reference(Reference::Handle(id)) = *row.record.value else {
-                    return Err(Refusal::InvalidInput);
+                    return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
                 };
-                let record = self.records.get(&id).ok_or(Refusal::Missing)?.clone();
+                let record = self.records.get(&id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?.clone();
                 Ok(OutputRow {
                     record,
                     ..row.clone()
