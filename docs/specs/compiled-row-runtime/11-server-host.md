@@ -330,7 +330,8 @@ CREATE INDEX spaces_due ON spaces (next_due) WHERE next_due IS NOT NULL;
 CREATE TABLE dep_edges (
   consumer_space BLOB NOT NULL,
   source_space   BLOB NOT NULL,
-  edge_kind      INTEGER NOT NULL, -- 1 = RuleTrigger, 2 = DerivedExport
+  edge_kind      INTEGER NOT NULL, -- 0 = DerivedExport, 1 = RuleTrigger,
+                                   -- 2 = WatchingRule
   export_key     BLOB NOT NULL,
   PRIMARY KEY (consumer_space, source_space, edge_kind, export_key)
 ) WITHOUT ROWID;
@@ -391,14 +392,55 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   branch at $p + 1$ with a sibling still at $p$) so a diamond consumer
   evaluates only on exact causally matched cuts.
 - **SERVER-62.** `dep_edges` records each cross-space dependency by kind:
-  `RuleTrigger` for a space with a rule watching the source (and
-  transitively `rule_backed` `DerivedExport` hops upstream of a parked
-  `RuleTrigger` consumer, such as $C \to B \to R$), and `DerivedExport` for
-  a derived view, wish, or stored foreign handle with no downstream rule
-  consumer. When `source_space` commits, the host wakes parked spaces that
-  match `(source_space, RuleTrigger)` (so in $C \to B \to R$ a commit in
-  $C$ wakes $B$ to refresh its export and wake $R$ if triggered) and wakes
-  zero parked spaces that hold only non-rule-backed `DerivedExport` edges.
+  `RuleTrigger` for a space with a rule that reads its own mounted copy of an
+  export of the source (and transitively `rule_backed` `DerivedExport` hops
+  upstream of a parked `RuleTrigger` consumer, such as $C \to B \to R$),
+  `WatchingRule` for a space with a rule whose trigger query reads the source
+  itself, and `DerivedExport` for a derived view, wish, or stored foreign handle
+  with no downstream rule consumer. When `source_space` commits, the host wakes
+  parked spaces that match `(source_space, RuleTrigger)` (so in $C \to B \to R$
+  a commit in $C$ wakes $B$ to refresh its export and wake $R$ if triggered) and
+  wakes zero parked spaces that hold only non-rule-backed `DerivedExport` edges.
+  For a `WatchingRule` edge the commit stores a cause of the rules and does
+  not wait for them. The rules of a watching space then run outside every
+  wave, once for all the causes from one source that wait: for the last one,
+  as VIEW-95 says. They need only the turn of their own space, and that of the
+  source for the time of a read. If the source is in use then, or if an
+  `agent` call needs exactly the rows of its cause, they are evaluated once
+  more with the source's turn. While the host waits for one of the turns that
+  an evaluation needs, or for a worker, it holds none of the others for it, so
+  a writer in one space does not wait for the work of another. Only if the
+  spaces are never free together, the host takes their turns one after the
+  other in the order of their identifiers. One evaluation at a time waits for
+  the turn of a space, so its next writer waits for at most one, however many
+  spaces watch or are watched. These evaluations have workers of their own,
+  half as many as the host has for its pages. If an evaluation fails, for
+  example because the watching space cannot be opened, the host logs it and
+  evaluates the rules again after a delay, which grows to 30 seconds. The other
+  work of the watching space goes on meanwhile. If somebody changes the watching
+  space while its rules wait for a cause, and the rules have to read that
+  source again because of it, that person's act takes the place of the cause.
+  The `WatchingRule` edges of a rule are the spaces that the server read when
+  it evaluated the trigger query last, including the spaces that an instance
+  in between reads. They stay when no page is open, and after the server
+  restarts. A rule has no edges before its first evaluation. If a source space
+  commits between the read and the edge, the host records that commit as a
+  cause of the rule. If a source space is in use during the evaluation, the
+  host records its last commit as a cause for the person whose act is
+  evaluated. In the first of these cases, the rule waits while the source is
+  sealed for a move, as for any change of that space (VIEW-95). The host
+  stores the number of VIEW-70 with each cause, so it survives a restart. An
+  evaluation that could not read every source adds edges and removes none. If
+  the server stops without closing a space, or an error closes it, the last
+  commit of the space can lack its causes. The host then evaluates the rules
+  that read the space and have no cause for that commit. No session caused
+  that evaluation and its chain counts anew (VIEW-70), also if the commit was
+  part of a longer chain. A stop can therefore lengthen a chain past its limit
+  once for each time the server stops at that point. It sends only events that
+  run as the creator of an instance, and the answer to a request that it made
+  starts no `agent` call. An edge to the Home that a wish reads is not
+  recorded yet. A space that returns from another server has no edges for its
+  rules until something in it changes.
   When `source_space` is on another server, the directory maintains a
   server-level `RuleWatch` registration without keeping the parked consumer
   space open in memory
@@ -443,8 +485,8 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   reopening. It names the space by its redacted identifier, and attempts that
   fail with the same cause add no lines. Reopening a space resumes the queued
   rules that its fence kept from running, with the session of the person whose
-  commit queued them while that session lasts. It starts no rule that another
-  wave already holds, such as one that waits for its budget.
+  commit queued them while that session lasts. It starts no rule that already
+  runs or waits for its budget.
 - **SERVER-65.** The server cannot tell whether a fenced space holds an event,
   because the turn that failed may have committed it. It answers `busy` with a
   delay to every event, saved pattern, subscription, review, and query, and
