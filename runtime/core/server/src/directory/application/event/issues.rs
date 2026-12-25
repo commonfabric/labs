@@ -74,6 +74,9 @@ struct Listed {
     held: BTreeSet<Id>,
     /// The rows with an event that a later pass sends.
     later: BTreeSet<Id>,
+    /// The rows with an event that another cause sends. That cause does not know
+    /// them after a restart, so every evaluation takes them until then.
+    others: BTreeSet<Id>,
     /// Where the list goes on, if the last turn did not reach its end.
     left: Option<settled::After>,
 }
@@ -85,6 +88,7 @@ impl Listed {
             begun: false,
             held: BTreeSet::new(),
             later: BTreeSet::new(),
+            others: BTreeSet::new(),
             left: None,
         }
     }
@@ -1240,6 +1244,9 @@ impl Live {
                     unmarked.into_iter().zip(writers)
                 {
                     if !owns || firing::personal(&rule.principal) && !pinned.is(&writer) {
+                        if let Some(listed) = listed {
+                            listed.others.extend(row_owner);
+                        }
                         continue;
                     }
                     let depth = pinned.depth.max(1);

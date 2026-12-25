@@ -54,8 +54,9 @@ struct Rows {
     after: After,
     /// The rows that each cause still has to evaluate.
     rounds: BTreeMap<Cause, Round>,
-    /// Rows that the next evaluation takes, whatever causes it, because a person
-    /// can become able to read a row without a change to it.
+    /// Rows that the next evaluation takes, whatever causes it. A person can become
+    /// able to read a row without a change to it, and the cause that sends the
+    /// event of a row can still have to look at it.
     again: BTreeSet<Id>,
     /// Rows with a request that is not sent. The key of a request is final only
     /// once it is sent.
@@ -588,6 +589,7 @@ impl Live {
             let Some(rows) = &mut settled.rows else {
                 continue;
             };
+            rows.again.extend(&listed.others);
             let Some(round) = rows.rounds.get_mut(&cause) else {
                 continue;
             };

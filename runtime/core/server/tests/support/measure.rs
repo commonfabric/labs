@@ -262,6 +262,7 @@ pub fn child() -> bool {
                         | Observation::JournalMaintenance(_)
                         | Observation::JournalFrames(_)
                         | Observation::IngressReplenished => unreachable!(),
+                        Observation::RuleRows(_) | Observation::Published => {}
                         Observation::Wake(id) => w.wakes.push(id),
                         Observation::Refresh(id) => w.refreshes.push(id),
                         Observation::Checkpoint(bytes) => {

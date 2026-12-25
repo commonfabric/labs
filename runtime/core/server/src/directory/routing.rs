@@ -16205,7 +16205,9 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 let effects = live.application.effects.clone();
                 let (live, outcome, publication) =
                     live.application_event(peer, &message, &shared.policy, &effects, None)?;
-                assert!(publication.is_some(), "{name}: {outcome:?}");
+                // An event that changes nothing commits without a publication.
+                let committed = matches!(outcome, crate::protocol::Outcome::Committed { .. });
+                assert!(committed || publication.is_some(), "{name}: {outcome:?}");
                 Ok(live)
             })
         }
