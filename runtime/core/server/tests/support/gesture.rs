@@ -234,6 +234,16 @@ struct Viewer {
     held: Vec<[u8; 32]>,
     // The core numbers its deliveries across sessions.
     delivered: u64,
+    /// What the server sent since the page opened.
+    received: Vec<u8>,
+    /// What the core told the renderer since `commands_hold` last asked.
+    commands: Vec<u8>,
+}
+
+/// Whether `bytes` contain `text` in the encoding of rows and commands.
+fn holds(bytes: &[u8], text: &str) -> bool {
+    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes.windows(text.len()).any(|part| part == text)
 }
 
 fn success(bytes: &[u8]) -> &[u8] {
@@ -270,12 +280,15 @@ impl Viewer {
             positions: first.positions,
             held: vec![],
             delivered: 0,
+            received: vec![],
+            commands: vec![],
         };
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
     }
 
     fn paint(&mut self, op: u8, reply: Vec<u8>) -> Option<EventMessage> {
+        self.commands.extend(&reply);
         self.view = serde_json::from_slice(&self.renderer.request(op, success(&reply))).unwrap();
         let bytes = self.renderer.read();
         if bytes.is_empty() {
@@ -292,6 +305,7 @@ impl Viewer {
     fn deliver(&mut self, message: &ServerMessage, mode: u8) {
         self.delivered += 1;
         let mut bytes = message.encode().unwrap();
+        self.received.extend(&bytes);
         bytes[5] |= mode << 4;
         bytes[10..18].copy_from_slice(&self.delivered.to_le_bytes());
         let reply = self.core.deliver(&bytes);
@@ -933,9 +947,19 @@ impl Harness {
     /// Returns whether the page sends `text` to a new session of `signer`.
     pub async fn receives(&self, signer: u8, text: &str) -> bool {
         let (_, first) = connect_view(self.addr, SPACE, self.hash, signer, false, self.root).await;
-        let bytes = ServerMessage::First(first).encode().unwrap();
-        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        bytes.windows(text.len()).any(|part| part == text)
+        holds(&ServerMessage::First(first).encode().unwrap(), text)
+    }
+
+    /// Whether the server sent `text` to an open page.
+    #[allow(dead_code)]
+    pub fn received(&self, index: usize, text: &str) -> bool {
+        holds(&self.viewers[index].received, text)
+    }
+
+    /// Whether the core told the renderer `text` since the last call.
+    #[allow(dead_code)]
+    pub fn commands_hold(&mut self, index: usize, text: &str) -> bool {
+        holds(&std::mem::take(&mut self.viewers[index].commands), text)
     }
 
     /// Waits until the server ends a page's connection. Before that, the page

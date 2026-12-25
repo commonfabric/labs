@@ -5195,3 +5195,52 @@ export default"#;
         }
     }
 }
+
+/// The renderer hands its commands to the control. They hold the text only
+/// while the handler in use edits the field, and nobody else receives it.
+#[tokio::test]
+async fn a_blank_control_receives_no_command_with_its_private_text() {
+    for scope in ["PerSession", "PerUser"] {
+        for handler in ["undefined", "rename(s)"] {
+            let form = format!("{scope} {handler}");
+            let source = PRIVATE_DRAFT
+                .replace(
+                    "import { type",
+                    "import { type PerSession as Tab, type",
+                )
+                .replace("SCOPE", scope)
+                .replace("turns: Default<number, 0>;", "turns: Default<number, 0>;\n  away: Tab<Default<boolean, false>>;")
+                .replace(
+                    "export default",
+                    r#"const flip = handler<void, Pick<State, "away">>((_, s) => { s.away = !s.away; });
+const rename = handler<{ detail: { value: string } }, Pick<State, "title">>(
+  ({ detail }, s) => { s.title = detail.value; }
+);
+export default"#,
+                )
+                .replace(
+                    "oncf-input={edit(s)}",
+                    &format!("oncf-input={{s.away ? {handler} : edit(s)}}"),
+                )
+                .replace("VALUE", "s.draft")
+                .replace("ANSWER", "<button onClick={flip(s)}>Flip</button>");
+            let mut app = Harness::install(compile(&source), &[1, 2]).await;
+            app.fire(0, edit("Milk")).await;
+            assert_eq!(app.view(0).one("cf-input").value, "Milk", "{form}");
+            app.commands_hold(0, "Milk");
+            let flipped = app.submit(0, click("Flip"));
+            assert!(flipped.event.is_none(), "{form}");
+            assert_eq!(flipped.predicted.one("cf-input").value, "", "{form}");
+            app.fire(1, click("Next")).await;
+            app.reconnect(0).await;
+            assert_eq!(app.view(0).one("cf-input").value, "", "{form}");
+            assert!(!app.commands_hold(0, "Milk"), "{form}");
+            app.fire(0, click("Flip")).await;
+            assert_eq!(app.view(0).one("cf-input").value, "Milk", "{form}");
+            assert!(app.commands_hold(0, "Milk"), "{form}");
+            assert!(!app.received(1, "Milk"), "{form}");
+            assert!(!app.commands_hold(1, "Milk"), "{form}");
+            app.shutdown().await;
+        }
+    }
+}
