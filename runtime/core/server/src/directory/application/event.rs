@@ -4021,7 +4021,7 @@ impl Execution<'_> {
             // the author. Shared state belongs to the instance, as the row
             // that setup seeds does.
             let shared = def.scope == Scope::PerSpace && singletons.contains(&k.relation);
-            let configured = configured && lender.is_none();
+            let configured = lender.map_or(configured, |lender| lender.configured);
             let owner = if configured && !shared {
                 actor.0
             } else {

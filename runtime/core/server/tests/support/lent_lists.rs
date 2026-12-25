@@ -115,6 +115,29 @@ impl Desk {
         }
     }
 
+    /// Installs a page as the root of its space, and returns the space too.
+    async fn root(lines: &str) -> (Self, Space) {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let source = SOURCE.replace("LINES", lines);
+        let modules = [("main.tsx", source.as_str())];
+        let (made, lock, space) =
+            install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
+        let Value::Bytes(root) = result(&made) else {
+            panic!("{made:?}")
+        };
+        let owner = server.connect(1).await;
+        let desk = Self {
+            dir,
+            server,
+            owner,
+            page: (space.0, root.as_slice().try_into().unwrap()),
+            lock,
+            events: 20,
+        };
+        (desk, space)
+    }
+
     async fn restart(self) -> Self {
         drop(self.owner);
         self.server.stop().await;
@@ -512,6 +535,43 @@ async fn a_card_keeps_the_list_when_its_page_adds_a_field_for_a_team() {
     for (person, target) in [(1, card), (2, card), (3, card), (1, page)] {
         let shown = desk.read(person, target, ["Milk", "Bread", "Salt", "For the team"]);
         assert_eq!(shown.await, [1, 1, 1, 0], "{target:?} for {person}");
+    }
+}
+
+/// The root of a space stores the lines of its list with their authors. Its cards show
+/// and change the lines of everyone, and none of another page of the same pattern.
+#[tokio::test]
+async fn a_card_of_a_root_page_has_the_lines_of_all_authors() {
+    let (mut desk, space) = Desk::root("Line[]").await;
+    let page = desk.page;
+    let n = desk.next();
+    let other = instance(&mut desk.owner, space, &desk.lock, n, &[]).await;
+    assert_eq!(desk.press(1, other, "own", "Elsewhere").await, None);
+    let card = desk.make(page, "make").await;
+    let folder = desk.make(page, "fold").await;
+    let nested = desk.make(folder, "nest").await;
+    let (mut tab, _) = Tab::open(&desk.server, "the root", page, &desk.lock).await;
+    for (person, target, verb, text) in [
+        (1, page, "own", "Milk"),
+        (2, page, "own", "Bread"),
+        (2, card, "add", "Salt"),
+        (1, nested, "add", "Rice"),
+    ] {
+        assert_eq!(desk.press(person, target, verb, text).await, None, "{text}");
+        tab.follow("the root", vec![text]).await;
+    }
+    let texts = ["Milk", "Bread", "Salt", "Rice", "Elsewhere"];
+    for person in [1, 2] {
+        for target in [page, card, nested] {
+            assert_eq!(desk.read(person, target, texts).await, [1, 1, 1, 1, 0]);
+        }
+    }
+    // One person removes the line of the other, through a card and on the page.
+    assert_eq!(desk.press(1, card, "remove", "Bread").await, None);
+    assert_eq!(desk.press(2, nested, "remove", "Milk").await, None);
+    let desk = desk.restart().await;
+    for target in [page, card, nested] {
+        assert_eq!(desk.read(1, target, texts).await, [0, 0, 1, 1, 0]);
     }
 }
 

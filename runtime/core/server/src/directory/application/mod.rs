@@ -1285,6 +1285,27 @@ impl Execution<'_> {
                             borrowed.insert(relation, lender.instance);
                             lender.instance
                         });
+                        // The rows of a configured application carry their authors.
+                        // Another instance of the lineage has rows of its own.
+                        let authored = match (collection, self.core) {
+                            (Some(source), Some(core))
+                                if crate::exec_core::install::is_configured(
+                                    core.store(),
+                                    plan.header.lineage,
+                                    source,
+                                )
+                                .map_err(|_| {
+                                    commonfabric_core_store::binding::Error::Format(
+                                        "Cannot read the installation",
+                                    )
+                                })? =>
+                            {
+                                let mut others = snapshot.instance_owners(plan.header.lineage)?;
+                                others.retain(|&id| id != source);
+                                Some(others)
+                            }
+                            _ => None,
+                        };
                         // The bundled queue verbs select exactly one request by ID.
                         if let Some(request) = &self.request {
                             if request.row.relation == relation
@@ -1385,13 +1406,21 @@ impl Execution<'_> {
                             continue;
                         }
                         // A rule's rows can belong to an instance by a field.
-                        let only = collection.or_else(|| {
-                            let rule = plan.rules.contains_key(&RuleId(relation.0));
-                            (!configured && !rule).then(|| owner(instance, principal, def.scope))
-                        });
+                        let only = match collection {
+                            Some(source) => authored.is_none().then_some(source),
+                            None => {
+                                let rule = plan.rules.contains_key(&RuleId(relation.0));
+                                let own = owner(instance, principal, def.scope);
+                                (!configured && !rule).then_some(own)
+                            }
+                        };
                         for mut row in relation_rows(snapshot, key, only)? {
                             if let Some(source) = collection {
-                                if row.owner != source {
+                                let lent = match &authored {
+                                    Some(others) => !others.contains(&row.owner),
+                                    None => row.owner == source,
+                                };
+                                if !lent {
                                     continue;
                                 }
                                 row.owner = instance;

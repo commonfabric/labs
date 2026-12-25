@@ -17,6 +17,8 @@ pub(in crate::directory::application) type Borrowed = BTreeMap<RelationId, [u8; 
 pub(super) struct Lender {
     pub instance: [u8; 32],
     pub installed: InstancePlan,
+    /// Whether it is the configured application, whose rows carry their authors.
+    pub configured: bool,
 }
 
 /// The owner of each lent list, or why this event cannot write to the list.
@@ -178,6 +180,7 @@ impl Execution<'_> {
         let lender = Lender {
             instance,
             installed: *installed,
+            configured,
         };
         Ok((lent, lender))
     }
