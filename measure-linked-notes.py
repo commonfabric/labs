@@ -7,7 +7,12 @@ private server on this machine with a new key of its own. It prints one table:
 the time to save one more link, the time to read one title, and the longest
 time that another write in the same space waited meanwhile. A CASE is a number
 of notes that all link to each other, or `ring` for 50 notes of which each links
-to three others, and these back. The case `spaces` prints a second table: how
+to three others, and these back. Two cases are ordinary pages: `none` is a note
+without links, and `once` a note that links to 200 others, which have no links.
+There, saving is a new title for the page or the 200th link, and reading is the
+list of the linked titles. Each time is the median of 15 there, because a time
+is short. `--rounds=N` repeats all cases N times, with the builds in turns, and
+then prints the medians. The case `spaces` prints a second table: how
 long a read in an idle space waits while titles are read in other spaces, by the
 number of those spaces, of the requests in each, and of the server's workers.
 """
@@ -17,6 +22,7 @@ import os
 import pathlib
 import signal
 import socket
+import statistics
 import subprocess
 import sys
 import threading
@@ -26,10 +32,13 @@ LIMIT = 120
 NOTE = """import {handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type PatternState,type RequiresOwner} from "@commonfabric/pattern-language";
 type Note = InstanceRef<{shown:string}>;
 type State = {title:string;notes:Default<{note:Note}[],[]>};
+const rename = handler<{to:string},State>(({to},s)=>{s.title=to;});
 const link = handler<RequiresOwner<{links:{note:Note}[]}>,State>(({links},s)=>{for(const {note} of links) s.notes.push({note});});
 export const Page = pattern((s:PatternState<State>)=>({
     link:link(s),
+    rename:rename(s),
     shown:s.title,
+    titles:s.notes.map(n=>({title:isUnavailable(n.note.shown)?"gone":n.note.shown})),
     [UI]:<ul>{s.notes.map(n=><li>{isUnavailable(n.note.shown)?"gone":n.note.shown}</li>)}</ul>
 }));
 """
@@ -109,6 +118,14 @@ class Server:
         reply = self.cf("read", f"{note}/shown", "--count", 20)
         assert any(edit.get("fields") for edit in reply.get("edits", [])), reply
 
+    def titles(self, note, count):
+        reply = self.cf("read", f"{note}/titles", "--count", 250)
+        assert sum(bool(edit.get("fields")) for edit in reply["edits"]) == count, reply
+
+    def rename(self, note, title):
+        reply = self.cf("call", f"{note}/rename", json.dumps({"to": title}))
+        assert reply["status"] == "committed"
+
     def stop(self):
         self.process.send_signal(signal.SIGINT)
         try:
@@ -128,7 +145,7 @@ def timed(work):
 
 
 def shown(seconds):
-    return "`cf` gave up" if seconds is None else f"{seconds:.2f} s"
+    return "`cf` gave up" if seconds is None else f"{seconds:.3f} s" if seconds < 1 else f"{seconds:.2f} s"
 
 
 def beside(work, other):
@@ -158,7 +175,27 @@ def beside(work, other):
     return seconds, None if None in waits else max(waits)
 
 
+def ordinary(server, count):
+    """The times of a page that links to `count` notes, which have no links."""
+    page, alone = server.note(98), server.note(99)
+    notes = [server.note(n) for n in range(count)]
+    if count:
+        server.link(page, notes[:-1])
+        # The last link, once: a second one would make the page longer.
+        saves = [beside(lambda: server.link(page, notes[-1:]), lambda: server.link(alone, []))]
+    else:
+        renames = [lambda n=n: server.rename(page, f"title {n}") for n in range(15)]
+        saves = [beside(rename, lambda: server.link(alone, [])) for rename in renames]
+    read = lambda: server.titles(page, count)
+    read()
+    reads = [beside(read, lambda: server.link(alone, [])) for _ in range(15)]
+    middle = lambda times: [*map(statistics.median, zip(*times))]
+    return middle(saves) + middle(reads)
+
+
 def measure(server, case):
+    if case in ("none", "once"):
+        return ordinary(server, 200 if case == "once" else 0)
     if case == "ring":
         count = 50
         links = {n: [] for n in range(count)}
@@ -174,12 +211,13 @@ def measure(server, case):
     others = lambda n: [notes[m] for m in links[n]]
     for n in range(count - 1):
         if timed(lambda: server.link(notes[n], others(n))) is None:
-            return [f"`cf` gave up already for note {n + 1}", "", "", ""]
+            print(f"`cf` gave up already for note {n + 1} of {count}", file=sys.stderr)
+            return [None] * 4
     write = lambda: server.link(alone, [])
     save = beside(lambda: server.link(notes[-1], others(count - 1)), write)
     if None in save:
-        return [*map(shown, save), "", ""]
-    return [*map(shown, save), *map(shown, beside(lambda: server.title(notes[0]), write))]
+        return [*save, None, None]
+    return [*save, *beside(lambda: server.title(notes[0]), write)]
 
 
 def spaces(server, count, requests):
@@ -210,21 +248,37 @@ def main():
     base = pathlib.Path(sys.argv[1]).resolve()
     binaries = [part.split("=", 1) for part in sys.argv[2:] if "=" in part]
     cases = [part for part in sys.argv[2:] if "=" not in part]
-    cases = cases or ["4", "6", "8", "10", "14", "ring", "spaces"]
+    cases = cases or ["none", "once", "4", "6", "8", "10", "14", "ring", "spaces"]
+    rounds = [int(part[9:]) for part in sys.argv[2:] if part.startswith("--rounds=")]
+    binaries = [(build, binary) for build, binary in binaries if build != "--rounds"]
+    rounds = rounds[0] if rounds else 1
+    names = {
+        "none": "a page without links",
+        "once": "a page with 200 links",
+        "ring": "50, three links each and back",
+    }
+    found = {}
     print("| Notes | Build | Save one more link | Another write meanwhile "
           "| Read one title | Another write meanwhile |")
     print("| --- | --- | --- | --- | --- | --- |", flush=True)
-    for case in cases:
-        if case == "spaces":
-            continue
-        name = "50, three links each and back" if case == "ring" else case
-        for build, binary in binaries:
-            server = Server(binary, base / f"{case}-{build}")
-            try:
-                cells = measure(server, case)
-            finally:
-                server.stop()
-            print("|", " | ".join([name, build, *cells]), "|", flush=True)
+    for turn in range(rounds):
+        for case in [case for case in cases if case != "spaces"]:
+            for build, binary in binaries:
+                server = Server(binary, base / f"{case}-{build}-{turn}")
+                try:
+                    times = measure(server, case)
+                finally:
+                    server.stop()
+                found.setdefault((case, build), []).append(times)
+                cells = map(shown, times)
+                print("|", " | ".join([names.get(case, case), build, *cells]), "|", flush=True)
+    if rounds > 1:
+        print(f"\nMedians of {rounds} rounds:\n")
+        for (case, build), all_times in found.items():
+            late = lambda column: None in column
+            columns = [*zip(*all_times)]
+            cells = [shown(None if late(c) else statistics.median(c)) for c in columns]
+            print("|", " | ".join([names.get(case, case), build, *cells]), "|", flush=True)
     if "spaces" not in cases:
         return
     print("\n| Workers | Slow spaces | Requests in each | Build | The slow reads | A read in an idle space |")
