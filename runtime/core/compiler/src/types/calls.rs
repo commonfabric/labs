@@ -1969,9 +1969,9 @@ fn decoded(value: Ty) -> Ty {
     )
 }
 
-/// Returns the type of a decoded value. It holds copies of a row's fields, and
-/// no row.
-fn plain(t: &Ty) -> Ty {
+/// Returns the type of a value that has copies of a row's fields, and no row.
+/// A decoded value is one, and so is a list that another instance offers.
+pub(crate) fn plain(t: &Ty) -> Ty {
     match t {
         T::Record(fields) | T::Row(_, fields) => {
             let mut fields = Fields::clone(fields);

@@ -4765,6 +4765,54 @@ export default pattern((s:PatternState<Input>)=>({[UI]:<div>
 }
 
 #[test]
+fn a_wished_list_holds_records_beside_stored_rows_of_the_same_interface() {
+    use commonfabric_core_ir::plan::TypeDef;
+    let source = r#"
+import {pattern,UI,isReady,type Default,type PatternState,type Wish} from "@commonfabric/pattern-language";
+interface Item { name:string }
+const label = (item:Item): string => `Item ${item.name}`;
+type State={ saved:Default<Item[],[]>; offered:Wish<Item[],"home","items"> };
+export default pattern((s:PatternState<State>)=>({[UI]:<ul>
+    {s.saved.map(item=><li>{label(item)}</li>)}
+    {isReady(s.offered) && s.offered.map(item=><li>{label(item)}</li>)}
+</ul>}));"#;
+    let optional = source
+        .replace("offered:Wish", "offered?:Wish")
+        .replace("isReady(s.offered) &&", "s.offered!==undefined &&");
+    for source in [source, &optional] {
+        let (_, plan) = accepted(&request(source));
+        let mut wishes = plan.inputs.values().filter(|input| input.wish.is_some());
+        let mut ty = wishes.next().unwrap().ty;
+        if let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
+            ty = value;
+        }
+        let TypeDef::Array { element } = plan.types[ty.0 as usize] else {
+            panic!("{source}")
+        };
+        assert_eq!(
+            plan.interface.record_names[&element],
+            ["name".into()],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_wished_list_of_texts_needs_a_guard() {
+    let source = r#"
+import {pattern,UI,isReady,type PatternState,type Wish} from "@commonfabric/pattern-language";
+export default pattern((s:PatternState<{words:Wish<string[],"home","words">}>)=>({
+    [UI]:<p>{isReady(s.words) ? s.words.length : 0}</p>
+}));"#;
+    accepted(&request(source));
+    refused_with(
+        &request(&source.replace("isReady(s.words) ? s.words.length : 0", "s.words.length")),
+        "handle refusal before reading a wished collection",
+        "a list read without a guard",
+    );
+}
+
+#[test]
 fn system_members_project_fields_and_preserve_handles() {
     use commonfabric_core_ir::plan::{Operator, RefKind, TypeDef};
     let source = r#"

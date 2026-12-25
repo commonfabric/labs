@@ -267,6 +267,22 @@ pub(super) fn wish(f: &Field) -> Option<WishSpec> {
     })
 }
 
+/// Another instance offers the list that a wish finds. Its records are values,
+/// also in a pattern that stores rows of the same `interface`.
+fn offered_list(f: &Field) -> Field {
+    let mut field = f.clone();
+    let list = match &f.ty {
+        Ty::Optional(t) => t.as_ref(),
+        t => t,
+    };
+    if wish(f).is_some()
+        && matches!(list, Ty::Array(element, _) if !matches!(**element, Ty::Instance(_)))
+    {
+        field.ty = crate::types::plain(&f.ty);
+    }
+    field
+}
+
 fn attribute_present(f: &Field) -> bool {
     f.attributes.iter().any(|(name, _)| name == "Presence")
 }
@@ -353,6 +369,7 @@ pub(super) fn inventory(
             }
         }
         if let Ty::Array(element, _) = &f.ty
+            && wish(f).is_none()
             && !matches!(element.as_ref(), Ty::Instance(_))
             && let Some(fields) = element.fields()
         {
@@ -440,7 +457,7 @@ pub(super) fn inventory(
                     key: None,
                 })
                 .fields
-                .insert(name.clone(), f.clone());
+                .insert(name.clone(), offered_list(f));
         }
     }
     // The host seeds a singleton for each bound relation. A provider with
@@ -1573,13 +1590,7 @@ impl Lower<'_, '_> {
                             .collection_defaults
                             .insert(relation, CollectionDefault { input, rows });
                     }
-                    let (ty, kind, default) = if wish(&f).is_some() {
-                        (
-                            self.ty(TypeDef::Array { element: row_type }),
-                            InputKind::Value,
-                            None,
-                        )
-                    } else if let Some(Ty::Tuple(_)) = default {
+                    let (ty, kind, default) = if let Some(Ty::Tuple(_)) = default {
                         let element = self.ty(TypeDef::Reference {
                             kind: RefKind::RowRef { row_type },
                         });
@@ -1609,8 +1620,8 @@ impl Lower<'_, '_> {
                     self.plan.inputs.insert(
                         input,
                         InputDef {
-                            wish: wish(&f),
-                            scope: wish(&f).map(|_| row.scope),
+                            wish: None,
+                            scope: None,
                             ty,
                             kind,
                             default,

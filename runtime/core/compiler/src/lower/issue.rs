@@ -174,7 +174,7 @@ impl<'a> Lower<'a, '_> {
                 &mut inputs,
                 &mut parameters,
             )?;
-            self.wishes_guarded(frame, collections, &parameters, guard_slots, &live)?;
+            self.wishes_guarded(frame, &parameters, guard_slots, &live)?;
             let function = self.finish(f, result, false)?;
             self.count_reads(function, &mut inputs);
             let query = (0..=u32::MAX)

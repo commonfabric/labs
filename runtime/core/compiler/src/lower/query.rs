@@ -176,9 +176,6 @@ impl<'a> Lower<'a, '_> {
         let Some(slot) = self.state.get(&collection).filter(|s| s.field.is_none()) else {
             return Ok(false);
         };
-        if self.plan.inputs[&slot.input].wish.is_some() {
-            return Err(frame.fail("handle refusal before reading a wished collection"));
-        }
         for (kind, c) in &stages {
             if matches!(*kind, "map" | "filter" | "every" | "some")
                 && self

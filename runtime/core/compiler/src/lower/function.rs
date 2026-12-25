@@ -1115,9 +1115,6 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("unknown state field"))?;
         let rel = &self.plan.relations[&slot.relation];
         let Some(field) = slot.field else {
-            if self.plan.inputs[&slot.input].wish.is_some() && !f.ready.contains(&slot.input) {
-                return Err(f.fail("handle refusal before reading a wished collection"));
-            }
             let trace: Trace = [self.influence(
                 f,
                 name,
@@ -1138,7 +1135,6 @@ impl<'a> Lower<'a, '_> {
                     && !f.in_loop
                     && rel.policies.existence.is_some()
                     && matches!(rel.source, RelationSource::Stored)
-                    && self.plan.inputs[&slot.input].wish.is_none()
                     && let TypeDef::Array { element } = self.plan.types[v.ty.0 as usize]
                 {
                     let ty = v.ty;
@@ -1164,6 +1160,10 @@ impl<'a> Lower<'a, '_> {
             let array = self.ty(TypeDef::Array { element });
             return Ok(f.push(array, Operation::RowScan { relation }, trace));
         };
+        // A handler without the list is refused as a whole (DATA-93).
+        if f.pure && self.is_wished_list(slot.input) && !f.ready.contains(&slot.input) {
+            return Err(f.fail("handle refusal before reading a wished collection"));
+        }
         let def = &rel.fields[&field];
         let mut read = self.influence(
             f,
