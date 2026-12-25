@@ -376,3 +376,52 @@ fn the_bytes_of_a_key_begin_with_those_of_no_other_key() {
         key_bytes(&IdentityKey::Number(-0.))
     );
 }
+
+/// Another value would give every person a new, empty Home.
+#[test]
+fn a_home_is_found_by_the_principal_alone() {
+    assert_eq!(
+        hex(&home_space("did:key:alice")),
+        "4e353d1b98e1bec7797ea4b9d0201390b6f5712bacbb5bd7e44689b32e5dbd3d"
+    );
+}
+
+#[test]
+fn a_repeated_input_of_a_union_differs_by_union_branch_and_input() {
+    let space = SpaceIdentity::new(&[7; 32]);
+    let row = Id([0x11; 32]);
+    let id = union_duplicate(&space, 1, row, 1);
+    assert_eq!(id, union_duplicate(&space, 1, row, 1));
+    for other in [
+        row,
+        union_duplicate(&space, 2, row, 1),
+        union_duplicate(&space, 1, row, 2),
+        union_duplicate(&space, 1, Id([0x22; 32]), 1),
+        union_duplicate(&SpaceIdentity::new(&[8; 32]), 1, row, 1),
+    ] {
+        assert_ne!(id, other);
+    }
+}
+
+#[test]
+fn an_upload_code_holds_for_one_record_in_one_space() {
+    let space = SpaceIdentity::new(&[7; 32]);
+    let code = space.upload_code(b"record").finalize().into_bytes();
+    let accepts = |space: &SpaceIdentity, record: &[u8]| {
+        space.upload_code(record).verify_slice(&code).is_ok()
+    };
+    assert!(accepts(&space, b"record"));
+    assert!(!accepts(&space, b"other"));
+    assert!(!accepts(&SpaceIdentity::new(&[8; 32]), b"record"));
+}
+
+#[test]
+fn a_decimal_zero_has_one_encoding() {
+    let zero = |scale| {
+        key_bytes(&IdentityKey::Decimal {
+            coefficient: 0,
+            scale,
+        })
+    };
+    assert_eq!(zero(0), zero(4));
+}
