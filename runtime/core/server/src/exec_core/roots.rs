@@ -1088,14 +1088,15 @@ impl Roots {
             .then_some(person)
     }
 
-    /// How a session reads this space, if it may.
+    /// How a page or a handler of this space reads it for a session, if it may. A
+    /// stated bound does not limit the session's own role here. The server checks the
+    /// bound when it sends something, and what a handler writes stays in the space
+    /// (IDENT-17).
     pub(super) fn access(&self, actor: ActingSession) -> Option<SpaceAccess> {
         let auth = self.sessions.get(&actor.id);
         let for_person = auth.is_some_and(|auth| auth.live(crate::lifecycle::now()).is_ok())
             && self.reader(actor).is_some();
-        let own = role(actor.principal, &self.roles)
-            .filter(|_| auth.is_none_or(|auth| auth.admits_space(&self.roles)));
-        SpaceAccess::new(own, for_person)
+        SpaceAccess::new(role(actor.principal, &self.roles), for_person)
     }
 
     /// The labels that the session may read here: as itself, or as the person

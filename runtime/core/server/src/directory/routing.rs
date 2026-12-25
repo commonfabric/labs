@@ -6617,6 +6617,15 @@ pub(super) mod tests {
                 ..Scope::ALL
             };
             (vec![], Some(scope.encode().unwrap()))
+        } else if let AuthorityCase::Bound(people) = case {
+            let people = people
+                .iter()
+                .map(|&seed| SigningKey::from_seed(&[seed; 32]).did().clone());
+            let scope = Scope {
+                reads: Some(people.collect()),
+                ..Scope::ALL
+            };
+            (vec![], Some(scope.encode().unwrap()))
         } else if let AuthorityCase::Within(space) = case {
             let scope = Scope {
                 spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
@@ -12981,6 +12990,26 @@ export default pattern((s: PatternState<State>)=>({
         })
     }
 
+    #[tokio::test]
+    async fn a_space_that_is_not_open_gives_a_session_the_same_access() -> HostResult<()> {
+        with_preview(|host, live, owner, _, _, _| {
+            let (_lease, reader, _) = connect_as(host, AuthorityCase::Direct, 5);
+            grant_role(live, owner, 2, &reader, Role::Reader)?;
+            let shown = Some(Some(Role::Reader));
+            // The bound names nobody, a stranger, the owner, and the reader.
+            let bounds: [(&'static [u8], _); 4] =
+                [(&[], None), (&[6], None), (&[2], shown), (&[5], shown)];
+            for (bound, access) in bounds {
+                let (_lease, peer, _) = connect_as(host, AuthorityCase::Bound(bound), 5);
+                let open = peer.space_access(live);
+                let kept = peer.access_by(&live.core.space_id(), |person| live.core.role(person));
+                let found = [open, kept].map(|found| found.map(SpaceAccess::role));
+                assert_eq!(found, [access; 2], "{bound:?}");
+            }
+            Ok(())
+        })
+    }
+
     fn with_preview(
         check: impl FnOnce(
             &Deployment,
@@ -19082,6 +19111,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Verb([u8; 32], &'static str),
         /// A delegate that covers these verbs.
         DelegateVerbs(&'static [([u8; 32], &'static str)]),
+        /// A session that is sent only what these people may read.
+        Bound(&'static [u8]),
         /// A session that covers one space.
         Within(SpaceId),
         Revoked,

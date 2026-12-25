@@ -10214,6 +10214,94 @@ const rename = handler<AdmitsSender<{}>,State>((_,s)=>{s.renamed="yes";});
 export const Page = pattern((s:PatternState<State>)=>({title:s.title,renamed:s.renamed,rename:rename(s)}));
 "#;
 
+/// A bound on what a session reads limits what the server sends it, and not what its
+/// handler reads, because the result stays in the space (IDENT-17).
+#[tokio::test]
+async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    commit(
+        &mut owner,
+        near,
+        1,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    commit(
+        &mut owner,
+        near,
+        2,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    // The third person reads the space of the page and not the other one.
+    let bounds = [None, Some(vec![key(3).did().clone()]), Some(vec![])];
+    let mut tabs = vec![];
+    for reads in bounds {
+        let bounded = reads.is_some();
+        let scope = Scope {
+            reads,
+            ..Scope::ALL
+        };
+        let scope = bounded.then(|| scope.encode().unwrap());
+        let url = format!("ws://{}/ws", server.addr);
+        tabs.push(socket::open_with_scope(url, 2, None, scope).await);
+    }
+    let mut n = 3;
+    let mut seen = vec![];
+    for (name, space) in [("near", near), ("other space", middle)] {
+        let lock = pattern(&mut owner, space, PASSED, n).await;
+        let card = instance(&mut owner, space, &lock, n + 1, &[("title", text("first"))]).await;
+        let card = if space == near {
+            Value::Ref(card.1)
+        } else {
+            address(&server, card)
+        };
+        n += 2;
+        for read in ["s.card.title", "myRole(s.card)"] {
+            for editing in [false, true] {
+                let stores = format!("s.log=isUnavailable({read})?\"withheld\":{read};");
+                let page = owned_page(
+                    "card:InstanceRef<{title:string}>",
+                    "<p>{s.log}</p>",
+                    editing,
+                )
+                .replace("import {", "import {myRole,")
+                .replace("s.log=\"none\";", &stores);
+                let page = pattern(&mut owner, near, &page, n).await;
+                n += 1;
+                let mut stored = vec![];
+                for tab in &mut tabs {
+                    let app = instance(&mut owner, near, &page, n, &[("card", card.clone())]).await;
+                    let event = unit_event(&mut owner, app, "copy", n + 1).await;
+                    n += 2;
+                    let reply = invoke_when_free(tab, event).await;
+                    eprintln!("{name} {read} {editing}: {:?}", reply.outcomes);
+                    let shown = open(&server, 1, app, &page).await;
+                    let texts = ["first", "reader", "writer", "withheld", "empty"];
+                    let texts = texts.into_iter().filter(|text| gives(&shown, text));
+                    stored.push(texts.collect::<Vec<_>>().join("+"));
+                }
+                let stored = stored.join(" | ");
+                seen.push(format!("{name}, {read}, editor {editing}: {stored}"));
+            }
+        }
+    }
+    let expected = [
+        ("near", "s.card.title", "first | first | first"),
+        ("near", "myRole(s.card)", "writer | writer | writer"),
+        ("other space", "s.card.title", "empty | empty | empty"),
+        ("other space", "myRole(s.card)", "empty | empty | empty"),
+    ];
+    let expected: Vec<_> = expected
+        .into_iter()
+        .flat_map(|(name, read, row)| {
+            [false, true].map(|editing| format!("{name}, {read}, editor {editing}: {row}"))
+        })
+        .collect();
+    assert_eq!(seen, expected);
+    server.stop().await;
+}
+
 // IDENT-17, IDENT-24. A session with a bound that the readers of a space do not meet is
 // sent nothing of that space, also where it reads for somebody. A page then shows
 // neither a card of the space nor the role that the session's own person has there. The
@@ -10305,9 +10393,10 @@ async fn a_page_does_not_show_a_role_beyond_the_bound_of_its_session() {
     }
     // A session without a bound, with a bound that the space of the page meets, and
     // with one that no space meets. The last three also read for the owner, and the
-    // bound of the session holds for that too.
+    // bound of the session holds for that too. A page that asks for the role in a space
+    // beyond the bound is not sent at all, even if it guards the role.
     let near = "first+reader | first+reader | NotFound";
-    let other = "first+reader | withheld+no role | NotFound";
+    let other = "first+reader | NotFound | NotFound";
     let expected: Vec<_> = [("near", near), ("other space", other)]
         .into_iter()
         .flat_map(|(name, row)| {
