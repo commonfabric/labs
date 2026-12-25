@@ -726,7 +726,12 @@ fn published(path: &Path) -> [Vec<usize>; 2] {
 }
 
 fn shows_result(rows: &[u8]) -> bool {
-    rows.windows(12).any(|s| s == b"r\0e\0s\0u\0l\0t\0")
+    shows(rows, "result")
+}
+
+fn shows(rows: &[u8], text: &str) -> bool {
+    let text: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    rows.windows(text.len()).any(|part| part == text)
 }
 
 #[cfg(unix)]
@@ -872,6 +877,109 @@ async fn t_search_5_an_upgrade_keeps_the_indexes_of_unchanged_searches() {
     receipt(&invoke(&mut owner, call(app, &upgraded, 22, "add")).await);
     check_hits(&server, &mut owner, app, &upgraded, 1).await;
     check_indexes(&db, &[1, 1], &[1, 1]);
+}
+
+/// More rows than a search reads without its index.
+const LARGE: &str = r#"
+import {pattern,handler,UI,isSyncing,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Item {title:string;body:string}
+interface State {items:Default<Item[],[]>; found:Default<number[],[]>}
+const add=handler<{},State>((_,s)=>{ s.items.push({title:"alpha result",body:"needle"}); });
+const fill=handler<{},State>((_,s)=>{
+    for(let i=0;i<500;i++) s.items.push({title:"row",body:"other"});
+});
+const look=handler<{},State>((_,s)=>{});
+export const List=pattern((s:PatternState<State>)=>({
+    add:add(s), fill:fill(s), look:look(s), count:s.items.length, found:s.found.length,
+    [UI]:<div>{s.items.length}</div>
+}));
+"#;
+
+/// SEARCH-17. A large list gets the index of a new search between the commits.
+/// Until it is there, a page says that the search is being prepared, and an
+/// event whose handler searches is tried again.
+#[tokio::test]
+async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let (_, app, desc, lock) = list_source(&mut owner, 10, LARGE.into()).await;
+    for n in 0..21 {
+        receipt(&invoke(&mut owner, call(app, &desc, 20 + n, "fill")).await);
+    }
+    receipt(&invoke(&mut owner, call(app, &desc, 50, "add")).await);
+
+    let source = LARGE
+        .replace(
+            "look=handler<{},State>((_,s)=>{});",
+            r#"look=handler<{},State>((_,s)=>{
+                s.found.push(searchText(s.items,"needle",{fields:r=>[r.body]}).length);
+            });"#,
+        )
+        .replace(
+            "count:s.items.length",
+            r#"hits:searchText(s.items,"needle",{fields:r=>[r.body]}).slice(0,10).map(hit=>hit.row.title),
+            count:s.items.length"#,
+        )
+        .replace("(s:PatternState<State>)=>({", r#"(s:PatternState<State>)=>{
+            const shown=searchText(s.items,"needle",{fields:r=>[r.body]}).slice(0,10).map(hit=>hit.row.title);
+            return {"#)
+        .replace(
+            "<div>{s.items.length}</div>\n}));",
+            r#"<div>{isSyncing(shown)?"preparing":shown.map(title=><p>{title}</p>)}</div>
+            };});"#,
+        );
+    let (_, hash) = save_source(&mut owner, app.0, lock, 2, source).await;
+    let desc = describe(&mut owner, app).await;
+    assert_eq!(desc.plan_hash.0, hash);
+    let (mut page, first) = search_view(&server, app, &desc).await;
+    assert!(!shows_result(&first.rows));
+    assert!(shows(&first.rows, "preparing"), "{:?}", first.rows);
+    let mut hits = server.connect(1).await;
+    let waiting = subscribe(&mut hits, app, export(&desc, "hits")).await;
+    assert!(!shows_result(&waiting.rows));
+
+    // A commit goes through, and a handler that searches waits.
+    let look = call(app, &desc, 60, "look");
+    let answer = invoke(&mut owner, look.clone()).await;
+    let Outcome::Busy { retry_after_ms } = answer.outcomes[0].kind else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(
+        settled(&mut owner, &look).await,
+        SettledState::Unknown,
+        "nothing is stored"
+    );
+    receipt(&invoke(&mut owner, call(app, &desc, 61, "add")).await);
+    let mut wait = retry_after_ms;
+    let answer = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(wait.into())).await;
+        let answer = invoke(&mut owner, look.clone()).await;
+        match answer.outcomes[0].kind {
+            Outcome::Busy { retry_after_ms } => wait = retry_after_ms,
+            _ => break answer,
+        }
+    };
+    receipt(&answer);
+
+    // Nobody has to change anything for the pages to show the result.
+    for viewer in [&mut page, &mut hits] {
+        let shown = async {
+            loop {
+                let frame = receive(viewer).await;
+                let (frame, _) = FrameMessage::decode_batch(&frame).unwrap();
+                if frame.deltas.iter().any(|d| shows_result(&d.delta)) {
+                    break;
+                }
+            }
+        };
+        timeout(LIMIT, shown).await.unwrap();
+    }
+    let found = read(&mut owner, app, export(&desc, "found")).await;
+    let ServerMessage::First(found) = found else {
+        panic!("{found:?}")
+    };
+    assert_value(&found.rows, Value::number(1.0));
 }
 
 /// Reads the public search through the directory and the displayed one
