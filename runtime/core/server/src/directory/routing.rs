@@ -4721,16 +4721,15 @@ impl Shared {
                     let subs = peer.subs.lock().expect("session subscriptions");
                     match subs.get(&m.sub_id) {
                         None => subs.len() < peer.limits.max_subscriptions_per_session,
-                        // A discontinuity prompts one replacement baseline on the same ID.
+                        // The client asks again on the same ID after a gap in the
+                        // sequence, and after an event for an earlier plan (CLIENT-26).
                         Some(space) => {
                             space == &id
                                 && !options.once
-                                && m.positions.is_none()
                                 && live
                                     .subscribers
                                     .get(&peer.id)
-                                    .and_then(|s| s.demands.get(&m.sub_id))
-                                    .is_some_and(|d| d.resumed)
+                                    .is_some_and(|s| s.demands.contains_key(&m.sub_id))
                         }
                     }
                 };

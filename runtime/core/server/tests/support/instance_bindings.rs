@@ -6203,7 +6203,7 @@ pub(super) async fn upgrade(
 }
 
 /// Saves the next version of a pattern, with the changes to its lock that `options` confirm.
-async fn save_next(
+pub(super) async fn save_next(
     owner: &mut Socket,
     target: Space,
     source: &str,
