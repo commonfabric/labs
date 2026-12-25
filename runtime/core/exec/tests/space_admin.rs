@@ -995,15 +995,22 @@ fn a_deleted_row_with_a_retired_column_is_not_restored() {
         || true,
     )
     .unwrap();
-    // The history refuses the row before the store checks its columns.
-    let result = s.undo(session(WRITER), WRITER, &[20; 16], 120, None);
-    assert!(
-        matches!(
-            &result,
-            Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
-        ),
-        "{result:?}"
-    );
+    // The history refuses the row before the store checks its columns. The
+    // server would take an error of the store for a fault of the space.
+    let undone = s.undo(session(WRITER), WRITER, &[20; 16], 120, None);
+    let undone = undone.map(|_| ());
+    let digest = recovery_digest(4);
+    let proof = signed(review(&mut s, OWNER, SpaceVerbId::Recover, digest), OWNER);
+    let recovered = s.recover(&Crypto, session(OWNER), 4, Some(&proof), 110);
+    for result in [undone, recovered.map(|_| ())] {
+        assert!(
+            matches!(
+                &result,
+                Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
+            ),
+            "{result:?}"
+        );
+    }
     let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap();
     assert!(row.is_none());
 }
