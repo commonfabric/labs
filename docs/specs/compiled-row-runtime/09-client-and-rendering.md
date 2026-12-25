@@ -815,16 +815,22 @@ server's durable store (DATA-24).
 - **CLIENT-53.** A handler that reads session-scope rows and writes rows of
   another scope runs on the client as a prediction and on the server for the
   commit. The plan lists the session-scope fields the handler reads, and the
-  `event` message carries their values. It also carries those that the client's
-  own run did not read, since a client can lack rows on which the path of the
-  handler depends. On the server they are inputs of the event, with the label
-  of a value the acting principal supplied.
+  `event` message carries their values. A client can lack rows on which the path
+  of the handler depends. If its own run ended at such a row, or does not decide
+  the outcome, the event also carries the listed values that the run did not
+  read. It leaves out one that has declared readers, that the server would
+  refuse, or for which the message has no room. The event does not depend
+  (CLIENT-44) on an earlier one that wrote such a value, so it can commit a
+  value whose own event is refused. On the server all of them are inputs of the
+  event, with the label of a value the acting principal supplied.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
   event is refused, so a refused send returns the draft. If the person has
-  changed the same field since, the later change stays. A client can lack
-  stored rows that the handler reads, and its own run could then write
+  changed the same field since, the later change stays. A session-scope value
+  can name a row of an event that has no answer yet. It gets the server's
+  identifier of the row with the answer, and it goes if there is none. A client
+  can lack stored rows that the handler reads, and its own run could then write
   another value or none. The committed outcome therefore comes with the
   values that the server's run wrote to session-scope fields, and the client
   makes those final in place of its own. This also holds for a handler that

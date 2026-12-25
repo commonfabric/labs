@@ -212,6 +212,7 @@ pub struct Event {
     /// Other values of the tab that the server's run can read. The message goes
     /// without those that it has no room for.
     pub unread_values: SessionFields,
+
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
     pub arguments: PlanTable<u32, Datum>,
@@ -1090,6 +1091,11 @@ impl BrowserCore {
         // Stage the only remaining fallible writes before consuming pending
         // events. Until then a failed frame leaves every replay unchanged.
         self.stage_rows(&mut replacement)?;
+        let made = self
+            .pending
+            .iter()
+            .flat_map(|event| event.allocations.keys());
+        let made: Vec<Id> = made.copied().collect();
         let mut pending = Vec::new();
         for mut entry in std::mem::take(&mut self.pending) {
             if undisclosed.contains(&entry.id) {
@@ -1133,33 +1139,7 @@ impl BrowserCore {
                         overlay.doubt(&entry);
                     }
                 }
-                for (&old, &new) in &rekeys {
-                    for edit in &mut entry.edits {
-                        match &mut edit.change {
-                            RowChange::Set(key, _, value) => {
-                                if key.id == old {
-                                    key.id = new;
-                                }
-                                rewrite_reference(value, old, new);
-                            }
-                            RowChange::Create(_, row) => {
-                                for value in row.fields.values_mut() {
-                                    rewrite_reference(value, old, new);
-                                }
-                            }
-                            RowChange::MoveAfter(key, anchor) => {
-                                if key.id == old {
-                                    key.id = new;
-                                }
-                                if anchor.id == old {
-                                    anchor.id = new;
-                                }
-                            }
-                            RowChange::Remove(key) if key.id == old => key.id = new,
-                            _ => {}
-                        }
-                    }
-                }
+                rekey_edits(&mut entry.edits, &rekeys);
                 let verified = plans[&entry.plan].verified();
                 let snapshot = &self.snapshots[&entry.subscription];
                 let mut edits = entry.edits;
@@ -1250,6 +1230,7 @@ impl BrowserCore {
             snapshot.user_position = user_position;
             advance(&mut self.watermarks, snapshot);
         }
+        self.follow_rows(&made, &rekeys, &pending);
         self.pending = pending;
         self.plans = plans;
         for overlay in finalized {
@@ -1275,6 +1256,30 @@ impl BrowserCore {
         self.last_sequence = frame.sequence;
         self.rebase();
         Ok(())
+    }
+
+    /// A value that stays in this tab can name a row that one of the settled
+    /// events `made`. The value gets the server's identifier of the row. It goes
+    /// if the server made no such row, as nothing could find that row again.
+    fn follow_rows(&mut self, made: &[Id], rekeys: &PlanMap<Id, Id>, pending: &[Pending]) {
+        if self.session_local.is_empty() {
+            return;
+        }
+        let mut unmade = made.to_vec();
+        unmade.retain(|id| {
+            let mut waiting = pending.iter();
+            !rekeys.contains_key(id) && !waiting.any(|event| event.allocations.contains_key(id))
+        });
+        for overlay in &mut self.session_local {
+            rekey_edits(&mut overlay.edits, rekeys);
+            overlay.edits.retain(|edit| {
+                let RowChange::Set(_, _, value) = &edit.change else {
+                    return true;
+                };
+                !unmade.iter().any(|&id| names_row(value, id))
+            });
+        }
+        self.session_local.retain(|state| !state.edits.is_empty());
     }
 
     /// Rolls back the staged prefix if a later image rejects its edits.
@@ -1864,7 +1869,7 @@ impl BrowserCore {
                     unread_values.extend(payload);
                 }
             }
-            // A replay reads what the server's run reads.
+            // A replay finds the values that the server's run can read.
             session_values.extend(unread);
             if !preview {
                 self.pending.push(Pending {
@@ -3079,6 +3084,37 @@ fn prediction_identity(session: &[u8]) -> SpaceIdentity {
 
 fn same_target(request: &BrowserSubscription, event: &Pending) -> bool {
     request.space == event.space && request.instance == event.instance && request.plan == event.plan
+}
+
+/// Gives the rows that the edits name the identifiers of the server.
+fn rekey_edits(edits: &mut [Staged], rekeys: &PlanMap<Id, Id>) {
+    for (&old, &new) in rekeys {
+        for edit in &mut *edits {
+            match &mut edit.change {
+                RowChange::Set(key, _, value) => {
+                    if key.id == old {
+                        key.id = new;
+                    }
+                    rewrite_reference(value, old, new);
+                }
+                RowChange::Create(_, row) => {
+                    for value in row.fields.values_mut() {
+                        rewrite_reference(value, old, new);
+                    }
+                }
+                RowChange::MoveAfter(key, anchor) => {
+                    if key.id == old {
+                        key.id = new;
+                    }
+                    if anchor.id == old {
+                        anchor.id = new;
+                    }
+                }
+                RowChange::Remove(key) if key.id == old => key.id = new,
+                _ => {}
+            }
+        }
+    }
 }
 
 fn rewrite_reference(

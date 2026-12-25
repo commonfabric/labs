@@ -16,6 +16,7 @@ interface State {
   open: Default<boolean, true>;
   lines: SCOPE<Default<Line[], []>>;
   chosen?: PerSession<Line>;
+  kept?: PerSession<Line>;
 }
 const close = handler<void, State>((_, s) => { s.open = false; });
 const add = handler<void, State>((_, s) => {
@@ -26,6 +27,11 @@ const strike = handler<void, Pick<State, "lines" | "chosen">>((_, s) => {
   const line = s.chosen;
   if (line !== undefined) line.struck = "struck";
 });
+const keep = handler<void, Pick<State, "chosen" | "kept">>((_, s) => { s.kept = s.chosen; });
+const strikeKept = handler<void, Pick<State, "lines" | "kept">>((_, s) => {
+  const line = s.kept;
+  if (line !== undefined) line.struck = "struck";
+});
 const mark = handler<{ line: Line }, Pick<State, "lines">>(({ line }) => {
   line.struck = "struck";
 });
@@ -34,6 +40,8 @@ export default pattern((s: PatternState<State>) => {
   return { [UI]: <main>
     <button onClick={add(s)}>Add</button><button onClick={close(s)}>Close</button>
     <button onClick={strike(s)}>Strike</button><i>{s.open ? "open" : "closed"}</i>
+    <button onClick={keep(s)}>Keep</button>
+    <button onClick={strikeKept(s)}>Strike kept</button>
     {s.lines.map((line) => <div>
       <p>{line.text}:{line.struck}</p><button onClick={() => marked({ line })}>Mark</button>
     </div>)}
@@ -102,6 +110,35 @@ async fn a_press_on_a_new_row_reaches_no_other_row() {
             assert_eq!(texts(app.view(1), "p"), ["late:struck"], "{name}");
             app.shutdown().await;
         }
+    }
+}
+
+/// CLIENT-54: a press that stays in the tab can copy the reference to a new row.
+/// The copy names the server's row after the answer, and goes with a refused one.
+#[tokio::test]
+async fn a_copy_in_the_tab_follows_the_new_row() {
+    let add = format!(r#"if (!s.open) throw new Error("closed"); put("mine"); {CHOOSE}"#);
+    for list in [List::Kept, List::Closed] {
+        let mut app = Harness::install(compile(&lines("PerSpace", &add)), &[1, 2]).await;
+        let added = app.submit(1, click("Add"));
+        let kept = app.submit(1, click("Keep"));
+        assert!(kept.event.is_none());
+        if list == List::Closed {
+            app.fire(0, click("Close")).await;
+        }
+        app.settle(added).await;
+        let answer = app.fire(1, click("Strike kept")).await;
+        assert!(
+            matches!(answer.outcome, Some(Outcome::Committed { .. })),
+            "{list:?}: {:?}",
+            answer.outcome
+        );
+        let lines: &[&str] = match list {
+            List::Kept => &["mine:struck"],
+            List::Closed => &[],
+        };
+        assert_eq!(texts(app.view(1), "p"), lines, "{list:?}");
+        app.shutdown().await;
     }
 }
 

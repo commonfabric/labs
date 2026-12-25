@@ -3933,6 +3933,7 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
                     target: None,
                     causes: Default::default(),
                     session_values: Default::default(),
+                    unread_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
                     arguments: if budget || links || editor.is_some() {

@@ -2664,6 +2664,7 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
             target: Some(client::Target::Refresh),
             causes: Default::default(),
             session_values: Default::default(),
+            unread_values: Default::default(),
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

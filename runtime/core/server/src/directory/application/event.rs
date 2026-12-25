@@ -2123,6 +2123,7 @@ fn resolved_input_bytes_match_the_browser_record() {
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
+        unread_values: Default::default(),
         created_at: 1.,
         owning_row: None,
         dependencies: vec![],

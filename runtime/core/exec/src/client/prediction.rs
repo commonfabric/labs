@@ -321,8 +321,8 @@ fn references(value: &Datum, ids: &mut PlanSet<Id>) {
 
 /// The values of the tab's own `fields` that a run has not `read` (CLIENT-53).
 /// The handler may not need them. So the event does not depend on the earlier
-/// events that wrote them, and a value is left out if it names a row that the
-/// server would not find.
+/// events that wrote them, and it goes without a value for which the server would
+/// refuse it.
 pub(super) fn unread(
     evaluator: &Evaluator,
     fields: &PlanKeys<FieldUse>,
@@ -330,6 +330,9 @@ pub(super) fn unread(
     pending: &[Candidate<'_>],
     labels: &mut LabelDictionary,
 ) -> SessionFields {
+    let plan = evaluator.plan().executable();
+    let made = pending.iter().flat_map(|event| event.allocations.keys());
+    let made: PlanSet<Id> = made.copied().collect();
     let mut values = SessionFields::new();
     for (row, field) in evaluator.world.inputs.values() {
         let slot = (row.clone(), *field);
@@ -343,30 +346,28 @@ pub(super) fn unread(
         let Some(value) = evaluator.public_session_input(row, *field, labels) else {
             continue;
         };
-        if names_stored_rows(evaluator.plan().executable(), pending, &value) {
+        if is_known(plan, &made, &value) {
             values.insert(slot, value);
         }
     }
     values
 }
 
-/// Whether the server holds every row that the value names: no row of the tab,
-/// and none that an earlier event has yet to make.
-fn names_stored_rows(plan: &ExecutablePlan, pending: &[Candidate<'_>], value: &Datum) -> bool {
-    let exists = |id| {
-        !pending
-            .iter()
-            .any(|event| event.allocations.contains_key(id))
-    };
-    let stored = match &*value.value {
-        Value::Reference(Reference::Handle(id)) => exists(id),
+/// Whether the server can read the value from an event. It takes no file and no
+/// instance of another space among the values of a tab. It does not have the rows
+/// of the tab, nor those that an earlier event has yet to make.
+fn is_known(plan: &ExecutablePlan, made: &PlanSet<Id>, value: &Datum) -> bool {
+    let known = match &*value.value {
+        Value::Blob(_) | Value::Upload(_) | Value::Reference(Reference::ExternalInstance(_)) => {
+            false
+        }
+        Value::Reference(Reference::Handle(id)) => !made.contains(id),
         Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
-            plan.relations[&row.relation].scope != Scope::PerSession && exists(&row.id)
+            plan.relations[&row.relation].scope != Scope::PerSession && !made.contains(&row.id)
         }
         _ => true,
     };
-    let mut children = value.children();
-    stored && children.all(|child| names_stored_rows(plan, pending, child))
+    known && value.children().all(|child| is_known(plan, made, child))
 }
 
 /// Only successful replays contribute writes or provisional identities.
