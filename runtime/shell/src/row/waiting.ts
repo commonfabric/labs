@@ -16,7 +16,7 @@ export interface Obstacle {
 
   /**
    * Whether the server cannot open the space now. Otherwise it is busy, or the
-   * change names an instance of another space that cannot be opened. The
+   * change reads an instance of another space that cannot be opened. The
    * server does not say which.
    */
   closed: boolean;

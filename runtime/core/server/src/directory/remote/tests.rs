@@ -23,7 +23,7 @@ use commonfabric_core_protocol::{
 };
 use commonfabric_core_store::{
     instances::{Binding, Labeled, Source},
-    schema::{BlobRef, Value as Stored},
+    schema::{BlobRef, Value as Stored, admin::Subject},
 };
 use futures_util::FutureExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -2246,6 +2246,18 @@ export default pattern((s:PatternState<State>)=>({
 "#;
 
 impl Host {
+    /// Lets everybody read a space, so that events can store its values in
+    /// other spaces.
+    fn publish(&self, space: SpaceId) -> HostResult<()> {
+        self.directory.park_idle(std::time::Duration::ZERO)?;
+        let tree = self._root.path().join("data");
+        let file = crate::directory::sharded_path(&tree, space).join("space.sqlite");
+        let mut store = commonfabric_core_store::binding::Store::open(file)?;
+        store.set_member(Subject::Everyone, Some(Role::Reader))?;
+        store.park()?;
+        Ok(())
+    }
+
     /// Opens the page of the pattern in a browser session of its own.
     async fn open_page(&self) -> HostResult<Client> {
         let mut browser = self.browse();
@@ -2277,6 +2289,7 @@ async fn a_press_beside_a_shared_text_waits_for_a_space_in_use() -> HostResult<(
     let mut client = host.connect();
     let notebook = host.open(&client, 4, PROFILE).await?;
     let profile = std::mem::replace(&mut host.place, notebook);
+    host.publish(profile.home)?;
     let follow = host.link("follow", profile.home, profile.people, 1);
     committed(host.settle(&mut client, follow).await?);
 
