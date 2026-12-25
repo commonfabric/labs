@@ -135,6 +135,8 @@ fn refused(check: Check, value: &TimedLabel, field: Option<&TimedLabel>) -> Acce
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::{
         Atom, ExchangeFailure, ExchangeRule, ExchangeUnit, FactoredLabel, IntegrityAtom,
@@ -205,11 +207,11 @@ mod tests {
                 })
                 .unwrap()
         };
-        let one = label(&[&[in_a.clone()]]);
+        let one = label(&[from_ref(&in_a)]);
         let shared = label(&[&[user("ben"), in_a.clone()]]);
-        let both = label(&[&[in_a.clone()], &[in_b.clone()]]);
+        let both = label(&[from_ref(&in_a), from_ref(&in_b)]);
         let either = label(&[&[in_a.clone(), in_b.clone()]]);
-        let of_ben = label(&[&[in_a.clone()], &[user("ben")]]);
+        let of_ben = label(&[from_ref(&in_a), &[user("ben")]]);
         let nested = FactoredLabel::new(
             Label::default(),
             vec![ExchangeUnit::new(vec![vec![user("ben")]], vec![vec![in_a]], vec![]).unwrap()],
