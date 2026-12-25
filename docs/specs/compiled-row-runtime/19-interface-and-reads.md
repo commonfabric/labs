@@ -264,10 +264,10 @@ struct Export {
   the reader may no longer read it, the server sends the uniform refusal.
   It sends no empty window, which would say that the view ends there. The
   reader asks again with an earlier row of those it has read, or for the
-  first window, and leaves out the rows that it has already. A row that
-  moves to another place meanwhile can make the reader leave out rows, as
-  in the members of a space, whose rows are in the order of their last
-  change.
+  first window, and leaves out the rows that it has already. So a row must
+  keep its place in its view. The `members` view does not do this yet: its
+  rows are in the order of their last change, so a change of a role can
+  make a reader miss members. That is an open problem.
 
 ## Failure modes this design rules out
 

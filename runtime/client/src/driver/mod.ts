@@ -129,8 +129,8 @@ const MAX_STEPS_BACK = 64;
  * Yields each row of a view of the space instance once, in the view's order.
  * `read` reads the page after the row whose ID it gets, or the first page. The
  * server refuses a page after a row that was removed since, so the reader then
- * goes back to an earlier row. If a row moves to another place meanwhile, the
- * listing can leave out rows (READ-21).
+ * goes back to an earlier row. The rows of the view have to keep their places
+ * (READ-21).
  */
 export async function* pagedRows(
   read: (cursor: Bytes) => Promise<Rows>,
