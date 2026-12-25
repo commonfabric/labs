@@ -73,7 +73,7 @@ impl Shared {
 
     /// Evaluates the scan with this ingress in `space` again once there is word
     /// about the session with `limits`, or when an allowance `renews`. The scan has
-    /// the deadline `at` until then.
+    /// the deadline `at` until then. An earlier wait for the same scan ends.
     pub(in crate::directory) fn await_word(
         self: &Arc<Self>,
         (space, ingress, at): (SpaceId, u64, u64),
@@ -81,13 +81,27 @@ impl Shared {
         renews: Option<u64>,
     ) {
         let shared = self.clone();
+        let replaced = CancellationToken::new();
+        {
+            let mut scans = self.undecided_scans.lock().unwrap();
+            if let Some(earlier) = scans.insert((space, ingress), replaced.clone()) {
+                earlier.cancel();
+            }
+        }
         self.tasks.spawn(async move {
             tokio::select! {
-                _ = shared.stop.cancelled() => (),
-                () = shared.time_or_word(renews, Some(&limits)) => {
-                    shared.schedule_issue(space, HeldBy::Commit(ingress), at, Weak::new());
-                }
+                _ = shared.stop.cancelled() => return,
+                _ = replaced.cancelled() => return,
+                () = shared.time_or_word(renews, Some(&limits)) => (),
             }
+            {
+                let mut scans = shared.undecided_scans.lock().unwrap();
+                if replaced.is_cancelled() {
+                    return;
+                }
+                scans.remove(&(space, ingress));
+            }
+            shared.schedule_issue(space, HeldBy::Commit(ingress), at, Weak::new());
         });
     }
 }

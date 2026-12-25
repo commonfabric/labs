@@ -19878,6 +19878,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 assert!(!delegate.active());
             }
             if matches!(case, Restart | PersonRemoved | LimitsUnknown) {
+                let live = turn.slot.live.as_ref().unwrap();
+                let services = live.application.effects.clone();
                 drop(turn);
                 directory.shutdown().await;
                 drop(directory);
@@ -19890,10 +19892,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     let later = "UPDATE cause_limits SET limits=CAST(x'09' AS BLOB)";
                     assert_eq!(db.execute(later, [])?, 1);
                 }
-                directory = open_watched(dir.path())?;
+                directory = open_with_services(dir.path(), services)?;
                 turn = directory.shared.turn(space.id).await.unwrap();
                 turn.slot.wake(&directory.shared, space.id)?;
-                space.connect_services(&directory.shared, &mut turn, &owner, &services, &asked)?;
             }
 
             let shared = &directory.shared;
@@ -20053,6 +20054,64 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         assert!(!word.is_finished());
         later.tell();
         word.await?;
+        Ok(())
+    }
+
+    /// A run of an agent is over its allowance, and its session has ended. When the
+    /// allowance renews, nobody can say whether the delegation was revoked. The space
+    /// parks while the run waits for that, and the run still starts.
+    #[tokio::test]
+    async fn a_run_starts_after_its_space_has_parked_without_word_about_a_delegate()
+    -> HostResult<()> {
+        use std::time::{Duration, Instant};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let (lease, delegate, _replies) = connect_writer(&host, AuthorityCase::DelegateWriter);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let later = Arc::new(Later::default());
+        let mut policy = host.config.delegations.clone().unwrap();
+        policy.revocations = later.clone();
+        *shared.delegations.lock().unwrap() = Some(policy);
+        let code = r#"
+import {pattern,handler,agent,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>}
+const add=handler<void,State>((_,s)=>{for(const text of ["a","b"]) s.tasks.push({text});});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ add:add(s),runs:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending}))
+}));"#;
+        let space = RuleSpace::install(&directory, &person, code, |plan| {
+            let budget = &mut plan.rules.values_mut().next().unwrap().budget;
+            budget.effects = 1;
+            budget.interval_seconds = 1;
+        })
+        .await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.submit(shared, &mut turn, 1, &delegate, "add")?;
+        let live = turn.slot.live.as_ref().unwrap();
+        assert_eq!(live.application.issue_deadlines.len(), 1);
+        drop((turn, lease));
+
+        let start = Instant::now();
+        let pause = || {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(10))
+        };
+        while shared.undecided_scans.lock().unwrap().is_empty() {
+            pause().await;
+        }
+        while directory.park_idle(Duration::ZERO)? == 0 {
+            pause().await;
+        }
+        assert_eq!(space.sent_as(dir.path())?, [0, 1]);
+        assert_eq!(shared.undecided_scans.lock().unwrap().len(), 1);
+        later.tell();
+        while space.sent_as(dir.path())? != [0, 2] {
+            pause().await;
+        }
+        assert!(shared.undecided_scans.lock().unwrap().is_empty());
         Ok(())
     }
 

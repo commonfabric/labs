@@ -953,8 +953,12 @@ pub(crate) struct Shared {
     pub(crate) remote: Arc<dyn super::remote::RemoteView>,
     /// Signals each new answer to the events that wait for one.
     pub(super) arrivals: tokio::sync::watch::Sender<()>,
-    /// Names each space that is created here or whose files come to this server.
+    /// Names each space that is created here, whose files come to this server, or
+    /// that this server recovers.
     pub(super) arrived: tokio::sync::broadcast::Sender<SpaceId>,
+    /// The scans that wait for word about a session, by space and ingress.
+    pub(super) undecided_scans:
+        Mutex<BTreeMap<(SpaceId, u64), tokio_util::sync::CancellationToken>>,
     /// The host's runtime. The directory can open before it starts.
     pub(super) runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// The recovery of each space that a gated directory defers until the
@@ -1356,6 +1360,7 @@ impl Directory {
             remote,
             arrivals: Default::default(),
             arrived: tokio::sync::broadcast::channel(16).0,
+            undecided_scans: Default::default(),
             runtime: Default::default(),
             recovering: Default::default(),
             file_deadlines: Default::default(),
@@ -2970,6 +2975,7 @@ impl Shared {
         if let Some(resident) = self.registry.lock().unwrap().slots.get_mut(&id) {
             resident.fenced = false;
         }
+        let _ = self.arrived.send(id);
         self.invalidate_from(id, None)?;
         self.resume_stalled()?;
         Ok(pending)
@@ -2991,6 +2997,7 @@ impl Shared {
             }
             shared.resume_stalled()?;
         }
+        let _ = self.arrived.send(id);
         let mut recovering = self.recovering.lock().unwrap();
         if deliver {
             recovering.insert(id, Recovery::Deliver);
