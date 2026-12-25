@@ -3939,7 +3939,7 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>,title:string
     let (frame, ended) = FrameMessage::decode_batch(&receive(&mut second).await).unwrap();
     assert_value(&direct_delta(&mut watcher).await, text("private"));
     shows(open(&server, 2, optional, &gate).await, "private");
-    assert!(frame.deltas.is_empty());
+    assert!(frame.deltas.is_empty(), "{frame:?} {ended:?}");
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].sub_id, 1);
     assert!(matches!(

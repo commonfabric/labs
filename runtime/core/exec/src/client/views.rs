@@ -576,10 +576,11 @@ fn pack_output(
             ) {
                 display_only.insert(hole.field);
             }
-            if !matches!(hole.sink, SinkClass::Trusted { .. }) {
+            if matches!(hole.sink, SinkClass::Trusted { .. }) {
+                let place = Some((template_id, *key));
+                bounded.entry(hole.field).or_insert(place);
+            } else {
                 bounded.insert(hole.field, None);
-            } else if !bounded.contains_key(&hole.field) {
-                bounded.insert(hole.field, Some((template_id, *key)));
             }
             // An untrusted component cannot receive protected annotation
             // ranges. Use an empty decoration list as the component default.

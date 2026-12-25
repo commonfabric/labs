@@ -644,13 +644,16 @@ interface Both { title: string; price: Confidential<string, Owner> }
 const Pair = pattern((s: PatternState<{ both: RequiresIntegrity<Both, ByOwner>; TAKES }>) => ({
   [UI]: <section><h5>{s.both.title}</h5><b>{s.both.price}</b></section>,
 }));
+const Loose = pattern((s: PatternState<{ both: RequiresIntegrity<Both, ByOwner>; TAKES }>) => ({
+  [UI]: <section><h5>{s.both.title}</h5><b>{s.both.price}</b></section>,
+}));
 export default pattern((s: PatternState<State>) => ({
   [UI]: <main>
     <button onClick={add(s)}>Add</button>
     <h2>{s.title}</h2>
     <Memo text={s.note} GIVES />
     <Pair both={{ title: s.title, price: s.note }} GIVES />
-    <Pair both={{ title: s.plain, price: s.note }} GIVES />
+    <Loose both={{ title: s.plain, price: s.note }} GIVES />
   </main>,
 }));"#
         .replace("OWNER", &owner);
@@ -665,7 +668,7 @@ export default pattern((s: PatternState<State>) => ({
             let view = app.view(viewer);
             assert_eq!(view.one("h2").text, "Pear", "{takes}");
             assert_eq!(view.one("h4").text, format!("Memo: {shown}"), "{takes}");
-            // The second pair holds a text that nobody vouches for.
+            // `Loose` holds a text that nobody vouches for.
             assert_eq!(texts(view, "h5"), ["Pear"], "{takes} {viewer}");
             assert_eq!(texts(view, "b"), [shown], "{takes} {viewer}");
 

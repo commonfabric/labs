@@ -3,7 +3,7 @@
 
 use super::{
     instance_bindings::{address, instance, open_view, save_with},
-    part_lookups::{Tab, call, paints, times},
+    part_lookups::{Tab, call, paints},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -77,9 +77,9 @@ async fn a_part_of_another_program_keeps_its_own_policies() {
     call(&mut owner, app, "write", 3, text("text", "written")).await;
 
     let requires = |policy| format!("{{text:RequiresIntegrity<string,{policy}>;secret:string}}");
-    let public = |content| {
+    let public = |name, content| {
         format!(
-            "<cf-cfc-render-boundary maxConfidentiality={{[]}}>{content}</cf-cfc-render-boundary><i>beside</i>"
+            "<cf-cfc-render-boundary maxConfidentiality={{[]}}>{content}</cf-cfc-render-boundary><i>{{`beside {name} ${{s.text}}`}}</i>"
         )
     };
     let requirement = ("entry#Part.text:requirement", "entry#Page.note:requirement");
@@ -91,10 +91,10 @@ async fn a_part_of_another_program_keeps_its_own_policies() {
             "{`subject ${s.text}`}".into(),
             Some(requirement),
         ),
-        ("Given".into(), public("{`open ${s.text}`}"), None),
+        ("Given".into(), public("open", "{`open ${s.text}`}"), None),
         (
             "Given".into(),
-            public("{`closed ${s.secret}`}"),
+            public("closed", "{`closed ${s.secret}`}"),
             Some(ceiling),
         ),
     ];
@@ -126,13 +126,13 @@ async fn a_part_of_another_program_keeps_its_own_policies() {
             "author written",
             "subject written",
             "open written",
+            "beside open written",
             "closed secret",
+            "beside closed written",
         ];
-        // Beside the open text and beside the closed one.
-        assert_eq!(times(&bytes, "beside"), 2, "{route}");
         assert_eq!(
             texts.map(|text| paints(&bytes, text)),
-            [true, true, false, true, false],
+            [true, true, false, true, true, false, true],
             "{route}"
         );
     }
