@@ -252,7 +252,7 @@ plan 5 lands first, `exec_core.rs` drops out.
    `application/bindings.rs` (`checked_controls`) and
    `workloads/src/pattern_test/execution.rs`. `relabel` in
    `workloads/src/pattern_test/value.rs` does the same for an event in
-   `cf test`, and goes too. `resume_fields`
+   `cf test`. Remove it in the same change. `resume_fields`
    (`exec/src/client/mod.rs`) sends values with limits too, in place of
    forgetting them. Set `trigger`. Return every tab value with its limits. A
    private argument must not decide by its size whether the event runs. So the

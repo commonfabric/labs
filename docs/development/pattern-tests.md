@@ -99,7 +99,9 @@ It uses the core's admission, handler, commit, and labeled read paths.
   `fills` or `presses` names the person as its author and limits no reader, also
   where the page took the value from a private field. What `sends` calls names
   nobody, as a call from the command line. What an action shows for review keeps
-  its labels.
+  its labels. The `PerSession` fields that a handler reads differ from the server.
+  There, a press sends the page's values of these fields along, and they name
+  the person too. In a test, they keep the label that they were stored with.
 - `ada.sees(view, expected)` checks the fields you state. A list compares
   every row in order. State `undefined` for an absent field and `null` for a
   field that holds `null`. Import `including` to require a subset in any order.
