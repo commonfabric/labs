@@ -74,7 +74,7 @@ The workspace also holds members that are never part of a shipped build:
   [the dependency rules](../../development/DEPENDENCIES.md). A crate that
   decides anything observable (hashing, Unicode data, number formatting,
   regular expressions, mathematical functions) is pinned to an exact version,
-  and the version is part of the execution profile (CORE-63).
+  so both builds of one core give one result (CORE-113).
 - **CORE-4.** No path that untrusted input can reach panics. A condition
   that input can cause is a fault value with a code (CORE-52). Integer
   arithmetic on sizes and offsets is checked. A panic is a defect in the
@@ -189,9 +189,11 @@ that `abi` defines.
 - **CORE-20.** A function is installed once, with its plan, and is named by
   a handle afterward. No call carries the bytes of a function.
 - **CORE-21.** A host enters the core once per message, gesture, commit, or
-  frame. No entry point takes or returns one row. A counter outside the core
-  counts entries, and [Targets and measurement](01-targets-and-measurement.md)
-  reports it per request.
+  frame, and once more for a gesture that needs a paint before it
+  (CLIENT-11). No entry point takes or returns one row. A counter outside
+  the core counts entries, and
+  [Targets and measurement](01-targets-and-measurement.md) reports it per
+  request.
 - **CORE-22.** A call into the core runs to completion. The core never
   suspends a call to ask the host for a row, and never calls back into the
   host while a function runs.
@@ -390,7 +392,12 @@ result.
 **Values and labels.** A value carries a label at each leaf, and at each
 place where its shape can vary: the presence of an optional, the tag of a
 union, and the length and order of an array. A record's fields carry their
-own labels.
+own labels. An optional field of a record holds the value itself, or no
+value, however the record was made. Its one label covers both the presence
+and the value. A field whose own type is optional or available keeps the tag
+of that type. A row that a query or a call builds can hold the presence of an
+optional field with a label of its own. A handler gets its event with the
+optional fields of a record.
 
 **The branch label.** A run has one branch label (D12). It starts empty. It
 is joined with the label of a value whenever what the run does next depends
@@ -467,16 +474,23 @@ branch label, and what the callee adds stays after it returns.
   originating event carries is given to the commit check of a sent event,
   for the value and the destination the evidence names and for nothing
   else (LABEL-76), so a gesture on one instance's surface can release a
-  write that another instance's handler makes for it (LABEL-94). A sent
-  event whose target is in another space
-  is a separate event there
-  ([Across spaces and servers](12-across-spaces-and-servers.md)). This
+  write that another instance's handler makes for it (LABEL-94). The
+  runtime does not support this yet. A sent event runs without the
+  evidence of the event that caused it. The runtime therefore refuses it
+  as `evidence` if the deployment lists its verb as reviewed (CLIENT-70),
+  and as `policy` if it writes a value that needs a person's gesture. A
+  sent event whose target is in another space is a separate event there,
+  and the event that sent it settles with its outcome
+  ([XSPACE-67](12-across-spaces-and-servers.md#writes-across-spaces)). This
   requirement is proposed, and is a row of
   [Rulings needed](08-labels-and-policy.md#rulings-needed).
 - **CORE-58.** A fault ends the run. It carries the branch label joined with
   the labels of the operands that caused it. Everything the run staged is
   discarded: writes, creations with the identifiers and order keys they
-  would have minted, outbox entries, and sent events.
+  would have minted, outbox entries, and sent events. Where a run computes
+  several expressions of a view, the fault ends the expression it is in
+  (VIEW-79). What the run computes afterwards carries the fault's label too,
+  because the branch label only grows (LABEL-30).
 - **CORE-59.** Fuel used carries the join of the labels of everything the
   run read.
 
@@ -514,11 +528,26 @@ boundary.
   the same labels on the fields a function reads, the labels of its results
   are computed once for the group. A per-row branch label is kept only
   where a condition's label is not public or differs between rows.
-- **CORE-63.** The executor runs under one _execution profile_: the fuel
-  cost table, the Unicode data version, the time zone data version, the
-  source of mathematical functions, and the regular-expression dialect, each
-  by version or hash. A plan names the profile it was compiled for, and a
-  core runs a plan only under a profile it implements.
+- **CORE-63.** The executor runs under one _execution profile_: the
+  operations a plan can name and what each means, the fuel cost table, the
+  limits of a run, and the regular-expression dialect. A plan names the
+  profile it was compiled for, and a core runs a plan only under a profile
+  it implements. A core may implement an earlier one too
+  ([LIFE-92](13-lifecycle-and-migration.md#saving-a-pattern)). The profile
+  changes only when a core could not run an installed plan, or would run it
+  with another meaning. The server then compiles installed plans again
+  (LIFE-90).
+- **CORE-113.** The _data versions_ of a core are those of its Unicode
+  tables, its time zone data, its mathematical functions, and, in the
+  server, SQLite and its extensions. They belong to the build and are not
+  part of the execution profile. A build states them for diagnosis, and no
+  client or server compares them. A core with later data runs every
+  installed plan unchanged, and stored rows keep the values they hold. An
+  index or a derived relation whose stored entries depend on a data version
+  records what it was built with, and the store rebuilds it from the rows
+  when that differs (SEARCH-36). Until a client has the newer build, what it
+  predicts or evaluates can differ from the server's result, and the
+  server's frames replace it.
 - **CORE-64.** A handler runs once per event. The events of a batch run in
   order, each against the state its predecessors left, through an overlay
   that holds the batch's staged writes. A handler reads its own writes.
@@ -533,7 +562,8 @@ boundary.
   it draws the same values.
 - **CORE-67.** The executor produces the same record of observations as the
   reference interpreter for every function run: result, labels, staged
-  effects, fault code, and fuel.
+  effects, fault code, and fuel. The fuel can be less where the run shares
+  work with other runs of the same query (CORE-68).
 - **CORE-68.** A fused pipeline, a pushed-down predicate, a shared operator,
   and a static label derivation are optimizations. Each is admitted with an
   argument that the rows, the labels, the refusals, and the per-row faults
@@ -541,32 +571,57 @@ boundary.
   Counts of work belong to the executor's plan and are not compared with the
   reference. They are held to
   [Targets and measurement](01-targets-and-measurement.md#counts-of-work).
+  The functions of one query evaluation share the positions of the rows in a
+  list that they search, such as with `indexOf`, `includes` or `findIndex`. The
+  evaluation is charged once for each element of the list, and then for each
+  search a number of units that grows with the logarithm of its length. If the
+  list has an element that is not a row, the evaluation is charged for the
+  elements up to the first such one, and then for every search in full. The
+  reference interpreter compares every element in every search.
 
 ### Fuel
 
 Fuel is the count of work a function run is charged. It is a function of the
-run's inputs and of nothing else.
+run's inputs and of nothing else, except in a query, where a run is not charged
+for work that an earlier run of the same evaluation has done for it (CORE-68).
 
 - **CORE-69.** Each operation of the representation has a fixed charge in
   the cost table. An operation whose work depends on the size of a value
   (a string or byte operation, a regular-expression match, an array
   operation, a scan) is charged per byte or per element it examines.
+  `array.shift` examines one element and moves the others, which is charged one
+  unit for each 64 of them. An executor knows the length of a string without
+  reading it, and finds a position in it by reading at most 128 bytes. An
+  operation on a part of a string is therefore charged for that part
+  (LANG-156).
 - **CORE-70.** A charge is made before the work it pays for. A run that
-  cannot pay faults without doing the work.
+  cannot pay faults without doing the work. The distance to a match is not
+  known before the search, so a search in a string reads only as many bytes as
+  the remaining fuel pays for, and is then charged for the bytes that it read.
 - **CORE-71.** A regular expression is matched by simulating all of its
   states together, with no backtracking, so a match takes time proportional
   to the text's length times the expression's size. Finding every match of
   an expression in a text does not examine any part of the text twice for
-  one state.
+  one state. Positions whose states have the same continuations share one row
+  of states. Each code unit of the text costs a few units of fuel. In
+  addition, each different character costs one for each state and one for each
+  part of a class, and each different row costs four for each state. Its causes
+  are the kind of the character, the row after it and the assertions that hold
+  there, such as `^` and `\b`. A match also costs its texts and the size of its
+  record. A text of ordinary lines has few such pairs, so the size of the
+  expression matters little. In the worst text each position has a row of its
+  own, and fuel pays for its memory too. A class of whole texts, such as
+  `\p{RGI_Emoji}`, needs a row for each position.
 - **CORE-72.** A run has a memory limit. Every value a run allocates is
   counted against it, and a single value has its own size limit and its
   own limit on how deep its records and arrays nest. A value past the
   nesting limit refuses the run with the bound `value-depth`
   ([CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds)).
-- **CORE-73.** A run has a call depth limit. Calls use a stack the
-  interpreter allocates, so a function's recursion cannot exhaust the
-  thread's stack. A call past the limit refuses the run with the bound
-  `call-depth` (CALL-29).
+- **CORE-73.** A run has a call depth limit. A nested call uses the stack of
+  the thread that evaluates it, and the limit bounds how much. A server gives
+  each such thread the same stack
+  ([The process](11-server-host.md#the-process)). A call past the limit
+  refuses the run with the bound `call-depth` (CALL-29).
 - **CORE-74.** The limits are constants of the execution profile. They are
   set so that a run at the fuel limit takes at most a stated time on the
   reference hardware and at most the memory limit. A test runs adversarial
@@ -575,9 +630,11 @@ run's inputs and of nothing else.
   the profile, plus a stated amount for each byte of the event's
   arguments. An event can therefore pay for decoding, checking, and
   storing what it carries, and a handler's other work is bounded by the
-  base at every size of event. The time bound of CORE-74 holds for the
-  base, and the time a run takes beyond it is proportional to the bytes
-  the event carries. A read's fuel limit has no such part.
+  base at every size of event. What `JSON.parse` leaves of the amount for a
+  text pays for reading the items that it gives as text (LANG-142). The time
+  bound of CORE-74 holds for the base, and the time a run takes beyond it is
+  proportional to the bytes the event carries. A read's fuel limit has no such
+  part.
 - **CORE-112.** The size limit of a value is the one bound on the length
   of a string. No encoding of an argument, a row, a frame, or a stored
   value has a smaller bound on a string's length, so a string that a
@@ -590,7 +647,8 @@ run's inputs and of nothing else.
 effects are discarded (CORE-58), and the event's outcome is recorded as
 faulted. No other event of the batch, no other function, and no other space
 is affected. A fault in a function applied to one row of a view is a
-property of that row.
+property of that row, and a fault in one expression of a view is a property
+of that expression (VIEW-79).
 
 **What a trap does.** A trap is a panic or an abort inside the core, and is
 a defect.
@@ -632,8 +690,8 @@ then evaluated as something else.
   `@commonfabric/text/utf8`.
 - **CORE-82.** Case mapping, trimming, normalization, and segmentation
   follow the ECMAScript definitions, complete for every code point, from
-  tables generated from one version of the Unicode Character Database. The
-  version's hash is part of the execution profile. A build carries the
+  tables generated from one version of the Unicode Character Database, which
+  is a data version of the build (CORE-113). A build carries the
   table of an operation only when the standard library table admits that
   operation. Normalization tables and the time zone database are the
   largest, and each is admitted by the language survey on a stated need
@@ -705,13 +763,21 @@ then evaluated as something else.
   presence separately from the value tag, including in nested records.
 
 **Data that changes.** Calendar and time zone operations, where the
-language has them, read a snapshot of the time zone database whose hash is
-part of the execution profile.
+language has them, read a snapshot of the time zone database. The snapshot
+is a data version of the build (CORE-113).
 
 - **CORE-92.** Every operation states its fuel charge, its faults, and its
-  result for every input. No operation has a label rule of its own: the
-  label of its result is the join of its operands' labels and the branch
-  label.
+  result for every input. The label of its result is the join of its
+  operands' labels and the branch label. The operations that only choose and
+  order the elements of a list (`at`, `with`, `concat`, `toSpliced`, and
+  `toSorted`) are the exception: each element keeps its own label and its
+  integrity (LABEL-116). The label of the new list is the join of the labels
+  of the lists it is made of, of the positions and counts, and of the branch.
+  `toSorted` compares all elements, so their labels are in the join as well.
+  The operations that put a value into a container that the function made
+  (`push`, `unshift`, `splice`, `fill`, `list[i] = value`, `map.set` and
+  `new Map`) are an exception too: the value keeps its label, and the container
+  does not take it over (LABEL-117).
 - **CORE-93.** The library passes vectors generated by running each
   operation in a JavaScript engine, in both builds. The vectors include
   characters outside the basic plane, unpaired surrogates, the edges of
@@ -932,6 +998,11 @@ which CORE-20, CORE-21, and CORE-61 remove.
   row of a class the caller may not read, a lookup that does not return
   that row gives results with the same label.
 
+- **T-CORE-20. Later Unicode data.** A space holds rows, a text index, and a
+  plan that changes the case of a string. A core whose tables give one letter
+  a new uppercase form opens it. The plan's hash is unchanged and no event is
+  admitted. Stored rows are unchanged, a new event uses the new form, and the
+  text index equals a rebuild from the rows with the new tables (CORE-113).
 - **T-CORE-19. An event pays for what it carries.** A handler that stores
   each record of its argument runs to completion at an argument of 1 KiB
   and at one of the largest event's size, and the fuel it uses beyond the

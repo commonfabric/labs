@@ -35,12 +35,27 @@ workflow, including `bin/cf dev --agent`, see
 Keep the seed private and stable across restarts. Operators can mount the seed
 as a secret and set `CF_SIGNING_SEED_FILE`. Startup requires it.
 
-At startup the deployment uses its key to publish the bundled Home and Proposals
-patterns with source for everyone. Its publication space has the deployment DID
-and a separate creation allowance. A changed plan starts a new release on the
-same lineage. The signed `/.well-known/cf-server` description names both
-lineages, the publisher and the space in `system_patterns`. The catalog can park
-between requests.
+At startup the deployment uses its key to publish the bundled system patterns
+Home, Proposals and Profile with source for everyone. Its publication space has
+the deployment DID and a separate creation allowance. A changed plan starts a
+new release on the same lineage. The signed `/.well-known/cf-server` description
+names the lineages, the publisher and the space in `system_patterns`. The
+catalog can park between requests.
+
+If a bundled pattern does not compile over the installed lock, or if its save is
+refused, for example because it loosens a label, the server starts anyway. The
+installed version stays installed, and people keep the version that was last
+published. If none was published yet, the server publishes the installed one.
+The log says `<name> was not updated and keeps its installed version` with the
+reason. Until a server starts that can update the pattern, `/health` returns its
+name and the rule that refused it:
+
+```json
+{ "status": "ready", "refused_updates": { "Home": "upgrade" } }
+```
+
+The start fails if a pattern without an installed version cannot be installed,
+if a release cannot be published, or if the storage or its checkpoint fails.
 
 Repeat `--creator-key FILE_OR_DID` for each named creator. The limit is eight
 spaces per named creator unless set with `--creator-limit N`. Use
@@ -67,6 +82,13 @@ configure
 [reviewed pattern actions](../../../docs/development/cf.md#reviewed-pattern-actions).
 Both modes require the person's signed confirmation.
 
+The `record_delegate_authors` flag in `creation.json` defaults to false. An
+agent's session acts for a person, and what it writes never carries that
+person's authorship. Set the flag to true to store a claim that names both of
+them, as
+[Experimental flags](../../../docs/development/EXPERIMENTAL_OPTIONS.md#recording-what-a-delegate-writes)
+describes.
+
 To enable file uploads, set positive values for `max_file_bytes`,
 `max_pending_file_bytes` (per principal per space), and `upload_lifetime_ms` in
 `creation.json`. Each defaults to zero. The optional `file_retention_ms`
@@ -81,7 +103,11 @@ media type in `Content-Type`. Supply the returned receipt with the file in the
 event. For `POST /api/fetch`, use the same authorization header and a JSON body
 with the delivered `space`, `instance`, `view`, `row`, `column`, and any nested
 `path`. A single byte range is optional. The session must still have that
-subscription and permission to read the value.
+subscription and permission to read the value. If the file belongs to another
+space, the session also needs a role that reads there. The server cannot yet
+fetch a file whose space another server holds. If the value cannot be evaluated
+because a space that it reads is unavailable, the answer is 503 with
+`Retry-After`.
 
 `cf serve [DIR]` reads `DIR/server.json` in the selected directory (default
 `.`). Use `--config FILE` to select another file. Relative file settings resolve
@@ -108,16 +134,62 @@ keeps beside the entries, such as `<id>.entries-wal`. Each leaf uses the full
 under each tree. A deleted space keeps its registration tombstone and, in the
 checkpoint, the revocations that it signed.
 
-Include `catalog.sqlite` and its SQLite sidecars in the stopped deployment
-backup. Copy and restore each space directory whole, so `space.sqlite`, its
-`-wal` file and its `-synced` file come from one moment. A space whose log is
-older than its `-synced` file does not open. A directory without a catalog
-requires a one-time scan to import registrations and recover writers. Subsequent
-starts reconcile only marked writers, interrupted creations and deletions, and
-pending effects. Disabling connectors leaves pending effects marked for
-recovery. The catalog also holds creator counts, revocations, one-shot wake
-deadlines and follow subscriptions. Deleting the catalog loses schedules and
-subscriptions.
+The entries keep the response of an external service for some time after its
+request has expired: `journal_retention_ms` in `creation.json`, or 30 days if it
+is absent. This is a minimum. A space with a connector removes old responses
+when it opens and when it sends requests, so the responses of a space that does
+neither stay. So does a response whose request the space does not know, such as
+one that was made after the backup from which the space was restored.
+
+Set the time to at least the age of the oldest backup that you would restore.
+With 0, a response goes as soon as its request has expired. A restore from a
+backup that is older than this time can send a request a second time: a response
+that was waiting for its handler in the backup is handled again, and the
+requests that the handler makes are sent. A request that the backup shows as not
+sent ends as expired and is not sent again, but its response is lost.
+
+A backup of a stopped deployment holds the whole of `data/spaces`: `records`,
+`data`, `restore`, and `catalog.sqlite` with its SQLite sidecars. Restore them
+together. The server serves a space only under its registration in `records`,
+and the journal in `restore` holds what an older database must not forget. Copy
+and restore each space directory whole, so `space.sqlite`, its `-wal` file and
+its `-synced` file come from one moment. A space whose log is older than its
+`-synced` file does not open.
+
+A start fails and removes nothing if a space with content in `data` has no
+registration and either `records` or the catalog is absent. The message says how
+many registrations are missing and names the directories under `records` where
+up to five of them belong. Restore `records` from the backup that holds `data`
+and start again. If you do not want one of the spaces, move its directory out of
+`data` instead. Do not start an earlier version of the server on these files,
+because it deletes spaces that have no registration.
+
+A creation can stop before its registration. If its directory in `data` has only
+the files of a new database and the database has no content, the next start
+removes them and logs this. Any other file in that directory keeps all of them.
+
+With a catalog, the server starts, does not serve a space whose registration is
+missing, and keeps its files. Only the deployment's own space is needed for the
+start, which fails with the same message if that registration is missing. A
+catalog can mark a space with content as a creation that did not finish, for
+example if it is older than `data`. The server keeps this space too. Restore its
+registration. Moving its directory out of `data` does not help while `restore`
+has a `.pub` or `.entries` file for it.
+
+A start also fails and removes nothing if `catalog.sqlite` cannot be read. If
+another process has locked it, or if the server has no permission to read it,
+correct that and start again. If the file is damaged, move it and its sidecars
+away. The next start builds the catalog from `records` and from the journals in
+`restore`, which hold the revocations. The schedules and subscriptions are lost.
+Restore the file from a backup only together with the rest of that backup,
+because an older catalog can lack later revocations.
+
+A directory without a catalog requires a one-time scan to import registrations
+and recover writers. The server logs this. Subsequent starts reconcile only
+marked writers, interrupted creations and deletions, and pending effects.
+Disabling connectors leaves pending effects marked for recovery. The catalog
+also holds creator counts, revocations, one-shot wake deadlines and follow
+subscriptions. Deleting the catalog loses schedules and subscriptions.
 
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates
@@ -146,14 +218,15 @@ supply the policy as JSON.
 
 `CF_COMPILE` accepts the entire compiler configuration. Each field also has an
 individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or
-`CF_COMPILE_LIMITS_WORK_BUDGET`. Isolated mode starts the same executable as a
-confined `compile-worker` with an empty environment. A save whose child fails or
-passes a limit is answered `fault`, and the server logs the reason and how long
-the child ran. An explicit `compile.executable` selects a standalone framed
-compiler, which receives its memory and processor time limits as arguments and
-sets them itself, so build it from the server's revision. The compatibility
-binary `commonfabric-row-server` uses its sibling `commonfabric-compiler` and
-resolves paths from the working directory.
+`CF_COMPILE_LIMITS_WORK_BUDGET`. Isolated mode starts the running program again
+as a confined `compile-worker` with an empty environment. On Linux this works
+even after the program's file has been replaced or removed. A save whose child
+fails or passes a limit is answered `fault`, and the server logs the reason and
+how long the child ran. An explicit `compile.executable` selects a standalone
+framed compiler, which receives its memory and processor time limits as
+arguments and sets them itself, so build it from the server's revision. The
+compatibility binary `commonfabric-row-server` uses its sibling
+`commonfabric-compiler` and resolves paths from the working directory.
 
 | Field          | Meaning                                                                                                                                              |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -171,10 +244,12 @@ Additional settings include `signing_seed_file`, `authority`, `dev_reload`,
 `events_per_second`, `valid_for_ms`, `lifetime_ms`, `represents_ms`,
 `acts_for_ms` and `reads_for_ms`. Each has the same environment override
 convention, for example `CF_MAX_SESSIONS` and `CF_ACTS_FOR_MS`. The
-`represents_ms` and `reads_for_ms` caps each default to 2,592,000,000 ms (30
-days). The browser shell issues device and profile read grants for that
-lifetime. A lower cap rejects the corresponding grants. `lifetime_ms` controls
-the session renewal schedule separately.
+`represents_ms`, `acts_for_ms` and `reads_for_ms` caps each default to
+2,592,000,000 ms (30 days). The browser shell issues device and profile read
+grants for that lifetime, and `cf delegation issue --acts-for` issues agent
+links for it. A lower cap rejects the corresponding grants. A person who revokes
+a delegation ends its sessions at once, whatever its remaining lifetime.
+`lifetime_ms` controls the session renewal schedule separately.
 
 On Unix, send the process SIGHUP to reload the feature lists from the same file.
 Sessions that no longer satisfy the requirements receive a closing message.
@@ -204,6 +279,13 @@ the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
 projection readers. A line holds no content of the space. The setting has no
 field in the configuration file and is read once at startup.
 
+Each space decodes and verifies a plan before it first runs it, and keeps the
+verified plan in memory by its hash. Two spaces that run the same plan hold a
+copy each. A plan that a session or a request uses stays in memory. The server
+keeps up to an estimated 256 MiB of the plans that open spaces have used and
+nothing uses at the moment, and removes the least recently used first. The next
+use of a removed plan decodes and verifies it again.
+
 The space engine keeps a checked image for each subscription. Row exports use
 the declared output columns even on a browser connection. Indexed windows can
 read a bounded page from SQLite without promoting the collection into the
@@ -218,15 +300,37 @@ projection. For a scoped ID lookup, the expiry index can prove that no row has
 expired on the same snapshot. Otherwise SQLite filters expired rows before
 applying the limit.
 
+Each release to a subscriber records the last second of the periods that its
+page or export read. A period is a date, a time bucket, a freshness interval, or
+the budget interval of a request that was refused. A freshness interval shorter
+than a minute counts as one minute. The periods of the child patterns that a
+page shows count too, and so do those of the patterns whose exports it uses. The
+next expiry among the stored rows of the collections that the server loads for
+the page or export counts in the same way, to the second. It does not count for
+a wish that reads another space, a search, or a list that an index supplies. The
+rows of those may expire only once their plans declare `NextExpiry`. A space
+with subscribers keeps one timer for the earliest of these times. When the timer
+ends, the server evaluates the views whose time has passed and sends what
+changed, with no write to the space. An open page therefore issues a demanded
+request again when its freshness interval ends, or when the date that its query
+reads ends. A page that reconnects after the end of a period gets its whole
+window again instead of the changes. So does every page whose pattern demands a
+request, and a page for which the server loads a collection in which a row that
+its reader may read has expired since. The browser evaluates its own views again
+at the end of a period. If it evaluates every view of a page, the server keeps
+no timer for that page.
+
 Set `CF_CHECK_LOADS` to any value to compare narrowed reads, handler inputs and
 the rows loaded for a rule with a full load of the instance. The server panics
 if the two evaluations disagree on rows, labels, positions, dependencies,
 bounds, or the events of the rule. It also evaluates each rule that a commit
 skips because nothing that its query reads has changed, and panics if that rule
-has an event to send. The comparison deliberately scans relations and disables
-page reuse. Leave it unset when measuring indexed read costs. It does not apply
-to projections over already resident inputs. The server reads the setting once
-at startup. It has no field in the configuration file.
+has an event to send. It also computes each open page that a commit leaves out
+because nothing that the page shows has changed, and panics if the page differs
+from what the browser has. The comparison deliberately scans relations and
+disables page reuse. Leave it unset when measuring indexed read costs. It does
+not apply to projections over already resident inputs. The server reads the
+setting once at startup. It has no field in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact
@@ -292,7 +396,8 @@ first delivery, updates and resume.
 
 1. Fetch the signed description at `/.well-known/cf-server`. Check the
    deployment identity and authority. The liveness endpoint `/health` returns
-   only `{"status":"ready"}`.
+   `{"status":"ready"}`. After a refused update of a system pattern it also has
+   `refused_updates`, which maps the pattern's name to the kind of reason.
 2. Upgrade `/ws` with the `cf-row-v1` WebSocket subprotocol. Read the binary
    CRAB `challenge` and sign the module 17 opening statement for that nonce,
    deployment and authority.
@@ -364,6 +469,17 @@ session cannot see. The router renews the client's session, so a renewal on a
 stream ends it. A session that ends for another reason ends the stream without a
 CRAB `closing`, since the router's client session goes on.
 
+A revoked delegation is the exception. The router knows no revocations, so when
+the server ends or refuses a session and has the revocation of one of its
+delegations on record, the stream's last frame is the CRAB message `closing`
+with the reason `authority`, and the router ends the client's session for good.
+When the gate refuses the space of such a session, this `closing` takes the
+place of the refusal. The server does not send it when the revocation records
+are unavailable. It then resets a new stream and ends an open one without a
+`closing`, and the client can open its session again once the records are back.
+A delegation that has expired and is not revoked gets no `closing` either,
+because the router ends the client's session at that time itself.
+
 A client may name only an identifier the server has sent to its session
 ([CLIENT-18](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
 The router splits one client session into a stream for each space, so the server
@@ -382,8 +498,8 @@ there is one. It logs at most 32 for each client session.
 The `InterconnectGate` the `Interconnect` holds decides which spaces the server
 may act on. The server asks when a stream opens, before each request, and
 whenever the gate reports a change for the space, so an idle stream is refused
-too. A refused stream receives the refusal and ends; other streams on the
-connection carry on.
+too. A refused stream receives the refusal, or the `closing` of a revoked
+delegation in its place, and ends; other streams on the connection carry on.
 
 Every other path to a space answers to the same gate, at whatever epoch the host
 serves the space: the session socket, uploads and downloads, followers'
@@ -395,8 +511,11 @@ A server without an interconnect has no gate.
 Each admission is a `WritePermit`, which the server holds until the request has
 committed, failed or been abandoned. To move a space, seal its gate, await
 `drained`, and then take the final cut: the cut holds every write the gate
-admitted, and nothing commits after it. `GateTable` is a gate the operator sets
-directly. Its epochs only grow, including after it forgets a space.
+admitted, and nothing commits after it. Before the gate forgets the space, its
+`space_location` must return where the space is now. Otherwise readers on other
+servers hide the space's values for at least a lease. `GateTable` is a gate the
+operator sets directly. Its epochs only grow, including after it forgets a
+space.
 
 `Interconnect::spaces` returns a `SpaceControl` for the server that accepts the
 interconnect. Its `evict_space` closes every file the server holds open for a
@@ -460,6 +579,44 @@ A space that is unknown, deleted or closed to the viewer gets the same bytes in
 reply. So does an instance. The gate comes before the viewer's access, as it
 does for a router, so `Ended` can show that a space exists here. A consumer
 server must not show its viewer which of the two it got. A plan is sent only
-after an image on the stream has named it. A stream holds at most 64 watches.
-The source refuses a watch with arguments, because it does not select from
-parameterized exports.
+after an image on the stream has named it, or as an import of a plan sent for a
+current watch. A stream holds at most 64 watches. The source refuses a watch
+with arguments, because it does not select from parameterized exports.
+
+### Showing exports of other servers
+
+`peer_protocol::consumer::RemoteExports` is the reading side. Give it to
+`Auth::with_remote_view`. The directory needs a gate, which says which spaces
+this server has. The embedding server implements `PeerConnector`, which says
+where a space is served, opens a stream to that server and asks for a parked
+space to be opened. The connector authenticates the servers to each other.
+
+> **Security:** Whoever `connect` reaches receives the viewers' evidence. Return
+> a stream only to an authenticated server of the same deployment.
+
+A view reads a remote export from memory and shows it as syncing while it is
+absent. An event that names a remote instance is set aside until its image
+arrives. One task for each viewer, space and path fetches the images and keeps
+them current, so no space turn, lock or permit waits for the network. A handler
+never reads a remote value.
+
+A consumer renews every 5 seconds. It shows an image for at most 15 seconds
+after it sent the renewal that confirmed the image, however late the answer
+came. A refusal removes the image at once. A lost stream is opened again with a
+growing delay, and its images stay until they lapse. An image goes unwanted when
+no open view reads its space and no turn has read it for 10 seconds. `Limits`
+bounds the images and bytes held in total, and the images held for one viewer.
+
+The consumer forwards evidence only while the session that brought it is open.
+Only a session that a router opened over the interconnect brings evidence. An
+image belongs to a viewer and an authority, not to a session. A direct WebSocket
+session can therefore show the images of a routed session with the same viewer
+and authority, and finds other remote exports unavailable. `Route::Unknown`
+refuses the viewer at once, as a server that has the space does. A connector
+whose routes can trail the deployment must therefore yield no route until they
+have caught up.
+
+A source evaluates only its own spaces, so an export that itself needs a third
+server stays pending. An export that takes arguments is unavailable. When an
+instance inherits some of the watched exports from another plan, only those of
+one plan are available.

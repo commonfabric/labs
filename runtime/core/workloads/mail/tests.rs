@@ -359,13 +359,15 @@ export default pattern((state:PatternState<State>)=>{
     };
     // Compare the full readable input with the selected rows after each
     // commit. The final commit adds one readable and two withheld rows,
-    // including the entire group 52, to the otherwise public relation.
+    // including the entire group 52, to the otherwise public relation. Rows
+    // from 10,060 on belong to the group of `NaN`.
     for batch in [
         Vec::new(),
         (1..=51).map(|n| (n, n, n)).collect(),
         vec![(52, 1, 51)],
         (53..=10_052).map(|n| (n, 1, n)).collect(),
         vec![(10_053, 2, 20_000)],
+        vec![(10_060, 0, 20_100), (10_061, 0, 20_200)],
         vec![
             (10_054, 3, 21_000),
             (10_055, 3, 22_000),
@@ -377,6 +379,7 @@ export default pattern((state:PatternState<State>)=>{
             .write(|writer| {
                 for (n, g, r) in batch {
                     let n = n as u64;
+                    let g = if n < 10_060 { g as f64 } else { f64::NAN };
                     let mut id = [0; 32];
                     id[..8].copy_from_slice(&n.to_be_bytes());
                     let row = RowKey {
@@ -396,7 +399,7 @@ export default pattern((state:PatternState<State>)=>{
                             row,
                             Row {
                                 existence: public.clone(),
-                                fields: [(group, value(g as f64)), (rank, value(r as f64))].into(),
+                                fields: [(group, value(g)), (rank, value(r as f64))].into(),
                             },
                         );
                     }
@@ -412,7 +415,7 @@ export default pattern((state:PatternState<State>)=>{
                             labels: Default::default(),
                             occurrence: Some(n.to_be_bytes().to_vec()),
                             fields: [
-                                (group.0, Column::number(g as f64)),
+                                (group.0, Column::number(g)),
                                 (rank.0, Column::number(r as f64)),
                             ]
                             .into(),
@@ -568,7 +571,7 @@ export default pattern((s:PatternState<State>)=>({
             let source = Postings {
                 snapshot,
                 sites: &[(id, site)].into(),
-                classes: &Default::default(),
+                classes: &std::collections::BTreeMap::new(),
                 expired: &Default::default(),
             };
             for (label, expected) in [
@@ -618,7 +621,7 @@ fn t_tgt_14_mail_text_search_uses_declared_columns() {
         })
         .unwrap();
     assert!(
-        site.fields
+        site.columns()
             .iter()
             .copied()
             .eq(fields.iter().map(|f| f.column))

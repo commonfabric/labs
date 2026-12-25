@@ -1,8 +1,14 @@
-//! Iterates arrays with a block-local index. The loop's leave edge carries
-//! the accumulated result, including the empty input case.
+//! Lowers the loop statements and the array methods that visit elements. An
+//! array is visited with a block-local index. The loop's leave edge carries the
+//! accumulated result, including the empty input case.
 use super::*;
+use crate::types::Mode;
+use arrays::changes_array;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
-use function::Projection::{Element, Field};
+use function::{
+    Exits,
+    Projection::{Element, Field},
+};
 
 /// How a call in a handler selects rows of a collection.
 enum Lookup {
@@ -16,6 +22,7 @@ enum Lookup {
 fn reads_held_values(instructions: &[Instruction]) -> bool {
     instructions.iter().all(|i| match &i.operation {
         Operation::Constant { .. }
+        | Operation::Null
         | Operation::LocalGet { .. }
         | Operation::RecordGet { .. }
         | Operation::RowGet { .. }
@@ -29,6 +36,15 @@ fn reads_held_values(instructions: &[Instruction]) -> bool {
         Operation::If { yes, no, .. } => {
             no.body.exit == Exit::InvalidValue && reads_held_values(&yes.body.instructions)
         }
+        // The same for a value whose type allows `null`.
+        Operation::Switch {
+            arms,
+            default: None,
+            ..
+        } => arms.values().all(|arm| {
+            arm.body.exit == Exit::InvalidValue || reads_held_values(&arm.body.instructions)
+        }),
+        Operation::UnionGet { .. } => true,
         _ => false,
     })
 }
@@ -44,9 +60,9 @@ const SCAN_ABSENT: &str = "An index does not find the rows that have no value in
 const SCAN_COPY: &str = "A variable or a parameter holds a copy of the rows. An index serves only a call on the field of the state, as in `state.rows.find(test)`.";
 
 pub(super) struct ComparatorArray<'f> {
-    caller: &'f mut Frame,
-    array: &'f Value,
-    wrapped: Option<TypeId>,
+    pub(super) caller: &'f mut Frame,
+    pub(super) array: &'f Value,
+    pub(super) wrapped: Option<TypeId>,
 }
 
 #[derive(Default)]
@@ -54,7 +70,45 @@ struct WalkOptions {
     reverse: bool,
     fold_start: Option<i64>,
     passes_source: bool,
-    live_length: bool,
+    /// A `for … of` statement. It observes appends, and its body can leave the
+    /// loop. An array method visits the elements present at the call.
+    statement: bool,
+}
+
+/// The parts of a `while`, `do … while` or `for (;;)` statement.
+pub(super) struct Repeat<'a> {
+    pub test: Option<&'a Expression<'a>>,
+    pub body: &'a Statement<'a>,
+    pub update: Option<&'a Expression<'a>>,
+    /// The first pass runs before the test.
+    pub body_first: bool,
+}
+
+/// Starts the next pass of the loop that the current frame belongs to.
+fn next_pass(arguments: Vec<ValueId>) -> Exit {
+    Exit::Branch {
+        target: Branch {
+            depth: 0,
+            kind: BranchKind::Continue,
+            arguments,
+        },
+    }
+}
+
+/// Whether `st` contains a `continue` of the loop around it.
+fn continues(st: &Statement) -> bool {
+    match st {
+        Statement::ContinueStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.iter().any(continues),
+        Statement::IfStatement(i) => {
+            continues(&i.consequent) || i.alternate.as_ref().is_some_and(continues)
+        }
+        Statement::SwitchStatement(sw) => sw
+            .cases
+            .iter()
+            .any(|case| case.consequent.iter().any(continues)),
+        _ => false,
+    }
 }
 
 impl<'a> Lower<'a, '_> {
@@ -104,15 +158,13 @@ impl<'a> Lower<'a, '_> {
             reverse,
             fold_start,
             passes_source,
-            live_length,
+            statement,
         } = options;
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
             return Err(f.fail("expected an array"));
         };
         let int = self.ty(TypeDef::Int);
         let bool_ty = self.ty(TypeDef::Bool);
-        // Iterators observe appends. Array methods such as `map` visit
-        // only the indices below the length at the start of the call.
         let length = |frame: &mut Frame| {
             frame.push(
                 int,
@@ -120,7 +172,7 @@ impl<'a> Lower<'a, '_> {
                 array.trace.clone(),
             )
         };
-        let len = (!live_length).then(|| length(f));
+        let len = (!statement).then(|| length(f));
         let cursor = self.literal(
             f,
             TypeDef::Int,
@@ -129,8 +181,7 @@ impl<'a> Lower<'a, '_> {
             },
         );
         let mut args = (0..f.types.len() as u32).map(ValueId).collect::<Vec<_>>();
-        let mut inner = self.branch_frame(f, 0)?;
-        inner.in_loop = true;
+        let mut inner = self.loop_frame(f, statement)?;
         inner.branch.extend(array.trace.clone());
         inner.block.result = initial.as_ref().map(|v| v.ty);
         // A reducer may capture its seed as well as use it as the first
@@ -198,10 +249,6 @@ impl<'a> Lower<'a, '_> {
             },
             array.trace.clone(),
         );
-        // Reuse allocation and function IDs on every pass. The body emits
-        // the same instructions, but a later iteration can read a different
-        // receiver, scalar or nested value before the next assignment.
-        let site = inner.next_allocation.get();
         let captures = inner.env.values().any(|binding| match binding {
             Binding::Mutable(..) => true,
             Binding::Local(value) => !value.allocations.ids.is_empty(),
@@ -209,14 +256,151 @@ impl<'a> Lower<'a, '_> {
         });
         // The source parameter can expose an uncaptured array of scalars
         // to writes that a later callback invocation reads.
-        let replay = captures
+        let feeds = captures
             || fold_start.is_some()
             || (passes_source && array.allocations.all_local)
             || !inner.project(&array.allocations, Element).ids.is_empty();
+        let row = item.id;
+        let entry = &*f;
+        let source = array.clone();
+        let (mut inner, reads, update) = self.settle(
+            entry,
+            inner,
+            feeds,
+            statement,
+            &mut carried,
+            |this, body, carried| {
+                let mut item = item.clone();
+                // Appended scalars carry their influences on the array itself.
+                if statement {
+                    body.include_writes(&mut item.trace, &array.allocations);
+                    body.branch.extend(item.trace.iter().cloned());
+                }
+                item.allocations = body.project(&array.allocations, Element);
+                body.refresh(&mut item);
+                let result = step(this, body, item, index, carried)?;
+                if !body.ended() {
+                    if !body.pure {
+                        this.check_loop_rows(entry, body, Some((row, element)))?;
+                    }
+                } else if body.inline_callback && !statement {
+                    return Err(body.fail("use a conditional expression inside the loop"));
+                }
+                Ok(result)
+            },
+        )?;
+        // JavaScript skips the positions that are gone.
+        if !statement && inner.removed_since(&source, f.writes_so_far()) {
+            return Err(f.fail(
+                "This callback takes elements out of the array that the method goes through. Use \
+                 a `for` loop, or go through a copy, as in `list.slice().forEach(...)`",
+            ));
+        }
+        let mut trace = array.trace;
+        trace.extend(reads);
+        if let Some(v) = &carried {
+            trace.extend(v.trace.iter().cloned());
+        }
+        f.merge_bindings(&inner, self.graph.budget)?;
+        // The passes decide what follows a loop that yields no value.
+        if !f.pure || carried.is_none() {
+            f.branch.extend(inner.branch.clone());
+            f.branch.extend(trace.clone())
+        }
+        if !inner.ended() {
+            let one = self.literal(&mut inner, TypeDef::Int, Literal::Int { value: 1 });
+            let next = inner.push(
+                int,
+                Operation::IntArithmetic {
+                    op: Arithmetic::Add,
+                    left: cursor.id,
+                    right: one.id,
+                },
+                Trace::new(),
+            );
+            let mut back = (0..args.len() as u32).map(ValueId).collect::<Vec<_>>();
+            if let (Some(param), Some(value)) = (&carried, update) {
+                back[param.id.0 as usize] = value.id;
+            }
+            back[cursor.id.0 as usize] = next.id;
+            inner.block.exit = next_pass(back);
+        }
+        let op = Operation::Loop {
+            initial: args,
+            body: Box::new(inner.block),
+        };
+        if let Some(v) = carried {
+            Ok(Some(
+                f.push(v.ty, op, trace).with_allocations(v.allocations),
+            ))
+        } else {
+            f.effect(op);
+            Ok(None)
+        }
+    }
+
+    /// Combines the elements of a list one after the other, from `initial` on.
+    pub(super) fn fold(
+        &mut self,
+        f: &mut Frame,
+        list: Value,
+        initial: Value,
+        mut step: impl FnMut(&mut Self, &mut Frame, Value, Value) -> Result<Value>,
+    ) -> Result<Value> {
+        let options = WalkOptions {
+            fold_start: Some(0),
+            ..Default::default()
+        };
+        self.walk(
+            f,
+            list,
+            Some(initial),
+            options,
+            |this, inner, item, _, acc| {
+                let acc = acc.ok_or_else(|| inner.fail("missing accumulator"))?;
+                let value = step(this, inner, acc.clone(), item)?;
+                Ok((Trace::new(), Some(value)))
+            },
+        )?
+        .ok_or_else(|| f.fail("missing accumulator"))
+    }
+
+    /// Starts the frame of a loop. A `break` in the body of a `statement`
+    /// leaves it. A callback cannot leave the loop that calls it, nor a loop
+    /// around that one.
+    fn loop_frame(&mut self, f: &Frame, statement: bool) -> Result<Frame> {
+        let mut inner = self.branch_frame(f, 0)?;
+        inner.in_loop = true;
+        inner.exits = Exits {
+            on_break: statement.then_some(inner.path.len()),
+            on_continue: None,
+        };
+        Ok(inner)
+    }
+
+    /// Lowers one pass over a loop again until its result adds nothing to the
+    /// facts it started with. A later pass can read a different receiver,
+    /// scalar or nested value before the next assignment, if the loop `feeds`
+    /// what one pass leaves to the next. `carried` is the accumulator of a
+    /// reducer. A pass of a `statement` runs only because the passes before it
+    /// did not leave the loop, so it depends on what they read.
+    fn settle(
+        &mut self,
+        f: &Frame,
+        mut inner: Frame,
+        feeds: bool,
+        statement: bool,
+        carried: &mut Option<Value>,
+        mut step: impl FnMut(&mut Self, &mut Frame, Option<&Value>) -> Result<(Trace, Option<Value>)>,
+    ) -> Result<(Frame, Trace, Option<Value>)> {
+        // Reuse allocation and function IDs on every pass, which emits the
+        // same instructions.
+        let site = inner.next_allocation.get();
         // Every assignment includes the entry branch, which is already
         // present at every guard in the body. Seeding just that part of
         // the join preserves each guard's difference with its arms. Derive
         // all other influences and allocation identities afresh.
+        let replay = feeds || statement;
         let nested = self.loop_assignments.is_some();
         let key = (inner.id, inner.path.clone());
         if replay
@@ -236,46 +420,57 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
-        let row = item.id;
-        let plan = replay.then(|| self.plan.clone());
+        let start = replay.then(|| (self.plan.clone(), self.applications.clone()));
         let sinks = self.sinks.len();
         let notices = self.notices.len();
+        let returns = self.early_returns.len();
         let mut grew = false;
-        let (mut inner, reads, update) = loop {
+        let result = loop {
             self.graph.budget.charge(
                 &f.file,
                 flow::TRACE_ENTRY_WORK * (inner.branch.len() + inner.return_allocations.ids.len()),
             )?;
             let mut body = inner.clone_with_budget(self.graph.budget)?;
             body.rows = f.rows.step();
-            let mut item = item.clone();
-            // Appended scalars carry their influences on the array itself.
-            if live_length {
-                body.include_writes(&mut item.trace, &array.allocations);
-                body.branch.extend(item.trace.iter().cloned());
-            }
-            item.allocations = body.project(&array.allocations, Element);
-            body.refresh(&mut item);
-            if let Some(acc) = &mut carried {
+            if let Some(acc) = carried {
                 body.refresh(acc);
             }
-            let (reads, update) = step(self, &mut body, item, index, carried.as_ref())?;
-            if !body.pure && matches!(body.block.exit, Exit::Yield { .. }) {
-                self.check_loop_rows(f, &body, row, element)?;
-            }
-            if body.inline_callback && !matches!(body.block.exit, Exit::Yield { .. }) {
-                return Err(body.fail("use a conditional expression inside the loop"));
-            }
-            if !matches!(body.block.exit, Exit::Yield { .. }) {
-                break (body, reads, update);
-            }
-            let Some(entry) = &plan else {
+            let (reads, update) = step(self, &mut body, carried.as_ref())?;
+            let Some((entry, applications)) = start.as_ref().filter(|_| !body.ended()) else {
                 break (body, reads, update);
             };
-            let mut changed = inner.merge_bindings(&body, self.graph.budget)?;
-            if let (Some(acc), Some(next)) = (&mut carried, &update) {
+            let mut changed = inner.merge_bindings(&body, self.graph.budget)? && feeds;
+            if let (Some(acc), Some(next)) = (&mut *carried, &update) {
                 self.graph.budget.charge(&f.file, next.fact_work())?;
                 changed |= acc.merge(next);
+            }
+            if statement {
+                self.graph
+                    .budget
+                    .charge(&f.file, flow::TRACE_ENTRY_WORK * body.branch.len())?;
+                let new = body.branch.difference(&inner.branch);
+                let new: Trace = new
+                    .filter(|read| !inner.earlier.contains(*read))
+                    .cloned()
+                    .collect();
+                if !new.is_empty() && !changed {
+                    // The next pass would add these reads to its writes and to
+                    // what its function returns. A value that a helper returned
+                    // can go anywhere in the pass.
+                    let returned = &self.early_returns[returns..];
+                    changed = returned.iter().any(|&id| id != inner.id);
+                    if !changed {
+                        if !returned.is_empty() {
+                            body.return_trace.extend(new.iter().cloned());
+                        }
+                        self.follow_passes(sinks, &new)?;
+                    }
+                }
+                if !new.is_empty() {
+                    let work = flow::TRACE_ENTRY_WORK * inner.earlier.len();
+                    self.graph.budget.charge(&f.file, work)?;
+                    Rc::make_mut(&mut inner.earlier).extend(new);
+                }
             }
             if !changed {
                 if nested
@@ -304,82 +499,202 @@ impl<'a> Lower<'a, '_> {
             let types = std::mem::take(&mut self.plan.types);
             self.plan = entry.clone();
             self.plan.types = types;
-            self.operations
-                .retain(|id, _| (id.0 as usize) < entry.functions.len());
+            // The use of a library pattern takes its application.
+            self.applications = applications.clone();
+            let kept = |id: FunctionId| (id.0 as usize) < entry.functions.len();
+            self.operations.retain(|&id, _| kept(id));
+            self.dates.retain(|_, date| kept(date.function));
             self.sinks.truncate(sinks);
             self.notices.truncate(notices);
+            self.early_returns.truncate(returns);
         };
         if !nested {
             self.loop_assignments = None;
         }
-        let mut trace = array.trace;
-        trace.extend(reads);
-        if let Some(v) = &carried {
-            trace.extend(v.trace.iter().cloned());
-        }
-        f.merge_bindings(&inner, self.graph.budget)?;
-        if !f.pure {
-            f.branch.extend(inner.branch.clone());
-            f.branch.extend(trace.clone())
-        }
-        if matches!(inner.block.exit, Exit::Yield { .. }) {
-            let one = self.literal(&mut inner, TypeDef::Int, Literal::Int { value: 1 });
-            let next = inner.push(
-                int,
-                Operation::IntArithmetic {
-                    op: Arithmetic::Add,
-                    left: cursor.id,
-                    right: one.id,
-                },
-                Trace::new(),
-            );
-            let mut back = (0..args.len() as u32).map(ValueId).collect::<Vec<_>>();
-            if let (Some(param), Some(value)) = (&carried, update) {
-                back[param.id.0 as usize] = value.id;
-            }
-            back[cursor.id.0 as usize] = next.id;
-            inner.block.exit = Exit::Branch {
-                target: Branch {
-                    depth: 0,
-                    kind: BranchKind::Continue,
-                    arguments: back,
-                },
+        Ok(result)
+    }
+
+    /// Adds what the earlier passes of a loop read to each write of a pass. The
+    /// writes are those recorded since there were `start` sinks. No output or
+    /// list is among those sinks: a pattern shows what its body returns at the
+    /// end, and a loop statement in the body cannot return.
+    fn follow_passes(&mut self, start: usize, reads: &Trace) -> Result<()> {
+        let mut pass = self.sinks.split_off(start);
+        for sink in pass.iter_mut().filter(|sink| sink.write) {
+            let budget = &mut *self.graph.budget;
+            let entries = sink.earlier.len() + reads.len();
+            budget.charge(&sink.at.file, flow::TRACE_ENTRY_WORK * entries)?;
+            Rc::make_mut(&mut sink.earlier).extend(reads.iter().cloned());
+            let control = flow::control(&sink.branch, &sink.earlier, &sink.at.file, budget)?;
+            let branch = LabelTarget::SinkBranch {
+                site: sink.site.clone(),
             };
+            let label = self.read_label(&control);
+            self.plan.labels.insert(branch, label);
         }
-        let op = Operation::Loop {
-            initial: args,
+        self.sinks.append(&mut pass);
+        Ok(())
+    }
+
+    /// Leaves the loop of the frame `f` unless `test` is true.
+    fn stay_while(&mut self, f: &mut Frame, test: &'a Expression<'a>) -> Result<()> {
+        let value = self.expr(f, test)?;
+        let value = self.truthy(f, value)?;
+        f.branch.extend(value.trace);
+        let mut leave = f.leave(f.path.len());
+        if let Exit::Branch { target } = &mut leave {
+            target.depth += 1;
+        }
+        f.effect(Operation::If {
+            condition: value.id,
+            yes: self.forwarding_arm(f, None, Exit::Yield { value: None })?,
+            no: self.forwarding_arm(f, None, leave)?,
+        });
+        self.narrow_wish(f, test, true)
+    }
+
+    /// Lowers the body of a loop statement in the frame of its loop. A body with
+    /// a `continue` gets a block of its own, which the `continue` leaves. What
+    /// follows the body in each pass then follows the `continue` too.
+    fn loop_body(&mut self, f: &mut Frame, body: &'a Statement<'a>) -> Result<()> {
+        if !continues(body) {
+            return self.statement(f, body);
+        }
+        let mut inner = self.branch_frame(f, 0)?;
+        inner.exits.on_continue = Some(inner.path.len());
+        self.statement(&mut inner, body)?;
+        f.merge_bindings(&inner, self.graph.budget)?;
+        f.branch.extend(inner.branch.iter().cloned());
+        f.effect(Operation::Block {
+            arm: Box::new(inner.into_arm()),
+        });
+        Ok(())
+    }
+
+    /// Lowers a loop that has no element. Variables that change are locals, so
+    /// each pass receives the slots of the first one unchanged.
+    pub(super) fn repeat(&mut self, f: &mut Frame, parts: Repeat<'a>) -> Result<()> {
+        let Repeat {
+            test,
+            body,
+            update,
+            body_first,
+        } = parts;
+        let slots = (0..f.types.len() as u32).map(ValueId).collect::<Vec<_>>();
+        let inner = self.loop_frame(f, true)?;
+        let entry = &*f;
+        let (mut inner, ..) =
+            self.settle(entry, inner, true, true, &mut None, |this, pass, _| {
+                if let Some(test) = test.filter(|_| !body_first) {
+                    this.stay_while(pass, test)?;
+                }
+                this.loop_body(pass, body)?;
+                if !pass.ended() {
+                    if let Some(update) = update {
+                        this.action(pass, update)
+                            .map_err(|error| this.locate(&pass.file, update.span(), error))?;
+                    }
+                    if let Some(test) = test.filter(|_| body_first) {
+                        this.stay_while(pass, test)?;
+                    }
+                    if !pass.pure {
+                        this.check_loop_rows(entry, pass, None)?;
+                    }
+                }
+                Ok((Trace::new(), None))
+            })?;
+        f.merge_bindings(&inner, self.graph.budget)?;
+        f.branch.extend(inner.branch.iter().cloned());
+        if !inner.ended() {
+            inner.block.exit = next_pass(slots.clone());
+        }
+        f.effect(Operation::Loop {
+            initial: slots,
             body: Box::new(inner.block),
-        };
-        if let Some(v) = carried {
-            Ok(Some(
-                f.push(v.ty, op, trace).with_allocations(v.allocations),
-            ))
-        } else {
-            f.effect(op);
-            Ok(None)
+        });
+        Ok(())
+    }
+
+    pub(super) fn for_loop(&mut self, f: &mut Frame, st: &'a ForStatement<'a>) -> Result<()> {
+        match &st.init {
+            Some(ForStatementInit::VariableDeclaration(v)) => self.variables(f, v)?,
+            Some(init) => {
+                let init = init.as_expression().expect("an expression");
+                self.action(f, init)
+                    .map_err(|error| self.locate(&f.file, init.span(), error))?;
+            }
+            None => {}
         }
+        self.repeat(
+            f,
+            Repeat {
+                test: st.test.as_ref(),
+                body: &st.body,
+                update: st.update.as_ref(),
+                body_first: false,
+            },
+        )
     }
 
     pub(super) fn for_of(&mut self, f: &mut Frame, st: &'a ForOfStatement<'a>) -> Result<()> {
         let ForStatementLeft::VariableDeclaration(decl) = &st.left else {
             return Err(f.fail("use a loop binding"));
         };
-        let rows = self.expr(f, &st.right)?;
+        let live = self.live_iterator(f, &st.right)?;
+        let (source, read) = live.unwrap_or((&st.right, "values"));
+        let rows = self.expr(f, source)?;
+        let rows = self.iterated(f, rows)?;
+        let element = match self.plan.types[rows.ty.0 as usize] {
+            TypeDef::Array { element } => Some(element),
+            _ => None,
+        };
+        let list = rows.trace.clone();
         self.walk(
             f,
             rows,
             None,
             WalkOptions {
-                live_length: true,
+                statement: true,
                 ..Default::default()
             },
-            |this, inner, v, _, _| {
+            |this, inner, mut v, index, _| {
+                if read != "values" {
+                    let position = this.index_number(inner, index, list.clone());
+                    v = match element.filter(|_| read == "entries") {
+                        Some(element) => {
+                            let entry = this.layout(&[position.ty, element]);
+                            this.value_record(inner, entry, &[position, v])
+                        }
+                        None => position,
+                    };
+                }
                 this.bind_value(inner, &decl.declarations[0].id, v)?;
-                this.statement(inner, &st.body)?;
+                this.loop_body(inner, &st.body)?;
                 Ok((inner.branch.clone(), None))
             },
         )?;
         Ok(())
+    }
+
+    /// The array of `list.entries()`, `list.keys()` or `list.values()`, and
+    /// which of them `e` calls. Each reads the array while the loop runs.
+    fn live_iterator(
+        &self,
+        f: &Frame,
+        e: &'a Expression<'a>,
+    ) -> Result<Option<(&'a Expression<'a>, &'a str)>> {
+        let Expression::CallExpression(call) = e.get_inner_expression() else {
+            return Ok(None);
+        };
+        let Expression::StaticMemberExpression(m) = call.callee.get_inner_expression() else {
+            return Ok(None);
+        };
+        let name = m.property.name.as_str();
+        let array = matches!(
+            self.graph.operation(&f.file, call)?,
+            Ty::Method(of, _) if matches!(**of, Ty::Array(_, Mode::Mutable | Mode::Readonly))
+        );
+        Ok((array && matches!(name, "entries" | "keys" | "values")).then_some((&m.object, name)))
     }
 
     /// Snapshots membership while keeping the identities of the stored elements.
@@ -407,6 +722,12 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn construct(&mut self, f: &mut Frame, n: &'a NewExpression<'a>) -> Result<Value> {
+        if let Some(value) = self.date_call(f, n.span)? {
+            return Ok(value);
+        }
+        if let Ty::Builtin(_) = self.graph.checked(&f.file, n.span)? {
+            return Err(f.fail(bytes::CONVERTER));
+        }
         let ty = self.scalar(&self.graph.checked(&f.file, n.span)?.clone())?;
         match (&self.plan.types[ty.0 as usize], n.arguments.as_slice()) {
             (TypeDef::Map { .. }, []) => {
@@ -439,6 +760,10 @@ impl<'a> Lower<'a, '_> {
                     })?
                     .unwrap())
             }
+            (TypeDef::Map { key, value }, [entries]) => {
+                let (key, value) = (*key, *value);
+                self.map_of(f, ty, (key, value), entries)
+            }
             _ => Err(f.fail("unsupported constructor")),
         }
     }
@@ -467,13 +792,27 @@ impl<'a> Lower<'a, '_> {
         let result = body
             .returned()
             .ok_or_else(|| f.fail("return a callback value"))?;
+        self.graph
+            .budget
+            .charge(&f.file, flow::TRACE_ENTRY_WORK * f.branch.len())?;
+        let entry = f.pure.then(|| f.branch.clone());
         for st in &body.body.statements[..body.body.statements.len() - 1] {
             self.statement(f, st)?
         }
-        match want {
-            Some(ty) => self.expected(f, result, ty),
-            None => self.expr(f, result),
+        let mut value = match want {
+            Some(ty) => self.expected(f, result, ty)?,
+            None => self.expr(f, result)?,
+        };
+        // The caller of a pure callback uses only the value. It exists only
+        // where the statements before it let the callback return.
+        if let Some(entry) = entry {
+            let decided: Trace = f.branch.difference(&entry).cloned().collect();
+            if !decided.is_empty() {
+                value.trace =
+                    flow::control(&value.trace, &decided, &f.file, self.graph.budget)?.into_owned();
+            }
         }
+        Ok(value)
     }
 
     pub(super) fn bind_callback(
@@ -544,6 +883,7 @@ impl<'a> Lower<'a, '_> {
             }
         };
         let mut f = self.frame(&module, true);
+        f.in_turn = true;
         let mut elements = function::Allocations::default();
         if let Some(ComparatorArray { caller, array, .. }) = &mut source {
             f.branch.clone_from(&caller.branch);
@@ -587,9 +927,12 @@ impl<'a> Lower<'a, '_> {
             };
             self.bind_value(&mut f, &p.pattern, v)?;
         }
-        let value = self
-            .body(&mut f, body)?
-            .ok_or_else(|| f.fail("return a comparison"))?;
+        self.ordering = body
+            .returned()
+            .map(|e| (f.file.clone(), e.get_inner_expression().span()));
+        let value = self.body(&mut f, body);
+        self.ordering = None;
+        let value = value?.ok_or_else(|| f.fail("return a comparison"))?;
         let mut trace = value.trace;
         trace.extend(f.branch.iter().cloned());
         if let Some(source) = source {
@@ -766,10 +1109,11 @@ impl<'a> Lower<'a, '_> {
             };
             let field = FieldId(*self.lock.fields[&relation.0].active.get(&name)?);
             let def = &rel.fields[&field];
+            let ty = self.nullable_payload(def.ty.ty).unwrap_or(def.ty.ty);
             (def.ty.requires_integrity.is_none()
                 && def.nested_path.is_none()
                 && matches!(
-                    self.plan.types[def.ty.ty.0 as usize],
+                    self.plan.types[ty.0 as usize],
                     TypeDef::Bool
                         | TypeDef::Number
                         | TypeDef::Int
@@ -832,6 +1176,7 @@ impl<'a> Lower<'a, '_> {
                 Expression::StringLiteral(_)
                     | Expression::NumericLiteral(_)
                     | Expression::BooleanLiteral(_)
+                    | Expression::NullLiteral(_)
             );
             if !literal && !matches!(root, Expression::Identifier(_)) {
                 return Ok(Lookup::Scan(SCAN_KEY));
@@ -870,11 +1215,18 @@ impl<'a> Lower<'a, '_> {
                 _ => {}
             }
             // The checker can know that a value is present although its
-            // declaration allows `undefined`.
+            // declaration allows `undefined`. A `null` is a value to look for.
             let read = self.expr(&mut candidate, value)?;
-            let mut bound = self.present(&mut candidate, read)?;
+            let mut bound = self.present_or(&mut candidate, read, None)?;
             let held = reads_held_values(&candidate.block.instructions[start..]);
-            if bound.ty != ty && self.names_cases(ty, &checked) {
+            // The key of a field that can be `null` has the field's type.
+            let (column, value) = match (self.nullable_payload(ty), &checked) {
+                (Some(payload), Ty::Nullable(value)) => (payload, &**value),
+                (Some(payload), value) => (payload, value),
+                (None, value) => (ty, value),
+            };
+            let null = column != ty && self.is_null(bound.ty);
+            if bound.ty != ty && (bound.ty == column || null || self.names_cases(column, value)) {
                 bound = self.convert_checked_value(&mut candidate, bound, ty, Some(&checked))?;
             }
             if bound.ty != ty {
@@ -1033,43 +1385,6 @@ impl<'a> Lower<'a, '_> {
         } else {
             found
         }))
-    }
-
-    pub(super) fn regex(&mut self, f: &Frame, e: &Expression) -> Result<ConstantId> {
-        let Expression::RegExpLiteral(r) = e.get_inner_expression() else {
-            return Err(f.fail("expected a regular expression literal"));
-        };
-        let flags = r.regex.flags;
-        if flags.intersects(RegExpFlags::D | RegExpFlags::Y)
-            || flags.contains(RegExpFlags::U | RegExpFlags::V)
-        {
-            return Err(f.fail("unsupported regex flags"));
-        }
-        let id = ConstantId(self.plan.constants.len() as u32);
-        let source = r.regex.pattern.text.as_str().into();
-        let global = flags.contains(RegExpFlags::G);
-        let ignore_case = flags.contains(RegExpFlags::I);
-        let multiline = flags.contains(RegExpFlags::M);
-        let dot_all = flags.contains(RegExpFlags::S);
-        self.plan.constants.push(if flags.contains(RegExpFlags::V) {
-            Constant::RegexSets {
-                source,
-                global,
-                ignore_case,
-                multiline,
-                dot_all,
-            }
-        } else {
-            Constant::Regex {
-                source,
-                global,
-                ignore_case,
-                multiline,
-                dot_all,
-                unicode: flags.contains(RegExpFlags::U),
-            }
-        });
-        Ok(id)
     }
 
     /// Omitted and undefined precisions both select zero, including a
@@ -1291,58 +1606,26 @@ impl<'a> Lower<'a, '_> {
         let args = c
             .arguments
             .iter()
-            .map(|a| {
-                a.as_expression()
-                    .ok_or_else(|| f.fail("expected a positional argument"))
+            .map(|a| match a {
+                // The checker allows `...list` only where the call takes one.
+                Argument::SpreadElement(spread) => &spread.argument,
+                a => a.to_expression(),
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         let target = self.graph.operation(&f.file, c)?.clone();
-        if let Some(&arg) = self
-            .graph
-            .facts
-            .utc
-            .get(&(f.file.clone(), c.span.start, c.span.end))
-        {
-            let Ty::Method(_, name) = target else {
-                return Err(f.fail("expected a Date method"));
-            };
-            let crate::frontend::Origin::Local(module, symbol) =
-                &self.graph.exports[crate::frontend::UTC].names[&name]
-            else {
-                return Err(f.fail("missing UTC helper"));
-            };
-            let key = (module.clone(), *symbol);
-            let body = self
-                .graph
-                .helper(&key)
-                .ok_or_else(|| f.fail("missing UTC helper body"))?;
-            let value = self.expr(f, arg)?;
-            let inner = self.helper_frame(f, &key, c.span)?;
-            let result = self.graph.checked(&f.file, c.span)?.clone();
-            let signature = Ty::Function(
-                vec![
-                    self.graph
-                        .checked(&f.file, arg.get_inner_expression().span())?
-                        .clone(),
-                ]
-                .into(),
-                result.into(),
-                crate::types::Effect::PURE,
-            );
-            return self
-                .invoke_helper(
-                    f,
-                    inner,
-                    key,
-                    body,
-                    vec![Binding::Local(value.into())],
-                    &signature,
-                )?
-                .ok_or_else(|| f.fail("missing UTC result"));
+        if let Some(value) = self.date_call(f, c.span)? {
+            return Ok(value);
         }
         if matches!(&target,Ty::Builtin(n) if n=="Number") {
             let value = self.expr(f, args[0])?;
             return Ok(self.library(f, Op::NumberConvert, TypeDef::Number, vec![value]));
+        }
+        if matches!(&target,Ty::Builtin(n) if n=="BigInt") {
+            let value = self.method_operand(f, args[0])?;
+            return Ok(self.library(f, Op::IntConvert, TypeDef::Int, vec![value]));
+        }
+        if matches!(&target,Ty::Builtin(n) if n=="Boolean") {
+            return self.condition(f, args[0]);
         }
         if matches!(&target,Ty::Builtin(n) if n=="String") {
             let value = self.expr(f, args[0])?;
@@ -1352,6 +1635,9 @@ impl<'a> Lower<'a, '_> {
         if let Ty::Author(n) = &target {
             if matches!(n.as_str(), "once" | "agent") {
                 return self.issue_value(f, c, &args, n == "agent");
+            }
+            if n == "time" {
+                return self.period_start(f, c);
             }
             if matches!(
                 n.as_str(),
@@ -1368,6 +1654,9 @@ impl<'a> Lower<'a, '_> {
             .callee
             .as_member_expression()
             .ok_or_else(|| f.fail("expected a method"))?;
+        if let Some(value) = self.bytes(f, &receiver, &name, m.object(), &args)? {
+            return Ok(value);
+        }
         if f.pure
             && name == "slice"
             && let [start, end] = args.as_slice()
@@ -1393,9 +1682,46 @@ impl<'a> Lower<'a, '_> {
                     vec![value, digits],
                 ));
             }
-            (Ty::Number | Ty::Numeric(_), "toString") if args.is_empty() => {
+            (Ty::Headers(_), "get") => {
+                let headers = self.expr(f, m.object())?;
+                let name = self
+                    .header_name(f, c)
+                    .ok_or_else(|| f.fail("expected a literal header name"))?;
+                return self.member(f, headers, &name, c.span);
+            }
+            (Ty::Number | Ty::Numeric(_), "toString") => {
                 let value = self.expr(f, m.object())?;
-                return self.stringify(f, value);
+                let Some(radix) = args.first() else {
+                    return self.stringify(f, value);
+                };
+                let radix = self.method_operand(f, radix)?;
+                let string = self.ty(TypeDef::String);
+                let text = TypeDef::Optional { value: string };
+                let text = self.library(f, Op::NumberToRadix, text, vec![value, radix]);
+                return self.certain_text(f, text);
+            }
+            (Ty::Builtin(owner), "parseFloat" | "parseInt") if owner == "Number" => {
+                let op = if name == "parseInt" {
+                    Op::NumberParseInt
+                } else {
+                    Op::NumberParseFloat
+                };
+                let values = args
+                    .iter()
+                    .map(|e| self.method_operand(f, e))
+                    .collect::<Result<_>>()?;
+                return Ok(self.library(f, op, TypeDef::Number, values));
+            }
+            (Ty::Builtin(owner), "asIntN") if owner == "BigInt" => {
+                if !matches!(args[0].get_inner_expression(),
+                    Expression::NumericLiteral(bits) if bits.value == 64.)
+                {
+                    return Err(
+                        f.fail("BigInt.asIntN takes 64 bits here, as in BigInt.asIntN(64, n)")
+                    );
+                }
+                let value = self.expr(f, args[1])?;
+                return Ok(self.library(f, Op::IntAsInt64, TypeDef::Int, vec![value]));
             }
             (Ty::Builtin(owner), _) if owner == "Math" => {
                 let op = match name.as_str() {
@@ -1404,18 +1730,65 @@ impl<'a> Lower<'a, '_> {
                     "round" => Op::MathRound,
                     "trunc" => Op::MathTrunc,
                     "abs" => Op::MathAbs,
+                    "sign" => Op::MathSign,
+                    "sqrt" => Op::MathSqrt,
+                    "exp" => Op::MathExp,
+                    "log" => Op::MathLog,
+                    "log2" => Op::MathLog2,
+                    "log10" => Op::MathLog10,
+                    "pow" => Op::MathPower,
+                    "hypot" => Op::MathHypot,
                     "min" => Op::MathMin,
                     "max" => Op::MathMax,
                     _ => return Err(f.fail("unsupported math method")),
                 };
+                if matches!(op, Op::MathMin | Op::MathMax) {
+                    return self.extreme(f, op, &c.arguments);
+                }
                 let values = args
                     .iter()
                     .map(|e| self.expr(f, e))
                     .collect::<Result<_>>()?;
                 return Ok(self.library(f, op, TypeDef::Number, values));
             }
+            (Ty::Builtin(owner), _) if owner == "TimeZone" => {
+                let (op, value) = match name.as_str() {
+                    "name" => (Op::TimeZoneName, TypeDef::String),
+                    "offset" => (Op::TimeZoneOffset, TypeDef::Number),
+                    _ => (Op::TimeZoneInstant, TypeDef::Number),
+                };
+                let values = args
+                    .iter()
+                    .zip([TypeDef::String, TypeDef::Number, TypeDef::Bool])
+                    .map(|(argument, ty)| {
+                        let ty = self.ty(ty);
+                        self.expected(f, argument, ty)
+                    })
+                    .collect::<Result<_>>()?;
+                let value = self.ty(value);
+                return Ok(self.library(f, op, TypeDef::Optional { value }, values));
+            }
             (Ty::Builtin(owner), "parse" | "stringify") if owner == "JSON" => {
                 return self.json(f, c, args[0], name == "parse");
+            }
+            (Ty::Builtin(owner), "assign") if owner == "Object" => {
+                if !matches!(
+                    args[0].get_inner_expression(),
+                    Expression::ObjectExpression(_)
+                ) {
+                    return Err(self.plan_error(
+                        &f.file,
+                        c.span,
+                        "Write `Object.assign(target, patch)` as a statement of its own, or build \
+                         a new record, as in `{ ...record, ...patch }`",
+                    ));
+                }
+                let ty = self.scalar(&self.graph.checked(&f.file, c.span)?.clone())?;
+                return self.assigned(f, c, ty);
+            }
+            (Ty::Builtin(owner), "keys" | "values" | "entries") if owner == "Object" => {
+                let ty = self.scalar(&self.graph.checked(&f.file, c.span)?.clone())?;
+                return self.record_fields(f, args[0], &name, ty);
             }
             (Ty::Builtin(owner), "isFinite" | "isInteger" | "isNaN" | "isSafeInteger")
                 if owner == "Number" =>
@@ -1429,8 +1802,21 @@ impl<'a> Lower<'a, '_> {
                 let value = self.expr(f, args[0])?;
                 return Ok(self.library(f, op, TypeDef::Bool, vec![value]));
             }
-            (Ty::Regex, "test") => {
-                let id = self.regex(f, m.object())?;
+            (Ty::Regex(regex), "exec") => {
+                let regex = regex.clone();
+                let literal = self.regex(f, m.object(), true)?;
+                let text = self.method_operand(f, args[0])?;
+                return self.find(f, Op::RegExpExec, vec![text], &regex, literal);
+            }
+            (Ty::Match(_), "at") => {
+                let index = self
+                    .group_number(f, args[0])
+                    .ok_or_else(|| f.fail("read a group of a match by a constant number"))?;
+                let found = self.expr(f, m.object())?;
+                return self.match_text(f, &found, index);
+            }
+            (Ty::Regex(_), "test") => {
+                let id = self.regex(f, m.object(), true)?;
                 let v = self.method_operand(f, args[0])?;
                 return Ok(f.push(
                     bool_ty,
@@ -1503,46 +1889,15 @@ impl<'a> Lower<'a, '_> {
         let from =
             matches!(receiver.as_ref(),Ty::Builtin(owner) if owner=="Array") && name == "from";
         let source = if from { args[0] } else { m.object() };
-        let mut array = if let Some(Binding::Field(n)) = self.binding(f, source)
-            && let Some(slot) = self.state.get(&n)
-            && let TypeDef::Reference {
-                kind: RefKind::Members { interface },
-            } = self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize]
-        {
-            let input = slot.input;
-            // Identity tests need only the handles. Give the projection its
-            // own stable query ID so both forms can occur in one pattern.
-            let project =
-                f.pure && !matches!(name.as_str(), "includes" | "indexOf" | "lastIndexOf");
-            let query = QueryId(if project {
-                slot.writable
-                    .ok_or_else(|| f.fail("missing member field"))?
-                    .0
-            } else {
-                input.0
-            });
-            if self.plan.inputs[&input].wish.is_some() && !f.ready.contains(&input) {
-                return Err(f.fail("handle refusal before reading a wished collection"));
-            }
-            let element = self.member_query(&f.file, query, input, interface, project)?;
-            let trace = self.read(f, &n, c.span)?.trace;
-            f.push(
-                self.ty(TypeDef::Array { element }),
-                Operation::Query {
-                    query,
-                    arguments: vec![],
-                    cardinality: Cardinality::Many,
-                },
-                trace,
-            )
-        } else {
-            self.expr(f, source)?
-        };
+        // Identity tests need only the handles.
+        let handles = matches!(name.as_str(), "includes" | "indexOf" | "lastIndexOf");
+        let mut array = self.read_list(f, source, handles, c.span)?;
         let mut args = args.as_slice();
         let mut name = name.as_str();
         let mut snapshot_sources = Set::new();
         if from {
             args = &args[1..];
+            array = self.iterated(f, array)?;
             if matches!(
                 self.plan.types[array.ty.0 as usize],
                 TypeDef::Set { .. } | TypeDef::Map { .. }
@@ -1580,25 +1935,24 @@ impl<'a> Lower<'a, '_> {
                 _ => {}
             }
         }
-        if name == "push"
-            && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Mutable))
-            && let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize]
+        if name == "map"
+            && self
+                .graph
+                .facts
+                .group_maps
+                .contains(&(f.file.clone(), c.span.start))
+            && f.array_changed(&array, 0)
         {
-            if !array.allocations.all_local {
-                return Err(f.fail("use `push` on a local array or assign a new array to state"));
-            }
-            let values = args
-                .iter()
-                .map(|arg| self.expected(f, arg, element))
-                .collect::<Result<Vec<_>>>()?;
-            f.refresh(&mut array);
-            for mut value in values {
-                f.refresh(&mut value);
-                let trace = self.append(f, &array, value);
-                array.trace.extend(trace);
-            }
-            f.collection_write(&mut array, self.graph.budget)?;
-            return Ok(self.array_length(f, array));
+            return Err(self.graph.error(
+                &f.file,
+                c.span,
+                "LANG-128",
+                "The list of groups changed after it was made, so a group can have no row. Read \
+                 the first row with `.at(0)`, which can be `undefined`",
+            ));
+        }
+        if changes_array(name) && matches!(receiver.as_ref(), Ty::Array(_, Mode::Mutable)) {
+            return self.change_array(f, c, &receiver, name, array);
         }
         if matches!(name, "has" | "get" | "set" | "add" | "delete") {
             receiver
@@ -1797,22 +2151,8 @@ impl<'a> Lower<'a, '_> {
             };
             return Ok(self.library(f, op, TypeDef::Number, values));
         }
-        // The library sorts strings, and an enum's order is that of its strings.
-        if name == "toSorted"
-            && args.is_empty()
-            && matches!(self.plan.types[element.0 as usize], TypeDef::Enum { .. })
-        {
-            let item = receiver
-                .item()
-                .ok_or_else(|| f.fail("expected an array element"))?;
-            let string = self.ty(TypeDef::String);
-            let strings =
-                self.map_values(f, array, string, |this, inner, v| this.widen_enum(inner, v))?;
-            let sorted = TypeDef::Array { element: string };
-            let sorted = self.library(f, Op::ArrayToSorted, sorted, vec![strings]);
-            return self.map_values(f, sorted, element, |this, inner, v| {
-                this.convert_checked_value(inner, v, element, Some(&item))
-            });
+        if name == "toSorted" {
+            return self.sorted(f, &receiver, array, args);
         }
         let library = match name {
             "join" => Some((Op::ArrayJoin, TypeDef::String)),
@@ -1829,9 +2169,6 @@ impl<'a> Lower<'a, '_> {
             "concat" if scalar => Some((Op::ArrayConcat, TypeDef::Array { element })),
             "with" if scalar => Some((Op::ArrayWith, TypeDef::Array { element })),
             "toSpliced" if scalar => Some((Op::ArrayToSpliced, TypeDef::Array { element })),
-            "toSorted" if scalar && args.is_empty() => {
-                Some((Op::ArrayToSorted, TypeDef::Array { element }))
-            }
             _ => None,
         };
         if let Some((op, result)) = library {
@@ -1895,29 +2232,9 @@ impl<'a> Lower<'a, '_> {
                 },
                 index.trace,
             );
-            array.trace.extend(index.trace);
-            let item = f
-                .push(
-                    self.ty(TypeDef::Optional { value: element }),
-                    Operation::ArrayGet {
-                        array: array.id,
-                        index: index.id,
-                        out_of_range: OutOfRange::Absent,
-                    },
-                    array.trace,
-                )
-                .with_allocations(f.project(&array.allocations, Element));
-            // ArrayGet adds an absence layer even for optional elements.
-            // TypeScript gives a missing index and an undefined item the same type.
-            if matches!(
-                self.plan.types[element.0 as usize],
-                TypeDef::Optional { .. }
-            ) {
-                return self.map_optional(f, item, |_, _, value| Ok(value));
-            }
-            return Ok(item);
+            return self.element_at(f, array, index);
         }
-        if matches!(name, "slice" | "values" | "toSorted" | "toReversed") {
+        if matches!(name, "slice" | "values" | "toReversed") {
             let mut bounds = vec![];
             if name == "slice" {
                 for e in args {
@@ -1944,67 +2261,6 @@ impl<'a> Lower<'a, '_> {
             f.store(&array.allocations, Element, &elements);
             if matches!(name, "slice" | "values") {
                 return Ok(array);
-            }
-            if name == "toSorted" {
-                let [comparator] = args else {
-                    return Err(f.fail("provide a sorting comparator"));
-                };
-                if matches!(
-                    self.plan.types[element.0 as usize],
-                    TypeDef::Reference { .. }
-                ) {
-                    // A comparator receives values from an array with no binding
-                    // provenance. Resolve row handles inside the comparator.
-                    let wrapper = self.layout(&[element]);
-                    let mut wrapped = self.map_values(f, array, wrapper, |this, inner, v| {
-                        Ok(this.value_record(inner, wrapper, &[v]))
-                    })?;
-                    let (compare, trace) = self.comparator(
-                        &f.file.clone(),
-                        comparator,
-                        wrapper,
-                        Some(ComparatorArray {
-                            caller: f,
-                            array: &wrapped,
-                            wrapped: Some(element),
-                        }),
-                    )?;
-                    wrapped.trace.extend(trace);
-                    let sorted = f.push(
-                        wrapped.ty,
-                        Operation::ArraySort {
-                            array: wrapped.id,
-                            compare,
-                            captures: vec![],
-                        },
-                        wrapped.trace,
-                    );
-                    return self.map_values(f, sorted, element, |_, inner, v| {
-                        Ok(inner.column(&v, 0, element))
-                    });
-                }
-                let (compare, trace) = self.comparator(
-                    &f.file.clone(),
-                    comparator,
-                    element,
-                    Some(ComparatorArray {
-                        caller: f,
-                        array: &array,
-                        wrapped: None,
-                    }),
-                )?;
-                array.trace.extend(trace);
-                return Ok(f
-                    .push(
-                        array.ty,
-                        Operation::ArraySort {
-                            array: array.id,
-                            compare,
-                            captures: vec![],
-                        },
-                        array.trace,
-                    )
-                    .with_allocations(array.allocations));
             }
             array = f
                 .push(
@@ -2135,7 +2391,7 @@ impl<'a> Lower<'a, '_> {
                 let ty = if name == "filter" {
                     array.ty
                 } else {
-                    self.scalar(&self.graph.checked(&f.file, c.span)?.clone())?
+                    self.made(&self.graph.checked(&f.file, c.span)?.clone())?
                 };
                 f.push(ty, Operation::ArrayNew { elements: vec![] }, Trace::new())
             }
@@ -2182,7 +2438,7 @@ impl<'a> Lower<'a, '_> {
                 reverse,
                 fold_start: reduce.then_some(i64::from(args.len() == 1)),
                 passes_source,
-                live_length: false,
+                statement: false,
             },
             |this, inner, item, index, acc| {
                 let mut mapped = None;
@@ -2216,7 +2472,7 @@ impl<'a> Lower<'a, '_> {
                     inner.inline_callback = true;
                     if let Some(key) = key {
                         let signature = this.graph.checked(&inner.file, arg.span())?.clone();
-                        let helper = this.helper_frame(inner, &key, arg.span())?;
+                        let helper = this.helper_frame(inner, &key, arg.span(), &signature)?;
                         let bindings = params
                             .into_iter()
                             .take(body.params.items.len())
@@ -2327,6 +2583,30 @@ impl<'a> Lower<'a, '_> {
         Ok(result)
     }
 
+    /// Puts the elements of a list one after the other, as a page shows them.
+    /// An element that is absent or `null` adds nothing.
+    pub(super) fn run_together(&mut self, f: &mut Frame, list: Value, item: &Ty) -> Result<Value> {
+        self.graph.budget.charge(&f.file, 64)?;
+        let string = self.ty(TypeDef::String);
+        let nothing = Literal::String { value: "".into() };
+        let between = self.literal(f, TypeDef::String, nothing.clone());
+        let empty = self.constant(string, nothing.clone());
+        let item = item.present();
+        let strings = self.map_values(f, list, string, |this, inner, mut v| {
+            if this.admits_null(v.ty) {
+                v = this.absent_if_null(inner, v)?;
+            }
+            let v = this.map_optional(inner, v, |this, inner, v| match &item {
+                Ty::Array(child, _) => this.run_together(inner, v, child),
+                Ty::Null => Ok(this.literal(inner, TypeDef::String, nothing.clone())),
+                _ => this.stringify(inner, v),
+            })?;
+            this.present_or(inner, v, Some(empty))
+        })?;
+        let values = vec![strings, between];
+        Ok(self.library(f, Op::ArrayJoin, TypeDef::String, values))
+    }
+
     // Nested arrays and entry pairs use commas regardless of the outer
     // separator. A row contributes the object string without exposing its ID.
     fn join_item(&mut self, f: &mut Frame, item: Value, ty: &Ty) -> Result<Value> {
@@ -2367,7 +2647,7 @@ impl<'a> Lower<'a, '_> {
     /// Converts a value to the element type of the array that receives it. A
     /// conditional between string literals lowers to a `String`, and its
     /// checked type makes the array one of `Enum`.
-    fn array_item(
+    pub(super) fn array_item(
         &mut self,
         f: &mut Frame,
         array: &Value,
@@ -2380,7 +2660,7 @@ impl<'a> Lower<'a, '_> {
         self.convert_checked_value(f, value, element, checked)
     }
 
-    fn append(&mut self, f: &mut Frame, out: &Value, value: Value) -> Trace {
+    pub(super) fn append(&mut self, f: &mut Frame, out: &Value, value: Value) -> Trace {
         f.store(&out.allocations, Element, &value.allocations);
         f.push(
             self.ty(TypeDef::Int),
@@ -2393,7 +2673,7 @@ impl<'a> Lower<'a, '_> {
         .trace
     }
 
-    fn append_items(
+    pub(super) fn append_items(
         &mut self,
         f: &mut Frame,
         out: &Value,

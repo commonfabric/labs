@@ -51,6 +51,11 @@ fn describe_refusal(reply: &mut Value, json_only: bool) {
             reply["class"] = json!("incompatible");
             "Incompatible upgrade. The installed source is unchanged."
         }
+        (Some("refused"), Some("guard"), _) if reply["unanswered"].is_string() => {
+            "Revision mismatch. An earlier try of this save got no answer, and the server can no \
+             longer say what became of it. The installed source can be yours: compare it with your files. \
+             `cf lineages` and `cf source` show it."
+        }
         (Some("refused"), Some("guard"), _) if reply["revision"].is_u64() => {
             "Revision mismatch. The installed source is unchanged."
         }
@@ -63,6 +68,23 @@ fn describe_refusal(reply: &mut Value, json_only: bool) {
     if !json_only {
         eprintln!("{message}");
     }
+}
+
+/// The error of a save. One without an answer says how to find out more.
+fn unanswered(error: Box<dyn std::error::Error + Send + Sync>) -> Failure {
+    let mut reply = crate::failure(error);
+    // The same command gets no other answer once the session has lost its rights.
+    let closing = reply["status"] == "closing" && reply["reason"] != "authority";
+    if reply["status"] == "unreachable" || closing {
+        let message = reply["message"]
+            .as_str()
+            .unwrap_or("The server closed the session");
+        reply["message"] = json!(format!(
+            "{message}. The save can still have been installed. Repeat the same command to get its \
+             result."
+        ));
+    }
+    Failure(reply)
 }
 
 /// The local refusal of a save whose source has no recorded revision. The
@@ -152,19 +174,21 @@ pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Valu
             if args.watch {
                 previous = Some(bundle.modules.clone());
             }
-            let mut result = crate::source::save(
-                client,
-                &space,
-                Save {
-                    condition: revision.map_or(Condition::First, Condition::Revision),
-                    edits: args.rename.iter().chain(&args.retire).cloned().collect(),
-                    update_lock: lock.is_some() && (args.update_lock || args.watch),
-                    bundle,
-                    check,
-                    event_id: event_id(cli)?,
-                },
-            )
-            .await?;
+            let save = Save {
+                condition: revision.map_or(Condition::First, Condition::Revision),
+                edits: args.rename.iter().chain(&args.retire).cloned().collect(),
+                update_lock: lock.is_some() && (args.update_lock || args.watch),
+                bundle,
+                check,
+                event_id: event_id(cli)?,
+            };
+            // A caller that names the event decides itself what to send again.
+            let mut result = if cli.event_id.is_some() || check || revision.is_none() {
+                crate::source::save(client, &space, save).await?
+            } else {
+                let result = crate::source::save_again(client, &space, save).await;
+                result.map_err(unanswered)?
+            };
             describe_refusal(&mut result, args.json);
             if result["status"] == "committed" && !check && (path.is_some() || args.watch) {
                 let text = result["lock"].as_str().ok_or("Missing committed lock")?;
@@ -219,6 +243,30 @@ fn committed(reply: Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// Whether the server's lock is the one in `text`. Two builds can write one
+/// lock in different ways, so the locks are compared and not their texts.
+fn same_lock(server: &Value, text: &str) -> Result<bool> {
+    let server = server.as_str().ok_or("Missing lock from the server")?;
+    let server = PlanLock::parse(server).map_err(|_| "Cannot read the server's lock")?;
+    Ok(server == parse_lock(text.as_bytes())?)
+}
+
+/// Whether an installed plan was compiled from this source under this lock.
+/// Two builds of the compiler can give one source two plans, so a plan that
+/// differs from the one this program compiles does not show other source.
+async fn installed_from(
+    client: &mut Client,
+    base: &Address,
+    hash: [u8; 32],
+    source: &SourceBundle,
+    lock: &str,
+) -> Result<bool> {
+    let installed = client.source(base, hash).await?;
+    Ok(installed["entry"] == source.entry
+        && installed["modules"] == json!(source.modules)
+        && same_lock(&installed["lock"], lock)?)
+}
+
 /// Returns the same instance on a repeat and resumes after a committed
 /// genesis or save. An existing root is never replaced by setup.
 pub async fn home(
@@ -258,22 +306,20 @@ pub async fn home(
     let base = client.home_address()?;
     let lock = &PROPOSALS.compiled.updated_lock;
     let lineage = fixed(&lock.lineage)?;
+    let text = lock.to_json().map_err(|_| "Invalid proposals lock")?;
+    let bundle = SourceBundle {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), PROPOSALS_SOURCE.into())].into(),
+        lock: Some(text.as_bytes().to_vec()),
+    };
     if let Some((hash, _)) = client.installed_lineage(&base, lineage).await? {
         if hash != PROPOSALS.hash().0
             && !(system && client.system_source("proposals", lineage).is_some())
+            && !installed_from(client, &base, hash, &bundle, &text).await?
         {
-            return Err("Installed proposals plan differs from the bundled plan".into());
+            return Err("Installed proposals pattern differs from the bundled source".into());
         }
     } else {
-        let bundle = SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), PROPOSALS_SOURCE.into())].into(),
-            lock: Some(
-                lock.to_json()
-                    .map_err(|_| "Invalid proposals lock")?
-                    .into_bytes(),
-            ),
-        };
         let saved = committed(
             client
                 .send_save(
@@ -289,8 +335,8 @@ pub async fn home(
                 )
                 .await?,
         )?;
-        if saved["plan_hash"] != hex::encode(PROPOSALS.hash().0) {
-            return Err("Server and bundled proposals plans disagree".into());
+        if !same_lock(&saved["lock"], &text)? {
+            return Err("Server and bundled proposals locks disagree".into());
         }
     }
     home["proposals"] = if let Some(row) = client.catalog_row(&base, "instances", lineage).await? {
@@ -433,8 +479,8 @@ async fn home_root(
     }
     let mut revision = None;
     if let Some((hash, _)) = client.installed_lineage(&base, lineage).await? {
-        if hash != plan.plan_hash {
-            return Err("Installed root differs from the local plan".into());
+        if hash != plan.plan_hash && !installed_from(client, &base, hash, &source, &text).await? {
+            return Err("Installed root differs from the local source".into());
         }
     } else {
         source.lock = Some(text.as_bytes().to_vec());
@@ -453,8 +499,10 @@ async fn home_root(
             )
             .await?,
         )?;
-        if saved["plan_hash"] != hex::encode(plan.plan_hash) || saved["lock"] != text {
-            return Err("Server and local compiles disagree".into());
+        // The server runs the plan that its own compiler made. The lock holds
+        // the identities that this setup and the file at `path` use.
+        if !same_lock(&saved["lock"], &text)? {
+            return Err("Server and local locks disagree".into());
         }
         revision = saved["revision"].as_u64();
     }
@@ -499,4 +547,28 @@ async fn home_root(
     Ok(
         json!({"status":"committed","address":base.to_string(),"instance":result["instance"],"lineage":lock.lineage}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_is_the_same_however_it_is_written() {
+        let lock = &commonfabric_core_server::directory::system::PROPOSALS
+            .compiled
+            .updated_lock;
+        let text = lock.to_json().unwrap();
+        let compact = json!(serde_json::to_string(lock).unwrap());
+        assert_ne!(compact, text);
+        assert!(same_lock(&compact, &text).unwrap());
+        assert!(same_lock(&json!(text), &text).unwrap());
+
+        let mut other = lock.clone();
+        other.lineage = "11".repeat(32);
+        assert!(!same_lock(&json!(other.to_json().unwrap()), &text).unwrap());
+        // A lock that cannot be read is not one that differs.
+        assert!(same_lock(&json!("{}"), &text).is_err());
+        assert!(same_lock(&Value::Null, &text).is_err());
+    }
 }

@@ -35,6 +35,12 @@ import {
 
 export { RowDisconnected, sessionSocket };
 
+/** The browser core's name in a build's manifest. */
+const CORE = "commonfabric_core_wasm.wasm";
+/** Shown if a page has a plan that its build cannot read, and stays open. */
+const UNREADABLE = "This page needs another version of Common Fabric, " +
+  "which could not be loaded. Reload the page to try again.";
+
 /** Verified assets, including the worker and core. */
 export type VerifiedBuild = Awaited<ReturnType<typeof newestBuild>>;
 
@@ -62,15 +68,26 @@ export interface Deployment {
   };
 }
 
-/** Pins one shell startup and refreshes the signed endpoint on reconnect. */
+/**
+ * Pins one shell startup and refreshes the signed endpoint on reconnect.
+ * `sockets` can hold a connection prepared before the description arrived. A
+ * session takes it only once the description's signature is verified, and it
+ * closes where the signature does not hold.
+ */
 export async function browserDeployment(
   base: URL,
   pin?: string,
   initial?: SignedDescription,
+  sockets = new SessionSockets(),
 ): Promise<Deployment> {
-  let endpoint = await directoryEndpoint(base, pin, initial);
+  let endpoint: Awaited<ReturnType<typeof directoryEndpoint>>;
+  try {
+    endpoint = await directoryEndpoint(base, pin, initial);
+  } catch (error) {
+    sockets.close();
+    throw error;
+  }
   const { identity, date, received } = endpoint;
-  let sockets = new SessionSockets();
   let refreshing: Promise<void> | undefined;
   let closed = false;
   let cancelDelay: (() => void) | undefined;
@@ -183,13 +200,22 @@ export interface RecoveryPeer {
   warn(actions: readonly UnconfirmedAction[], proceed: () => void): void;
 }
 
+/** Receives the result of an uncertain action once a new connection knows it. */
+export type Recovered = (
+  outcome: EventOutcome,
+  problem?: RecoveryProblem,
+) => void;
+
 /** Keeps event identity stable across resubscription, redelivery and upgrades. */
 export class RowSession {
   readonly #deployment: Deployment;
   readonly #principal: string;
   readonly #peer: RecoveryPeer;
   readonly #store: PendingEventsStore;
+  /** Where the page keeps which builds it has loaded to read a plan. */
+  readonly #tried: string;
   readonly #receipts = new Map<string, PromiseWithResolvers<EventOutcome>>();
+  readonly #recovered = new Set<Recovered>();
   readonly #generations = new Map<string, bigint>();
   readonly #rows = new Map<
     string,
@@ -211,6 +237,7 @@ export class RowSession {
     this.#deployment = deployment;
     this.#principal = principal;
     this.#peer = peer;
+    this.#tried = "cf.row.core." + tab;
     this.#store = new PendingEventsStore(
       deployment.identity,
       principal,
@@ -222,6 +249,11 @@ export class RowSession {
   /** Actions still waiting for terminal receipts, in submission order. */
   get pending() {
     return this.#store.actions;
+  }
+
+  /** Whether the session has stopped taking actions. */
+  get paused() {
+    return this.#paused;
   }
 
   /** Registers the mounted view's settlement check while receipts are pending. */
@@ -251,21 +283,38 @@ export class RowSession {
     this.flush();
   }
 
-  /** Checks uncertain events against the replacement connection. */
-  async reconnected(
-    recovered?: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
-  ) {
+  /**
+   * Checks uncertain events against the replacement connection. Several views
+   * can move to it at once. The last check covers all of them, so each result
+   * goes to every view that has asked and is not released.
+   */
+  async reconnected(recovered?: Recovered) {
+    if (recovered) this.#recovered.add(recovered);
     this.#connecting = true;
     try {
-      await this.#resume(recovered);
+      await this.#resume();
     } finally {
       this.#connecting = false;
     }
     this.flush();
   }
 
-  /** Stops retry scheduling when the tab releases its connection. */
-  close() {
+  /** Stops forwarding recovered results to a view that has closed. */
+  releaseRecovered(recovered: Recovered) {
+    this.#recovered.delete(recovered);
+  }
+
+  /**
+   * Stops retry scheduling when the tab releases its connection. The server
+   * still runs the events it was sent, so waiting events are sent first, as
+   * many as fit beside the last messages of `views` views. The rest is lost.
+   */
+  close(views = 1) {
+    try {
+      this.#flush(views);
+    } catch (error) {
+      this.#report(error);
+    }
     this.#paused = true;
     this.#store.stopRecovery();
     clearTimeout(this.#retry);
@@ -297,28 +346,37 @@ export class RowSession {
 
   /** Releases ready retries when a socket drains or a busy deadline arrives. */
   flush() {
+    this.#flush();
+  }
+
+  #flush(closing?: number) {
     clearTimeout(this.#retry);
     if (this.#paused || this.#connecting) return;
     const now = Date.now();
-    const deadline = this.#store.flush((bytes) => {
-      const sent = this.#peer.send(bytes);
-      if (typeof sent === "boolean") return sent;
-      sent.then((outcome) => this.settle(outcome), (error) => {
-        if (error instanceof RowDisconnected) return;
-        const event = decodeClientMessage(bytes);
-        if (event.kind !== "event") throw error;
-        const { clientEventId } = event;
-        this.#receipts.get(clientEventId)?.reject(error);
-        const saved = this.settle({
-          kind: "rejected",
-          clientEventId,
-          reason: { class: "invalid" },
-        });
-        this.#report(error);
-        return saved;
-      }).catch((error) => this.#report(error));
-      return true;
-    }, now);
+    const deadline = this.#store.flush(
+      (bytes) => {
+        const sent = this.#peer.send(bytes);
+        if (typeof sent === "boolean") return sent;
+        sent.then((outcome) => this.settle(outcome), (error) => {
+          if (error instanceof RowDisconnected) return;
+          const event = decodeClientMessage(bytes);
+          if (event.kind !== "event") throw error;
+          const { clientEventId } = event;
+          this.#receipts.get(clientEventId)?.reject(error);
+          this.#store.unsent(clientEventId);
+          const saved = this.settle({
+            kind: "rejected",
+            clientEventId,
+            reason: { class: "invalid" },
+          });
+          this.#report(error);
+          return saved;
+        }).catch((error) => this.#report(error));
+        return true;
+      },
+      now,
+      closing,
+    );
     if (deadline !== undefined) {
       this.#retry = setTimeout(() => this.flush(), Math.max(0, deadline - now));
     }
@@ -390,6 +448,66 @@ export class RowSession {
     return true;
   }
 
+  /**
+   * Handles the errors of a page that runs the browser core at `core`. A server
+   * can send a plan that only a newer core can read. The page then loads the
+   * newest build with the `update` of its connection (CONN-21). `report` gets
+   * every other error, and a message if no build can help. A page that has closed
+   * or lost its connection gets neither the build nor the message. A lost page is
+   * drawn again on its next connection, and then asks again.
+   */
+  errors(
+    core: string,
+    connection: () =>
+      | { socket: WebSocket; update: () => Promise<void> }
+      | undefined,
+    report: (error: unknown) => void,
+  ) {
+    const open = () => {
+      const current = connection();
+      if (current?.socket.readyState === WebSocket.OPEN) return current;
+    };
+    return async (error: unknown) => {
+      if (!(error instanceof Error && error.cause === "invalid_plan")) {
+        return report(error);
+      }
+      try {
+        const build = await this.#newerBuild(core);
+        const current = open();
+        if (!current) return;
+        if (!build) return report(new Error(UNREADABLE));
+        // A plan that no build can read must not reload the page forever.
+        sessionStorage.setItem(
+          this.#tried,
+          [...this.#builds(), build].join(" "),
+        );
+        await current.update();
+      } catch (cause) {
+        if (open()) report(new Error(UNREADABLE, { cause }));
+      }
+    };
+  }
+
+  /** The newest build, if it has another browser core and was not tried yet. */
+  async #newerBuild(core: string) {
+    const { manifest } = await verifiedBuild(
+      this.#deployment,
+      this.#peer.buildScope,
+    );
+    const { pathname } = new URL(core, this.#deployment.base);
+    const same = manifest.files.some((f) =>
+      f.name === CORE && f.path === pathname
+    );
+    if (!same && !this.#builds().includes(manifest.identifier)) {
+      return manifest.identifier;
+    }
+  }
+
+  /** The builds that this page has loaded to read a plan. */
+  #builds() {
+    return sessionStorage.getItem(this.#tried)?.split(" ") ?? [];
+  }
+
   /** Freezes submissions until replacement or a failed verification. */
   async end(message: EndSession) {
     if (
@@ -438,9 +556,7 @@ export class RowSession {
     else console.error(error);
   }
 
-  #resume(
-    recovered?: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
-  ) {
+  #resume() {
     return this.#store.resume(
       this.#peer.queryOutcome,
       (outcome, problem) => {
@@ -449,7 +565,7 @@ export class RowSession {
         try {
           this.#notify(outcome, problem);
         } finally {
-          recovered?.(outcome, problem);
+          for (const recovered of this.#recovered) recovered(outcome, problem);
         }
       },
       () => this.flush(),

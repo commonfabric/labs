@@ -3,13 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use commonfabric_core_ir::plan::{LineageId, RelationId, SiteId, UiTarget};
+use commonfabric_core_ir::plan::{ExportFieldId, InputId, LineageId, RelationId, SiteId, UiTarget};
 use commonfabric_core_verify::upgrade::{LockScope, LockSnapshot};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LockMode {
+    /// The lock may not change. The source can be another than the one that the
+    /// lock was made from.
     Check,
 
     /// Deterministic lineage for reproducible fixture builds.
@@ -19,6 +21,23 @@ pub enum LockMode {
 
     /// Caller-supplied fresh identity for an independent initial save (LIFE-57).
     InitWithLineage([u8; 32]),
+
+    /// The lock was made from exactly this source, and it may not change. Only
+    /// a caller that knows both to belong together can use this mode. It also
+    /// accepts a lock that numbers sites by their order (PLAN-12).
+    Stored,
+
+    /// Like `Stored`, but the result has a name for each site that the lock
+    /// numbers by its order. The site keeps its identifier. If the lock has two
+    /// numbers for it, the other identifier is retired.
+    NameSites,
+}
+
+impl LockMode {
+    /// Returns true if every declaration must have its number in the lock.
+    pub fn keeps_numbers(self) -> bool {
+        matches!(self, Self::Check | Self::Stored | Self::NameSites)
+    }
 }
 
 /// Active names and permanent reservations within one scope.
@@ -28,6 +47,13 @@ pub struct Namespace {
     #[serde(deserialize_with = "unique", serialize_with = "ordered")]
     pub active: BTreeMap<String, u32>,
     pub retired: Vec<u32>,
+}
+
+impl Namespace {
+    fn retire(&mut self, id: u32) {
+        self.retired.push(id);
+        self.retired.sort_unstable();
+    }
 }
 
 /// Field scopes survive retirement of the owning relation.
@@ -95,6 +121,10 @@ pub struct Declarations {
     pub templates: Vec<String>,
     pub exports: Vec<String>,
     pub policies: Vec<String>,
+
+    /// The sites that the lock numbers by their order, with their names, for
+    /// `NameSites`. A rename applies to everything that the site declares.
+    pub renames: Vec<(String, String)>,
 }
 
 /// An explicit decision for a removal paired with an addition (LIFE-3).
@@ -152,6 +182,13 @@ pub(crate) fn reachable<'a>(analysis: &'a crate::Analysis, entry: &'a str) -> BT
     seen
 }
 
+/// Numbers an input of a contract by its name, so that it keeps its number when
+/// other inputs are bound.
+pub(crate) fn contract_input(name: &str) -> ExportFieldId {
+    let hash = Sha256::digest(name.as_bytes());
+    ExportFieldId(u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]))
+}
+
 /// Derives a deterministic lineage from the names of reachable pattern
 /// bindings. Use `InitWithLineage` for independent saves.
 pub fn default_lineage(analysis: &crate::Analysis, entry: &str) -> String {
@@ -194,6 +231,16 @@ impl PlanLock {
             let (path, field) =
                 serde_json::from_str::<(String, String)>(key.strip_prefix(prefix)?).ok()?;
             Some((*self.exports.active.get(&path)?, field))
+        })
+    }
+
+    /// Finds an input of `pattern` by the number that it has in a contract.
+    pub fn contract_input(&self, pattern: &str, id: ExportFieldId) -> Option<InputId> {
+        let prefix = format!("input:{pattern}.");
+        let mut inputs = self.exports.active.iter();
+        inputs.find_map(|(name, &number)| {
+            let found = contract_input(name.strip_prefix(&prefix)?) == id;
+            found.then_some(InputId(number))
         })
     }
 
@@ -384,6 +431,198 @@ impl PlanLock {
     }
 }
 
+/// The name of a declaration that belongs to a site, after the site is renamed.
+fn renamed(name: &str, from: &str, to: &str) -> Option<String> {
+    let (response, path) = match name.strip_prefix("response:") {
+        Some(path) => ("response:", path),
+        None => ("", name),
+    };
+    let part = path.strip_prefix(from)?;
+    (part.is_empty() || part.starts_with(['/', ':'])).then(|| format!("{response}{to}{part}"))
+}
+
+/// Returns true if a path gives a site a number for its order, such as
+/// `entry#List/request/0` and the names of what that site declares.
+pub(crate) fn is_numbered(name: &str) -> bool {
+    let kinds = [
+        "/request/",
+        "/call:",
+        "/slot:",
+        "/searchText/",
+        "/nearest/",
+        "/integrity/",
+        "/dynamic:",
+        "/fetch/",
+    ];
+    kinds.iter().any(|kind| has_number(name, kind))
+}
+
+fn has_number(name: &str, kind: &str) -> bool {
+    // The path of a module is before `#` and after what applies one of its
+    // patterns.
+    let path = name.split_once('#').map_or(name, |(_, path)| path);
+    let applied = ["/apply:", "/instance:"].map(|kind| path.find(kind).unwrap_or(path.len()));
+    let path = &path[..applied[0].min(applied[1])];
+    path.match_indices(kind).any(|(start, _)| {
+        let number = path[start + kind.len()..].split(['/', ':']).next();
+        number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// Returns true for the entry of a slice that counts from the end of a list,
+/// such as `entry#List/slice/0`. Only an earlier compiler made one, and a plan
+/// of this compiler does not use it. It leaves the lock with the next change,
+/// and the author has nothing to decide.
+fn is_slice(section: &str, name: &str) -> bool {
+    section == "derivedSites" && has_number(name, "/slice/")
+}
+
+impl PlanLock {
+    fn sections(&mut self) -> [(&'static str, &mut Namespace); 7] {
+        [
+            ("relations", &mut self.relations),
+            ("derivedSites", &mut self.derived_sites),
+            ("handlers", &mut self.handlers),
+            ("views", &mut self.views),
+            ("templates", &mut self.templates),
+            ("exports", &mut self.exports),
+            ("policies", &mut self.policies),
+        ]
+    }
+
+    /// Returns true if the lock numbers a site by its order (PLAN-12). Only the
+    /// source that the lock was made from shows which site has which number.
+    pub fn numbers_sites(&self) -> bool {
+        let policies = self.policies.active.keys();
+        let mut names = self.derived_sites.active.keys().chain(policies);
+        names.any(|name| is_numbered(name))
+    }
+
+    /// Returns true if the lock has an entry for the site. Required integrity
+    /// has only a policy.
+    pub(crate) fn has_site(&self, path: &str) -> bool {
+        let policies = &self.policies.active;
+        self.derived_sites.active.contains_key(path)
+            || policies.contains_key(&format!("{path}:requirement"))
+    }
+
+    /// Takes the names of `named` for the sites that this lock numbers by their
+    /// order. A compile with `LockMode::NameSites` made `named` from `stored`.
+    /// The locks have the same lineage, and an identifier means the same
+    /// declaration in each. A site that the author names by its number in
+    /// `edits` keeps that number for the decision.
+    pub fn take_site_names(
+        &mut self,
+        stored: &PlanLock,
+        named: &PlanLock,
+        edits: &BTreeMap<String, Edits>,
+    ) {
+        let (mut stored, mut named) = (stored.clone(), named.clone());
+        let decided: Vec<_> = edits
+            .values()
+            .flat_map(|e| e.renames.iter().map(|(from, _)| from).chain(&e.retire))
+            .collect();
+        let numbered = |name: &str| {
+            is_numbered(name) && !decided.iter().any(|d| renamed(name, d, d).is_some())
+        };
+        let sources = stored.sections().into_iter().zip(named.sections());
+        for ((_, scope), ((_, before), (_, names))) in self.sections().into_iter().zip(sources) {
+            let active = scope.active.iter().filter(|(old, _)| numbered(old));
+            let numbers: BTreeMap<u32, String> =
+                active.map(|(old, id)| (*id, old.clone())).collect();
+            let own = names.active.iter().filter_map(|(name, id)| {
+                let old = numbers.get(id)?;
+                (!scope.active.contains_key(name)).then(|| (old.clone(), name.clone(), *id))
+            });
+            let own: Vec<_> = own.collect();
+            // Of two numbers for one site, the name has one. The author decides
+            // about a site that an earlier save removed.
+            let left = numbers
+                .iter()
+                .filter(|(id, _)| names.retired.contains(id) && !before.retired.contains(id));
+            for (id, old) in left {
+                scope.active.remove(old);
+                scope.retire(*id);
+            }
+            for (old, name, id) in own {
+                scope.active.remove(&old);
+                scope.active.insert(name, id);
+            }
+        }
+    }
+
+    /// Gives sites other names. The identifiers of everything that a site
+    /// declares stay the same. The call of a handler that two patterns run can
+    /// have two numbers. Its name then takes the identifier of the last rename
+    /// for it, and the other one is retired.
+    pub(crate) fn rename_sites(&mut self, renames: &[(String, String)]) {
+        for (_, scope) in self.sections() {
+            for (from, to) in renames {
+                let names: Vec<_> = scope
+                    .active
+                    .iter()
+                    .filter_map(|(name, &id)| Some((name.clone(), renamed(name, from, to)?, id)))
+                    .collect();
+                for (name, new, id) in names {
+                    scope.active.remove(&name);
+                    if let Some(other) = scope.active.insert(new, id) {
+                        scope.retire(other);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extends a decision about the relation of a site to everything else that the
+/// site declares, so that the author decides once for each site.
+fn site_edits(
+    edits: &BTreeMap<String, Edits>,
+    lock: &mut PlanLock,
+    declarations: &Declarations,
+) -> BTreeMap<String, Edits> {
+    let mut all = edits.clone();
+    let Some(relations) = edits.get("relations") else {
+        return all;
+    };
+    let sites = lock.derived_sites.active.clone();
+    let renames = relations.renames.iter().map(|(from, to)| (from, Some(to)));
+    let retired = relations.retire.iter().map(|name| (name, None));
+    for (from, to) in renames
+        .chain(retired)
+        .filter(|(n, _)| sites.contains_key(*n))
+    {
+        for (section, scope) in lock.sections().into_iter().skip(1) {
+            let declared = match section {
+                "derivedSites" => &declarations.derived_sites,
+                "handlers" => &declarations.handlers,
+                "views" => &declarations.views,
+                "templates" => &declarations.templates,
+                "exports" => &declarations.exports,
+                _ => &declarations.policies,
+            };
+            for name in scope.active.keys() {
+                let decided = |e: &Edits| {
+                    e.retire.contains(name) || e.renames.iter().any(|(old, _)| old == name)
+                };
+                let Some(new) = renamed(name, from, to.unwrap_or(from)) else {
+                    continue;
+                };
+                if declared.contains(name) || all.get(section).is_some_and(decided) {
+                    continue;
+                }
+                let edits = all.entry(section.into()).or_default();
+                if to.is_some() && declared.contains(&new) && !scope.active.contains_key(&new) {
+                    edits.renames.push((name.clone(), new));
+                } else {
+                    edits.retire.push(name.clone());
+                }
+            }
+        }
+    }
+    all
+}
+
 impl crate::CompileRequest {
     pub(crate) fn lineage(&self, analysis: &crate::Analysis) -> String {
         self.lock
@@ -434,12 +673,13 @@ impl LockMode {
             None => PlanLock::new(lineage.into())?,
         };
         require(lock.lineage == lineage, "lineage mismatch")?;
+        let reserved = lock.normalize()?;
         let mut state = Reconcile {
             lineage,
-            reserved: lock.normalize()?,
+            reserved,
             diff: Diff::default(),
             mode: self,
-            edits: edits.clone(),
+            edits: site_edits(edits, &mut lock, declarations),
         };
         let relations: BTreeMap<_, _> = declarations
             .relations
@@ -482,7 +722,7 @@ impl LockMode {
             state.scope(key, scope, names)?;
         }
         require(state.edits.is_empty(), "unknown edit namespace")?;
-        if self == Self::Check && state.diff != Diff::default() {
+        if self.keeps_numbers() && state.diff != Diff::default() {
             return Err(LockError::Changes(state.diff));
         }
         Ok((lock, state.diff))
@@ -506,10 +746,12 @@ impl Reconcile<'_> {
     ) -> Result<(), LockError> {
         let mut declared = BTreeSet::new();
         for name in names {
-            require(
-                !name.is_empty() && declared.insert(name.clone()),
-                "empty or duplicate declaration",
-            )?;
+            require(!name.is_empty(), "empty declaration")?;
+            if !declared.insert(name.clone()) {
+                return Err(LockError::Invalid(format!(
+                    "duplicate declaration {name} in {key}"
+                )));
+            }
         }
         // A field label records the spelling for describe. It cannot rename
         // an export or carry its ID across edits. Retire its own ID on change.
@@ -541,11 +783,16 @@ impl Reconcile<'_> {
                 "invalid retirement",
             )?;
         }
-        if self.mode != LockMode::Check {
+        if !self.mode.keeps_numbers() {
             let missing: Vec<_> = scope
                 .active
                 .keys()
-                .filter(|n| !label(n) && !declared.contains(*n) && !confirmed.contains(*n))
+                .filter(|n| {
+                    !label(n)
+                        && !is_slice(key, n)
+                        && !declared.contains(*n)
+                        && !confirmed.contains(*n)
+                })
                 .cloned()
                 .collect();
             if !missing.is_empty() {
@@ -564,7 +811,8 @@ impl Reconcile<'_> {
             }
         }
         for (name, id) in std::mem::take(&mut scope.active) {
-            if declared.remove(&name) {
+            let kept = self.mode.keeps_numbers() && is_slice(key, &name);
+            if declared.remove(&name) || kept {
                 scope.active.insert(name, id);
             } else {
                 scope.retired.push(id);

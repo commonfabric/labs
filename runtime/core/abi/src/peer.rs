@@ -11,14 +11,14 @@
 //! otherwise. It keeps the fields above that in [`Framed::extensions`] and
 //! writes them back unchanged.
 
-use crate::{Error, Result, wire};
+use crate::{Error, Result, browser::views::field_value, wire};
 use commonfabric_core_exec::client::views::Field;
 use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{PlanHash, PlanTable, RelationId},
 };
 use commonfabric_core_kernel::Label;
-use commonfabric_core_protocol::payload::{self, evidence, server};
+use commonfabric_core_protocol::payload::{self, evidence};
 use std::collections::{BTreeMap, BTreeSet};
 use wire::{Reader, Writer};
 
@@ -180,8 +180,9 @@ pub enum Pending {
     /// The instance has no such export, the viewer may not read it, or its
     /// value cannot leave the source.
     Unavailable,
-    /// The instance inherits it from another plan than the image's. A watch
-    /// of its own reads it.
+    /// The instance inherits it from another plan than the image's, or through
+    /// inputs whose label the image's audience does not have. A watch of its
+    /// own reads it.
     Separate,
 }
 
@@ -481,10 +482,16 @@ fn cut_out(out: &mut Writer, cut: &Cut) -> Result<()> {
 }
 
 fn field(input: &mut Reader<'_>) -> Result<Field> {
+    let (wrapped, reason, value) = payload::field_value(input)?;
+    let labels = payload::list(input, evidence::decode)?;
+    if reason.is_some() && labels.len() != 1 {
+        return Err(Error::Encoding);
+    }
     Ok(Field {
-        wrapped: payload::boolean(input)?,
-        value: payload::optional(input, |input| payload::stored(input, 0))?,
-        labels: payload::list(input, evidence::decode)?,
+        wrapped,
+        reason,
+        value,
+        labels,
         references: ascending(input, payload::MAX_ITEMS, |input| {
             Ok((input.fixed()?, RelationId(input.u32()?)))
         })?
@@ -494,8 +501,7 @@ fn field(input: &mut Reader<'_>) -> Result<Field> {
 }
 
 fn field_out(out: &mut Writer, field: &Field) -> Result<()> {
-    out.byte(u8::from(field.wrapped))?;
-    server::optional_value(out, field.value.as_ref(), 0)?;
+    field_value(out, field)?;
     payload::count(out, field.labels.len())?;
     for label in &field.labels {
         evidence::encode(out, label)?;

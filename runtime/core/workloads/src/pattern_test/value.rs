@@ -2,6 +2,33 @@
 
 use super::*;
 
+/// `null` in a result. `Json::Null` stands for `undefined`.
+fn null() -> Json {
+    json!({ "\0null": null })
+}
+
+/// Gives a value, and all that it holds, one label. The arguments of an event
+/// of a person limit nobody, also for a value that the page showed under
+/// another label.
+pub(super) fn relabel(datum: &mut Datum, label: &TimedLabel) {
+    let each = |child: &mut Datum| relabel(child, label);
+    match std::rc::Rc::make_mut(&mut datum.value) {
+        Value::Record(fields) => fields.values_mut().for_each(each),
+        Value::Object(fields) => fields.iter_mut().for_each(|(_, value)| each(value)),
+        Value::Array(items) | Value::Set(items) => items.iter_mut().for_each(each),
+        Value::Map(entries) => entries.iter_mut().for_each(|(key, value)| {
+            each(key);
+            each(value);
+        }),
+        Value::Some(inner) | Value::Union { payload: inner, .. } => each(inner),
+        Value::Reference(commonfabric_core_exec::Reference::Pattern { bindings, .. }) => {
+            bindings.values_mut().for_each(each);
+        }
+        _ => {}
+    }
+    datum.label = label.clone();
+}
+
 pub(super) fn evaluate(
     e: &Expr,
     space: &[u8; 32],
@@ -15,6 +42,7 @@ pub(super) fn evaluate(
     let boolean = |x: &Json| x.as_bool().ok_or("expected a boolean");
     Ok(match e {
         Undefined => Json::Null,
+        Null => null(),
         Bool(b) => json!(b),
         Number(n) => json!(f64::from_bits(n.bits())),
         String(s) => json!(s),
@@ -197,9 +225,35 @@ pub(super) fn input_datum(
         TypeDef::Record { fields } => {
             record(plan, fields.iter().map(|(&id, f)| (id, f)), v, label, shape)?
         }
+        TypeDef::Null if *v == null() => Value::Null,
+        TypeDef::Union { cases } => {
+            let (tag, ty) = nullable_case(plan, cases, *v == null()).ok_or_else(fail)?;
+            let shape = match shape {
+                Some(Shape::Union(shapes)) => shapes.get(tag as usize),
+                _ => None,
+            };
+            Value::Union {
+                tag,
+                payload: input_datum(plan, ty, v, label, shape)?,
+            }
+        }
         _ => return Err(fail()),
     };
     Ok(Datum::new(value, label.clone()))
+}
+
+/// The case of `T | null` for `null` or for any other value.
+pub(super) fn nullable_case(
+    plan: &ExecutablePlan,
+    cases: &PlanTable<u32, TypeId>,
+    null: bool,
+) -> Option<(u32, TypeId)> {
+    let is_null = |ty: TypeId| matches!(plan.types[ty.0 as usize], TypeDef::Null);
+    if cases.len() != 2 || !cases.values().any(|ty| is_null(*ty)) {
+        return None;
+    }
+    let mut cases = cases.iter().map(|(&tag, &ty)| (tag, ty));
+    cases.find(|(_, ty)| is_null(*ty) == null)
 }
 
 // Pair names with the complete schema before looking up supplied values.
@@ -318,6 +372,7 @@ pub(super) fn project_with(
     let def = &plan.types[ty.0 as usize];
     Ok(match &*v.value {
         Value::Undefined => Json::Null,
+        Value::Null => null(),
         Value::Some(v) => {
             let inner = match def {
                 TypeDef::Optional { value } => *value,
@@ -410,16 +465,16 @@ pub(super) fn project_with(
 }
 
 fn show(v: &Json) -> String {
-    if let Some(n) = v.as_f64() {
-        n.to_string()
-    } else {
-        v.to_string()
+    match v {
+        Json::Null => "undefined".into(),
+        Json::Number(n) => n.as_f64().map_or_else(|| n.to_string(), |n| n.to_string()),
+        v => v.to_string().replace(&null().to_string(), "null"),
     }
 }
 
 pub(super) fn compare(want: &Json, got: &Json, subset: bool, path: &str, diff: &mut Vec<String>) {
     match (want, got) {
-        (Json::Object(fields), Json::Object(row)) => {
+        (Json::Object(fields), Json::Object(row)) if *want != null() && *got != null() => {
             for (k, v) in fields {
                 let key = if path.is_empty() {
                     k.clone()

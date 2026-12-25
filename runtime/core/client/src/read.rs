@@ -23,7 +23,7 @@ use commonfabric_core_protocol::{
 };
 
 use crate::{
-    Address, Client, Entity, Failure, Id, Json, Result, at, json,
+    Address, Client, Entity, Failure, Id, Json, Label, Result, at, json,
     retry::{BusyKind, busy_after},
     space, usage, values,
 };
@@ -239,6 +239,25 @@ impl Client {
         Ok(self.description(address).await?.2)
     }
 
+    /// The label of what the space of `address` governs because it has no
+    /// label of its own: public where everyone may read the space, and
+    /// confidential to its readers otherwise (D38). Membership can change
+    /// under one plan, so this asks the server each time.
+    pub async fn space_label(&mut self, address: &Address) -> Result<Label> {
+        let base = at(address, Entity::SpaceInstance, vec![])?;
+        let described = self
+            .outage(BusyKind::Read)
+            .retrying(async || {
+                let (base, instance, _) = self.lookup(&base).await?;
+                self.interface(&base, instance, None).await
+            })
+            .await?;
+        Ok(described
+            .existence
+            .ok_or("The server does not state the label of the space")?
+            .label)
+    }
+
     pub async fn describe(&mut self, address: &Address) -> Result<Json> {
         let (address, instance, d) = self.description(address).await?;
         let exports = d
@@ -360,10 +379,7 @@ impl Client {
 
     /// Reads a window using declared field names and literal union values.
     pub async fn read_named(&self, address: &Address, options: Read) -> Result<Json> {
-        let mut handle = self
-            .outage(BusyKind::Read)
-            .retrying(|| self.read_handle(address, options.clone(), true))
-            .await?;
+        let mut handle = self.open_view(address, options, true).await?;
         handle.next_named().await
     }
 
@@ -511,6 +527,7 @@ impl Client {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         let bytes = request.encode_scoped(
             &ReadOptions {
@@ -565,8 +582,7 @@ impl Client {
         address: &Address,
         options: Read,
     ) -> ClientResult<TypedDelivery> {
-        self.outage(BusyKind::Read)
-            .retrying(|| self.read_handle(address, options.clone(), true))
+        self.open_view(address, options, true)
             .await
             .map_err(ClientError::classify)?
             .next()
@@ -587,8 +603,23 @@ impl Client {
     }
 
     async fn open_follow(&self, address: &Address, options: Read) -> Result<FollowHandle> {
-        self.outage(BusyKind::Follow)
-            .retrying(|| self.read_handle(address, options.clone(), false))
+        self.open_view(address, options, false).await
+    }
+
+    /// Opens a view for one baseline or for all its changes.
+    pub(crate) async fn open_view(
+        &self,
+        address: &Address,
+        options: Read,
+        once: bool,
+    ) -> Result<FollowHandle> {
+        let kind = if once {
+            BusyKind::Read
+        } else {
+            BusyKind::Follow
+        };
+        self.outage(kind)
+            .retrying(|| self.read_handle(address, options.clone(), once))
             .await
     }
 
@@ -650,11 +681,24 @@ pub struct FollowHandle {
 }
 
 impl FollowHandle {
+    /// The description of the export, once it has arrived. It has the names and
+    /// numbers of the fields. A delivery under another plan is an error.
+    pub fn export(&self) -> Option<&Export> {
+        self.export.as_ref()
+    }
+
     /// Waits for the next baseline or delta. Idle views have no deadline.
     pub async fn next(&mut self) -> ClientResult<TypedDelivery> {
+        Ok(self.next_window().await?.0)
+    }
+
+    /// Also reports whether the view has rows after the window.
+    pub(crate) async fn next_window(&mut self) -> ClientResult<(TypedDelivery, bool)> {
         let packet = self.packet().await.map_err(ClientError::classify)?;
+        let more = packet.binding.is_some_and(|binding| binding.has_more);
         let export = self.packet_export(&packet)?;
-        TypedDelivery::decode(packet, export).map_err(ClientError::classify)
+        let delivery = TypedDelivery::decode(packet, export).map_err(ClientError::classify)?;
+        Ok((delivery, more))
     }
 
     /// Renders a baseline or delta using the interface of this subscription.
@@ -871,6 +915,7 @@ fn edits(
                     };
                     let mut decoded = serde_json::Map::new();
                     let mut removed = Vec::new();
+                    let mut unavailable = serde_json::Map::new();
                     let mut seen = BTreeSet::new();
                     for (key, field) in fields {
                         let (name, ty) = names.column(schema, *key)?;
@@ -878,6 +923,10 @@ fn edits(
                             return Err("Ambiguous field name".into());
                         }
                         if let Some(field) = field {
+                            if let Some(reason) = field.reason {
+                                let reason = format!("{reason:?}").to_lowercase();
+                                unavailable.insert(name.clone(), json!(reason));
+                            }
                             let value = field
                                 .value
                                 .as_ref()
@@ -893,10 +942,11 @@ fn edits(
                             });
                         }
                     }
-                    (
-                        id,
-                        json!({"op":"update","fields":decoded,"removed":removed}),
-                    )
+                    let mut item = json!({"op":"update","fields":decoded,"removed":removed});
+                    if !unavailable.is_empty() {
+                        item["unavailable"] = unavailable.into();
+                    }
+                    (id, item)
                 }
             };
             item["address"] = json!(at(address, Entity::Row(*id.as_bytes()), vec![])?.to_string());
@@ -927,7 +977,7 @@ fn delivery(
         .filter(|id| seen.insert(*id))
         .map(|id| Ok(at(address, Entity::Row(id), vec![])?.to_string()))
         .collect::<Result<Vec<_>>>()?;
-    let json = json!({
+    let mut json = json!({
         "status": if delta { "delta" } else { "first" },
         "sub_id": sub_id,
         "address": address.to_string(), "position": positions.space,
@@ -936,6 +986,11 @@ fn delivery(
         "projection": hex::encode(bytes), "identifiers": hex::encode(&dictionaries.identifiers),
         "labels": hex::encode(&dictionaries.labels)
     });
+    // The rows end at the window's count, which is easily taken for the
+    // whole view.
+    if let Some(binding) = &packet.binding {
+        json["more"] = binding.has_more.into();
+    }
     Ok(Delivery { json, changes })
 }
 
@@ -943,7 +998,7 @@ fn delivery(
 mod tests {
     use super::*;
     use commonfabric_core_identity::MlDsa65Did;
-    use commonfabric_core_ir::plan::{RelationId, ViewId, WorkCounts};
+    use commonfabric_core_ir::plan::{RelationId, UnavailableReason, ViewId, WorkCounts};
     use commonfabric_core_protocol::{describe, outcome::Value, payload::id_from_bytes};
 
     const VIEW: u32 = 4;
@@ -983,6 +1038,7 @@ mod tests {
     fn update(support: Option<RelationId>) -> Edit<Field> {
         let text = Field {
             wrapped: false,
+            reason: None,
             value: Some(Value::Text(b"Soup".to_vec())),
             labels: Default::default(),
             references: Default::default(),
@@ -1033,6 +1089,24 @@ mod tests {
 
         let repeated = export(["title", "title"]);
         assert!(sent(0, update(None), Some(&repeated)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_value_gives_its_reason_under_the_name_of_its_field() -> Result<()> {
+        let mut failed = update(None);
+        if let Edit::Update { fields, .. } = &mut failed {
+            let field = fields.get_mut(&7).unwrap().as_mut().unwrap();
+            (field.value, field.reason) = (None, Some(UnavailableReason::Error));
+        }
+        for (export, name) in [(Some(export(["title", "note"])), "title"), (None, "7")] {
+            let edit = sent(0, failed.clone(), export.as_ref())?;
+            assert_eq!(edit["fields"], json!({(name): null}));
+            assert_eq!(edit["unavailable"], json!({(name): "error"}));
+            // An absent field is only removed.
+            assert_eq!(edit["removed"].as_array().map(Vec::len), Some(1));
+        }
+        assert_eq!(sent(0, update(None), None)?.get("unavailable"), None);
         Ok(())
     }
 

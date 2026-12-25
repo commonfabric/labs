@@ -763,10 +763,7 @@ impl Turn<'_, '_> {
         Ok(dest.expires_at_ms > self.event.admitted_at_ms
             && sink.sink_id == dest.sink
             && (!external || !sink.repeatable)
-            && !sink
-                .integrity
-                .iter()
-                .any(|a| matches!(a, IntegrityAtom::AuthoredBy { .. }))
+            && !sink.integrity.iter().any(IntegrityAtom::is_of_one_value)
             && sink.fits(&label)
             && self.check.authorized(
                 &self.labels,

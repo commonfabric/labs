@@ -11,6 +11,7 @@ import type {
   RowRef,
   Text,
   TextRange,
+  Verb,
   Wish,
 } from "./authoring.ts";
 
@@ -32,12 +33,67 @@ type NativeProps<Props> =
     : unknown);
 
 type NativeIntrinsic = {
-  [Tag in keyof globalThis.JSX.IntrinsicElements]: NativeProps<
-    globalThis.JSX.IntrinsicElements[Tag]
-  >;
+  [Tag in keyof globalThis.JSX.IntrinsicElements]: Tag extends keyof SentEvents
+    ? Sending<
+      NativeProps<globalThis.JSX.IntrinsicElements[Tag]>,
+      SentEvents[Tag]
+    >
+    : NativeProps<globalThis.JSX.IntrinsicElements[Tag]>;
 };
 
-/** Presentation attributes shared by the supported SVG shapes. */
+/** Replaces the event attributes that send data to the pattern. */
+type Sending<Props, Events> =
+  & Omit<Props, keyof Events>
+  & { [Name in keyof Events]?: ControlEvent<Events[Name]> };
+
+/** What a text control sends. Both spellings hold the same text. */
+type SentText = { value: string; detail: { value: string } };
+
+/** What a native text field or choice sends. */
+type SentValue = { value: string; type: string };
+
+/** What a component sends when the person presses a key in it. */
+type SentKey = {
+  key: string;
+  altKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+};
+
+/**
+ * What controls send with their events, where nothing below declares it. The
+ * compiler's table is `sent_data` in `runtime/core/compiler/src/types/jsx.rs`.
+ */
+type SentEvents = {
+  select: { onInput: SentValue; onChange: SentValue };
+  "cf-input": {
+    "oncf-input": SentText;
+    "oncf-change": SentText;
+    "oncf-submit": SentText;
+    "oncf-keydown": SentKey;
+  };
+  "cf-textarea": SentEvents["cf-input"];
+  "cf-select": { "oncf-change": SentText; onChange: SentText };
+  "cf-tabs": { "oncf-change": SentText };
+  "cf-image-input": { "oncf-change": SentText };
+  "cf-checkbox": { "oncf-change": { checked: boolean } };
+  "cf-markdown": {
+    "oncf-checkbox-change": { checked: boolean; index: number };
+  };
+  "cf-message-input": { "oncf-send": { message: string } };
+  "cf-code-editor": { "oncf-change": Selection };
+};
+
+/** The selected range of a shared text, in one version of it. */
+type Selection = {
+  from: number;
+  to: number;
+  version: number;
+  hasUnconfirmedBefore: boolean;
+};
+
+/** Presentation attributes shared by the elements of a drawing. */
 type ShapeProps = NativeProps<{
   class?: string;
   role?: "img" | "none" | "presentation";
@@ -49,16 +105,29 @@ type ShapeProps = NativeProps<{
   strokeLinecap?: "butt" | "round" | "square";
   strokeLinejoin?: "miter" | "round" | "bevel";
   opacity?: string | number;
+  fillOpacity?: string | number;
+  "fill-opacity"?: string | number;
+  strokeOpacity?: string | number;
+  "stroke-opacity"?: string | number;
   transform?: string;
 }>;
 
 /**
+ * A bound handler that reads no more than `Event`. It has the properties of a
+ * `Verb` without its call signature. So a control that accepts one can still
+ * say what an inline arrow's parameter is.
+ */
+type BoundReading<Event> = Omit<Verb<Event>, never>;
+
+/**
  * A control's event handler: one that reads data the control sends, or one
- * that reads none of it.
+ * that reads none of it. Only the first has a call signature with a parameter,
+ * which gives the parameter of an inline arrow its type.
  */
 type ControlEvent<Data> =
   | ((event: Data) => void)
-  | ((event: undefined) => void);
+  | (() => void)
+  | BoundReading<undefined>;
 
 // The native declaration includes an open string alternative. Only its
 // literal names tell us whether the control sends a value or a check mark.
@@ -68,25 +137,35 @@ type ValueInput = Exclude<InputType, Checkable>;
 type IgnoreCase<T extends string> = T extends `${infer First}${infer Rest}`
   ? `${First | Uppercase<First>}${IgnoreCase<Rest>}`
   : "";
+type InputEvents<Data, Published> = {
+  onInput?: ControlEvent<Data> | Published;
+  onChange?: ControlEvent<Data> | Published;
+};
 type InputBinding =
+  | (
+    & {
+      type?: ValueInput | Uppercase<ValueInput> | Capitalize<ValueInput>;
+    }
+    & InputEvents<SentValue, Presence<string> | Presence<{ value: string }>>
+  )
+  | (
+    & { type: IgnoreCase<Checkable> }
+    & InputEvents<
+      { checked: boolean; type: string },
+      Presence<{ checked: boolean }>
+    >
+  )
   | {
-    type?: ValueInput | Uppercase<ValueInput> | Capitalize<ValueInput>;
-    onInput?:
-      | ControlEvent<{ value: string; type: string }>
-      | Presence<string>
-      | Presence<{ value: string }>;
-  }
-  | {
-    type: IgnoreCase<Checkable>;
-    onInput?:
-      | ControlEvent<{ checked: boolean; type: string }>
-      | Presence<{ checked: boolean }>;
-  }
-  | {
-    onInput?:
-      | ControlEvent<{ type: string }>
-      | Presence<{ type: string; value?: never; checked?: never }>;
+    // A type that the pattern computes. Its events carry only their name.
+    type?: string;
+    onInput?: NamedEvent;
+    onChange?: NamedEvent;
   };
+type NamedEvent =
+  | (() => void)
+  | BoundReading<{ type: string }>
+  | BoundReading<undefined>
+  | Presence<{ type: string; value?: never; checked?: never }>;
 
 /** A map location in degrees. */
 type MapPosition = { lat: number; lng: number };
@@ -100,8 +179,10 @@ type MapMarker = { position: MapPosition; title?: string };
 /** Coordinates accept either unitless values or lengths with explicit units. */
 type Dimensions<Key extends string> = Partial<Record<Key, string | number>>;
 
-/** Groups may nest other shapes. */
-type GroupProps = ShapeProps & { children?: ViewChild<JSXElement> };
+/** Groups may nest other shapes, also under a condition. */
+type GroupProps = ShapeProps & {
+  children?: ViewChild<JSXElement | false | null | undefined>;
+};
 
 export declare namespace JSX {
   type Element = JSXElement;
@@ -118,6 +199,7 @@ export declare namespace JSX {
       | "cf-heading"
       | "cf-keybind"
       | "cf-list-item"
+      | "cf-profile-badge"
       | "cf-map"
       | "cf-resizable-handle"
       | "cf-resizable-panel"
@@ -140,10 +222,12 @@ export declare namespace JSX {
       | "rect"
       | "line"
     > {
-    input: Omit<NativeIntrinsic["input"], "onInput"> & InputBinding;
+    input:
+      & Omit<NativeIntrinsic["input"], "type" | "onInput" | "onChange">
+      & InputBinding;
     div: Omit<NativeIntrinsic["div"], "onPointerMove"> & {
       onPointerMove?:
-        | ((event: PointerEvent) => void)
+        | ControlEvent<{ x: number; y: number }>
         | Presence<{ x: number; y: number }>;
     };
     "cf-file": {
@@ -153,7 +237,7 @@ export declare namespace JSX {
         event: { files: { file: BlobRef; name: string }[] },
       ) => void;
     };
-    img: Omit<NativeIntrinsic["img"], "src"> & { src: string | BlobRef };
+    img: Omit<NativeIntrinsic["img"], "src"> & { src: BlobRef };
     audio: Omit<NativeIntrinsic["audio"], "src"> & { src: BlobRef };
     video: Omit<NativeIntrinsic["video"], "src"> & { src: BlobRef };
     "cf-space-act": {
@@ -167,6 +251,11 @@ export declare namespace JSX {
       subjects?: readonly { role: string; subject: Principal | "everyone" }[];
     };
     "cf-principal": { value: Principal };
+    // A face of a person the pattern names and does not hold. The viewer's
+    // host says who that is, and the answer stays inside the face.
+    "cf-profile-badge": NativeIntrinsic["cf-profile-badge"] & {
+      person?: { principal: Principal } | { address: string };
+    };
     "cf-principal-input": {
       "oncf-change"?: (event: { value: Principal }) => void;
     };
@@ -179,6 +268,25 @@ export declare namespace JSX {
       name: string;
       value: string;
       "oncf-change": (event: { detail: { value: string } }) => void;
+    };
+    // A finder for one person among the viewer's people. The pattern hears
+    // only a pick, as one reference: an address, or a principal. The typed
+    // text and the candidates stay with the viewer's host.
+    "cf-person-input": {
+      placeholder?: string;
+      allowAddress?: boolean;
+      includeSelf?: boolean;
+      excludeAddresses?: readonly { address: string }[];
+      excludePrincipals?: readonly { principal: Principal }[];
+      "oncf-pick-address"?: (event: { address: string }) => void;
+      "oncf-pick-principal"?: (event: { value: Principal }) => void;
+    };
+    // A group of people, drawn as a row of faces by the viewer's host. Its
+    // people are references, in one list of each kind.
+    "cf-people": {
+      addresses?: readonly { address: string }[];
+      principals?: readonly { principal: Principal }[];
+      max?: number;
     };
     // The display controls below take plain values. A view binding already
     // follows its source, so none of them accepts a cell.
@@ -359,14 +467,7 @@ export declare namespace JSX {
       >
       & {
         $value?: Text;
-        "oncf-selection-change"?: (event: {
-          detail: {
-            from: number;
-            to: number;
-            version: number;
-            hasUnconfirmedBefore: boolean;
-          };
-        }) => void;
+        "oncf-selection-change"?: (event: { detail: Selection }) => void;
         profiles?: readonly Profile[];
         highlights?: readonly { range: TextRange; active: boolean }[];
       };
@@ -389,6 +490,9 @@ export declare namespace JSX {
     circle: ShapeProps & Dimensions<"cx" | "cy" | "r">;
     rect: ShapeProps & Dimensions<"x" | "y" | "width" | "height" | "rx" | "ry">;
     line: ShapeProps & Dimensions<"x1" | "y1" | "x2" | "y2">;
+    ellipse: ShapeProps & Dimensions<"cx" | "cy" | "rx" | "ry">;
+    polyline: ShapeProps & { points?: string };
+    polygon: ShapeProps & { points?: string };
     "cf-submit-input": NativeIntrinsic["cf-submit-input"] & {
       onSubmit?: (event: {
         text: string;
@@ -397,11 +501,9 @@ export declare namespace JSX {
       }) => void;
     };
     form: Omit<NativeIntrinsic["form"], "action"> & { onSubmit?: () => void };
-    textarea: NativeIntrinsic["textarea"] & {
-      onInput?:
-        | ((event: { value: string; type: string }) => void)
-        | (() => void);
-    };
+    textarea:
+      & Omit<NativeIntrinsic["textarea"], "onInput" | "onChange">
+      & InputEvents<SentValue, Presence<string> | Presence<{ value: string }>>;
   }
   type ElementType =
     | keyof IntrinsicElements

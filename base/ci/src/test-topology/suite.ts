@@ -198,11 +198,12 @@ export interface Suite {
   sources?: readonly string[];
 
   /**
-   * Which units a change makes mandatory. Absent where a unit is a path,
-   * because the diff naming that path is the whole of the question. A
+   * Which units a change makes mandatory. Absent where a unit is a path
+   * and the diff naming that path is the whole of the question. A
    * suite whose units are not paths — a type-check group, a repository
    * gate, a binary — answers it here, from a {@link ReachedBy} for each
-   * of them, and a suite that answers it wrongly runs too much or too
+   * of them. So does a suite with a test that reads files it does not
+   * import, such as the sources of a program it starts. A suite that answers it wrongly runs too much or too
    * little rather than reporting anything, so the answer errs toward
    * running.
    *
@@ -225,6 +226,23 @@ export interface Suite {
    * named for where it is named for one, and stands for no file otherwise.
    */
   sourcesOf?(unit: Unit): readonly string[];
+
+  /**
+   * How many steps each unit is from a change to `changed` through what the
+   * unit is built from, for a suite whose units are built from more than the
+   * files `sourcesOf` declares, as a Rust test is from the crates it uses. A
+   * unit the change does not reach so is absent. This makes no unit
+   * mandatory: `deno task test-gap` reads it, to find the tests that a pull
+   * request leaves out.
+   */
+  stepsFrom?(changed: ReadonlySet<string>): ReadonlyMap<Unit, number>;
+
+  /**
+   * The shell commands that run every test of `units` without the lanes, in
+   * order, each from the repository root, for a suite that has them. `deno
+   * task test-gap` prints them for the units that it names and does not run.
+   */
+  byHand?(units: readonly Unit[]): readonly string[];
 
   /**
    * The repository files `test`, one of the tests of `unit`, is written in,

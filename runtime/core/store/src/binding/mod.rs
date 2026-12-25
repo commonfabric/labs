@@ -11,6 +11,8 @@ mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
 pub use origins::EngineIntent;
 mod parked;
+#[cfg(target_os = "linux")]
+mod portions;
 pub(crate) mod probe;
 #[cfg(all(
     feature = "test-support",
@@ -25,11 +27,11 @@ pub use probe::{ThreadIo, configure_sqlite, thread_io};
 pub fn initialize_sqlite() -> Result<()> {
     Ok(probe::register()?)
 }
-pub use parked::ParkedRead;
+pub use parked::{ParkedRead, is_unused};
 mod read_gate;
 mod release;
 pub(crate) use release::MigrationImage;
-pub use release::ReleaseMigration;
+pub use release::{LayoutChange, ReleaseMigration};
 pub mod groups;
 mod retention;
 mod rows;
@@ -37,7 +39,9 @@ pub(crate) mod sender;
 pub use sender::SenderLimits;
 mod source;
 mod source_event;
+mod source_stage;
 pub(crate) mod steps;
+mod text;
 
 #[cfg(test)]
 mod event_crash_tests;
@@ -49,14 +53,14 @@ use std::{
     fmt, io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
 
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
-    decode_hashed_executable, encode_executable, executable_hash,
+    CodecError, ExecutablePlan, FieldId, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef,
+    RelationId, decode_hashed_executable, encode_executable, executable_hash, executable_lineage,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -96,8 +100,13 @@ const FORMAT: &[u8] = b"6";
 /// including sector padding. At 4 KiB per page the ceiling is 48 MiB.
 pub const COMMIT_PAGES: i32 = 12_288;
 
-/// Recovery must accept the largest commit starting just below high water.
-pub const WAL_PAGE_BOUND: u64 = 2 * COMMIT_PAGES as u64;
+/// The longest WAL that this store writes: the largest commit starting just
+/// below high water.
+const WRITTEN_PAGES: u64 = 2 * COMMIT_PAGES as u64;
+
+/// The longest WAL that recovery accepts. It is longer than `WRITTEN_PAGES`, so
+/// that a store also opens after a server with a higher high water.
+pub const WAL_PAGE_BOUND: u64 = 3 * COMMIT_PAGES as u64;
 
 /// The WAL sizes, in pages, that decide when a write transaction checkpoints.
 #[derive(Clone, Copy)]
@@ -522,21 +531,34 @@ pub(crate) fn decode_retained_plan(key: PlanHash, bytes: &[u8]) -> Result<Execut
     Ok(plan)
 }
 
+/// A retained plan, or why this build cannot decode it although its bytes
+/// match its hash.
+type Retained = std::result::Result<ExecutablePlan, Undecoded>;
+
+struct Undecoded {
+    lineage: Option<LineageId>,
+    error: CodecError,
+}
+
 /// Reads the hash and executable at the start of a plan catalog row.
-fn retained_plan_row(row: &rusqlite::Row<'_>) -> Result<(PlanHash, ExecutablePlan)> {
+fn retained_plan_row(row: &rusqlite::Row<'_>) -> Result<(PlanHash, Retained)> {
     let key = PlanHash(row.get(0)?);
     let bytes = row
         .get_ref(1)?
         .as_blob()
         .map_err(|_| Error::Format("Invalid retained executable"))?;
-    Ok((key, decode_retained_plan(key, bytes)?))
+    let intact = || commonfabric_core_ir::bundle::content_hash(bytes) == key.0;
+    match decode_retained_plan(key, bytes) {
+        Err(Error::Plan(error)) if intact() => {
+            let lineage = executable_lineage(bytes).ok();
+            Ok((key, Err(Undecoded { lineage, error })))
+        }
+        plan => Ok((key, Ok(plan?))),
+    }
 }
 
 /// Visits one revision at a time, including plans needed only for replay.
-fn visit_retained_plans(
-    db: &Database,
-    mut visit: impl FnMut(PlanHash, ExecutablePlan),
-) -> Result<()> {
+fn visit_retained_plans(db: &Database, mut visit: impl FnMut(PlanHash, Retained)) -> Result<()> {
     db.scan("SELECT hash, executable FROM plans", [], |row| {
         let (key, plan) = retained_plan_row(row)?;
         visit(key, plan);
@@ -552,10 +574,28 @@ pub struct PlanDeclarations {
     pub(crate) policies: BTreeMap<PolicyId, PolicyDef>,
 }
 
+/// The declarations of the retained plans that this build can decode.
+#[derive(Default)]
+pub struct RetainedDeclarations {
+    pub plans: Vec<PlanDeclarations>,
+    /// The lineages of the other plans, as far as those name one.
+    undecoded: Vec<Option<LineageId>>,
+}
+
+impl RetainedDeclarations {
+    /// Whether these are the declarations of all retained plans of a lineage.
+    pub fn complete(&self, lineage: LineageId) -> bool {
+        !self
+            .undecoded
+            .iter()
+            .any(|other| other.is_none_or(|other| other == lineage))
+    }
+}
+
 struct DeclarationCache {
     version: i64,
     changes: u64,
-    plans: Arc<[PlanDeclarations]>,
+    retained: Arc<RetainedDeclarations>,
 }
 
 /// A locked space with one primary connection and a separate checkpointer for writes.
@@ -569,6 +609,9 @@ pub struct Store {
     readers: Arc<ReadGate>,
     idle_reader: RefCell<Option<Reader>>,
     idle_projections: RefCell<Vec<Store>>,
+    /// The lineage of each retained plan, and whether this build decodes the
+    /// plan. The hash of a plan fixes both.
+    lineages: Arc<Mutex<BTreeMap<PlanHash, (LineageId, bool)>>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
     wal_budget_rollbacks: u64,
@@ -596,13 +639,35 @@ fn installation_key(lineage: LineageId) -> String {
     key
 }
 
+fn installed_lineage(key: &str) -> Option<LineageId> {
+    let hex = key.strip_prefix("installation/")?;
+    let mut lineage = [0; 32];
+    if hex.len() != 2 * lineage.len() || !hex.is_ascii() {
+        return None;
+    }
+    for (index, byte) in lineage.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * index..][..2], 16).ok()?;
+    }
+    Some(LineageId(lineage))
+}
+
 fn active_plan_key(lineage: LineageId) -> String {
     format!("active/{}", installation_key(lineage))
 }
 
+fn active_plan(db: &Database, lineage: LineageId) -> Result<Option<PlanHash>> {
+    Ok(db
+        .query(
+            "SELECT v FROM meta WHERE k=?",
+            [active_plan_key(lineage)],
+            |r| Ok(PlanHash(r.get(0)?)),
+        )?
+        .pop())
+}
+
 #[cfg(feature = "test-support")]
-static TEST_GATES: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
-    std::sync::Mutex::new(BTreeMap::new());
+static TEST_GATES: Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
+    Mutex::new(BTreeMap::new());
 
 /// Pauses the running server's space until the test releases maintenance.
 #[cfg(feature = "test-support")]
@@ -626,14 +691,7 @@ pub fn pause_space_reads_for_test(
 impl Store {
     /// The executable selected by this lineage's latest committed installation.
     pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
-        Ok(self
-            .db
-            .query(
-                "SELECT v FROM meta WHERE k=?",
-                [active_plan_key(lineage)],
-                |r| Ok(PlanHash(r.get(0)?)),
-            )?
-            .pop())
+        active_plan(&self.db, lineage)
     }
 
     /// Derives a stable mint from this database's private random instance key.
@@ -671,6 +729,7 @@ impl Store {
             readers: Arc::default(),
             idle_reader: RefCell::default(),
             idle_projections: RefCell::default(),
+            lineages: Arc::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges: TextMerges::default(),
@@ -740,7 +799,7 @@ impl Store {
             db.keep_wal_on_close()?;
             let tx = Transaction::new_unchecked(&db.db, TransactionBehavior::Deferred)?;
             let mode = db.query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?;
-            let current = mode.as_slice() == ["wal"] && current_metadata(&db)?;
+            let current = mode.as_slice() == ["wal"] && writable_metadata(&db)?;
             let head = current.then(|| validate(&db)).transpose()?;
             tx.rollback()?;
             head.map(|head| (db, head))
@@ -786,6 +845,7 @@ impl Store {
             readers: Arc::default(),
             idle_reader: RefCell::default(),
             idle_projections: RefCell::default(),
+            lineages: Arc::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges,
@@ -849,7 +909,7 @@ impl Store {
     ) -> Result<SpacePositions> {
         // A current store with a complete head needs no migration budget.
         // The exclusive lock covers this check and the subsequent catalog load.
-        if managed && current_metadata(db)? {
+        if managed && writable_metadata(db)? {
             return validate(db);
         }
         if wal_bytes_read >= wal_high_water_bytes(page_size, BACKPRESSURE_PAGES) {
@@ -1018,7 +1078,7 @@ impl Store {
 
     /// Shares immutable declarations across branch reads. Active versions,
     /// labels and overrides are resolved independently for each read.
-    pub fn retained_declarations(&self) -> Result<Arc<[PlanDeclarations]>> {
+    pub fn retained_declarations(&self) -> Result<Arc<RetainedDeclarations>> {
         // Both counters belong to this connection. Only cache committed
         // snapshots so a rollback cannot leave provisional declarations.
         let changes = self.db.db.total_changes();
@@ -1031,33 +1091,37 @@ impl Store {
             && cache.version == version
             && cache.changes == changes
         {
-            return Ok(cache.plans.clone());
+            return Ok(cache.retained.clone());
         }
-        let mut plans = Vec::new();
-        visit_retained_plans(&self.db, |hash, plan| {
-            plans.push(PlanDeclarations {
+        let mut retained = RetainedDeclarations::default();
+        visit_retained_plans(&self.db, |hash, plan| match plan {
+            Ok(plan) => retained.plans.push(PlanDeclarations {
                 hash,
                 lineage: plan.header.lineage,
                 relations: plan.relations,
                 policies: plan.policies,
-            });
+            }),
+            Err(plan) => retained.undecoded.push(plan.lineage),
         })?;
-        let plans: Arc<[_]> = plans.into();
+        let retained = Arc::new(retained);
         if committed {
             self.db.declarations.replace(Some(DeclarationCache {
                 version,
                 changes,
-                plans: plans.clone(),
+                retained: retained.clone(),
             }));
         }
-        Ok(plans)
+        Ok(retained)
     }
 
     /// Returns retained executables for adopting an installation without a descriptor.
     pub fn retained_plans(&self) -> Result<Vec<ExecutablePlan>> {
         let mut plans = Vec::new();
         visit_retained_plans(&self.db, |_, plan| plans.push(plan))?;
-        Ok(plans)
+        plans
+            .into_iter()
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|plan| Error::Plan(plan.error))
     }
 
     /// Reads each installation descriptor in lineage order, marking the
@@ -1070,12 +1134,57 @@ impl Store {
         )
     }
 
-    /// Returns the stored keys and complete frames for comparison with verified plans.
-    pub fn retained_plan_bytes(&self) -> Result<Vec<(PlanHash, Vec<u8>)>> {
-        self.db
-            .query("SELECT hash, executable FROM plans", [], |r| {
-                Ok((PlanHash(r.get(0)?), r.get(1)?))
-            })
+    /// Names each retained plan and its lineage. A plan is decoded, and its
+    /// hash checked, only the first time that this store names it. The plans
+    /// that this build cannot decode come last, without those whose header it
+    /// cannot decode either.
+    pub fn retained_lineages(&self) -> Result<Vec<(PlanHash, LineageId)>> {
+        let hashes = self
+            .db
+            .query("SELECT hash FROM plans", [], |r| Ok(PlanHash(r.get(0)?)))?;
+        let mut lineages = self.lineages.lock().expect("plan lineages");
+        let mut retained = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let (lineage, decodes) = match lineages.get(&hash) {
+                Some(&known) => known,
+                None => {
+                    let plans = self.db.query(
+                        "SELECT hash, executable FROM plans WHERE hash = ?",
+                        [hash.0],
+                        |row| Ok(retained_plan_row(row)),
+                    )?;
+                    let plan = plans.into_iter().next();
+                    let (_, plan) = plan.ok_or(Error::Format("Missing retained plan"))??;
+                    let known = match plan {
+                        Ok(plan) => (plan.header.lineage, true),
+                        Err(plan) => match plan.lineage {
+                            Some(lineage) => (lineage, false),
+                            None => continue,
+                        },
+                    };
+                    lineages.insert(hash, known);
+                    known
+                }
+            };
+            retained.push((!decodes, hash, lineage));
+        }
+        retained.sort_by_key(|(undecoded, ..)| *undecoded);
+        Ok(retained
+            .into_iter()
+            .map(|(_, hash, lineage)| (hash, lineage))
+            .collect())
+    }
+
+    /// Names the lineages that have an installation descriptor.
+    pub fn installed_lineages(&self) -> Result<Vec<LineageId>> {
+        let keys = self.db.query(
+            "SELECT k FROM meta WHERE k GLOB 'installation/*' ORDER BY k",
+            [],
+            |row| row.get::<_, String>(0),
+        )?;
+        keys.iter()
+            .map(|key| installed_lineage(key).ok_or(Error::Format("Invalid installation key")))
+            .collect()
     }
 
     /// Checks the stored field shapes independently of plan-local type numbering.
@@ -1403,6 +1512,7 @@ impl Store {
                 text_work: Cell::default(),
                 text_resets: RefCell::default(),
                 committing_batch: Cell::new(None),
+                changed_relations: RefCell::default(),
                 unlogged: &unlogged,
                 space_changes: RefCell::default(),
                 membership: RefCell::default(),
@@ -1583,7 +1693,7 @@ impl Store {
         self.wal_budget_rollbacks
     }
 
-    /// Returns the WAL test bound in bytes for this file's SQLite page size.
+    /// Returns the size in bytes that this store's WAL never passes.
     pub fn wal_bound_bytes(&self) -> u64 {
         wal_bound_bytes(self.page_size)
     }
@@ -1600,6 +1710,13 @@ impl Store {
             return Ok(());
         }
         self.checkpointer()?.truncate()
+    }
+
+    /// Fails if a copy of the log has failed since the store opened (STORE-93).
+    fn check_copies(&self) -> Result<()> {
+        self.checkpointer
+            .as_ref()
+            .map_or(Ok(()), Checkpointer::check)
     }
 
     fn checkpointer(&self) -> Result<&Checkpointer> {
@@ -1760,6 +1877,7 @@ impl Store {
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
         self.ensure_writable_connection()?;
+        self.check_copies()?;
         if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, limits.high_water) {
             self.reset_wal()?;
         }
@@ -1826,6 +1944,7 @@ impl Store {
                 // can fall back to the space thread.
                 idle_reader: RefCell::new(Some(self.reader()?)),
                 idle_projections: RefCell::default(),
+                lineages: self.lineages.clone(),
                 retry_limits: self.retry_limits.clone(),
                 release_jobs: Default::default(),
                 text_merges: TextMerges::default(),
@@ -1917,11 +2036,22 @@ fn page_size(db: &Database) -> Result<u64> {
 }
 
 fn wal_bound_bytes(page_size: u64) -> u64 {
-    WAL_HEADER + WAL_PAGE_BOUND * (page_size + WAL_FRAME_HEADER)
+    WAL_HEADER + WRITTEN_PAGES * (page_size + WAL_FRAME_HEADER)
 }
 
 fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
     WAL_HEADER + u64::from(pages) * (page_size + WAL_FRAME_HEADER)
+}
+
+/// Whether a writer can use the store without a migration. A read lease can be
+/// promoted to a writer, so it has the same condition.
+fn writable_metadata(db: &Database) -> Result<bool> {
+    let indexed = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE name='waiting_batch' AND type='index'",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(!indexed.is_empty() && current_metadata(db)?)
 }
 
 /// Legacy sparse heads can write a verified position during validation.
@@ -1984,6 +2114,8 @@ pub struct Writer<'a> {
     text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
     pub(crate) committing_batch: Cell<Option<u64>>,
+    /// Relations whose rows changed during an administrative write.
+    pub(crate) changed_relations: RefCell<Option<BTreeSet<RelationKey>>>,
     /// Whether this transaction changed rows without a batch record.
     unlogged: &'a Cell<bool>,
     pub(crate) space_changes: RefCell<Option<crate::space::replay::Changes>>,
@@ -2073,7 +2205,7 @@ impl Writer<'_> {
             false,
             None,
         )?;
-        self.advance_instances(plan, commonfabric_core_ir::plan::executable_hash(plan)?)
+        self.advance_instances(plan, executable_hash(plan)?)
     }
 
     /// Stages one complete schema change for publication after sync.
@@ -2137,14 +2269,20 @@ impl Writer<'_> {
                         .intern_class_shape(&shape)
                         .map_err(invalid)
                 })?;
+                let lineage = item.plan.header.lineage;
+                // A save copies the values of the rows that it moves.
+                let copies = source.is_some();
+                self.adopt_text(active_plan(db, lineage)?, item.plan, hash, &catalog, copies)?;
+                if source.is_some() {
+                    self.advance_instances(item.plan, hash)?;
+                }
                 // Recovery checks the live declarations even when historical
                 // versions remain addressable by their executable hash.
                 db.execute(
                     "INSERT OR REPLACE INTO meta VALUES(?,?)",
-                    params![active_plan_key(item.plan.header.lineage), hash.0],
+                    params![active_plan_key(lineage), hash.0],
                 )?;
                 if let Some(source) = source {
-                    self.advance_instances(item.plan, hash)?;
                     source::record_install(
                         db,
                         item.plan.header.lineage,
@@ -2389,6 +2527,66 @@ impl Snapshot<'_> {
         self.db.record_build();
     }
 
+    /// The fields of the table, if they are not the ones that `def` declares.
+    /// A later plan of the lineage can have added or removed some.
+    pub fn other_fields(
+        &self,
+        key: RelationKey,
+        def: &commonfabric_core_ir::plan::RelationDef,
+    ) -> Option<BTreeSet<u32>> {
+        let fields = &self.catalog.schemas.get(&key)?.fields;
+        (!fields.keys().eq(def.fields.keys().map(|id| &id.0)))
+            .then(|| fields.keys().copied().collect())
+    }
+
+    /// Whether a reader can use the indexes that `def` declares. A table has
+    /// the indexes of the installed plan. An earlier plan can declare one that
+    /// the table no longer has, or whose number now stands for another key. A
+    /// relation without a table has no rows to find.
+    pub fn has_indexes(
+        &self,
+        key: RelationKey,
+        def: &commonfabric_core_ir::plan::RelationDef,
+    ) -> bool {
+        let Some(schema) = self.catalog.schemas.get(&key) else {
+            return true;
+        };
+        def.indexes.iter().all(|(id, index)| {
+            crate::schema::Access::declared(def, index).is_none_or(|access| {
+                let name = crate::schema::index_name(Index::Declared(id.0));
+                schema.indexes.get(&name) == Some(&access)
+            })
+        })
+    }
+
+    /// Whether the table has the fields and the indexes that `def` declares, and
+    /// no others. The writer of a row gives each index of the table a class.
+    pub fn follows(&self, key: RelationKey, def: &commonfabric_core_ir::plan::RelationDef) -> bool {
+        let Some(schema) = self.catalog.schemas.get(&key) else {
+            return true;
+        };
+        let stored = schema.indexes.keys();
+        let stored = stored.filter(|name| matches!(index_id(name), Index::Declared(_)));
+        let declared = def.indexes.values();
+        let declared = declared.filter(|i| crate::schema::Access::declared(def, i).is_some());
+        self.other_fields(key, def).is_none()
+            && stored.count() == declared.count()
+            && self.has_indexes(key, def)
+    }
+
+    /// Changes whenever a table or an index is added or removed. An index that
+    /// comes back lacks the changes from the time without it.
+    pub fn layout_version(&self) -> Result<u32> {
+        let sql = "SELECT schema_version FROM pragma_schema_version";
+        let version = self.db.query(sql, [], |row| row.get(0))?.pop();
+        version.ok_or(Error::Format("Missing schema version"))
+    }
+
+    /// The executable of this lineage's latest committed installation.
+    pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
+        active_plan(self.db, lineage)
+    }
+
     /// The physical indexes whose classes an event must supply.
     pub fn indexes(&self, key: RelationKey) -> Result<Vec<Index>> {
         Ok(self
@@ -2474,26 +2672,7 @@ fn migrate(
 ) -> Result<()> {
     let previous = catalog.schema(key)?;
     let table = &schema.table(key);
-    if previous.fields.iter().any(|(id, field)| {
-        schema
-            .fields
-            .get(id)
-            .map_or(!retirement, |next| !next.same_type(field))
-    }) {
-        return Err(Error::Format(
-            "Removing fields or changing their semantic type requires a lifecycle migration",
-        ));
-    }
-    if previous.fields.iter().any(|(id, field)| {
-        schema
-            .fields
-            .get(id)
-            .is_some_and(|next| next.path != field.path)
-    }) {
-        return Err(Error::Format(
-            "Changing an existing field path requires a lifecycle migration",
-        ));
-    }
+    check_retained_fields(previous, schema, retirement)?;
     if columns::add(db, key, plan, previous, schema)? {
         return Ok(());
     }
@@ -2507,28 +2686,9 @@ fn migrate(
         let hashes = raw.blob_hashes(catalog, table, previous)?;
         let mut row = raw.decode(db, catalog, table, previous)?;
         files::change(db, Some(&row), None)?;
-        row.fields
-            .retain(|field, _| schema.fields.contains_key(field));
-        row.field_labels
-            .retain(|field, _| schema.fields.contains_key(field));
-        row.reference_labels
-            .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
-        let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
-        schema
-            .normalize_values(&mut fields)
-            .map_err(Error::Format)?;
-        row.fields = fields.into_owned();
-        for (name, index) in &schema.indexes {
-            if previous.indexes.get(name) != Some(index) {
-                row.visibility
-                    .insert(index_id(name), visibility(key, index_id(name), &row)?);
-            }
-        }
-        row.visibility.retain(|index, _| {
-            schema
-                .indexes
-                .contains_key(&crate::schema::index_name(*index))
-        });
+        convert_row(previous, schema, &mut row, |index, row| {
+            visibility(key, index, row)
+        })?;
         files::change(db, None, Some(&row))?;
         rows::upsert(db, catalog, table, &staged, schema, &row)?;
         sender::refresh(db, key, schema, &row)?;
@@ -2542,6 +2702,96 @@ fn migrate(
     for ddl in schema.create_indexes(table) {
         db.batch(&ddl)?;
     }
+    crate::labels::retire_bindings(db, key, previous, schema)
+}
+
+/// A stored field keeps its type and path until a migration function maps it. It
+/// can become optional without one.
+fn check_retained_fields(previous: &Schema, schema: &Schema, retirement: bool) -> Result<()> {
+    if previous.fields.iter().any(|(id, field)| {
+        schema
+            .fields
+            .get(id)
+            .map_or(!retirement, |next| !next.keeps_values(field))
+    }) {
+        return Err(Error::Format(
+            "Removing fields or changing their semantic type requires a lifecycle migration",
+        ));
+    }
+    if changed_field(previous, schema).is_some() {
+        return Err(Error::Format(
+            "Changing an existing field path requires a lifecycle migration",
+        ));
+    }
+    Ok(())
+}
+
+/// The first field of both layouts whose stored values the next one cannot hold.
+fn changed_field(previous: &Schema, schema: &Schema) -> Option<FieldId> {
+    let mut fields = previous.fields.iter();
+    fields
+        .find(|(id, field)| {
+            let next = schema.fields.get(id);
+            next.is_some_and(|next| !next.keeps_values(field) || next.path != field.path)
+        })
+        .map(|(&id, _)| FieldId(id))
+}
+
+/// Finds a field whose stored values `plan` cannot hold without a migration.
+/// `prior` is the plan of a branch. Without it, the tables of the space count.
+pub fn changed_type(
+    snapshot: &Snapshot<'_>,
+    prior: Option<&ExecutablePlan>,
+    plan: &ExecutablePlan,
+) -> Result<Option<(RelationId, FieldId)>> {
+    let prior = prior.map(Schema::derive).transpose();
+    let prior = prior.map_err(Error::Format)?;
+    for (relation, schema) in Schema::derive(plan).map_err(Error::Format)? {
+        let previous = match &prior {
+            Some(prior) => prior.get(&relation),
+            None => snapshot.catalog.schemas.get(&RelationKey {
+                lineage: plan.header.lineage,
+                relation,
+            }),
+        };
+        let field = previous.and_then(|previous| changed_field(previous, &schema));
+        if let Some(field) = field {
+            return Ok(Some((relation, field)));
+        }
+    }
+    Ok(None)
+}
+
+/// Fits a stored row to the next layout. Each value keeps its label, and only
+/// an index that the previous layout lacked gets a new visibility class.
+fn convert_row(
+    previous: &Schema,
+    schema: &Schema,
+    row: &mut Row,
+    mut visibility: impl FnMut(Index, &Row) -> Result<crate::LabelClassId>,
+) -> Result<()> {
+    row.fields
+        .retain(|field, _| schema.fields.contains_key(field));
+    row.field_labels
+        .retain(|field, _| schema.fields.contains_key(field));
+    row.reference_labels
+        .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
+    let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
+    schema
+        .normalize_values(&mut fields, &row.field_labels)
+        .map_err(Error::Format)?;
+    row.fields = fields.into_owned();
+    for (name, index) in &schema.indexes {
+        if previous.indexes.get(name) != Some(index) {
+            let class = visibility(index_id(name), row)?;
+            row.visibility.insert(index_id(name), class);
+        }
+    }
+    row.visibility.retain(|index, _| {
+        schema
+            .indexes
+            .contains_key(&crate::schema::index_name(*index))
+    });
     Ok(())
 }
 
@@ -2628,7 +2878,7 @@ impl Writer<'_> {
             if !stale(&site)? {
                 continue;
             }
-            if id < 1 << 31 {
+            if id < crate::search::DIRECTORY_BASE {
                 self.write_op(|db| register_root_text_site(db, id))?;
             }
             self.start_text_reset(crate::search::Index { id, fields: 1 })?;
@@ -2682,8 +2932,8 @@ impl Writer<'_> {
         })
     }
 
-    /// Reserves a posting index for one installed call site. Its definition
-    /// includes the verified executable, so incompatible keys need a rebuild.
+    /// Reserves a posting index for one installed call site. An index that is
+    /// published under another definition starts again from empty.
     pub fn prepare_text_site(
         &self,
         index: crate::search::Index,
@@ -2695,7 +2945,7 @@ impl Writer<'_> {
         let ready = self.write_op(|db| {
             db.batch("CREATE TABLE IF NOT EXISTS text_sites (idx INTEGER PRIMARY KEY, definition BLOB NOT NULL);
                       CREATE TABLE IF NOT EXISTS text_classes (n INTEGER PRIMARY KEY, idx INTEGER NOT NULL, components BLOB NOT NULL, UNIQUE(idx,components))")?;
-            if index.id < 1 << 31 {
+            if index.id < crate::search::DIRECTORY_BASE {
                 register_root_text_site(db, index.id)?;
             }
             let existing = db.query(
@@ -2773,7 +3023,7 @@ impl Snapshot<'_> {
     }
 
     /// Resolves retirement by the complete directory definition. A changed
-    /// executable or storage format receives its own ordinal.
+    /// search or storage format receives its own ordinal.
     pub fn retired_directory_text_site(&self, definition: &[u8]) -> Result<Option<u32>> {
         if !self.has_directory_text_sites()? {
             return Ok(None);
@@ -2887,7 +3137,7 @@ impl Snapshot<'_> {
             .db
             .query(
                 "SELECT r.id,r.n FROM search_members m JOIN search_rows r ON m.n=r.n
-             JOIN search_parts p ON m.part=p.part WHERE m.idx=? AND p.vals=?",
+             JOIN search_parts p ON m.part=p.part WHERE m.idx=? AND substr(p.vals,1,32)=?",
                 params![index.id, owner],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?
@@ -2913,6 +3163,25 @@ impl Snapshot<'_> {
             |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
         )?;
         parts
+            .into_iter()
+            .map(|(n, v)| Ok((n, from_bytes(&v)?)))
+            .collect()
+    }
+
+    /// The classes that rows hold under a part's key or under one of their
+    /// [`tested`](crate::search::Document::tested) keys, with the components.
+    pub fn text_presence(
+        &self,
+        index: crate::search::Index,
+        vals: &[u8],
+    ) -> Result<Vec<(u32, Vec<u32>)>> {
+        let classes = self.db.query(
+            "SELECT DISTINCT c.n,c.components FROM search_presence p
+             JOIN text_classes c ON p.conf=c.n AND p.idx=c.idx WHERE p.idx=? AND p.vals=?",
+            params![index.id, vals],
+            |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )?;
+        classes
             .into_iter()
             .map(|(n, v)| Ok((n, from_bytes(&v)?)))
             .collect()
@@ -3096,6 +3365,228 @@ mod tests {
         std::fs::remove_file(dir.path().join("failed-fullfsync-shm")).unwrap();
         let reopened = Store::open(&path).unwrap();
         assert_eq!(read(&reopened.db), ["before"]);
+    }
+
+    /// A store with rows whose last byte tells which write they come from.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn scattered(path: &Path) -> Store {
+        let store = Store::open_locked(path, None, true).unwrap();
+        store
+            .db
+            .batch("CREATE TABLE IF NOT EXISTS scattered (n INTEGER PRIMARY KEY, v BLOB)")
+            .unwrap();
+        store
+    }
+
+    /// Writes every `step`th row below `rows`, each in a page of its own.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn fill(store: &mut Store, step: u32, rows: u32, byte: u8) -> Result<()> {
+        store.transact_bounded(COMMIT_PAGES, |db, _| {
+            db.execute(
+                "INSERT OR REPLACE INTO scattered
+                 WITH RECURSIVE k(n) AS (VALUES (0) UNION ALL SELECT n + ?1 FROM k WHERE n < ?2)
+                 SELECT n, CAST(zeroblob(3000) || char(?3) AS BLOB) FROM k WHERE n < ?2",
+                params![step, rows, byte],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn filled(db: &Database, byte: u8) -> u32 {
+        db.query(
+            "SELECT count(*) FROM scattered WHERE substr(v, 3001) = CAST(char(?) AS BLOB)",
+            [byte],
+            |row| row.get(0),
+        )
+        .unwrap()[0]
+    }
+
+    /// Changes the rows in the pages of the database file that end with `byte`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn lose_rows(path: &Path, page_size: u64, byte: u8, other: u8) {
+        use std::os::unix::fs::FileExt;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        for page in 1..file.metadata().unwrap().len() / page_size {
+            // The last byte of a row is the last one of its page.
+            let at = (page + 1) * page_size - 1;
+            let mut last = [0];
+            file.read_exact_at(&mut last, at).unwrap();
+            if last == [byte] {
+                file.write_all_at(&[other], at).unwrap();
+            }
+        }
+    }
+
+    /// Opens the database file without its log.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn without_log(path: &Path) -> Store {
+        for suffix in ["-wal", "-shm", "-synced"] {
+            let log = lock::sidecar(path, suffix);
+            if log.exists() {
+                std::fs::remove_file(log).unwrap();
+            }
+        }
+        scattered(path)
+    }
+
+    /// The kernel reports a failed write once. A portion that passed over the
+    /// error would let the next sync succeed without the data.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t_store_32_a_large_write_fails_if_the_disk_refuses_a_portion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portions");
+        let mut store = scattered(&path);
+        let refused = |write: &mut dyn FnMut() -> Result<()>| {
+            let error =
+                probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, write).unwrap_err();
+            assert!(
+                matches!(&error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+                if error.extended_code == rusqlite::ffi::SQLITE_IOERR_WRITE),
+                "{error:?}"
+            );
+        };
+        // 800 rows need more than one portion of the log.
+        refused(&mut || fill(&mut store, 1, 800, b'a'));
+        assert_eq!(filled(&store.db, b'a'), 0);
+        fill(&mut store, 1, 800, b'a').unwrap();
+        store.checkpointer().unwrap().backfill().unwrap();
+        // 100 rows fit in one, but lie in more than 32 places of the store.
+        probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, || {
+            fill(&mut store, 8, 800, b'b')
+        })
+        .unwrap();
+        refused(&mut || store.checkpointer().unwrap().backfill());
+        drop(store);
+        let store = scattered(&path);
+        store.checkpointer().unwrap().backfill().unwrap();
+        drop(store);
+        let store = without_log(&path);
+        assert_eq!(
+            [filled(&store.db, b'a'), filled(&store.db, b'b')],
+            [700, 100]
+        );
+    }
+
+    /// SQLite's writes and syncs have to reach the coordination of all spaces.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t_store_32_sqlite_writes_in_portions_and_announces_small_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = scattered(&dir.path().join("announced"));
+        fill(&mut store, 1, 800, b'a').unwrap();
+        store.checkpointer().unwrap().backfill().unwrap();
+
+        let disk = portions::tests::OwnDisk::new();
+        // The first commit after a complete copy also syncs a new log header.
+        fill(&mut store, 8, 800, b'b').unwrap();
+        assert_eq!(disk.counts(), [2, 0]);
+        fill(&mut store, 8, 8, b'c').unwrap();
+        assert_eq!(disk.counts(), [3, 0]);
+        // More than 1 MiB is a large write itself.
+        fill(&mut store, 1, 800, b'd').unwrap();
+        assert_eq!(disk.counts(), [3, 0]);
+        store.checkpointer().unwrap().backfill().unwrap();
+        let [_, copied] = disk.counts();
+        // 800 pages in one place are 3 MiB.
+        assert!((3..=6).contains(&copied), "{copied} portions");
+
+        fill(&mut store, 8, 800, b'e').unwrap();
+        let [commits, _] = disk.counts();
+        let waited = disk.beside_a_stalled_commit(|| {
+            store.checkpointer().unwrap().backfill().unwrap();
+        });
+        let [after, scattered] = disk.counts();
+        assert_eq!(after, commits + 1);
+        // 100 places, and those of the indexes above them.
+        let portions = u32::try_from(scattered - copied).unwrap();
+        assert!((3..=4).contains(&portions), "{portions} portions");
+        assert!(waited >= portions::tests::OwnDisk::PATIENCE * portions);
+
+        let waited = disk.beside_a_stalled_commit(|| fill(&mut store, 1, 800, b'f').unwrap());
+        assert!(
+            waited >= portions::tests::OwnDisk::PATIENCE * 2,
+            "{waited:?}"
+        );
+    }
+
+    /// The kernel can report a page that a copy lost to the next copy, which
+    /// starts after the frames of the first.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn t_store_33_after_a_failed_copy_the_whole_log_counts_again() {
+        let mut failures = vec![probe::FullSyncFailure::Copy];
+        if cfg!(target_os = "linux") {
+            failures.push(probe::FullSyncFailure::Portion);
+        }
+        for failure in failures {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("lost");
+            let other = scattered(&dir.path().join("other"));
+            let mut store = scattered(&path);
+            fill(&mut store, 1, 100, b'a').unwrap();
+            let mut before = store.reader().unwrap();
+            before
+                .read(|snapshot| {
+                    filled(snapshot.db, b'a');
+                    fill(&mut store, 2, 100, b'b')?;
+                    // This copy ends at the snapshot, without a sync of the store.
+                    store.checkpointer()?.backfill()
+                })
+                .unwrap();
+            lose_rows(&path, store.page_size, b'a', b'z');
+            let count = |reader: &mut Reader| {
+                let rows = |snapshot: &Snapshot<'_>| Ok(b"abz".map(|b| filled(snapshot.db, b)));
+                reader.read(rows).unwrap()
+            };
+            assert_eq!(count(&mut before), [0, 50, 50], "{failure:?}");
+            store.db.batch("PRAGMA shrink_memory").unwrap();
+            assert_eq!(filled(&store.db, b'z'), 50);
+
+            let copy = |store: &Store| store.checkpointer().unwrap().backfill();
+            let refused = probe::with_failed_fullfsync(failure, || copy(&store));
+            assert!(matches!(refused, Err(Error::Sqlite(_))), "{refused:?}");
+            // SQLite shares one page memory between the connections of a process,
+            // so another one can take the pages that this one has. It then reads
+            // the rows from the log.
+            other.db.batch("PRAGMA shrink_memory").unwrap();
+            assert_eq!(
+                b"abz".map(|byte| filled(&store.db, byte)),
+                [50, 50, 0],
+                "{failure:?}"
+            );
+            // The store does not know which pages stayed in memory.
+            let refused = fill(&mut store, 100, 100, b'c');
+            assert!(
+                matches!(refused, Err(Error::CheckpointClosed)),
+                "{refused:?}"
+            );
+            assert!(copy(&store).is_err());
+            drop(store);
+
+            // The first reader still has the index of the log open.
+            let mut store = scattered(&path);
+            assert_eq!(
+                count(&mut store.reader().unwrap()),
+                [50, 50, 0],
+                "{failure:?}"
+            );
+            fill(&mut store, 100, 100, b'c').unwrap();
+            copy(&store).unwrap();
+            drop((before, store));
+            let store = without_log(&path);
+            assert_eq!(
+                b"abc".map(|byte| filled(&store.db, byte)),
+                [50, 49, 1],
+                "{failure:?}"
+            );
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

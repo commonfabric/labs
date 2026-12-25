@@ -40,7 +40,7 @@ success the sender may not observe, and retrieval.
   | Client event identifier | The client | The retry key of STORE-15. At least 16 bytes that the client chose so that no other action of its principal on the same target has them. |
   | Target | The client | An instance and a handler, which is an exported verb or a bound handler ([CORE-108](04-core-execution.md)), and the owning row where the handler belongs to a sub-pattern applied per row (STORE-14). The handler is named by its permanent identifier (PLAN-8). An address designates an exported verb and no bound handler, so a client that holds no template calls exported verbs. |
   | Arguments | The client | One value of the verb's event type (PLAN-51), in the encoding of the `abi` crate |
-  | Created time | The client | Used for the refusal of STORE-17 and for nothing else |
+  | Created time | The client | Used as STORE-17 says and for nothing else |
 | Plan | The client | The hash of the plan the client formed the event against. Used to decide `plan-changed` (CALL-8) and for nothing else |
   | Dependencies, session-scope values | A predicting client | As CLIENT-44 and CLIENT-53 define |
   | Optional ordering predecessor (`after_burst_id`) | A client recovering a rotated micro-frame burst standalone | Names an earlier rotated burst on the same `(principal, target)` that must settle first without `CLIENT-47` cancellation if refused (STORE-89, CLIENT-116) |
@@ -80,7 +80,8 @@ gets.
 | Trimmed | Retention removed the record (STORE-64) | No | The response `rejected`, with the reason `expired` (STORE-17) |
 
 A crash moves an admitted or a run event back to "not known", because
-nothing of it was durable (STORE-20). A settled event stays settled through
+nothing of it was durable (STORE-20). An event that made a call into another
+space stays admitted, because the call is durable (CALL-8). A settled event stays settled through
 a restart and through a restore that the restore journal covers
 (SERVER-49).
 
@@ -95,21 +96,28 @@ a restart and through a restore that the restore journal covers
   An event that fails a check is not admitted. It gets a _response_ and no
   outcome, and nothing about it is recorded.
 - **CALL-7.** There are two responses that are not outcomes. `busy` says
-  when to send again (SERVER-23, SERVER-24). `rejected` carries one reason
-  of the table in CALL-14 and says that this message will be rejected
-  again unless something it names changes. After either, the client event
-  identifier is unused, and a query for it (CALL-18) finds no record.
+  when to send again (SERVER-21, SERVER-23, SERVER-24). `rejected` carries
+  one reason of the table in CALL-14 and says that this message will be
+  rejected again unless something it names changes. After either, the client
+  event identifier is unused, and a query for it (CALL-18) finds no record.
 - **CALL-8.** Every admitted event settles, and settles once. Its outcome is
   one of four: committed, refused, `fault`, or `plan-changed`, with the
   meanings of [the outcome table](09-client-and-rendering.md#the-protocol).
+  An event that calls a verb in another space settles when that space has
+  answered (XSPACE-67). It stays admitted through a crash, because the call
+  is durable. A second sending waits for the same outcome, also after an
+  upgrade of the calling pattern. A refusal by the other space, `not-found`
+  included, is a recorded outcome of the event.
   An outcome never changes after it is recorded. A verb's _argument
   contract_ is its event type and the requirements a caller has to meet
   (PLAN-51). Where the plan an event states (CALL-2) is not the plan its
   target's lineage runs, the server compares the verb's argument contract in
-  the two plans. Where the verb is still exported under its permanent
-  identifier and the contracts are equal, the event runs under the plan the
-  lineage runs. Where they differ, or the server no longer holds the stated
-  plan, the outcome is `plan-changed`. A difference of the hash alone
+  the two plans. It matches the arguments by name (XSPACE-38). Where the verb
+  is still exported under its permanent identifier, the matched arguments have
+  equal types and requirements, and every other argument of the later plan is
+  optional, the event runs under the plan the lineage runs. Each value goes to
+  the argument of the same name. Otherwise, or where the server no longer holds
+  the stated plan, the outcome is `plan-changed`. A difference of the hash alone
   refuses nothing. An event that names a bound handler is compared by the
   verb that handler exports in the stated plan, and it runs that handler or
   none. Where the plan the lineage runs exports the verb through another
@@ -206,7 +214,8 @@ enum Shown<T> { Value(T), Withheld }
 
 - **CALL-11.** A committed outcome carries the handler's result as a value
   of the verb's result type. A verb whose handler returns nothing has the
-  result type `Unit`.
+  result type `Unit`. A result type that includes `undefined` is `Optional`,
+  and the result is then the value itself, or `Unit` if there is none.
 - **CALL-12.** A committed outcome lists the rows the event created, each
   with its allocation site, its ordinal at that site, and the identifier
   the server minted (CLIENT-46). The identifiers enter the set the session
@@ -224,16 +233,16 @@ enum Shown<T> { Value(T), Withheld }
   | --- | --- | --- | --- |
   | `invalid` | The arguments do not decode against the event type, a `micro` or `seal` names a branch (LIFE-70), or a space-instance verb carries `sealed_burst` (SPACE-25) | The position in the event type | `rejected` |
   | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one, one the principal may not read, and a verb the caller's role does not admit are the same (DATA-61) | None | `rejected` |
-  | `expired` | The created time is outside the retry window (STORE-17) | The window | `rejected` |
+  | `expired` | The created time is outside the retry window (STORE-17), or further ahead of the server's clock than CALL-6 allows | The window | `rejected` |
   | `expired-burst` | A standalone `seal` or an `event` carrying `LiveBurst` names a burst whose seal deadline passed or whose live slot is no longer open on this session, leaving `burst_id` and `client_event_id` unconsumed for recovery (CLIENT-116) | The `burst_id` | `rejected` |
   | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47) | The identifier of that event | Refused |
   | `handler` | The handler refused with `throw` (LANG-40) | The handler's text | Refused |
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
-  | `guard` | A guard on a row version failed (STORE-22) | The row | Refused |
-  | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66) | Which covered field | Refused |
-  | `stale-render` | A reviewed action's `render_seq` delivery age exceeds `render_validity_ms` (`commit_time_ms - rendered_at_ms > render_validity_ms`, with no separate `history_floor` check on the base batch), so the render is outside the validity window and the shell must refresh and ask for a fresh gesture (CLIENT-68) | None | Refused |
+  | `guard` | A guard on a row version failed (STORE-22), or a home already records the delegation (IDENT-19) | The row, where a guard on it failed | Refused, and `rejected` for a delegation |
+  | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
+  | `stale-render` | A reviewed action's `render_seq` delivery age exceeds `render_validity_ms` (`commit_time_ms - rendered_at_ms > render_validity_ms`, with no separate `history_floor` check on the base batch), so the render is outside the validity window and the shell must refresh and ask for a fresh gesture (CLIENT-68). An act on a space is created more than `render_validity_ms` ago (SPACE-25) | None | Refused |
   | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
-  | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34) | None | Refused |
+  | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98), the event creates an instance of a pattern whose tables the space holds in an earlier layout, or a row that the event writes does not fit its table (STORE-23) | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
 
   A detail is an observation and is delivered as CALL-15 says. A client
   shows a class it does not know as a refusal with no detail.
@@ -507,6 +516,12 @@ identifier and the step, and it keeps no journal.
   Apart from the positions CALL-13 lets the caller see, no byte of any
   outcome differs between two runs in which another principal sent a
   different number of events to the space.
+  A handler calls a verb of an instance that it finds in a field, a row of a
+  list, its event, or session-scope state. The event of a button that is
+  bound to the handler commits as the handler's exported verb does. The
+  called verb runs as the person who pressed, and the rows that it creates
+  belong to the called instance. A person who may not call that verb gets
+  `policy`, and it writes nothing.
 - **T-CALL-2. A lost response.** The connection is cut after a batch is
   durable and before its frame is sent. The client sends the event again
   on a new session: it receives the recorded outcome, and the handler ran
@@ -567,6 +582,10 @@ identifier and the step, and it keeps no journal.
   the event, it runs under the new plan and commits. Where it does not,
   the outcome is `plan-changed`, it is recorded, and a redelivery returns
   it.
+  An upgrade adds an optional argument whose name sorts before the others. An
+  event from the older page commits, and each value is in the field of its
+  name. An upgrade that renames two arguments of one type gives such an event
+  `plan-changed`, also where the order of the names is another one.
   A press of a button commits, its response is lost, and an upgrade makes
   the verb of the button's handler an export of another handler. The same
   event sent again gets its recorded outcome, and a new press from the older

@@ -144,6 +144,7 @@ fn recomputation_matches_reference_for_generated_groups_and_exact_read_counts() 
             FunctionId(2),
             Vec::new(),
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &oracle_world(&world),
                 clearance: viewer.clearance(),
@@ -353,6 +354,7 @@ fn browser_predicts_commits_and_rolls_back_refused_events() {
             allocations: vec![],
         }],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: None,
             request_id: None,
@@ -1020,6 +1022,7 @@ fn ordered_windows_match_reference_with_ties_and_offset() {
             FunctionId(2),
             Vec::new(),
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &oracle_world(&world),
                 clearance: viewer.clearance(),
@@ -1063,6 +1066,7 @@ fn a_late_row_error_rolls_back_earlier_subscriptions_and_preserves_pending_event
     assert_eq!(event.subscription, 1);
 
     let delta = |subscription, row| ConfirmedDelta {
+        session: vec![],
         subscription,
         request_id: None,
         policy: None,
@@ -1146,6 +1150,13 @@ fn a_reply_encoding_failure_preserves_pending_and_rendered_state() {
 
 fn click(instance: u32) -> Gesture {
     click_on(InstanceRef::Explicit(instance))
+}
+
+/// Checks that a press on an element that the page removed sends nothing.
+fn assert_gone(core: &mut BrowserCore, instance: u32, now: f64) {
+    let submission = core.submit(click(instance), now).unwrap();
+    assert_eq!(submission.render.changes, [Change::Outdated]);
+    assert!(submission.event.is_none());
 }
 
 fn click_on(instance: InstanceRef) -> Gesture {
@@ -1264,7 +1275,7 @@ fn preview_refuses_an_unreviewed_click_without_consuming_an_ordinal() {
     core.first(baseline(&fixture())).unwrap();
     let instance = hole(&core.tick(0.).unwrap(), 1);
     assert!(matches!(
-        core.gesture_with(click(instance), 0., true, Ok),
+        core.gesture_with(click(instance), 0., GestureMode::Preview, Ok),
         Err(Refusal::Refused)
     ));
     let event = core.submit(click(instance), 0.).unwrap().event.unwrap();
@@ -1568,12 +1579,14 @@ fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
     core.first(first).unwrap();
     let instance = hole(&core.tick(0.).unwrap(), 1);
     for _ in 0..2 {
-        let preview = core.gesture_with(click(instance), 1., true, Ok).unwrap();
+        let preview = core
+            .gesture_with(click(instance), 1., GestureMode::Preview, Ok)
+            .unwrap();
         assert!(preview.render.changes.is_empty() && preview.children.is_empty());
         assert!(preview.event.unwrap().id.ends_with(&1u64.to_le_bytes()));
     }
     assert!(matches!(
-        core.gesture_with(click(instance), 1000., true, Ok),
+        core.gesture_with(click(instance), 1000., GestureMode::Preview, Ok),
         Err(Refusal::Refused)
     ));
     let committed = core.submit(click(instance), 2.).unwrap().event.unwrap();
@@ -1728,6 +1741,7 @@ fn declared_writer_policy_controls_atomic_admission_and_replay() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: Some(denied),
             request_id: None,
@@ -1783,6 +1797,7 @@ fn release_checks_both_images_and_expiry_against_authenticated_access() {
             plans: vec![],
             settlements: vec![],
             deltas: vec![ConfirmedDelta {
+                session: vec![],
                 window: None,
                 subscription: 1,
                 space_position: 2,
@@ -1842,6 +1857,7 @@ fn only_value_producing_instructions_extend_the_block_slots() {
     .unwrap();
     assert_eq!(*run.result.unwrap().value, Value::Int(7));
     let env = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &oracle_world(&world),
         clearance: viewer.clearance(),
@@ -1931,6 +1947,7 @@ fn generated_integer_functions_and_staged_identity_match_the_oracle() {
     let writers = Default::default();
     let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
     let mut env = Environment {
+        delegate: None,
         origin: Default::default(),
         world: &reference,
         clearance: viewer.clearance(),
@@ -3128,8 +3145,32 @@ fn mounted_references_route_both_field_and_verb_gestures() {
     }
 }
 
+/// CLIENT-46: the server compares the place that a page predicted with its own.
 #[test]
-fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependents() {
+fn each_run_of_one_plan_gives_a_new_row_the_same_place() {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let mut other = plan.clone();
+    other.header.lineage = LineageId([7; 32]);
+    let place = |plan: &ExecutablePlan| {
+        let mut first = baseline(plan);
+        first.rows.clear();
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        let [Change::Mount { instance, .. }] = core.tick(0.).unwrap().changes[..] else {
+            panic!()
+        };
+        core.submit(click(instance), 1.).unwrap();
+        let follow = core.submit(click(instance), 2.).unwrap().event.unwrap();
+        let (_, cause) = follow.causes.iter().next().unwrap();
+        cause.creation.place.unwrap()
+    };
+    assert_eq!(place(&plan), place(&plan));
+    assert_ne!(place(&plan), place(&other));
+}
+
+#[test]
+fn predicted_owner_uses_site_and_ordinal_and_only_its_own_answer_refuses_an_event() {
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
     for allocated in [false, true] {
@@ -3146,14 +3187,10 @@ fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependen
         assert_eq!(follow.causes.len(), 1);
         let (provisional, cause) = follow.causes.iter().next().unwrap();
         assert_eq!(follow.owning_row, Some(*provisional.as_bytes()));
-        assert_eq!(
-            cause,
-            &AllocationCause {
-                event: create.id.clone(),
-                site: SiteId([3; 32]),
-                ordinal: 0
-            }
-        );
+        assert_eq!(cause.event, create.id);
+        let made = &cause.creation;
+        assert_eq!((made.site, made.ordinal), (SiteId([3; 32]), 0));
+        assert!(made.place.is_some());
         let mut allocations = vec![Allocation {
             site: SiteId([4; 32]),
             ordinal: 0,
@@ -3166,17 +3203,24 @@ fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependen
                 confirmed: [8; 32],
             });
         }
-        let settlement = Settlement {
+        let created = Settlement {
             id: create.id,
             outcome: Outcome::Committed,
             allocations,
         };
-        for sequence in 2..=3 {
+        // The server can find the row by its place although the answer lists
+        // no row with the predicted ordinal.
+        let refused = Settlement {
+            id: follow.id.clone(),
+            outcome: Outcome::Refused,
+            allocations: vec![],
+        };
+        for (sequence, settlement) in (2..).zip([created.clone(), created, refused]) {
             core.frame(Frame {
                 sequence,
                 plans: vec![],
                 deltas: vec![],
-                settlements: vec![settlement.clone()],
+                settlements: vec![settlement],
             })
             .unwrap();
             let batch = core.tick(3.).unwrap();
@@ -3184,7 +3228,7 @@ fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependen
                 batch.changes.iter().any(
                     |change| matches!(change,Change::Refused{event:Some(id)} if id==&follow.id)
                 ),
-                !allocated && sequence == 2
+                sequence == 4
             );
         }
     }
@@ -3265,6 +3309,7 @@ fn delta(sequence: u64, edits: Vec<RowEdit>) -> Frame {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             subscription: 1,
             space_position: sequence,
@@ -3317,7 +3362,7 @@ fn retiring_the_newest_grant_or_policy_never_reopens_a_sibling() {
         );
         core.unsubscribe(2);
         assert!(core.tick(2.).unwrap().changes.is_empty());
-        assert!(core.submit(click(old), 2.).is_err());
+        assert_gone(&mut core, old, 2.);
         let mut independent = baseline(&plan);
         independent.subscription.id = 3;
         independent.subscription.space = vec![2];
@@ -3383,6 +3428,7 @@ fn tick_composed_removes_only_the_expired_child() {
                 KEY.0,
                 views::Field {
                     wrapped: false,
+                    reason: None,
                     value: Some(Stored::Int(7)),
                     labels: vec![Label::default()],
                     references: Default::default(),
@@ -3413,6 +3459,9 @@ fn tick_composed_removes_only_the_expired_child() {
     ]);
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
+    // A renderer without slots refuses the frame and leaves all of it for
+    // the composed one.
+    assert!(matches!(core.tick(1999.), Err(Refusal::Missing)));
     let before = core.tick_composed(1999.).unwrap();
     assert!(
         before
@@ -3474,6 +3523,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
                 0,
                 Some(views::Field {
                     wrapped: false,
+                    reason: None,
                     value: None,
                     labels: vec![Label::default(), expires(4)],
                     references: Default::default(),
@@ -3504,6 +3554,7 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             window: None,
             policy: Some(BrowserPolicy {
                 mounts: Some(vec![]),
@@ -3518,6 +3569,32 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
     })
     .unwrap();
     assert_eq!(core.next_deadline(1000.), None);
+}
+
+#[test]
+fn a_page_is_due_when_a_row_expires_or_a_period_ends_that_its_view_reads() {
+    let due = |inputs: &[ViewInput], now_ms| {
+        let mut plan = fixture();
+        let view = plan.views.get_mut(&VIEW).unwrap();
+        view.inputs.extend(inputs.iter().cloned());
+        let mut first = baseline(&plan);
+        first.policy.time = 1;
+        first.rows[0].row.expiry = Some(2);
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        core.next_deadline(now_ms)
+    };
+    let date = ViewInput::CurrentDate;
+    let bucket = ViewInput::TimeBucket { seconds: 90 };
+    let both = [date.clone(), bucket.clone()];
+    // The row is current through second 2.
+    assert_eq!(due(&both, 1000.), Some(3));
+    assert_eq!(due(&both, 3000.), Some(90));
+    // A new period starts at the second that ends the one before.
+    assert_eq!(due(&[bucket], 90_000.), Some(180));
+    assert_eq!(due(&both, 86_399_000.), Some(86_400));
+    assert_eq!(due(&[date], 86_400_000.), Some(2 * 86_400));
+    assert_eq!(due(&[], 3000.), None);
 }
 
 fn mounted_siblings() -> (BrowserCore, First, First) {
@@ -3841,36 +3918,11 @@ fn reconnect_baseline_for_the_same_view_keeps_mounted_elements() {
     first.session.id = vec![2];
     core.first(first).unwrap();
     let renewed = core.tick(1000.).unwrap();
-    assert!(
-        renewed.changes.is_empty(),
-        "expected no DOM teardown on identical renewal baseline, got {:?}",
-        renewed.changes
-    );
-}
-
-#[test]
-fn retained_mounts_accept_gestures_only_after_the_replacement_is_published() {
-    let mut core = BrowserCore::default();
-    let mut first = baseline(&fixture());
-    core.first(first.clone()).unwrap();
-    let instance = hole(&core.tick(0.).unwrap(), 1);
-    first.sequence = 2;
-    core.first(first).unwrap();
-    assert!(matches!(
-        core.submit(click(instance), 0.),
-        Err(Refusal::Refused)
-    ));
     assert_eq!(
-        core.tick_with(0., |_| Err::<(), _>(Refusal::Limit)),
-        Err(Refusal::Limit)
+        renewed.changes,
+        [Change::Baseline],
+        "expected no DOM teardown on identical renewal baseline"
     );
-    assert!(matches!(
-        core.submit(click(instance), 0.),
-        Err(Refusal::Refused)
-    ));
-    core.tick(0.).unwrap();
-    let event = core.submit(click(instance), 0.).unwrap().event.unwrap();
-    assert!(event.id.ends_with(&1u64.to_le_bytes()));
 }
 
 #[test]
@@ -4084,6 +4136,87 @@ fn release_checks_the_subscribed_projection_even_when_its_field_is_derived() {
     }
 }
 
+/// A browser can tell a row that it gets from one that it does not get. So the
+/// row must have nothing that its person may not read: no stored label, no label
+/// that the plan declares, and no private field that the row lacks.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_row_for_prediction_has_nothing_that_its_reader_may_not_read() {
+    let public = fixture();
+    let mut private = fixture();
+    let readers = |value: &str| PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [PolicyAtom {
+                    kind: atom_kind::USER,
+                    parameters: vec![AtomParameter::Principal {
+                        value: value.into(),
+                    }],
+                    guards: Default::default(),
+                    evidence: Default::default(),
+                }]
+                .into(),
+            }]
+            .into(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        authorized_writers: None,
+        represented_principal: None,
+    };
+    private.policies.insert(PolicyId(11), readers("ada"));
+    let relation = private.relations.get_mut(&REL).unwrap();
+    relation.fields.get_mut(&KEY).unwrap().floor = Some(PolicyId(11));
+
+    let plain = confirmed(1, 1);
+    let mut empty = plain.clone();
+    empty.row.fields.clear();
+    let mut labeled = plain.clone();
+    labeled.row.field_labels.insert(KEY.0, 1);
+    let mut unknown = plain.clone();
+    unknown.row.labels.existence = 2;
+    let mut evidence = plain.clone();
+    evidence.row.labels.integrity = 1;
+    let mut expired = plain.clone();
+    expired.row.expiry = Some(-1);
+    let class = |id| {
+        (id == 1).then(|| Label {
+            confidentiality: vec![vec![Atom::User("ada".into())]],
+            integrity: vec![],
+        })
+    };
+    // The answers for Ada and for Ben.
+    for (plan, row, expected) in [
+        (&public, &plain, [true, true]),
+        (&public, &empty, [true, true]),
+        (&public, &labeled, [true, false]),
+        (&public, &unknown, [false, false]),
+        (&public, &evidence, [false, false]),
+        (&public, &expired, [false, false]),
+        (&private, &plain, [true, false]),
+        (&private, &empty, [true, false]),
+        (&private, &labeled, [true, false]),
+    ] {
+        let verified = verify_plan(plan).unwrap();
+        let mut first = baseline(plan);
+        for (person, expected) in ["ada", "ben"].into_iter().zip(expected) {
+            first.session.principal = person.into();
+            let release = release::Release {
+                plan: &verified,
+                policy: &first.policy,
+                session: &first.session,
+            };
+            let labels = LabelDictionary::new();
+            let (viewer, display) = first.policy.session(&first.session, 0, &labels).unwrap();
+            let clearances = [viewer.clearance(), &display];
+            let mut admission = release.admission(clearances, class).unwrap();
+            for _ in 0..2 {
+                assert_eq!(admission.admits(row), expected, "{person}, {row:?}");
+            }
+        }
+    }
+}
+
 fn linked_plan() -> ExecutablePlan {
     let mut plan = fixture();
     let ty = TypeId(9);
@@ -4182,6 +4315,31 @@ fn checked_frames_require_this_recipients_prior_rows_and_event() {
     });
     assert!(CheckedFrame::check(&commit, &[], &state, &releases).is_ok());
     assert!(CheckedFrame::check(&commit, &[], &removed, &releases).is_err());
+
+    // Without a policy, a frame brings only values of the session. The
+    // recipient keeps its rows.
+    let mut values = delta(3, vec![]);
+    values.deltas[0].policy = None;
+    let kept = CheckedFrame::check(&values, &[], &state, &releases)
+        .unwrap()
+        .into_recipient();
+    assert!(CheckedFrame::check(&commit, &[], &kept, &releases).is_ok());
+    assert!(CheckedFrame::check(&values, &[], &state, &foreign).is_err());
+    let mut later = first.policy.clone();
+    later.time += 1;
+    let release = Release {
+        plan: &verified,
+        policy: &later,
+        session: &first.session,
+    };
+    assert!(CheckedFrame::check(&values, &[], &state, &[(1, release)].into()).is_err());
+    // Such a frame does not answer a request for a window.
+    values.deltas[0].request_id = Some(2);
+    assert!(CheckedFrame::check(&values, &[], &state, &releases).is_err());
+    values.deltas[0].request_id = None;
+    values.deltas[0].edits = vec![RowEdit::Put(Box::new(linked(3, 1)))];
+    assert!(CheckedFrame::check(&values, &[], &state, &releases).is_err());
+
     commit.settlements[0].id = vec![2];
     assert!(CheckedFrame::check(&commit, &[], &state, &releases).is_err());
 }
@@ -4754,6 +4912,11 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
         Value::Enum(value) => oracle::Value::Enum(*value),
         Value::Some(value) => oracle::Value::Some(oracle_value(value)),
         Value::Reason(reason) => oracle::Value::Reason(*reason),
+        Value::Null => oracle::Value::Null,
+        Value::Union { tag, payload } => oracle::Value::Union {
+            tag: *tag,
+            payload: oracle_value(payload),
+        },
         Value::Vector { origin, components } => oracle::Value::Vector {
             origin: origin.clone(),
             components: components.clone(),
@@ -4765,16 +4928,65 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
 
 /// The library operations that the compared functions call.
 fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
+    use commonfabric_core_oplib::collections::Family;
     use commonfabric_core_verify::BootstrapLibraryOp::*;
+    let bytes = [
+        BytesFromBase64,
+        BytesFromHex,
+        BytesFromText,
+        BytesToBase64,
+        BytesToHex,
+        BytesToText,
+        BytesSha256,
+    ];
     [
+        (MathAbs, LibraryOp::Numeric("abs")),
         (StringConcat, LibraryOp::String("concat")),
         (StringLength, LibraryOp::String("length")),
         (StringLess, LibraryOp::String("less")),
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
+        (StringSlice, LibraryOp::String("slice")),
+        (StringSplit, LibraryOp::String("split")),
+        (StringSubstring, LibraryOp::String("substring")),
+        (StringCharAt, LibraryOp::String("charAt")),
+        (StringIndex, LibraryOp::String("index")),
+        (StringAt, LibraryOp::String("at")),
+        (StringCharCodeAt, LibraryOp::String("charCodeAt")),
+        (StringCodePointAt, LibraryOp::String("codePointAt")),
+        (StringIndexOf, LibraryOp::String("indexOf")),
+        (StringLastIndexOf, LibraryOp::String("lastIndexOf")),
+        (StringIncludes, LibraryOp::String("includes")),
+        (StringStartsWith, LibraryOp::String("startsWith")),
+        (StringEndsWith, LibraryOp::String("endsWith")),
+        (RegExpMatch, LibraryOp::RegExp("match")),
+        (RegExpMatchAll, LibraryOp::RegExp("matchAll")),
+        (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
+        (
+            ArrayIncludes,
+            LibraryOp::Collection(Family::Array, "includes"),
+        ),
+        (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
+        (
+            ArrayToSorted,
+            LibraryOp::Collection(Family::Array, "toSorted"),
+        ),
+        (ArrayAt, LibraryOp::Collection(Family::Array, "at")),
+        (ArrayConcat, LibraryOp::Collection(Family::Array, "concat")),
+        (ArrayWith, LibraryOp::Collection(Family::Array, "with")),
+        (
+            ArrayToSpliced,
+            LibraryOp::Collection(Family::Array, "toSpliced"),
+        ),
+        (
+            ArrayToSorted,
+            LibraryOp::Collection(Family::Array, "toSorted"),
+        ),
     ]
+    .into_iter()
+    .chain(bytes.map(|operation| (operation, LibraryOp::Bytes(operation))))
     .map(|(id, operation)| (LibraryOpId(id as u32), operation))
-    .into()
+    .collect()
 }
 
 fn oracle_query(
@@ -4789,6 +5001,7 @@ fn oracle_query(
         args.iter().map(oracle_value).collect(),
         &Environment {
             origin: Default::default(),
+            delegate: None,
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
             reader: None,
@@ -4813,6 +5026,7 @@ fn oracle_run(
         function,
         args.iter().map(oracle_value).collect(),
         &Environment {
+            delegate: None,
             origin: Default::default(),
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
@@ -6201,6 +6415,7 @@ fn confirmed_window_repositions_a_live_scan_without_replacing_rows() {
         plans: vec![],
         settlements: vec![],
         deltas: vec![ConfirmedDelta {
+            session: vec![],
             subscription: 1,
             request_id: Some(2),
             policy: None,
@@ -6413,6 +6628,10 @@ fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/derived_requests.rs"]
+mod derived_requests;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/handler_admission.rs"]
 mod handler_admission;
 
@@ -6421,8 +6640,36 @@ mod handler_admission;
 mod session_draft;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/arrays.rs"]
+mod arrays;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/json.rs"]
 mod json;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/texts.rs"]
+mod texts;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/bytes.rs"]
+mod bytes;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/new_rows.rs"]
+mod new_rows;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/loops.rs"]
+mod loops;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/generic_helpers.rs"]
+mod generic_helpers;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/statements.rs"]
+mod statements;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
@@ -6433,8 +6680,19 @@ mod lookup;
 mod null;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/foreign_files.rs"]
+mod foreign_files;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookups.rs"]
 mod lookups;
+
+#[path = "execution/new_baseline.rs"]
+mod new_baseline;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/provider_calls.rs"]
+mod provider_calls;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/unions.rs"]
@@ -6442,6 +6700,9 @@ mod unions;
 
 #[path = "execution/authorship.rs"]
 mod authorship;
+
+#[path = "execution/elements.rs"]
+mod elements;
 
 #[test]
 fn dynamic_style_checks_the_whole_declaration_list() {
@@ -7107,6 +7368,34 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
             },
         },
     });
+    // The caller decides by a private value whether the operation runs.
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let mut body = PureBody::new(vec![boolean, INT]);
+    let arm = |instructions, value| {
+        Box::new(Arm {
+            arguments: vec![ValueId(1)],
+            body: Block {
+                parameters: vec![INT],
+                result: Some(INT),
+                instructions,
+                exit: Exit::Yield { value: Some(value) },
+            },
+        })
+    };
+    let call = Operation::Call {
+        function: id,
+        arguments: vec![ValueId(0)],
+    };
+    let value = body.add(
+        INT,
+        Operation::If {
+            condition: ValueId(0),
+            yes: arm(vec![instruction(Some(INT), call)], ValueId(1)),
+            no: arm(vec![], ValueId(0)),
+        },
+    );
+    let caller = body.finish(&mut plan, INT, value);
+    plan.functions[caller.0 as usize].calls.insert(id);
     let module = [6; 32];
     let symbol = Text::from("tally");
     let policy = ModulePolicy {
@@ -7163,21 +7452,32 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
     let identity = SpaceIdentity::new(&[42; 32]);
     let mut check = |installed: &InstalledPlan, allowed| {
         let verified = installed.verified();
-        let run = Evaluator::new(
-            &verified,
-            &world,
-            &viewer,
-            &identity,
-            &Default::default(),
-            &Default::default(),
-        )
-        .function(
-            id,
-            vec![Datum::new(Value::Int(3), private.clone())],
-            &mut labels,
-            1000,
-        )
-        .unwrap();
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator =
+            Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let arguments = vec![
+            Datum::new(Value::Bool(true), private.clone()),
+            Datum::new(Value::Int(3), labels.public()),
+        ];
+        let run = evaluator
+            .function(caller, arguments, &mut labels, 1000)
+            .unwrap();
+        let result = run.result.unwrap();
+        assert_eq!(*result.value, Value::Int(3));
+        // The endorsement covers the operation and not the caller's choice.
+        assert_eq!(
+            labels.can_write_ids(&result.label, &labels.public()),
+            Ok(false)
+        );
+        let run = evaluator
+            .function(
+                id,
+                vec![Datum::new(Value::Int(3), private.clone())],
+                &mut labels,
+                1000,
+            )
+            .unwrap();
         let result = run.result.unwrap();
         assert_eq!(*result.value, Value::Int(3));
         assert_eq!(
@@ -7843,6 +8143,7 @@ fn t_core_18_keyed_handler_charges_matches_and_observes_nonmatching_classes() {
             labels.public(),
         ))],
         &Environment {
+            delegate: None,
             origin: Default::default(),
             world: &oracle_world(&small),
             clearance: viewer.clearance(),
@@ -7941,6 +8242,7 @@ fn keyed_filter_labels_each_match_and_bounds_only_the_result() {
             HANDLER,
             vec![oracle_value(&arg)],
             &Environment {
+                delegate: None,
                 origin: Default::default(),
                 world: &oracle_world(&w),
                 clearance: viewer.clearance(),
@@ -8192,6 +8494,9 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/failures.rs"]
+mod failures;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_events.rs"]
 mod row_events;

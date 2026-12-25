@@ -10,14 +10,15 @@ mod invitations;
 mod projection;
 mod published;
 pub use published::PublishedRoles;
+pub mod requests;
 mod sender;
 mod transaction;
 mod verbs;
 mod views;
 
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
-use commonfabric_core_ir::plan::LineageId;
+use commonfabric_core_ir::plan::{LineageId, PlanHash};
 use commonfabric_core_store::{
     binding::{Error, Result, Store},
     schema::outcome::ReasonClass,
@@ -86,6 +87,9 @@ pub struct SpaceInstance {
     admin: admin::Administration,
     settings: InvitationSettings,
     changes: OnceLock<Vec<MembershipChange>>,
+    /// For each plan that a followed release brought, the plan of the last such
+    /// release.
+    releases: OnceLock<BTreeMap<PlanHash, PlanHash>>,
     last_change: Option<MembershipChange>,
     call: Option<Call>,
     signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
@@ -131,6 +135,7 @@ impl SpaceInstance {
             settings: Default::default(),
             last_change: None,
             changes: OnceLock::new(),
+            releases: OnceLock::new(),
             call: None,
             signer: None,
             fenced: false,
@@ -172,6 +177,26 @@ impl SpaceInstance {
     /// Tells the directory to retain a tombstone before serving requests.
     pub fn deleted(&self) -> bool {
         self.metadata.deleted
+    }
+
+    /// Adds label classes that the host needs to read an installed plan. It
+    /// writes nothing if the store holds them all.
+    pub fn reserve_classes(
+        &mut self,
+        labels: &[commonfabric_core_kernel::Label],
+    ) -> commonfabric_core_store::labels::Result<()> {
+        if self.fenced {
+            return Err(Error::CommitOutcomeIndeterminate.into());
+        }
+        let stored = commonfabric_core_store::labels::LabelStore::open(&self.store)?
+            .intern_labels(&mut self.store, labels);
+        self.fenced = matches!(
+            stored,
+            Err(commonfabric_core_store::labels::Error::Binding(
+                Error::CommitOutcomeIndeterminate
+            ))
+        );
+        stored.map(|_| ())
     }
 
     /// Lends the writer for row work that leaves membership, administration

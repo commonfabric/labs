@@ -9,7 +9,7 @@ use commonfabric_core_compiler::{
 };
 use commonfabric_core_exec::runtime::RunFault;
 use commonfabric_core_ir::identity::Id;
-use commonfabric_core_verify::InstalledPlan;
+use commonfabric_core_verify::{InstalledPlan, PlanRejection};
 
 struct Handler {
     root: String,
@@ -79,6 +79,22 @@ const run = handler<void, State>((_, s) => { BODY });"#;
         Self::new(&declaration.replace("POLICY", policy).replace("BODY", body))
     }
 
+    /// Installs the plan as another compiler could write it, with `claim` in
+    /// place of each statement about what a write depends on.
+    fn claimed(&self, claim: &LabelExpr) -> Result<InstalledPlan, PlanRejection> {
+        let mut plan = self.installed.verified().executable().clone();
+        for (target, label) in &mut plan.labels {
+            if matches!(
+                target,
+                LabelTarget::SinkValue { .. } | LabelTarget::SinkBranch { .. }
+            ) {
+                label.clone_from(claim);
+            }
+        }
+        let hash = executable_hash(&plan).unwrap();
+        InstalledPlan::from_executable(plan, hash)
+    }
+
     #[track_caller]
     fn check_mixed(&self, closed: Expected, zero: Expected, one: Expected) {
         assert_eq!(self.diagnostics[0].rule, "D18");
@@ -132,6 +148,7 @@ const run = handler<void, State>((_, s) => { BODY });"#;
                 }
                 ("reply", _) => (Value::Text("old".into()), public.clone()),
                 ("visible" | "target", _) => (Value::Number(Number::new(0.)), public.clone()),
+                ("list", _) => (Value::Array(Default::default()), public.clone()),
                 _ => panic!("unexpected field {name} in {input:?}"),
             };
             fields.insert(field, Datum::new(value, label));
@@ -243,6 +260,262 @@ fn a_mixed_notice_preserves_live_admission_on_all_three_paths() {
     );
 }
 
+/// The number of the elements may be stored where the element may not
+/// (LABEL-117). The array as a whole has the label of every element.
+#[test]
+fn a_handler_stores_the_length_of_an_array_with_a_private_element() {
+    let declaration = r#"
+type State = { visible: number; list: number[] };
+const run = handler<{ n: number }, State>(({ n }, s) => { const own: number[] = []; BODY });"#;
+    for (body, stored) in [
+        ("own.push(n); s.visible = own.length;", true),
+        ("own.push(1, n); s.visible = own[0] ?? 0;", true),
+        ("own.push(1); s.list = own;", true),
+        ("if (n === 0) own.push(1); s.visible = own.length;", false),
+        ("own.push(1, n); s.visible = own[1] ?? 0;", false),
+        ("own.push(n); s.visible = Math.max(...own);", false),
+        ("own.push(n); s.list = own;", false),
+        (
+            "const held = { own }; own.push(n); s.list = held.own;",
+            false,
+        ),
+    ] {
+        eprintln!("{body}");
+        let handler = Handler::new(&declaration.replace("BODY", body));
+        handler.check(Observation::Event, false, PublicWrites(1));
+        let private = if stored {
+            PublicWrites(1)
+        } else {
+            WriteRefused
+        };
+        handler.check(Observation::Event, true, private);
+    }
+}
+
+/// Runs the only handler of a module in both interpreters, with the fields
+/// `event`. The handler makes an instance of the module's other pattern.
+fn creates(
+    source: &str,
+    event: Value,
+    labels: &mut LabelDictionary,
+) -> (commonfabric_core_exec::runtime::Run, oracle::Run) {
+    let compiled = compile_pattern(source);
+    let [child] = compiled.links.as_slice() else {
+        panic!("expected one other pattern")
+    };
+    let child = InstalledPlan::install(&child.plan_bytes, PlanHash(child.plan_hash)).unwrap();
+    let hash = PlanHash(compiled.plan_hash);
+    let installed =
+        InstalledPlan::install_with_imports(&compiled.plan_bytes, hash, &[&child]).unwrap();
+    let verified = installed.verified();
+    let plan = verified.executable();
+    let (&handler, definition) = plan.handlers.iter().next().unwrap();
+    let mut world = World::default();
+    commonfabric_core_exec::cfc::resolve(
+        plan,
+        &Default::default(),
+        &Default::default(),
+        labels,
+        &mut world,
+    )
+    .unwrap();
+    // The host sets this ceiling.
+    let &site = plan.sub_plans.keys().next().unwrap();
+    let (ceiling, integrity) = (labels.public(), None);
+    let policy = WritePolicy {
+        ceiling: ceiling.clone(),
+        integrity: None,
+    };
+    world
+        .destinations
+        .insert(Destination::Instance(site), policy);
+    let mut reference = oracle_world(&world);
+    reference.destinations.insert(
+        oracle::Destination::Instance(site),
+        oracle::WritePolicy { ceiling, integrity },
+    );
+    let viewer = session(labels, "alice", 0);
+    let identity = SpaceIdentity::new(&[2; 32]);
+    let (bindings, authority) = Default::default();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+    let mut args = vec![Datum::new(event, labels.public())];
+    for id in definition.state.values() {
+        args.push(evaluator.input(*id, labels).unwrap());
+    }
+
+    let environment = Environment {
+        delegate: None,
+        origin: Default::default(),
+        world: &reference,
+        clearance: viewer.clearance(),
+        reader: None,
+        library: &BTreeMap::new(),
+        identity: &identity,
+        ingress: 1,
+    };
+    let inputs = args.iter().map(oracle_value).collect();
+    let expected =
+        oracle::interpret_handler(plan, handler, inputs, &environment, labels, 65_536).unwrap();
+    let run = evaluator
+        .trace_handler(handler, args, 1, labels, 65_536)
+        .unwrap();
+    assert_eq!(run.fuel_used, expected.fuel_used);
+    (run, expected)
+}
+
+fn private_label(labels: &mut LabelDictionary) -> commonfabric_core_kernel::TimedLabel {
+    labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+/// An array can change after it went into the record that is the argument. The
+/// new instance gets what it holds then, and with it the label (LABEL-117).
+#[test]
+fn a_new_instance_has_the_labels_of_what_its_arguments_hold_by_then() {
+    for (body, public) in [
+        ("const info = { grid }; grid.push([text]);", false),
+        ("const info = { grid }; grid.unshift([text]);", false),
+        ("const info = { grid }; grid.splice(0, 1, [text]);", false),
+        ("const info = { grid }; grid.fill([text]);", false),
+        ("const info = { grid }; grid[0] = [text];", false),
+        ("const info = { grid }; info.grid.push([text]);", false),
+        ("const info = { grid }; row.push(text);", false),
+        (
+            "const info = { grid }; const all = { row }; all.row.push(text);",
+            false,
+        ),
+        (
+            r#"const all = new Map<string, string[][]>([["a", grid]]);
+               const kept = all.get("a"); const info = { grid };
+               if (kept) kept.push([text]);"#,
+            false,
+        ),
+        (
+            "const info = Object.assign({ grid }, { grid: [[text]] });",
+            false,
+        ),
+        ("grid.push([text]); const info = { grid };", false),
+        (
+            "const info = { grid: grid.slice() }; grid.push([text]);",
+            true,
+        ),
+        (
+            "grid.push([text]); const info = { grid }; grid.pop();",
+            true,
+        ),
+    ] {
+        let source = r#"
+import { type Default, handler, type InstanceRef, pattern, type PatternState, UI }
+  from "@commonfabric/pattern-language";
+type Info = { grid: string[][] };
+export const Card = pattern((s: PatternState<{ info: Info }>) => ({
+  count: s.info.grid.length,
+  [UI]: <p>{s.info.grid.length}</p>,
+}));
+type CardRef = InstanceRef<{ count: number }>;
+type State = { made: Default<number, 0> };
+const add = handler<{ text: string }, State>(({ text }, _s) => {
+  const row: string[] = [];
+  const grid: string[][] = [row];
+  BODY
+  const card: CardRef = Card({ info });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), made: s.made }));
+"#;
+        let mut labels = LabelDictionary::new();
+        let text = Datum::new(Value::Text("secret".into()), private_label(&mut labels));
+        let event = Value::Record([(0, text)].into());
+        let (run, expected) = creates(&source.replace("BODY", body), event, &mut labels);
+
+        if !public {
+            let fault = run.result.unwrap_err().fault;
+            assert!(matches!(fault, RunFault::WriteRefused(_)), "{body}");
+            let fault = expected.result.unwrap_err().fault;
+            let refused = matches!(fault, oracle::RunFault::WriteRefused(_));
+            assert!(refused, "{body}");
+            continue;
+        }
+        run.result.expect(body);
+        expected.result.expect(body);
+
+        // The host takes a creation only if these labels are public.
+        let [staged] = run.changes.as_slice() else {
+            panic!("expected one change: {body}")
+        };
+        let commonfabric_core_exec::runtime::Change::CreateInstance { target, instance } =
+            &staged.change
+        else {
+            panic!("expected a creation: {body}")
+        };
+        let whole = target.joined_label(&mut labels).unwrap();
+        for label in [&staged.label, &whole, &instance.label] {
+            assert!(labels.is_public(label), "{body}");
+        }
+        let [staged] = expected.changes.as_slice() else {
+            panic!("expected one change: {body}")
+        };
+        let oracle::Change::CreateInstance { target, instance } = &staged.change else {
+            panic!("expected a creation: {body}")
+        };
+        for label in [&staged.label, &target.label, &instance.label] {
+            assert!(labels.is_public(label), "{body}");
+        }
+    }
+}
+
+/// The argument fits by itself, and the instance that holds it has one level
+/// more.
+#[test]
+fn a_new_instance_counts_toward_the_depth_of_its_arguments() {
+    // `a31` has 32 levels, and one more if `list` has a text.
+    let nested = (1..32).fold("const a0 = list;".to_string(), |all, i| {
+        format!("{all} const a{i} = [a{}];", i - 1)
+    });
+    let source = format!(
+        r#"
+import {{ type Default, handler, type InstanceRef, pattern, type PatternState, UI }}
+  from "@commonfabric/pattern-language";
+export const Card = pattern((s: PatternState<{{ info: string{} }}>) => ({{
+  count: s.info.length,
+  [UI]: <p>{{s.info.length}}</p>,
+}}));
+type CardRef = InstanceRef<{{ count: number }}>;
+type State = {{ made: Default<number, 0> }};
+const add = handler<{{ list: string[] }}, State>(({{ list }}, _s) => {{
+  {nested}
+  const card: CardRef = Card({{ info: a31 }});
+}});
+export default pattern((s: PatternState<State>) => ({{ add: add(s), made: s.made }}));
+"#,
+        "[]".repeat(32)
+    );
+    for fits in [true, false] {
+        let mut labels = LabelDictionary::new();
+        let text = Datum::new(Value::Text("t".into()), labels.public());
+        let secret = private_label(&mut labels);
+        let texts = if fits { vec![] } else { vec![text] };
+        let list = Datum::new(Value::Array(texts), secret.clone());
+        let event = Value::Record([(0, list)].into());
+        let (run, expected) = creates(&source, event, &mut labels);
+        let (found, expected) = (run.result.unwrap_err(), expected.result.unwrap_err());
+        if fits {
+            // The list is private, and that alone keeps it out.
+            assert!(matches!(found.fault, RunFault::WriteRefused(_)));
+            let refused = matches!(expected.fault, oracle::RunFault::WriteRefused(_));
+            assert!(refused);
+        } else {
+            assert_eq!(found.fault, RunFault::ResourceLimit);
+            assert_eq!(expected.fault, oracle::RunFault::ResourceLimit);
+            assert_eq!(found.label, secret);
+            assert_eq!(expected.label, secret);
+        }
+    }
+}
+
 #[test]
 fn a_linked_child_checks_the_write_at_its_own_instruction_site() {
     let mut compiled = compile_pattern(
@@ -325,5 +598,282 @@ const run = handler<{ id: number }, State>(({ id }, s) => { BODY });"#;
         }
         handler.check(Observation::Event, false, PublicWrites(2));
         handler.check(Observation::Event, true, WriteRefused);
+    }
+}
+
+/// Checks that `body` writes once if it never reads the secret, and that the
+/// write is refused once it reads a private one. `skips` says that a secret of
+/// one leaves out the write.
+#[track_caller]
+fn check_jump(body: &str, skips: bool) {
+    check_jump_of(Handler::guarded(body), body, skips);
+}
+
+#[track_caller]
+fn check_jump_of(handler: Handler, body: &str, skips: bool) {
+    let [write] = handler.flows.as_slice() else {
+        panic!("{body}: {:?}", handler.flows);
+    };
+    assert_eq!(write.decision, Decision::DecidedAtRunTime, "{body}");
+    assert!(
+        write.branch.iter().any(|read| read.read == "secret"),
+        "{body}: {:?}",
+        write.branch
+    );
+    handler.check(CLOSED, true, PublicWrites(1));
+    handler.check(OPEN_ZERO, false, PublicWrites(1));
+    handler.check(OPEN_ZERO, true, WriteRefused);
+    let expected = if skips { ReturnAfterRead } else { WriteRefused };
+    handler.check(OPEN_ONE, true, expected);
+}
+
+#[test]
+fn a_write_later_in_the_pass_depends_on_a_jump() {
+    for (jump, skips) in [("return", true), ("break", true), ("continue", true)] {
+        let guard = format!("if (s.gate) {{ if (s.secret > 0) {jump}; }}");
+        for body in [
+            format!("for (const x of [1]) {{ {guard} s.visible = 1; }}"),
+            format!("for (let i = 0; i < 1; i++) {{ {guard} s.visible = 1; }}"),
+            format!("let i = 0; while (i < 1) {{ i++; {guard} s.visible = 1; }}"),
+            format!("let i = 0; do {{ i++; {guard} s.visible = 1; }} while (i < 1);"),
+        ] {
+            check_jump(&body, skips);
+        }
+    }
+}
+
+#[test]
+fn a_write_at_the_start_of_the_next_pass_depends_on_a_jump() {
+    for (jump, skips) in [("return", true), ("break", true), ("continue", false)] {
+        let guard = format!("if (s.gate) {{ if (s.secret > 0) {jump}; }}");
+        for body in [
+            format!(
+                "let n = 0; for (const x of [1, 2]) {{ if (n > 0) s.visible = 1; n = 1; {guard} }}"
+            ),
+            format!("for (let i = 0; i < 2; i++) {{ if (i > 0) s.visible = 1; {guard} }}"),
+            format!("let i = 0; while (i < 2) {{ if (i > 0) s.visible = 1; i++; {guard} }}"),
+            format!("let i = 0; do {{ if (i > 0) s.visible = 1; i++; {guard} }} while (i < 2);"),
+        ] {
+            check_jump(&body, skips);
+        }
+    }
+}
+
+#[test]
+fn a_write_after_the_loop_depends_on_a_jump() {
+    for (jump, skips) in [("return", true), ("break", false), ("continue", false)] {
+        let guard = format!("if (s.gate) {{ if (s.secret > 0) {jump}; }}");
+        for body in [
+            format!("for (const x of [1, 2]) {{ {guard} }} s.visible = 1;"),
+            format!("for (let i = 0; i < 2; i++) {{ {guard} }} s.visible = 1;"),
+            format!("let i = 0; while (i < 2) {{ i++; {guard} }} s.visible = 1;"),
+            format!("let i = 0; do {{ i++; {guard} }} while (i < 2); s.visible = 1;"),
+            // The jump of the inner loop also reaches the rest of the outer one.
+            format!(
+                "for (const x of [1]) {{ for (const y of [1, 2]) {{ {guard} }} s.visible = 1; }}"
+            ),
+        ] {
+            check_jump(&body, skips);
+        }
+    }
+}
+
+#[test]
+fn a_write_after_a_loop_that_may_run_no_pass_depends_on_its_passes() {
+    for (jump, skips) in [("return", true), ("break", false), ("continue", false)] {
+        let guard = format!("if (s.secret > 0) {jump};");
+        for body in [
+            format!("let i = 0; while (s.gate && i < 2) {{ i++; {guard} }} s.visible = 1;"),
+            format!("for (let i = 0; s.gate && i < 2; i++) {{ {guard} }} s.visible = 1;"),
+            format!(
+                "const xs = s.gate ? [1, 2] : []; for (const x of xs) {{ {guard} }} s.visible = 1;"
+            ),
+        ] {
+            check_jump(&body, skips);
+            let one = if skips { ReturnAfterRead } else { WriteRefused };
+            Handler::guarded_by("Confidential", &body).check_mixed(
+                PublicWrites(1),
+                WriteRefused,
+                one,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_write_depends_on_the_test_and_on_the_update_of_a_loop() {
+    for (body, skips) in [
+        (
+            "let i = 0; while (s.gate && s.secret > i) i++; s.visible = 1;",
+            false,
+        ),
+        (
+            "let i = 0; do i++; while (s.gate && s.secret > i); s.visible = 1;",
+            false,
+        ),
+        (
+            "for (let i = 0; s.gate && s.secret > i; i++) {} s.visible = 1;",
+            false,
+        ),
+        (
+            "for (let i = 0; i < 2; i += s.gate ? 1 + s.secret : 1) {} s.visible = 1;",
+            false,
+        ),
+        // The second pass runs only if the test allows it.
+        (
+            "let i = 0; do { if (i > 0) s.visible = 1; i++; } while (i < 2 && (!s.gate || s.secret < 1));",
+            true,
+        ),
+        (
+            "for (let i = 0; i < 2; i += s.gate ? 1 + s.secret : 1) { if (i > 0) s.visible = 1; }",
+            true,
+        ),
+    ] {
+        check_jump(body, skips);
+    }
+}
+
+/// Not every pass reads the secret before the write, so only admission can
+/// refuse it.
+#[test]
+fn a_write_in_every_pass_depends_on_the_reads_of_all_passes() {
+    for (body, closed, one) in [
+        (
+            "for (let i = 0; i < 2; i++) { s.visible = 1; if (s.secret > 0) break; }",
+            WriteRefused,
+            WriteRefused,
+        ),
+        (
+            "let n = 0; for (let i = 0; i < 2; i++) { s.visible = 1; if (s.gate) n = s.secret; }",
+            PublicWrites(2),
+            WriteRefused,
+        ),
+        (
+            "let i = 0; while (i < 2) { i++; const n = s.gate ? s.secret : 0; s.visible = n; }",
+            PublicWrites(2),
+            WriteRefused,
+        ),
+        (
+            "for (const x of [1, 2]) { if (s.gate) { if (s.secret > 0) continue; } s.visible = x; }",
+            PublicWrites(2),
+            ReturnAfterRead,
+        ),
+        (
+            "let last = 0; for (const x of [1, 2]) { s.visible = last; if (s.gate) last = s.secret; }",
+            PublicWrites(2),
+            WriteRefused,
+        ),
+    ] {
+        let mut handler = Handler::guarded_by("Confidential", body);
+        handler.check_mixed(closed, WriteRefused, one);
+        // The engine refuses the same runs without the word of the compiler.
+        let public = LabelExpr::Join { terms: vec![] };
+        let refused = handler.claimed(&public).err();
+        assert_eq!(refused, Some(PlanRejection::UnderivableFlow), "{body}");
+        handler.installed = handler.claimed(&LabelExpr::Dynamic).unwrap();
+        handler.check_mixed(closed, WriteRefused, one);
+    }
+}
+
+#[test]
+fn a_value_depends_on_the_passes_that_did_not_leave_the_loop() {
+    // The function returns the same number for every secret, but only because
+    // each pass compares the secret again.
+    let source = "
+type State = { secret: MaxConfidentiality<number, Team>; visible: number; gate: boolean };
+function count(s: State): number {
+  let n = 0;
+  for (;;) {
+    if (n > 1) return 1;
+    n++;
+    if (s.gate && s.secret > 5) break;
+  }
+  return 1;
+}
+const run = handler<void, State>((_, s) => { s.visible = count(s); });";
+    let handler = Handler::new(source);
+    assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
+    handler.check(CLOSED, true, PublicWrites(1));
+    handler.check(OPEN_ZERO, false, PublicWrites(1));
+    handler.check(OPEN_ZERO, true, WriteRefused);
+}
+
+#[test]
+fn a_write_in_a_case_depends_on_the_value_of_the_switch() {
+    let value = "(s.gate ? s.secret : 0)";
+    for body in [
+        format!("switch {value} {{ case 1: break; default: s.visible = 1; }}"),
+        format!("switch {value} {{ case 1: case 2: break; case 0: s.visible = 1; }}"),
+        format!("switch (1) {{ case {value}: break; default: s.visible = 1; }}"),
+        format!("switch (one) {{ default: case 2: s.visible = 1; break; case {value}: break; }}"),
+        format!("switch (one) {{ case 2: case {value}: break; default: s.visible = 1; }}"),
+    ] {
+        check_jump(&format!("const one: number = 1; {body}"), true);
+    }
+}
+
+#[test]
+fn a_write_does_not_depend_on_a_case_after_the_one_that_matched() {
+    let handler = |switch: &str| {
+        Handler::new(&format!(
+            "
+type State = {{ secret: MaxConfidentiality<number, Team>; visible: number; gate: boolean }};
+const run = handler<void, State>((_, s) => {{ const one: number = 1; {switch} }});"
+        ))
+    };
+    for switch in [
+        "switch (one) { case 1: case s.secret: s.visible = 1; }",
+        "switch (one) { case 1: s.visible = 1; break; case s.secret: }",
+    ] {
+        let handler = handler(switch);
+        assert_ne!(handler.flows[0].decision, Decision::Refused, "{switch}");
+        for allowed in [true, false] {
+            handler.check(OPEN_ZERO, allowed, PublicWrites(1));
+        }
+    }
+    // The first case does not match, so the second one is read.
+    let handler = handler("switch (one) { case 2: case s.secret: break; default: s.visible = 1; }");
+    assert_eq!(handler.flows[0].decision, Decision::DecidedAtRunTime);
+    handler.check(OPEN_ZERO, true, WriteRefused);
+}
+
+#[test]
+fn a_write_after_a_switch_depends_on_how_its_cases_end() {
+    let switches = |one: &str| {
+        [
+            format!("switch (s.gate ? 'open' : 'shut') {{ case 'open': {one} default: }}"),
+            format!(
+                "const door = doorOf(s.gate); switch (door.kind) {{ case 'open': {one} case 'shut': break; }}"
+            ),
+        ]
+    };
+    let handler = |body: &str, result: &str| {
+        Handler::new(&format!(
+            "
+type State = {{ secret: MaxConfidentiality<number, Team>; visible: number; gate: boolean }};
+type Door = {{ kind: 'open' }} | {{ kind: 'shut' }};
+function doorOf(gate: boolean): Door {{ if (gate) return {{ kind: 'open' }}; return {{ kind: 'shut' }}; }}
+{result}
+const run = handler<void, State>((_, s) => {{ {body} }});"
+        ))
+    };
+    for (one, skips) in [
+        ("if (s.secret > 0) return; break;", true),
+        ("if (s.secret > 0) break; break;", false),
+        ("if (s.secret > 0) { return; } else { break; }", true),
+    ] {
+        for body in switches(one) {
+            let body = format!("{body} s.visible = 1;");
+            check_jump_of(handler(&body, ""), &body, skips);
+        }
+    }
+    for body in switches("if (s.secret > 0) continue; break;") {
+        let body = format!("for (const x of [1]) {{ {body} s.visible = 1; }}");
+        check_jump_of(handler(&body, ""), &body, true);
+    }
+    // The function returns the same number for every secret.
+    for body in switches("if (s.secret > 0) return 1; break;") {
+        let pick = format!("function pick(s: State): number {{ {body} return 1; }}");
+        check_jump_of(handler("s.visible = pick(s);", &pick), &body, false);
     }
 }

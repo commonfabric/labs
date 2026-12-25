@@ -120,7 +120,9 @@ CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry) WHERE expiry IS NOT NULL;
   viewer's read seeks once per class the viewer may read and never reads an
   index entry of a class that is withheld from it. The partial index on
   `expiry` is the one index with no label class. Only the engine's expiry
-  sweep reads it (VIEW-38), and no viewer's read does.
+  sweep reads it (VIEW-38), and no viewer's read does. A table has the
+  indexes that the installed plan declares. An instance that runs an earlier
+  plan reads without the ones that its table lacks (LIFE-15).
 - **STORE-73.** An index's visibility class is the class of everything that
   decides whether a row may appear at a key of that index: the row's
   existence label, the label of each field in the key, and, for a key that
@@ -163,7 +165,8 @@ struct Packed<'a> {
 - **STORE-81.** SQL `NULL` in a field column and a cleared presence bit
   in a packed record mean absence. A present `null` uses a non-NULL
   encoding with a distinct value tag and a set presence bit in a packed
-  record. Apply this rule at every nesting depth. Key columns preserve
+  record. A value of type `T | null` is stored as a union whose first case
+  is `null`. Apply this rule at every nesting depth. Key columns preserve
   the distinction even for a missing field (CORE-91). A reader uses
   the row's layout version when interpreting presence. An upgrade
   preserves missing fields as absent and never reinterprets their
@@ -306,7 +309,11 @@ runs.
 - **STORE-17.** An event carries the time its client created it. The server
   refuses an event created longer ago than the retry window, so an outcome
   that retention has removed is never the reason an old action runs twice.
-  The client's time is used for this refusal and for nothing else.
+  The client's time is used for this refusal, for the end of the window in
+  which the event's record is kept, for the bound of
+  [CALL-6](20-invocation-and-outcomes.md) on a time ahead of the server's
+  clock, and for the age of an act on a space
+  ([SPACE-25](21-spaces-and-membership.md)), and for nothing else.
 - **STORE-18.** Admission makes at most one read of the store per event: a
   seek in the retry index for an event that carries a retry key not seen
   since the space woke. It is counted.
@@ -363,6 +370,14 @@ bounded (CORE-111), so the time one batch can take is bounded.
   removals, minted identifiers and their ordinals, increments of an
   allocator row, outbox entries, and rule firings. A refused or faulted
   event contributes none of them. It writes its outcome and nothing else.
+  An event with a row that its table cannot hold is refused with
+  `unavailable`. Such a row lacks a required field, or has a value of another
+  type, a field that the table does not have, or not one visibility class for
+  each index. An input whose value comes from a wish or from another instance
+  has a label and no value in the row, which does not lack that field. If a
+  later save gives the field no such source, the row keeps the label until a
+  handler writes a value. If the save gives the required field a default, that
+  is its value.
 - **STORE-24.** A batch is an optimization. Its rows, labels, refusals,
   outcomes, and the firings of rules that fire for each occurrence are those
   of the same events committed one at a time in the same order. A rule that
@@ -420,7 +435,7 @@ keeps.
 | --- | --- |
 | Header | Batch number, the space's generation, the position each partition reached, the coarse time of the batch |
 | Remote basis | For a batch admitted behind a freshness fence: each remote space, its generation, and the position its authority confirmed (XSPACE-34) |
-| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, where a large value is named by its hash (STORE-85), for a session-submitted event its `signer_id` (STORE-86) with the event or batch-seal signature and any gesture evidence and reconstructed labeled action render slice submitted with it (CLIENT-65, CLIENT-72; absent for an event no session sent, LABEL-99), the time it was admitted, the seed for randomness, and the outcome |
+| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, where a large value is named by its hash (STORE-85), or no arguments for a call from another space, whose log has them (XSPACE-67), for a session-submitted event its `signer_id` (STORE-86) with the event or batch-seal signature and any gesture evidence and reconstructed labeled action render slice submitted with it (CLIENT-65, CLIENT-72; absent for an event no session sent, LABEL-99), the time it was admitted, the seed for randomness, and the outcome |
 | Prior values | For each row the batch changed: relation, identifier, the header as it was before the batch, and each changed field as it was, or a mark that the row did not exist. When the sender charged for a key changes, the record names the sender before and after the batch, if any. A large value is named by its hash (STORE-76). |
 | Plane records | Policy changes, grants, revocations, and consumed claims made in the batch |
 
@@ -432,9 +447,14 @@ keeps.
   rehearsal branch, reviewed-render reconstruction (CLIENT-72), and recovery
   read prior values from here.
 - **STORE-32.** Running the logged events again from a retained position,
-  with their recorded times and seeds, reproduces the rows and labels of the
+  with their recorded times and seeds, on a core with the data versions they
+  ran with (CORE-113), reproduces the rows and labels of the
   head. Only inputs are logged: a value that can be recomputed from earlier
-  records is not in a record.
+  records is not in a record. The log does not record data versions, and a
+  core with later ones may compute other rows from the same events. So
+  nothing that restores stored state depends on replay: undo, a rehearsal
+  branch, and recovery read `Prior values` (STORE-31). A tool that compares a
+  replay with the stored rows does so with the build that ran the events.
 - **STORE-71.** Each event's entry names the hash of the plan it ran under,
   so a replay runs each event under the plan it had, across a plan upgrade
   ([Lifecycle and migration](13-lifecycle-and-migration.md), LIFE-13).
@@ -699,6 +719,34 @@ A _position_ is a point in a space's order of commits.
   a stated size and when the space parks. Automatic checkpointing is off, so
   no commit pays for a checkpoint. The log's size has a stated bound, and a
   test holds it across 100,000 commits.
+- **STORE-92.** All spaces of a server share a disk, and a disk serves a
+  limited number of requests a second. A large write goes to it in portions,
+  so that a commit waits for one portion and not for the whole write. This
+  holds for two writes:
+  - Copying the log into the database file. A portion is at most 32 places in
+    the file and at most 1 MiB. At most one such portion of the whole server
+    is being written at a time.
+  - The log of a commit that is larger than 1 MiB. A portion is 1 MiB.
+
+  Before each portion the writer waits for the commits of up to 1 MiB, in any
+  space, that wait for their sync at that moment. It does not wait for later
+  ones, and for 50 milliseconds at most. Otherwise a space with many small
+  commits could keep its log from being copied until the log is full, and its
+  commits would then wait for the whole copy. A portion that the disk refuses
+  fails the copy or the commit. Writing in portions makes nothing durable and
+  replaces no sync. It needs `sync_file_range()`. On systems other than Linux
+  the disk gets a large write all at once.
+- **STORE-93.** The system reports a page that the disk did not take only once,
+  and possibly to a later copy of the log than the one that wrote the page. After
+  such an error the next copy starts at the beginning of the log again, and reads
+  take every page that the log has from the log. An open connection can still
+  have the page's old content in memory, so the store refuses its first write or
+  copy after the error reached it, and all later ones. The server then closes the
+  space and opens it again ([SERVER-64](11-server-host.md)), without the pages
+  and rows that it had in memory. Until then a read can find the old content, and
+  a commit that started before the store knew of the error can keep it. Other
+  errors of a copy, such as a full disk, lose nothing and refuse nothing: the log
+  keeps its pages, and commits go on until it is full (STORE-52).
 - **STORE-53.** Every connection sets a busy timeout. A read transaction
   lasts for one request, so no reader holds the log back indefinitely.
 - **STORE-54.** The binding counts rows read, rows written, pages read,
@@ -708,8 +756,10 @@ A _position_ is a point in a space's order of commits.
 
 ### Parking and waking
 
-A space parks when it has no session, no maintained view, and no rule due
-within a grace period.
+A space parks when it has no session, no maintained view, no upgrade under
+a follow in progress
+([FOLLOW-17](25-releases-and-following.md#learning-of-a-release)), and no
+rule due within a grace period.
 
 1. The sequencer finishes its batch, so the durable position equals the
    sequenced position.
@@ -843,14 +893,24 @@ Every table that only grows has a rule that shortens it.
   (never by batch count alone, and never past any batch $B > B_{\text{render}}$
   needed under STORE-31 by an open session's still-valid `render_seq`
   delivery within `render_validity_ms`, CLIENT-68, so another principal's
-  private writes cannot shorten a confirmed render's lifetime) and removes,
+  private writes cannot shorten a confirmed render's lifetime, and never past
+  the oldest batch that sent a request which has not expired and whose answer
+  is not applied, since the answer runs in the plan that this batch records)
+  and removes,
   in bounded transactions off the commit path, the `batch_log` records,
   `change_index` entries, and `events` rows older than the history window,
   the `blobs` rows nothing holds any longer, and any `signers` rows
   referenced by no retained `batch_log` record and no active session (never
   reusing a trimmed `signer_id`). The database uses incremental vacuuming,
   and a trim returns the pages it freed, so the file shrinks when its
-  content does.
+  content does. The expiry of a request bounds how long it holds the floor,
+  also in a space that no connector serves. An answer whose batch is gone does
+  not run and settles alone. A row that waits for it takes the error of an
+  expired request, so its view can ask again.
+  The history window is 30 days unless the deployment states another. A
+  removed row, an earlier value of a field and the rows of a removed instance
+  leave the space's file when the window has passed. An open branch keeps the
+  history that it began from, and the owner's list of branches says so.
 - **STORE-65.** Both the retry window and the reviewed-render validity
   window `render_validity_ms` ([CLIENT-68](09-client-and-rendering.md)) are
   no longer than the history window, so an outcome is kept for as long as
@@ -874,6 +934,8 @@ Every table that only grows has a rule that shortens it.
 | The space-partition rows and the user-partition rows of one event commit in separate transactions, and the user-partition changes never reach the views | STORE-26, VIEW-21 | T-STORE-3 | C-107 |
 | A commit called durable syncs without flushing the drive's cache, and two stores are compared with different sync calls | STORE-50, STORE-51, TGT-10 | T-STORE-7 | C-108, A-014, A-067 |
 | The write-ahead log is never checkpointed and grows to hundreds of megabytes, and no busy timeout is set | STORE-52, STORE-53 | T-STORE-8 | C-109 |
+| One space imports, the disk gets a thousand page writes at once, and a commit in another space waits behind them | STORE-92 | T-STORE-32 | |
+| The disk loses a page of the database file, a later copy hears of it, and the log is discarded because the copy after that one succeeds | STORE-93 | T-STORE-33 | |
 | One row write touches five tables and stores the row's bytes several times, in a history table, in each index, and in a postings table | STORE-7, STORE-26, STORE-33 | T-STORE-2 | C-110, A-026 |
 | History, postings, and log tables grow without bound | STORE-64 to STORE-68 | T-STORE-15 | C-111 |
 | A table called a log holds counts and cannot rebuild what it logged | STORE-31, STORE-32 | T-STORE-14 | C-112 |
@@ -940,8 +1002,9 @@ after the database is closed and reopened.
   window is refused.
 - **T-STORE-6. A fault leaves nothing.** A handler mints identifiers,
   increments an allocator row, enqueues an outbox entry, and then faults, or
-  runs out of fuel, or is refused by the commit check. The next event sees
-  the allocator and the ordinals as they were.
+  runs out of fuel, or is refused by the commit check, or writes a row that
+  its table cannot hold. The next event sees the allocator and the ordinals
+  as they were.
 - **T-STORE-7. Sync.** On the reference machine, the sync the binding makes
   reaches stable media. On macOS the pragmas of STORE-50 are set on every
   connection.
@@ -950,7 +1013,10 @@ after the database is closed and reopened.
   takes (STORE-53) open on other connections throughout.
 - **T-STORE-9. Window reads.** A window of 50 through an index reads a
   number of rows and pages proportional to 50 at 100, 1,000, and 10,000
-  rows, and decodes no row it does not return.
+  rows, and decodes no row it does not return. The page after any row reads
+  in proportion to its size too and sorts nothing: ascending and
+  descending, with one key and two, where rows share a value across the end
+  of a page, and where no row, some rows, or every row lacks the key.
 - **T-STORE-10. Snapshots.** Readers on other threads read while the
   sequencer commits. Each reader's result equals the state at the position
   it names. No reader observes a position that is not durable. The
@@ -1083,6 +1149,23 @@ after the database is closed and reopened.
   stays at 0 syncs and unchanged writer epoch while $B$ promotes to writer
   mode once to commit its updated `interface_relation` and
   `upstream_watermarks` rows, which survive a close and reopen.
+- **T-STORE-32. Portions.** A commit with a log above 1 MiB, and a copy of
+  the log into more than 32 places, fail if the disk refuses a portion, and
+  the earlier state stays. Without the fault both succeed, and the database
+  file alone then holds the rows. Counters show that each sync of a small
+  commit is announced, that one of a large commit is not, and that a copy into
+  100 places takes three portions. A portion waits for a commit that waits for
+  its sync, for no later one, and not longer than 50 milliseconds. The
+  portions of several copies do not overlap, and each looks for commits after
+  the one before it has ended.
+- **T-STORE-33. A lost page.** A copy that a reader's snapshot ends early
+  loses its pages, and the store reads them. The next copy hears of it, once by a
+  sync and, on Linux, once by a portion that the disk refuses. The store then
+  refuses a commit and a copy. While a connection keeps the index of the log
+  open, the store closes and opens again. A read finds every row, and a commit
+  succeeds. After one more copy the database file alone holds all rows. A copy in
+  the background that ends with an error of the disk refuses the next write, and
+  one that finds the disk full does not.
 
 ## Interfaces to other modules
 
@@ -1122,10 +1205,19 @@ after the database is closed and reopened.
   sequencer starts another while the sync is in flight is decided by the
   sustained-load figures, and it makes STORE-28 discard more than one
   batch.
-- **The retention windows.** The history window and the retry window have
-  no chosen values. Undo and owner recovery in
-  [Lifecycle and migration](13-lifecycle-and-migration.md) depend on the
-  first.
+- **The retry window** has no chosen value.
+- **A lifetime that a pattern declares.** The history window is one time for
+  a whole space. A value whose label has an expiry stops being readable at
+  that time (LABEL-64), but STORE-64 keeps its earlier copies until the
+  window has passed. How an author declares a lifetime, and whether the
+  history of such a value goes with it, is not designed.
+- **Verifying a store after a deletion.** The store keeps no hash chain
+  (STORE-2), so a deletion breaks none today. The signatures in the batch
+  log do go with their records, and what was signed before the history floor
+  can then no longer be checked. A scheme that makes the store verifiable has
+  to say what remains of a deleted value, so that the rest can still be
+  checked and nobody can recover or guess the value from what remains. A
+  plain digest of a short value can be guessed.
 - **When a relation is loaded.** STORE-38 loads on a pass or a join. A
   relation that receives many keyed lookups and is never scanned stays in
   SQLite. Whether a count of lookups should also load it is decided by the

@@ -1,6 +1,9 @@
 //! A lookup in a handler reads only the rows it returns, however its key is
 //! written (LANG-126).
-use super::*;
+use super::{
+    row_labels::{PUBLIC, Tasks},
+    *,
+};
 use commonfabric_core_exec::{Reference, runtime::Run};
 use commonfabric_core_ir::identity::Id;
 
@@ -10,6 +13,8 @@ interface Person { name: string; status: "open" }
 interface Task {
   name: string; number: number; status: "open" | "done";
   owner: Person; by: Principal; parent?: Task; due?: number;
+  closed?: string | null; note?: string | null; size?: number | null;
+  level: "low" | "high" | null; back: Person | null;
 }
 interface State { tasks: Task[]; people: Person[]; wanted: string }
 const OPEN = "open";
@@ -83,7 +88,20 @@ impl Lookup {
                     }),
                 ),
             ];
+            let null = |yes: bool, value: Value| {
+                let (tag, value) = if yes { (0, Value::Null) } else { (1, value) };
+                let payload = Datum::new(value, lookup.labels.public());
+                Value::Union { tag, payload }
+            };
+            let other = id != FOUND;
+            fields.push(("level", null(other, Value::Enum(0))));
+            fields.push(("back", null(other, lookup.reference("people", id / 2))));
             if id > 1 {
+                // The task to find has `null` in one field and `-0` in another.
+                let size = if other { id.into() } else { -0.0 };
+                fields.push(("closed", null(!other, text("c", id))));
+                fields.push(("note", null(other, text("t", id))));
+                fields.push(("size", null(false, Value::Number(Number::new(size)))));
                 fields.push(("parent", lookup.reference("tasks", id / 2)));
                 fields.push(("due", number));
             }
@@ -195,11 +213,12 @@ impl Lookup {
         let issuer = oracle_value(&Datum::new(issuer, self.labels.public()));
         world.context.insert(ContextValue::Principal, issuer);
         let environment = Environment {
+            delegate: None,
             origin: Default::default(),
             world: &world,
             clearance: alice.clearance(),
             reader: None,
-            library: &BTreeMap::new(),
+            library: &oracle_library(),
             identity: &identity,
             ingress: 1,
         };
@@ -382,6 +401,85 @@ fn spellings() -> Vec<(&'static str, &'static str, &'static str)> {
             "({ key }, s) => s.tasks.filter((t) => t.parent === key).length",
             "task",
         ),
+        (
+            name,
+            "(_, s) => s.tasks.filter((t) => t.closed === null).length",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => s.tasks.filter((t) => t.closed === null && t.name === key).length",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => s.tasks.filter((t) => t.note === key).length",
+            "name",
+        ),
+        (
+            "string | null",
+            "({ key }, s) => s.tasks.filter((t) => t.closed === key).length",
+            "null",
+        ),
+        (
+            "Task",
+            "({ key }, s) => s.tasks.filter((t) => t.level === key.level).length",
+            "task",
+        ),
+        (
+            name,
+            "(_, s) => s.tasks.filter((t) => t.size === 0).length",
+            "name",
+        ),
+        (
+            name,
+            "(_, s) => s.tasks.filter((t) => t.level === \"high\").length",
+            "name",
+        ),
+        (
+            "Person",
+            "({ key }, s) => s.tasks.filter((t) => t.back === key).length",
+            "person",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                for (const id of [key]) {
+                    if (!s.tasks.some((t) => t.name === id)) continue;
+                    n++;
+                }
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                for (let i = 0; i < 1; i += s.tasks.filter((t) => t.name === key).length) n++;
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                while (n < 1) n += s.tasks.filter((t) => t.name === key).length;
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                do { if (s.tasks.some((t) => t.name === key)) n++; } while (n < 1);
+                return n;
+            }",
+            "name",
+        ),
     ]
 }
 
@@ -392,6 +490,10 @@ fn key(lookup: &Lookup, kind: &str) -> Value {
         "record" => Value::Record([(0, Datum::new(name, lookup.labels.public()))].into()),
         "task" => lookup.reference("tasks", FOUND),
         "person" => lookup.reference("people", FOUND / 2),
+        "null" => Value::Union {
+            tag: 0,
+            payload: Datum::new(Value::Null, lookup.labels.public()),
+        },
         _ => panic!("{kind}"),
     }
 }
@@ -428,6 +530,67 @@ fn a_lookup_reads_only_the_rows_it_returns() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+fn a_lookup_by_nan_finds_no_row() {
+    for field in ["number", "due", "size"] {
+        let handler = format!("({{ key }}, s) => s.tasks.filter((t) => t.{field} === key).length");
+        let mut lookup = Lookup::new("number", &handler, 8);
+        let nan = || Value::Number(Number::new(f64::NAN));
+        let payload = Datum::new(nan(), lookup.labels.public());
+        let size = Value::Union { tag: 1, payload };
+        lookup.insert(
+            "tasks",
+            8,
+            [("number", nan()), ("due", nan()), ("size", size)],
+        );
+        let expected = lookup.expected(nan()).result.unwrap();
+        let expected = matches!(&*expected.value, oracle::Value::Number(n) if n.bits() == 0);
+        let found = lookup.run(nan()).result.unwrap();
+        let found = matches!(&*found.value, Value::Number(n) if n.bits() == 0);
+        assert!(expected && found, "{field}: {expected} {found}");
+    }
+}
+
+/// No row passes the filter for a group of `NaN`, so reading its first row stops
+/// as `throw` does. A group query takes the first of the rows with `NaN`
+/// (LANG-153).
+#[test]
+fn a_group_of_nan_has_a_first_row_only_in_a_group_query() {
+    let first = |rows: &str, field: &str| {
+        format!(
+            "[...new Set({rows}.map((t) => t.{field}))].map((n) => {rows}
+                .filter((t) => t.{field} === n).toSorted((a, b) => b.{field} - a.{field})[0])"
+        )
+    };
+    let nan = || Value::Number(Number::new(f64::NAN));
+
+    let handler = format!("({{ key }}, s) => {}.length", first("s.tasks", "number"));
+    let mut lookup = Lookup::new("number", &handler, 8);
+    assert!(lookup.expected(nan()).result.is_ok());
+    assert!(lookup.run(nan()).result.is_ok());
+    lookup.insert("tasks", 8, [("number", nan())]);
+    let expected = lookup.expected(nan()).result.unwrap_err();
+    assert_eq!(expected.fault, oracle::RunFault::Range);
+    let found = lookup.run(nan()).result.unwrap_err();
+    assert_eq!(found.fault, RunFault::Range);
+
+    let list = format!(
+        "{{ list: {}.map((t) => ({{ text: t.text }})) }}",
+        first("s.tasks", "rank")
+    );
+    let mut tasks = Tasks::new(&list);
+    tasks.insert(1, PUBLIC, "a", None);
+    tasks.insert(2, PUBLIC, "b", None);
+    let row = tasks.world.rows.values_mut().last().unwrap();
+    let rank = row
+        .fields
+        .values_mut()
+        .find(|field| matches!(&*field.value, Value::Number(_)))
+        .unwrap();
+    rank.value = nan().into();
+    assert_eq!(tasks.list().unwrap().rows.len(), 2);
 }
 
 #[test]
@@ -522,6 +685,111 @@ fn a_lookup_has_the_label_of_the_value_it_looks_up() {
             field.label = secret.clone();
         }
         assert_eq!(lookup.run(key).result.unwrap().label, secret, "{test}");
+    }
+}
+
+/// Which rows match is as private as what was pushed into the list that they
+/// are compared with. The number of its elements stays public (LABEL-117).
+#[test]
+fn a_comparison_with_a_list_has_the_labels_of_its_elements() {
+    for (body, private) in [
+        (
+            "return s.tasks.filter((t) => own.includes(t.name)).length;",
+            true,
+        ),
+        (
+            "return s.tasks.filter((t) => own.some((name) => name === t.name)).length;",
+            true,
+        ),
+        (
+            "return s.tasks.find((t) => own.includes(t.name)) === undefined ? 0 : 1;",
+            true,
+        ),
+        (
+            "const first = own[0] ?? ''; return s.tasks.filter((t) => t.name === first).length;",
+            true,
+        ),
+        (
+            "return s.tasks.filter((t) => t.number < own.length).length;",
+            false,
+        ),
+    ] {
+        let handler =
+            format!("({{ key }}, s) => {{ const own: string[] = []; own.push(key.name); {body} }}");
+        let mut lookup = Lookup::new("{ name: string }", &handler, 8);
+        let label = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        };
+        let secret = lookup.labels.intern(label).unwrap();
+        let name = Datum::new(text("t", FOUND), secret.clone());
+        let sent = Value::Record([(0, name)].into());
+        let run = lookup.run(sent.clone());
+        let result = run.result.unwrap();
+        let label = if private {
+            secret
+        } else {
+            lookup.labels.public()
+        };
+        assert_eq!(*result.value, Value::Number(Number::new(1.)), "{body}");
+        assert_eq!(result.label, label, "{body}");
+        let expected = lookup.expected(sent).result;
+        let expected = expected.unwrap_or_else(|e| panic!("{body}: {e:?}"));
+        assert_eq!(oracle_value(&result), expected, "{body}");
+    }
+}
+
+/// A value that is too deep fails with the label of what is nested in it. The
+/// depth of a private list still counts after `pop` has taken it away.
+#[test]
+fn a_private_list_decides_whether_a_value_is_too_deep() {
+    let nested = |inner: &str, levels: u32| {
+        let first = format!("const a0 = {inner};");
+        (1..=levels).fold(first, |all, i| format!("{all} const a{i} = [a{}];", i - 1))
+    };
+    // `key.list` is 32 levels deep, and a text in it is one level too deep.
+    let bodies = [
+        format!(
+            "{} const own = [a31]; own.push(a31); return own.length;",
+            nested("key.list", 31)
+        ),
+        format!(
+            "const none: string[] = []; const own = [none, key.list]; own.pop();
+            {} const all = [a30]; all.push(a30); return all.length;",
+            nested("own", 30)
+        ),
+    ];
+    for body in bodies {
+        let handler = format!("({{ key }}, s) => {{ {body} }}");
+        let mut lookup = Lookup::new("{ list: string[] }", &handler, 0);
+        let label = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        };
+        let secret = lookup.labels.intern(label).unwrap();
+        for (texts, fits) in [(vec![], true), (vec![text("t", 0)], false)] {
+            let list = texts.into_iter();
+            let list = list.map(|text| Datum::new(text, secret.clone())).collect();
+            let list = Datum::new(Value::Array(list), secret.clone());
+            let sent = Value::Record([(0, list)].into());
+            let run = lookup.run(sent.clone());
+            let expected = lookup.expected(sent);
+            assert_eq!(run.fuel_used, expected.fuel_used, "{body}");
+            let (run, expected) = (run.result, expected.result);
+            if fits {
+                let count = run.unwrap();
+                assert_eq!(*count.value, Value::Number(Number::new(2.)), "{body}");
+                assert_eq!(count.label, lookup.labels.public(), "{body}");
+                assert_eq!(oracle_value(&count), expected.unwrap(), "{body}");
+            } else {
+                let refused = run.unwrap_err();
+                assert_eq!(refused.fault, RunFault::ResourceLimit, "{body}");
+                assert_eq!(refused.label, secret, "{body}");
+                let expected = expected.unwrap_err();
+                assert_eq!(expected.fault, oracle::RunFault::ResourceLimit, "{body}");
+                assert_eq!(expected.label, secret, "{body}");
+            }
+        }
     }
 }
 

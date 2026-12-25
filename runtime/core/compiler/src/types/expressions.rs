@@ -1,14 +1,116 @@
 //! Contextual expression types and path-sensitive facts about narrowed reads.
 use super::*;
+/// A page can show another kind of value for each side of `??` and `||`, but not
+/// for the sides of a condition before them.
+const WHOLE_CONDITION: &str = "Put the whole condition before `?`, as in \
+                               `{open && card ? card : <p>No card</p>}`";
+
+/// `(a ?? b) ?? c` gives what `a ?? (b ?? c)` gives.
+const REST: &str = "Put what stands after the first `??` or `||` in parentheses, as in \
+                    `{card ?? (other ?? <p>No card</p>)}`";
+
+const LIST_FIRST: &str = "A list is there also when it has no rows, so a page never shows what \
+                          stands after `||` or `??`. Ask for the length, as in \
+                          `{rows.length > 0 ? rows.map((row) => <li>{row.name}</li>) : \
+                          <p>None</p>}`";
+
+const KEEPS_NULL: &str = "`??` replaces a value that is absent and keeps `null`, for which a page \
+                          shows nothing. Write `||` to replace both, or ask for `null`, as in \
+                          `{card === null ? <p>No card</p> : card}`";
+
+/// What a test found at the end of an optional chain.
+enum Found {
+    /// Exactly `null`.
+    Null,
+    /// A value, which can be `null`.
+    Present,
+    /// A value other than `null`.
+    Value,
+}
+
+impl Found {
+    /// What `===` finds if the other side has the type `ty`, which excludes
+    /// absence.
+    fn equal_to(ty: &Ty) -> Self {
+        match ty {
+            T::Null => Self::Null,
+            ty if ty.admits_null() => Self::Present,
+            _ => Self::Value,
+        }
+    }
+}
+
 impl<'a> Checker<'a, '_> {
     pub(super) fn checked(&mut self, e: &'a Expression<'a>, want: &Ty) -> Result<Ty> {
         let t = self.expr(e, Some(want))?;
         self.require(&t, want, e.span())?;
         Ok(t)
     }
-    fn path(&self, e: &Expression) -> Option<Path> {
+
+    /// The names and constant numbers through which `e` reads a variable.
+    pub(super) fn path(&self, e: &Expression) -> Option<Path> {
+        if let Some(m) = e.as_member_expression() {
+            let name = match (m.static_property_info(), m) {
+                (Some((_, name)), _) => name.to_owned(),
+                (None, MemberExpression::ComputedMemberExpression(m)) => {
+                    self.constant_index(&m.expression)?
+                }
+                _ => return None,
+            };
+            let (root, mut fields) = self.path(m.object())?;
+            fields.push(name);
+            return Some((root, fields));
+        }
         crate::resolve::path(e, |id| self.symbol(id))
     }
+
+    /// The number that `e` writes, or that a constant with its name has.
+    fn constant_index(&self, e: &Expression) -> Option<String> {
+        match e.get_inner_expression() {
+            Expression::NumericLiteral(number) => Some(number.value.to_string()),
+            Expression::Identifier(id) => match self.values.get(&self.symbol(id)?)? {
+                T::Numeric(number) => Some(number.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The path of a value whose type a test can narrow. An element of an array
+    /// has none, and neither has what it holds, because another name of the
+    /// array can change it.
+    fn narrowable(&mut self, e: &'a Expression<'a>) -> Result<Option<Path>> {
+        let mut part = e;
+        while let Some(m) = part.as_member_expression() {
+            if m.static_property_info().is_none()
+                && !matches!(
+                    self.expr(m.object(), None)?.present(),
+                    T::Match(_) | T::Tuple(_)
+                )
+            {
+                return Ok(None);
+            }
+            part = m.object();
+        }
+        Ok(self.path(e))
+    }
+
+    /// The path of what an optional chain reads, without its `?.`.
+    fn chain_path(&self, m: &MemberExpression, object: &Ty) -> Option<Path> {
+        let name = if let Some((_, name)) = m.static_property_info() {
+            name.to_owned()
+        } else if let MemberExpression::ComputedMemberExpression(m) = m
+            && matches!(object.present(), T::Match(_) | T::Tuple(_))
+        {
+            self.constant_index(&m.expression)?
+        } else {
+            return None;
+        };
+        let (root, mut fields) = self.path(m.object())?;
+        fields.push(name);
+        Some((root, fields))
+    }
+
     pub(super) fn write(&mut self, span: Span) {
         self.change(Effect::STATE, span);
     }
@@ -31,10 +133,10 @@ impl<'a> Checker<'a, '_> {
     /// the call can change every field. A function that changes a variable of
     /// an enclosing function can change every captured one.
     pub(super) fn called(&mut self, effect: Effect, span: Span) {
-        if effect == Effect::PURE {
+        self.change(effect, span);
+        if !effect.has(Effect::LOCAL) && !effect.has(Effect::STATE) {
             return;
         }
-        self.change(effect, span);
         self.forget_fields(span);
         if effect.has(Effect::LOCAL) {
             self.changes.insert((self.file.clone(), span.start), true);
@@ -49,7 +151,7 @@ impl<'a> Checker<'a, '_> {
             .entry((self.file.clone(), span.start))
             .or_default();
         let mut facts = std::mem::take(&mut self.flow.facts);
-        facts.retain(|path, _| path.1.is_empty() || self.in_event(path));
+        facts.retain(|path, _| path.1.is_empty() || self.fixed(path));
         self.flow.facts = facts;
     }
 
@@ -76,6 +178,12 @@ impl<'a> Checker<'a, '_> {
         changes.map(|(_, call)| *call).max()
     }
 
+    /// Whether the code in `span` changes a field or assigns a variable.
+    pub(super) fn changes_any(&self, span: Span) -> bool {
+        let mut assigned = self.source().assigned.range(span.start..span.end);
+        assigned.next().is_some() || self.changes_in(span).is_some()
+    }
+
     /// Ends the narrowing of what the code in `span` changes.
     pub(super) fn forget_changed(&mut self, span: Span) {
         self.forget_assigned(span);
@@ -88,9 +196,10 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    /// Whether the field belongs to the event itself and not to a row that the
-    /// event refers to. Nothing can change an event.
-    pub(super) fn in_event(&self, (root, fields): &Path) -> bool {
+    /// Whether nothing can change the field. It belongs to a match of a regular
+    /// expression, or to the event itself and not to a row that the event refers
+    /// to.
+    pub(super) fn fixed(&self, (root, fields): &Path) -> bool {
         fn owned(ty: &Ty, fields: &[String]) -> bool {
             let Some((name, rest)) = fields.split_first() else {
                 return true;
@@ -99,29 +208,29 @@ impl<'a> Checker<'a, '_> {
                 T::Optional(ty) | T::Nullable(ty) => owned(ty, fields),
                 T::Union(cases) => cases.iter().all(|case| owned(case, fields)),
                 T::Record(members) => members.get(name).is_none_or(|field| owned(&field.ty, rest)),
+                T::Match(_) => true,
                 _ => false,
             }
         }
-        self.events.contains(root)
-            && self.sources[root.0.as_str()].stable.contains(&root.1)
-            && self
-                .facts
-                .bindings
-                .get(root)
-                .is_some_and(|ty| owned(ty, fields))
+        self.sources[root.0.as_str()].stable.contains(&root.1)
+            && self.values.get(root).is_some_and(|ty| {
+                (self.events.contains(root) || matches!(ty.present(), T::Match(_)))
+                    && owned(ty, fields)
+            })
     }
 
     /// Checks a loop. Each round starts with what holds before the loop and at
     /// the end of every round. So the loop is checked again without what the
     /// end of a round does not keep, until it keeps everything. `rest` is what
     /// follows the body and each `continue`. The loop ends only at a `break`,
-    /// and `round` and `rest` add the other ways out as breaks.
+    /// and `round` and `rest` add the other exits as breaks. Reports whether
+    /// there is no exit.
     pub(super) fn repeat(
         &mut self,
         span: Span,
         mut round: impl FnMut(&mut Self) -> Result<bool>,
         mut rest: impl FnMut(&mut Self) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let place = (self.file.clone(), span.start);
         let around = (self.breaks.take(), self.continues.take());
         let comparisons = self.comparisons.len();
@@ -175,9 +284,10 @@ impl<'a> Checker<'a, '_> {
         if self.loops == 0 && !self.comparisons.is_empty() {
             return Err(self.comparisons.remove(0));
         }
+        let ends = self.breaks.is_none();
         self.flow.facts = self.breaks.take().unwrap_or(start);
         (self.breaks, self.continues) = around;
-        Ok(())
+        Ok(ends)
     }
 
     /// Explains an error at an expression that uses what the loop changes.
@@ -271,8 +381,23 @@ impl<'a> Checker<'a, '_> {
         Ok(ty)
     }
 
+    /// Narrows `e` after a test for equality with a value of the type `v`.
     pub(super) fn refine(&mut self, e: &'a Expression<'a>, v: &Ty, equal: bool) -> Result<()> {
-        let Some(path) = self.path(e) else {
+        self.narrowing(|c| c.refine_value(e, v, equal))
+    }
+
+    /// Runs `narrow`, which reads parts of a test again with what the test
+    /// found. The test itself ran before that, so the types that are recorded
+    /// for its parts stay.
+    fn narrowing<T>(&mut self, narrow: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let outer = std::mem::replace(&mut self.narrows, true);
+        let result = narrow(self);
+        self.narrows = outer;
+        result
+    }
+
+    fn refine_value(&mut self, e: &'a Expression<'a>, v: &Ty, equal: bool) -> Result<()> {
+        let Some(path) = self.narrowable(e)? else {
             return Ok(());
         };
         let ty = self.expr(e, None)?;
@@ -309,38 +434,61 @@ impl<'a> Checker<'a, '_> {
             }
             _ => return Ok(()),
         };
-        if let Some(m) = e.as_member_expression()
-            && let Some((key, mut fields)) = self.path(e)
-            && let Some(n) = fields.pop()
-            && let T::Union(xs) = self.expr(m.object(), None)?
-        {
-            let keep: Vec<_> = xs
-                .iter()
-                .filter(|x| {
-                    x.fields()
-                        .and_then(|f| f.get(&n))
-                        .is_some_and(|f| match &f.ty {
-                            T::Union(tags) => {
-                                if equal {
-                                    tags.contains(v)
-                                } else {
-                                    tags.iter().any(|tag| tag != v)
-                                }
-                            }
-                            t => (t == v) == equal,
-                        })
-                })
-                .cloned()
-                .collect();
-            if !keep.is_empty() {
-                let t = self.union(keep, e.span())?;
-                self.flow.facts.insert((key, fields), t);
-            }
+        if let Some(m) = e.as_member_expression() {
+            self.refine_tag(m, v, equal)?;
         }
         self.flow.facts.insert(path, narrowed);
         Ok(())
     }
+
+    /// Keeps the records of a tagged union whose field `m` can have the tested
+    /// value `v`, or another one if the test found them different. A union that
+    /// can be absent or `null` stays so.
+    fn refine_tag(&mut self, m: &'a MemberExpression<'a>, v: &Ty, equal: bool) -> Result<()> {
+        let (Some(path), Some((_, name))) =
+            (self.narrowable(m.object())?, m.static_property_info())
+        else {
+            return Ok(());
+        };
+        let known = self.expr(m.object(), None)?;
+        let T::Union(records) = known.present() else {
+            return Ok(());
+        };
+        let tag = |record: &Ty| {
+            record
+                .fields()
+                .and_then(|f| f.get(name))
+                .map(|f| f.ty.clone())
+        };
+        let keep: Vec<_> = records
+            .iter()
+            .filter(|record| match tag(record) {
+                Some(T::Union(tags)) if equal => tags.contains(v),
+                Some(T::Union(tags)) => tags.iter().any(|tag| tag != v),
+                Some(tag) => (tag == *v) == equal,
+                None => false,
+            })
+            .cloned()
+            .collect();
+        if !keep.is_empty() {
+            let mut kept = self.union(keep, m.span())?;
+            if known.admits_null() {
+                kept = T::Nullable(kept.into());
+            }
+            if matches!(known, T::Optional(_)) {
+                kept = kept.optional();
+            }
+            self.flow.facts.insert(path, kept);
+        }
+        Ok(())
+    }
+
+    /// Records what holds after the condition `e` was found true or false.
     pub(super) fn narrow(&mut self, e: &'a Expression<'a>, yes: bool) -> Result<()> {
+        self.narrowing(|c| c.narrow_condition(e, yes))
+    }
+
+    fn narrow_condition(&mut self, e: &'a Expression<'a>, yes: bool) -> Result<()> {
         match e {
             Expression::ParenthesizedExpression(p) => self.narrow(&p.expression, yes)?,
             Expression::UnaryExpression(u) if u.operator.as_str() == "!" => {
@@ -367,6 +515,34 @@ impl<'a> Checker<'a, '_> {
                     {
                         let v = self.expr(y, None)?;
                         self.refine(x, &v, yes == (b.operator.as_str() == "==="))?;
+                    } else if let Expression::ChainExpression(chain) = x
+                        && matches!(
+                            y,
+                            Expression::Identifier(_)
+                                | Expression::NullLiteral(_)
+                                | Expression::StringLiteral(_)
+                                | Expression::NumericLiteral(_)
+                                | Expression::BooleanLiteral(_)
+                        )
+                    {
+                        let v = self.expr(y, None)?;
+                        if yes == (b.operator.as_str() == "===") {
+                            if v.excludes_absence() {
+                                self.narrow_chain(chain, Found::equal_to(&v))?;
+                                if matches!(v, T::Literal(_))
+                                    && let Some(m) = chain.expression.as_member_expression()
+                                {
+                                    self.refine_tag(m, &v, true)?;
+                                }
+                            }
+                        } else if v == T::Undefined {
+                            self.narrow_chain(chain, Found::Present)?;
+                        } else if matches!(v, T::Literal(_))
+                            && let Some(m) = chain.expression.as_member_expression()
+                            && crate::frontend::chain_links(m).len() == 1
+                        {
+                            self.refine_tag(m, &v, false)?;
+                        }
                     }
                 }
             }
@@ -374,7 +550,7 @@ impl<'a> Checker<'a, '_> {
                 if let Expression::Identifier(id) = &call.callee
                     && let T::Author(n) = self.identifier(id)?
                     && let Some(arg) = call.arguments.first().and_then(Argument::as_expression)
-                    && let Some(k) = self.path(arg)
+                    && let Some(k) = self.narrowable(arg)?
                 {
                     let mut t = self.expr(arg, None)?;
                     // An earlier guard found this value ready or unavailable.
@@ -412,8 +588,13 @@ impl<'a> Checker<'a, '_> {
                     self.flow.facts.insert(k, narrowed);
                 }
             }
+            Expression::ChainExpression(chain) => {
+                if yes {
+                    self.narrow_chain(chain, Found::Value)?;
+                }
+            }
             _ => {
-                if yes && let Some(p) = self.path(e) {
+                if yes && let Some(p) = self.narrowable(e)? {
                     let ty = self.expr(e, None)?;
                     let ty =
                         self.found(e, &p, ty, |_, ty| Ok(matches!(ty, T::Undefined | T::Null)))?;
@@ -423,6 +604,40 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(())
     }
+
+    /// Narrows what an optional chain read, after a test that found a value:
+    /// the receivers of its `?.` and its last field.
+    fn narrow_chain(&mut self, chain: &'a ChainExpression<'a>, found: Found) -> Result<()> {
+        let (member, field) = match &chain.expression {
+            ChainElement::CallExpression(call) => (call.callee.as_member_expression(), false),
+            element => (element.as_member_expression(), true),
+        };
+        let Some(member) = member else {
+            return Ok(());
+        };
+        for link in crate::frontend::chain_links(member) {
+            if link.optional() && self.narrowable(link.object())?.is_some() {
+                self.narrow(link.object(), true)?;
+            }
+        }
+        if field && self.narrowable(member.object())?.is_some() {
+            let object = self.expr(member.object(), None)?;
+            let Some(path) = self.chain_path(member, &object) else {
+                return Ok(());
+            };
+            let ty = self.read_member(member, object, false)?;
+            let found = match found {
+                Found::Null => T::Null,
+                Found::Present => ty.without_absence(),
+                Found::Value => ty.present(),
+            };
+            if found != ty {
+                self.flow.facts.insert(path, found);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn member(&mut self, obj: Ty, name: &str, s: Span) -> Result<Ty> {
         self.step(|c| {
             if let Some(f) = obj.fields().and_then(|fs| fs.get(name)) {
@@ -481,13 +696,53 @@ impl<'a> Checker<'a, '_> {
                     }
                     return c.union(ts, s);
                 }
-                T::Optional(_) | T::Nullable(_) | T::Available(_) => {
-                    return Err(c.error(s, "narrow the receiver before reading this field"));
+                T::Match(groups) => return c.match_member(groups, name, s),
+                T::Nullable(_) => {
+                    return Err(c.error(
+                        s,
+                        &format!(
+                            "the value can be null here, so `{name}` cannot be read. Test the \
+                             value first, use `?.`, or give another value with `||`, since `??` \
+                             replaces `undefined` and keeps `null`"
+                        ),
+                    ));
+                }
+                T::Optional(_) | T::Available(_) => {
+                    let message = "narrow the receiver before reading this field";
+                    return Err(c.error(s, &format!("{message}. {ABSENT}")));
                 }
                 T::Tuple(_) | T::Bytes if name == "length" => return Ok(T::Number),
                 T::Blob if name == "type" => return Ok(T::String),
                 T::Blob if name == "size" => return Ok(T::Number),
                 T::Text if name=="version"=>return Ok(T::Number),
+                T::Builtin(owner) if owner == "Temporal" => {
+                    return Temporal::named(name)
+                        .map(T::Constructor)
+                        .ok_or_else(|| c.error(s, &temporal::missing(name)));
+                }
+                T::Constructor(kind) => {
+                    return match kind.member(&format!(".{name}")) {
+                        Some(_) if name != "new" => Ok(T::Method(obj.into(), name.into())),
+                        _ => Err(c.error(s, &kind.unknown(name))),
+                    };
+                }
+                T::Temporal(kind) => {
+                    let member = kind
+                        .member(name)
+                        .ok_or_else(|| c.error(s, &kind.unknown(name)))?;
+                    if member.parameters.is_some() {
+                        return Ok(T::Method(obj.into(), name.into()));
+                    }
+                    let result = member.result.clone();
+                    c.facts.dates.insert(
+                        (c.file.clone(), s.start, s.end),
+                        DateUse::property(obj, member),
+                    );
+                    return Ok(result);
+                }
+                T::Headers(_) if name == "get" => {
+                    return Ok(T::Method(obj.into(), name.into()));
+                }
                 T::Text if c.table.members["Text"].contains_key(name)=>"Text",
                 T::Writable(_) => "Writable",
                 T::Pattern(..) => "PatternRef",
@@ -531,17 +786,31 @@ impl<'a> Checker<'a, '_> {
                 .map_err(|_| self.bad(s, "expected a Unicode field name"))?;
             return self.member(obj, n, s);
         }
+        if let T::Match(groups) = &obj {
+            return self.match_text(groups, &key, s);
+        }
         self.require(&key, &T::Number, s)?;
+        if matches!(obj, T::Nullable(_) | T::Optional(_)) {
+            let name = match &key {
+                T::Numeric(n) => n,
+                _ => "[…]",
+            };
+            return self.member(obj, name, s);
+        }
+        if matches!(obj, T::String | T::Text | T::Literal(_)) {
+            return Ok(T::String.optional());
+        }
         if let (T::Tuple(ts), T::Numeric(n)) = (&obj, &key)
             && let Ok(i) = n.parse::<usize>()
             && let Some(t) = ts.get(i)
         {
             return Ok(t.clone());
         }
-        if matches!(obj, T::Array(..) | T::String | T::Literal(_))
+        // JavaScript gives `undefined` for a position without an element.
+        if matches!(obj, T::Array(..))
             && let Some(t) = obj.item()
         {
-            return Ok(t);
+            return Ok(t.optional());
         }
         Err(self.error(s, "expected an array or a constant key"))
     }
@@ -550,12 +819,13 @@ impl<'a> Checker<'a, '_> {
         self.read_member(m, obj, write)
     }
 
-    fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
+    pub(super) fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
         let links = crate::frontend::chain_links(m);
         let mut obj = self.expr(links[0].object(), None)?;
         // Only the completed chain includes the short-circuit result.
         // An optional field on the continuing path needs its own guard.
         let mut optional = false;
+        let mut path = None;
         for link in links {
             if self.loops > 0 && link.optional() && matches!(obj, T::Undefined | T::Null) {
                 return Ok(T::Undefined);
@@ -564,7 +834,12 @@ impl<'a> Checker<'a, '_> {
                 optional = true;
                 obj = obj.present();
             }
+            path = self.chain_path(link, &obj);
             obj = self.step(|c| c.read_member(link, obj, false))?;
+        }
+        // A test narrowed the value that the chain reads.
+        if let Some(found) = path.and_then(|path| self.flow.facts.get(&path)) {
+            return Ok(found.clone());
         }
         Ok(if optional { obj.optional() } else { obj })
     }
@@ -597,7 +872,18 @@ impl<'a> Checker<'a, '_> {
                     return Err(self.error(x.span, "index is not writable"));
                 }
                 let key = self.expr(&x.expression, None)?;
-                self.index(obj, key, x.span)?
+                let element = match &obj {
+                    T::Array(item, _)
+                        if write
+                            || crate::frontend::first_segment(x)
+                            || self.first_rows.contains(&(self.file.clone(), x.span.start)) =>
+                    {
+                        Some((**item).clone())
+                    }
+                    _ => None,
+                };
+                let read = self.index(obj, key, x.span)?;
+                element.unwrap_or(read)
             }
             MemberExpression::PrivateFieldExpression(x) => {
                 return Err(self.bad(x.span, "private field"));
@@ -637,7 +923,10 @@ impl<'a> Checker<'a, '_> {
     /// Classifies an assignment. A name can hold a stored row, so a member
     /// is local only when the name always holds the literal record it was
     /// declared with.
-    fn assigned(&self, target: &SimpleAssignmentTarget) -> Effect {
+    fn assigned(&self, target: &SimpleAssignmentTarget<'a>) -> Effect {
+        if let Some(array) = self.written_array(target) {
+            return self.changed_array(array);
+        }
         let (id, member) = match target {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => (&**id, false),
             _ => match target
@@ -669,9 +958,35 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
+    /// The array of which `target`, which was checked before, is an element.
+    fn written_array<'t>(
+        &self,
+        target: &'t SimpleAssignmentTarget<'a>,
+    ) -> Option<&'t Expression<'a>> {
+        let SimpleAssignmentTarget::ComputedMemberExpression(m) = target else {
+            return None;
+        };
+        let object = m.object.get_inner_expression().span();
+        let place = (self.file.clone(), object.start, object.end);
+        matches!(self.facts.expressions.get(&place), Some(T::Array(..))).then_some(&m.object)
+    }
+
     /// Classifies a change to the elements of the mutable array `e`. State
     /// enters a function as a parameter, so a member of one can be stored.
     pub(super) fn changed_array(&self, e: &Expression) -> Effect {
+        match e.get_inner_expression() {
+            Expression::LogicalExpression(l) => {
+                return self
+                    .changed_array(&l.left)
+                    .and(self.changed_array(&l.right));
+            }
+            Expression::ConditionalExpression(c) => {
+                return self
+                    .changed_array(&c.consequent)
+                    .and(self.changed_array(&c.alternate));
+            }
+            _ => {}
+        }
         let mut root = e.get_inner_expression();
         let mut member = false;
         while let Some(m) = root.as_member_expression() {
@@ -681,7 +996,7 @@ impl<'a> Checker<'a, '_> {
         match root {
             Expression::Identifier(id) => match self.symbol(id) {
                 Some((_, symbol)) if self.source().module.contains(&symbol) => Effect::STATE,
-                Some((_, symbol)) if member && self.source().parameters.contains(&symbol) => {
+                Some((_, symbol)) if member && self.source().parameters.contains_key(&symbol) => {
                     Effect::STATE
                 }
                 Some(_) => Effect::LOCAL,
@@ -709,11 +1024,28 @@ impl<'a> Checker<'a, '_> {
             .ok_or_else(|| self.bad(t.span(), "write a field or binding"))?;
         self.read(m, true)
     }
+    /// The type of what `target` holds before a change by `+=` or `++`. An
+    /// array can have no element at the position.
+    fn element_or(&self, target: &SimpleAssignmentTarget<'a>, ty: &Ty) -> Ty {
+        match self.written_array(target) {
+            Some(_) => ty.clone().optional(),
+            None => ty.clone(),
+        }
+    }
     /// Ends the narrowing of what an assignment changes. A variable keeps it if
-    /// the assigned value has the narrowed type too.
-    fn assign(&mut self, target: &SimpleAssignmentTarget<'a>, value: &Ty) -> Result<()> {
+    /// the assigned value has the narrowed type too, and a value that is always
+    /// there narrows the variable. `&&=` can leave the old value.
+    fn assign(
+        &mut self,
+        target: &'a SimpleAssignmentTarget<'a>,
+        value: &Ty,
+        op: &str,
+    ) -> Result<()> {
         let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target else {
-            self.forget_fields(target.span());
+            // No test narrows an element of an array.
+            if self.written_array(target).is_none() {
+                self.forget_fields(target.span());
+            }
             return Ok(());
         };
         let Some(key) = self.symbol(id) else {
@@ -725,6 +1057,11 @@ impl<'a> Checker<'a, '_> {
             && self.assignable(value, &ty)?
         {
             self.flow.facts.insert((key, vec![]), ty);
+        } else if op != "&&=" && value.excludes_absence() {
+            let declared = self.identifier(id)?;
+            if let T::Optional(ty) = declared {
+                self.flow.facts.insert((key, vec![]), (*ty).clone());
+            }
         }
         Ok(())
     }
@@ -763,13 +1100,19 @@ impl<'a> Checker<'a, '_> {
                             fs.entry(name.clone()).or_insert_with(|| field.clone());
                         }
                     } else {
-                        for key in items.keys() {
-                            if declared.contains(key) {
+                        for (key, item) in items {
+                            let mut item = item.clone();
+                            // A field that the spread can leave out keeps its
+                            // earlier value.
+                            if let (T::Optional(value), Some(earlier)) = (&item.ty, fs.get(key)) {
+                                item.ty =
+                                    self.join(earlier.ty.clone(), (**value).clone(), sp.span)?;
+                            } else if declared.contains(key) {
                                 return Err(self
                                     .error(sp.span, &format!("spread overwrites field `{key}`")));
                             }
+                            fs.insert(key.clone(), item);
                         }
-                        fs.extend(items.clone());
                     }
                 }
                 ObjectPropertyKind::ObjectProperty(p) => {
@@ -806,7 +1149,9 @@ impl<'a> Checker<'a, '_> {
                             {
                                 Some(T::Principal.array())
                             }
-                            ("tools", Expression::ArrayExpression(a)) if a.elements.is_empty() => {
+                            ("tools" | "responseHeaders", Expression::ArrayExpression(a))
+                                if a.elements.is_empty() =>
+                            {
                                 Some(T::String.array())
                             }
                             _ => None,
@@ -904,7 +1249,51 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(false)
     }
+    /// Requires that two values can be equal. A loop checks its body several
+    /// times, so an error in one counts only once the loop is known.
+    pub(super) fn comparable(&mut self, l: &Ty, r: &Ty, op: &str, s: Span) -> Result<()> {
+        self.computable(l, r, op, s)?;
+        if [l, r].iter().any(|t| t.present() == T::Opaque)
+            && !matches!(
+                (l, r),
+                (T::Optional(_), T::Undefined) | (T::Undefined, T::Optional(_))
+            )
+        {
+            return Err(self.error(s, UNKNOWN));
+        }
+        // TypeScript accepts the test of a value that is always there.
+        if [l, r].contains(&&T::Undefined) || self.equality_overlap(l, r)? {
+            return Ok(());
+        }
+        let (a, b) = (l.upper_bound().wide(), r.upper_bound().wide());
+        let error = if a == b {
+            self.error(s, "compared literals have no overlap")
+        } else {
+            let operands = format!("{} and {}", a.plan(), b.plan());
+            self.error(s, &format!("invalid operands for {op}: {operands}"))
+        };
+        if self.loops == 0 {
+            return Err(error);
+        }
+        self.comparisons.push(error);
+        Ok(())
+    }
+    /// Refuses the operator between two dates, and for `time` before its call.
+    fn computable(&self, l: &Ty, r: &Ty, op: &str, s: Span) -> Result<()> {
+        if l.is_time() || r.is_time() {
+            return Err(self.error(s, TIME));
+        }
+        let (l, r) = (l.upper_bound().present(), r.upper_bound().present());
+        if let (T::Temporal(kind), T::Temporal(_)) = (&l, &r) {
+            return Err(self.error(s, &kind.operator(op)));
+        }
+        Ok(())
+    }
     fn binary(&mut self, op: &str, l: Ty, r: Ty, s: Span) -> Result<Ty> {
+        if matches!(op, "===" | "!==") {
+            self.comparable(&l, &r, op, s)?;
+            return Ok(T::Bool);
+        }
         let operand = |t: &Ty| {
             let t = t.upper_bound();
             if matches!(op, "+" | "<" | ">" | "<=" | ">=") && t.string_enum() {
@@ -913,25 +1302,17 @@ impl<'a> Checker<'a, '_> {
                 t.wide()
             }
         };
+        self.computable(&l, &r, op, s)?;
         let (a, b) = (operand(&l), operand(&r));
         let invalid = |c: &Self| {
             let operands = format!("{} and {}", a.plan(), b.plan());
-            c.error(s, &format!("invalid operands for {op}: {operands}"))
+            let mut message = format!("invalid operands for {op}: {operands}");
+            if [&l, &r].iter().any(|t| matches!(t, T::Optional(_))) {
+                message.push_str(&format!(". {ABSENT}"));
+            }
+            c.error(s, &message)
         };
         match op {
-            "===" | "!==" if self.equality_overlap(&l, &r)? => Ok(T::Bool),
-            "===" | "!==" => {
-                let error = if a == b {
-                    self.error(s, "compared literals have no overlap")
-                } else {
-                    invalid(self)
-                };
-                if self.loops == 0 {
-                    return Err(error);
-                }
-                self.comparisons.push(error);
-                Ok(T::Bool)
-            }
             "<" | ">" | "<=" | ">=" if a == b && matches!(a, T::String | T::Number | T::Int) => {
                 Ok(T::Bool)
             }
@@ -943,6 +1324,66 @@ impl<'a> Checker<'a, '_> {
             _ => Err(invalid(self)),
         }
     }
+    /// Records the type of an expression, with and without its parentheses.
+    fn record(&mut self, e: &Expression, ty: &Ty) {
+        let (outer, inner) = (e.span(), e.get_inner_expression().span());
+        self.record_at(inner, ty);
+        if outer != inner {
+            self.record_at(outer, ty);
+        }
+    }
+
+    pub(super) fn record_at(&mut self, span: Span, ty: &Ty) {
+        let place = (self.file.clone(), span.start, span.end);
+        if !self.narrows || !self.facts.expressions.contains_key(&place) {
+            self.facts.expressions.insert(place, ty.clone());
+        }
+    }
+
+    /// The type of an expression that was checked before.
+    pub(super) fn checked_type(&self, e: &Expression) -> Option<&Ty> {
+        let span = e.get_inner_expression().span();
+        let place = (self.file.clone(), span.start, span.end);
+        self.facts.expressions.get(&place)
+    }
+
+    /// Checks a condition. Only the truth of its operands counts, so they need
+    /// no type in common.
+    pub(super) fn condition(&mut self, e: &'a Expression<'a>) -> Result<Ty> {
+        let l = match e.get_inner_expression() {
+            Expression::LogicalExpression(l) if l.operator.as_str() != "??" => l,
+            _ => {
+                let ty = self.expr(e, None)?;
+                self.testable(e, &ty)?;
+                return Ok(ty);
+            }
+        };
+        self.step(|c| {
+            let reads = c.session_reads;
+            c.condition(&l.left)?;
+            let guard = c.session_guard;
+            c.session_guard |= reads != c.session_reads;
+            let saved = c.flow.facts.clone();
+            c.narrow(&l.left, l.operator.as_str() == "&&")?;
+            c.condition(&l.right)?;
+            c.session_guard = guard;
+            meet(&mut c.flow.facts, &saved);
+            Ok(())
+        })?;
+        self.record(e, &T::Bool);
+        let place = (self.file.clone(), l.span.start, l.span.end);
+        self.facts.conditions.insert(place);
+        Ok(T::Bool)
+    }
+
+    /// Refuses a value whose truth a condition cannot read.
+    fn testable(&self, e: &Expression, ty: &Ty) -> Result<()> {
+        match ty.present() {
+            T::Temporal(kind) => Err(self.error(e.span(), &kind.always_true())),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn expr(&mut self, e: &'a Expression<'a>, expected: Option<&Ty>) -> Result<Ty> {
         let ty = self.step(|c| c.expression(e, expected))?;
         let inner = e.get_inner_expression();
@@ -958,7 +1399,7 @@ impl<'a> Checker<'a, '_> {
                             self.facts
                                 .expressions
                                 .get(&(self.file.clone(), span.start, span.end)),
-                            Some(T::View)
+                            Some(ty) if ty.placed()
                         )
                         || self
                             .facts
@@ -966,6 +1407,9 @@ impl<'a> Checker<'a, '_> {
                             .contains_key(&(self.file.clone(), span.start))
                 };
                 renderable(&branch.consequent) && renderable(&branch.alternate)
+            }
+            Expression::LogicalExpression(l) if l.operator.as_str() != "&&" => {
+                ty == T::View || ty.nullable_view()
             }
             Expression::ConditionalExpression(_) | Expression::LogicalExpression(_) => {
                 ty == T::View
@@ -977,15 +1421,31 @@ impl<'a> Checker<'a, '_> {
                 .regions
                 .insert((self.file.clone(), span.start), 1);
         }
-        self.facts
-            .expressions
-            .insert((self.file.clone(), span.start, span.end), ty.clone());
+        self.record(e, &ty);
         Ok(ty)
     }
     fn expression(&mut self, e: &'a Expression<'a>, expected: Option<&Ty>) -> Result<Ty> {
         use Expression::*;
         let s = e.span();
         let c = self;
+        let child = c.place.take() == Some(s)
+            || !c.placed_results.is_empty()
+                && c.placed_results.contains(&(c.file.clone(), s.start, s.end));
+        let left_of = c.left_side.take().filter(|(left, _)| *left == s);
+        let left_of = left_of.map(|(_, operator)| operator);
+        // Each row shows what the callback of such a `map` returns.
+        if child
+            && let CallExpression(call) = e
+            && let Some(m) = call.callee.as_member_expression()
+            && m.static_property_name() == Some("map")
+            && let Some(ArrowFunctionExpression(row)) =
+                call.arguments.first().and_then(|a| a.as_expression())
+            && let Some(result) = crate::resolve::Body::arrow(row).returned()
+        {
+            let span = result.span();
+            c.placed_results
+                .insert((c.file.clone(), span.start, span.end));
+        }
         if let Identifier(id) = e
             && c.symbol(id)
                 .is_some_and(|key| c.session_bindings.contains(&key))
@@ -993,9 +1453,16 @@ impl<'a> Checker<'a, '_> {
             c.session_reads += 1;
         }
         if let Some(path) = c.path(e)
-            && let Some(t) = c.flow.facts.get(&path)
+            && let Some(t) = c.flow.facts.get(&path).cloned()
         {
-            return Ok(t.clone());
+            // The lowering needs the types of what the value is read from too.
+            if let Some(m) = e.as_member_expression() {
+                c.expr(m.object(), None)?;
+                if let MemberExpression::ComputedMemberExpression(m) = m {
+                    c.expr(&m.expression, None)?;
+                }
+            }
+            return Ok(t);
         }
         let t = match e {
             BooleanLiteral(x) => T::Boolean(x.value),
@@ -1008,22 +1475,36 @@ impl<'a> Checker<'a, '_> {
                     .map_err(|_| c.error(s, "expected a signed 64-bit integer"))?,
             ),
             NullLiteral(_) => T::Null,
-            RegExpLiteral(_) => T::Regex,
+            RegExpLiteral(r) => {
+                let flags = r.regex.flags.to_string();
+                let regex = matches::Regex::new(&r.regex.pattern.text, &flags);
+                T::Regex(regex.map_err(|why| c.error(s, why))?.into())
+            }
             Identifier(id) => c.identifier(id)?,
             TemplateLiteral(l) => {
                 for x in &l.expressions {
-                    if !c.expr(x, None)?.printable() {
-                        return Err(c.error(
-                            x.span(),
-                            "expected printable scalar. Use cf-principal to display a principal",
-                        ));
+                    let ty = c.expr(x, None)?;
+                    if !ty.printable() {
+                        let message = match ty.present() {
+                            T::Opaque => UNKNOWN,
+                            T::Temporal(kind) => &kind.text(),
+                            _ if ty.is_time() => TIME,
+                            _ => {
+                                "expected printable scalar. Use cf-principal to display a principal"
+                            }
+                        };
+                        return Err(c.error(x.span(), message));
                     }
                 }
                 T::String
             }
             ArrayExpression(a) => c.array(a, expected)?,
             ObjectExpression(o) => c.object(o, expected)?,
-            ParenthesizedExpression(p) => c.expr(&p.expression, expected)?,
+            ParenthesizedExpression(p) => {
+                c.place = child.then(|| p.expression.span());
+                c.left_side = left_of.map(|operator| (p.expression.span(), operator));
+                c.expr(&p.expression, expected)?
+            }
             StaticMemberExpression(_) | ComputedMemberExpression(_) | PrivateFieldExpression(_) => {
                 c.read(e.to_member_expression(), false)?
             }
@@ -1078,11 +1559,14 @@ impl<'a> Checker<'a, '_> {
             {
                 T::IntLiteral(i64::MIN)
             }
+            UnaryExpression(u) if u.operator.as_str() == "!" => {
+                c.condition(&u.argument)?;
+                T::Bool
+            }
             UnaryExpression(u) => {
                 let argument = c.expr(&u.argument, None)?;
                 let t = argument.upper_bound().wide();
                 match u.operator.as_str() {
-                    "!" => T::Bool,
                     "-" => match (u.argument.without_parentheses(), argument) {
                         (NumericLiteral(n), _) => T::Numeric((0.0 - n.value).to_string()),
                         (BigIntLiteral(_), T::IntLiteral(n)) => T::IntLiteral(-n),
@@ -1097,27 +1581,87 @@ impl<'a> Checker<'a, '_> {
             LogicalExpression(l) => {
                 let reads = c.session_reads;
                 let op = l.operator.as_str();
+                if child {
+                    c.left_side = Some((l.left.span(), op));
+                } else if left_of == Some("&&") {
+                    c.left_side = Some((l.left.span(), "&&"));
+                }
                 let a = c.expr(&l.left, None)?;
+                if op != "??" {
+                    c.testable(&l.left, &a)?
+                }
                 let guard = c.session_guard;
                 c.session_guard |= reads != c.session_reads;
                 let saved = c.flow.facts.clone();
                 if op != "??" {
                     c.narrow(&l.left, op == "&&")?
                 }
+                // An empty list has the type of the list that it stands for.
+                let empty = jsx::empty_list(&l.right);
+                let list = matches!(a.present(), T::Array(..)).then(|| a.present());
+                let expected = match (expected, &list) {
+                    (None, Some(list)) if empty && op != "&&" => Some(list),
+                    _ => expected,
+                };
+                if op != "&&" && a.present() == T::View {
+                    return Err(c.error(s, WHOLE_CONDITION));
+                }
+                c.place = child.then(|| l.right.span());
                 let b = c.expr(&l.right, expected)?;
                 c.session_guard = guard;
                 meet(&mut c.flow.facts, &saved);
+                // Only the truth of the left side is known, not its value.
+                let left = l.left.get_inner_expression().span();
+                let reduced = op == "&&"
+                    && c.facts
+                        .conditions
+                        .contains(&(c.file.clone(), left.start, left.end));
+                if let Some(operator) = left_of
+                    && (operator != "&&" || op != "??")
+                    && !(op == "&&" && a.present().always_true())
+                    && !matches!(b, T::Null | T::Undefined)
+                    && (reduced || c.differ(&a, &b)?)
+                {
+                    if operator != "&&" {
+                        let same = op == operator || (op, operator) == ("||", "??");
+                        return Err(c.error(s, if same { REST } else { WHOLE_CONDITION }));
+                    }
+                    // Only the truth of this side of a `&&` counts, so its own
+                    // sides need no common type.
+                    c.testable(&l.right, &b)?;
+                    c.facts
+                        .conditions
+                        .insert((c.file.clone(), l.span.start, l.span.end));
+                    return Ok(T::Bool);
+                }
+                if child && op != "&&" && a.placed_list() {
+                    return Err(c.error(s, LIST_FIRST));
+                }
+                if child
+                    && op == "??"
+                    && a.admits_null()
+                    && !matches!(b, T::Null | T::Undefined)
+                    && c.differ(&a, &b)?
+                {
+                    return Err(c.error(s, KEEPS_NULL));
+                }
                 if op == "??" {
                     match a {
                         T::Undefined => b,
-                        T::Optional(value) => c.join((*value).clone(), b, s)?,
+                        T::Optional(value) => {
+                            let sides = [(&l.left, (*value).clone()), (&l.right, b)];
+                            c.fallback(child, sides, s)?
+                        }
                         // The fallback is never used.
                         value => value,
                     }
                 } else if op == "&&" && (b == T::View || matches!(&b,T::Array(t,_) if **t==T::View))
                 {
                     T::View
-                } else if op == "&&" && matches!(a.present(), T::Row(..) | T::Ref(_)) {
+                } else if op == "&&" && child && (b.placed_list() || b.nullable_view()) {
+                    c.showable(&l.right, &b)?;
+                    T::View
+                } else if op == "&&" && a.present().always_true() {
                     let mut parts = vec![b];
                     if let T::Optional(_) = a {
                         parts.push(T::Undefined)
@@ -1134,24 +1678,34 @@ impl<'a> Checker<'a, '_> {
                     match a.present() {
                         // The left side is never truthy.
                         T::Undefined | T::Null => b,
-                        value => c.join(value, b, s)?,
+                        value => c.fallback(child, [(&l.left, value), (&l.right, b)], s)?,
                     }
                 } else {
-                    c.join(a.wide(), b.wide(), s)?
+                    let joined = c.join(a.wide(), b.wide(), s);
+                    if child && (joined.is_err() || reduced || c.differ(&a, &b)?) {
+                        // A page shows nothing for a condition that is not met.
+                        c.showable(&l.right, &b)?;
+                        T::View
+                    } else if joined.is_err() && b.shows_instance() {
+                        T::View
+                    } else {
+                        joined?
+                    }
                 }
             }
             ConditionalExpression(x) => {
                 let reads = c.session_reads;
-                c.expr(&x.test, None)?;
+                c.condition(&x.test)?;
                 let guard = c.session_guard;
                 c.session_guard |= reads != c.session_reads;
                 let saved = c.flow.facts.clone();
                 c.narrow(&x.test, true)?;
-                let empty = |e: &Expression| matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
+                let empty = jsx::empty_list;
                 let deferred = expected.is_none() && empty(&x.consequent);
                 let a = if deferred {
                     None
                 } else {
+                    c.place = child.then(|| x.consequent.span());
                     Some(c.expr(&x.consequent, expected)?)
                 };
                 let yes = std::mem::replace(&mut c.flow.facts, saved);
@@ -1160,6 +1714,7 @@ impl<'a> Checker<'a, '_> {
                     a.as_ref()
                         .filter(|t| empty(&x.alternate) && matches!(t, T::Array(..)))
                 });
+                c.place = child.then(|| x.alternate.span());
                 let b = c.expr(&x.alternate, context)?;
                 meet(&mut c.flow.facts, &yes);
                 let a = match a {
@@ -1176,16 +1731,7 @@ impl<'a> Checker<'a, '_> {
                 {
                     return Ok(a);
                 }
-                // Two records can differ in a field that the declared type
-                // allows both to have, such as one that can be `null`.
-                match (c.join(a.clone(), b.clone(), s), expected) {
-                    (Err(_), Some(declared))
-                        if c.assignable(&a, declared)? && c.assignable(&b, declared)? =>
-                    {
-                        declared.clone()
-                    }
-                    (joined, _) => joined?,
-                }
+                c.choice(child, [(&x.consequent, a), (&x.alternate, b)], expected, s)?
             }
             AssignmentExpression(a) => {
                 let left = a
@@ -1195,11 +1741,13 @@ impl<'a> Checker<'a, '_> {
                 let t = c.target(left)?;
                 let target = if t == T::Text { &T::String } else { &t };
                 let mut v = c.checked(&a.right, target)?;
-                if !matches!(a.operator.as_str(), "=" | "??=" | "||=" | "&&=") {
-                    v = c.binary(a.operator.as_str().trim_end_matches('='), t.clone(), v, s)?;
+                let op = a.operator.as_str();
+                if !matches!(op, "=" | "??=" | "||=" | "&&=") {
+                    let old = c.element_or(left, &t);
+                    v = c.binary(op.trim_end_matches('='), old, v, s)?;
                     c.require(&v, target, s)?;
                 }
-                c.assign(left, &v)?;
+                c.assign(left, &v, op)?;
                 if !c.local_accumulator(left) {
                     let effect = c.assigned(left);
                     c.change(effect, s);
@@ -1208,7 +1756,9 @@ impl<'a> Checker<'a, '_> {
             }
             UpdateExpression(u) => {
                 let t = c.target(&u.argument)?;
-                c.assign(&u.argument, &t)?;
+                c.assign(&u.argument, &t, u.operator.as_str())?;
+                let old = c.element_or(&u.argument, &t);
+                c.binary("+", old, t.clone(), s)?;
                 if !matches!(t, T::Number | T::Int) {
                     return Err(c.error(s, "expected a numeric target"));
                 }
@@ -1224,7 +1774,7 @@ impl<'a> Checker<'a, '_> {
                 if matches!(a.expression, CallExpression(_)) {
                     return Err(c.bad(s, "as const requires a literal"));
                 }
-                c.constant(&a.expression)?
+                c.constant(&a.expression, false)?
             }
             TSAsExpression(a) => c.assertion(&a.expression, &a.type_annotation)?,
             TSTypeAssertion(a) => c.assertion(&a.expression, &a.type_annotation)?,
@@ -1237,12 +1787,14 @@ impl<'a> Checker<'a, '_> {
                 c.children(&x.children)?;
                 T::View
             }
+            SequenceExpression(_) => {
+                return Err(c.bad(s, "a comma separates statements and not values"));
+            }
             MetaProperty(_)
             | Super(_)
             | AwaitExpression(_)
             | ClassExpression(_)
             | ImportExpression(_)
-            | SequenceExpression(_)
             | TaggedTemplateExpression(_)
             | ThisExpression(_)
             | YieldExpression(_)
@@ -1253,7 +1805,9 @@ impl<'a> Checker<'a, '_> {
         };
         Ok(t)
     }
-    fn constant(&mut self, e: &'a Expression<'a>) -> Result<Ty> {
+    /// The type of `e as const`. A value inside of an array or a record can be
+    /// any expression, as in TypeScript.
+    fn constant(&mut self, e: &'a Expression<'a>, inside: bool) -> Result<Ty> {
         self.step(|c| match e {
             Expression::ArrayExpression(a) => {
                 let mut types = vec![];
@@ -1262,6 +1816,7 @@ impl<'a> Checker<'a, '_> {
                         c.constant(
                             el.as_expression()
                                 .ok_or_else(|| c.bad(el.span(), "expected a literal"))?,
+                            true,
                         )?,
                     );
                 }
@@ -1273,7 +1828,7 @@ impl<'a> Checker<'a, '_> {
                     let ObjectPropertyKind::ObjectProperty(p) = prop else {
                         return Err(c.bad(o.span, "write literal fields"));
                     };
-                    let mut f = Field::new(c.constant(&p.value)?);
+                    let mut f = Field::new(c.constant(&p.value, true)?);
                     f.readonly = true;
                     let key = c.property_key(&p.key)?;
                     if fs.insert(key.clone(), f).is_some() {
@@ -1287,7 +1842,7 @@ impl<'a> Checker<'a, '_> {
             | Expression::BooleanLiteral(_)
             | Expression::BigIntLiteral(_) => c.expr(e, None),
             Expression::UnaryExpression(u) if negative_number_literal(u) => c.expr(e, None),
-            Expression::CallExpression(_) => c.expr(e, None),
+            _ if inside || matches!(e, Expression::CallExpression(_)) => c.expr(e, None),
             _ => Err(c.bad(e.span(), "as const requires a literal")),
         })
     }
@@ -1306,9 +1861,10 @@ impl Ty {
             T::Array(..) => "Array",
             T::Text | T::String | T::Literal(_) => "String",
             T::Number | T::Numeric(_) => "Number",
-            T::Regex => "RegExp",
+            T::Regex(_) => "RegExp",
             T::Set(_) => "Set",
             T::Map(..) => "Map",
+            T::Bytes => "Bytes",
             T::Builtin(n) if n == "Array" => "ArrayConstructor",
             T::Builtin(n) if n == "Number" => "NumberConstructor",
             T::Builtin(n) => n,

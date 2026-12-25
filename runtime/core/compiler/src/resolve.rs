@@ -168,6 +168,19 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// The value of the `return` that ends the body, also inside a block.
+    pub fn last_returned(self) -> Option<&'a Expression<'a>> {
+        let mut statements = &self.body.statements;
+        while let Some(Statement::BlockStatement(block)) = statements.last() {
+            statements = &block.body;
+        }
+        match statements.last()? {
+            Statement::ReturnStatement(st) => st.argument.as_ref(),
+            _ => self.returned(),
+        }
+    }
+
+    /// The value of a body that has only an expression or ends in a `return`.
     pub fn returned(self) -> Option<&'a Expression<'a>> {
         match self.body.statements.last()? {
             Statement::ExpressionStatement(st) if self.expression => Some(&st.expression),
@@ -199,18 +212,27 @@ impl<'a> Graph<'a, '_> {
     }
 
     pub fn target(&self, file: &str, id: &IdentifierReference) -> Option<Key> {
-        let key = self.symbol(file, id)?;
+        self.target_at(file, id.span.start)
+    }
+
+    /// The declaration of the name that starts here.
+    pub fn target_at(&self, file: &str, start: u32) -> Option<Key> {
+        let key = (file.into(), *self.sources[file].refs.get(&start)?);
         match self.sources[file].origins.get(&key.1) {
             Some(Origin::Local(module, s)) => Some((module.clone(), *s)),
             _ => Some(key),
         }
     }
 
+    /// Whether a name comes from the pattern language. The compiler's own
+    /// module imports nothing, so it has no analysis.
     pub fn author(&self, file: &str, span: Span, name: &str) -> bool {
-        self.analysis[file]
-            .references
-            .iter()
-            .any(|r| r.start == span.start && r.end == span.end && r.export == name)
+        self.analysis.get(file).is_some_and(|analysis| {
+            analysis
+                .references
+                .iter()
+                .any(|r| r.start == span.start && r.end == span.end && r.export == name)
+        })
     }
 
     pub fn initializer(&self, key: &Key) -> Option<&'a Expression<'a>> {
@@ -470,6 +492,22 @@ impl<'a> Graph<'a, '_> {
                 }
             })
             .unwrap_or_else(|| "default".into())
+    }
+
+    /// Starts a call of a helper. From here on, the types in the body of a
+    /// generic function are those of a call with these parameter types.
+    pub fn enter(
+        &mut self,
+        key: &Key,
+        parameters: &Rc<Vec<Ty>>,
+        file: &str,
+        call: Span,
+    ) -> Result<()> {
+        let work = self
+            .facts
+            .select(key, parameters)
+            .ok_or_else(|| self.error(file, call, "PLAN-14", "missing checked type arguments"))?;
+        self.budget.charge(file, work)
     }
 
     pub fn checked(&self, file: &str, span: Span) -> Result<&Ty> {

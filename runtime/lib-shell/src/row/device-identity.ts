@@ -27,7 +27,11 @@ import {
   sessionAnchor,
 } from "../../../client/src/trusted/interaction.ts";
 import type { EngineSession } from "../../../client/src/driver/engine.ts";
-import { RowDriver, RowUnavailable } from "../../../client/src/driver/mod.ts";
+import {
+  DirectoryBusy,
+  RowDriver,
+  RowUnavailable,
+} from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
   detachDelegation,
@@ -67,7 +71,7 @@ export function spaceDigest(did: string) {
   return bytes.toHex();
 }
 
-export { didFromDigest, RowDriver, RowUnavailable };
+export { didFromDigest, DirectoryBusy, RowDriver, RowUnavailable };
 
 /** Creates a new key for a space, retaining only its signed genesis. */
 export function newSpace(principal: string, root?: string) {
@@ -467,7 +471,10 @@ export class DeviceIdentity {
     );
   }
 
-  /** Issues a signed open and checks the reply against its client nonce. */
+  /**
+   * Issues a signed open and checks the reply against its client nonce.
+   * `started` is when the challenge arrived, on the page's clock.
+   */
   open(
     server: URL,
     identity: string,
@@ -475,6 +482,7 @@ export class DeviceIdentity {
     core?: CoreSupport,
     understands: readonly Feature[] = ["base"],
     homeRoot?: string,
+    started = performance.now(),
   ) {
     if (identity !== challenge.identity || !parseDid(identity)) {
       throw new Error("Unexpected deployment");
@@ -482,7 +490,6 @@ export class DeviceIdentity {
     if (identity !== this.#server) {
       throw new Error("The device delegation is for another server");
     }
-    const started = performance.now();
     const serverTime = challenge.time;
     const clientNonce = crypto.getRandomValues(new Uint8Array(16));
     const expectedPrincipal = this.principal;
@@ -498,7 +505,11 @@ export class DeviceIdentity {
       ...(core
         ? { clientKind: "engine" as const, core }
         : { clientKind: "row" as const }),
-      ...interactionFeatures([...understands, "release-session"]),
+      ...interactionFeatures(
+        [...understands, "release-session"],
+        undefined,
+        core,
+      ),
       clientNonce: clientNonce.slice(),
       signingKey: this.#key.publicKey,
       signature: proof,

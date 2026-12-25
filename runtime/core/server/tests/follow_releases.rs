@@ -11,23 +11,27 @@ mod release_cli;
 #[path = "support/socket.rs"]
 mod socket;
 
-use commonfabric_core_compiler::{CompileResponse, LockMode, PlanLock, compile_in_process};
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
+};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_ir::plan::{
-    PlanHash, Prediction, TemplateNode, decode_executable, executable_hash,
+    ExecutablePlan, PlanHash, Prediction, RelationId, TemplateNode, decode_executable,
+    executable_hash,
 };
 use commonfabric_core_server::directory::system::HOME_ROOT;
 use commonfabric_core_server::protocol::*;
 use commonfabric_core_store::{
-    binding::{Row, SourcePlan, Store},
+    binding::{Row, SourceFiles, SourcePlan, Store},
     events::PrincipalId,
     schema::RelationKey,
     space::AdminChange,
 };
 use commonfabric_core_verify::{PlanRejection, PlanSchema, verify_plan};
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use release_cli::{Server, database, did, setup};
+use serde_json::json;
 use std::{fs, path::Path};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -46,6 +50,50 @@ type State = {title?: Wish<string,"home","title">};
 export const Page = pattern((s: PatternState<State>) => ({message: s.title ?? "Unavailable"}));
 "#;
 
+/// A board that keeps a card for each entry.
+const BOARD: &str = r#"
+import {handler, once, pattern, UI, type Default, type InstanceRef, type JSX, type PatternState} from '@commonfabric/pattern-language';
+interface Shown {title: string; copy: string; [UI]: JSX.Element}
+interface Entry {name: string; card?: InstanceRef<Shown>}
+type State = {entries: Default<Entry[], []>};
+"#;
+/// The rule of a card reads the name that the card was created with.
+const WITH_CARD: &str = r#"
+type Inside = {name: string; marks: Default<{text: string}[], []>; copy: Default<string, "none">};
+const mark = handler<{text: string}, Inside>(({text}, s) => {s.marks.push({text});});
+const copy = handler<{text: string}, Inside>(({text}, s) => {s.copy = text;});
+const Card = pattern((s: PatternState<Inside>) => {
+    const count = s.marks.length;
+    const event = count > 0 ? {text: s.name + (count > 1 ? " again" : " marked")} : undefined;
+    const send = copy(s);
+    const sent = once(send, event, count);
+    return {
+        title: s.name, copy: s.copy, mark: mark(s), send, pending: sent.pending,
+        [UI]: <b>{s.copy}</b>
+    };
+});
+const add = handler<{name: string}, State>(({name}, s) => {
+    const card: InstanceRef<Shown> = Card({name});
+    s.entries.push({name, card});
+});
+"#;
+const WITHOUT_CARD: &str = r#"
+const add = handler<{name: string}, State>(({name}, s) => {s.entries.push({name});});
+"#;
+const BOARD_PAGE: &str = r#"
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    entries: s.entries.map(e => ({name: e.name, copy: e.card?.copy ?? "no card"})),
+}));
+"#;
+
+const LIST_ONLY: &str = r#"
+import {handler, pattern, type PatternState, type Default} from '@commonfabric/pattern-language';
+type State = {notes: Default<{text:string}[],[]>};
+const append = handler<{text:string},State>(({text},s) => {s.notes.push({text});});
+export const Profile = pattern((s: PatternState<State>) => ({append: append(s), notes: s.notes.length}));
+"#;
+
 struct Retained {
     instance: [u8; 32],
     hash: PlanHash,
@@ -55,48 +103,23 @@ struct Retained {
     rows: Vec<Row>,
 }
 
-// Install through the storage boundary while the process is stopped.
-// The live listener never accepts an executable from the fixture.
-fn retain_rejected(path: &Path) -> Retained {
-    let mut db = Store::open(path).unwrap();
-    let (root, bytes, batch) = db
-        .read(|s| {
-            let root = s.root_instance()?.unwrap();
-            Ok((
-                root,
-                s.plan_bytes(root.plan)?.unwrap(),
-                s.image_positions()?.batch,
-            ))
-        })
-        .unwrap();
-    let files = db.source_bundle(root.plan).unwrap().unwrap().files.unwrap();
-    let mut plan = decode_executable(&bytes).unwrap();
-    verify_plan(&plan).unwrap();
-    let TemplateNode::Element { events, .. } =
-        &mut plan.templates.values_mut().next().unwrap().root
-    else {
-        panic!()
-    };
-    events.values_mut().next().unwrap().prediction = Prediction::SessionLocal;
-    assert_eq!(
-        verify_plan(&plan).unwrap_err(),
-        PlanRejection::EventPrediction
-    );
-    let hash = executable_hash(&plan).unwrap();
-    assert_eq!(
-        PlanSchema::stored(&plan, root.plan).unwrap_err(),
-        PlanRejection::HashMismatch
-    );
+/// Commits what an owner's save of the root commits, with no server to open
+/// the result. Returns the hash of `plan`.
+fn commit_save(db: &mut Store, plan: &ExecutablePlan, files: &SourceFiles) -> PlanHash {
+    let hash = executable_hash(plan).unwrap();
     let source = files.record("fixture").unwrap();
+    let (root, batch) = db
+        .read(|s| Ok((s.root_instance()?.unwrap(), s.image_positions()?.batch)))
+        .unwrap();
     db.install_plans_with_source(
         &[SourcePlan {
-            plan: &plan,
+            plan,
             entry: &files.entry,
             export: "Profile",
             debug: None,
         }],
         &source,
-        Some(&files),
+        Some(files),
     )
     .unwrap();
     let owner = PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest());
@@ -117,6 +140,37 @@ fn retain_rejected(path: &Path) -> Retained {
         )
     })
     .unwrap();
+    hash
+}
+
+// Install through the storage boundary while the process is stopped.
+// The live listener never accepts an executable from the fixture.
+fn retain_rejected(path: &Path) -> Retained {
+    let mut db = Store::open(path).unwrap();
+    let (root, bytes) = db
+        .read(|s| {
+            let root = s.root_instance()?.unwrap();
+            Ok((root, s.plan_bytes(root.plan)?.unwrap()))
+        })
+        .unwrap();
+    let files = db.source_bundle(root.plan).unwrap().unwrap().files.unwrap();
+    let mut plan = decode_executable(&bytes).unwrap();
+    verify_plan(&plan).unwrap();
+    let TemplateNode::Element { events, .. } =
+        &mut plan.templates.values_mut().next().unwrap().root
+    else {
+        panic!()
+    };
+    events.values_mut().next().unwrap().prediction = Prediction::SessionLocal;
+    assert_eq!(
+        verify_plan(&plan).unwrap_err(),
+        PlanRejection::EventPrediction
+    );
+    assert_eq!(
+        PlanSchema::stored(&plan, root.plan).unwrap_err(),
+        PlanRejection::HashMismatch
+    );
+    let hash = commit_save(&mut db, &plan, &files);
     let lock = PlanLock::parse(std::str::from_utf8(&files.lock).unwrap()).unwrap();
     let relation = RelationKey {
         lineage: root.lineage,
@@ -153,6 +207,7 @@ async fn assert_closed(s: &Server<'_>, old: &Retained) {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         };
         let bytes = request
             .encode_read(&ReadOptions {
@@ -394,6 +449,660 @@ fn a_home_returns_to_released_source_after_a_local_change() {
     assert_title(s.call(1, &["read", &s.address(&title)]), "Ada");
 }
 
+/// `ROOT` with an input that `cf home setup` binds to the home's owner.
+fn owned() -> String {
+    ROOT.replace("import {", "import {type Principal, ")
+        .replace("type State = {", "type State = {owner: Principal; ")
+}
+
+/// Adds a list and a text field to `source`, and a handler that writes both.
+fn listed(source: &str) -> String {
+    source
+        .replace(
+            "type State = {",
+            "type State = {notes: Default<{text:string}[],[]>; last: Default<string,\"none\">; ",
+        )
+        .replace(
+            "export const Profile",
+            "const append = handler<{text:string},State>(({text},s) => {s.notes.push({text}); s.last = text;});\nexport const Profile",
+        )
+        .replace(
+            "title: s.title,",
+            "title: s.title, append: append(s), notes: s.notes.length, last: s.last,",
+        )
+}
+
+/// `ROOT` with a public title, so that no class of a policy is stored.
+fn public() -> String {
+    let (start, rest) = ROOT.split_once("Confidential<Default").unwrap();
+    let (_, end) = rest.split_once("}]>").unwrap();
+    format!("{start}Default<string,\"empty\">{end}")
+}
+
+/// Shows the title of `source` to the person who reads it, and a copy of it to
+/// person 2 alone.
+fn guarded(source: &str) -> String {
+    let user = |subject: &str| {
+        format!(
+            "readonly [{{type: \"https://commonfabric.org/cfc/atom/User\"; subject: {subject};}}]"
+        )
+    };
+    let (mine, other) = (user("CurrentPrincipal"), user(&format!("{:?}", did(2))));
+    source
+        .replace("import {", "import {type JSX, type Verb, ")
+        .replace(
+            "(s: PatternState<State>) => ({",
+            &format!(
+                "(s: PatternState<State>): {{update: Verb<{{}}>; title: Confidential<string, {mine}>; copy: Confidential<string, {other}>; [UI]: JSX.Element}} => ({{\n    copy: s.title,"
+            ),
+        )
+}
+
+/// Compiles `source` against `lock`, or starts a lineage without one.
+fn request(source: &str, lock: Option<PlanLock>) -> CompileRequest {
+    CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock_mode: if lock.is_some() {
+            LockMode::Update
+        } else {
+            LockMode::Init
+        },
+        lock,
+        edits: Default::default(),
+        limits: Default::default(),
+    }
+}
+
+/// A space whose owner saves changes to the pattern of its root.
+struct RootSpace<'a> {
+    server: Server<'a>,
+    root: &'a Path,
+    path: String,
+    lineage: String,
+    revision: u64,
+}
+
+impl<'a> RootSpace<'a> {
+    fn home(root: &'a Path, cli: &'a Path, source: &str) -> Self {
+        fs::write(root.join("main.tsx"), source).unwrap();
+        let server = Server::start(root, cli);
+        let home = server.call(1, &["home", "setup", "main.tsx", "--lock", "profile.lock"]);
+        let text = |name: &str| home[name].as_str().unwrap().to_owned();
+        Self {
+            path: text("address"),
+            lineage: text("lineage"),
+            server,
+            root,
+            revision: 1,
+        }
+    }
+
+    /// Makes a space that is no home, and its root with `bindings`.
+    fn bound(root: &'a Path, cli: &'a Path, source: &str, bindings: &str) -> Self {
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&request(source, None))
+        else {
+            panic!("Cannot compile the root")
+        };
+        let lineage = compiled.updated_lock.lineage.clone();
+        let lock = compiled.updated_lock.to_json().unwrap();
+        fs::write(root.join("main.tsx"), source).unwrap();
+        fs::write(root.join("profile.lock"), lock).unwrap();
+        let server = Server::start(root, cli);
+        let space = server.call(1, &["create", "--root", &lineage]);
+        let path = space["address"].as_str().unwrap().to_owned();
+        let save = ["save", &path, "main.tsx", "--first"];
+        server.call(1, &[&save[..], &["--lock", "profile.lock"]].concat());
+        let instantiate = ["instantiate", &path, &lineage, "--root"];
+        server.call(1, &[&instantiate[..], &["--bindings", bindings]].concat());
+        Self {
+            server,
+            root,
+            path,
+            lineage,
+            revision: 1,
+        }
+    }
+
+    fn restart(self, cli: &'a Path) -> Self {
+        self.restart_after(cli, |_, _| ()).0
+    }
+
+    /// Restarts the server. `read` sees the space's store and lock between.
+    fn restart_after<T>(
+        self,
+        cli: &'a Path,
+        read: impl FnOnce(&Store, &PlanLock) -> T,
+    ) -> (Self, T) {
+        let Self { server, root, .. } = self;
+        drop(server);
+        let lock = fs::read_to_string(root.join("profile.lock")).unwrap();
+        let db = Store::open(database(root, &self.path)).unwrap();
+        let value = read(&db, &PlanLock::parse(&lock).unwrap());
+        db.park().unwrap();
+        let server = Server::start(root, cli);
+        (Self { server, ..self }, value)
+    }
+
+    /// Installs `CONSUMER` in another space. Returns the path of its message.
+    fn page(&self) -> String {
+        fs::write(self.root.join("consumer.tsx"), CONSUMER).unwrap();
+        let app = self.server.call(1, &["create"]);
+        let app = app["address"].as_str().unwrap();
+        let saved = self
+            .server
+            .call(1, &["save", app, "consumer.tsx", "--first"]);
+        let lineage = saved["lineage"].as_str().unwrap();
+        let page = self.server.call(1, &["instantiate", app, lineage]);
+        format!("{}/message", page["instance"].as_str().unwrap())
+    }
+
+    fn save(&mut self, source: &str) -> serde_json::Value {
+        fs::write(self.root.join("main.tsx"), source).unwrap();
+        let revision = self.revision.to_string();
+        let reply = self.server.call(
+            1,
+            &[
+                "save",
+                &self.server.address(&self.path),
+                "main.tsx",
+                "--update-lock",
+                "--lock",
+                "profile.lock",
+                "--revision",
+                &revision,
+            ],
+        );
+        self.revision += 1;
+        assert_eq!(reply["revision"], self.revision, "{reply}");
+        fs::write(
+            self.root.join("profile.lock"),
+            reply["lock"].as_str().unwrap(),
+        )
+        .unwrap();
+        reply
+    }
+
+    /// Publishes `source` from another space, installs it here as a release
+    /// and stops following.
+    fn follow_release(&mut self, source: &str) {
+        fs::write(self.root.join("main.tsx"), source).unwrap();
+        let s = &self.server;
+        let home = s.address(&self.path);
+        let lineage = &self.lineage;
+        let publisher = s.call(1, &["create"]);
+        let publisher = publisher["address"].as_str().unwrap();
+        let lock = ["--lock", "profile.lock"];
+        let release = s.call(
+            1,
+            &[
+                &["save", publisher, "main.tsx", "--first", "--update-lock"][..],
+                &lock,
+            ]
+            .concat(),
+        );
+        fs::write(
+            self.root.join("profile.lock"),
+            release["lock"].as_str().unwrap(),
+        )
+        .unwrap();
+        let publish = ["publish", publisher, lineage, "--audience", "everyone"];
+        s.call(1, &[&publish[..], &["--offer-source"]].concat());
+        let follow = ["follow", &home, lineage, "--source", publisher];
+        let settings = ["--mode", "auto", "--hold-ms", "0", "--keep-source"];
+        s.call(
+            1,
+            &[&follow[..], &["--publisher", &did(1)], &settings].concat(),
+        );
+        s.call(1, &["wake-followers", publisher, lineage]);
+        s.call(1, &["unfollow", &home, lineage]);
+        self.revision += 1;
+    }
+
+    fn export(&self, name: &str) -> String {
+        format!("{}/~root/{name}", self.server.address(&self.path))
+    }
+
+    fn append(&self, text: &str) {
+        let argument = serde_json::json!({ "text": text }).to_string();
+        self.server
+            .call(1, &["call", &self.export("append"), &argument]);
+    }
+
+    fn assert_reads(&self, name: &str, expected: impl Into<serde_json::Value>) {
+        let read = self.server.call(1, &["read", &self.export(name)]);
+        let fields: Vec<_> = read["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edit| edit["op"] == "update")
+            .flat_map(|edit| edit["fields"].as_object().unwrap().values())
+            .collect();
+        assert_eq!(fields, [&expected.into()], "{name}: {read}");
+    }
+}
+
+fn an_owner_adds_and_removes_a_list(source: &str, bindings: Option<&str>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let mut home = match bindings {
+        Some(bindings) => RootSpace::bound(root, &cli, source, bindings),
+        None => RootSpace::home(root, &cli, source),
+    };
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+
+    home.save(&listed(source));
+    home.assert_reads("title", "Ada");
+    home.assert_reads("notes", 0.0);
+    home.assert_reads("last", "none");
+    home.append("first");
+    let mut home = home.restart(&cli);
+    home.assert_reads("title", "Ada");
+    home.assert_reads("notes", 1.0);
+    home.assert_reads("last", "first");
+    home.append("second");
+    home.assert_reads("notes", 2.0);
+
+    home.save(source);
+    home.assert_reads("title", "Ada");
+    let mut home = home.restart(&cli);
+    home.assert_reads("title", "Ada");
+
+    // A removed list keeps its identifier (LIFE-2), so this one is new.
+    home.save(&listed(source));
+    home.assert_reads("notes", 0.0);
+    let mut home = home.restart(&cli);
+    home.assert_reads("title", "Ada");
+    home.assert_reads("notes", 0.0);
+    home.assert_reads("last", "none");
+
+    // The instance keeps a binding whose input this plan lacks.
+    home.save(LIST_ONLY);
+    home.assert_reads("notes", 0.0);
+    home.append("only");
+    let home = home.restart(&cli);
+    home.assert_reads("notes", 1.0);
+}
+
+#[test]
+fn an_owner_adds_and_removes_a_list_in_a_home() {
+    an_owner_adds_and_removes_a_list(ROOT, None);
+}
+
+#[test]
+fn an_owner_adds_and_removes_a_list_in_a_home_with_a_bound_input() {
+    an_owner_adds_and_removes_a_list(&owned(), None);
+}
+
+#[test]
+fn an_owner_adds_and_removes_a_list_in_a_space_with_a_bound_root() {
+    an_owner_adds_and_removes_a_list(ROOT, Some(r#"{"title":"Given"}"#));
+}
+
+/// Commits a save of `source` to a home while no server runs, and starts one.
+fn restart_with<'a>(home: RootSpace<'a>, cli: &'a Path, source: &str) -> RootSpace<'a> {
+    let RootSpace {
+        server,
+        root,
+        path,
+        lineage,
+        revision,
+    } = home;
+    drop(server);
+
+    let lock = fs::read_to_string(root.join("profile.lock")).unwrap();
+    let request = request(source, Some(PlanLock::parse(&lock).unwrap()));
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compile_in_process(&request)
+    else {
+        panic!("Cannot compile the revision")
+    };
+    let lock = compiled.updated_lock.to_json().unwrap();
+    let files = SourceFiles {
+        entry: request.entry,
+        modules: request
+            .modules
+            .into_iter()
+            .map(|(name, code)| (name, code.into_bytes()))
+            .collect(),
+        lock: lock.clone().into_bytes(),
+    };
+    let mut db = Store::open(database(root, &path)).unwrap();
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    commit_save(&mut db, &plan, &files);
+    db.park().unwrap();
+    fs::write(root.join("profile.lock"), lock).unwrap();
+
+    RootSpace {
+        server: Server::start(root, cli),
+        root,
+        path,
+        lineage,
+        revision: revision + 1,
+    }
+}
+
+/// A home can hold a committed save whose plan no server has opened.
+#[test]
+fn a_home_opens_with_a_list_from_a_save_that_no_server_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let home = RootSpace::home(root, &cli, ROOT);
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+    let mut home = restart_with(home, &cli, &listed(ROOT));
+    home.assert_reads("title", "Ada");
+    home.assert_reads("notes", 0.0);
+    home.append("first");
+    home.save(&listed(ROOT).replace("Update</button>", "Save</button>"));
+    home.assert_reads("notes", 1.0);
+}
+
+/// How a revision reaches the store of a home.
+enum Arrival {
+    Save,
+    Release,
+    /// The server that took the save stopped before it could open the plan.
+    Unopened,
+}
+
+/// The first plan has no policy, so its home stores no class for one. A person
+/// whom the new policy admits reads the title in the home and through a wish.
+fn a_revision_adds_a_policy_to_a_home(arrival: Arrival) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let mut home = RootSpace::home(root, &cli, &public());
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+    let page = home.page();
+    let source = guarded(&public());
+    let mut home = match arrival {
+        Arrival::Save => {
+            home.save(&source);
+            home
+        }
+        Arrival::Release => {
+            home.follow_release(&source);
+            home
+        }
+        Arrival::Unopened => restart_with(home, &cli, &source),
+    };
+    for _ in 0..2 {
+        // The wish comes first, because the home's own page adds the classes.
+        let page = home.server.address(&page);
+        assert_title(home.server.call(1, &["read", &page]), "Ada");
+        home.assert_reads("title", "Ada");
+        home = home.restart(&cli);
+    }
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+    home.save(&public());
+    let page = home.server.address(&page);
+    assert_title(home.server.call(1, &["read", &page]), "Ada");
+}
+
+#[test]
+fn an_owner_adds_and_removes_a_policy_in_a_home() {
+    a_revision_adds_a_policy_to_a_home(Arrival::Save);
+}
+
+#[test]
+fn a_followed_release_adds_a_policy_to_a_home() {
+    a_revision_adds_a_policy_to_a_home(Arrival::Release);
+}
+
+#[test]
+fn a_home_opens_with_a_policy_from_a_save_that_no_server_opened() {
+    a_revision_adds_a_policy_to_a_home(Arrival::Unopened);
+}
+
+#[test]
+fn an_owner_removes_state_that_setup_supplied() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let mut home = RootSpace::home(root, &cli, &owned());
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+    home.save(ROOT);
+    home.assert_reads("title", "Ada");
+    let mut home = home.restart(&cli);
+    home.assert_reads("title", "Ada");
+    // No column of the first plan remains.
+    home.save(&listed(ROOT));
+    home.save(LIST_ONLY);
+    home.assert_reads("notes", 0.0);
+    home.append("first");
+    let home = home.restart(&cli);
+    home.assert_reads("notes", 1.0);
+}
+
+/// `ROOT` with a title per person. A collection of instances is the only
+/// field of the state that a space shares, so the title cannot be in it.
+fn personal() -> String {
+    let (before, rest) = ROOT.split_once("title: Confidential<").unwrap();
+    let (_, after) = rest.split_once("]>").unwrap();
+    format!("{before}title: PerUser<Default<string,\"empty\">>{after}")
+        .replace("import {", "import {type PerUser, ")
+}
+
+/// Adds a collection of instances to `source`. Its members are in the
+/// interface index, and the root has no column for it.
+fn with_pieces(source: &str) -> String {
+    source
+        .replace("import {", "import {type Members, ")
+        .replace(
+            "type State = {",
+            "type Piece = {name: string};\ntype State = {pieces: Members<Piece>; ",
+        )
+        .replace(
+            "title: s.title,",
+            "title: s.title, pieces: s.pieces.map(p => ({name: p.name})),",
+        )
+}
+
+#[test]
+fn an_owner_adds_and_removes_a_collection_of_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let source = personal();
+    let mut home = RootSpace::home(root, &cli, &source);
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+    home.save(&with_pieces(&source));
+    home.assert_reads("title", "Ada");
+    let mut home = home.restart(&cli);
+    home.assert_reads("title", "Ada");
+    // The space shares no other field yet, so no row holds this one.
+    home.save(&with_pieces(&listed(&source)));
+    home.assert_reads("last", "none");
+    home.assert_reads("notes", 0.0);
+    home.save(&source);
+    let home = home.restart(&cli);
+    home.assert_reads("title", "Ada");
+}
+
+#[test]
+fn an_owner_removes_a_collection_of_instances_that_setup_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let source = personal();
+    let mut home = RootSpace::home(root, &cli, &with_pieces(&source));
+    home.assert_reads("title", "empty");
+    home.save(&with_pieces(&listed(&source)));
+    home.assert_reads("last", "none");
+    home.save(&listed(&source));
+    home.append("first");
+    home.assert_reads("last", "first");
+    let home = home.restart(&cli);
+    home.assert_reads("title", "empty");
+    home.assert_reads("notes", 1.0);
+}
+
+#[test]
+fn a_followed_release_adds_a_list_to_a_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    // A release that changes a relation is refused under `ROOT`'s policy.
+    let source = personal();
+    let mut home = RootSpace::home(root, &cli, &source);
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+    let page = home.page();
+    assert_title(home.server.call(1, &["read", &page]), "Ada");
+    let released = listed(&source);
+    home.follow_release(&released);
+    home.assert_reads("title", "Ada");
+    // No row holds the added field yet, and a wish still reads the title.
+    assert_title(home.server.call(1, &["read", &page]), "Ada");
+    home.append("first");
+    let (mut home, (instance, rows)) = home.restart_after(&cli, |db, lock| {
+        let (&relation, _) = lock
+            .fields
+            .iter()
+            .find(|(_, fields)| fields.active.contains_key("last"))
+            .unwrap();
+        db.read(|s| {
+            let root = s.root_instance()?.unwrap();
+            let relation = RelationKey {
+                lineage: root.lineage,
+                relation: RelationId(relation),
+            };
+            Ok((*root.id.as_bytes(), s.scan_relation(relation)?))
+        })
+        .unwrap()
+    });
+    // The state belongs to the home, as the rows that setup stores do.
+    let owners: Vec<_> = rows.iter().map(|row| row.owner).collect();
+    assert_eq!(owners, [instance]);
+    home.assert_reads("notes", 1.0);
+
+    // Adds a list and removes it again, which returns to the released plan.
+    // The release's lock does not name the removed list, so opening the home
+    // needs the lock of the last save.
+    let own = released
+        .replace(
+            "notes: Default<",
+            "marks: Default<{text:string}[],[]>; notes: Default<",
+        )
+        .replace(
+            "notes: s.notes.length,",
+            "notes: s.notes.length, marks: s.marks.length,",
+        );
+    home.save(&own);
+    home.assert_reads("marks", 0.0);
+    home.save(&released);
+    home.assert_reads("notes", 1.0);
+    let home = home.restart(&cli);
+    home.assert_reads("title", "Ada");
+    home.assert_reads("notes", 1.0);
+}
+
+/// A branch holds what the space held when it was made. A field that only the
+/// space has written since then has its default there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_shows_a_home_whose_added_field_was_written_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let source = personal();
+    let mut home = RootSpace::home(root, &cli, &source);
+    let saved = home.save(&listed(&source));
+    let position = saved["receipt"]["position"].to_string();
+    home.append("first");
+    let (home, (instance, view)) = home.restart_after(&cli, |db, lock| {
+        let instance = db.read(|s| s.root_instance()).unwrap().unwrap();
+        (
+            instance.id.as_bytes().to_vec(),
+            lock.views.active["entry#Profile.[UI]"],
+        )
+    });
+    let base = home.server.address(&home.path);
+    let branch = home.server.call(1, &["branch", &base, &position]);
+    let branch = branch["branch"].as_u64().unwrap();
+    for scope in [None, Some(branch)] {
+        let request = SubscribeMessage {
+            sub_id: 3,
+            request_id: 1,
+            space: SigningKey::from_seed(&[1; 32]).did().digest().to_vec(),
+            instance: instance.clone(),
+            view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        };
+        let bytes = request.encode_scoped(&ReadOptions::default(), scope);
+        let mut socket = socket::authenticate_url(format!("{}/ws", home.server.origin), 1).await;
+        socket
+            .send(Message::Binary(bytes.unwrap().into()))
+            .await
+            .unwrap();
+        let reply = socket::receive(&mut socket).await;
+        assert!(
+            matches!(reply, ServerMessage::First(_)),
+            "{scope:?} {reply:?}"
+        );
+    }
+}
+
+/// Adds a search over texts that a function makes and a part with a plan of its
+/// own to a source from `listed`.
+fn searched(source: &str) -> String {
+    source
+        .replace("import {", "import {searchText, ")
+        .replace(
+            "export const Profile",
+            "const Count = pattern((s: PatternState<{count: number}>) => ({[UI]: <b>{s.count}</b>}));\nexport const Profile",
+        )
+        .replace(
+            "title: s.title,",
+            "title: s.title, hits: searchText(s.notes.map(n => ({text: `note ${n.text}`})), \"first\", {fields: r => [r.text]}).length,",
+        )
+        .replace("</button>", "<Count count={s.notes.length}/></button>")
+}
+
+/// A space that follows a release keeps the plans of its parts with the release.
+#[test]
+fn a_followed_release_indexes_texts_that_a_function_makes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let source = personal();
+    let mut home = RootSpace::home(root, &cli, &source);
+    home.follow_release(&searched(&listed(&source)));
+    home.append("first");
+    let event = "5a".repeat(32);
+    let append = home.export("append");
+    let second = [
+        "call",
+        &append,
+        r#"{"text":"the first again"}"#,
+        "--event-id",
+        &event,
+    ];
+    home.server.call(1, &second);
+    home.assert_reads("notes", 2.0);
+    home.assert_reads("hits", 2.0);
+    let space = home.server.address(&home.path);
+    home.server.call(1, &["undo", &space, &event]);
+    home.assert_reads("notes", 1.0);
+    home.assert_reads("hits", 1.0);
+    let home = home.restart(&cli);
+    home.append("first after a restart");
+    home.assert_reads("hits", 2.0);
+}
+
 #[test]
 fn home_lineage_is_pinned_to_the_original_pattern_names() {
     assert_eq!(
@@ -631,7 +1340,7 @@ fn merge_release(delegated: bool) {
         .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
         .unwrap();
     let source = s.address(source);
-    s.call(1, &["wake-followers", &source, lineage]);
+    s.wake(&source, lineage, &json!({"staged":1}));
     let fields = |server: &Server<'_>, space: &str| {
         let view = server.call(1, &["follows", space]);
         view["edits"]
@@ -696,7 +1405,7 @@ fn merge_release(delegated: bool) {
     );
     let s = Server::start(root, &cli);
     let space = s.address(&space);
-    s.call(1, &["wake-followers", &s.address(&source), lineage]);
+    s.wake(&s.address(&source), lineage, &json!({"current":1}));
     assert_eq!(fields(&s, &space)["16"], live["16"]);
     assert!(s.call(1, &["lineages", &space]).to_string().contains(plan));
     drop(s);
@@ -764,7 +1473,15 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
                 "0",
             ],
         );
-        s.call(1, &["wake-followers", source, lineage]);
+        s.wake(
+            source,
+            lineage,
+            &if mode == "review" {
+                json!({"current":1,"staged":1})
+            } else {
+                json!({"current":1})
+            },
+        );
         if mode == "review" {
             s.call(2, &["apply", &space, lineage, "1"]);
         }
@@ -805,10 +1522,13 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
     s.call(1, &["publish", &source, lineage, "--base", "1"]);
     let open = |app: &str| s.call(3, &["describe", &s.address(app)])["plan_hash"].clone();
     // Opening a space need not wait for the release. Drain the host work
-    // before asserting which plan it installed (FOLLOW-18).
-    open(&auto.1);
-    open(&review.1);
-    s.call(1, &["wake-followers", &source, lineage]);
+    // before asserting which plan it installed (FOLLOW-18). The release can
+    // replace the plan while the command describes it, which it then refuses.
+    for app in [&auto.1, &review.1] {
+        let describe = ["describe", &s.address(app)];
+        s.command(3, &describe).output().unwrap();
+    }
+    s.wake(&source, lineage, &json!({"current":1,"staged":1}));
     assert_eq!(open(&auto.1), next["plan_hash"]);
     assert_eq!(open(&review.1), first["plan_hash"]);
     let reviewed = s.address(&review.0);
@@ -897,17 +1617,130 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
     }
 }
 
+/// Waits until a view shows `text`.
+async fn until_shown(
+    s: &Server<'_>,
+    (space, instance, view): ([u8; 32], [u8; 32], u32),
+    text: &str,
+) {
+    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let shows = |bytes: &[u8]| bytes.windows(text.len()).any(|part| part == text);
+    let tab = socket::authenticate_url(format!("{}/ws", s.origin), 1).await;
+    let (mut tab, first) =
+        socket::subscription(tab, space.to_vec(), instance.to_vec(), false, view).await;
+    let mut shown = shows(&ServerMessage::First(first).encode().unwrap());
+    while !shown {
+        let update = tokio::time::timeout(std::time::Duration::from_secs(20), tab.next());
+        match update.await.expect("The view did not change") {
+            Some(Ok(Message::Binary(bytes))) => shown = shows(&bytes),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The instances that a handler created keep the version that they have
+/// (LIFE-15). The space holds that version with the release that brought it.
+#[tokio::test]
+async fn a_followed_release_keeps_a_card_whose_pattern_it_lacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let file = root.join("main.tsx");
+    fs::write(&file, format!("{BOARD}{WITH_CARD}{BOARD_PAGE}")).unwrap();
+    let s = Server::start(root, &cli);
+    let catalog = s.call(1, &["create"]);
+    let source = catalog["address"].as_str().unwrap();
+    let first = s.call(1, &["save", source, "main.tsx", "--first"]);
+    let lineage = first["lineage"].as_str().unwrap();
+    let lock = first["lock"].as_str().unwrap();
+    fs::write(root.join("lock"), lock).unwrap();
+    s.call(1, &["publish", source, lineage, "--audience", "everyone"]);
+
+    let space = s.call(1, &["create"])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let follow = ["follow", &space, lineage, "--source", source, "--publisher"];
+    let settings = ["--mode", "auto", "--hold-ms", "0"];
+    s.call(1, &[&follow[..], &[&did(1)], &settings].concat());
+    s.wake(source, lineage, &json!({"current":1}));
+    let app = s.call(1, &["instantiate", &space, lineage]);
+    let app = app["instance"].as_str().unwrap();
+    s.call(1, &["call", &format!("{app}/add"), r#"{"name":"one"}"#]);
+
+    // The server that runs keeps the file locked for writing.
+    let path = database(root, &space);
+    let db =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let card: [u8; 32] = db
+        .query_row("SELECT id FROM linked_instances", [], |row| row.get(0))
+        .unwrap();
+    drop(db);
+    let id = space.rsplit('/').next().unwrap();
+    let id = id
+        .parse::<commonfabric_core_identity::MlDsa65Did>()
+        .unwrap();
+    let view = PlanLock::parse(lock).unwrap().views.active["entry#Card.copy"];
+    let copy = (id.digest(), card, view);
+    let mark = format!("{space}/cfrow1:{}/mark", hex::encode(card));
+    s.call(1, &["call", &mark, r#"{"text":"first"}"#]);
+    until_shown(&s, copy, "one marked").await;
+    let entries = |s: &Server<'_>| {
+        let read = s.call(1, &["read", &s.address(&format!("{app}/entries"))]);
+        read["edits"].to_string()
+    };
+    let shown = entries(&s);
+    assert!(shown.contains("one marked"), "{shown}");
+
+    fs::write(&file, format!("{BOARD}{WITHOUT_CARD}{BOARD_PAGE}")).unwrap();
+    let save = [
+        "save",
+        source,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+    ];
+    s.call(1, &[&save[..], &["--revision", "1"]].concat());
+    s.call(1, &["publish", source, lineage, "--base", "1"]);
+    s.wake(source, lineage, &json!({"current":1}));
+    let shown = entries(&s);
+    assert!(shown.contains("one marked"), "{shown}");
+    s.call(1, &["call", &mark, r#"{"text":"second"}"#]);
+    until_shown(&s, copy, "one again").await;
+
+    drop(s);
+    let s = Server::start(root, &cli);
+    let shown = entries(&s);
+    assert!(shown.contains("one again"), "{shown}");
+    s.call(1, &["call", &s.address(&mark), r#"{"text":"third"}"#]);
+    s.call(
+        1,
+        &[
+            "call",
+            &s.address(&format!("{app}/add")),
+            r#"{"name":"two"}"#,
+        ],
+    );
+    let shown = entries(&s);
+    assert!(
+        shown.contains("one again") && shown.contains("no card"),
+        "{shown}"
+    );
+}
+
 // The store can contain a verified predecessor whose child identifies a
 // gesture by handler alone. Its schema must survive current admission rules.
 #[test]
 fn save_repairs_an_import_with_a_handler_only_writer() {
-    use commonfabric_core_compiler::CompileRequest;
     use commonfabric_core_ir::{
         identity::Id,
         plan::{SubPlanTarget, atom_kind},
     };
     use commonfabric_core_store::{
-        binding::{SourceFiles, SourceInstall},
+        binding::SourceInstall,
         events::{Admission, AdmissionConfig, EventTarget, IngressReservations, ReadAdmission},
         kept::{Element, SaveReceipt},
         schema::Value,

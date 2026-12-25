@@ -9,6 +9,34 @@ use super::{
     packed::Layout,
 };
 
+/// CLIENT-46: an outcome has the same layout with and without places.
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[test]
+fn the_log_keeps_the_place_of_a_row_in_the_number_of_its_ordinal() {
+    use super::{outcome::Minted, projection::Place};
+    let place = Some(Place::new([0x11; 32]));
+    let row = |ordinal, place| Minted {
+        site: [1; 32],
+        ordinal,
+        place,
+        id: [2; 32],
+    };
+    for (ordinal, place, number, read) in [
+        (5, None, 5, None),
+        (5, place, 0x9111_1111_1100_0005_u64, place),
+        // The number has no room for a place beside this ordinal.
+        (1 << 24, place, 1 << 24, None),
+    ] {
+        let bytes = rmp_serde::to_vec(&row(ordinal, place)).unwrap();
+        let plain = rmp_serde::to_vec(&([1u8; 32], number, [2u8; 32])).unwrap();
+        assert_eq!(bytes, plain);
+        let decoded: Minted = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, row(ordinal, read));
+        let report = serde_json::to_value(row(ordinal, place)).unwrap();
+        assert_eq!(report["ordinal"], ordinal);
+    }
+}
+
 #[test]
 fn t_store_17_packed_codec_rejects_wrong_fields_and_corrupt_offsets() {
     let layout = Layout::new(
@@ -226,6 +254,26 @@ fn compound_keys_rows_and_external_values_match_the_serde_wire_format() {
         layout.decode(&external, |_| Some(bytes.clone())).unwrap(),
         fields
     );
+}
+
+#[test]
+fn keys_of_a_nullable_number_compare_the_two_zeros_as_equal() {
+    let nullable = |tag, value| Value::Union(tag, Some(Box::new(value)));
+    let number = |number| nullable(1, Value::number(number));
+    let null = nullable(0, Value::Unit);
+    let [negative, zero, one, nan] = [-0.0, 0.0, 1.0, f64::NAN].map(number);
+    for descending in [false, true] {
+        let key = |value| encode(Kind::Compound, value, descending).unwrap();
+        assert_eq!(key(Some(&negative)), key(Some(&zero)));
+        let values = [None, Some(&null), Some(&zero), Some(&one), Some(&nan)];
+        let keys = values.map(key);
+        let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len());
+    }
+    // The column keeps the sign.
+    let stored = Kind::Compound.store(&negative).unwrap();
+    assert_eq!(Kind::Compound.load(&stored).unwrap(), negative);
+    assert_ne!(stored, Kind::Compound.store(&zero).unwrap());
 }
 
 #[test]

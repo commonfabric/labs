@@ -86,12 +86,13 @@ search and vector, boolean, JSON, array, map, set, and record. The string family
 exposes `compare`, `concat`, and `length`. Comparison returns an exact integer
 in the range −1 to 1. The numeric family exposes `add`, `subtract`, `multiply`,
 `divide`, `remainder`, `exp`, `log`, `log2`, `log10`, and `power`. The remaining
-families use the operation names from `oplib`. The reply includes the fuel used
-as `u64`, then one result value. A call allows 64 arguments and at most
-33,554,432 fuel units. Decoding charges a shared 8 MiB storage budget before
-allocating text or collection entries. Each value slot costs 64 bytes, and each
-record entry costs another 64 bytes for its key and key index. Strings cost two
-bytes per code unit, charged twice for record keys.
+families use the operation names from `oplib`. The `input` of a regexp match is
+`Unit`, because the caller has the text. The reply includes the fuel used as
+`u64`, then one result value. A call allows 64 arguments and at most 33,554,432
+fuel units. Decoding charges a shared 8 MiB storage budget before allocating
+text or collection entries. Each value slot costs 64 bytes, and each record
+entry costs another 64 bytes for its key and key index. Strings cost two bytes
+per code unit, charged twice for record keys.
 
 | Tag | Value   | Payload                                                           |
 | --- | ------- | ----------------------------------------------------------------- |
@@ -178,11 +179,17 @@ one it opens. The decoder checks plan and argument bytes against their digests.
 The server in this repository refuses a signed read proof and a watch with
 arguments. Both have an encoding only.
 
+An image writes a field as the [browser wire contract](browser-wire.md) does. A
+byte is 1 if the value is inside an optional field and 0 if it is not, and the
+value follows. The byte is 2 for a value that failed, and the reason follows.
+Then come the labels, of which a failed value has exactly one, and the
+references.
+
 A pending export has a reason: 0 while a deeper source has not supplied its
-value, 1 when it is unavailable, and 2 when the instance inherits it from
-another plan and needs a watch of its own. The reasons in `Ended` are 0 moving,
-1 parking, 2 closing, 3 evidence expired or revoked, 4 over budget, and 5
-another epoch.
+value, 1 when it is unavailable, and 2 when it needs a watch of its own, because
+the instance inherits it from another plan than the image's or through inputs
+with another label. The reasons in `Ended` are 0 moving, 1 parking, 2 closing, 3
+evidence expired or revoked, 4 over budget, and 5 another epoch.
 
 ## Browser exports
 

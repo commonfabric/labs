@@ -10,16 +10,18 @@ pub(super) enum Draft {
     Message(TemplateId, commonfabric_core_ir::identity::Id, String),
 }
 
-/// Returns the arm of a region that `selector` shows.
-pub(super) fn selected_arm(selector: &Datum) -> Result<u32> {
-    Ok(match &*selector.value {
+/// Returns the arm of a region that `selector` shows. An unavailable condition
+/// shows none (LANG-92).
+pub(super) fn selected_arm(selector: &Datum) -> Result<Option<u32>> {
+    Ok(Some(match &*selector.value {
         Value::Bool(b) => u32::from(*b),
         Value::Enum(n) | Value::Union { tag: n, .. } => *n,
         Value::Int(n) => u32::try_from(*n).map_err(debug)?,
         Value::Some(_) => 1,
         Value::Undefined => 0,
+        Value::Reason(_) => return Ok(None),
         _ => return Err("invalid region selector".into()),
-    })
+    }))
 }
 
 #[derive(serde::Deserialize)]
@@ -303,7 +305,9 @@ impl<'a> Tree<'a> {
                 arms,
                 default,
             } => {
-                let arm = selected_arm(self.hole(row, t, *selector)?)?;
+                let Some(arm) = selected_arm(self.hole(row, t, *selector)?)? else {
+                    return Ok(Shown::default());
+                };
                 let Some(&child) = arms.get(&arm).or(default.as_ref()) else {
                     return Ok(Shown::default());
                 };
@@ -684,6 +688,7 @@ impl Runner<'_> {
         } else {
             None
         };
+        let supplier = self.supplier(actor)?;
         let (view, projection) = self.control_projection(actor, index)?;
         let plan = self.instances[index].plan.verified();
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
@@ -804,7 +809,7 @@ impl Runner<'_> {
             }
             let mut outcome = None;
             for (handler, arg) in gestures {
-                let disposition = self.send(actor, index, handler, arg, None)?;
+                let disposition = self.send(actor, index, handler, arg, execution::Cause::Page)?;
                 let committed = matches!(disposition, Disposition::Committed { .. });
                 outcome = Some(disposition);
                 if !committed {
@@ -933,7 +938,7 @@ impl Runner<'_> {
                             _ => None,
                         }
                         .ok_or_else(|| format!("missing field {}", text(name)))?;
-                        value::datum(&plan, fields[&id].ty, v, &tree.public)?
+                        value::datum(&plan, fields[&id].ty, v, &supplier)?
                     }
                     _ => return Err("unresolved event argument".into()),
                 };
@@ -941,13 +946,19 @@ impl Runner<'_> {
             }
             gestures.push((
                 handler,
-                Datum::new(Value::Record(args), tree.public.clone()),
+                Datum::new(Value::Record(args), supplier.clone()),
                 review,
             ));
         }
         let mut outcome = None;
         for (handler, argument, review) in gestures {
-            let disposition = self.send(actor, index, handler, argument, review)?;
+            let disposition = self.send(
+                actor,
+                index,
+                handler,
+                argument,
+                review.map_or(execution::Cause::Page, execution::Cause::Reviewed),
+            )?;
             let committed = matches!(disposition, Disposition::Committed { .. });
             outcome = Some(disposition);
             if !committed {

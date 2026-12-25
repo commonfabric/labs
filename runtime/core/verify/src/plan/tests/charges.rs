@@ -511,6 +511,66 @@ fn reviewed_fixture() -> (ExecutablePlan, TemplateNode) {
     (plan, button)
 }
 
+/// A reviewed press sends a column only if its control discloses the column.
+pub(super) fn a_reviewed_press_discloses_each_column_that_it_sends() {
+    let (mut plan, mut button) = reviewed_fixture();
+    let hole = add_holes(&mut plan, 1);
+    let TemplateNode::Element { events, .. } = &mut button else {
+        unreachable!()
+    };
+    let event = events.values_mut().next().unwrap();
+    event.arguments = [(FIELD, EventArgument::Column { field: FIELD })].into();
+    let hidden = button.clone();
+    disclose(&mut button, [HoleId(0)]);
+    set_buttons(&mut plan, &button, 1, hole.clone());
+    verify_plan(&plan).unwrap();
+    mutation(&plan, UndisclosedArgument(TEMPLATE, 0), |plan| {
+        set_buttons(plan, &hidden, 1, hole);
+    });
+}
+
+/// The list of commands names texts, and handlers that a reviewed press calls.
+#[test]
+fn a_command_names_a_reviewed_handler_and_a_text() {
+    let (mut plan, button) = reviewed_fixture();
+    set_buttons(&mut plan, &button, 1, vec![]);
+    let (texts, numbers) = (RelationId(5), RelationId(6));
+    for (id, ty) in [(texts, STRING), (numbers, INT)] {
+        let mut relation = plan.relations[&RELATION].clone();
+        // The query of the fixture reads every relation with its row type.
+        relation.row_type = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Row {
+            fields: [(FIELD, field(ty))].into(),
+        });
+        let column = relation.fields.get_mut(&FIELD).unwrap();
+        (column.ty, column.default) = (field(ty), None);
+        plan.relations.insert(id, relation);
+    }
+    let give = |plan: &mut ExecutablePlan, handler, relations: &[RelationId]| {
+        let column = |&relation: &RelationId| FieldUse {
+            relation,
+            field: FIELD,
+        };
+        let control = CommandControl {
+            handler,
+            action: "Save".into(),
+            surface: "Surface".into(),
+            integrity: vec!["Rendered".into()],
+        };
+        let columns = relations.iter().map(column).collect();
+        plan.interface.commands = [(control, columns)].into_iter().collect();
+    };
+    give(&mut plan, RECEIVE, &[texts]);
+    assert_eq!(verify_plan(&plan).map(|_| ()), Ok(()));
+    mutation(&plan, InvalidPolicy, |plan| give(plan, HANDLE, &[texts]));
+    mutation(&plan, InvalidPolicy, |plan| give(plan, RECEIVE, &[numbers]));
+    mutation(&plan, InvalidPolicy, |plan| give(plan, RECEIVE, &[]));
+    let absent = RelationId(7);
+    mutation(&plan, UnknownRelation(absent), |plan| {
+        give(plan, RECEIVE, &[absent])
+    });
+}
+
 /// Numbers the reviewed action of a button, and gives the button that text.
 fn numbered(button: &TemplateNode, id: u32) -> TemplateNode {
     let mut button = button.clone();

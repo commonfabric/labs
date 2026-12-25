@@ -1,11 +1,12 @@
 //! Materializes a checked window for one authenticated recipient.
 
-use super::{Live, Peer, Projection};
+use super::{Live, Peer, Projection, ProviderExpiry};
 use crate::exec_core::cursor::check_loads;
 use crate::{
     auth::did,
     directory::views::{Demand, InstancePlan},
     exec_core::window::{Rendered, Window},
+    plans::verified::PlanAsset,
     protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage, ViewWindow, call},
 };
 use commonfabric_core_exec::{
@@ -14,13 +15,18 @@ use commonfabric_core_exec::{
         release::{Recipient, Release},
         views,
     },
-    eval::Evaluator,
+    eval::{Evaluator, postings::Classes},
 };
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{PlanHash, PlanTable, RuleId, ViewId},
+    plan::{PlanHash, PlanTable, ViewId},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_store::labels::LabelStore;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub(in crate::directory) enum Released {
     Ready(Vec<u8>),
@@ -42,7 +48,7 @@ impl Pending {
 }
 
 pub(crate) struct Subscription {
-    pub(in crate::directory) missing_requests: Vec<RuleId>,
+    pub(in crate::directory) missing_requests: Vec<super::Missing>,
     pub(in crate::directory) provisional_rev: u64,
     pub(in crate::directory) overlay: Option<super::super::routing::Provisional>,
     pub(in crate::directory) window: Window,
@@ -57,6 +63,8 @@ pub(crate) struct Subscription {
     pub(in crate::directory) deferred: bool,
     pub(in crate::directory) upstream: BTreeSet<[u8; 32]>,
     pub(in crate::directory) mounted_membership: bool,
+    /// The end of the period that the last release's inputs hold for.
+    pub(in crate::directory) expiry: ProviderExpiry,
     pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
     /// The bound the last refused release reached, where this session may
     /// be told it.
@@ -299,6 +307,7 @@ impl Subscription {
             deferred: false,
             upstream: Default::default(),
             mounted_membership: false,
+            expiry: Default::default(),
             dependencies: Default::default(),
             limit: None,
         })
@@ -407,7 +416,7 @@ impl Subscription {
         Some(Preview {
             membership_position: live.core.membership_position(),
             reader: peer.reader(live),
-            checked: live.application.checked(&installed)?,
+            checked: installed.checked()?,
             classes,
             rows,
             policy: base.policy,
@@ -443,7 +452,8 @@ impl Subscription {
         mut fanout: Option<&mut Fanout>,
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
-        let _display = live.application.display();
+        let _display = live.application.display(peer);
+        let _read = super::compose::ViewRead::new(&live.application);
         self.limit = None;
         self.missing_requests.clear();
         self.deferred = false;
@@ -477,9 +487,14 @@ impl Subscription {
                     .ok()?
                     .is_some()
         {
-            installed.ui = Some(super::Ui::load(live.core.store(), plan, self.instance)?);
+            installed.ui = Some(super::Ui::load(
+                live.core.store(),
+                plan,
+                installed.hash,
+                self.instance,
+            )?);
         }
-        let assets = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+        let assets = if !plan.sub_plans.is_empty() {
             Some(
                 live.application
                     .assets(live.core.store(), installed.hash)
@@ -492,7 +507,7 @@ impl Subscription {
         let verified = if let Some(assets) = &assets {
             assets.root(installed.hash)?.installed.verified()
         } else {
-            checked = live.application.checked(&installed)?;
+            checked = installed.checked()?;
             checked.verified()
         };
         let request = self.subscription(live, demand, sub)?;
@@ -502,10 +517,7 @@ impl Subscription {
         let names = if installed.branch.is_some() {
             None
         } else {
-            let cached = live.application.executable.borrow();
-            let windows = cached.get(&self.hash).map(|code| &code.windows);
-            self.window
-                .sources(&request, windows.unwrap_or(&BTreeMap::new()))
+            self.window.sources(&request, installed.plan.windows())
         };
         // The full-load oracle scans all relations but confirms the same
         // authored windows and retains only handles from their shown rows.
@@ -513,6 +525,10 @@ impl Subscription {
             .iter()
             .flat_map(super::cursor::Named::window_relations)
             .collect();
+        // The policy under which the values of an event can go to the tab with
+        // its outcome, before the rows. A new window waits for its rows.
+        let results = fanout.is_some() && self.browser.as_ref().is_some_and(|b| b.has_results());
+        let current = std::cell::RefCell::new(None);
         let compute = |named| {
             let mut failure = None;
             let mut dependencies = BTreeSet::new();
@@ -535,6 +551,9 @@ impl Subscription {
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();
+                }
+                if results {
+                    *current.borrow_mut() = Some(projection.policy.clone());
                 }
                 dependencies = std::mem::take(&mut projection.dependencies);
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
@@ -591,7 +610,13 @@ impl Subscription {
                 (Some(image.clone()), None, deps.clone())
             } else {
                 let result = evaluate()?;
-                if let Some(image) = &result.0 {
+                // An image that lacks a source is not kept, because its next
+                // viewer would not learn that something is missing. The
+                // dependencies do not name each such source: those of an
+                // instance that fails are not among them.
+                if let Some(image) = &result.0
+                    && live.application.busy_sources.borrow().is_empty()
+                {
                     cache.images.insert(key, (image.clone(), result.2.clone()));
                 }
                 result
@@ -599,8 +624,27 @@ impl Subscription {
         } else {
             evaluate()?
         };
+        let session = BrowserSession {
+            principal: did(&peer.session.principal.0),
+            id: peer.id.to_vec(),
+        };
         if self.defer(live, delta, &dependencies) {
-            return None;
+            let policy = current.take()?;
+            let release = Release {
+                plan: &verified,
+                session: &session,
+                policy: &policy,
+            };
+            let bytes = self.browser.as_ref()?.release_results(
+                sub,
+                peer,
+                tables,
+                &mut self.window.recipient,
+                release,
+                self.positions,
+            )?;
+            self.unchanged = false;
+            return Some(Released::Ready(bytes));
         }
         self.limit = failure.and_then(|(error, visible)| {
             if visible && error.cause == commonfabric_core_exec::Refusal::Limit {
@@ -636,10 +680,9 @@ impl Subscription {
         if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {
             targets.extend(dependencies.iter().copied().map(Target::Handle));
         }
-        for wish in plan
-            .inputs
-            .values()
-            .filter_map(|input| input.wish.as_ref())
+        for wish in installed
+            .plan
+            .wishes()
             .filter(|wish| wish.source == commonfabric_core_ir::plan::WishSource::Home)
         {
             for source in [Some(peer.session.principal), peer.verified.read_home()]
@@ -660,10 +703,6 @@ impl Subscription {
             Ok(())
         })
         .ok()?;
-        let session = BrowserSession {
-            principal: did(&peer.session.principal.0),
-            id: peer.id.to_vec(),
-        };
         // Once all reads and mount decisions have finished, the recipient
         // check and encoding need no access to the store or other peers.
         if let Some(peer) = background
@@ -676,11 +715,12 @@ impl Subscription {
             && rendered.providers.is_empty()
             && let Some(directory) = live.application.directory.upgrade()
         {
-            let checked = live.application.checked(&installed)?;
+            let checked = installed.checked()?;
             let mut browser = self.browser.take()?;
             let mut recipient =
                 std::mem::replace(&mut self.window.recipient, Recipient::new(session.clone()));
             self.positions = rendered.positions;
+            self.expiry = rendered.expiry;
             self.dependencies = dependencies;
             let peer = peer.clone();
             let request_id = demand.request;
@@ -729,6 +769,7 @@ impl Subscription {
                 delta,
             )?;
             self.positions = rendered.positions;
+            self.expiry = rendered.expiry;
             self.dependencies = dependencies;
             self.unchanged = browser.unchanged;
             if let Some(rooms) = &mut self.presence {
@@ -737,7 +778,7 @@ impl Subscription {
                 // Only the checked recipient can authorize a room. A refusal
                 // replaces all grants for this subscription with an empty set.
                 rooms.clear();
-                if let Some(cap) = peer.access(live).filter(|role| role.can_read())
+                if let Some(cap) = peer.direct_read(live).filter(|role| role.can_read())
                     && let Ok(grants) = self.window.recipient.presence_grants(sub, &verified, cap)
                 {
                     for (field, grant) in grants {
@@ -755,6 +796,7 @@ impl Subscription {
             }
             return Some(Released::Ready(bytes));
         }
+        let expiry = rendered.expiry;
         let (bytes, positions, unchanged) = live
             .with_space_engine(|engine| {
                 Ok(self.window.release_rows(
@@ -773,6 +815,7 @@ impl Subscription {
             .ok()??;
         self.dependencies = dependencies;
         self.positions = positions;
+        self.expiry = expiry;
         self.unchanged = unchanged;
         #[cfg(feature = "measure")]
         if let Ok(Some(meter)) =
@@ -866,7 +909,7 @@ impl PreviewRows {
 pub(in crate::directory) struct Preview {
     membership_position: u64,
     reader: Option<commonfabric_core_store::events::PrincipalId>,
-    checked: std::sync::Arc<commonfabric_core_verify::InstalledPlan>,
+    checked: std::sync::Arc<PlanAsset>,
     classes: BTreeMap<u32, commonfabric_core_kernel::Label>,
     rows: PreviewRows,
     policy: client::BrowserPolicy,
@@ -946,7 +989,7 @@ impl Preview {
         let mut needs_address = false;
         views::release_links(
             plan,
-            views::LinkAudience::new(live.core.store().members()),
+            &crate::auth::did(&peer.session.principal.0),
             &mut image,
             |_| {
                 needs_address = true;
@@ -1000,6 +1043,33 @@ pub(super) fn visible_pins(
         pins.retain(|(_, id), _| shown.contains(id));
     }
     pins
+}
+
+/// The classes of the rows that a page of hits comes from, which are not
+/// loaded. It keeps each label that the search asked for. A label beyond the
+/// limit of a delegated reader refuses the search, as it does when the rows
+/// are loaded.
+struct StoredClasses<'a> {
+    store: &'a LabelStore,
+    peer: &'a Peer,
+    found: RefCell<BTreeMap<u32, TimedLabel>>,
+}
+
+impl Classes for StoredClasses<'_> {
+    fn label(&self, class: u32, labels: &mut LabelDictionary) -> Option<TimedLabel> {
+        let mut found = self.found.borrow_mut();
+        if let Some(label) = found.get(&class) {
+            return Some(label.clone());
+        }
+        let shape = super::cursor::resolved_class(self.store, class)?;
+        let label = super::bindings::portable(shape)?;
+        if !self.peer.verified.admits_label(&label) {
+            return None;
+        }
+        let label = labels.intern(label).ok()?;
+        found.insert(class, label.clone());
+        Some(label)
+    }
 }
 
 impl Projection {
@@ -1059,11 +1129,7 @@ impl Projection {
                     super::ExecSpaceCore::directory_site(s, &installed.plan, installed.hash, query)
                 })
                 .ok()?
-                .map(|site| super::TextRead {
-                    query,
-                    site,
-                    classes: Default::default(),
-                })
+                .map(|site| super::TextRead { query, site })
         } else {
             search
         };
@@ -1097,6 +1163,11 @@ impl Projection {
             &query_bindings,
             &authority,
         );
+        let classes = StoredClasses {
+            store: &self.classes,
+            peer,
+            found: Default::default(),
+        };
         let result = live
             .reader
             .borrow_mut()
@@ -1105,7 +1176,7 @@ impl Projection {
                     snapshot,
                     sites: &sites,
                     expired: &Default::default(),
-                    classes: &search.classes,
+                    classes: &classes,
                 };
                 Ok(eval.prepare_search(
                     &source,
@@ -1128,16 +1199,25 @@ impl Projection {
         let Some(mut result) = result else {
             let mut site = sites[&query].clone();
             site.scan_only = true;
-            *scan = Some(super::TextRead {
-                query,
-                site,
-                classes: Default::default(),
-            });
+            *scan = Some(super::TextRead { query, site });
             return None;
         };
-        let mut resolved = search.classes;
-        let mut selected = Vec::new();
-        for row in result.rows.drain(..) {
+        let mut resolved = classes.found.into_inner();
+        let mut selected: Vec<_> = result
+            .rows
+            .drain(..)
+            .map(|row| client::ConfirmedRow {
+                relation,
+                row: row.into(),
+            })
+            .collect();
+        live.reader
+            .borrow_mut()
+            .read(|s| {
+                super::layout::fit_earlier_plan(&installed.plan, s, &self.classes, &mut selected)
+            })
+            .ok()?;
+        for client::ConfirmedRow { row, .. } in &selected {
             for &id in row
                 .field_labels
                 .values()
@@ -1154,10 +1234,6 @@ impl Projection {
                     slot.insert(labels.intern(label).ok()?);
                 }
             }
-            selected.push(client::ConfirmedRow {
-                relation,
-                row: row.into(),
-            });
         }
         client::update_rows(
             &mut self.world,
@@ -1184,10 +1260,7 @@ pub(in crate::directory) struct Fanout {
     plans: BTreeMap<PlanHash, PublicationPlan>,
 }
 
-type PublicationPlan = (
-    std::sync::Arc<commonfabric_core_ir::plan::ExecutablePlan>,
-    Option<Vec<u8>>,
-);
+type PublicationPlan = (std::sync::Arc<PlanAsset>, Option<Vec<u8>>);
 
 impl Fanout {
     // Only immutable code and its lock are common to this publication.

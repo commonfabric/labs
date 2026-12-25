@@ -231,6 +231,36 @@ fn child_resolves_the_second_hop_without_extending_the_parent_window() {
     )));
 }
 
+/// A row that lacks a value which the plan requires. A save can have removed
+/// the field while an instance on the earlier plan still shows it.
+#[test]
+fn a_row_without_a_required_value_reaches_a_child() {
+    let mut f = Fixture::new();
+    f.world
+        .rows
+        .get_mut(&key(3))
+        .unwrap()
+        .fields
+        .remove(&KEY)
+        .unwrap();
+    let packed = f.pack("reader", "reader").unwrap();
+    let fields = &packed.support[&key(3)].fields;
+    assert_eq!(fields[&KEY.0].reason, Some(UnavailableReason::Error));
+    assert_eq!(fields[&COUNT.0].reason, None);
+    let image = [((VIEW, 0), packed)].into();
+    let mut first = baseline(&f.parent);
+    first.rows.clear();
+    first.plans.push(PlanBytes {
+        hash: f.child.verified().hash(),
+        bytes: encode_executable(f.child.verified().executable()).unwrap(),
+    });
+    let mut core = BrowserCore::default();
+    let views = views::diff(&Default::default(), &image);
+    core.first_with_views(first, vec![], vec![], views).unwrap();
+    let batch = core.tick_composed(0.).unwrap();
+    hole(&batch.roots, 7);
+}
+
 #[test]
 fn a_cycle_and_repeated_roots_deliver_each_target_once() {
     let mut f = Fixture::new();
@@ -445,8 +475,8 @@ fn references_in_uncaptured_columns_do_not_start_a_traversal() {
     assert!(!packed.support.contains_key(&key(1)));
 }
 
-#[test]
-fn nested_computed_capture_accepts_a_present_optional_reference_in_a_local_row() {
+/// Paints a parent whose child has a child of its own with a computed input.
+fn nested_computed_capture(fails: bool) -> Vec<Command> {
     let mut f = Fixture::new();
     let leaf = f.child.verified();
     let mut middle = child();
@@ -518,7 +548,19 @@ fn nested_computed_capture_accepts_a_present_optional_reference_in_a_local_row()
             field: COUNT,
         },
     );
-    let function = capture.finish(&mut middle, LINK, link);
+    let function = if fails {
+        let text = plan_type(&mut middle, TypeDef::String);
+        let constant = ConstantId(middle.constants.len() as u32);
+        let value = "no input".into();
+        let value = Literal::String { value };
+        middle.constants.push(Constant::Value { ty: text, value });
+        let reason = capture.add(text, Operation::Constant { constant });
+        let function = capture.finish(&mut middle, LINK, link);
+        middle.functions[function.0 as usize].body.exit = Exit::Fault { reason };
+        function
+    } else {
+        capture.finish(&mut middle, LINK, link)
+    };
     let sub_plan = SubPlanUseId(0);
     middle.sub_plans.insert(
         sub_plan,
@@ -551,8 +593,15 @@ fn nested_computed_capture_accepts_a_present_optional_reference_in_a_local_row()
     }
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
-    let paint = core.tick_composed(0.).unwrap();
-    let mut mounts = paint.children.iter().filter_map(|c| match c {
+    let children = core.tick_composed(0.).unwrap().children;
+    assert!(core.tick_composed(1.).unwrap().children.is_empty());
+    children
+}
+
+#[test]
+fn nested_computed_capture_accepts_a_present_optional_reference_in_a_local_row() {
+    let children = nested_computed_capture(false);
+    let mut mounts = children.iter().filter_map(|c| match c {
         Command::MountSlot {
             instance, parent, ..
         } => Some((*instance, &parent.instance)),
@@ -561,6 +610,22 @@ fn nested_computed_capture_accepts_a_present_optional_reference_in_a_local_row()
     let (outer, _) = mounts.next().unwrap();
     let (inner, parent) = mounts.next().unwrap();
     assert_eq!(*parent, InstanceRef::Explicit(outer));
-    assert!(paint.children.iter().any(|c| matches!(c,Command::Render(Change::SetHole{instance,value,..}) if *instance==InstanceRef::Explicit(inner) && *value.value==Value::Int(81))));
-    assert!(core.tick_composed(1.).unwrap().children.is_empty());
+    assert!(children.iter().any(|c| matches!(c,Command::Render(Change::SetHole{instance,value,..}) if *instance==InstanceRef::Explicit(inner) && *value.value==Value::Int(81))));
+}
+
+/// The position of a child whose input failed stays empty, without an error
+/// and without an effect on the child around it.
+#[test]
+fn a_child_whose_computed_input_fails_is_not_mounted() {
+    let children = nested_computed_capture(true);
+    let mounts = children
+        .iter()
+        .filter(|command| matches!(command, Command::MountSlot { .. }));
+    let working = nested_computed_capture(false);
+    let working = working
+        .iter()
+        .filter(|command| matches!(command, Command::MountSlot { .. }));
+    assert_eq!(mounts.count() * 2, working.count());
+    let failed = |command: &Command| matches!(command, Command::SlotError { .. });
+    assert!(!children.iter().any(failed), "{children:?}");
 }

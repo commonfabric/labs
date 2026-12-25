@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_abi::space::Genesis;
-use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
+use commonfabric_core_exec::roles::{Role, SpaceRoles, everyone_reads, role};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
@@ -37,6 +37,11 @@ pub trait Revocations: Send + Sync {
     -> Option<bool>;
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()>;
 }
+
+/// The longest lifetime of a delegation of any kind that a server accepts by
+/// default, 30 days in milliseconds. A revocation ends a delegation sooner
+/// (IDENT-18).
+pub const DEFAULT_LIFETIME_MS: u64 = 30 * 86_400_000;
 
 /// RULING-PENDING(IDENT-8) Explicit per-kind caps in milliseconds.
 #[derive(Clone)]
@@ -85,9 +90,9 @@ impl Revocations for Local {
 impl Policy {
     pub(super) fn local() -> Self {
         Self {
-            represents_ms: 30 * 86_400_000,
-            acts_for_ms: 3_600_000,
-            reads_for_ms: 30 * 86_400_000,
+            represents_ms: DEFAULT_LIFETIME_MS,
+            acts_for_ms: DEFAULT_LIFETIME_MS,
+            reads_for_ms: DEFAULT_LIFETIME_MS,
             revocations: Arc::new(Local::default()),
         }
     }
@@ -96,6 +101,26 @@ impl Policy {
         self.revocations
             .revoked(&link.issuer, link.id, &link.delegate)
             != Some(false)
+    }
+
+    /// Whether the revocation of one of `session`'s delegations, or of its
+    /// read grant, is on record, so that no later check can accept them.
+    /// Unavailable records are no such evidence: they refuse the session for
+    /// as long as they are unavailable.
+    pub(crate) fn on_record(&self, session: &crate::interconnect::SessionDelegation) -> bool {
+        let revoked = |issuer: &MlDsa65Did, id, delegate: &MlDsa65Did| {
+            self.revocations.revoked(issuer, id, delegate) == Some(true)
+        };
+        session
+            .chain
+            .iter()
+            .filter_map(|link| Delegation::decode(link).ok())
+            .any(|link| revoked(&link.issuer, link.id, &link.delegate))
+            || session
+                .reads_for
+                .as_ref()
+                .and_then(|grant| ReadDelegation::decode(grant).ok())
+                .is_some_and(|grant| revoked(&grant.issuer, grant.id, &grant.delegate))
     }
 
     fn accepts(&self, link: &Delegation) -> bool {
@@ -677,6 +702,18 @@ impl Verified {
         self.policy.as_ref().is_none_or(|p| p.revoked(link))
     }
 
+    /// Whether one of `revocations` revokes a link of the chain or the read
+    /// grant.
+    pub(crate) fn revoked_by(&self, revocations: &[Revocation]) -> bool {
+        revocations.iter().any(|revocation| {
+            self.links.iter().any(|link| revocation.revokes(link))
+                || self
+                    .read
+                    .as_ref()
+                    .is_some_and(|(grant, _)| revocation.revokes(grant))
+        })
+    }
+
     pub(crate) fn accepts(&self, link: &Delegation) -> bool {
         self.policy.as_ref().is_some_and(|p| p.accepts(link))
     }
@@ -701,10 +738,6 @@ impl Verified {
             .contains(&crate::auth::did(id).parse().expect("canonical DID"))
     }
 
-    pub(crate) fn restricts_verbs(&self) -> bool {
-        self.authority.scope.verbs != Covered::All
-    }
-
     pub(crate) fn permits(&self, lineage: LineageId, verb: &str) -> bool {
         self.cap().can_write()
             && self
@@ -714,11 +747,23 @@ impl Verified {
                 .contains(&(lineage, verb.to_owned()))
     }
 
-    /// Reserved owner metadata is private to the access principal.
+    /// Reserved owner metadata is private to the access principal. The same
+    /// test covers what that principal's home space governs, since a home's
+    /// owner is always one of its readers.
     pub(crate) fn owner_metadata(&self) -> bool {
         self.admits_label(&Label {
             confidentiality: vec![vec![Atom::User(self.authority.issuer.to_string())]],
             ..Default::default()
+        })
+    }
+
+    /// Whether the read delegation admits what the person's home governs.
+    pub(crate) fn admits_read_home(&self) -> bool {
+        self.read.as_ref().is_some_and(|(_, r)| {
+            r.scope
+                .reads
+                .as_ref()
+                .is_none_or(|bound| bound.contains(&r.reads_for_principal))
         })
     }
 
@@ -785,6 +830,7 @@ impl Verified {
     ) -> Result<bool, Closing> {
         self.live(time)?;
         if self.role(space, members).is_some_and(Role::can_read)
+            && self.admits_space(members)
             && self.admits_label(label)
             && admits(self.access_principal(), label)
         {
@@ -792,9 +838,38 @@ impl Verified {
         }
         Ok(self.reader(&space.digest()).is_some_and(|person| {
             role(person, members).is_some_and(Role::can_read)
+                && self.admits_read_space(members)
                 && self.admits_read_label(label)
                 && admits(person, label)
         }))
+    }
+
+    /// Whether the stated bound admits what the space governs: data written
+    /// with no label, which has no class for [`Self::admits_label`] to test
+    /// (D38, IDENT-17). Every release from a space makes both tests.
+    pub(crate) fn admits_space(&self, members: &SpaceRoles) -> bool {
+        Self::bound_admits_space(&self.authority.scope, self.access_principal(), members)
+    }
+
+    /// The same test under the bound of a read delegation.
+    pub(crate) fn admits_read_space(&self, members: &SpaceRoles) -> bool {
+        self.read.as_ref().is_some_and(|(_, r)| {
+            let person = PrincipalId(r.reads_for_principal.digest());
+            Self::bound_admits_space(&r.scope, person, members)
+        })
+    }
+
+    // The space's label is one clause: its readers, and the viewer, who can be
+    // a `sender` shown its own outcomes (SHARE-15). It flows to the bound when
+    // everyone reads the space, or when the bound names one of those principals.
+    fn bound_admits_space(scope: &Scope, viewer: PrincipalId, members: &SpaceRoles) -> bool {
+        scope.reads.as_ref().is_none_or(|bound| {
+            everyone_reads(members)
+                || bound.iter().any(|id| {
+                    let id = PrincipalId(id.digest());
+                    id == viewer || role(id, members).is_some_and(Role::can_read)
+                })
+        })
     }
 
     pub(crate) fn admits_label(&self, label: &Label) -> bool {

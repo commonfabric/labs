@@ -203,8 +203,21 @@ impl NameBudget {
                 Json::Object(decoded)
             }
             Value::Union(tag, value) => {
+                // A call takes `null` and the other values of `T | null` without
+                // the name of a case.
+                let unnamed = |case: &&Field| case.id == *tag;
+                let null = match schema {
+                    Some(Type::Union(cases)) => cases.iter().find(|case| case.ty.is_null()),
+                    _ => None,
+                };
+                let beside = schema.and_then(Type::beside_null);
+                if null.filter(unnamed).is_some() {
+                    Json::Null
+                } else if let (Some(case), Some(value)) = (beside.filter(unnamed), value) {
+                    self.output_as(value, base, Some(&case.ty))?
+                }
                 // A named case has the form a call takes.
-                if let Some(Type::Union(cases)) = schema
+                else if let Some(Type::Union(cases)) = schema
                     && let Some(case) = cases.iter().find(|case| case.id == *tag)
                 {
                     let name = self.copy(&case.name)?;
@@ -277,6 +290,15 @@ pub fn outcome(reply: &Outcome, address: &Address) -> Result<Json> {
         }
         _ => return Err("Expected full event reply".into()),
     })
+}
+
+/// The case that a value written without a case name belongs to. JSON null
+/// needs no name in any union, and the other values of `T | null` need none.
+fn unnamed_case<'a>(union: &'a Type, v: &Json) -> Option<&'a Field> {
+    match union {
+        Type::Union(cases) if v.is_null() => cases.iter().find(|f| f.ty.is_null()),
+        _ => union.beside_null(),
+    }
 }
 
 fn fields<'a>(fs: &'a [Field], args: &'a Json) -> Result<Vec<(&'a Field, &'a Json)>> {
@@ -421,7 +443,7 @@ async fn input(
         },
         Type::Opened(_) => return Err(invalid().into()),
         Type::Optional(t) => {
-            if v.is_null() {
+            if v.is_null() && !t.admits_null() {
                 Input::Undefined
             } else {
                 Input::Some(Box::new(
@@ -470,6 +492,12 @@ async fn input(
             }
         }
         Type::Union(fs) => {
+            if let Some(f) = unnamed_case(t, v) {
+                return Ok(Input::Union {
+                    tag: f.id,
+                    payload: Box::new(Box::pin(input(client, instances, &f.ty, v, base)).await?),
+                });
+            }
             if v.as_object().is_some_and(|object| object.len() != 1) {
                 return Err(invalid().into());
             }
@@ -477,6 +505,11 @@ async fn input(
                 .iter()
                 .find(|f| v.as_str() == Some(&f.name) || v.get(&f.name).is_some())
                 .ok_or_else(invalid)?;
+            // The server takes the name alone where the case has no value of
+            // its own, and only there.
+            if v.is_string() != matches!(&f.ty, Type::Scalar(name) if name == "unit") {
+                return Err(invalid().into());
+            }
             if v.is_string() {
                 Input::Enum(f.id)
             } else {
@@ -759,6 +792,33 @@ mod tests {
     }
 
     #[test]
+    fn a_nullable_argument_needs_no_case_name() {
+        let case = |id, name: &str| Field {
+            id,
+            name: id.to_string(),
+            optional: false,
+            label: String::new(),
+            ty: Type::Scalar(name.into()),
+        };
+        let [null, text, flag] = [case(0, "null"), case(1, "string"), case(2, "bool")];
+        let found = |cases: &[&Field], v: Json| {
+            let union = Type::Union(cases.iter().map(|case| (*case).clone()).collect());
+            unnamed_case(&union, &v).map(|f| f.id)
+        };
+
+        assert_eq!(found(&[&null, &text], Json::Null), Some(0));
+        assert_eq!(found(&[&null, &text], json!("2026-01-02")), Some(1));
+
+        assert_eq!(found(&[&null, &text, &flag], Json::Null), Some(0));
+        assert_eq!(
+            found(&[&null, &text, &flag], json!({"1": "2026-01-02"})),
+            None
+        );
+
+        assert_eq!(found(&[&text, &flag], Json::Null), None);
+    }
+
+    #[test]
     fn a_delivery_charges_repeated_field_and_literal_names() -> Result<()> {
         let base = crate::parse_lenient("cf://example.com", None)?;
         let field = |name: &str, ty| Field {
@@ -817,6 +877,40 @@ mod tests {
             names.output_as(&done, &base, None)?,
             json!({"tag":5,"value":{"0":"Ada"}})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn null_and_the_value_beside_it_print_without_a_case_name() -> Result<()> {
+        let base = crate::parse_lenient("cf://example.com", None)?;
+        let case = |id: u32, ty: &str| Field {
+            id,
+            name: id.to_string(),
+            optional: false,
+            label: String::new(),
+            ty: Type::Scalar(ty.into()),
+        };
+        let mut names = NameBudget::default();
+        let mut print = |cases: &[Field], tag, value: Option<Value>| {
+            let value = Value::Union(tag, value.map(Box::new));
+            names.output_as(&value, &base, Some(&Type::Union(cases.to_vec())))
+        };
+        let [null, text, flag, unit] = [
+            case(0, "null"),
+            case(1, "string"),
+            case(2, "bool"),
+            case(1, "unit"),
+        ];
+        let milk = || Some(Value::Text(b"milk".to_vec()));
+        let two = [null.clone(), text.clone()];
+        assert_eq!(print(&two, 0, Some(Value::Unit))?, Json::Null);
+        assert_eq!(print(&two, 1, milk())?, json!("milk"));
+        // Three cases need their names, and `null` does not.
+        let three = [null.clone(), text, flag];
+        assert_eq!(print(&three, 0, Some(Value::Unit))?, Json::Null);
+        assert_eq!(print(&three, 1, milk())?, json!({"1":"milk"}));
+        // A case without a value is known only by its name.
+        assert_eq!(print(&[null, unit], 1, None)?, json!("1"));
         Ok(())
     }
 

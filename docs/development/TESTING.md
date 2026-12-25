@@ -11,8 +11,14 @@ Choose the suite by what the change exercises. Run from the checkout root.
 | One Deno package | `(cd runtime/navigation && deno task test)` |
 | Rust engine, server, CLI and harness | `(cd runtime/core && cargo test --locked --workspace)` |
 | Native compilation of patterns and tests, plan verification and locks | `deno task check-row-patterns` |
+| What a compiler change does to the plans of unchanged patterns | `deno task compare-row-plans` |
+| Whether a server can update its own Home, Proposals and Profile patterns | `deno task check-system-patterns` |
 | Authored scenarios | `bin/cf test patterns/` |
 | Browser and deployment integration | `deno task integration` |
+
+A focused Rust run selects the whole workspace and names its targets, as in
+`(cd runtime/core && cargo test --locked --workspace --test space_admin_wire)`;
+"Choosing what Cargo builds" in `runtime/core/README.md` says why.
 
 Run the workspace type check separately. Package tasks can pass
 `--no-check` to Deno. For a focused pattern run, pass its directory to
@@ -97,20 +103,27 @@ deno task test-gap --dry-run   # what would run, and what it is projected to cos
 deno task test-gap             # run it
 ```
 
-It finds the test files the change reaches through their imports, takes away
-every test the pull request's default selection runs, and runs the rest,
-choosing them nearest the change first and passing over any that would take
-the run past ten minutes of work as the selection's cost model prices it.
-`--seconds` sets another budget, and `--base` the ref the change is measured
-against. A run that runs tests ends with the block described in
-[What a run ends with](#what-a-run-ends-with).
-After it come anything the run could not clean up, the failing tests that
-pull requests hold back as too flaky, which do not fail the run, and the test
-units left out, among them any this machine lacks something for.
-[Running locally what a pull request leaves out](test-selection.md#running-locally-what-a-pull-request-leaves-out)
-has the detail. A `ci:` label on the pull request makes continuous integration
-itself run more or less; `AGENTS.md`, "Instructions for committing to this
-repository", says when each is worth its cost.
+It finds the test files the change reaches through their imports or through a
+data file whose path the text literals in them or in a module they import spell
+out, and the Rust test programs of a changed crate and of every crate that
+depends on it, takes away every test the pull request's default selection runs,
+and runs the rest, choosing them nearest the change first and passing over any
+that would take the run past ten minutes of work as the selection's cost model
+prices it. `--seconds` sets another budget, and `--base` the ref the change is
+measured against. A run that runs tests ends with the block described in [What a
+run ends with](#what-a-run-ends-with). After it come anything the run could not
+clean up, the failing tests that pull requests hold back as too flaky, which do
+not fail the run, and the test units left out by name, among them any this
+machine lacks something for, with the commands that run the Rust ones. The last
+line says how many units and tests neither the pull request nor the run covers,
+except those that a stopped run did not get to: a warning reports that. Read
+both before you write that every test the change reaches has passed, and say so
+only of the ways of reaching that the section below names. [Running locally what
+a pull request leaves
+out](test-selection.md#running-locally-what-a-pull-request-leaves-out) has the
+detail. A `ci:` label on the pull request makes continuous integration itself
+run more or less; `AGENTS.md`, "Instructions for committing to this repository",
+says when each is worth its cost.
 
 ### Every test has to pass on its own
 
@@ -506,8 +519,8 @@ runs the Chrome reload test. When invoking the harness directly, set
 For a signed harness deployment, run these commands in `runtime/core/`.
 
 ```sh
-cargo build --locked -p commonfabric-core-cf --bin cf
-cargo test --locked -p harness-binary --test fabric -- --include-ignored
+cargo build --locked --workspace --bin cf
+cargo test --locked --workspace --test fabric -- --include-ignored
 ```
 
 ### Tests that start Deno

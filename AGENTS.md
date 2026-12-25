@@ -63,6 +63,14 @@ it, or file it as an open problem if the change at hand cannot fix it. A
 document, comment, or historical record that says a weakness is accepted,
 deliberate, or out of scope is not a reason to leave it.
 
+A refusal that no label, no missing evidence and no stated limit requires is a
+defect too. Something that is broken, away or ended is not such a refusal, and
+says so. Read `docs/development/runtime-layers.md` before you add, move or
+remove a check, a refusal or a label rule in the runtime, and before you treat
+another space, another server, an agent or one particular pattern differently.
+It says which part of the runtime decides what, and why the usual reasons for a
+restriction do not hold.
+
 ### Writing Code
 
 Before writing or changing code anywhere in this tree, read
@@ -104,6 +112,12 @@ If `CF_TEST_RECORDS_KEY_FILE` is unset and no reporting key is installed
 file that does not exist, mention once per session, as a friendly suggestion,
 that `deno task test-records-key setup` is worth running once your user
 contributes regularly (`docs/development/test-records.md`, "Getting a key").
+
+If a test run prints `test records: Google no longer accepts the reporting key`,
+test runs on this machine are not reported: the key has stopped being accepted,
+for example because it was revoked or its account disabled. Tell your user once
+per session, in a message that starts with 🐸, that
+`deno task test-records-key setup` makes a new key.
 
 ### Pattern Development
 
@@ -193,17 +207,20 @@ show the developer a keychain password dialog
 
 Before committing, squashing, or otherwise getting a branch ready to be reviewed
 or landed: Execute repo-wide `deno fmt --check`, `deno lint` and
-`deno task check`, and run all relevant tests. A pull request's continuous
+`deno task
+check`, and run all relevant tests. A pull request's continuous
 integration runs only part of the suite. `deno task test-gap` runs, within a
-ten-minute budget, the tests the change reaches through its imports that the
-pull request will not run; prefer it to choosing tests by hand
-(`docs/development/TESTING.md`, "Running what a pull request leaves out"). The
-type check is its own step: a package's `test` task runs its tests, and whatever
-those happen to type-check on the way is no substitute for checking the
-workspace. In `patterns/` the workspace check covers browser modules and shared
-contracts. Run `deno task check-row-patterns` to compile the patterns and their
-tests with Rust, verify plans and check locks. Run `bin/cf test patterns/` to
-execute the tests.
+ten-minute budget, the tests the change reaches through its imports, its data
+files or its Rust crates that the pull request will not run; prefer it to
+choosing tests by hand (`docs/development/TESTING.md`, "Running what a pull
+request leaves out"). Its last line counts the tests that it left out, and a
+warning names those that a stopped run did not reach. The type check is its own
+step: a package's `test` task runs its tests, and whatever those happen to
+type-check on the way is no substitute for checking the workspace. In
+`patterns/` the workspace check covers browser modules and shared contracts. Run
+`deno task check-row-patterns` to compile the patterns and their tests with
+Rust, verify plans and check locks. Run `bin/cf test patterns/` to execute the
+tests.
 
 A pull request's `ci:` label changes how much its continuous integration runs
 ([details](docs/development/test-selection.md#how-continuous-integration-runs-the-lanes)).

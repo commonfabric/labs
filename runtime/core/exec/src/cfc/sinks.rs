@@ -36,6 +36,10 @@ pub(crate) fn sink_at(
         Value::Text(s) => String::from_utf16(&s.to_utf16()).ok(),
         _ => None,
     };
+    // A failed value writes nothing, so it has no text to check. The place
+    // can still learn that it failed, so the ceilings below apply.
+    let failed = matches!(*datum.value, Value::Reason(_));
+    let absent = failed || *datum.value == Value::Undefined;
     let ceiling = match sink {
         // Action names belong to the static template. Even a cleared viewer
         // cannot supply one through a property hole.
@@ -48,7 +52,8 @@ pub(crate) fn sink_at(
             return Ok(false);
         }
         SinkClass::BlobSource => {
-            return Ok(matches!(*datum.value, Value::Blob(_) | Value::Undefined)
+            return Ok(absent
+                || matches!(*datum.value, Value::Blob(_))
                 || matches!(&*datum.value, Value::Some(inner) if matches!(*inner.value, Value::Blob(_))));
         }
         SinkClass::InsideLink
@@ -60,7 +65,7 @@ pub(crate) fn sink_at(
             let Some(ceiling) = world.policies.get(policy) else {
                 return Ok(false);
             };
-            if string.is_none()
+            if (string.is_none() && !failed)
                 || !labels
                     .can_access_id(display, ceiling)
                     .map_err(|_| Refusal::Refused)?
@@ -68,6 +73,7 @@ pub(crate) fn sink_at(
                 return Ok(false);
             }
             if let Some(floor) = world.integrity.get(policy)
+                && !failed
                 && !labels
                     .satisfies_integrity_id(floor, &datum.label)
                     .map_err(|_| Refusal::Refused)?
@@ -77,7 +83,7 @@ pub(crate) fn sink_at(
             ceiling.clone()
         }
         SinkClass::Url
-            if *datum.value == Value::Undefined
+            if absent
                 || string
                     .as_deref()
                     .is_some_and(commonfabric_core_verify::safe_url) =>
@@ -88,7 +94,7 @@ pub(crate) fn sink_at(
             labels.public()
         }
         SinkClass::Style
-            if *datum.value == Value::Undefined
+            if absent
                 || string
                     .as_deref()
                     .is_some_and(commonfabric_core_verify::safe_style) =>
@@ -129,7 +135,7 @@ pub(crate) fn sink_at(
                 && (property.index_key().eq_ignore_ascii_case(b"url")
                     || property.index_key().eq_ignore_ascii_case(b"avatar")) =>
         {
-            if *datum.value != Value::Undefined
+            if !absent
                 && !string
                     .as_deref()
                     .is_some_and(commonfabric_core_verify::safe_preview_url)
@@ -262,6 +268,55 @@ mod tests {
                 public,
                 "{property}"
             );
+        }
+    }
+
+    #[test]
+    fn a_failed_value_needs_no_valid_text_but_keeps_to_the_ceiling() {
+        use commonfabric_core_ir::plan::UnavailableReason;
+        let mut labels = LabelDictionary::new();
+        let reader = Atom::User("reader".into());
+        let display = Clearance::new(
+            &make_principal(0, std::slice::from_ref(&reader)),
+            &[],
+            MemoPosition::default(),
+        );
+        let secret = labels
+            .intern(Label {
+                confidentiality: vec![vec![reader]],
+                ..Default::default()
+            })
+            .unwrap();
+        let property = |name: &str| SinkClass::ComponentProperty {
+            property: name.into(),
+        };
+        // An address and the property of a component can leave the page.
+        for (sink, public, private) in [
+            (SinkClass::Style, true, true),
+            (SinkClass::BlobSource, true, true),
+            (SinkClass::Url, true, false),
+            (property("url"), true, false),
+            (property("avatar"), true, false),
+            // Without its claim the component could show any author's text.
+            (property("requiredTextIntegrity"), false, false),
+            (property("data-ui-action"), false, false),
+        ] {
+            for (label, allowed) in [(labels.public(), public), (secret.clone(), private)] {
+                let failed = Datum::new(Value::Reason(UnavailableReason::Error), label);
+                assert_eq!(
+                    sink_allowed(
+                        &sink,
+                        false,
+                        &failed,
+                        &World::default(),
+                        &display,
+                        &mut labels
+                    )
+                    .unwrap(),
+                    allowed,
+                    "{sink:?}"
+                );
+            }
         }
     }
 

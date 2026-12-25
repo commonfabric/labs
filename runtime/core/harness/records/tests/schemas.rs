@@ -14,12 +14,16 @@ use std::{
 use commonfabric_core_address as address;
 use commonfabric_core_kernel as kernel;
 use harness_records::{
-    BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, CapturedCommand, Class, Digest, EffectClass,
-    Ending, Event, INDEX_FILE, Label, LoopClass, LoopTool, METHODS, Message, PartContent, Profile,
-    PromptEvidence, PromptPart, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS, Request,
-    RunOutcome, SecretDigest, SentEvent, SentReport, SentRunOutcome, ShownEvent, Snapshot,
-    TerminalReport, ToolEffect, ToolOutcome, WithheldEvent, WorkerResult, bundle, index,
-    label::KERNEL_FORMS, reencode, schema_revisions,
+    Attachment, BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, CapturedCommand, Class,
+    Confidentiality, ConnectParams, ConnectionSecret, ContextReplacement, Cut,
+    DescribedContextReplacement, DescribedLimits, DescribedNetwork, Digest, Disposition,
+    EffectClass, Ending, Event, INDEX_FILE, Label, Limits, LoopClass, LoopTool, METHODS, Message,
+    ModelView, NetworkPosture, Owed, PartContent, Profile, ProfileOwed, PromptEvidence, PromptPart,
+    PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS, ReportedSource, ReportedSources, Request,
+    ResultSchema, RunOutcome, SchemaPlace, SecretDigest, SentEvent, SentReport, SentRunOutcome,
+    ShownEvent, ShownOutcome, ShownView, Snapshot, SourceRead, TerminalReport, ToolCallOutcome,
+    ToolEffect, ToolOutcome, WithheldEvent, WorkerResult, bundle, index, label::KERNEL_FORMS,
+    reencode, schema_revisions,
 };
 use serde_json::{Value, json};
 use support::{Marks, Validator};
@@ -92,7 +96,7 @@ fn t_run_8_generated_schemas_equal_the_committed_ones() {
             text == rendered(schema),
             "`schemas/{file}` is not what the types generate. If the change to the types is \
              meant, give each changed record its next revision in `src/lib.rs`, then run \
-             `{WRITE}=1 cargo test -p harness-records --test schemas` from `runtime/core` \
+             `{WRITE}=1 cargo test --workspace --test schemas` from `runtime/core` \
              and commit the files it writes.",
         );
     }
@@ -355,7 +359,18 @@ fn integrity_atoms() -> Vec<kernel::IntegrityAtom> {
         IntegrityAtom::RepresentsPrincipal {
             subject: "did:key:ada".into(),
         },
+        IntegrityAtom::AuthoredFor {
+            principal: "did:key:ada".into(),
+            delegate: "did:key:agent".into(),
+        },
         IntegrityAtom::PromptSlotInfluence(Box::new(influence())),
+        IntegrityAtom::PromptSlotBound(Box::new(kernel::CommandCapture {
+            kernel_name: "commonfabric-server".into(),
+            subject: "did:key:ada".into(),
+            surface: "bakery".into(),
+            event_id: "e1".into(),
+            value_digest: [3; 32],
+        })),
     ]
 }
 
@@ -376,7 +391,9 @@ fn integrity_variant(atom: &kernel::IntegrityAtom) -> &'static str {
         },
         IntegrityAtom::RuntimeImage { .. } => "runtime_image",
         IntegrityAtom::RepresentsPrincipal { .. } => "represents_principal",
+        IntegrityAtom::AuthoredFor { .. } => "authored_for",
         IntegrityAtom::PromptSlotInfluence(_) => "prompt_slot_influence",
+        IntegrityAtom::PromptSlotBound(_) => "prompt_slot_bound",
     }
 }
 
@@ -418,7 +435,9 @@ fn t_run_8_the_label_schema_admits_every_atom_the_kernel_writes() {
             "external_ingest: tool",
             "runtime_image",
             "represents_principal",
+            "authored_for",
             "prompt_slot_influence",
+            "prompt_slot_bound",
         ],
     );
 
@@ -729,9 +748,9 @@ fn t_run_8_a_record_that_names_another_schema_is_refused() {
     );
 
     // A later revision is kept as its writer stated it.
-    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 7 });
+    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 8 });
     let later: Snapshot = serde_json::from_str(&snapshot.to_string()).unwrap();
-    assert_eq!(later.schema.revision, 7);
+    assert_eq!(later.schema.revision, 8);
 }
 
 #[test]
@@ -806,14 +825,15 @@ fn t_run_6_a_sent_event_is_the_stored_event_without_what_a_caller_is_never_sent(
         kinds.insert(event.body.kind());
 
         // The members the stored record has and the sent one lacks: the
-        // labels, each raw record, how a resource is found, the operator's
-        // detail of a failure, and the stamps of the event and of a report
-        // in it.
+        // labels, each raw record, how a resource is found, what a run read,
+        // the operator's detail of a failure, and the stamps of the event and
+        // of a report in it.
         let mut expected = document.clone();
         without_members(&mut expected, &["raw", "labels", "locator", "detail"]);
         expected.as_object_mut().unwrap().remove("schema");
         if let Some(report) = expected.pointer_mut("/body/report") {
             report.as_object_mut().unwrap().remove("schema");
+            report.as_object_mut().unwrap().remove("sources");
         }
         let sent = serde_json::to_value(SentEvent::Shown(Box::new(ShownEvent::from(&event))));
         let sent = sent.unwrap();
@@ -1051,11 +1071,12 @@ fn t_run_6_no_message_of_the_control_protocol_can_hold_what_an_export_alone_hold
 }
 
 #[test]
-fn t_run_6_a_sent_report_cannot_say_how_a_resource_is_found() {
+fn t_run_6_a_sent_report_cannot_say_how_a_resource_is_found_or_what_a_run_read() {
     let bundle = committed(BUNDLE_FILE);
     let reached = reachable(&bundle, &["SentEvent", "SentReport", "SessionResult"]);
     assert!(reached.contains("SentResource"));
     assert!(!reached.contains("Resource") && !reached.contains("CallResource"));
+    assert!(!reached.contains("ReportedSources") && !reached.contains("SourceRead"));
     let (_, members) = label_positions(&bundle, &reached);
     assert!(!members.contains("locator"));
 
@@ -1079,6 +1100,9 @@ fn t_run_6_a_sent_report_cannot_say_how_a_resource_is_found() {
         .map(String::as_str)
         .collect();
     assert_eq!(members, ["kind", "removal", "retention"]);
+    // It does not say what the run read.
+    assert!(event_with("/body/report/sources/listed/0")["body"]["report"].is_object());
+    assert_eq!(sent.pointer("/body/report/sources"), None);
 }
 
 //
@@ -1801,7 +1825,9 @@ fn t_run_14_an_example_snapshot_describes_every_tool_it_offers() {
                 .collect();
             for tool in entry["tools"].as_array().unwrap().iter().map(text) {
                 assert!(described.contains(tool), "{file}: no descriptor of {tool}");
-                offered.insert(tool);
+                if provider["not_offered"].get(tool).is_none() {
+                    offered.insert(tool);
+                }
             }
         }
         assert_eq!(
@@ -2128,7 +2154,7 @@ fn agent_16_a_loop_tools_descriptor_states_the_members_of_its_committed_input() 
     };
     let mut seen = BTreeSet::new();
     for tool in LoopTool::ALL {
-        let descriptor = tool.descriptor();
+        let descriptor = tool.descriptor(&LoopTool::ALL);
         assert_eq!(descriptor.name.as_str(), tool.name());
         assert_eq!(LoopTool::named(tool.name()), Some(tool));
         assert_eq!(serde_json::to_value(tool).unwrap(), json!(tool.name()));
@@ -2160,7 +2186,7 @@ fn agent_16_a_loop_tools_descriptor_states_the_members_of_its_committed_input() 
         .map(|ending| serde_json::to_value(ending).unwrap())
         .collect();
     assert_eq!(
-        LoopTool::Finish.descriptor().input_schema["properties"]["how"]["enum"],
+        LoopTool::Finish.descriptor(&[]).input_schema["properties"]["how"]["enum"],
         Value::Array(endings)
     );
 }
@@ -2235,6 +2261,68 @@ fn the_public_label_is_the_one_with_no_clause_and_no_atom() {
         integrity: [integrity_atoms().remove(0)].into_iter().collect(),
     };
     assert!(!Label::from(vouched).is_public());
+}
+
+#[test]
+fn a_confidentiality_declaration_claims_no_integrity() {
+    let clauses = json!([[{ "user": "did:key:ada" }]]);
+    let declared: Confidentiality = serde_json::from_value(clauses.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(declared.label()).unwrap(),
+        json!({ "confidentiality": clauses, "integrity": [] })
+    );
+}
+
+#[test]
+fn a_connection_secret_is_not_shown_when_debugged() {
+    let params = ConnectParams {
+        secret: Some(ConnectionSecret("open-sesame".into())),
+        ..Default::default()
+    };
+    let shown = format!("{params:?}");
+    assert!(!shown.contains("open-sesame"), "{shown}");
+    assert!(shown.contains("ConnectionSecret(..)"), "{shown}");
+}
+
+/// Decodes a profile's member, describes it, and checks that a caller is
+/// told what the profile says.
+#[track_caller]
+fn described<P, D>(stated: Value)
+where
+    P: serde::de::DeserializeOwned,
+    D: for<'a> From<&'a P> + serde::Serialize,
+{
+    let profile: P = serde_json::from_value(stated.clone()).unwrap();
+    assert_eq!(serde_json::to_value(D::from(&profile)).unwrap(), stated);
+}
+
+#[test]
+fn run_2_a_description_states_the_limits_of_its_profile() {
+    let mut limits = json!({
+        "model_requests": 1,
+        "tool_calls": 2,
+        "elapsed_ms": 3,
+        "output_bytes": 4,
+        "model_attempts": 5,
+    });
+    described::<Limits, DescribedLimits>(limits.clone());
+    limits["context_tokens"] = json!(6);
+    limits["cost"] = json!({ "amount": 7.5, "currency": "USD" });
+    described::<Limits, DescribedLimits>(limits);
+
+    for network in [
+        json!({ "posture": "none" }),
+        json!({ "posture": "constrained", "destinations": ["bakery.example"] }),
+        json!({ "posture": "general" }),
+    ] {
+        described::<NetworkPosture, DescribedNetwork>(network);
+    }
+    for replacement in [
+        json!({ "when": "never" }),
+        json!({ "when": "at-share", "share": 0.5 }),
+    ] {
+        described::<ContextReplacement, DescribedContextReplacement>(replacement);
+    }
 }
 
 #[test]
@@ -2403,4 +2491,241 @@ fn a_malformed_prompt_declaration_refuses_the_profile() {
         assert!(validator.check("Profile", &p).is_err(), "{invalid}");
         assert!(serde_json::from_value::<Profile>(p.clone()).is_err());
     }
+}
+
+#[test]
+fn agent_15_a_result_schema_keeps_the_text_its_author_wrote() {
+    let text = r#"{ "type": "object", "required": ["b", "a"], "minProperties": 2.0 }"#;
+    let schema: ResultSchema = serde_json::from_str(text).unwrap();
+
+    assert_eq!(schema.text(), text);
+    assert_eq!(serde_json::to_string(&schema).unwrap(), text);
+    let value: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(*schema.value(), value);
+    // Two schemas are one where their texts are, and not only their values.
+    assert_eq!(schema, schema.clone());
+    let encoded = ResultSchema::from(value.clone());
+    assert_eq!(encoded.value(), schema.value());
+    assert_eq!(encoded.text(), value.to_string());
+    assert_ne!(encoded, schema);
+    assert!(format!("{schema:?}").contains("minProperties"));
+    // A text that JSON admits and a value cannot hold is no schema.
+    assert!(serde_json::from_str::<ResultSchema>(r#"{ "maximum": 1e999 }"#).is_err());
+}
+
+#[test]
+fn agent_15_a_profile_says_where_its_schema_is_shown_or_does_not() {
+    for (written, place) in [
+        (json!({ "schema": true }), None),
+        (
+            json!({ "schema": true, "shown": "instructions" }),
+            Some(SchemaPlace::Instructions),
+        ),
+        (
+            json!({ "schema": true, "shown": "prompt" }),
+            Some(SchemaPlace::Prompt),
+        ),
+    ] {
+        let owed: ProfileOwed =
+            serde_json::from_value(json!({ "result": written.clone() })).unwrap();
+        let ProfileOwed::Result { schema, shown } = &owed else {
+            panic!("{owed:?} is no result");
+        };
+        assert_eq!((schema.value(), *shown), (&json!(true), place));
+        assert_eq!(
+            serde_json::to_value(&owed).unwrap(),
+            json!({ "result": written })
+        );
+        // What the run owes is the same wherever the schema is shown.
+        assert_eq!(
+            Owed::from(owed),
+            Owed::Result {
+                schema: json!(true)
+            }
+        );
+    }
+    let receipt = ProfileOwed::Receipt {
+        name: "sent".into(),
+    };
+    assert_eq!(
+        Owed::from(receipt),
+        Owed::Receipt {
+            name: "sent".into()
+        }
+    );
+    let elsewhere = json!({ "result": { "schema": true, "shown": "tool" } });
+    assert!(serde_json::from_value::<ProfileOwed>(elsewhere).is_err());
+}
+
+#[test]
+fn agent_16_submit_result_says_that_it_ends_the_run_where_nothing_else_does() {
+    let ends = "an accepted submission ends the run after this turn";
+    let alone = LoopTool::SubmitResult.descriptor(&[LoopTool::SubmitResult]);
+    assert!(alone.description.contains(ends));
+    let beside = LoopTool::SubmitResult.descriptor(&LoopTool::ALL);
+    assert!(!beside.description.contains(ends));
+    assert_eq!(alone.input_schema, beside.input_schema);
+}
+
+//
+// What a run read (TOOL-6, T-TOOL-18)
+//
+
+/// The outcome of the call `call`, which read `sources` and showed the model
+/// all that it returned.
+fn call_that_read(call: &str, label: &Label, sources: Vec<SourceRead>) -> ToolCallOutcome {
+    let event = event_with("/body/raw/outcome");
+    let mut outcome: ToolCallOutcome = serde_json::from_value(event["body"].clone()).unwrap();
+    outcome.record.call = call.into();
+    outcome.record.outcome = ShownOutcome {
+        disposition: Disposition::Ok,
+        view: Some(ShownView {
+            text: String::new(),
+            fields: None,
+            attachments: vec![],
+            cut: None,
+        }),
+    };
+    let raw = outcome.raw.as_mut().unwrap();
+    raw.label = Some(label.clone());
+    raw.outcome = Some(ToolOutcome {
+        view: Some(ModelView::default()),
+        sources,
+        ..ToolOutcome::of(Disposition::Ok)
+    });
+    outcome
+}
+
+/// Compares the list and not `left_out`, which counts the reads after the
+/// thousandth source. No example has that many, and one states a count only
+/// so that an example uses the member.
+#[test]
+fn t_tool_18_an_example_report_lists_what_the_outcomes_of_its_run_showed() {
+    let mut listed = 0;
+    for (session, events) in sessions() {
+        let mut runs: BTreeMap<&str, ReportedSources> = BTreeMap::new();
+        for event in &events {
+            let Some(run) = event["run"].as_str() else {
+                continue;
+            };
+            let read = runs.entry(run).or_default();
+            if event["kind"] == "tool-call-outcome" {
+                read.add(&serde_json::from_value(event["body"].clone()).unwrap());
+            }
+            if let Some(report) = event.pointer("/body/report") {
+                let report: TerminalReport = serde_json::from_value(report.clone()).unwrap();
+                assert_eq!(report.sources.listed, read.listed, "{session} {run}");
+                listed += read.listed.len();
+            }
+        }
+    }
+    assert!(listed >= 4);
+}
+
+#[test]
+fn t_tool_18_a_source_is_listed_once_for_each_label_with_the_calls_that_read_it() {
+    let hours = SourceRead::page("https://mill.example/hours".into(), Digest::of(b"07:00"));
+    let part = SourceRead {
+        whole: false,
+        ..hours.clone()
+    };
+    let notes = SourceRead::file("notes.md".into(), b"Twelve loaves of rye.");
+    let public = Label::default();
+    let private: Label = serde_json::from_value(json!({
+        "confidentiality": [[{ "user": "ada" }]], "integrity": []
+    }))
+    .unwrap();
+    let mut sources = ReportedSources::default();
+    assert!(sources.is_empty());
+
+    for (call, label, read) in [
+        ("first", &public, vec![part.clone()]),
+        ("second", &public, vec![hours.clone(), hours.clone()]),
+        ("third", &private, vec![part.clone(), notes.clone()]),
+    ] {
+        sources.add(&call_that_read(call, label, read));
+    }
+
+    let listed = |read: &SourceRead, label: &Label, calls: &[&str]| ReportedSource {
+        read: read.clone(),
+        label: Some(label.clone()),
+        calls: calls.iter().map(|call| (*call).into()).collect(),
+    };
+    assert_eq!(
+        sources,
+        ReportedSources {
+            listed: vec![
+                listed(&hours, &public, &["first", "second"]),
+                listed(&part, &private, &["third"]),
+                listed(&notes, &private, &["third"]),
+            ],
+            left_out: 0,
+        }
+    );
+}
+
+#[test]
+fn t_tool_18_a_source_is_whole_only_where_the_model_was_shown_all_that_was_read() {
+    type Change = fn(&mut ToolCallOutcome);
+    let cases: [(&str, Change, Option<bool>); 7] = [
+        ("all of it", |_| {}, Some(true)),
+        (
+            "a view that was cut",
+            |call| {
+                let view = call.record.outcome.view.as_mut().unwrap();
+                view.cut = Some(Cut {
+                    shown_bytes: 6,
+                    whole_bytes: 21,
+                });
+            },
+            Some(false),
+        ),
+        (
+            "an attachment that was left out",
+            |call| {
+                let returned = call.raw.as_mut().unwrap().outcome.as_mut().unwrap();
+                returned.view.as_mut().unwrap().attachments = vec![Attachment {
+                    digest: Digest::of(b"a photo"),
+                    media_type: "image/png".into(),
+                    bytes: 7,
+                }];
+            },
+            Some(false),
+        ),
+        (
+            "an outcome that was withheld",
+            |call| {
+                call.record.outcome.disposition = Disposition::Withheld {
+                    class: Class::authority(),
+                };
+            },
+            None,
+        ),
+        ("no view", |call| call.record.outcome.view = None, None),
+        ("no raw record", |call| call.raw = None, None),
+        (
+            "no provider that was invoked",
+            |call| call.raw.as_mut().unwrap().outcome = None,
+            None,
+        ),
+    ];
+    for (case, change, whole) in cases {
+        let notes = SourceRead::file("notes.md".into(), b"Twelve loaves of rye.");
+        let mut call = call_that_read("read", &Label::default(), vec![notes]);
+        change(&mut call);
+        let mut sources = ReportedSources::default();
+        sources.add(&call);
+        let listed: Vec<_> = sources.listed.iter().map(|s| s.read.whole).collect();
+        assert_eq!(listed, Vec::from_iter(whole), "{case}");
+    }
+}
+
+#[test]
+fn t_tool_18_a_report_counts_the_reads_after_its_thousandth_source() {
+    let read = (0..1002)
+        .map(|n| SourceRead::file(format!("{n}.md"), b"rye"))
+        .collect();
+    let mut sources = ReportedSources::default();
+    sources.add(&call_that_read("read", &Label::default(), read));
+    assert_eq!((sources.listed.len(), sources.left_out), (1000, 2));
 }

@@ -132,7 +132,7 @@ pub type PolicyKey = (LineageId, PolicyId);
 
 /// A writer floor can gain requirements but cannot lose them (§8.12.4.1).
 /// Keep disjunctions intact. An alternative is not itself a requirement.
-fn retains_floor(current: &IntegrityExpr, proposed: &IntegrityExpr) -> bool {
+pub(crate) fn retains_floor(current: &IntegrityExpr, proposed: &IntegrityExpr) -> bool {
     fn conjuncts(expr: &IntegrityExpr) -> Vec<&IntegrityExpr> {
         let mut result = Vec::new();
         let mut pending = vec![expr];
@@ -146,9 +146,14 @@ fn retains_floor(current: &IntegrityExpr, proposed: &IntegrityExpr) -> bool {
         result
     }
     let required = conjuncts(proposed);
-    conjuncts(current)
-        .iter()
-        .all(|term| required.contains(term))
+    conjuncts(current).iter().all(|term| {
+        required.iter().any(|next| match (next, term) {
+            (IntegrityExpr::Atom { atom: next }, IntegrityExpr::Atom { atom: term }) => {
+                next.implies(term)
+            }
+            _ => next == term,
+        })
+    })
 }
 
 /// Store declarations carry requirements separately from value evidence.
@@ -253,6 +258,29 @@ impl LabelPosition {
         };
         (tag << 32) | i64::from(id)
     }
+
+    /// Reports whether an encoded slot still holds the same label after a row
+    /// moves from `previous` to `schema`. An index can keep its number and
+    /// cover other fields.
+    pub(crate) fn kept(
+        position: i64,
+        previous: &crate::schema::Schema,
+        schema: &crate::schema::Schema,
+    ) -> bool {
+        let id = position as u32;
+        let index = |index| {
+            let name = crate::schema::index_name(index);
+            let next = schema.indexes.get(&name);
+            next.is_some() && next == previous.indexes.get(&name)
+        };
+        match position >> 32 {
+            5 => schema.fields.contains_key(&id),
+            6..=8 => schema.fields.get(&id).is_some_and(|field| field.reference),
+            10 => index(Index::Declared(id)),
+            11 => index(Index::Inverse(id)),
+            _ => true,
+        }
+    }
 }
 
 // Only committed reader snapshots publish this immutable prefix. Writer
@@ -263,6 +291,10 @@ pub(crate) struct GrantCache {
     state: Arc<GrantState>,
 }
 
+/// The class of each committed label. A projection shares this table while the
+/// store that it came from can still add classes.
+pub type Shapes = Arc<HashMap<FactoredLabel, LabelClassId>>;
+
 /// The committed label dictionary and policy state of one space.
 #[derive(Default)]
 pub struct LabelStore {
@@ -271,7 +303,7 @@ pub struct LabelStore {
     dictionary: LabelDictionary,
     classes: Vec<ClassEntry>,
     class_ids: HashMap<LabelId, LabelClassId>,
-    shapes: HashMap<FactoredLabel, LabelClassId>,
+    shapes: Shapes,
     atoms: BTreeMap<StoredAtom, u32>,
     policies: PolicySet,
     grant_state: Arc<GrantState>,
@@ -474,12 +506,23 @@ impl LabelStore {
         self.shapes.get(label).copied()
     }
 
+    /// Returns the table that `find_class` reads.
+    pub fn shapes(&self) -> Shapes {
+        self.shapes.clone()
+    }
+
     /// Returns the class shape with expiry slots, for comparing or transporting
     /// definitions. Use a bound label for time-dependent decisions.
     pub fn class_shape(&self, id: LabelClassId) -> Option<&FactoredLabel> {
         self.classes
             .get(id as usize)
             .map(|entry| &entry.class.label)
+    }
+
+    /// Whether a value of this class can be read by everyone. Its author does not
+    /// matter.
+    pub fn is_public(&self, id: LabelClassId) -> bool {
+        self.class_shape(id).is_some_and(FactoredLabel::is_public)
     }
 
     /// Resolves a class with no unbound expiry slots to a kernel handle.
@@ -694,7 +737,7 @@ impl LabelStore {
 
     fn add_class(&mut self, id: LabelClassId, class: Class, handle: TimedLabel) {
         self.class_ids.insert(handle.class_id(), id);
-        self.shapes.insert(class.label.clone(), id);
+        Arc::make_mut(&mut self.shapes).insert(class.label.clone(), id);
         self.classes.push(ClassEntry { handle, class });
     }
 
@@ -958,6 +1001,30 @@ fn class_entry<'a>(
     } else {
         staged.get(index - base.classes.len())
     }
+}
+
+/// Deletes the deadline bindings of slots that a new layout removes or
+/// redefines. They must stay until the layout is current.
+pub(crate) fn retire_bindings(
+    db: &Database,
+    relation: RelationKey,
+    previous: &crate::schema::Schema,
+    schema: &crate::schema::Schema,
+) -> crate::binding::Result<()> {
+    let positions = db.query(
+        "SELECT DISTINCT position FROM label_deadlines WHERE lineage = ? AND relation = ?",
+        params![relation.lineage.0, relation.relation.0],
+        |row| row.get::<_, i64>(0),
+    )?;
+    for position in positions {
+        if !LabelPosition::kept(position, previous, schema) {
+            db.execute(
+                "DELETE FROM label_deadlines WHERE lineage = ? AND relation = ? AND position = ?",
+                params![relation.lineage.0, relation.relation.0, position],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn row_label_positions(

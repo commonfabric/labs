@@ -9,7 +9,7 @@ use crate::{
 };
 use oxc_ast::{AstKind, ast::*};
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::symbol::SymbolId;
+pub(crate) use oxc_syntax::symbol::SymbolId;
 use std::{
     collections::{BTreeMap as Map, BTreeSet as Set},
     rc::Rc,
@@ -24,12 +24,24 @@ mod bodies;
 mod calls;
 pub(crate) mod exchange;
 mod expressions;
+mod groups;
+pub(crate) mod matches;
+mod temporal;
+pub(crate) use bodies::finite;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
+pub(crate) use temporal::{DateUse, Temporal};
 type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
 pub(crate) type Fields = Map<String, Field>;
 type Attributes = Vec<(String, Option<Ty>)>;
+/// What to write instead of an operation that does not take `unknown`.
+pub(crate) const UNKNOWN: &str =
+    "Check a value of type `unknown` with `decode<Order>(item)`, and use its `value`.";
+
+/// What to write instead of the `time` of a pattern's context as a value.
+pub(crate) const TIME: &str = "Call `time` with its period where you need the time, as in `time({ minutes: 15 })`. It is not a value that a pattern can keep or pass on.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
     pub ty: Ty,
@@ -93,8 +105,12 @@ pub(crate) enum Ty {
     Bytes,
     Blob,
     View,
-    Regex,
+    Regex(Rc<matches::Regex>),
+    /// What a regular expression with these groups found in a text.
+    Match(Rc<[matches::Group]>),
     Record(Rc<Fields>),
+    /// The requested headers of a response, under the names of the request.
+    Headers(Rc<Fields>),
     Row(Key, Rc<Fields>),
     Ref(Key),
     Tuple(Rc<Vec<Ty>>),
@@ -126,8 +142,11 @@ pub(crate) enum Ty {
     Namespace(String),
     Builtin(String),
     Method(Rc<Ty>, String),
+    /// A value of the standard `Temporal` object, and the constructor of one.
+    Temporal(Temporal),
+    Constructor(Temporal),
 }
-/// What a function changes that its caller can see, as a set.
+/// What a call of a function does besides giving a result, as a set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Effect(u8);
 impl Effect {
@@ -135,6 +154,8 @@ impl Effect {
     /// A variable or an array of an enclosing function. Lowering follows an
     /// array through its aliases and refuses a change to a stored one.
     pub const LOCAL: Self = Self(1);
+    /// Uses an operation that only the server has.
+    pub const SERVER: Self = Self(2);
     pub const STATE: Self = Self(4);
 
     pub fn has(self, other: Self) -> bool {
@@ -167,6 +188,11 @@ pub(crate) fn literal_shape(text: &commonfabric_core_ir::plan::Text) -> String {
 }
 
 impl Ty {
+    /// Whether this is the `time` of a pattern's context.
+    pub(crate) fn is_time(&self) -> bool {
+        matches!(self, Self::Author(name) if name == "time")
+    }
+
     /// Finds the case selected by a literal on a discriminating field.
     pub(crate) fn tagged_case(
         cases: &[Ty],
@@ -219,11 +245,43 @@ impl Ty {
             Self::Optional(self.into())
         }
     }
-    fn present(&self) -> Self {
+    pub(crate) fn present(&self) -> Self {
         match self {
             Self::Optional(x) | Self::Nullable(x) => x.present(),
             _ => self.clone(),
         }
+    }
+    /// Whether every value of the type is true in a condition.
+    pub(crate) fn always_true(&self) -> bool {
+        matches!(
+            self,
+            Self::Row(..)
+                | Self::Ref(_)
+                | Self::Record(_)
+                | Self::Match(_)
+                | Self::Tuple(_)
+                | Self::Array(..)
+                | Self::Map(..)
+                | Self::Set(_)
+                | Self::Bytes
+                | Self::Vector(_)
+                | Self::Headers(_)
+        ) || matches!(self, Self::Union(parts) if parts.iter().all(Self::always_true))
+    }
+    /// Reports whether the type says that a value is there. A type parameter
+    /// can stand for a type whose values can be absent.
+    pub(crate) fn excludes_absence(&self) -> bool {
+        !matches!(
+            self,
+            Self::Optional(_)
+                | Self::Undefined
+                | Self::Void
+                | Self::Opaque
+                | Self::View
+                | Self::Available(_)
+                | Self::Generic(_)
+                | Self::Parameter(..)
+        )
     }
     /// Reports whether `null` is one of the type's values.
     pub(crate) fn admits_null(&self) -> bool {
@@ -236,17 +294,30 @@ impl Ty {
     /// The type of `value` in `value ?? fallback` where the fallback is not
     /// used. LANG-96 replaces absence only, so a `null` stays. JavaScript
     /// replaces both.
-    fn without_absence(&self) -> Self {
+    pub(crate) fn without_absence(&self) -> Self {
         match self {
             Self::Optional(x) => (**x).clone(),
             _ => self.clone(),
         }
     }
-    fn string_enum(&self) -> bool {
+    pub(crate) fn string_enum(&self) -> bool {
         matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
+    }
+    /// Whether a page can show this value in one place: elements, or an instance
+    /// that can be absent or `null`.
+    pub(crate) fn placed(&self) -> bool {
+        matches!(self, Self::View) || self.shows_instance()
+    }
+    /// Whether this is an instance, or nothing in its place.
+    pub(crate) fn shows_instance(&self) -> bool {
+        matches!(self.present(), Self::Instance(_))
     }
     pub(crate) fn nullable_view(&self) -> bool {
         matches!(self, Self::Nullable(t) if **t == Self::View)
+    }
+    /// Whether this is a list of elements or of instances.
+    pub(crate) fn placed_list(&self) -> bool {
+        matches!(self.present(), Self::Array(item, _) if item.placed() || item.nullable_view())
     }
     pub(crate) fn printable(&self) -> bool {
         match self {
@@ -267,11 +338,12 @@ impl Ty {
         let (Self::Map(key, _) | Self::Set(key)) = self else {
             return Ok(());
         };
-        let key = match key.as_ref() {
-            Self::Optional(inner) => inner.as_ref(),
-            key => key,
-        };
+        let mut key = key.as_ref();
+        while let Self::Optional(inner) | Self::Nullable(inner) = key {
+            key = inner;
+        }
         match key {
+            Self::Null => true,
             Self::Row(id, _) | Self::Ref(id) => linked(id),
             Self::Principal | Self::Blob | Self::Instance(_) => true,
             _ => key.printable(),
@@ -336,7 +408,7 @@ impl Ty {
     fn shape_in_union(&self, tagged: bool) -> String {
         let kind = self.plan();
         match self {
-            T::Record(fs) | T::Row(_, fs) => {
+            T::Record(fs) | T::Headers(fs) | T::Row(_, fs) => {
                 let fields = fs
                     .iter()
                     .map(|(name, field)| {
@@ -389,7 +461,7 @@ impl Ty {
             Self::Text => "Text",
             Self::Union(_) if self.string_enum() => "Enum",
             Self::Union(_) => "Union",
-            Self::Record(_) | Self::Tuple(_) => "Record",
+            Self::Record(_) | Self::Headers(_) | Self::Tuple(_) => "Record",
             Self::Row(..) | Self::Ref(_) => "Row",
             Self::Array(_, Mode::Collection) => "Collection",
             Self::Array(..) => "Array",
@@ -415,25 +487,67 @@ impl Ty {
             Self::View => "Template",
             Self::Vector(_) => "Vector",
             Self::Available(_) => "Available",
-            Self::Regex => "RegExp",
+            Self::Regex(_) => "RegExp",
+            Self::Match(_) => "RegExp match",
             Self::Function(..) | Self::Generic(_) => "Function",
             Self::Parameter(..) => "Type parameter",
             Self::Author(_) | Self::Namespace(_) | Self::Builtin(_) | Self::Method(..) => "Binding",
+            Self::Temporal(kind) => kind.name(),
+            Self::Constructor(_) => "Binding",
         }
     }
 }
+/// A variable that a pattern declares, or the variable of a loop.
+pub(crate) struct Taken<'a> {
+    pub pattern: &'a BindingPattern<'a>,
+    pub value: &'a Expression<'a>,
+
+    /// Whether the variable takes one item of `value` after another.
+    pub each: bool,
+
+    pub kind: VariableDeclarationKind,
+}
+
+/// A variable that a parameter declares.
+pub(crate) struct Parameter<'a> {
+    pub pattern: &'a BindingPattern<'a>,
+
+    /// The place of the parameter in its function.
+    pub index: usize,
+
+    /// How many functions are around the variable.
+    pub functions: usize,
+}
+
 pub(crate) struct Source<'a> {
     pub program: &'a Program<'a>,
     pub refs: Map<u32, SymbolId>,
     pub accesses: Map<u32, &'a StaticMemberExpression<'a>>,
     pub decls: Map<SymbolId, AstKind<'a>>,
+
+    /// The variable declarators, object properties, attributes of elements and
+    /// assignments, by their start.
+    pub holders: Map<u32, AstKind<'a>>,
+
+    /// The ends of the texts, template parts and regular expressions, by their
+    /// start. A text also has its value.
+    pub literals: Map<u32, (u32, Option<&'a str>)>,
+
+    /// The variables that take a part of a value, as in `const { name } = row`,
+    /// and those of loops.
+    pub taken: Map<SymbolId, Taken<'a>>,
+
+    pub parameters: Map<SymbolId, Parameter<'a>>,
+
+    /// The ends of the assignments to variables, by their start.
+    writes: Map<u32, u32>,
+
     pub origins: Map<SymbolId, Origin>,
     pub type_only: Set<SymbolId>,
     pub value_exports: Map<SymbolId, Vec<String>>,
     pub constant: Set<SymbolId>,
     /// The symbols declared outside every function.
     module: Set<SymbolId>,
-    parameters: Set<SymbolId>,
     pub early_read: Option<&'a IdentifierReference<'a>>,
     stable: Set<SymbolId>,
     /// The variables that assignments write, by the position of the assignment.
@@ -448,18 +562,33 @@ impl<'a> Source<'a> {
         Some((file.into(), *self.refs.get(&id.span.start)?))
     }
 
+    /// The assignments to a variable, such as `to = "/a"` and `page++`.
+    pub fn assignments(&self, variable: SymbolId) -> impl Iterator<Item = Span> {
+        let assigned = self.assigned.iter();
+        let names = assigned.filter(move |(_, symbol)| **symbol == variable);
+        names.filter_map(|(&name, _)| {
+            let mut writes = self.writes.range(..=name).rev();
+            let write = writes.find(|(_, end)| **end > name);
+            write.map(|(&start, &end)| Span::new(start, end))
+        })
+    }
+
     pub fn new(program: &'a Program<'a>) -> Self {
         Self {
             program,
             refs: Map::new(),
             accesses: Map::new(),
             decls: Map::new(),
+            holders: Map::new(),
+            literals: Map::new(),
+            taken: Map::new(),
+            parameters: Map::new(),
+            writes: Map::new(),
             origins: Map::new(),
             type_only: Set::new(),
             value_exports: Map::new(),
             constant: Set::new(),
             module: Set::new(),
-            parameters: Set::new(),
             early_read: None,
             stable: Set::new(),
             assigned: Map::new(),
@@ -469,6 +598,41 @@ impl<'a> Source<'a> {
         }
     }
     pub fn index(&mut self, node: AstKind<'a>, scopes: &oxc_semantic::Scoping) {
+        if matches!(
+            node,
+            AstKind::VariableDeclarator(_)
+                | AstKind::ObjectProperty(_)
+                | AstKind::JSXAttribute(_)
+                | AstKind::AssignmentExpression(_)
+        ) {
+            self.holders.insert(node.span().start, node);
+        }
+        let span = node.span();
+        match node {
+            AstKind::StringLiteral(text) => {
+                let value = Some(text.value.as_str());
+                self.literals.insert(span.start, (span.end, value));
+            }
+            AstKind::TemplateElement(_) | AstKind::RegExpLiteral(_) => {
+                self.literals.insert(span.start, (span.end, None));
+            }
+            AstKind::AssignmentExpression(_) | AstKind::UpdateExpression(_) => {
+                self.writes.insert(span.start, span.end);
+            }
+            AstKind::VariableDeclarator(v) if v.id.get_binding_identifier().is_none() => {
+                if let Some(value) = &v.init {
+                    self.take(v, value, false);
+                }
+            }
+            AstKind::ForOfStatement(f) => {
+                if let ForStatementLeft::VariableDeclaration(left) = &f.left {
+                    for v in &left.declarations {
+                        self.take(v, &f.right, true);
+                    }
+                }
+            }
+            _ => {}
+        }
         let name = match node {
             AstKind::BindingIdentifier(id) => {
                 if let Some(symbol) = id.symbol_id.get() {
@@ -481,13 +645,21 @@ impl<'a> Source<'a> {
                 }
                 None
             }
-            AstKind::FormalParameter(p) => {
-                self.parameters.extend(
-                    p.pattern
-                        .get_binding_identifiers()
-                        .iter()
-                        .filter_map(|id| id.symbol_id.get()),
-                );
+            AstKind::FormalParameters(parameters) => {
+                for (index, p) in parameters.items.iter().enumerate() {
+                    let names = p.pattern.get_binding_identifiers();
+                    for symbol in names.iter().filter_map(|id| id.symbol_id.get()) {
+                        let around = scopes.scope_ancestors(scopes.symbol_scope_id(symbol));
+                        let functions =
+                            around.filter(|scope| scopes.scope_flags(*scope).is_function());
+                        let parameter = Parameter {
+                            pattern: &p.pattern,
+                            index,
+                            functions: functions.count(),
+                        };
+                        self.parameters.insert(symbol, parameter);
+                    }
+                }
                 None
             }
             AstKind::IdentifierReference(id) => {
@@ -536,9 +708,16 @@ impl<'a> Source<'a> {
                     .push((node.span(), "conditional type; write a concrete type"));
                 None
             }
+            AstKind::TSNonNullExpression(_) => {
+                self.forbidden.push((
+                    node.span(),
+                    "nothing checks `!` when the pattern runs. Put the value into a `const` and \
+                     test that, or give another value with `??`",
+                ));
+                None
+            }
             AstKind::TSAnyKeyword(_)
             | AstKind::TSMappedType(_)
-            | AstKind::TSNonNullExpression(_)
             | AstKind::TSIndexSignature(_)
             | AstKind::TSTemplateLiteralType(_)
             | AstKind::Decorator(_) => {
@@ -553,6 +732,19 @@ impl<'a> Source<'a> {
             if scopes.symbol_flags(s).is_const_variable() {
                 self.constant.insert(s);
             }
+        }
+    }
+
+    fn take(&mut self, v: &'a VariableDeclarator<'a>, value: &'a Expression<'a>, each: bool) {
+        let names = v.id.get_binding_identifiers();
+        for symbol in names.iter().filter_map(|id| id.symbol_id.get()) {
+            let taken = Taken {
+                pattern: &v.id,
+                value,
+                each,
+                kind: v.kind,
+            };
+            self.taken.insert(symbol, taken);
         }
     }
 }
@@ -610,11 +802,21 @@ pub(crate) struct Facts<'a> {
     pub declarations: Map<(String, u32), Rc<crate::frontend::GuestDeclaration>>,
     pub guests: Map<(String, u32), (Rc<crate::frontend::GuestDeclaration>, Rc<Ty>)>,
     pub expressions: Map<(String, u32, u32), Ty>,
-    pub bindings: Map<Key, Ty>,
+    /// The `&&` and `||` of which only the truth matters. Their operands need
+    /// no type in common.
+    pub conditions: Set<(String, u32, u32)>,
+    /// The type of each variable and parameter, by the position of its name.
+    pub bindings: Map<(String, u32), Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
-    pub utc: Map<(String, u32, u32), &'a Expression<'a>>,
+    /// Arguments in an event arrow that hold a value of the event, by their
+    /// place, with the name under which the host sends the value.
+    pub event_values: Map<(String, u32, u32), String>,
+    /// Calls and properties that `dates.ts` answers, by their place.
+    pub dates: Map<(String, u32, u32), DateUse<'a>>,
     pub public_boundary: bool,
     pub regions: Map<(String, u32), usize>,
+    /// Calls of `map` that a page shows and that give instances.
+    pub shown: Set<(String, u32, u32)>,
     pub applications: Map<(String, u32), Key>,
     pub slots: Map<(String, u32), (Key, Option<String>)>,
     pub bound_contracts: Map<(String, u32), (Ty, Ty)>,
@@ -628,8 +830,162 @@ pub(crate) struct Facts<'a> {
     pub handler_returns: Set<(String, u32, u32)>,
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
+    /// The calls of `map` over groups that each have a first row (LANG-128).
+    pub group_maps: Set<(String, u32)>,
     pub instance_writes: Map<(String, u32), (Key, String)>,
+    /// The uses of each generic function. The fields above hold the types in
+    /// its body for one use at a time.
+    pub generic: Map<Key, Generic<'a>>,
 }
+
+/// What the checker found in a generic function, for each list of type
+/// arguments. The first use is the declaration, with its type parameters open.
+pub(crate) struct Generic<'a> {
+    span: Span,
+    /// The use whose types the fields of `Facts` hold.
+    selected: usize,
+    uses: Vec<Instantiation<'a>>,
+}
+
+struct Instantiation<'a> {
+    arguments: Vec<Ty>,
+    signature: Ty,
+    /// The types in the body. Empty while this use is selected.
+    body: Facts<'a>,
+}
+
+/// The work of moving one fact.
+const FACT_WORK: usize = 32;
+
+impl<'a> Facts<'a> {
+    /// Whether `e` is an assignment, or a call that changes stored data, a
+    /// `Map` or a `Set`. A function that ends with one gives no value.
+    pub fn only_changes(&self, file: &str, e: &Expression) -> bool {
+        match e.get_inner_expression() {
+            Expression::AssignmentExpression(_) | Expression::UpdateExpression(_) => true,
+            Expression::CallExpression(c) => {
+                let call = self
+                    .calls
+                    .get(&(file.into(), c.span.start, c.span.end))
+                    .map(|(_, called, _)| called);
+                let Some(Ty::Method(of, name)) = call else {
+                    return false;
+                };
+                match (&**of, name.as_str()) {
+                    (Ty::Map(..), "set") | (Ty::Set(_), "add") => true,
+                    // These give a value, such as the length after a `push`.
+                    (Ty::Array(_, Mode::Mutable), _) => false,
+                    _ => self.writes.contains(&(file.into(), c.span.start)),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Removes the facts about a part of a file that can depend on a type
+    /// argument, and returns them.
+    fn take(&mut self, file: &str, span: Span) -> Self {
+        let names = (file.to_owned(), span.start)..(file.to_owned(), span.end);
+        let sites = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
+        Self {
+            expressions: self
+                .expressions
+                .extract_if(sites.clone(), |_, _| true)
+                .collect(),
+            bindings: self
+                .bindings
+                .extract_if(names.clone(), |_, _| true)
+                .collect(),
+            calls: self.calls.extract_if(sites.clone(), |_, _| true).collect(),
+            dates: self.dates.extract_if(sites.clone(), |_, _| true).collect(),
+            shown: self.shown.extract_if(sites, |_| true).collect(),
+            issue_attributes: self
+                .issue_attributes
+                .extract_if(names.clone(), |_, _| true)
+                .collect(),
+            writes: self.writes.extract_if(names, |_| true).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Adds facts that `take` removed. Returns the work.
+    fn put(&mut self, body: Self) -> usize {
+        let work = FACT_WORK
+            * (body.expressions.len()
+                + body.bindings.len()
+                + body.calls.len()
+                + body.dates.len()
+                + body.shown.len()
+                + body.issue_attributes.len()
+                + body.writes.len());
+        self.expressions.extend(body.expressions);
+        self.bindings.extend(body.bindings);
+        self.calls.extend(body.calls);
+        self.dates.extend(body.dates);
+        self.shown.extend(body.shown);
+        self.issue_attributes.extend(body.issue_attributes);
+        self.writes.extend(body.writes);
+        work
+    }
+
+    /// Adds a use of a generic function whose body was just checked. `selected`
+    /// holds the types of the selected use. Returns the work.
+    fn record(
+        &mut self,
+        key: &Key,
+        span: Span,
+        selected: Self,
+        arguments: Vec<Ty>,
+        signature: Ty,
+    ) -> usize {
+        let mut body = Self::default();
+        let mut work = 0;
+        if self.generic.contains_key(key) {
+            body = self.take(&key.0, span);
+            work = self.put(selected);
+        }
+        let generic = self.generic.entry(key.clone()).or_insert(Generic {
+            span,
+            selected: 0,
+            uses: vec![],
+        });
+        generic.uses.push(Instantiation {
+            arguments,
+            signature,
+            body,
+        });
+        work
+    }
+
+    /// Selects the use of a generic function with these parameter types. The
+    /// checker makes one signature for each list of type arguments, so its
+    /// identity tells the uses apart. Returns the work, or nothing for a
+    /// signature that the checker did not make.
+    pub fn select(&mut self, key: &Key, parameters: &Rc<Vec<Ty>>) -> Option<usize> {
+        let Some(mut generic) = self.generic.remove(key) else {
+            return Some(0);
+        };
+        let mut work = generic.uses.len();
+        let found = generic.uses.iter().position(
+            |use_| matches!(&use_.signature, Ty::Function(own, ..) if Rc::ptr_eq(own, parameters)),
+        );
+        if let Some(found) = found
+            && found != generic.selected
+        {
+            let selected = &mut generic.uses[generic.selected];
+            selected.body = self.take(&key.0, generic.span);
+            work += self.put(std::mem::take(&mut generic.uses[found].body));
+            generic.selected = found;
+        }
+        self.generic.insert(key.clone(), generic);
+        found.map(|_| work)
+    }
+}
+
+/// What to do about a value that can be `undefined`. A test of `list[i]` says
+/// nothing about the next `list[i]`, so the test needs a name.
+const ABSENT: &str = "The value can be undefined here. Put it into a `const` and test that, use \
+                      `?.`, or give another value with `??`.";
 
 struct Checker<'a, 'b> {
     facts: Facts<'a>,
@@ -649,6 +1005,8 @@ struct Checker<'a, 'b> {
     active: Set<Key>,
     params: Map<Key, Ty>,
     flow: Flow,
+    /// Whether the checker reads a test again to narrow what it tested.
+    narrows: bool,
     /// The number of loops around the code being checked.
     loops: usize,
     /// What holds at every `continue` of the innermost loop.
@@ -670,15 +1028,36 @@ struct Checker<'a, 'b> {
     session_reads: usize,
     session_bindings: Set<Key>,
     session_guard: bool,
+    /// The expression that stands as a child of an element, just before it is
+    /// checked. A page can show another kind of value in each arm of it.
+    place: Option<Span>,
+    /// What the callback of each `map` that stands as a child returns. Each row
+    /// shows it as a child too.
+    placed_results: Set<(String, u32, u32)>,
+    /// The left side of a logical expression that stands as a child, just before
+    /// it is checked, and the operator.
+    left_side: Option<(Span, &'a str)>,
+    /// The spread arguments of calls, by the position of the list.
+    spreads: Set<(String, u32)>,
+    /// The reads of the first row of a group that has one (only the group of
+    /// `NaN` may have none), by position.
+    first_rows: Set<(String, u32)>,
     depth: usize,
     bodies: Vec<Span>,
+
+    /// Whether the function being checked gives no value where it ends with a
+    /// change.
+    gives_no_change: bool,
+
+    /// Whether nothing uses the result of the next function to check: a handler
+    /// or a callback of `forEach`.
+    result_unused: bool,
     for_each: Option<Span>,
     inline_reducer: Option<&'a FunctionBody<'a>>,
     functions: Vec<(Key, bool)>,
     /// The function declarations and arrow constants being checked, with the
     /// innermost last.
     defining: Vec<Key>,
-    instantiations: Map<Key, Vec<(Vec<Ty>, Ty)>>,
 }
 pub(crate) fn check<'a>(
     sources: &Map<&'a str, Source<'a>>,
@@ -704,6 +1083,7 @@ pub(crate) fn check<'a>(
         active: Set::new(),
         params: Map::new(),
         flow: Flow::default(),
+        narrows: false,
         loops: 0,
         continues: None,
         breaks: None,
@@ -714,13 +1094,19 @@ pub(crate) fn check<'a>(
         session_reads: 0,
         session_bindings: Set::new(),
         session_guard: false,
+        place: None,
+        placed_results: Set::new(),
+        left_side: None,
+        spreads: Set::new(),
+        first_rows: Set::new(),
         depth: 0,
         bodies: vec![],
+        gives_no_change: false,
+        result_unused: false,
         for_each: None,
         inline_reducer: None,
         functions: vec![],
         defining: vec![],
-        instantiations: Map::new(),
     };
     let mut errors = vec![];
     for (&file, s) in sources {
@@ -871,7 +1257,7 @@ impl<'a> Checker<'a, '_> {
     fn charge_type(&mut self, t: &Ty) -> Result<()> {
         self.step(|c| {
             match t {
-                T::Record(fs) | T::Row(_, fs) => {
+                T::Record(fs) | T::Headers(fs) | T::Row(_, fs) => {
                     for (k, f) in fs.iter() {
                         c.budget.charge(&c.file, k.len())?;
                         c.charge_type(&f.ty)?;
@@ -921,6 +1307,7 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(())
     }
+    /// Checks that `a` can stand where `b` is expected.
     fn require(&mut self, a: &Ty, b: &Ty, s: Span) -> Result<()> {
         if self.assignable(a, b)? {
             Ok(())
@@ -943,6 +1330,23 @@ impl<'a> Checker<'a, '_> {
                         y.plan()
                     )
                 };
+            } else if let T::Optional(value) = a
+                && a.present() != T::Opaque
+                && self.assignable(value, b)?
+            {
+                message.push_str(&format!(". {ABSENT}"));
+            } else if a.present() == T::Opaque {
+                message = if b.present() == T::Opaque {
+                    "This value of type `unknown` can be absent. Compare it with `undefined` first."
+                } else {
+                    UNKNOWN
+                }
+                .into();
+            } else if b.present() == T::Opaque {
+                message = "Only a value from parsed JSON can have the type `unknown`, as in \
+                           `const page: { items: unknown[] } = JSON.parse(text)`. Write the type \
+                           of this value."
+                    .into();
             } else if a.admits_null() && !b.admits_null() {
                 message = match (a, b) {
                     (T::Null, T::Optional(_)) => {
@@ -964,8 +1368,7 @@ impl<'a> Checker<'a, '_> {
     fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
         self.step(|c| {
             Ok(match (a, b) {
-                (_, T::Opaque)
-                | (T::Undefined, T::Void | T::Optional(_))
+                (T::Undefined, T::Void | T::Optional(_))
                 | (T::Null, T::Nullable(_))
                 | (T::Literal(_) | T::Text, T::String)
                 | (T::Numeric(_), T::Number)
@@ -1101,6 +1504,94 @@ impl<'a> Checker<'a, '_> {
         if a.wide() == b.wide() && !matches!(a, T::Literal(_)) {
             return Ok(a.wide());
         }
+        // One side can be absent, and the other `null`.
+        let (value, optional) = (
+            a.present(),
+            a != a.without_absence() || b != b.without_absence(),
+        );
+        let common = (value == b.present()).then(|| {
+            let value = match a.admits_null() || b.admits_null() {
+                true => T::Nullable(value.into()),
+                false => value,
+            };
+            if optional { value.optional() } else { value }
+        });
         self.union(vec![a, b], s)
+            .or_else(|error| common.ok_or(error))
+    }
+
+    /// Whether a value of one of these types is never one of the other type.
+    fn differ(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
+        let (a, b) = (a.present().wide(), b.present().wide());
+        let text = |ty: &Ty| *ty == T::String || ty.string_enum();
+        Ok(!(text(&a) && text(&b)) && !self.assignable(&a, &b)? && !self.assignable(&b, &a)?)
+    }
+
+    /// The type of `a ?? b` and of `a || b`, whose sides are `sides`. A page
+    /// shows each side in a place of its own if the two are never the same kind
+    /// of value.
+    fn fallback(
+        &mut self,
+        child: bool,
+        sides: [(&'a Expression<'a>, Ty); 2],
+        s: Span,
+    ) -> Result<Ty> {
+        let [(_, a), (_, b)] = &sides;
+        if child && !matches!(b, T::Null | T::Undefined) && self.differ(a, b)? {
+            for (side, ty) in &sides {
+                self.showable(side, ty)?;
+            }
+            return Ok(T::View);
+        }
+        self.choice(child, sides, None, s)
+    }
+
+    /// The type of an expression that gives one of two values. They need no
+    /// common type if a page shows one of them in the place of the other.
+    fn choice(
+        &mut self,
+        child: bool,
+        [(first, a), (second, b)]: [(&'a Expression<'a>, Ty); 2],
+        declared: Option<&Ty>,
+        s: Span,
+    ) -> Result<Ty> {
+        // Instances with different interfaces stand in different places, also
+        // where a text field would tell their records apart.
+        if child
+            && declared.is_none()
+            && a.shows_instance()
+            && b.shows_instance()
+            && self.differ(&a, &b)?
+        {
+            return Ok(T::View);
+        }
+        if !(child && (a.placed_list() || b.placed_list())) {
+            match (self.join(a.clone(), b.clone(), s), declared) {
+                // Two records can differ in a field that the declared type
+                // allows both to have, such as one that can be `null`.
+                (Err(_), Some(declared))
+                    if self.assignable(&a, declared)? && self.assignable(&b, declared)? =>
+                {
+                    return Ok(declared.clone());
+                }
+                (Err(_), _) if a.placed() && b.placed() => return Ok(T::View),
+                (Err(_), _) if [&a, &b].iter().all(|t| t.placed() || t.nullable_view()) => {
+                    return Ok(T::Nullable(T::View.into()));
+                }
+                (Err(error), _) if !child => return Err(error),
+                (Err(_), _) => {}
+                (Ok(ty), _) => {
+                    let partial = child && ty != T::View && ty.present() == T::View;
+                    return Ok(if partial && !ty.nullable_view() {
+                        T::View
+                    } else {
+                        ty
+                    });
+                }
+            }
+        }
+        self.showable(first, &a)?;
+        self.showable(second, &b)?;
+        Ok(T::View)
     }
 }

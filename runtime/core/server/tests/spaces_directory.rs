@@ -46,7 +46,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
 use tokio_tungstenite::{
@@ -81,6 +81,7 @@ async fn device_enrollment_establishes_only_the_verified_issuers_home() {
         open_enrolled(
             server.addr,
             2,
+            ClientKind::Row,
             vec![chain],
             None,
             vec![],
@@ -180,6 +181,7 @@ async fn a_revoked_device_cannot_enroll_on_a_new_server_with_a_saved_genesis() {
         open_enrolled(
             addr,
             2,
+            ClientKind::Row,
             vec![grant.clone()],
             None,
             vec![],
@@ -233,6 +235,165 @@ async fn a_revoked_device_cannot_enroll_on_a_new_server_with_a_saved_genesis() {
     ));
     a.stop().await;
     b.stop().await;
+}
+
+/// T-IDENT-6.
+#[tokio::test]
+async fn a_revocation_ends_an_agents_month_of_access_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let start = now() / 1000 * 1000;
+    let month = 30 * 86_400_000u64;
+    let link = |lifetime| {
+        Delegation::issue(
+            &key(1),
+            key(2).did().clone(),
+            Some(key(99).did().clone()),
+            Kind::ActsFor,
+            Scope::ALL,
+            start,
+            Some(start + lifetime),
+        )
+        .unwrap()
+    };
+    let bytes = |value: Vec<u8>| {
+        commonfabric_core_abi::space::arguments(&[(1, call::Value::Bytes(value))].into()).unwrap()
+    };
+    let server = Server::configured(temp.path(), 99, SessionConfig::default()).await;
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, start)).await);
+
+    let excessive = link(month + 1000).encode().unwrap();
+    assert!(matches!(
+        server.open(2, vec![excessive.clone()]).await.1,
+        Control::Refused { .. }
+    ));
+    let record = event(
+        home,
+        7,
+        SpaceVerbId::RecordDelegation,
+        bytes(excessive),
+        None,
+    );
+    assert!(!matches!(
+        invoke(&mut owner, record).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+
+    let accepted = link(month);
+    let chain = vec![accepted.encode().unwrap()];
+    let record = event(
+        home,
+        8,
+        SpaceVerbId::RecordDelegation,
+        bytes(chain[0].clone()),
+        None,
+    );
+    assert!(matches!(
+        invoke(&mut owner, record).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    let (mut agent, reply) = server.open(2, chain.clone()).await;
+    assert!(matches!(reply, Control::Welcome { .. }), "{reply:?}");
+    subscribe(&mut agent, home, 1).await;
+
+    let proof = commonfabric_core_identity::Revocation::sign(
+        &key(1),
+        key(1).did().clone(),
+        Target::Id(accepted.id),
+    )
+    .unwrap();
+    let revoke = event(
+        home,
+        9,
+        SpaceVerbId::RevokeDelegation,
+        bytes(proof.encode().unwrap()),
+        None,
+    );
+    assert!(matches!(
+        invoke(&mut owner, revoke).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    // The agent sends nothing. The server closes its session by itself.
+    assert!(matches!(
+        Control::decode(&receive(&mut agent).await),
+        Some(Control::Closing {
+            reason: commonfabric_core_abi::session::Closing::Authority,
+            ..
+        })
+    ));
+    assert!(matches!(
+        server.open(2, chain.clone()).await.1,
+        Control::Refused { .. }
+    ));
+    server.stop().await;
+    let server = Server::configured(temp.path(), 99, SessionConfig::default()).await;
+    assert!(matches!(
+        server.open(2, chain).await.1,
+        Control::Refused { .. }
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_delegation_that_home_holds_is_rejected_and_leaves_no_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::Represents,
+        Scope::ALL,
+        start,
+        Some(start + 60_000),
+    )
+    .unwrap();
+    let arguments = commonfabric_core_abi::space::arguments(
+        &[(1, call::Value::Bytes(link.encode().unwrap()))].into(),
+    )
+    .unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let home = (id(1), create(&mut owner, &genesis(1, 1, start)).await);
+    let record = |n| {
+        event(
+            home,
+            n,
+            SpaceVerbId::RecordDelegation,
+            arguments.clone(),
+            None,
+        )
+    };
+    assert!(matches!(
+        invoke(&mut owner, record(7)).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+
+    let file = sharded_path(&temp.path().join("directory/data"), home.0).join("space.sqlite");
+    let store =
+        rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    // Every connection sees another's commit as a new version.
+    let version = || -> i64 {
+        store
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = version();
+    for _ in 0..2 {
+        assert!(matches!(
+            &invoke(&mut owner, record(8)).await.replies[0].kind,
+            Outcome::Rejected { reason } if reason.class() == ReasonClass::Guard
+        ));
+    }
+    assert_eq!(version(), before);
+    // The same event still returns its own outcome.
+    assert!(matches!(
+        invoke(&mut owner, record(7)).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    drop(store);
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -347,6 +508,291 @@ fn t_space_1_crash_before_publication_removes_the_whole_unpublished_store() {
         dir.create(founder, &genesis(10, 1, 1).genesis).unwrap(),
         CreateResult::Created { .. }
     ));
+}
+
+/// Two spaces with a reader each, on a server that has stopped.
+async fn two_stopped_spaces(dir: &Path) -> [Space; 2] {
+    let server = Server::start(dir, 99).await;
+    let (mut owner, first) = setup(&server).await;
+    let second = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    for (n, space) in [(1, first), (2, second)] {
+        let verb = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut owner, space, n, verb).await;
+    }
+    server.stop().await;
+    [first, second]
+}
+
+fn remove_catalog(root: &Path) {
+    for name in ["catalog.sqlite", "catalog.sqlite-wal", "catalog.sqlite-shm"] {
+        let file = root.join(name);
+        if file.exists() {
+            fs::remove_file(file).unwrap();
+        }
+    }
+}
+
+fn move_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::rename(from, to).unwrap();
+}
+
+#[tokio::test]
+async fn t_space_1_a_start_keeps_spaces_whose_registrations_are_missing() {
+    // The registrations that are missing, and whether anything but the
+    // databases came back from the backup.
+    for (missing, empty, journals) in [(2, false, true), (2, true, true), (2, true, false)]
+        .into_iter()
+        .chain([(1, true, true)])
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("directory");
+        let spaces = two_stopped_spaces(dir.path()).await;
+        let saved = dir.path().join("saved");
+        remove_catalog(&root);
+        move_tree(&root.join("records"), &saved.join("records"));
+        if empty {
+            fs::create_dir(root.join("records")).unwrap();
+        }
+        if missing == 1 {
+            let kept = |root: &Path| sharded_path(&root.join("records"), spaces[0].0);
+            fs::create_dir_all(kept(&root).parent().unwrap()).unwrap();
+            fs::copy(kept(&saved), kept(&root)).unwrap();
+        }
+        if !journals {
+            move_tree(&root.join("restore"), &saved.join("restore"));
+        }
+        let databases = spaces.map(|(space, _)| {
+            let data = sharded_path(&root.join("data"), space);
+            data.join("space.sqlite")
+        });
+        let content = databases.each_ref().map(|file| fs::read(file).unwrap());
+        // Another start finds the same files and gives the same answer.
+        for _ in 0..2 {
+            let Err(refusal) = Directory::open(&root, policy()) else {
+                panic!("The directory opened with {missing} registrations missing");
+            };
+            let refusal = refusal.to_string();
+            let count = format!("for {missing} of the spaces in ");
+            assert!(refusal.contains(&count), "{refusal}");
+            for (n, (space, _)) in spaces.iter().enumerate() {
+                let named = refusal.contains(&registration_shard(*space));
+                assert_eq!(named, n + missing >= 2, "{refusal}");
+                assert!(!refusal.contains(&hex(space)), "{refusal}");
+            }
+            let found = databases.each_ref().map(|file| fs::read(file).unwrap());
+            assert!(found == content, "A start changed a database");
+        }
+
+        for name in ["records", "restore"] {
+            if saved.join(name).exists() {
+                let _ = fs::remove_dir_all(root.join(name));
+                fs::rename(saved.join(name), root.join(name)).unwrap();
+            }
+        }
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        for (n, space) in [10, 11].into_iter().zip(spaces) {
+            let found = create(&mut owner, &genesis(n, 1, u64::from(n) - 3)).await;
+            assert_eq!(found, space.1);
+            // Only a member can read the space.
+            let mut reader = server.connect(2).await;
+            subscribe(&mut reader, space, 2).await;
+        }
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn t_space_1_a_start_without_a_catalog_removes_only_unfinished_creations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("directory");
+    let spaces = two_stopped_spaces(dir.path()).await;
+    remove_catalog(&root);
+    // A creation can stop before it makes the database, in it, or after it
+    // wrote the genesis.
+    let unfinished = [12, 13, 14].map(|n| sharded_path(&root.join("data"), id(n)));
+    for data in &unfinished {
+        fs::create_dir_all(data).unwrap();
+    }
+    fs::write(unfinished[1].join("space.sqlite"), b"").unwrap();
+    let store = Store::open(unfinished[2].join("space.sqlite")).unwrap();
+    let founder = PrincipalId(id(1));
+    let start = core::Genesis {
+        first_owner: founder,
+        space_id: id(14),
+        created_at_ms: 8,
+        root_lineage: None,
+    };
+    drop(core::SpaceInstance::create(store, start, false).unwrap());
+    // Its genesis key shows that a creation has finished, and a file that
+    // creation does not make shows that somebody used or saved the space.
+    let key_file = sharded_path(&root.join("restore"), id(14)).with_extension("pub");
+    fs::create_dir_all(key_file.parent().unwrap()).unwrap();
+    for sign in [
+        key_file,
+        unfinished[0].join("files.sqlite"),
+        unfinished[1].join("space.sqlite.bak"),
+    ] {
+        fs::write(&sign, b"sign").unwrap();
+        let Err(refusal) = Directory::open(&root, policy()) else {
+            panic!("The directory opened with {}", sign.display());
+        };
+        let refusal = refusal.to_string();
+        assert!(refusal.contains("for 1 of the spaces"), "{refusal}");
+        assert!(unfinished.iter().all(|data| data.is_dir()));
+        fs::remove_file(sign).unwrap();
+    }
+
+    drop(Directory::open(&root, policy()).unwrap());
+    assert!(unfinished.iter().all(|data| !data.exists()));
+    for (space, _) in spaces {
+        assert!(sharded_path(&root.join("data"), space).is_dir());
+    }
+}
+
+#[tokio::test]
+async fn t_space_1_a_start_without_records_removes_unfinished_creations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("directory");
+    let unfinished = [12, 13].map(|n| sharded_path(&root.join("data"), id(n)));
+    for data in &unfinished {
+        fs::create_dir_all(data).unwrap();
+    }
+    fs::write(unfinished[1].join("space.sqlite"), b"").unwrap();
+    drop(Directory::open(&root, policy()).unwrap());
+    assert!(unfinished.iter().all(|data| !data.exists()));
+    assert!(root.join("records").is_dir());
+}
+
+#[tokio::test]
+async fn t_space_1_a_start_with_an_unreadable_catalog_removes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("directory");
+    let [(kept, _), (deleted, _)] = two_stopped_spaces(dir.path()).await;
+    let data = [kept, deleted].map(|space| sharded_path(&root.join("data"), space));
+    fs::write(
+        sharded_path(&root.join("records"), deleted),
+        br#""Deleted""#,
+    )
+    .unwrap();
+    remove_catalog(&root);
+    fs::write(root.join("catalog.sqlite"), [b'x'; 4096]).unwrap();
+    for _ in 0..2 {
+        let Err(refusal) = Directory::open(&root, policy()) else {
+            panic!("The directory opened with an unreadable catalog");
+        };
+        assert!(refusal.to_string().contains("catalog.sqlite"), "{refusal}");
+        assert!(data.iter().all(|d| d.join("space.sqlite").is_file()));
+    }
+
+    // The registrations give the catalog again, and with it the deletion that
+    // one of them records.
+    remove_catalog(&root);
+    for _ in 0..2 {
+        drop(Directory::open(&root, policy()).unwrap());
+        assert!(data[0].join("space.sqlite").is_file());
+        assert!(!data[1].exists());
+    }
+}
+
+/// The part of a registration's path that a message shows.
+fn registration_shard(space: [u8; 32]) -> String {
+    let name = hex(&space);
+    format!("records/{}/{}/", &name[..2], &name[2..4])
+}
+
+#[tokio::test]
+async fn t_space_1_a_start_with_a_catalog_keeps_spaces_without_a_registration() {
+    // The first catalog has both spaces parked. The second one is a copy from
+    // the time of the creations, and its spaces need recovery at the start.
+    for creating in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("directory");
+        let spaces = two_stopped_spaces(dir.path()).await;
+        let registrations = spaces.map(|space| sharded_path(&root.join("records"), space.0));
+        let saved = registrations.clone().map(|file| fs::read(file).unwrap());
+        let catalog = rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap();
+        catalog.execute("DELETE FROM active", []).unwrap();
+        for (space, _) in spaces.iter().filter(|_| creating) {
+            catalog
+                .execute("INSERT INTO active VALUES(?,?,1)", [*space, id(1)])
+                .unwrap();
+        }
+        drop(catalog);
+        for file in &registrations {
+            fs::remove_file(file).unwrap();
+        }
+        let create = |directory: &Directory, n: usize| {
+            let again = genesis(10 + n as u8, 1, [7, 8][n]).genesis;
+            directory.create(PrincipalId(id(1)), &again)
+        };
+        for _ in 0..2 {
+            let directory = Directory::open(&root, policy()).unwrap();
+            for (n, space) in spaces.iter().enumerate() {
+                let data = sharded_path(&root.join("data"), space.0);
+                assert!(data.join("space.sqlite").is_file());
+                assert!(sharded_path(&root.join("restore"), space.0).is_file());
+                let refusal = create(&directory, n).unwrap_err().to_string();
+                let shard = registration_shard(space.0);
+                assert_eq!(refusal.contains(&shard), !creating, "{refusal}");
+            }
+        }
+
+        // A running server serves the spaces once they are registered again.
+        let directory = Directory::open(&root, policy()).unwrap();
+        for (file, bytes) in registrations.iter().zip(saved) {
+            fs::write(file, bytes).unwrap();
+        }
+        for (n, space) in spaces.iter().enumerate() {
+            let found = async {
+                loop {
+                    if let Ok(CreateResult::Created { space_instance, .. }) = create(&directory, n)
+                    {
+                        break space_instance;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            assert_eq!(timeout(LIMIT, found).await.unwrap(), space.1);
+        }
+        drop(directory);
+        let server = Server::start(dir.path(), 99).await;
+        for space in spaces {
+            subscribe(&mut server.connect(2).await, space, 2).await;
+        }
+        server.stop().await;
+    }
+}
+
+// A server of the earlier format can have written the space, and one of an
+// unknown format cannot be read.
+#[tokio::test]
+async fn t_space_1_a_start_keeps_an_unregistered_space_of_another_format() {
+    for format in ["5", "999"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("directory");
+        let [(space, _), _] = two_stopped_spaces(dir.path()).await;
+        remove_catalog(&root);
+        fs::remove_file(sharded_path(&root.join("records"), space)).unwrap();
+        fs::remove_dir_all(root.join("restore")).unwrap();
+        let database = sharded_path(&root.join("data"), space).join("space.sqlite");
+        let db = rusqlite::Connection::open(&database).unwrap();
+        db.execute(
+            "UPDATE meta SET v=CAST(? AS BLOB) WHERE k='format'",
+            [format],
+        )
+        .unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let Err(refusal) = Directory::open(&root, policy()) else {
+                panic!("The directory opened with format {format}");
+            };
+            let refusal = refusal.to_string();
+            assert!(refusal.contains(&registration_shard(space)), "{refusal}");
+            assert!(database.is_file());
+        }
+    }
 }
 
 fn resolve(addr: SocketAddr, space: [u8; 32]) -> Vec<u8> {
@@ -722,6 +1168,8 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
         .copied()
         .chain(core::following::VIEWS.iter().map(|v| v.1))
         .chain(core::following::VERBS.iter().map(|v| v.0))
+        .chain([core::requests::VIEW.1])
+        .chain(core::requests::VERBS.iter().map(|v| v.0))
         .chain(core::SPACE_VERBS.iter().map(|(name, _)| *name))
         .filter(|name| {
             !matches!(

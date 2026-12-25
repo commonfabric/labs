@@ -192,10 +192,13 @@ impl Module {
             .unwrap() as u32
     }
     pub fn relation(&self, name: &str) -> u32 {
+        self.known_relation(name).unwrap()
+    }
+    fn known_relation(&self, name: &str) -> Option<u32> {
         let separator = if name.starts_with('/') { "" } else { "." };
         self.lock["relations"]["active"][format!("{}{separator}{name}", self.prefix)]
             .as_u64()
-            .unwrap() as u32
+            .map(|id| id as u32)
     }
     pub fn field(&self, name: &str, field: &str) -> u32 {
         self.lock["fields"][self.relation(name).to_string()]["active"][field]
@@ -331,8 +334,7 @@ impl Module {
                     "attest": [f]
                 }]})
             }
-        } else {
-            let per_user = self.relation("/PerUser");
+        } else if let Some(per_user) = self.known_relation("/PerUser") {
             let profile_field = self.field("/PerUser", "profile");
             let mut ty = self.plan.relations[&RelationId(per_user)].fields[&FieldId(profile_field)]
                 .ty
@@ -371,10 +373,14 @@ impl Module {
                     }
                 }
             ]})
+        } else {
+            serde_json::json!({"rows":[]})
         })
         .unwrap();
         for suffix in ["/PerSpace", "/PerUser", "/PerSession"] {
-            let r = self.relation(suffix);
+            let Some(r) = self.known_relation(suffix) else {
+                continue;
+            };
             for (field, id) in self.lock["fields"][r.to_string()]["active"]
                 .as_object()
                 .unwrap()
@@ -550,6 +556,7 @@ impl Socket {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }))
         .await;
         let reply = self.receive().await;

@@ -3,9 +3,8 @@
 The
 [compiler and plan specification](../../../docs/specs/compiled-row-runtime/03-compiler-and-plan.md)
 defines what a plan represents. The `ir` codec enforces the canonical version 1
-wire format for PLAN-55 and validates that stored schemas exclude function-local
-types. Whole-plan verification of cross-section references, instruction types,
-declared effects, and policy is the responsibility of
+wire format for PLAN-55. Whole-plan verification of cross-section references,
+instruction types, declared effects, and policy is the responsibility of
 [`runtime/core/verify`](../verify) under
 [M1.5](../../../docs/history/plans/compiled-row-runtime/m1-core-foundations.md#m15-the-plan-verifier).
 The scalar `function` module provides the bootstrap function format used by the
@@ -143,14 +142,11 @@ identity key. Absence sorts after all present values in both directions. The
 leading index-key mark orders presence before absence independently of the
 direction used to order present values.
 
-Decoded external data and function-local values can contain `null`.
-`TypeDef::FunctionLocal` (tag 25) with `FunctionType::Null` (tag 0) gives it a
-distinct type. `Operation::Null` (tag 94) produces it, and
-`Operation::OptionalNone` (tag 17) produces `undefined`. A function must map
-`null` into an allowed value before passing it across a stored boundary. Plan
-encoding and decoding reject function-local types anywhere inside a row, input,
-output, event, query parameter, or typed plan constant, including through nested
-type references. Type tag 24 and literal tag 18 are reserved.
+`TypeDef::Null` gives `null` a type of its own. `T | null` is a union whose case
+0 is `null` and whose case 1 is `T`, in a function and in a stored field.
+`Operation::Null` (tag 94) produces it, and `Operation::OptionalNone` (tag 17)
+produces `undefined`. The store keeps `null` as a value that is present, so it
+differs from an absent field. Type tag 24 and literal tag 18 are reserved.
 
 Query guards identify which consumer may inspect an unavailable input and its
 reason. An interface relation stores fields that the compiler selects for shared
@@ -191,6 +187,13 @@ explicit empty map. The verifier checks the input’s row reference type, the
 stored relation and its columns, and each literal against the relation’s row
 type. The input retains its empty list of references as the value default. Only
 instance creation assigns identities to the starting rows.
+
+`commands` (tag `0xf0`, LABEL-129) names the text fields in which a press leaves
+its evidence. Each key is a control: its handler, the name of its action, the
+name of its surface, and the ordered names of the evidence that it requires. The
+encoder omits an empty map and the decoder rejects an explicit empty map. The
+verifier checks that the handler is reviewed and that each field is a text. The
+engine checks at each write who may write the field.
 
 Each inside link, outside link, or title hole owns a separate column in its
 view. Link release replaces the destination before delivery, so another hole or

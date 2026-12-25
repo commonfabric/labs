@@ -196,6 +196,14 @@ pub(crate) fn no_session() -> ProtocolError {
     )
 }
 
+/// The refusal to act on a child's session.
+pub(crate) fn child_session() -> ProtocolError {
+    caller(
+        Class::authority(),
+        "The session is a child, and its parent's run alone acts on it.",
+    )
+}
+
 /// Whether a caller whose own ceiling is `ceiling` may be sent something
 /// with the label `label`. The test is the kernel's (AGENT-3, RUN-10).
 fn cleared(label: &Label, ceiling: &Label) -> bool {
@@ -453,17 +461,10 @@ impl Service {
         if snapshot.parent.is_none() {
             return Ok((sent.profile, sent.child_profiles));
         }
-        let digests = |profile: &Profile| {
-            profile
-                .clone()
-                .map_secrets(|secret| harness_records::SecretDigest {
-                    digest: Digest::of(secret.value.as_bytes()),
-                })
-        };
         let own = sent
             .child_profiles
             .values()
-            .find(|profile| digests(profile) == snapshot.profile)
+            .find(|profile| harness_loop::made_from(&snapshot.profile, profile))
             .cloned();
         Ok((own, sent.child_profiles))
     }
@@ -637,13 +638,9 @@ impl Service {
 
     /// Resumes the runs that were in flight when the last process ended, or
     /// fails them with the class `interrupted` where the configuration says
-    /// so (RUN-25). `only` names the one session concerned, for `run`. A
-    /// child is resumed by its parent, and one whose parent has no run in
-    /// flight any more is ended as interrupted.
-    ///
-    /// Returns the runs of the sessions concerned that are no child, each of
-    /// which was in flight at the call, whatever became of it since.
-    pub async fn resume(self: &Arc<Self>, only: Option<&SessionId>) -> Result<Vec<RunId>, String> {
+    /// so (RUN-25). A child is resumed by its parent, and one whose parent has
+    /// no run in flight any more is ended as interrupted.
+    pub async fn resume(self: &Arc<Self>) -> Result<(), String> {
         let in_flight = self
             .store
             .sessions_in_flight()
@@ -651,15 +648,12 @@ impl Service {
         // Each session opens its own providers, which may take as long as
         // what they connect to, so no session waits for another.
         let mut resumed = JoinSet::new();
-        let mut runs = Vec::new();
         for listed in &in_flight {
             if listed.parent.is_none()
-                && only.is_none_or(|only| *only == listed.id)
                 && !self
                     .worker_session(&listed.id)
                     .map_err(|error| error.message)?
             {
-                runs.extend(listed.run.clone());
                 let (service, session) = (self.clone(), listed.id.clone());
                 resumed.spawn(async move {
                     if let Err(refused) = service.resume_one(&session).await {
@@ -674,7 +668,6 @@ impl Service {
         while resumed.join_next().await.is_some() {}
         for listed in &in_flight {
             if listed.parent.is_some()
-                && only.is_none()
                 && !self
                     .resumed_by_parent(&listed.id)
                     .map_err(|refused| refused.message)?
@@ -682,7 +675,39 @@ impl Service {
                 self.end_orphan(&listed.id).await;
             }
         }
-        Ok(runs)
+        Ok(())
+    }
+
+    /// Resumes the run in flight of one session, as [`Self::resume`] does, and
+    /// returns the session's state from before that. The terminal event of a
+    /// run in flight in that state is stored at or after its
+    /// `next_position`, even where the run ends at once. A run that stays in
+    /// flight with no task to carry it is refused with the reason, and so is
+    /// one whose log cannot be read. A child's run is left to its parent.
+    pub(crate) async fn resume_session(
+        self: &Arc<Self>,
+        session: &SessionId,
+    ) -> Refused<SessionState> {
+        let child = self.stored(session)?.snapshot.parent.is_some();
+        // The state of a log that cannot be read is an error. The restore
+        // still has to look at that log, and marks the session failed.
+        let state = self.state(session);
+        if child {
+            return state;
+        }
+        if let Err(refused) = self.resume_one(session).await {
+            let stored = self.stored(session)?;
+            if stored.in_flight || stored.status == SessionStatus::Failed {
+                return Err(ProtocolError {
+                    message: format!(
+                        "The run in flight of {session} was not resumed: {}",
+                        refused.message
+                    ),
+                    ..refused
+                });
+            }
+        }
+        state
     }
 
     async fn resume_one(self: &Arc<Self>, session: &SessionId) -> Refused<()> {

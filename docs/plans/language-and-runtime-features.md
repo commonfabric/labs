@@ -52,21 +52,23 @@ the same pull request.
    event itself, and fails when the `once` call is removed.
 3. [ ] **Wake at a time.** VIEW-71 lets a rule carry a schedule. The directory
    stores a due time and wakes the space, but no pattern can write a schedule,
-   no rule sets the due time, and the wake fires nothing. Add one time per row,
-   written `once(remind, { task }, { at: task.due })`, and a period, written
+   no rule sets the due time, and the wake fires nothing. An event of `once` can
+   depend on `time` (LANG-47), but the end of a period does not send the event.
+   Add one time per row, written
+   `once(remind, { task }, { at: task.due })`, and a period, written
    `every({ hours: 1 }, check, {})`, of one minute at the least. The key that
    LANG-136 passes as the third argument of `once` moves into the same options.
    A wake works in a space with nothing in memory (STORE-60). It does not need
    the session of the person whose authority the run has, and neither does an
-   event that waits for its allowance (VIEW-69). A wake that was
-   missed while the server was down fires once. A firing by the clock is an
-   event of the rule's principal (VIEW-63). The time and the event stay live, so
-   a run sends what the data says at its time. It has the authority of the
-   person who last changed the time or the event, checked again when it fires. A
-   change behind a reference in the event is not a change of the event, so the
-   documentation for authors says how to limit who can change such a field. A
-   repeating run has the authority of the person who created the instance. Write
-   these rules into the specification first.
+   event that waits for its allowance (VIEW-69). A wake that was missed while
+   the server was down fires once. A firing by the clock is an event of the
+   rule's principal (VIEW-63). The time and the event stay live, so a run sends
+   what the data says at its time. It has the authority of the person who last
+   changed the time or the event, checked again when it fires. A change behind a
+   reference in the event is not a change of the event, so the documentation for
+   authors says how to limit who can change such a field. A repeating run has
+   the authority of the person who created the instance. Write these rules into
+   the specification first.
    _Done when_ a reminder fires in a parked space and sends the data as it then
    is, a period repeats, a wake missed while the server was down fires once, the
    run has the authority of the last person who changed the time or the event, a
@@ -90,13 +92,13 @@ the same pull request.
 
 ## Model calls and lookups
 
-5. [ ] **Model calls over rows.** Accept `generateObject` and `generateText`
-   inside `.map`, with fields of stored rows in the prompt, and accept the
-   response as the event of `once`. EFFECT-28 defines the first and
-   [LANG-65](../specs/compiled-row-runtime/02-pattern-language.md) the second.
-   For the third, EFFECT-19 names a rule as a consumer of a request, and
-   LANG-136 defines the event. One commit enqueues the requests of all rows that
-   lack a response. The response keeps the label of the rows it was made from.
+5. [x] **Model calls over rows.** `generateObject` and `generateText` can stand
+   inside a `.map` over stored rows, with fields of the row in the prompt
+   (EFFECT-28, LANG-150), and the response can be the event of `once`
+   (EFFECT-19, LANG-136). One commit enqueues the requests of the rows that lack
+   a response, up to the call site's rate, and the next interval sends more
+   (EFFECT-29). A request and its response have the label of their row
+   (LABEL-119).
    _Done when_ a pattern classifies a list of reviews and stores each response
    with no viewer present, and adding one review causes one call.
 6. [ ] **Lookups that do not depend on how the key is written.** In a handler,
@@ -116,21 +118,34 @@ the same pull request.
 
 ## Search
 
-7. [ ] **Search with a filter, a map, a union or withheld rows.** Each turns the
-   index off today. A search without an index holds its input in an array, which
-   the operation library bounds at 4,096 elements. The store supports the parts
-   and unions that [SEARCH-38, SEARCH-39 and
-   SEARCH-42](../specs/compiled-row-runtime/15-search.md) need. The compiler and
-   the evaluator do not use them.
+7. [ ] **Search with a filter, a map, a union or withheld rows.** `searchText`
+   reads an index for the filters and maps of [SEARCH-38 and
+   SEARCH-39](../specs/compiled-row-runtime/15-search.md), where a filter
+   compares with an input or the viewer. A comparison with the day or with a
+   field of a row that the query looked up, a union (SEARCH-42), withheld rows,
+   and `nearest` over a filter or a map turn the index off. A search without an
+   index holds its input in an array, which the operation library bounds at
+   4,096 elements. The store supports unions. The compiler and the evaluator do
+   not use them.
    _Done when_ each form that these rules admit, and a `listWithSkip` source
    (SEARCH-13), returns at 100,000 rows the results that the reference evaluator
    defines. Other forms give the notice of SEARCH-40.
 8. [ ] **Search across instances of different patterns.** VIEW-77, VIEW-78 and
    VIEW-85 define the relation that holds one row per instance. The engine
-   library implements it, and the server does not use it.
-   _Done when_ a served pattern searches a collection of instances of three
-   patterns, and one instance's change updates only its own row. Measure the
-   cost at 10,000 instances. _Needs_ step 7.
+   library implements it. The server reads its rows for a page and never writes
+   them, so only tests have collections with members. A row names the plan of
+   its member, and an update of that member leaves the old plan there.
+   _Done when_ all of these hold:
+   - A served pattern searches a collection of instances of three patterns, and
+     one instance's change updates only its own row.
+   - An update of a member's pattern writes the member's row again in the same
+     transaction, with the new plan and the values that it supplies (VIEW-77).
+   - If the new plan no longer provides the interface, only that member is
+     unavailable, with the reason `error` (VIEW-80). The page and the other
+     members stay. This replaces the refusal `Incompatible member interface` in
+     `load_members`, which refuses the whole page.
+
+   Measure the cost at 10,000 instances. _Needs_ step 7.
 
 ## Patterns as tools
 
@@ -159,35 +174,39 @@ the same pull request.
 Steps 11, 12, 14, 15 and 16 are pure functions from a value to a value. Text and
 bytes from outside keep the label they arrived with.
 
-11. [ ] **JSON.** `JSON.parse` and `JSON.stringify` convert between text and a
+11. [x] **JSON.** `JSON.parse` and `JSON.stringify` convert between text and a
     declared type, on the server and in the browser
     ([LANG-141](../specs/compiled-row-runtime/02-pattern-language.md)). Parsing
-    faults on the first value that does not match, so one malformed item refuses
-    a whole page. Add a form that checks one item at a time and gives its value,
-    or the reason that it does not match.
-12. [ ] **Bytes.** A field can hold a `Uint8Array`, and a pattern has no way to
-    make or convert one. Add the standard conversions to and from base64 and
-    hexadecimal, conversion to and from UTF-8 text, and SHA-256. State the size
-    limit.
-13. [ ] **A response with its status and headers.** An author's `fetch` gives
-    the text of the response alone. The connector keeps six headers that never
-    reach the pattern, and drops the rest, among them `Link` and `Retry-After`.
-    Give the author the status and headers, following the standard `Response`
-    where it fits. The sink's binding lists the headers it may return, and a
-    request chooses among them. `Set-Cookie` and authentication headers cannot
-    be listed.
+    faults on the first value that does not match. `decode` checks one item at a
+    time and gives its value, or the reason that it does not match
+    ([LANG-142](../specs/compiled-row-runtime/02-pattern-language.md)).
+12. [x] **Bytes.** The standard conversions of a `Uint8Array` to and from base64,
+    hexadecimal and UTF-8 text, and `sha256`
+    ([LANG-143](../specs/compiled-row-runtime/02-pattern-language.md)). A text
+    holds 786,432 bytes as base64 and 524,288 as hexadecimal. A field stores
+    bytes in its row, and `BlobRef` is the type for a large file.
+13. [x] **A response with its status and headers.** An author's `fetch` gives
+    the status, the text and the headers of the response, following the standard
+    `Response` where it fits. The sink's binding lists the headers it may
+    return, and a request chooses among them. `Set-Cookie` and authentication
+    headers cannot be listed (EFFECT-75).
     _Done when_ a listed header arrives, and an unlisted one and `Set-Cookie` do
     not.
-14. [ ] **Dates and time zones.** Parse the common written forms, convert
-    between an instant and a local date in a named zone, and compute with local
-    days. Consider a subset of the standard `Temporal`. The time zone data is
-    the pinned snapshot that the execution profile already names. Repeating
-    events are out of scope: a library in the pattern language can expand them
-    with this step.
-15. [ ] **HTML to Markdown.** One built-in function converts the visible content
-    of an HTML document or fragment. It drops scripts, styles and comments. It
-    does not guess which part of a page is the main content. Tools differ in
-    that, so it stays a choice of the author.
+14. [x] **Dates and time zones.** A pattern has a part of the standard
+    `Temporal`
+    ([LANG-165 to LANG-168](../specs/compiled-row-runtime/02-pattern-language.md)),
+    and `decode<Temporal.Instant>(text)` also reads the dates of mail. The time
+    zone data is a snapshot in the operation library. Repeating events are out
+    of scope: a library in the pattern language can expand them with this step.
+    _Open_ a pattern cannot learn the viewer's time zone. VIEW-33 makes it a
+    parameter of a query, but nothing supplies its value. It is a fact about the
+    reader, so it needs the reader's label.
+15. [x] **HTML to Markdown.** `htmlToMarkdown` converts the visible content of
+    an HTML document or fragment
+    ([LANG-144](../specs/compiled-row-runtime/02-pattern-language.md)). It drops
+    scripts, styles and comments. It does not guess which part of a page is the
+    main content. Tools differ in that, so it stays a choice of the author. Only
+    a handler can call it.
 16. [ ] **Parse a mail message.** One built-in function splits a MIME message
     into decoded headers, addresses, date, text, HTML and attachments, and
     handles character sets and nested parts. A malformed message gives the parts
@@ -237,12 +256,15 @@ result on every target
 ## Null
 
 18. [ ] **Null.** LANG-96, LANG-97 and DATA-7 allow a value of type `T | null`
-    in a function and in a stored field. Functions, local records and JSON can
-    hold a `null`. The compiler refuses a nullable field in an event, an output
-    or stored state, and the verifier refuses a stored null. Most JSON from
-    services holds nulls, such as `"closed_at": null`. Accept null in stored
-    fields, with the comparisons of LANG-98 in filters, joins, grouping,
-    distinct keys and indexes.
+    in a function, a record, an event, an output and a stored field. Most JSON
+    from services holds nulls, such as `"closed_at": null`. Filters, joins,
+    grouping and distinct values compare as LANG-98 states, and an index serves
+    a lookup by such a field in a handler (LANG-126). Three parts are left. The
+    keys of the query operators that group rows and remove duplicates do not
+    carry `null` yet (CORE-91), so a pattern does this in a function. The filter
+    of a view does not use an index for a field that can be `null` or absent,
+    which goes with step 17. A text above 512 bytes in a field that can be `null`
+    is also stored in its row and in each index, and not once as STORE-76 says.
     _Done when_ a list of issues with an absent, a null and a dated `closed_at`
     decodes, is stored, and is filtered, joined, grouped and made distinct by
     `closed_at` with the three kept apart.
@@ -313,14 +335,52 @@ result on every target
     causes one call, the key does not reach the model service, and in a list
     only the row whose key changed asks again. _Needs_ step 5.
 
+## Statements
+
+23. [x] **Loops in handlers and functions.** A handler, and a function at module
+    scope, can repeat with `while`, `do ... while`, a counted
+    `for (let i = 0; i < n; i++)` and `for (;;)`. They leave a loop with `break`
+    or `return`, and start its next pass with `continue` (LANG-35). What runs
+    after a jump depends on the values that decided it (PLAN-76).
+    _Done when_ each form gives the result that JavaScript gives, a loop with no
+    end refuses its event without changes and makes the query of a view fail
+    with `Limit`, a write that everyone may read is refused after a jump that a
+    private value decided, and an output of a pattern depends on such a value
+    only if it uses the result of the loop.
+26. [x] **`switch` on any value, and a `return` in it.** A `switch` can test the
+    tag of a tagged union, a literal union, a string, a number or a boolean,
+    cases can share statements, and a `return` can stand in a `switch` anywhere
+    in a function (LANG-35, LANG-72). A `for` loop can update two variables. A
+    function needs a `return` only where its end can be reached and its result
+    cannot be `undefined`.
+    _Done when_ each form gives the result that JavaScript gives, a missing case
+    of a type with a known list of values is an error unless a `default` covers
+    it, and a write in or after a `switch` depends on the values that decided it.
+
+## Creating an instance with its first rows
+
+24. [x] **First rows of a new instance.** A handler that creates an instance can
+    write out a list for one of its collections, as in `Bakery({ name, reviews:
+    [{ text }] })`. These are the first rows of the new instance, and they belong
+    to it (DATA-32). Passing the handler's own collection by name lets the new
+    instance read it (LANG-59).
+    _Done when_ the rows, the instance and the event are one commit, a refused
+    event leaves none of them behind, the rows have the labels and the owner
+    that a `push` in the same handler gives, a private value refuses the
+    creation, and the server, `cf test` and both executors agree. A list that is
+    not supported gets an error with its line that says what to write instead.
+    An address in a first row does not open as an outside link, which is stricter
+    than `push`.
+
 ## Order
 
-Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19 and 21 can start at once. Step 3 follows 1
-and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16 follows 12,
-step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5, and step 25
-follows 13. Step 10 waits for a ruling. Pull requests #10798 to #10804 carry out
-the plan for [live composition](https://github.com/commonfabric/labs/pull/10794)
-and change the compiler's lowering. Check them before editing the same files.
+Steps 1, 2, 5, 7, 9, 11 to 15, 18, 19, 21, 23, 24 and 26 can start at once. Step
+3 follows 1 and 2, step 4 follows 3, step 6 follows 5, step 8 follows 7, step 16
+follows 12, step 17 follows 1 and 7, step 20 follows 1 and 2, step 22 follows 5,
+and step 25 follows 13. Step 10 waits for a ruling. Pull requests #10798 to
+#10804 carry out the plan for [live
+composition](https://github.com/commonfabric/labs/pull/10794) and change the
+compiler's lowering. Check them before editing the same files.
 
 Continuous integration enforces a size limit for the browser module, 655,360
 gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of
@@ -350,20 +410,39 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
 - **Lists in a mounted pattern.** Let a pattern that is used as an element of a
   view leave out withheld rows of a collection that it receives. Test it on the
   server and in a browser.
+- **A reader learns late that a space is back.** An export that needs an
+  instance on a third server waits. If the space moves to the server that is
+  read, the reader learns of it only with its next request or with a commit in a
+  space that it reads, because `source_ready` stops waiting for a space that the
+  gate reports elsewhere. Until then every export of that read waits, also one
+  that does not need the instance.
+- **A reader loses a value for a moment.** A commit in a deeper space wakes the
+  stream while its writer still holds that space. The stream then replaces a
+  value that a reader on another server already has by `Waiting`. A local
+  subscription keeps its previous delivery in this case (`defer` in
+  `subscription.rs`), and a stream should too. No client opens such a stream
+  yet.
 - **A lasting record of omitted rows.** The server prints how many rows a list
   left out, except on a page that it loads without those rows, such as a page
   that waits for a generated answer. LABEL-84 wants a record that is written with
   the read.
-- **Held events after a failed retry.** The server tries an event of `once` that
-  the rate limit held again after the interval (VIEW-69). If the whole trigger
-  query fails in that retry, the event stays held and is never sent, also when
-  the query succeeds later. The pattern shows the call as pending. The operator
-  sees "Rule did not run for a writer" in the log, and the store's
-  `issue_sources` table keeps a row that no entry of `deferred_issue_scans`
-  lists. An event held for a change in another space is refused when a retry
-  does not find it, also when only its row failed (VIEW-110). Release the event
-  in both cases, as VIEW-110 does for one row of a list, change VIEW-110 for the
-  second case, and count the events that stay held.
+- **Held events after a failed retry.** The server tries an event that the rate
+  limit held again after the interval (VIEW-69). If the whole trigger query
+  fails in that retry, an event that runs as a person stays held and is never
+  sent, also when the query succeeds later. So does an event of `once` that was
+  held for a change in another space, where that space is removed before the
+  retry. The pattern shows the call as pending. The operator sees "Rule did not
+  run for a writer" in the log, and the store's `issue_sources` table keeps a
+  row that no entry of `deferred_issue_scans` lists. An event held for a change
+  in another space is refused when a retry does not find it, also when only its
+  row failed (VIEW-110). Release the event in both cases, as VIEW-110 does for
+  one row of a list, change VIEW-110 for the second case, and count the events
+  that stay held.
+- **Tool calls of a dialog.** An answer to a request reaches an author's code
+  only through a view or a rule, so what it causes runs as the creator of the
+  instance, or as a person with `PerUser` (VIEW-90). A tool of `llmDialog` that
+  is a verb gets an event, and one that is a view is read. Both have to follow
+  the same rule once the server runs dialogs. Today only tests run them.
 
 ## Not in this plan
 

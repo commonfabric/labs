@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     InstalledPlan, Reference, World, cfc,
     eval::{EvalCounters, Evaluator, QueryBindings},
+    runtime::Limit,
     subs::{Subscription, compose},
 };
 use commonfabric_core_kernel::LabelDictionary;
@@ -255,10 +256,7 @@ impl Frame<'_> {
         }
         let start = self.counters.fuel_used;
         let scene = compose(evaluator, request, self.labels, self.counters, self.fuel)?;
-        self.fuel = self
-            .fuel
-            .checked_sub(self.counters.fuel_used - start)
-            .ok_or(Refusal::Limit)?;
+        self.charge(self.counters.fuel_used - start)?;
         let mut batch = RenderBatch::default();
         let root = self.renderer.render(previous, scene, &mut batch)?;
         self.output.templates.append(&mut batch.templates);
@@ -288,6 +286,16 @@ impl Frame<'_> {
             self.visit(source, root, depth)?;
         }
         Ok(root.map(Rc::new))
+    }
+
+    /// Spends fuel that the page has left, or records that it has too little.
+    fn charge(&mut self, fuel: u64) -> Result<(), Refusal> {
+        let Some(left) = self.fuel.checked_sub(fuel) else {
+            self.counters.limit.get_or_insert((Limit::Fuel, self.fuel));
+            return Err(Refusal::Limit);
+        };
+        self.fuel = left;
+        Ok(())
     }
 
     fn remember_region(&mut self, change: &Change) {
@@ -321,7 +329,7 @@ impl Frame<'_> {
         let Source {
             evaluator, request, ..
         } = source;
-        self.fuel = self.fuel.checked_sub(1).ok_or(Refusal::Limit)?;
+        self.charge(1)?;
         let old = self
             .previous
             .get(&address)
@@ -373,6 +381,10 @@ impl Frame<'_> {
                             .map_err(|_| Refusal::Refused)?
                         {
                             return Err(Refusal::Refused);
+                        }
+                        if reference.reason().is_some() {
+                            self.clear(&address, old);
+                            return Ok(());
                         }
                         let reference = match &*reference.value {
                             Value::Some(inner) => inner,
@@ -442,6 +454,11 @@ impl Frame<'_> {
             }
         };
         let dynamic = matches!(slot,Slot::Application(id,_) if evaluator.plan().interface.ref_sites.contains_key(id));
+        // A position whose child has a failed input shows nothing (LANG-92).
+        if inputs.values().any(|value| value.reason().is_some()) {
+            self.clear(&address, old);
+            return Ok(());
+        }
         let child = match self.snapshot.child(&key, &inputs) {
             Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput) if dynamic => {
                 self.slot_error(&address, old);
@@ -451,6 +468,11 @@ impl Frame<'_> {
         };
         let verified = child.installed.verified();
         let plan = verified.executable();
+        // A value below what the child requires is a failed input (LABEL-92).
+        if !cfc::meets_requirements(plan, &child.world.integrity, &inputs, self.labels) {
+            self.clear(&address, old);
+            return Ok(());
+        }
         let mut scalar = None;
         let view = match slot {
             Slot::Member(interface, view, _) => {
@@ -568,8 +590,9 @@ impl Frame<'_> {
                 display: request.display.clone(),
             };
             let mut world = std::borrow::Cow::Borrowed(child.world);
-            for (id, datum) in &inputs {
+            for (id, datum) in inputs.iter_mut() {
                 let input = plan.inputs.get(id).ok_or(Refusal::InvalidInput)?;
+                *datum = crate::eval::with_presence(plan, input.ty, datum.clone());
                 crate::eval::types::check(plan, input.ty, datum).inspect_err(|_| {
                     cfc::Cause::ChildInput.refused();
                 })?;
@@ -577,18 +600,30 @@ impl Frame<'_> {
                     world.to_mut().inputs.remove(id);
                 }
             }
-            if !inputs.is_empty() {
-                for (query, def) in &plan.queries {
-                    for parameter in &def.parameters {
-                        if let ParameterSource::Input { input } = parameter.source
-                            && let Some(value) = inputs.get(&input)
+            // Only a server can answer a wish. Where nothing binds the wish of a
+            // child, each expression that uses it fails by itself (LANG-114).
+            let unanswered = Datum::new(
+                Value::Reason(UnavailableReason::Error),
+                self.labels.public(),
+            );
+            for (query, def) in &plan.queries {
+                for parameter in &def.parameters {
+                    let ParameterSource::Input { input } = parameter.source else {
+                        continue;
+                    };
+                    let value = match inputs.get(&input) {
+                        Some(value) => value,
+                        None if plan.inputs[&input].wish.is_some()
+                            && !world.inputs.contains_key(&input) =>
                         {
-                            world
-                                .to_mut()
-                                .query_parameters
-                                .insert((*query, parameter.id), value.clone());
+                            &unanswered
                         }
-                    }
+                        None => continue,
+                    };
+                    world
+                        .to_mut()
+                        .query_parameters
+                        .insert((*query, parameter.id), value.clone());
                 }
             }
             let bindings = PlanTable::new();
@@ -681,17 +716,18 @@ impl Frame<'_> {
             }
             Binding::FieldRef { row: column, field } => {
                 let source = row.ok_or(Refusal::Missing)?.field(column)?;
-                let Value::Reference(Reference::Row(key)) = &*source.value else {
-                    return Err(Refusal::InvalidInput);
-                };
-                Datum::new(
-                    Value::Reference(Reference::Field {
-                        row: key.clone(),
-                        field,
-                        writable: true,
-                    }),
-                    source.label.clone(),
-                )
+                match &*source.value {
+                    Value::Reference(Reference::Row(key)) => Datum::new(
+                        Value::Reference(Reference::Field {
+                            row: key.clone(),
+                            field,
+                            writable: true,
+                        }),
+                        source.label.clone(),
+                    ),
+                    Value::Reason(_) => source.clone(),
+                    _ => return Err(Refusal::InvalidInput),
+                }
             }
             _ => self.snapshot.reference(request, row, binding)?,
         };
@@ -728,7 +764,7 @@ impl Evaluator<'_> {
             );
         }
         let run = self
-            .function(function, args, labels, fuel)
+            .capture_function(function, args, labels, fuel)
             .inspect_err(|_| {
                 cfc::Cause::ChildInput.refused();
             })?;

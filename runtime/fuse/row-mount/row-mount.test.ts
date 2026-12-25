@@ -104,8 +104,16 @@ function ids(sub: SubscribeMessage, more = false) {
   return w.finish();
 }
 
-/** A packet-scoped label class is defined once and reused by every column. */
-function rows(values: string[], delta = false, reference = false, row = first) {
+/**
+ * Encodes one title per row. A null title is one whose computation failed. A
+ * packet-scoped label class is defined once and reused by every column.
+ */
+function rows(
+  values: (string | null)[],
+  delta = false,
+  reference = false,
+  row = first,
+) {
   const w = new FrameWriter("payload");
   w.u32(delta ? 1 : 0);
   if (delta) w.u8(3);
@@ -122,12 +130,16 @@ function rows(values: string[], delta = false, reference = false, row = first) {
     w.u32(1);
     w.u32(1);
     w.bool(true);
-    w.bool(false);
-    w.bool(true);
+    if (text === null) {
+      w.bytes(Uint8Array.of(2, 3));
+    } else {
+      w.bool(false);
+      w.bool(true);
+    }
     if (reference) {
       w.u8(6);
       w.bytes(Uint8Array.fromHex(second));
-    } else {
+    } else if (text !== null) {
       w.u8(4);
       w.text(text);
     }
@@ -145,6 +157,8 @@ function setup(
   options: {
     journalDirectory?: string;
     pages?: boolean;
+    /** Refuses the page that is read as this one, counted from zero. */
+    refusedPage?: number;
     links?: boolean;
     source?: boolean;
   } = {},
@@ -311,6 +325,18 @@ function setup(
       else if (m.kind === "subscribe") {
         subscriptions.set(m.view, m);
         if (options.pages) pages.push(m.window.cursor);
+        if (options.refusedPage === pages.length - 1) {
+          const { subId, requestId } = m;
+          const reason = "refused";
+          send(encodeMessage({
+            kind: "refusal",
+            seq: ++seq,
+            subId,
+            requestId,
+            reason,
+          }));
+          return;
+        }
         const more = options.pages && pages.length === 1;
         const page = () => {
           const writer = new FrameWriter("payload");
@@ -345,7 +371,9 @@ function setup(
               m.view === 1 ? ["orders"] : m.view === 2 ? ["one", "two"] : ["2"],
             ),
         }));
-      } else throw new Error("Unexpected request");
+      } else if (m.kind !== "unsubscribe") {
+        throw new Error("Unexpected request");
+      }
     },
   };
   const mount = new RowMountVfs(peer, {
@@ -371,7 +399,7 @@ function setup(
       }),
     );
   }
-  function update(replacement = false) {
+  function update(replacement = false, title: string | null = "changed") {
     const sub = subscriptions.get(2)!;
     const shared = {
       seq: ++seq,
@@ -398,14 +426,14 @@ function setup(
             deltas: [{
               subId: sub.subId,
               positions,
-              delta: rows(["changed"], true),
+              delta: rows([title], true),
             }],
           },
       ),
     );
   }
-  function revoke() {
-    const { subId, requestId } = subscriptions.get(2)!;
+  function revoke(view = 2) {
+    const { subId, requestId } = subscriptions.get(view)!;
     send(
       encodeMessage({
         kind: "refusal",
@@ -450,6 +478,27 @@ describe("RowMountVfs", () => {
       ...[16383, 32767, 49151, 65535].map((i) => result[i].slice(7)),
     ]);
     expect(new Set(result).size).toBe(65537);
+  });
+
+  it("reads a list again if the row before a page was removed", async () => {
+    const options: { pages: boolean; refusedPage?: number } = {
+      pages: true,
+      refusedPage: 1,
+    };
+    const { mount, pages } = setup("owner", undefined, options);
+    await expect(mount.readdir(view)).rejects.toThrow("EAGAIN");
+    options.refusedPage = undefined;
+    // The fixture sends the pages of its list by their number.
+    pages.length = 0;
+    expect((await mount.readdir(view)).length).toBe(65537);
+  });
+
+  it("refuses the space if the first page of a list is refused", async () => {
+    const { mount } = setup("owner", undefined, {
+      pages: true,
+      refusedPage: 0,
+    });
+    await expect(mount.readdir(view)).rejects.toThrow("EACCES");
   });
 
   it("resolves a reference link and queries the referenced row outside its view", async () => {
@@ -666,6 +715,23 @@ describe("RowMountVfs", () => {
     update(true);
     expect(await mount.readdir(view)).toEqual(["cfrow1:" + first]);
     expect(await mount.read(row)).toBe('{"title":"fresh"}');
+  });
+
+  it("states why a field has no value beside its label", async () => {
+    const { mount, update } = setup();
+    await mount.readdir(view);
+    update(false, null);
+    expect(await mount.read(row)).toBe("{}");
+    expect(JSON.parse(await mount.getxattr(row, "user.cf.label"))).toEqual({
+      row: "ab",
+      fields: {
+        title: {
+          declared: "policy(7)",
+          classes: ["ab"],
+          unavailable: "error",
+        },
+      },
+    });
   });
 
   it("withholds even a cached row and its label after access is lost", async () => {

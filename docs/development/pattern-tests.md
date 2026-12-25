@@ -95,8 +95,16 @@ It uses the core's admission, handler, commit, and labeled read paths.
   `const note = Note({ title: "Ideas" })`. The runner checks the provider's
   exports and the actor's read access for each instance, including those
   inside record and array literals.
+  An event has the label that the server gives it. What a page sends with
+  `fills` or `presses` names the person as its author and limits no reader, also
+  where the page took the value from a private field. What `sends` calls names
+  nobody, as a call from the command line. What an action shows for review keeps
+  its labels. The `PerSession` fields that a handler reads differ from the server.
+  There, a press sends the page's values of these fields along, and they name
+  the person too. In a test, they keep the label that they were stored with.
 - `ada.sees(view, expected)` checks the fields you state. A list compares
-  every row in order. Import `including` to require a subset in any order.
+  every row in order. State `undefined` for an absent field and `null` for a
+  field that holds `null`. Import `including` to require a subset in any order.
   Use a predicate such as `rows => rows.every(row => row.votes > 0)` for a
   condition. A query takes `ada.sees(query, expected).given(parameters)`.
 - `fills`, `presses`, and `lacks` select controls by role and accessible name
@@ -215,15 +223,21 @@ ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
 ```
 
 - A `once` call runs right after the commit that gives its event a value, and
-  before the next step. It runs as the person whose step committed. A call in
-  the user scope also runs when that person first reads its value.
+  before the next step. It runs as the creator of the instance, who is the
+  first owner that the test names. A call in the user scope runs as each person
+  for themselves: after a step of that person, or when that person first reads
+  its value or a view that shows it. A step of another person does not start
+  it, and no call runs as a person who may not write.
 - An `agent` call stays pending until a `wait`. The reply is the result as
   JSON, under the sink name `harness`. With no reply queued, the call stays
   pending, as it does in a space that no harness serves. Runs that one step
-  starts for the rows of a list get their replies in row order. Any person in
-  the test can start a run. A test cannot show the label that a run's own
-  reading would add to its result, or that a deployment refuses to send a
-  labeled prompt to its harness.
+  starts for the rows of a list get their replies in row order. There is one run
+  for a call, for the person whose step started it, and any person in the test
+  who may write can start it. What the step of somebody else makes due starts
+  after the next step of a person who may write. With `agent<PerUser<Result>>`
+  each of them has a run. A test cannot show the label that a run's own reading
+  would add to its result, or that a deployment refuses to send a labeled prompt
+  to its harness.
 - A refused event reads as `error` in the call's value and is not sent again.
   If the refusal depends on something that a person may not read, that person
   may not read the error either. If a later step of the test fails, its

@@ -3,62 +3,46 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[path = "support/cluster.rs"]
+mod cluster;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[path = "support/host.rs"]
+mod host;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
+#[path = "peer_protocol/two_servers.rs"]
+mod two_servers;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{Ipv4Addr, SocketAddr},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
-use commonfabric_core_abi::{peer::*, source::SourceBundle};
-use commonfabric_core_client::{
-    Address, Client, Condition, Credentials, Entity, Journal, Save, Surface, parse_lenient,
-};
+use commonfabric_core_abi::peer::*;
+use commonfabric_core_client::{Address, Client, Entity};
 use commonfabric_core_exec::space_instance::Role;
-use commonfabric_core_identity::{
-    Delegation, DelegationId, Kind, MlDsa65Did, Role as Ceiling, Scope, SigningKey, Target,
+use commonfabric_core_identity::{Delegation, Kind, Role as Ceiling, Scope, Target};
+use commonfabric_core_ir::{
+    bundle::content_hash,
+    plan::{PlanHash, SubPlanTarget, UnavailableReason, decode_executable},
 };
-use commonfabric_core_ir::{bundle::content_hash, plan::PlanHash};
 use commonfabric_core_server::{
-    HostResult,
-    auth::{Auth, did},
-    directory::CreationPolicy,
-    http::serve_directory,
-    interconnect::{
-        self, GateRefusal, GateTable, Interconnect, InterconnectGate, SessionBinding,
-        SessionDelegation, WritePermit, read_frame, write_frame,
-    },
-    lifecycle::{
-        SessionConfig,
-        chain::{Policy, Revocations},
-        open_bytes,
-    },
-    peer_protocol::{PeerAcceptor, PeerSource},
+    auth::did,
+    interconnect::{self, SessionBinding, SessionDelegation, read_frame, write_frame},
+    lifecycle::chain::Revocations,
 };
 use commonfabric_core_store::schema::Value;
-use futures_util::future::BoxFuture;
+use host::*;
 use serde_json::{Value as Json, json};
 use tokio::{
     io::{DuplexStream, ReadHalf, WriteHalf},
-    net::TcpListener,
-    sync::{oneshot, watch},
-    task::JoinHandle,
     time::timeout,
 };
 
-/// Bounds a wait that only a failure would reach.
-const LIMIT: Duration = Duration::from_secs(60);
-
-/// The deployment, whose identity every client session opens on.
-const DEPLOYMENT: u8 = 99;
-const OWNER: u8 = 1;
 const READER: u8 = 2;
 const STRANGER: u8 = 3;
 const DEVICE: u8 = 4;
@@ -86,6 +70,28 @@ export const Profile = pattern<State,Output>((s: PatternState<State>) => ({
 }));
 "#;
 
+/// Exports of which two fail until `fill` runs, one from a private value.
+const FAILING: &str = r#"
+import {pattern, handler, type PatternState, type Default, type Confidential, type Verb}
+    from "@commonfabric/pattern-language";
+type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+type State = {open: Default<string,"">; secret: Confidential<Default<string,"">, Owner>};
+const filled = (text: string): string => {
+    if (text === "") throw new Error("empty");
+    return text;
+};
+const fill = handler<void,State>((_,s)=>{s.open="open"; s.secret="secret";});
+type Output = {
+    fill: Verb<void>;
+    title: string;
+    shown: string;
+    hidden: Confidential<string, Owner>;
+};
+export const Failing = pattern<State,Output>((s: PatternState<State>) => ({
+    fill: fill(s), title: "Title", shown: filled(s.open), hidden: filled(s.secret)
+}));
+"#;
+
 const CARD: &str = r#"
 import {pattern, handler, type PatternState, type InstanceRef, type Default}
     from "@commonfabric/pattern-language";
@@ -97,6 +103,16 @@ export const Card = pattern((s: PatternState<State>)=>({
 }));
 "#;
 
+/// A pattern whose plan needs the plan of another.
+const COMPOSED: &str = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+const Shout = pattern((s: PatternState<{text: string}>) => ({loud: s.text + "!"}));
+export const Composed = pattern((s: PatternState<{word: Default<string,"Ada">}>) => {
+    const shout = Shout({text: s.word});
+    return {name: shout.loud};
+});
+"#;
+
 const FRAMED: &str = r#"
 import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
 export const Framed = pattern(({page}: PatternState<{page: InstanceRef<{name: string}>}>) => ({
@@ -104,242 +120,11 @@ export const Framed = pattern(({page}: PatternState<{page: InstanceRef<{name: st
 }));
 "#;
 
-fn key(n: u8) -> SigningKey {
-    SigningKey::from_seed(&[n; 32])
-}
-
-fn id(n: u8) -> [u8; 32] {
-    key(n).did().digest()
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
 fn names<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
     names.map(String::from).into()
 }
 
-#[derive(Default)]
-struct Records(std::sync::Mutex<Vec<Target>>);
-
-impl Revocations for Records {
-    fn revoked(&self, _: &MlDsa65Did, id: DelegationId, delegate: &MlDsa65Did) -> Option<bool> {
-        let records = self.0.lock().unwrap();
-        Some(
-            records.contains(&Target::Id(id))
-                || records.contains(&Target::Delegate(delegate.clone())),
-        )
-    }
-
-    fn record(&self, _: &MlDsa65Did, target: &Target) -> HostResult<()> {
-        self.0.lock().unwrap().push(target.clone());
-        Ok(())
-    }
-}
-
-/// Opens each space at epoch 1 when a client first acts on it, because the
-/// client draws a new space's key. Afterwards the test sets the table.
-#[derive(Default)]
-struct Gate {
-    table: GateTable,
-    seen: std::sync::Mutex<BTreeSet<String>>,
-}
-
-impl std::ops::Deref for Gate {
-    type Target = GateTable;
-    fn deref(&self) -> &GateTable {
-        &self.table
-    }
-}
-
-impl InterconnectGate for Gate {
-    fn check(&self, space: &str, epoch: u64) -> Result<(), GateRefusal> {
-        self.table.check(space, epoch)
-    }
-
-    fn admit_write(&self, space: &str, epoch: u64) -> Result<WritePermit, GateRefusal> {
-        self.table.admit_write(space, epoch)
-    }
-
-    fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal> {
-        if self.seen.lock().unwrap().insert(space.to_owned()) {
-            self.table.open(space, 1);
-        }
-        self.table.admit_local(space)
-    }
-
-    fn changes(&self, space: &str) -> watch::Receiver<()> {
-        self.table.changes(space)
-    }
-
-    fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()> {
-        self.table.drained(space)
-    }
-}
-
-/// A gated directory that serves clients on a socket and peers on streams.
-struct Host {
-    addr: SocketAddr,
-    gate: Arc<Gate>,
-    records: Arc<Records>,
-    peers: PeerAcceptor,
-    stop: oneshot::Sender<()>,
-    task: JoinHandle<HostResult<()>>,
-    dir: tempfile::TempDir,
-}
-
-/// An installed instance, and the space that holds it.
-struct Installed {
-    base: Address,
-    instance: Address,
-}
-
-impl Installed {
-    fn space(&self) -> [u8; 32] {
-        self.name().parse::<MlDsa65Did>().unwrap().digest()
-    }
-
-    fn name(&self) -> &str {
-        self.base.space().unwrap()
-    }
-
-    fn row(&self) -> [u8; 32] {
-        let Some(Entity::Row(row)) = self.instance.entity() else {
-            panic!("{}", self.instance)
-        };
-        *row
-    }
-}
-
-/// The directory takes its gate from an interconnect, which nothing dials here.
-fn interconnect(gate: Arc<Gate>) -> Interconnect {
-    let mut params = rcgen::CertificateParams::new(vec!["host.test".to_owned()]).unwrap();
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-    let cert = params.self_signed(&key).unwrap().der().clone();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert.clone()).unwrap();
-    let config = interconnect::server_config(
-        vec![cert],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-        roots,
-        interconnect::transport(1 << 20, 8 << 20, 64),
-    )
-    .unwrap();
-    Interconnect::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), config, gate).unwrap()
-}
-
 impl Host {
-    async fn start() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let public = dir.path().join("public");
-        std::fs::create_dir_all(&public).unwrap();
-        let gate = Arc::new(Gate::default());
-        let records = Arc::new(Records::default());
-        let (peers, source) = PeerSource::new(key(DEPLOYMENT).did().clone());
-        let auth = Auth::new(
-            key(DEPLOYMENT),
-            SessionConfig {
-                delegations: Some(Policy {
-                    represents_ms: 120_000,
-                    reads_for_ms: 120_000,
-                    acts_for_ms: 120_000,
-                    revocations: records.clone(),
-                }),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .with_interconnect(interconnect(gate.clone()))
-        .with_peer_source(source);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(serve_directory(
-            listener,
-            public,
-            auth,
-            dir.path().join("directory"),
-            CreationPolicy {
-                creators: [(did(&id(OWNER)), 4)].into(),
-                ..Default::default()
-            },
-            commonfabric_core_server::compile::CompileConfig {
-                mode: commonfabric_core_server::compile::CompileMode::InProcess,
-                ..Default::default()
-            },
-            async {
-                let _ = done.await;
-            },
-        ));
-        Self {
-            addr,
-            gate,
-            records,
-            peers,
-            stop,
-            task,
-            dir,
-        }
-    }
-
-    async fn stop(self) {
-        self.stop.send(()).unwrap();
-        timeout(LIMIT, self.task).await.unwrap().unwrap().unwrap();
-    }
-
-    async fn client(&self, n: u8) -> Client {
-        Client::connect(
-            &format!("ws://{}", self.addr),
-            Arc::new(Credentials {
-                signer: key(n),
-                chain: vec![],
-                scope: None,
-                deployment: Some(key(DEPLOYMENT).did().clone()),
-            }),
-            Journal(self.dir.path().join(format!("journal-{n}"))),
-            None,
-        )
-        .await
-        .unwrap()
-    }
-
-    /// Creates a space that holds an instance of `source`. Its events use the
-    /// identifiers from `n` to `n + 2`.
-    async fn install(&self, client: &mut Client, n: u8, source: &str) -> Installed {
-        let created = client.create(false, None, [n; 32]).await.unwrap();
-        let base = parse_lenient(created["space_instance"].as_str().unwrap(), None).unwrap();
-        let saved = self.save(client, &base, n + 1, source).await;
-        let args = json!({"lineage": saved["lineage"], "bindings": {}, "root": false});
-        let reply = call(client, &format!("{base}/instantiate"), args, n + 2).await;
-        Installed {
-            instance: parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap(),
-            base,
-        }
-    }
-
-    async fn save(&self, client: &mut Client, base: &Address, n: u8, source: &str) -> Json {
-        let save = Save {
-            bundle: SourceBundle {
-                entry: "main.tsx".into(),
-                modules: [("main.tsx".into(), source.replace("OWNER", &did(&id(OWNER))))].into(),
-                lock: None,
-            },
-            condition: Condition::First,
-            check: false,
-            update_lock: false,
-            edits: vec![],
-            event_id: [n; 32],
-        };
-        let saved = client.send_save(base, save).await.unwrap();
-        assert_eq!(saved["status"], "committed", "{saved}");
-        saved
-    }
-
     /// Creates an instance of the plan in `saved` whose `page` is `provider`.
     /// The client's JSON bindings cannot name an instance.
     async fn instantiate_over(&self, provider: &Installed, saved: &Json) -> Address {
@@ -396,39 +181,6 @@ impl Host {
         commonfabric_core_client::at(&provider.base, row, vec![]).unwrap()
     }
 
-    /// The evidence a router gives the consumer server for `viewer`.
-    fn evidence(&self, viewer: u8) -> ForwardedSession {
-        self.opened_on(viewer, &self.addr.to_string(), DEPLOYMENT)
-    }
-
-    /// Evidence of a session that `viewer` opened at `authority` on `server`.
-    fn opened_on(&self, viewer: u8, authority: &str, server: u8) -> ForwardedSession {
-        let (signer, server) = (key(viewer), did(&id(server)));
-        let (challenge, nonce) = ([0x41; 16], [0x42; 16]);
-        let statement = open_bytes(&challenge, &server, authority);
-        let signature = signer.try_sign_cose(&statement).unwrap();
-        ForwardedSession {
-            principal: id(viewer),
-            binding: Binding {
-                slot: 1,
-                anchor: commonfabric_core_identity::session_anchor(
-                    &server,
-                    &challenge,
-                    &nonce,
-                    signer.public_key(),
-                ),
-                render_validity_ms: 60_000,
-                public_key: signer.public_key().to_vec(),
-            },
-            binding_proof: SessionBinding::encode_open_proof(
-                &server, authority, &challenge, &nonce, &signature,
-            )
-            .unwrap(),
-            delegation: None,
-            authority: authority.to_owned(),
-        }
-    }
-
     async fn peer(&self) -> Peer {
         let (near, far) = tokio::io::duplex(1 << 20);
         let (reader, writer) = tokio::io::split(far);
@@ -452,32 +204,6 @@ impl Host {
         .await;
         peer
     }
-}
-
-async fn call(client: &mut Client, verb: &str, args: Json, n: u8) -> Json {
-    let verb = parse_lenient(verb, None).unwrap();
-    let reply = client
-        .call(&verb, args, [n; 32], &mut |_| Ok(true))
-        .await
-        .unwrap();
-    assert_eq!(reply["status"], "committed", "{reply}");
-    reply
-}
-
-/// Calls a space verb that a person reviews before it is sent.
-async fn administer(client: &mut Client, verb: &str, args: Json, n: u8) {
-    let verb = parse_lenient(verb, None).unwrap();
-    let reply = client
-        .call_reviewed(&verb, args, [n; 32], Surface::Native, &mut |_| Ok(true))
-        .await
-        .unwrap()
-        .json;
-    assert_eq!(reply["status"], "committed", "{reply}");
-}
-
-async fn grant(client: &mut Client, installed: &Installed, person: u8, n: u8) {
-    let args = json!({"subject": hex::encode(id(person)), "role": Role::Reader as u8});
-    administer(client, &format!("{}/grant", installed.base), args, n).await;
 }
 
 /// The consumer server's end of one stream.
@@ -626,7 +352,7 @@ async fn t_xspace_50_updates_and_a_revocation_are_pushed() {
     let host = Host::start().await;
     let mut owner = host.client(OWNER).await;
     let profile = host.install(&mut owner, 10, PROFILE).await;
-    grant(&mut owner, &profile, READER, 13).await;
+    grant(&mut owner, &profile, READER, Role::Reader, 13).await;
 
     let mut peer = host.open(READER, profile.space()).await;
     peer.watch(1, &profile, ["name", "draft", "absent"]).await;
@@ -679,6 +405,42 @@ async fn t_xspace_50_updates_and_a_revocation_are_pushed() {
     let args = json!({"subject": hex::encode(id(READER))});
     administer(&mut owner, &format!("{}/revoke", profile.base), args, 16).await;
     assert_eq!(peer.rest().await, [refusal(None)]);
+    host.stop().await;
+}
+
+/// VIEW-80, LABEL-33. A failed value arrives with its reason. One that fails on a value
+/// the reader may not read looks like an export that does not exist, whether
+/// it fails or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_export_gives_its_reason_only_to_who_may_read_its_cause() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let failing = host.install(&mut owner, 10, FAILING).await;
+    grant(&mut owner, &failing, READER, Role::Reader, 13).await;
+    let exports = ["title", "shown", "hidden"];
+    let failed = |image: &Image, name: &str| {
+        let field = &image.fields[name];
+        assert_eq!((&field.value, field.labels.len()), (&None, 1));
+        assert_eq!(field.reason, Some(UnavailableReason::Error));
+    };
+
+    let mut reader = host.open(READER, failing.space()).await;
+    reader.watch(1, &failing, exports).await;
+    let first = reader.image().await;
+    assert_eq!(text(&first, "title"), "Title");
+    failed(&first, "shown");
+    let withheld = BTreeMap::from([("hidden".into(), Pending::Unavailable)]);
+    assert_eq!(first.pending, withheld);
+    let mut own = host.open(OWNER, failing.space()).await;
+    own.watch(1, &failing, exports).await;
+    failed(&own.image().await, "hidden");
+
+    let fill = format!("{}/fill", failing.instance);
+    call(&mut owner, &fill, json!({}), 14).await;
+    let second = reader.image().await;
+    assert_eq!(text(&second, "shown"), "open");
+    assert_eq!(second.pending, withheld);
+    assert_eq!(text(&own.image().await, "hidden"), "secret");
     host.stop().await;
 }
 
@@ -751,6 +513,10 @@ async fn t_xspace_21_a_closed_gate_ends_the_stream_instead_of_renewing() {
     renewing.ended(EndReason::Moving).await;
     idle.ended(EndReason::Moving).await;
 
+    let mut late = host.open(OWNER, profile.space()).await;
+    late.ended(EndReason::Moving).await;
+    // The answer stays the same once the gate has forgotten the moved space.
+    host.gate.depart(profile.name());
     let mut late = host.open(OWNER, profile.space()).await;
     late.ended(EndReason::Moving).await;
     // Evidence comes first, so the gate tells a stranger nothing it can use.
@@ -994,6 +760,45 @@ async fn a_plan_request_answers_only_for_a_plan_an_image_named() {
     host.stop().await;
 }
 
+/// The consumer verifies a plan against its imports, which it can ask for only
+/// once it has the plan that names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_request_answers_for_the_imports_of_a_plan_it_sent() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let composed = host.install(&mut owner, 10, COMPOSED).await;
+    let mut peer = host.open(OWNER, composed.space()).await;
+    peer.watch(1, &composed, ["name"]).await;
+    let plan_hash = peer.image().await.provider_plan_hash;
+    peer.send(Request::Plan { plan_hash }).await;
+    let Reply::PlanData { bytes, .. } = peer.reply().await else {
+        panic!("Expected a plan")
+    };
+    let plan = decode_executable(&bytes).unwrap();
+    let imports: BTreeSet<_> = plan
+        .sub_plans
+        .values()
+        .filter_map(|sub| match sub.target {
+            SubPlanTarget::Plan { hash } => Some(hash),
+            SubPlanTarget::Reference { .. } => None,
+        })
+        .collect();
+    let import = *imports.first().expect("An import");
+    peer.send(Request::Plan { plan_hash: import }).await;
+    let Reply::PlanData { plan_hash, .. } = peer.reply().await else {
+        panic!("Expected the import")
+    };
+    assert_eq!(plan_hash, import);
+
+    // Nothing that names the import has been sent on this stream.
+    let mut peer = host.open(OWNER, composed.space()).await;
+    peer.watch(1, &composed, ["name"]).await;
+    peer.image().await;
+    peer.send(Request::Plan { plan_hash: import }).await;
+    assert_eq!(peer.rest().await, [refusal(None)]);
+    host.stop().await;
+}
+
 /// XSPACE-59. An export that reads another space reports the deeper cut,
 /// follows its commits, and waits while it is away.
 #[tokio::test(flavor = "multi_thread")]
@@ -1166,6 +971,64 @@ async fn an_inherited_export_needs_its_own_watch() {
     host.stop().await;
 }
 
+/// XSPACE-40. An image has one audience. An export with another label, because it
+/// comes through a private input or because it does not, needs its own watch.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_through_a_private_input_does_not_label_the_others() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let profile = host.install(&mut owner, 10, PROFILE).await;
+    let private = FRAMED
+        .replace("{pattern,", "{pattern, type Confidential,")
+        .replace(
+            "export const",
+            r#"type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+export const"#,
+        )
+        .replace(
+            "InstanceRef<{name: string}>}>",
+            "Confidential<InstanceRef<{name: string}>, Owner>}>",
+        );
+    let saved = host.save(&mut owner, &profile.base, 20, &private).await;
+    let framed = Installed {
+        instance: host.instantiate_over(&profile, &saved).await,
+        base: profile.base.clone(),
+    };
+    let mut peer = host.open(OWNER, framed.space()).await;
+
+    peer.watch(1, &framed, ["absent", "heading", "name"]).await;
+    let first = peer.image().await;
+    assert_eq!(text(&first, "name"), "Ada");
+    assert_eq!(
+        first.pending,
+        BTreeMap::from([
+            ("absent".into(), Pending::Unavailable),
+            ("heading".into(), Pending::Separate),
+        ])
+    );
+    peer.watch(2, &framed, ["heading"]).await;
+    let public = peer.image().await;
+    assert_eq!(text(&public, "heading"), "Profile");
+    let clauses = |image: &Image| image.audience_label.confidentiality.len();
+    assert!(clauses(&first) > clauses(&public));
+
+    // For someone who may not read the input, the wrapper has no such export.
+    grant(&mut owner, &framed, READER, Role::Reader, 30).await;
+    let mut other = host.open(READER, framed.space()).await;
+    other.watch(1, &framed, ["absent", "heading", "name"]).await;
+    let theirs = other.image().await;
+    assert_eq!(text(&theirs, "heading"), "Profile");
+    assert_eq!(
+        theirs.pending,
+        BTreeMap::from([
+            ("absent".into(), Pending::Unavailable),
+            ("name".into(), Pending::Unavailable),
+        ])
+    );
+    assert_eq!(clauses(&theirs), clauses(&public));
+    host.stop().await;
+}
+
 /// XSPACE-50. A source that refuses the viewer is read again once it admits
 /// them.
 #[tokio::test(flavor = "multi_thread")]
@@ -1176,14 +1039,14 @@ async fn a_deeper_source_appears_once_it_admits_the_viewer() {
     let card = host.install(&mut owner, 20, CARD).await;
     let args = json!({"profile": profile.instance.to_string()});
     call(&mut owner, &format!("{}/add", card.instance), args, 30).await;
-    grant(&mut owner, &card, READER, 31).await;
+    grant(&mut owner, &card, READER, Role::Reader, 31).await;
 
     let mut peer = host.open(READER, card.space()).await;
     peer.watch(1, &card, ["title"]).await;
     let refused = peer.settled("title").await;
     assert!(!format!("{refused:?}").contains("Ada"), "{refused:?}");
 
-    grant(&mut owner, &profile, READER, 32).await;
+    grant(&mut owner, &profile, READER, Role::Reader, 32).await;
     assert_eq!(text(&peer.settled("title").await, "title"), "Ada");
     host.stop().await;
 }

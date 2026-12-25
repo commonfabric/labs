@@ -85,6 +85,7 @@ pub fn language() -> Table {
         ("UserRole", "type", &[1][..]),
         ("AnyOf", "type", &[1][..]),
         ("AuthoredByCurrentUser", "type", &[1][..]),
+        ("AuthoredForCurrentUser", "type", &[1][..]),
         ("BlobRef", "type", &[0][..]),
         ("Available", "type", &[1][..]),
         ("CFC_ATOM_TYPE", "const", &[0][..]),
@@ -207,13 +208,15 @@ pub fn language() -> Table {
         ("generateObject", "function", &[1][..]),
         ("fetchText", "function", &[0][..]),
         ("fetchJson", "function", &[1][..]),
-        ("fetch", "function", &[0, 0][..]),
+        ("fetch", "function", &[1, 0][..]),
         ("llmDialog", "function", &[0][..]),
         ("embed", "function", &[1][..]),
         ("exchangeRule", "function", &[1][..]),
         ("exchangeRules", "function", &[1][..]),
         ("handler", "function", &[2][..]),
+        ("decode", "function", &[1][..]),
         ("hasError", "function", &[0][..]),
+        ("htmlToMarkdown", "function", &[0][..]),
         ("principalOf", "function", &[0][..]),
         ("onInsert", "function", &[0][..]),
         ("members", "function", &[0][..]),
@@ -230,6 +233,7 @@ pub fn language() -> Table {
         ("nearest", "function", &[2][..]),
         ("pattern", "function", &[3, 2][..]),
         ("searchText", "function", &[1][..]),
+        ("sha256", "function", &[0][..]),
         ("toVector", "function", &[0][..]),
         ("unavailable", "function", &[1][..]),
         ("v", "function", &[0][..]),
@@ -335,9 +339,23 @@ pub fn language() -> Table {
             },
         )]),
     );
+    members.insert(
+        "PatternContext",
+        Names::from([(
+            "time",
+            Member {
+                signature: concat!(
+                    "readonly time: ( period: ",
+                    "| { readonly minutes: number; readonly hours?: never } ",
+                    "| { readonly hours: number; readonly minutes?: never }, ) => number;"
+                ),
+                writes: false,
+            },
+        )]),
+    );
     let bind = concat!(
-        "bind<const Bound extends object>( inputs: Bound & BoundInputs<Input, Bound> ",
-        "& StoredTypeCheck<NoInfer<Bound>>, ): PatternRef<Omit<Input, keyof Bound>, Output>;"
+        "bind<const Bound extends object>( inputs: Bound & BoundInputs<Input, Bound>, ",
+        "): PatternRef<Omit<Input, keyof Bound>, Output>;"
     );
     members.insert(
         "PatternRef",
@@ -516,6 +534,39 @@ pub fn language() -> Table {
         Component {
             element: "CFPrincipalInput",
             attributes: Names::from([("oncf-change", "?(event: { value: Principal }) => void")]),
+        },
+    );
+    // A finder for one person. A pick hands the pattern one reference and
+    // nothing else: an address, or a principal by the principal event.
+    components.insert(
+        "cf-person-input",
+        Component {
+            element: "CFPersonInput",
+            attributes: Names::from([
+                ("allowAddress", "?boolean"),
+                ("excludeAddresses", "?PersonAddresses"),
+                ("excludePrincipals", "?PersonPrincipals"),
+                ("includeSelf", "?boolean"),
+                ("oncf-pick-address", "?(event: { address: string }) => void"),
+                (
+                    "oncf-pick-principal",
+                    "?(event: { value: Principal }) => void",
+                ),
+                ("placeholder", "?string"),
+            ]),
+        },
+    );
+    // A group of people, as a row of faces. Its people are references, in
+    // one list of each kind; the viewer's host says who they are.
+    components.insert(
+        "cf-people",
+        Component {
+            element: "CFPeople",
+            attributes: Names::from([
+                ("addresses", "?PersonAddresses"),
+                ("max", "?number"),
+                ("principals", "?PersonPrincipals"),
+            ]),
         },
     );
     components.insert(
@@ -883,12 +934,7 @@ pub fn language() -> Table {
         (
             "cf-avatar",
             "CFAvatar",
-            vec![
-                ("src", "?string"),
-                ("name", "?string"),
-                ("alt", "?string"),
-                ("size", "?string"),
-            ],
+            vec![("name", "?string"), ("alt", "?string"), ("size", "?string")],
         ),
         (
             "cf-profile-badge",
@@ -896,6 +942,7 @@ pub fn language() -> Table {
             vec![
                 ("$profile", "?CellLike<any>"),
                 ("profile", "?CellLike<any>"),
+                ("person", "?PersonReference"),
                 (
                     "size",
                     r#"?"xs" | "sm" | "md" | "lg" | "xl" | CellLike<string>"#,
@@ -1138,9 +1185,10 @@ pub fn language() -> Table {
         );
     }
     let mut standard: Names<Names<Operation>> = Names::new();
-    // Positional signatures use n (number), i (bigint), s (string),
+    // Positional signatures use n (number), i (bigint), s (string), q (boolean),
     // r (string or regex), k (key), t (element), c (concat input),
-    // f (callback), N (number or undefined), v (inferred value). A suffix ? or * controls arity.
+    // f (callback), N (number or undefined), v (inferred value), b (bytes),
+    // o (constant options). A suffix ? or * controls arity.
     // A missing library ID denotes a compiler intrinsic.
     for (owner, name, signature, writes, op) in [
         ("String", "length", ":number", false, Some(Op::StringLength)),
@@ -1374,6 +1422,27 @@ pub fn language() -> Table {
             Some(Op::NumberParseInt),
         ),
         ("BigInt", "asIntN", "ni:bigint", false, Some(Op::IntAsInt64)),
+        (
+            "TimeZone",
+            "name",
+            "s:string?",
+            false,
+            Some(Op::TimeZoneName),
+        ),
+        (
+            "TimeZone",
+            "offset",
+            "sn:number?",
+            false,
+            Some(Op::TimeZoneOffset),
+        ),
+        (
+            "TimeZone",
+            "instant",
+            "snq:number?",
+            false,
+            Some(Op::TimeZoneInstant),
+        ),
         ("Math", "abs", "n:number", false, Some(Op::MathAbs)),
         ("Math", "ceil", "n:number", false, Some(Op::MathCeil)),
         ("Math", "floor", "n:number", false, Some(Op::MathFloor)),
@@ -1511,6 +1580,42 @@ pub fn language() -> Table {
             false,
             Some(Op::RecordEntries),
         ),
+        (
+            "Uint8Array",
+            "fromBase64",
+            "so?:bytes",
+            false,
+            Some(Op::BytesFromBase64),
+        ),
+        (
+            "Uint8Array",
+            "fromHex",
+            "s:bytes",
+            false,
+            Some(Op::BytesFromHex),
+        ),
+        (
+            "Bytes",
+            "toBase64",
+            "o?:string",
+            false,
+            Some(Op::BytesToBase64),
+        ),
+        ("Bytes", "toHex", ":string", false, Some(Op::BytesToHex)),
+        (
+            "TextEncoder",
+            "encode",
+            "s:bytes",
+            false,
+            Some(Op::BytesFromText),
+        ),
+        (
+            "TextDecoder",
+            "decode",
+            "b:string",
+            false,
+            Some(Op::BytesToText),
+        ),
         ("JSON", "parse", "s:decoded", false, None),
         ("JSON", "stringify", "v:string", false, None),
     ] {
@@ -1536,7 +1641,7 @@ pub fn language() -> Table {
         exports,
         members,
         components,
-        native: "article aside blockquote div h1 h2 h3 h4 h5 h6 li nav ol p section span ul button form textarea img audio video input label a main header footer strong em b i code pre small br hr table thead tbody tr td th select option details summary time progress svg path circle rect line g".split_whitespace().collect(),
+        native: "article aside blockquote div h1 h2 h3 h4 h5 h6 li nav ol p section span ul button form textarea img audio video input label a main header footer strong em b i code pre small br hr table thead tbody tr td th select option details summary time progress svg path circle rect line g ellipse polyline polygon".split_whitespace().collect(),
         standard,
         writes,
     }

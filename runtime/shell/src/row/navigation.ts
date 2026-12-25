@@ -94,6 +94,7 @@ export const shellStyles = `
 .row-shell {
   display:flex; flex-direction:column;
   font:16px/1.6 system-ui; overflow-wrap:anywhere;
+  &, > [role=status] { &:has(~ .row-interruption) { display:none } }
   > main, > header, > section {
     width:100%; max-width:64rem; margin-inline:auto; padding-inline:clamp(12px, 3vw, 32px)
   }
@@ -137,6 +138,13 @@ export const shellStyles = `
     & > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child {
       flex:1 1 0; min-height:0
     }
+  }
+  > [role=status] {
+    position:fixed; inset:auto 0 16px; z-index:4; box-sizing:border-box;
+    width:fit-content; max-width:calc(100vw - 24px); margin:0 auto; padding:8px 14px;
+    color:var(--font-color); background:var(--shell-surface);
+    border:1px solid var(--shell-divider); border-radius:8px; font:14px/1.5 system-ui;
+    &:empty { padding:0; border:0 }
   }
   > :where(nav, aside, section, .row-panel) {
     color:var(--font-color); font:14px/1.5 system-ui;

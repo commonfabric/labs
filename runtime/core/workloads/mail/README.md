@@ -8,7 +8,7 @@ holds such a store at 215,000 messages with 1.6 GB of body text, and at
 Run from `runtime/core`.
 
 ```sh
-cargo test --locked -p commonfabric-core-workloads --test mail
+cargo test --locked --workspace --test mail
 cargo build --release --locked -p commonfabric-core-cf
 cargo build --release --locked -p commonfabric-core-workloads --example mail-store
 target/release/examples/mail-store --work /tmp/mail --sizes 1000,10000,215000 --floor > /tmp/mail-figures.jsonl

@@ -85,6 +85,14 @@ pub enum Change {
     Refused {
         event: Option<Vec<u8>>,
     },
+    /// The batch paints the new baseline of a view that the page already showed.
+    Baseline,
+    /// The element of a gesture is gone, or stands for another row or view.
+    Outdated,
+    /// A handler refused its gesture in the browser with this message.
+    Threw {
+        text: Text,
+    },
 }
 
 /// Templates are registered before the DOM changes in the same batch.
@@ -373,8 +381,11 @@ impl Builder<'_, '_, '_> {
             for (key, hole) in &definition.holes {
                 let target = targets.get(key).copied().unwrap_or_default();
                 let checked = match row.field(hole.field) {
-                    Ok(value) => (self.show_hole)(id, *key, target, value)?,
-                    Err(_) => None,
+                    // A position without a value shows nothing (LANG-92).
+                    Ok(value) if value.reason().is_none() => {
+                        (self.show_hole)(id, *key, target, value)?
+                    }
+                    _ => None,
                 };
                 if leaf.is_none() {
                     if let Some(value) = checked {
@@ -442,8 +453,15 @@ impl Builder<'_, '_, '_> {
                 arms,
                 default,
             } => {
-                let arm = node.holes.get(selector).and_then(selector_arm);
-                let template = arm.and_then(|arm| arms.get(&arm).copied()).or(*default);
+                let value = node.holes.get(selector);
+                let arm = value.and_then(selector_arm);
+                let unavailable = node.row.as_ref().is_some_and(|row| {
+                    let field = self.plan.templates[&node.template].holes[selector].field;
+                    row.field(field).is_ok_and(|v| v.reason().is_some())
+                });
+                let template = value
+                    .map_or(*default, |value| selected(value, arms, *default))
+                    .filter(|_| !unavailable);
                 let child = template
                     .map(|template| self.node(template, node.row.as_ref(), depth + 1, None))
                     .transpose()?;
@@ -572,6 +590,19 @@ fn display_value(
         datum = displayed(plan, hole.ty, &datum).ok_or(Refusal::InvalidInput)?;
     }
     Ok(datum)
+}
+
+/// Returns the template that a region shows for its selector's value. A
+/// selector without a value shows none (LANG-92).
+pub(crate) fn selected(
+    value: &Datum,
+    arms: &PlanMap<u32, TemplateId>,
+    default: Option<TemplateId>,
+) -> Option<TemplateId> {
+    selector_arm(value)
+        .and_then(|arm| arms.get(&arm).copied())
+        .or(default)
+        .filter(|_| value.reason().is_none())
 }
 
 fn selector_arm(value: &Datum) -> Option<u32> {

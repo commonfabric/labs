@@ -14,6 +14,12 @@ The WASM startup check fails above 150 ms locally. On shared GitHub Actions
 runners (`GITHUB_ACTIONS=true`) it allows five times that limit, 750 ms, to
 catch large regressions under load. Use local runs for performance measurements.
 
+The first page that Chrome opens on a machine can start several times slower
+than the next ones. The check therefore opens the page once before the launch
+that it measures, in a separate browser process with its own profile, and prints
+the times of that first launch after the words `first launch`. Only the second
+launch has to meet the limits.
+
 The cold profile measures three intervals from the first response byte.
 `startMs` ends when the dedicated worker first calls the WASM bridge
 (T-CLIENT-15). This is the startup gate. `deliveryMs` includes that call and the
@@ -287,6 +293,14 @@ sends and retries. Disconnecting expires unanswered sends. Replies retained
 during recovery can settle after recovery, and a `plan-changed` outcome can
 still reload mounted views in the same space.
 
+While it is open, a page sends at most `EVENT_WINDOW` events ahead of what the
+server has read (CLIENT-136). A reply to an event shows that the server has read
+all events sent before it. Later events wait. With `recoverEvents`, the
+transport keeps a journal and applies the limit itself, so the host hands it
+every event at once. When the page closes, `RowSession` sends more of the
+waiting events first. `boot/browser.ts` sends the events it saved before a
+reload without this limit.
+
 Queued deliveries and deferred frames share a limit of 256 messages and a
 default byte budget of two maximum-size CRAB frames. Set
 `maxQueuedDeliveryBytes` to change the byte budget. Overflow closes the session
@@ -416,7 +430,8 @@ from the authenticated session. It records the class on the submitted argument
 row and on captured session inputs for replay. The protocol carries values, so
 the supplier identifies who submitted the bytes. It proves neither a human
 gesture nor the origin of each byte. A reviewed action requires independent
-evidence and the server reconstructs its template captures
+evidence and the server reconstructs its template captures, which have to equal
+the values that the page sent
 ([LANG-32–34](../../docs/specs/compiled-row-runtime/02-pattern-language.md),
 [CLIENT-53, CLIENT-67](../../docs/specs/compiled-row-runtime/09-client-and-rendering.md),
 [LABEL-24, LABEL-25, LABEL-75](../../docs/specs/compiled-row-runtime/08-labels-and-policy.md)).
@@ -464,8 +479,10 @@ buffers changes.
 During IME composition the renderer suppresses editing and submit events,
 including `cf-submit`, `keydown`, `keypress`, `cf-keydown`, and `cf-keypress`.
 It keeps the latest core value write for each composing control's destination
-and applies it on `compositionend`. The optional `onDeferredIssue` callback
-receives sink violations from these deferred writes.
+and applies it on `compositionend`. A value from the server also waits while the
+server has yet to answer an edit of the same text control, because it can be
+older than the text that the control shows. The optional `onDeferredIssue`
+callback receives sink violations from these deferred writes.
 
 `ComponentBindingRegistry` can bind component properties and supply handles and
 scalar payload fields. Its optional `readPayload` receives the detail field name
@@ -493,21 +510,23 @@ names at most a supported property. The Rust JSX compiler accepts literal style
 attributes. For a state-dependent style, use a conditional view with a literal
 on each branch. The renderer also accepts a verified `Style` hole.
 
-Static SVG templates accept only geometry and literal presentation attributes.
-Links opening a new tab force `rel="noopener noreferrer"`. The `cf-markdown`
-display renders headings, emphasis, code, lists, quotes and HTTP(S) links
-through DOM constructors. Raw HTML remains text. The display wrappers
-`cf-theme`, `cf-screen`, `cf-card`, `cf-badge`, `cf-avatar`, `cf-profile-badge`,
-`cf-text` and `cf-heading` provide default styling and slots, and `cf-separator`
-draws a styled divider. `cf-chip` sends `cf-click` and `cf-remove` and
-`cf-list-item` sends `cf-click` without data a compiled handler reads, and a
-list item sends its `expanded` state with `cf-expand`. A compiled `cf-keybind`
-matches shortcuts that bubble to its parent. It ignores text entry even when
-`ignoreEditable` is false, events inside dialogs, and shortcuts while a modal
-dialog is open. `cf-collapsible` sends `open` with `cf-toggle`, and a resizable
-panel group lays out the panels and handles that joined it before it connected.
-The renderer's vocabulary is independent of the elements accepted by the native
-compiler.
+SVG templates accept only shapes, with the geometry, paint and accessibility
+attributes listed in `src/render/svg.ts`. An `Attribute` hole can fill each
+listed attribute except `role`. A refused value removes that attribute, and the
+issue names it in `declaration`. Links opening a new tab force
+`rel="noopener noreferrer"`. The `cf-markdown` display renders headings,
+emphasis, code, lists, quotes and HTTP(S) links through DOM constructors. Raw
+HTML remains text. The display wrappers `cf-theme`, `cf-screen`, `cf-card`,
+`cf-badge`, `cf-avatar`, `cf-profile-badge`, `cf-text` and `cf-heading` provide
+default styling and slots, and `cf-separator` draws a styled divider. `cf-chip`
+sends `cf-click` and `cf-remove` and `cf-list-item` sends `cf-click` without
+data a compiled handler reads, and a list item sends its `expanded` state with
+`cf-expand`. A compiled `cf-keybind` matches shortcuts that bubble to its
+parent. It ignores text entry even when `ignoreEditable` is false, events inside
+dialogs, and shortcuts while a modal dialog is open. `cf-collapsible` sends
+`open` with `cf-toggle`, and a resizable panel group lays out the panels and
+handles that joined it before it connected. The renderer's vocabulary is
+independent of the elements accepted by the native compiler.
 
 A trusted sink checks the policy on a `TrustedValue` before writing its string
 to a text or checked attribute destination. Only the core ABI or boundary

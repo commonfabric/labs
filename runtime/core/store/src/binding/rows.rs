@@ -76,8 +76,36 @@ impl Row {
         resolve: impl Fn(u32) -> Option<&'a commonfabric_core_kernel::FactoredLabel>,
     ) -> Option<commonfabric_core_kernel::FactoredLabel> {
         use commonfabric_core_ir::plan::{IndexDef, OrderColumn, RelationSource, SearchIndexId};
+        let keys = match index {
+            Index::Owner => vec![],
+            Index::Inverse(id) => vec![id],
+            Index::Declared(id) => match relation.indexes.get(&SearchIndexId(id))? {
+                IndexDef::Owner => vec![],
+                IndexDef::Inverse { reference } => vec![reference.0],
+                IndexDef::Ordered { keys } => keys
+                    .iter()
+                    .filter_map(|key| match (&key.column, &relation.source) {
+                        (OrderColumn::Field { field }, _) => Some(field.0),
+                        (OrderColumn::InputOrder, RelationSource::Occurrences { order, .. }) => {
+                            Some(order.0)
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                _ => return None,
+            },
+        };
+        self.key_label(keys, resolve)
+    }
+
+    /// Joins the labels of the columns `keys`, by which an index orders this row.
+    pub(crate) fn key_label<'a>(
+        &self,
+        keys: impl IntoIterator<Item = u32>,
+        resolve: impl Fn(u32) -> Option<&'a commonfabric_core_kernel::FactoredLabel>,
+    ) -> Option<commonfabric_core_kernel::FactoredLabel> {
         let mut label = resolve(self.labels.existence)?.clone();
-        let mut include = |id: u32| {
+        for id in keys {
             let field = self
                 .field_labels
                 .get(&id)
@@ -93,29 +121,6 @@ impl Row {
                     .map_or(self.labels.link, |r| r.link);
                 label = label.join(resolve(link)?);
             }
-            Some(())
-        };
-        match index {
-            Index::Owner => (),
-            Index::Inverse(id) => include(id)?,
-            Index::Declared(id) => match relation.indexes.get(&SearchIndexId(id))? {
-                IndexDef::Owner => (),
-                IndexDef::Inverse { reference } => include(reference.0)?,
-                IndexDef::Ordered { keys } => {
-                    for key in keys {
-                        match key.column {
-                            OrderColumn::Field { field } => include(field.0)?,
-                            OrderColumn::InputOrder => {
-                                if let RelationSource::Occurrences { order, .. } = relation.source {
-                                    include(order.0)?;
-                                }
-                            }
-                            OrderColumn::RowIdentity => (),
-                        }
-                    }
-                }
-                _ => return None,
-            },
         }
         Some(label)
     }
@@ -639,7 +644,7 @@ impl Seek {
 pub(super) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<String> {
     let mut indexes = Vec::new();
     let table = schema.table(relation);
-    for (column, condition) in schema.projection_labels() {
+    for (column, condition) in schema.projection_labels(|_| true) {
         indexes.push(format!(
             "CREATE INDEX IF NOT EXISTS {table}_admit_{column} ON {table} (owner, {column}) WHERE {condition}"
         ));
@@ -674,11 +679,26 @@ pub(super) fn cover_windows(
     relation: RelationKey,
     schema: &Schema,
 ) -> Result<()> {
-    use commonfabric_core_ir::plan::{IndexDef, Operator};
-    let table = schema.table(relation);
     for ddl in projection_indexes(relation, schema) {
         db.batch(&ddl)?;
     }
+    for (physical, ddl) in uncovered_windows(db, plan, relation, schema)? {
+        db.batch(&format!("DROP INDEX {physical}; {ddl}"))?;
+    }
+    Ok(())
+}
+
+/// The names and definitions of the window indexes that `cover_windows`
+/// would build again.
+pub(super) fn uncovered_windows(
+    db: &Database,
+    plan: &commonfabric_core_ir::plan::ExecutablePlan,
+    relation: RelationKey,
+    schema: &Schema,
+) -> Result<Vec<(String, String)>> {
+    use commonfabric_core_ir::plan::{IndexDef, Operator};
+    let table = schema.table(relation);
+    let mut uncovered = Vec::new();
     for (&id, definition) in &plan.relations[&relation.relation].indexes {
         let IndexDef::Ordered { keys } = definition else {
             continue;
@@ -736,11 +756,11 @@ pub(super) fn cover_windows(
                 |row| row.get::<_, String>(0),
             )?;
             if current.first() != Some(&ddl) {
-                db.batch(&format!("DROP INDEX {physical}; {ddl}"))?;
+                uncovered.push((physical, ddl));
             }
         }
     }
-    Ok(())
+    Ok(uncovered)
 }
 
 fn window_query<'a>(
@@ -837,12 +857,28 @@ impl WindowRead<'_> {
         self.limit - self.rows.len()
     }
 
+    /// Reads the rows of `query` in the order of the keys from `position` on.
     fn seek(&mut self, query: &Seek, position: usize) -> Result<()> {
+        self.seek_keys(query, position, false)
+    }
+
+    /// The same for a query that excludes rows without a value for the key at
+    /// `position`.
+    fn seek_present(&mut self, query: &Seek, position: usize) -> Result<()> {
+        self.seek_keys(query, position, true)
+    }
+
+    fn seek_keys(&mut self, query: &Seek, position: usize, first_present: bool) -> Result<()> {
         if !self.access.keys[position..]
             .iter()
             .any(|&(column, _)| self.external(column))
         {
-            let order = self.schema.order(self.access, self.reverse, position);
+            let order = if first_present {
+                self.schema
+                    .order_present(self.access, self.reverse, position)
+            } else {
+                self.schema.order(self.access, self.reverse, position)
+            };
             self.rows.extend(select_rows(
                 self.db,
                 &query.select(&self.columns, &order),
@@ -854,7 +890,7 @@ impl WindowRead<'_> {
 
         let (column, descending) = self.access.keys[position];
         let (name, key, _) = self.schema.column(column);
-        let nullable = matches!(column, Column::Field(_) | Column::Occurrence);
+        let nullable = !first_present && matches!(column, Column::Field(_) | Column::Occurrence);
         let present = if nullable {
             query
                 .clone()
@@ -1021,7 +1057,7 @@ impl Writer<'_> {
         insert: Option<&mut String>,
     ) -> Result<()> {
         self.row_operation(|| {
-            self.note_unlogged();
+            self.note_change(relation);
             let schema = self.catalog.schema(relation)?;
             let table = schema.table(relation);
             let aggregates = self.catalog.aggregates.contains_key(&relation);
@@ -1047,7 +1083,10 @@ impl Writer<'_> {
         })
     }
 
-    fn note_unlogged(&self) {
+    fn note_change(&self, relation: RelationKey) {
+        if let Some(changed) = self.changed_relations.borrow_mut().as_mut() {
+            changed.insert(relation);
+        }
         if self.committing_batch.get().is_none() {
             self.unlogged.set(true);
         }
@@ -1061,7 +1100,7 @@ impl Writer<'_> {
             let Some(prior) = previous_row(self.db, &table, id, schema)? else {
                 return Ok(false);
             };
-            self.note_unlogged();
+            self.note_change(relation);
             let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
             let aggregates = self.catalog.aggregates.contains_key(&relation);
             let files = schema.can_hold_files();
@@ -1297,28 +1336,10 @@ fn write_values(
     row: &Row,
     insert: Option<&mut String>,
 ) -> Result<()> {
-    if row
-        .fields
-        .keys()
-        .chain(row.field_labels.keys())
-        .any(|id| !schema.fields.contains_key(id))
-        || row.reference_labels.keys().any(|id| {
-            !schema.fields.get(id).is_some_and(|field| field.reference)
-                || !row.fields.contains_key(id)
-        })
-    {
-        return Err(Error::Format(
-            "Row contains a value or label outside its relation schema",
-        ));
-    }
-    if row.visibility.len() != schema.indexes.len() {
-        return Err(Error::Format(
-            "A row must carry exactly one visibility class per index",
-        ));
-    }
+    schema.accepts_columns(row).map_err(Error::Format)?;
     let mut fields = Cow::Borrowed(&row.fields);
     schema
-        .normalize_values(&mut fields)
+        .normalize_values(&mut fields, &row.field_labels)
         .map_err(Error::Format)?;
     let packed = fields
         .iter()
@@ -1720,17 +1741,19 @@ impl Snapshot<'_> {
     }
 
     /// Checks the labels that projection admission would see on every
-    /// owned row, including non-key fields. Reads no field values.
+    /// owned row, including those of each field that the projection's plan
+    /// `reads`. An earlier plan does not have every field of the table.
     pub fn projection_admitted(
         &self,
         relation: RelationKey,
         owner: &[u8; 32],
+        reads: impl Fn(u32) -> bool,
         admits: impl Fn(u32) -> bool,
     ) -> Result<bool> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
         let mut checked = BTreeSet::new();
-        for (column, condition) in schema.projection_labels() {
+        for (column, condition) in schema.projection_labels(reads) {
             let sql = format!(
                 "SELECT {column} FROM {table} WHERE owner=? AND {condition}
                  AND {column}>? ORDER BY {column} LIMIT 1"
@@ -2054,10 +2077,10 @@ impl WindowRead<'_> {
             } else {
                 present.constrain(&format!("{key} {op} ?"), [Sql::Blob(boundary)])
             };
-            self.seek(&rest, pos)?;
+            self.seek_present(&rest, pos)?;
             if nullable && self.remaining() > 0 {
                 self.seek(
-                    &seek.constrain(&format!("({name} IS NULL) = 1"), []),
+                    &seek.constrain(&format!("({name} IS NULL) = 1 AND {key} IS NULL"), []),
                     pos + 1,
                 )?;
             }

@@ -101,6 +101,8 @@ pub struct Seen {
     pub purpose: Purpose,
     pub tools: Vec<String>,
     pub context: Vec<ContextItem>,
+    /// What the request says of the result the run owes.
+    pub owed_result: Option<String>,
     pub attribution: Attribution,
     /// Everything of the request a model is shown, as text.
     pub shown: String,
@@ -179,10 +181,11 @@ impl Gateway for Script {
                     .map(|tool| tool.name.to_string())
                     .collect(),
                 context: request.context.to_vec(),
+                owed_result: request.owed_result.map(str::to_owned),
                 attribution: request.attribution.clone(),
                 shown: format!(
-                    "{:?}\n{:?}\n{:#?}",
-                    request.instructions, request.tools, request.context
+                    "{:?}\n{:?}\n{:?}\n{:#?}",
+                    request.instructions, request.owed_result, request.tools, request.context
                 ),
                 attached: request
                     .context
@@ -294,6 +297,7 @@ pub fn outcome(text: &str, label: Option<Label>) -> ToolOutcome {
         referents: Vec::new(),
         usage: None,
         resources: Vec::new(),
+        sources: Vec::new(),
         origin: None,
         receipts: Vec::new(),
         described: Vec::new(),
@@ -364,7 +368,10 @@ pub struct Kit {
     pub broken: Mutex<bool>,
     /// Whether the provider, once open, says it is not reachable.
     pub unreachable: Mutex<bool>,
+    /// What happens each time a session opens the provider.
+    pub on_open: Mutex<Option<Box<dyn Fn() + Send>>>,
     pub instances: AtomicUsize,
+    pub closed: AtomicUsize,
     in_flight: AtomicUsize,
     order: AtomicUsize,
     changed: Notify,
@@ -416,6 +423,9 @@ impl Provider for KitInstance {
                     message: "The kit's provider does not open.".into(),
                     detail: Some("the operator's detail of the provider".into()),
                 });
+            }
+            if let Some(happens) = &*self.0.on_open.lock().unwrap() {
+                happens();
             }
             self.0.openings.lock().unwrap().push((
                 opening.session.clone(),
@@ -593,7 +603,9 @@ impl Provider for KitInstance {
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
+        Box::pin(async {
+            self.0.closed.fetch_add(1, Ordering::SeqCst);
+        })
     }
 }
 
@@ -797,6 +809,7 @@ pub fn profile() -> Profile {
         attachments: None,
         idle_ms: None,
         pending_ms: None,
+        child_runs_at_once: None,
     }
 }
 

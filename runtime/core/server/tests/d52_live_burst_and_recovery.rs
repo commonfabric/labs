@@ -103,7 +103,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
     let server = Server::start(temp.path(), 99).await;
     let (mut s, a) = signed_socket(&server).await;
     let challenge = exchange(&mut s, Further.encode()).await;
-    let b = authenticate(&mut s, &server, &challenge, 1, 1, false).await;
+    let b = authenticate(&mut s, server.addr, &challenge, 1, 1, false, &[]).await;
     assert_ne!(a.session_anchor, b.session_anchor);
     assert_ne!(
         a.welcome.as_ref().unwrap().micro_mac_key,
@@ -176,6 +176,27 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
         wire::Failure::decode(&reply).unwrap().reason,
         wire::Reason::StaleRender
     );
+    // A device whose clock is ahead gets the lead that every event has (CALL-6).
+    for (n, lead) in [(3, 50_000), (4, 300_000)] {
+        let mut ahead = stale.clone();
+        let wire::Body::Invoke(call) = &mut ahead.body else {
+            unreachable!()
+        };
+        call.event_seq = n;
+        call.client_event_id = vec![51 + n as u8; 32];
+        call.created_at_ms = now() + lead;
+        ahead.signature = key(1)
+            .try_sign_cose(&ahead.payload(a.session_anchor, None, sha256).unwrap())
+            .unwrap()
+            .to_vec();
+        let reply = exchange(&mut s, ahead.encode().unwrap()).await;
+        let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+        if n == 3 {
+            assert_committed(&reply);
+        } else {
+            assert_expired(&reply);
+        }
+    }
     // A valid signature cannot attest to a delivery this session never saw.
     let mut unseen = stale.clone();
     let wire::Body::Invoke(call) = &mut unseen.body else {
@@ -1234,6 +1255,7 @@ async fn mixed_live_frame_keeps_the_binding_only_for_the_confirmed_export() {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         })
         .encode()
         .unwrap()
@@ -1452,6 +1474,15 @@ export default pattern((s: PatternState<State>)=>({
         )
         .await;
         assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+        // The edit can still be on its way to the browser. The server takes the
+        // owner's next request once it has sent the edit to every page.
+        let describe = commonfabric_core_protocol::describe::Describe {
+            request_id: 43,
+            instance,
+            space: target.0,
+        };
+        let reply = exchange(&mut owner, describe.encode().unwrap()).await;
+        assert!(commonfabric_core_protocol::describe::Described::decode(&reply).is_some());
     }
     let path = commonfabric_core_server::directory::sharded_path(
         &dir.path().join("directory/data"),
@@ -2042,8 +2073,34 @@ async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
     server.stop().await;
 }
 
+fn assert_committed(reply: &FrameMessage) {
+    assert!(
+        matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+        "{reply:?}"
+    );
+}
+
+fn assert_expired(reply: &FrameMessage) {
+    assert!(
+        matches!(&reply.replies[0].kind, Outcome::Rejected { reason }
+            if reason.class() == ReasonClass::Expired),
+        "{reply:?}"
+    );
+}
+
 #[tokio::test]
 async fn signed_template_uses_the_confirmed_delivery_without_a_nonce_request() {
+    // The delivery that the press names proves when the page was drawn. A clock
+    // on the device that is slow or fast by minutes proves nothing about it.
+    for clock_ms in [0, -300_000, 50_000] {
+        assert_committed(&press_template(clock_ms).await);
+    }
+    // A press gets no more lead than any other event (CALL-6).
+    assert_expired(&press_template(300_000).await);
+}
+
+/// Presses a reviewed control once, on a device whose clock is `clock_ms` off.
+async fn press_template(clock_ms: i64) -> FrameMessage {
     use call::Value;
     use commonfabric_core_abi::{
         administration::{Condition, Options},
@@ -2146,7 +2203,7 @@ export default pattern((s: PatternState<State>) => ({
         positions["user"] = json!(user);
         rendered_positions.extend(user.to_le_bytes());
     }
-    let created = now();
+    let created = now().saturating_add_signed(clock_ms);
     let payload = json!({
         "plan_hash":hex::encode(hash),"template_hash":hex::encode(template_hash),"action_node":"0",
         "instance":hex::encode(instance),"owning_row":hex::encode(instance),"positions":positions,
@@ -2255,13 +2312,11 @@ export default pattern((s: PatternState<State>) => ({
         .unwrap()
         .to_vec();
     let reply = exchange(&mut browser, signed.encode().unwrap()).await;
-    let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
-    assert!(
-        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
-        "{:?}",
-        frame.replies
-    );
     server.stop().await;
+    if let Ok(failure) = wire::Failure::decode(&reply) {
+        panic!("{clock_ms}: {:?}", failure.reason);
+    }
+    FrameMessage::decode_batch(&reply).unwrap().0
 }
 
 #[tokio::test]

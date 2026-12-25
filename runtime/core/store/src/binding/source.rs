@@ -161,6 +161,26 @@ impl<'a> SourcePlan<'a> {
     }
 }
 
+/// Retrieves the content-addressed lock without loading source modules
+/// or debug data into an ordinary view or event.
+fn source_lock(db: &Database, hash: PlanHash) -> Result<Option<Vec<u8>>> {
+    let Some(manifest) = db
+        .query(
+            "SELECT bundle_hash FROM plans
+             WHERE hash=? AND has_files=1 AND bundle_hash IS NOT NULL",
+            [hash.0],
+            |row| row.get::<_, Hash>(0),
+        )?
+        .pop()
+    else {
+        return Ok(None);
+    };
+    let lock = SourceManifest::decode(&blob(db, &manifest)?)?
+        .lock_hash
+        .ok_or(Error::Format("Stored source has no lock"))?;
+    blob(db, &lock).map(Some)
+}
+
 impl Store {
     /// Installs one executable with an optional self-contained bundle.
     /// A plan-only install preserves any source already held for that hash.
@@ -311,25 +331,9 @@ impl Store {
             .pop())
     }
 
-    /// Retrieves the content-addressed lock without loading source modules
-    /// or debug data into an ordinary view or event.
+    /// The lock that was saved with a plan, or `None` for one without source.
     pub fn source_lock(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
-        let Some(manifest) = self
-            .db
-            .query(
-                "SELECT bundle_hash FROM plans
-                 WHERE hash=? AND has_files=1 AND bundle_hash IS NOT NULL",
-                [hash.0],
-                |row| row.get::<_, Hash>(0),
-            )?
-            .pop()
-        else {
-            return Ok(None);
-        };
-        let lock = SourceManifest::decode(&blob(&self.db, &manifest)?)?
-            .lock_hash
-            .ok_or(Error::Format("Stored source has no lock"))?;
-        blob(&self.db, &lock).map(Some)
+        source_lock(&self.db, hash)
     }
 
     /// Reads source on demand. The caller checks plan delivery permission
@@ -340,6 +344,11 @@ impl Store {
 }
 
 impl Snapshot<'_> {
+    /// The lock that was saved with a plan, or `None` for one without source.
+    pub fn source_lock(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
+        source_lock(self.db, hash)
+    }
+
     /// Reads the authorized plan's source in this request's snapshot.
     pub fn source_bundle(&self, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
         read(self.db(), hash)
@@ -449,6 +458,8 @@ fn has_history(db: &Database) -> Result<bool> {
 
 /// Migrates on the first source write so opening a space never reads history.
 /// Only a unique retained version identifies a legacy predecessor unambiguously.
+/// A plan that this build cannot decode can belong to any lineage, and then no
+/// version is known to be unique. The predecessors stay unknown after that.
 pub(super) fn prepare_history(db: &Database) -> Result<()> {
     if has_history(db)? {
         return Ok(());
@@ -460,12 +471,17 @@ pub(super) fn prepare_history(db: &Database) -> Result<()> {
     ) WITHOUT ROWID",
     )?;
     let mut prior = BTreeMap::new();
+    let mut complete = true;
     db.scan(
         "SELECT hash, executable, bundle_hash FROM plans WHERE bundle_hash IS NOT NULL",
         [],
         |row| {
             let (key, plan) = super::retained_plan_row(row)?;
             let bundle: Hash = row.get(2)?;
+            let Ok(plan) = plan else {
+                complete = false;
+                return Ok(true);
+            };
             prior
                 .entry(plan.header.lineage)
                 .and_modify(|version| *version = None)
@@ -473,6 +489,9 @@ pub(super) fn prepare_history(db: &Database) -> Result<()> {
             Ok(true)
         },
     )?;
+    if !complete {
+        return Ok(());
+    }
     for (lineage, version) in prior {
         if let Some((hash, bundle)) = version {
             db.execute(

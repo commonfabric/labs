@@ -156,12 +156,11 @@ impl Space {
     fn output(&mut self, d: &Declaration, s: &State, actor: &str, name: &str) -> HostResult<Value> {
         let frame = self.read(d, s, actor);
         let view = d.output(name)?;
-        let query = d.plan.views[&view].query;
-        let output = frame.query(
+        let output = frame.read_view(
             d,
             &self.identity,
             &mut self.labels,
-            query,
+            view,
             &mut Default::default(),
         )?;
         let [result] = output.rows.as_slice() else {
@@ -403,7 +402,7 @@ fn planner_posts_one_poll_twice() {
             .find(|s| matches!(s.change, Change::CreateInstance { .. }))
             .unwrap();
         let mut body = parent
-            .instantiate(&p, &poll, creation, &space.labels)
+            .instantiate(&p, &poll, creation, &space.identity, &space.labels)
             .unwrap();
         record_instance(poll.name, body.id);
         assert!(ids.insert(body.id));
@@ -426,7 +425,13 @@ fn planner_posts_one_poll_twice() {
                 .unwrap();
             let mut f = space.read(&d, &lunch, "Ada");
             let (handler, event) = f
-                .receive(&p, &d, &posted.changes[0], &mut space.labels)
+                .receive(
+                    &p,
+                    &d,
+                    &posted.changes[0],
+                    &mut space.labels,
+                    |site, _, _, _| site,
+                )
                 .unwrap();
             let append = f
                 .run(
@@ -791,7 +796,13 @@ fn installer_binds_before_open() {
             .unwrap();
         let mut f = space.read(&d, &lunch, actor);
         let (handler, event) = f
-            .receive(&p, &d, &sent.changes[0], &mut space.labels)
+            .receive(
+                &p,
+                &d,
+                &sent.changes[0],
+                &mut space.labels,
+                |site, _, _, _| site,
+            )
             .unwrap();
         let result = f.run(
             &d,
@@ -896,7 +907,7 @@ fn installer_binds_before_open() {
             .unwrap();
         let f = space.read(&d, &lunch, "Ada");
         let capture = f
-            .capture(&d, &p, &offer, op, &registry, |label| {
+            .capture(&d, &offer, op, &registry, |label| {
                 let shape = space.labels.resolve(label)?;
                 Ok(labels.write(&mut store, |tx| tx.intern_class_shape(shape))?)
             })

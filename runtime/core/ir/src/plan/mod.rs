@@ -9,8 +9,10 @@ pub use codec::{
     Bytes, CodecError, Component, DecodeError, FlowCheckLimits, Number, decode_executable,
     decode_executable_located, decode_flow_check, decode_flow_check_with_limits,
     decode_hashed_executable, decode_plan, encode_executable, encode_flow_check, encode_plan,
-    executable_hash, plan_hash, template_hash, transformation_binding,
+    executable_hash, executable_lineage, plan_hash, template_hash, transformation_binding,
 };
+#[cfg(feature = "measure")]
+pub use codec::{DECODES, UNREADABLE};
 
 // A field can specify a reader that applies a tighter limit to its wire type.
 macro_rules! read_field {
@@ -147,6 +149,8 @@ mod json;
 mod map;
 mod policy;
 mod query;
+#[cfg(not(target_arch = "wasm32"))]
+mod search;
 mod template;
 
 pub use exchange::*;
@@ -155,6 +159,8 @@ pub use json::JsonError;
 pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, first_duplicate, stable_sort_by};
 pub use policy::*;
 pub use query::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub use search::{ComputedTextSearch, StoredTextSearch};
 pub use template::*;
 
 identifiers!(u32;
@@ -256,7 +262,7 @@ tagged! {
         22 => UnavailableReason,
         23 => Vector { source: VectorSource },
         // Tag 24 is reserved.
-        25 => FunctionLocal { ty: FunctionType },
+        25 => Null,
         26 => Blob,
     }
 }
@@ -816,6 +822,15 @@ pub struct InterfaceDef {
     /// Field names are local to each record type. Consumers use the names
     /// to translate a structural subset between independent plans.
     pub record_names: PlanMap<TypeId, Vec<Text>>,
+    /// The names of each exported verb's arguments, in the order of their
+    /// numbers. The compiler numbers arguments in the order of their names,
+    /// so a number belongs to one plan and two plans match arguments by name
+    /// (XSPACE-38). A verb without arguments has no entry. Neither has any
+    /// verb in a plan of a compiler that did not state the names.
+    pub verb_arguments: PlanMap<VerbId, Vec<Text>>,
+    /// The same names for the verbs of the interfaces that the plan requires
+    /// or provides.
+    pub member_arguments: PlanMap<InterfaceId, PlanMap<VerbId, Vec<Text>>>,
     /// Each row contributes an element, including when there are zero rows.
     pub sequences: PlanKeys<ViewId>,
     pub outputs: PlanTable<ViewId, ExportOutput>,
@@ -871,6 +886,9 @@ pub struct InterfaceDef {
     pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
     pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
     pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
+    /// The text fields in which a press on a control leaves its evidence
+    /// (LABEL-129).
+    pub commands: PlanMap<CommandControl, PlanKeys<FieldUse>>,
 }
 
 impl MinimumInterface {
@@ -896,7 +914,117 @@ impl InterfaceDef {
     }
 }
 
+/// Whether the rows that a collection starts with can hold this type. It is a
+/// plain scalar, or one that can also be `null`.
+pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
+    let scalar = |ty: TypeId| {
+        matches!(
+            types.get(ty.0 as usize),
+            Some(TypeDef::Bool | TypeDef::String | TypeDef::Number | TypeDef::Enum { .. })
+        )
+    };
+    let null = |ty: TypeId| matches!(types.get(ty.0 as usize), Some(TypeDef::Null));
+    match types.get(ty.0 as usize) {
+        Some(TypeDef::Union { cases }) => {
+            cases.len() == 2
+                && cases.values().any(|&case| null(case))
+                && cases.values().any(|&case| scalar(case))
+        }
+        _ => scalar(ty),
+    }
+}
+
 impl ExecutablePlan {
+    /// Whether a value of the type can itself be a text.
+    pub fn is_text(&self, ty: TypeId) -> bool {
+        let mut seen = PlanKeys::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match self.types.get(ty.0 as usize) {
+                Some(TypeDef::String) => return true,
+                Some(TypeDef::Optional { value }) => pending.push(*value),
+                Some(TypeDef::Union { cases }) => pending.extend(cases.values().copied()),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether every value of the type is self-contained data, with no
+    /// reference, file, vector or function inside it.
+    pub fn is_data(&self, ty: TypeId) -> bool {
+        let mut seen = PlanKeys::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match self.types.get(ty.0 as usize) {
+                Some(
+                    TypeDef::Bool
+                    | TypeDef::Number
+                    | TypeDef::Int
+                    | TypeDef::Decimal { .. }
+                    | TypeDef::String
+                    | TypeDef::Bytes
+                    | TypeDef::Principal
+                    | TypeDef::Time
+                    | TypeDef::Date
+                    | TypeDef::Null
+                    | TypeDef::Enum { .. },
+                ) => {}
+                Some(TypeDef::Record { fields }) => {
+                    pending.extend(fields.values().map(|field| field.ty));
+                }
+                Some(TypeDef::Union { cases }) => pending.extend(cases.values().copied()),
+                Some(
+                    TypeDef::Array { element: inner }
+                    | TypeDef::Set { element: inner }
+                    | TypeDef::Optional { value: inner },
+                ) => pending.push(*inner),
+                Some(TypeDef::Map { key, value }) => pending.extend([*key, *value]),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Returns the row type of a type that stands for the rows of a list.
+    pub fn row_list(&self, ty: TypeId) -> Option<TypeId> {
+        let def = |ty: TypeId| self.types.get(ty.0 as usize);
+        let kind = match def(ty)? {
+            TypeDef::Array { element } => def(*element)?,
+            collection => collection,
+        };
+        match (def(ty)?, kind) {
+            (
+                TypeDef::Array { .. },
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { row_type },
+                },
+            )
+            | (
+                TypeDef::Reference { .. },
+                TypeDef::Reference {
+                    kind: RefKind::Collection { row_type },
+                },
+            ) => Some(*row_type),
+            _ => None,
+        }
+    }
+
+    /// Returns the row type of an input that stands for a stored list. A list
+    /// that the instance keeps itself has a default.
+    pub fn list_input(&self, input: InputId) -> Option<TypeId> {
+        let input = self.inputs.get(&input)?;
+        let array = matches!(self.types.get(input.ty.0 as usize)?, TypeDef::Array { .. });
+        self.row_list(input.ty)
+            .filter(|_| !array || input.default.is_some())
+    }
+
     /// A linked provider uses its local contract ID for the member's empty
     /// row. Only this private list can embed the named web root directly.
     pub fn web_member_template(&self, id: ViewId) -> Option<TemplateId> {
@@ -1028,6 +1156,15 @@ impl Wire for InterfaceDef {
         if !self.member_inputs.is_empty() {
             writer.tag(0xf1)?;
             self.member_inputs.write(writer)?;
+        }
+        if !self.commands.is_empty() {
+            writer.tag(0xf0)?;
+            self.commands.write(writer)?;
+        }
+        if !self.verb_arguments.is_empty() || !self.member_arguments.is_empty() {
+            writer.tag(0xef)?;
+            self.verb_arguments.write(writer)?;
+            self.member_arguments.write(writer)?;
         }
         Ok(())
     }
@@ -1174,6 +1311,21 @@ impl Wire for InterfaceDef {
             reader.tag()?;
             interface.member_inputs = Wire::read(reader)?;
             if interface.member_inputs.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf0) {
+            reader.tag()?;
+            interface.commands = Wire::read(reader)?;
+            if interface.commands.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xef) {
+            reader.tag()?;
+            interface.verb_arguments = Wire::read(reader)?;
+            interface.member_arguments = Wire::read(reader)?;
+            if interface.verb_arguments.is_empty() && interface.member_arguments.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }

@@ -20,7 +20,7 @@ impl Evaluator<'_> {
         evaluate(
             &Evaluator {
                 slice_view: Some(query),
-                ..*self
+                ..self.as_view()
             },
             (query, args, Some((view, display))),
             labels.public(),
@@ -84,16 +84,23 @@ impl Read<'_, '_> {
             self.charge(body.instructions.len())?;
             // Shared values keep their normal checks, and so must meet the
             // same restrictions as the function that uses them.
-            if let Operator::Project { arguments, .. } = &query.nodes[end].operator
+            let mut received = None;
+            if let Operator::Project {
+                sources, arguments, ..
+            } = &query.nodes[end].operator
                 && let Some(shared) = QueryArgument::shared_function(arguments)
             {
                 let body = &plan.functions[shared.0 as usize].body;
                 self.charge(body.instructions.len())?;
-                if display_reads(body, &Default::default()).is_none() {
+                let packed = packed_values(body);
+                if display_reads(body, &Default::default(), packed).is_none() {
                     return Ok(mask);
                 }
+                // The record is the last value that the rows share.
+                let last = sources.len() + arguments.len() - 1;
+                received = packed.map(|_| ValueId(last as u32));
             }
-            mask.reads = display_reads(body, &holes).map(|slots| {
+            mask.reads = display_reads(body, &holes, received).map(|slots| {
                 Rc::new(crate::runtime::DisplayReads {
                     slots,
                     display: display.clone(),
@@ -246,9 +253,29 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusa
     Err(Refusal::Refused)
 }
 
+// A record that rows receive as their last shared value. The compiler puts
+// the values into it that exceed the parameters of a row's function. A record
+// that the author wrote can stand in the same place, and the same rules hold.
+fn packed_values(body: &Block) -> Option<ValueId> {
+    let [.., packed, result] = body.instructions.as_slice() else {
+        return None;
+    };
+    let id = ValueId((body.parameters.len() + body.instructions.len() - 2) as u32);
+    (matches!(packed.operation, Operation::RecordNew { .. })
+        && matches!(&result.operation, Operation::RecordNew { fields }
+            if fields.last().is_some_and(|entry| entry.value == id)))
+    .then_some(id)
+}
+
 // Only terminal RowGet instructions feeding the returned record directly may
 // omit a read. A second use in any computation keeps the normal read checks.
-fn display_reads(body: &Block, holes: &std::collections::BTreeSet<u32>) -> Option<Vec<bool>> {
+// Putting shared values into the `packed` record and taking them out reads no
+// row, and a value from it keeps its normal checks, as a parameter does.
+fn display_reads(
+    body: &Block,
+    holes: &std::collections::BTreeSet<u32>,
+    packed: Option<ValueId>,
+) -> Option<Vec<bool>> {
     use Operation::*;
     let (record, prefix) = body.instructions.split_last()?;
     let RecordNew { fields } = &record.operation else {
@@ -267,12 +294,17 @@ fn display_reads(body: &Block, holes: &std::collections::BTreeSet<u32>) -> Optio
             omit[entry.value.0 as usize] = false;
         }
     }
-    for instruction in prefix {
+    for (i, instruction) in prefix.iter().enumerate() {
         instruction.result?;
+        let id = ValueId((base + i) as u32);
         let mut used = |v: &ValueId| omit[v.0 as usize] = false;
         match &instruction.operation {
             RowGet { row, .. } | RowResolve { row, .. } => used(row),
             Constant { .. } | OptionalNone | Null => {}
+            RecordNew { fields } if packed == Some(id) => {
+                fields.iter().for_each(|entry| used(&entry.value));
+            }
+            RecordGet { record, .. } if packed == Some(*record) => used(&id),
             Library { arguments, .. } => arguments.iter().for_each(used),
             OptionalSome { value }
             | OptionalGet { value }
@@ -287,4 +319,82 @@ fn display_reads(body: &Block, holes: &std::collections::BTreeSet<u32>) -> Optio
         }
     }
     Some(omit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Operation::{ArrayLen, RecordGet, RecordNew, RowGet};
+
+    fn block(parameters: usize, operations: Vec<Operation>) -> Block {
+        let ty = TypeId(0);
+        Block {
+            parameters: vec![ty; parameters],
+            result: Some(ty),
+            exit: Exit::Return {
+                value: Some(ValueId((parameters + operations.len() - 1) as u32)),
+            },
+            instructions: operations
+                .into_iter()
+                .map(|operation| Instruction {
+                    result: Some(ty),
+                    operation,
+                })
+                .collect(),
+        }
+    }
+
+    fn record(values: &[u32]) -> Operation {
+        let entry = |(field, &value)| RecordEntry {
+            field,
+            value: ValueId(value),
+        };
+        RecordNew {
+            fields: (0..).zip(values).map(entry).collect(),
+        }
+    }
+
+    #[test]
+    fn a_link_can_be_omitted_beside_shared_values_in_a_record() {
+        // The rows share both inputs, one of them in a record.
+        let shared = block(2, vec![record(&[1]), record(&[0, 2])]);
+        let packed = packed_values(&shared);
+        assert_eq!(packed, Some(ValueId(2)));
+        assert!(display_reads(&shared, &Default::default(), packed).is_some());
+        // The parameters are the shared value, the record and the row.
+        let get = |field| RowGet {
+            row: ValueId(2),
+            field: FieldId(field),
+        };
+        let unpack = |record| RecordGet {
+            record: ValueId(record),
+            field: 0,
+        };
+        let holes = [2].into();
+        let row = |record_id| {
+            let operations = vec![unpack(record_id), get(0), get(1), record(&[3, 4, 5])];
+            block(3, operations)
+        };
+        let omitted = display_reads(&row(1), &holes, Some(ValueId(1))).unwrap();
+        // Only the column of the link may go without its value.
+        assert_eq!(omitted, [false, false, false, false, false, true]);
+        // A shared value in the place of a link is never omitted.
+        let omitted = display_reads(&row(1), &[0].into(), Some(ValueId(1))).unwrap();
+        assert_eq!(omitted, [false; 6]);
+        // Any other record keeps the normal checks.
+        assert_eq!(display_reads(&row(0), &holes, Some(ValueId(1))), None);
+        assert_eq!(display_reads(&row(1), &holes, None), None);
+    }
+
+    #[test]
+    fn a_record_that_rows_do_not_receive_is_no_packed_record() {
+        let length = ArrayLen { array: ValueId(0) };
+        for operations in [
+            vec![record(&[0])],
+            vec![length, record(&[0, 1])],
+            vec![record(&[0]), record(&[1, 0])],
+        ] {
+            assert_eq!(packed_values(&block(1, operations)), None);
+        }
+    }
 }

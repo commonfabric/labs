@@ -111,6 +111,8 @@ fn one_bundle_per_compile_and_one_reference_per_plan() {
         .unwrap();
     store.install_plan_with_source(&sub, Some(&second)).unwrap();
     store.install_plan_with_source(&sub, Some(&second)).unwrap();
+    // This source has no files, and so no lock.
+    assert_eq!(store.source_lock(hash(&sub)).unwrap(), None);
     store.install_plan(&original).unwrap();
     assert_eq!(
         references(&store),
@@ -223,6 +225,10 @@ fn two_manifests_share_four_of_five_modules_and_verify_every_digest() {
     assert_eq!(saved.debug.as_deref(), Some(b"debug".as_slice()));
     assert_eq!(saved.files, Some(first.clone()));
     assert_eq!(saved.bytes, record.bytes);
+    let lock = Some(first.lock.clone());
+    assert_eq!(store.source_lock(hash(&sub)).unwrap(), lock);
+    let read = store.read(|snapshot| snapshot.source_lock(hash(&original)));
+    assert_eq!(read.unwrap(), lock);
     let before = references(&store);
     assert_eq!(before.len(), 8);
     assert_eq!(before[&record.bundle_hash], 2);
@@ -292,7 +298,7 @@ fn shared_files_survive_the_last_plan_leaving_each_older_manifest() {
     let path = dir.path().join("space.sqlite");
     let mut store = Store::open(&path).unwrap();
     let plans = [plan(), child()];
-    let generations = [b'x', b'y', b'z'].map(generation);
+    let generations = b"xyz".map(generation);
     let records = generations
         .each_ref()
         .map(|source| source.record("compiler").unwrap());
@@ -800,6 +806,40 @@ fn source_history_refuses_a_valid_executable_under_the_wrong_key() -> crate::bin
             (key, original.bundle_hash),
             (hash(&second), successor.bundle_hash)
         ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_plan_that_does_not_decode_leaves_a_legacy_predecessor_unknown() -> crate::binding::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history.sqlite");
+    let [(first, original), (second, successor), ..] = upgrades();
+    let mut store = Store::open(&path)?;
+    store.install_plan_with_source(&first, Some(&original))?;
+    store.park()?;
+
+    // The bytes match their hash, and this build does not know their form.
+    let mut bytes = encode_executable(&first)?;
+    bytes[0] ^= 1;
+    let db = Connection::open(&path)?;
+    db.execute_batch("DROP TABLE plan_history")?;
+    db.execute(
+        "INSERT INTO plans (hash, executable, bundle_hash) VALUES (?, ?, ?)",
+        rusqlite::params![
+            commonfabric_core_ir::bundle::content_hash(&bytes),
+            bytes,
+            original.bundle_hash
+        ],
+    )?;
+    drop(db);
+
+    store = Store::open(&path)?;
+    store.install_plan_with_source(&second, Some(&successor))?;
+    let saved = hash(&second);
+    assert_eq!(
+        store.source_history(saved)?,
+        [(saved, successor.bundle_hash)]
     );
     Ok(())
 }

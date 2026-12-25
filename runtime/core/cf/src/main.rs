@@ -96,6 +96,7 @@ fn code(reply: &Value) -> u8 {
         Some("no-source") => 12,
         Some("unknowable") => 13,
         Some("fresh-gesture-required") => 14,
+        Some("incomplete") => 15,
         _ => 1,
     }
 }
@@ -248,6 +249,11 @@ async fn run(cli: Cli) -> Result<Value> {
     for pending in journal.list(true)? {
         eprintln!("Pending event {}", pending["client_event_id"])
     }
+    if let Session(options) = cli.command {
+        return tokio::task::LocalSet::new()
+            .run_until(session::run(cli, options, journal))
+            .await;
+    }
     let endpoint = cli
         .server
         .as_deref()
@@ -262,6 +268,7 @@ async fn run(cli: Cli) -> Result<Value> {
         | RecoveryPhrase
         | Journal { .. }
         | Index(_)
+        | Session(_)
         | WakeFollowers { .. } => {
             unreachable!()
         }
@@ -286,11 +293,6 @@ async fn run(cli: Cli) -> Result<Value> {
         Resolve { address: a } => client.resolve(&address(a)?).await,
         Describe { address: a } => client.describe(&address(a)?).await,
         Read(v) => read_view(&mut client, v).await,
-        Session => {
-            tokio::task::LocalSet::new()
-                .run_until(session::run(client))
-                .await
-        }
         Follow(f) if f.lineage.is_none() && !f.standing => {
             if f.mode.is_some() || f.hold_ms.is_some() || f.keep_source {
                 return Err(usage("Provide a lineage or --standing for release settings").into());
@@ -382,7 +384,7 @@ fn main() -> ExitCode {
             commonfabric_core_store::allocator::configure();
             commonfabric_core_store::binding::configure_sqlite().expect("Configure SQLite");
         }
-        return tokio::runtime::Runtime::new()
+        return commonfabric_core_server::launch::runtime()
             .expect("server runtime")
             .block_on(finish(cli));
     }
@@ -467,6 +469,7 @@ mod tests {
             "plan-changed",
             "not-found",
             "no-source",
+            "incomplete",
         ] {
             assert!(codes.insert(code(&json!({"status":status}))));
         }

@@ -131,14 +131,46 @@ fn rejects_non_repeatable_or_demand_disabled_at_the_exact_call() {
 
 #[test]
 fn freshness_is_an_executable_input_and_offsets_are_debug_only() {
-    let source = SOURCE.replace("text: s.query", "text: s.query, freshness_interval_ms: 250");
+    let source = SOURCE.replace(
+        "text: s.query",
+        "text: s.query, freshness_interval_ms: 60000",
+    );
     let plan = accepted(&source);
     assert_ne!(plan.plan_hash, accepted(SOURCE).plan_hash);
     assert_eq!(plan.plan_hash, accepted(&format!("\n\n{source}")).plan_hash);
-    let CompileResponse::Rejected(errors) = compile(&source.replace("250", "0")) else {
-        panic!()
-    };
-    assert_eq!(errors[0].rule, "EFFECT-27");
+}
+
+#[test]
+fn a_freshness_interval_has_at_least_one_minute() {
+    let generate = SOURCE
+        .replace(
+            "embed({ sink: \"encoder\", text: s.query })",
+            "generateText({ prompt: s.query })",
+        )
+        .replace("embed", "generateText");
+    for source in [SOURCE, &generate] {
+        for (value, admitted) in [
+            ("60000", true),
+            ("59999", false),
+            ("0", false),
+            ("60000.5", false),
+            ("s.query.length", false),
+        ] {
+            let request = format!("s.query, freshness_interval_ms: {value} }})");
+            let source = source.replace("s.query })", &request);
+            let refused = match compile(&source) {
+                CompileResponse::Rejected(errors) => Some(errors),
+                _ => None,
+            };
+            assert_eq!(refused.is_none(), admitted, "{value}: {refused:?}");
+            let Some(errors) = refused else { continue };
+            let line = source.lines().nth(3).unwrap();
+            let column = 1 + line.find(value).unwrap();
+            assert_eq!(errors[0].rule, "EFFECT-27", "{errors:?}");
+            assert_eq!((errors[0].line, errors[0].column), (4, column), "{line}");
+            assert!(errors[0].message.contains("one minute"), "{errors:?}");
+        }
+    }
 }
 
 #[test]
@@ -203,6 +235,133 @@ export const App = pattern<{{}}, {{ ok: boolean }}>(() => {{
             "{request}"
         );
     }
+}
+
+#[test]
+fn a_request_names_the_response_headers_it_reads() {
+    let page = |request: &str, read: &str| {
+        format!(
+            r#"import {{ pattern, fetch, fetchText }} from "@commonfabric/pattern-language";
+export const App = pattern<{{}}, {{ out: string }}>(() => {{
+    const page = {request};
+    return {{ out: {read} }};
+}});"#
+        )
+    };
+    let listed = r#"fetch({ url: "/", responseHeaders: ["Link", "ETag"] })"#;
+    let link = r#"page.result?.headers.get("Link") ?? """#;
+    accepted(&page(listed, link));
+    accepted(&page(
+        r#"fetch({ url: "/" })"#,
+        r#"page.result?.text ?? """#,
+    ));
+    accepted(&page(
+        listed,
+        r#"page.result === undefined ? "" : page.result.headers.get("Link") ?? """#,
+    ));
+    accepted(&page(listed, r#"page.result?.headers?.get("Link") ?? """#));
+    accepted(&page(
+        r#"fetch({ url: "/", responseHeaders: [] })"#,
+        "page.error ?? \"\"",
+    ));
+    accepted(
+        &page(listed, link)
+            .replace("\n    return", "\n    const NAME = \"Link\";\n    return")
+            .replace("get(\"Link\")", "get(NAME)"),
+    );
+    for (request, read, message) in [
+        (
+            listed,
+            "page.result?.text.trim() ?? \"\"",
+            "narrow the receiver before reading this field",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: ["a b"] })"#,
+            "page.error ?? \"\"",
+            "`a b`. This is not the name of a header",
+        ),
+        (
+            listed,
+            r#"page.result?.headers.get("link") ?? """#,
+            r#"lists "ETag", "Link""#,
+        ),
+        (r#"fetch({ url: "/" })"#, link, "This request lists none"),
+        (
+            listed,
+            r#"page.result?.headers.get?.("Link") ?? """#,
+            "unsupported optional call",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: ["Set-Cookie"] })"#,
+            "page.error ?? \"\"",
+            "Cookies and authentication headers stay with the server",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: ["Link", "link"] })"#,
+            "page.error ?? \"\"",
+            "`link` is listed twice",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: ["a" + "b"] })"#,
+            "page.error ?? \"\"",
+            "literal name",
+        ),
+        (
+            r#"fetch({ url: "/", responseHeaders: "Link" })"#,
+            "page.error ?? \"\"",
+            "List the response headers in the request",
+        ),
+        (
+            &format!(
+                r#"fetch({{ url: "/", responseHeaders: [{}] }})"#,
+                r#""Link","#.repeat(33)
+            ),
+            "page.error ?? \"\"",
+            "at most 32 response headers",
+        ),
+        (
+            r#"fetchText({ url: "/", responseHeaders: ["Link"] })"#,
+            "page.error ?? \"\"",
+            "responseHeaders",
+        ),
+    ] {
+        let CompileResponse::Rejected(errors) = compile(&page(request, read)) else {
+            panic!("{request} {read}")
+        };
+        assert!(errors[0].message.contains(message), "{errors:?}");
+    }
+    // A handler sends its request and does not wait for the answer.
+    let CompileResponse::Rejected(errors) = compile(
+        r#"import { fetch, handler, pattern, UI, type PatternState } from "@commonfabric/pattern-language";
+const load = handler<void, { n: number }>(() => { fetch({ url: "/", responseHeaders: ["Link"] }); });
+export const App = pattern((s: PatternState<{ n: number }>) => ({ [UI]: <button onClick={load(s)}>Load</button> }));"#,
+    ) else {
+        panic!("a handler read a response header")
+    };
+    assert!(errors[0].message.contains("responseHeaders"), "{errors:?}");
+    // The headers are not a value of their own that a row or an export holds.
+    let source = page(listed, "page.result?.headers")
+        .replace("fetchText }", "fetchText, type PatternState }")
+        .replace(
+            "pattern<{}, { out: string }>(()",
+            "pattern((_: PatternState<{}>)",
+        );
+    let CompileResponse::Rejected(errors) = compile(&source) else {
+        panic!("{source}")
+    };
+    assert!(
+        errors[0].message.contains("response headers are not data"),
+        "{errors:?}"
+    );
+}
+
+/// The example in `docs/common/patterns/compiled.md`.
+#[test]
+fn a_view_shows_a_response_by_its_status() {
+    let guide = include_str!("../../../../docs/common/patterns/compiled.md");
+    let section = guide.split("## Read a response and its headers").nth(1);
+    let example = section.unwrap().split("```tsx").nth(1).unwrap();
+    accepted(example.split("```").next().unwrap());
 }
 
 const TASKS: &str = r#"import { pattern, once, agent, handler, type PerUser, type PatternState } from "@commonfabric/pattern-language";
@@ -393,6 +552,27 @@ fn issue_rejects_local_fields_and_handler_calls() {
 }
 
 #[test]
+fn once_asks_for_the_export_of_its_verb() {
+    let source = TASKS.replace("return {send, tasks", "return {tasks");
+    let CompileResponse::Rejected(errors) = compile(&source) else {
+        panic!("accepted a call of a verb that is not exported")
+    };
+    let [error] = errors.as_slice() else {
+        panic!("{errors:?}")
+    };
+    assert_eq!(error.rule, "LANG-136");
+    assert_eq!(
+        error.message,
+        "Return the verb that `once` calls from the pattern"
+    );
+    let line = source
+        .lines()
+        .position(|l| l.contains("once(send"))
+        .unwrap();
+    assert_eq!(error.line, line + 1);
+}
+
+#[test]
 fn issue_in_ui_has_an_independent_trigger() {
     let src = r#"import {pattern, handler, once, UI, type PatternState, type PerSession, type Default} from "@commonfabric/pattern-language";
 interface State { title:Default<string,"a">; draft:PerSession<Default<string,"">> }
@@ -405,6 +585,289 @@ export const Work=pattern((s:PatternState<State>)=>{
     let p = decode_executable(&accepted(src).plan_bytes).unwrap();
     let query = p.rules.values().next().unwrap().query;
     assert!(p.views.values().all(|v| v.query != query));
+}
+
+/// A page gives each issued event a query of its own, which scans the list as
+/// the query of the page does.
+#[test]
+fn a_request_on_a_page_can_read_a_whole_list() {
+    for read in [
+        "s.orders.at(0)",
+        "(s.open ? s.orders : []).at(0)",
+        r#"s.orders.filter((o) => o.text !== "").at(0)"#,
+        "last(s.orders)",
+    ] {
+        let source = r#"import { agent, pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Order { text: string }
+interface State { orders: Default<Order[], []>; open: Default<boolean, true>; who: Default<string, "Ada"> }
+const last = (orders: readonly Order[]) => orders.at(-1);
+export const Work = pattern((s: PatternState<State>) => {
+    const order = READ;
+    const run = agent<{ answer: string }>(
+        order === undefined ? undefined : { prompt: [s.who, order.text], ceiling: [] });
+    return { run, [UI]: <main>{s.who}</main> };
+});"#
+        .replace("READ", read);
+        let plan = decode_executable(&accepted(&source).plan_bytes).unwrap();
+        let query = &plan.queries[&plan.rules.values().next().unwrap().query];
+        let Operator::Scan { relation } = query.nodes[0].operator else {
+            panic!("{read}: {:?}", query.nodes)
+        };
+        let input = ViewInput::Relation { relation };
+        assert!(query.inputs.contains(&input), "{read}");
+    }
+}
+
+/// The request's own query passes a refused wish to the check in the pattern.
+#[test]
+fn a_request_on_a_page_can_read_a_wished_input_after_a_check() {
+    let source = r#"import { agent, isReady, pattern, UI, type PatternState, type Wish } from "@commonfabric/pattern-language";
+interface Order { text: string }
+interface State { orders: Wish<Order[], "space", "orders">; name: Wish<string, "space", "name"> }
+export const Work = pattern((s: PatternState<State>) => {
+    const text = READ;
+    const run = agent<{ answer: string }>(
+        text === undefined ? undefined : { prompt: ["Help.", text], ceiling: [] });
+    return { [UI]: <main>{run.pending}</main> };
+});"#;
+    for read in [
+        "isReady(s.orders) ? s.orders.at(0)?.text : undefined",
+        "isReady(s.name) ? s.name : undefined",
+    ] {
+        let plan = accepted(&source.replace("READ", read)).plan_bytes;
+        let plan = decode_executable(&plan).unwrap();
+        let rule = plan.rules.values().next().unwrap();
+        let query = &plan.queries[&rule.query];
+        // The guards are of the one wished input that the request reads.
+        let guarded = query.guards.iter().map(|guard| {
+            let mut parameters = query.parameters.iter();
+            let read = parameters.find(|p| p.id == guard.parameter).unwrap();
+            read.source.clone()
+        });
+        let mut guarded: Vec<_> = guarded.collect();
+        guarded.dedup();
+        assert_eq!(guarded.len(), 1, "{read}: {guarded:?}");
+    }
+    // The check can also stand in the request itself.
+    let direct = source
+        .replace(
+            "text === undefined ? undefined",
+            "!isReady(s.name) ? undefined",
+        )
+        .replace("text], c", "s.name], c")
+        .replace("READ", r#""x""#);
+    accepted(&direct);
+    let unchecked = source.replace("READ", "s.orders.at(0)?.text");
+    let refused = format!("{:?}", compile(&unchecked));
+    assert!(
+        refused.contains("handle refusal before reading"),
+        "{refused}"
+    );
+}
+
+/// A wished list is an argument of the query and a stored one is a source,
+/// whichever name comes first.
+#[test]
+fn a_wished_list_can_stand_before_a_stored_one() {
+    for name in ["a", "z"] {
+        let source = r#"import { isReady, pattern, UI, type Default, type PatternState, type Wish } from "@commonfabric/pattern-language";
+interface Order { text: string }
+interface State { orders: Default<Order[], []>; NAME: Wish<Order[], "space", "orders"> }
+export const Work = pattern((s: PatternState<State>) => {
+    const count = (isReady(s.NAME) ? s.NAME.length : 0) + s.orders.length;
+    return { count, [UI]: <main>{count}</main> };
+});"#;
+        accepted(&source.replace("NAME", name));
+    }
+}
+
+/// The rule of a request cannot run the query of a function with a parameter.
+/// A request gets a query of its own if the pattern has no other for it.
+#[test]
+fn a_request_that_only_functions_read_gets_one_query() {
+    let waits = "waits: sent.pending";
+    let area = "area: (q: { text: string }) => `${q.text}${sent.pending}`";
+    let other = "other: (q: { text: string }) => sent.pending ? q.text : \"\"";
+    let unrelated = "unrelated: (q: { text: string }) => `${q.text}${s.order}`";
+    for exports in [
+        vec![area],
+        vec![area, waits],
+        vec![area, other, unrelated],
+        vec![area, other, unrelated, waits],
+    ] {
+        let source = SILENT.replace("EXPORTS", &exports.join(", "));
+        let plan = executable(&source);
+        let usable: Vec<_> = plan.rules.keys().map(|&id| usable(&plan, id)).collect();
+        let rules = plan.rules.values();
+        let run: Vec<_> = rules.map(|rule| vec![rule.query]).collect();
+        assert_eq!(usable, run, "{exports:?}");
+    }
+}
+
+const SILENT: &str = r#"import { handler, once, pattern, type Default, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+interface State { order: Default<string, "">; orders: Default<{ text: string }[], []>; mine: PerUser<Default<string, "">>; got: Default<string, "">; noted: PerUser<Default<string, "">> }
+const take = handler<{ text: string }, State>(({ text }, s) => { s.got = text; });
+const note = handler<{ text: string }, State>(({ text }, s) => { s.noted = text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const send = take(s);
+    const tell = note(s);
+    const sent = once(send, s.order === "" ? undefined : { text: s.order });
+    return { send, tell, EXPORTS };
+});"#;
+
+fn executable(source: &str) -> ExecutablePlan {
+    let compiled = accepted(source);
+    decode_plan(&compiled.with_debug()).unwrap().executable
+}
+
+/// The queries that the rule `id` can run.
+fn usable(plan: &ExecutablePlan, id: RuleId) -> Vec<QueryId> {
+    let queries = plan.queries.iter();
+    let usable = queries.filter(|(_, q)| q.issues(plan, id) && !q.takes_arguments());
+    usable.map(|(&query, _)| query).collect()
+}
+
+/// The query of a later request also computes the request that it depends on,
+/// with inputs that the earlier one cannot have.
+#[test]
+fn a_new_query_leaves_the_rule_of_an_earlier_request_alone() {
+    let depends = r#"
+    const told = once<PerUser<boolean>>(tell, sent.pending ? undefined : { text: s.mine });
+    return { send, tell, "#;
+    let source = SILENT.replace("\n    return { send, tell, ", depends);
+    let area = "area: (q: { text: string }) => `${q.text}${told.pending}`";
+    for exports in [&format!("waits: sent.pending, {area}"), area] {
+        let plan = executable(&source.replace("EXPORTS", exports));
+        let rule = |scope| {
+            let mut rules = plan.rules.iter();
+            let found = rules.find(|(_, rule)| {
+                matches!(rule.principal, RulePrincipal::Writer { scope: s, .. } if s == scope)
+            });
+            let (&id, rule) = found.unwrap();
+            (id, rule.query)
+        };
+        let ((sent, first), (told, second)) = (rule(Scope::PerSpace), rule(Scope::PerUser));
+        assert!(usable(&plan, sent).contains(&first), "{exports}");
+        assert!(usable(&plan, told).contains(&second), "{exports}");
+        assert!(!plan.queries[&first].issues(&plan, told), "{exports}");
+    }
+}
+
+#[test]
+fn a_request_for_each_row_that_only_a_function_reads_has_a_query() {
+    let each = r#"
+    const each = s.orders.map((order) => once(send, { text: order.text }, order.text));
+    return { send, tell, "#;
+    let source = SILENT.replace("\n    return { send, tell, ", each).replace(
+        "EXPORTS",
+        "area: (q: { text: string }) => `${q.text}${each.some((one) => one.pending)}`, \
+         waits: sent.pending",
+    );
+    let plan = executable(&source);
+    for (&id, rule) in &plan.rules {
+        assert!(usable(&plan, id).contains(&rule.query));
+    }
+}
+
+/// Its name in the lock has the constant and the handler, and no position.
+#[test]
+fn a_request_that_only_a_function_reads_keeps_its_identifier() {
+    let area = |read: &str| format!("area: (q: {{ text: string }}) => `${{q.text}}${{{read}}}`");
+    let one = SILENT.replace("EXPORTS", &area("sent.pending"));
+    let before =
+        "    const told = once<PerUser<boolean>>(tell, { text: s.mine });\n    const sent = ";
+    let two = SILENT
+        .replace("    const sent = ", before)
+        .replace("EXPORTS", &area("sent.pending || told.pending"));
+    assert_ne!(one, two);
+
+    let lock = accepted(&one).updated_lock.clone();
+    let number = |lock: &PlanLock| {
+        let mut names = lock.relations.active.iter();
+        let found = names.find(|(name, _)| name.ends_with("/const:sent/once:take"));
+        *found.expect("the request has a name").1
+    };
+    let first = number(&lock);
+    let compiled = compile_in_process(&CompileRequest {
+        lock: Some(lock),
+        lock_mode: LockMode::Update,
+        ..request(&two)
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compiled
+    else {
+        panic!("{compiled:?}")
+    };
+    assert_eq!(number(&compiled.updated_lock), first);
+    let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+    assert_eq!(plan.rules.len(), 2);
+    for (&id, rule) in &plan.rules {
+        assert!(usable(&plan, id).contains(&rule.query));
+        let shared = matches!(
+            rule.principal,
+            RulePrincipal::Writer {
+                scope: Scope::PerSpace,
+                ..
+            }
+        );
+        assert_eq!(shared, id == RuleId(first));
+    }
+}
+
+/// A request that a function itself makes can use the parameter, so no rule
+/// can run it.
+#[test]
+fn a_request_that_is_never_sent_has_a_notice() {
+    let inside = r#"area: (q: { text: string }) => `${once(send, { text: q.text }).pending}`"#;
+    let waits = "waits: sent.pending";
+    let source = SILENT.replace("EXPORTS", &format!("{inside}, {waits}"));
+    let found = |source: &str| {
+        let CompileResponse::Analyzed { diagnostics, .. } = compile(source) else {
+            panic!("{source}")
+        };
+        let mut found = diagnostics.iter();
+        found.any(|d| d.severity == Severity::Notice && d.message.contains("never sent"))
+    };
+    assert!(found(&source));
+    assert!(!found(&SILENT.replace("EXPORTS", waits)));
+}
+
+/// The request's own query has the inputs of the queries that its event runs.
+#[test]
+fn a_request_on_a_page_can_read_an_answer_and_instances() {
+    for (read, text) in [
+        ("generateText({ prompt: s.who })", "read.result"),
+        (
+            r#"fetchText({ url: "https://example.com" })"#,
+            "read.result",
+        ),
+        (
+            r#"s.shops.find((shop) => shop.name === "North")"#,
+            "read?.name",
+        ),
+    ] {
+        for request in [
+            "once(send, TEXT ? { text: TEXT } : undefined)",
+            "agent<{ answer: string }>(TEXT ? { prompt: TEXT, ceiling: [] } : undefined)",
+        ] {
+            let source = r#"import { agent, fetchText, generateText, handler, once, pattern, UI, type Default, type Members, type PatternState } from "@commonfabric/pattern-language";
+interface Shop { name?: string }
+interface State { who: Default<string, "Ada">; got: Default<string, "">; shops: Members<Shop> }
+const take = handler<{ text: string }, State>(({ text }, s) => { s.got = text; });
+export const Work = pattern((s: PatternState<State>) => {
+    const send = take(s);
+    const read = READ;
+    const run = REQUEST;
+    return { send, waits: run.pending, [UI]: <main>{s.who}</main> };
+});"#
+                .replace("REQUEST", request)
+                .replace("READ", read)
+                .replace("TEXT", text);
+            accepted(&source);
+        }
+    }
 }
 
 #[test]
@@ -517,4 +980,398 @@ fn request_projection_rejects_retained_session_inputs() {
         diagnostic.message.contains("confidentiality"),
         "{diagnostic:?}"
     );
+}
+
+#[test]
+fn a_request_and_an_event_can_depend_on_the_start_of_a_period() {
+    let source = r#"import {pattern,handler,once,generateText,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={due:number;sent:Default<string,"">};
+const remind=handler<{text:string},State>(({text},s)=>{s.sent=text;});
+export const App=pattern((s:PatternState<State>,{time})=>{
+    const send=remind(s);
+    const greeting=generateText({prompt:`Greet a visitor. The time is ${time({hours:1})}.`});
+    return {
+        send, waiting:greeting.pending,
+        reminded:once(send,s.due<=time({minutes:1})?{text:"It is due."}:undefined).pending,
+    };
+});"#;
+    let compiled = accepted(source);
+    let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+    let mut periods: Vec<_> = plan
+        .rules
+        .values()
+        .flat_map(|rule| &plan.queries[&rule.query].inputs)
+        .filter_map(|input| match input {
+            ViewInput::TimeBucket { seconds } => Some(*seconds),
+            _ => None,
+        })
+        .collect();
+    periods.sort();
+    assert_eq!(periods, [60, 3600]);
+}
+
+const REVIEWS: &str = r#"import {pattern,handler,once,generateObject,type PatternState} from "@commonfabric/pattern-language";
+interface Review { text:string; topic?:string }
+interface State { reviews:Review[] }
+interface Topic { topic:string }
+const classify=handler<{review:Review;topic:string},State>(({review,topic},s)=>{review.topic=topic;});
+export const Reviews=pattern((s:PatternState<State>)=>{
+ const save=classify(s);
+ return {save, reviews:s.reviews.map(review=>{
+  const answer=generateObject<Topic>({prompt:review.text});
+  const saved=once(save,answer.result?{review,topic:answer.result.topic}:undefined,review.text);
+  return {topic:review.topic,waiting:saved.pending};
+ })};
+});"#;
+
+#[test]
+fn t_effect_9_a_request_per_row_is_one_rule() {
+    let source = REVIEWS
+        .replace(
+            "  const saved=once(save,answer.result?{review,topic:answer.result.topic}:undefined,review.text);\n",
+            "",
+        )
+        .replace("saved.pending", "answer.pending");
+    let plan = decode_executable(&accepted(&source).plan_bytes).unwrap();
+    assert_eq!(plan.effects.len(), 1);
+    assert_eq!(plan.rules.len(), 1);
+    // The response is read by its key, so no input holds it.
+    assert_eq!(plan.inputs.len(), 1);
+    let (&id, rule) = plan.rules.iter().next().unwrap();
+    assert!(plan.reply(id).is_some());
+    let [parameter] = plan.queries[&rule.query].parameters.as_slice() else {
+        panic!("{:?}", plan.queries[&rule.query].parameters)
+    };
+    assert_eq!(parameter.source, ParameterSource::Caller);
+    assert!(is_row(&plan, parameter.ty));
+}
+
+fn is_row(plan: &ExecutablePlan, ty: TypeId) -> bool {
+    matches!(
+        plan.types[ty.0 as usize],
+        TypeDef::Reference {
+            kind: RefKind::RowRef { .. }
+        }
+    )
+}
+
+fn request_operation(plan: &mut ExecutablePlan) -> &mut Operation {
+    plan.functions
+        .iter_mut()
+        .flat_map(|f| &mut f.body.instructions)
+        .map(|i| &mut i.operation)
+        .find(|o| matches!(o, Operation::Request { .. }))
+        .unwrap()
+}
+
+#[test]
+fn a_plan_cannot_misstate_a_request() {
+    let valid = decode_executable(&accepted(REVIEWS).plan_bytes).unwrap();
+    commonfabric_core_verify::verify_plan(&valid).unwrap();
+    let rule = *valid
+        .rules
+        .keys()
+        .find(|&&id| valid.reply(id).is_some())
+        .unwrap();
+    let issue = *valid
+        .rules
+        .keys()
+        .find(|&&id| valid.reply(id).is_none())
+        .unwrap();
+    let mut plans = vec![];
+
+    let mut plan = valid.clone();
+    let Operation::Request { rule: target, .. } = request_operation(&mut plan) else {
+        unreachable!()
+    };
+    *target = issue;
+    plans.push(("a rule without a typed response", plan));
+
+    let mut plan = valid.clone();
+    let Operation::Request { arguments, .. } = request_operation(&mut plan) else {
+        unreachable!()
+    };
+    arguments.clear();
+    plans.push(("a missing row", plan));
+
+    let mut plan = valid.clone();
+    let query = plan.rules[&rule].query;
+    let text = TypeId(
+        plan.types
+            .iter()
+            .position(|t| matches!(t, TypeDef::String))
+            .unwrap() as u32,
+    );
+    plan.queries.get_mut(&query).unwrap().parameters[0].ty = text;
+    plans.push(("a prompt from the caller", plan));
+
+    let mut plan = valid.clone();
+    let reply = FieldUse {
+        relation: RelationId(rule.0),
+        field: ExecutablePlan::REPLY,
+    };
+    let mut removed = 0;
+    for function in &mut plan.functions {
+        removed += usize::from(function.effects.reads.fields.remove(&reply));
+    }
+    assert!(removed > 0);
+    plans.push(("an undeclared response", plan));
+
+    for (case, plan) in plans {
+        assert!(
+            commonfabric_core_verify::verify_plan(&plan).is_err(),
+            "accepted {case}"
+        );
+    }
+}
+
+#[test]
+fn a_request_outside_a_stored_list_says_what_to_write() {
+    for (body, expected) in [
+        (
+            "if (s.on) { const reply=generateText({prompt:s.title}); return {text:reply.result ?? \"\"}; } return {text:\"\"};",
+            "outside a helper, an inner loop or an if statement",
+        ),
+        (
+            "return {text:[1,2].map(n=>generateText({prompt:`${n}`}).result ?? \"\").join(\"\")};",
+            "in a map over stored rows",
+        ),
+        (
+            "return {rows:s.reviews.map(r=>({text:r.text})).map(r=>generateText({prompt:r.text}).result ?? \"\")};",
+            "in a map over stored rows",
+        ),
+        (
+            "return {rows:s.reviews.map((r,i)=>generateText({prompt:`${i} ${r.text}`}).result ?? \"\")};",
+            "does not use the index",
+        ),
+        (
+            "const all=s.reviews.map(r=>r.text).join(); return {rows:s.reviews.map(r=>generateText({prompt:`${r.text} ${all}`}).result ?? \"\")};",
+            "Write that expression in the request",
+        ),
+        (
+            "return {rows:[...new Set(s.reviews.map(r=>r.text))].map(text=>generateText({prompt:text}).result ?? \"\")};",
+            "directly over the stored list",
+        ),
+    ] {
+        let source = format!(
+            r#"import {{pattern,generateText,type PatternState}} from "@commonfabric/pattern-language";
+interface State {{ title:string; on:boolean; reviews:{{text:string}}[] }}
+export const Note=pattern((s:PatternState<State>)=>{{ {body} }});"#
+        );
+        let CompileResponse::Rejected(errors) = compile(&source) else {
+            panic!("accepted {body}")
+        };
+        assert!(
+            errors.iter().any(|e| e.message.contains(expected)),
+            "{body}: {errors:?}"
+        );
+    }
+}
+
+/// The response of a row has that row's label, so only the listed collection
+/// has to permit that rows are left out.
+#[test]
+fn a_list_that_may_leave_out_rows_makes_a_request_for_each_row() {
+    let source = r#"import {pattern,generateText,listWithSkip,UI,type AllowListingSkip,type PatternState} from "@commonfabric/pattern-language";
+interface State { reviews:AllowListingSkip<{text:string}[]> }
+export const List=pattern((s:PatternState<State>)=>({[UI]:<ul>
+{listWithSkip(s.reviews).map(r=><li>{generateText({prompt:r.text}).result ?? "waiting"}</li>)}
+</ul>}));"#;
+    let mut plan = decode_executable(&accepted(source).plan_bytes).unwrap();
+    let response = RelationId(plan.rules.keys().next().unwrap().0);
+    assert!(!plan.relations[&response].allow_skip);
+    let skips = |query: &QueryDef| query.row_set_mode == RowSetMode::Skip;
+    assert!(plan.queries.values().any(skips));
+    // A list of the responses themselves still needs their own permission.
+    let mut listed = plan.clone();
+    let row_type = listed.relations[&response].row_type;
+    let list = QueryId(listed.queries.keys().last().unwrap().0 + 1);
+    let node = QueryNode {
+        operator: Operator::Scan { relation: response },
+        row_type,
+    };
+    let query = QueryDef {
+        nodes: vec![node],
+        output: QueryEdge {
+            node: NodeId(0),
+            row_type,
+        },
+        ..listed.queries.values().find(|q| skips(q)).unwrap().clone()
+    };
+    listed.queries.insert(list, query);
+    let error = commonfabric_core_verify::verify_plan(&listed).unwrap_err();
+    assert_eq!(
+        error,
+        commonfabric_core_verify::PlanRejection::QueryRowSetMode
+    );
+    for (&id, relation) in plan.relations.iter_mut() {
+        if id != response {
+            relation.allow_skip = false;
+        }
+    }
+    assert!(commonfabric_core_verify::verify_plan(&plan).is_err());
+}
+
+#[test]
+fn an_element_of_a_view_cannot_make_a_request() {
+    let source = r#"import {pattern,generateText,UI,type PatternState} from "@commonfabric/pattern-language";
+const Card=pattern((s:PatternState<{text:string}>)=>({[UI]:<p>{generateText({prompt:s.text}).result}</p>}));
+export const List=pattern((s:PatternState<{texts:{text:string}[]}>)=>({[UI]:<div>
+{s.texts.map(row=><Card text={row.text}/>)}
+</div>}));"#;
+    let CompileResponse::Rejected(errors) = compile(source) else {
+        panic!("expected a refusal")
+    };
+    let [error] = errors.as_slice() else {
+        panic!("{errors:?}")
+    };
+    assert_eq!((error.rule.as_str(), error.line), ("LANG-65", 4));
+    assert!(
+        error
+            .message
+            .contains("Make the request in the outer pattern")
+    );
+    // An installed pattern can make the same request.
+    let (card, _) = source.split_once("export const List").unwrap();
+    accepted(&card.replace("const Card", "export const Card"));
+}
+
+#[test]
+fn an_answer_is_the_event_of_once() {
+    let plan = decode_executable(&accepted(REVIEWS).plan_bytes).unwrap();
+    assert_eq!(plan.effects.len(), 1);
+    assert_eq!(plan.rules.len(), 2);
+    assert_eq!(
+        plan.rules
+            .keys()
+            .filter(|&&id| plan.reply(id).is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_top_level_answer_is_the_event_of_once() {
+    let source = r#"import {pattern,handler,once,generateText,type PatternState} from "@commonfabric/pattern-language";
+interface State { title:string; summary:string }
+const store=handler<{text:string},State>(({text},s)=>{s.summary=text;});
+export const Note=pattern((s:PatternState<State>)=>{
+ const save=store(s);
+ const answer=generateText({prompt:s.title});
+ const saved=once(save,answer.result?{text:answer.result}:undefined,s.title);
+ return {save,summary:s.summary,waiting:saved.pending};
+});"#;
+    accepted(source);
+}
+
+#[test]
+fn a_prompt_reads_the_fields_of_stored_rows() {
+    let source = r#"import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
+interface State { reviews:{text:string}[] }
+export const Digest=pattern((s:PatternState<State>)=>{
+ const answer=generateText({prompt:s.reviews.map(review=>review.text).join("\n")});
+ return {summary:answer.result ?? "",waiting:answer.pending};
+});"#;
+    let plan = decode_executable(&accepted(source).plan_bytes).unwrap();
+    let query = &plan.queries[&plan.rules.values().next().unwrap().query];
+    assert!(query.nodes.len() > 1);
+    assert!(matches!(query.nodes[0].operator, Operator::Scan { .. }));
+    assert!(matches!(
+        query.nodes.last().unwrap().operator,
+        Operator::ApplyWithArguments { .. }
+    ));
+    // Any viewer's evaluation reads every review.
+    assert!(
+        query
+            .parameters
+            .iter()
+            .all(|p| p.source != ParameterSource::Caller)
+    );
+}
+
+#[test]
+fn a_lock_keeps_the_input_of_a_response_while_the_request_is_there() {
+    let source = |request: &str, output: &str| {
+        format!(
+            r#"import {{ fetchText, llmDialog, pattern, type PatternState }} from "@commonfabric/pattern-language";
+export default pattern((s: PatternState<{{ path: string }}>) => {{
+  {request}
+  return {{ path: s.path, {output} }};
+}});"#
+        )
+    };
+    let fetch = "const page = fetchText({ url: s.path });";
+    let plain = source(fetch, "text: page.result");
+    let dialog = source(
+        r#"const chat = llmDialog({ system: "help" });"#,
+        "pending: chat.pending",
+    );
+    let name = "response:entry#default/const:page/fetchText";
+    let transcript = "response:entry#default/const:chat/llmDialog";
+    // The number that a compiler gives the input of the dialog when it is free.
+    let number = accepted(&dialog).updated_lock.exports.active[transcript];
+    let recompile = |lock: &PlanLock, source: &str, lock_mode| {
+        compile_in_process(&CompileRequest {
+            lock: Some(lock.clone()),
+            lock_mode,
+            ..request(source)
+        })
+    };
+    let compiled =
+        |lock: &PlanLock, source: &str, lock_mode| match recompile(lock, source, lock_mode) {
+            CompileResponse::Analyzed {
+                executable: Some(plan),
+                diagnostics,
+                ..
+            } if diagnostics.is_empty() => plan,
+            response => panic!("{response:?}"),
+        };
+    let first = accepted(&plain);
+    let mut stored = first.updated_lock.clone();
+    assert!(!stored.exports.active.contains_key(name));
+    stored.exports.active.insert(name.into(), number);
+
+    let checked = compiled(&stored, &plain, LockMode::Check);
+    assert_eq!(checked.plan_hash, first.plan_hash);
+    assert_eq!(checked.updated_lock, stored);
+
+    let waiting = source(fetch, "text: page.result, waiting: page.pending");
+    let added = compiled(&stored, &waiting, LockMode::Update).updated_lock;
+    assert_eq!(added.exports.active[name], number);
+    assert!(added.exports.retired.is_empty());
+
+    // An author still decides about an output of their own, and only about it.
+    let renamed = source(fetch, "waiting: page.pending");
+    let CompileResponse::Rejected(errors) = recompile(&stored, &renamed, LockMode::Update) else {
+        panic!("a removed output needs a decision")
+    };
+    assert_eq!(errors[0].rule, "PLAN-11");
+    assert!(!errors[0].message.contains(name), "{}", errors[0].message);
+
+    // Beside a dialog, only the dialog has the input.
+    let both = source(
+        &format!(r#"{fetch} const chat = llmDialog({{ system: "help" }});"#),
+        "text: page.result, pending: chat.pending",
+    );
+    let first = accepted(&both);
+    let mut stored = first.updated_lock.clone();
+    assert!(stored.exports.active.contains_key(transcript));
+    stored.exports.active.insert(name.into(), 7);
+    let checked = compiled(&stored, &both, LockMode::Check);
+    assert_eq!(checked.plan_hash, first.plan_hash);
+    assert_eq!(checked.updated_lock, stored);
+
+    // Without the request the number retires, and no later declaration gets it.
+    let without = source("", "");
+    let removed = compiled(&added, &without, LockMode::Update).updated_lock;
+    assert!(!removed.exports.active.contains_key(name));
+    assert!(removed.exports.retired.contains(&number));
+    let with_dialog = compiled(&removed, &dialog, LockMode::Update).updated_lock;
+    assert_ne!(with_dialog.exports.active[transcript], number);
+
+    // A dialog does have the input, so dropping one is a change to the lock.
+    assert!(matches!(
+        recompile(&with_dialog, &without, LockMode::Check),
+        CompileResponse::Rejected(errors) if errors[0].rule == "PLAN-11"
+    ));
 }

@@ -294,6 +294,11 @@ pub(crate) fn join(
     labels.join_ids(left, right).map_err(|_| Refusal::Refused)
 }
 
+/// Whether no label within a value restricts a reader. Integrity does not matter.
+pub(crate) fn is_public(value: &Datum, labels: &LabelDictionary) -> bool {
+    labels.is_public(&value.label) && value.children().all(|child| is_public(child, labels))
+}
+
 /// A read observes additional confidentiality without transforming the value.
 pub(crate) fn observe(
     labels: &mut LabelDictionary,
@@ -305,6 +310,20 @@ pub(crate) fn observe(
     }
     labels
         .observe(value, observation)
+        .map_err(|_| Refusal::Refused)
+}
+
+/// Adds the label that the plan declares for the place of a value.
+pub(crate) fn declare(
+    labels: &mut LabelDictionary,
+    value: &TimedLabel,
+    declared: &TimedLabel,
+) -> Result<TimedLabel, Refusal> {
+    if declared == &labels.public() {
+        return Ok(value.clone());
+    }
+    labels
+        .declare(value, declared)
         .map_err(|_| Refusal::Refused)
 }
 
@@ -370,6 +389,24 @@ pub(crate) fn project_field(
     Ok(value)
 }
 
+/// Whether a row lacks a value that this plan requires. A later save can have
+/// removed the field. Only what a view does with it then fails (VIEW-79). A
+/// field that each person has a value of can be without one.
+pub(crate) fn lost(
+    plan: &ir::ExecutablePlan,
+    column: ir::FieldUse,
+    stored: Option<&Datum>,
+) -> bool {
+    let ty = &plan.relations[&column.relation].fields[&column.field].ty;
+    !plan.interface.field_scopes.contains_key(&column)
+        && stored.is_none_or(|value| matches!(*value.value, Value::Undefined))
+        && !ty.optional
+        && !matches!(
+            plan.types[ty.ty.0 as usize],
+            ir::TypeDef::Optional { .. } | ir::TypeDef::Unit
+        )
+}
+
 /// Applies field policy to an encoded value without decoding its payload.
 pub(crate) fn project_label(
     world: &World,
@@ -385,7 +422,7 @@ pub(crate) fn project_label(
     {
         return Err(Cause::Integrity.refused());
     }
-    observe(labels, stored, declared)
+    declare(labels, stored, declared)
 }
 
 /// Compares trusted worlds for a conservative viewer class at the current position.
@@ -765,6 +802,10 @@ pub use diagnostics::{Cause, SinkKind, diagnose};
 mod exchange;
 #[cfg(not(target_arch = "wasm32"))]
 pub use exchange::{reader_fact, records as exchange_records, with_release_reader};
+
+mod parts;
+pub use parts::{PartPolicies, integrity_floor, meets_requirements, unwrap_singleton};
+
 mod sinks;
 pub use sinks::sink_allowed;
 pub(crate) use sinks::sink_at;

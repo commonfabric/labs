@@ -95,13 +95,15 @@ impl LoopTool {
         }
     }
 
-    /// The tool's descriptor. Its input schema is the schema of the tool's
-    /// input written without a reference, so that a model service can be
-    /// sent it whole, and it refuses a member it does not name, which the
-    /// record of the input tolerates as every record does. A session that
-    /// owes a result has the result's schema in place of
-    /// `/properties/result` of `submit_result`.
-    pub fn descriptor(self) -> ToolDescriptor {
+    /// The tool's descriptor in a session that is offered the tools
+    /// `offered`. Its input schema is the schema of the tool's input written
+    /// without a reference, so that a model service can be sent it whole, and
+    /// it refuses a member it does not name, which the record of the input
+    /// tolerates as every record does. The `result` of `submit_result` takes
+    /// any value here, and the loop checks it against the schema of the result
+    /// the run owes. The description of `submit_result` says that an accepted
+    /// submission ends the run where no `finish` is offered.
+    pub fn descriptor(self, offered: &[Self]) -> ToolDescriptor {
         let text = json!({ "type": "string" });
         let (title, description, input_schema, effect, references) = match self {
             Self::Finish => (
@@ -124,9 +126,16 @@ impl LoopTool {
             ),
             Self::SubmitResult => (
                 "Submit the result",
-                "Supplies the result of the run. `result` is checked against the schema the \
-                 run was given, and a result that does not match is refused with what does \
-                 not match.",
+                if offered.contains(&Self::Finish) {
+                    "Submit this run's whole structured result as `result`, validated against \
+                     the run's configured schema; a refusal returns `invalid_result` with the \
+                     reason. Call it alone in its model turn."
+                } else {
+                    "Submit this run's whole structured result as `result`, validated against \
+                     the run's configured schema; a refusal returns `invalid_result` with the \
+                     reason, and an accepted submission ends the run after this turn. Call it \
+                     alone in its model turn."
+                },
                 json!({
                     "type": "object",
                     "properties": { "result": {} },
@@ -152,7 +161,9 @@ impl LoopTool {
                 "Delegate to a child run",
                 "Starts a child run with the profile named `profile` and waits for what it \
                  returns. `goal` is all the child is told: it starts with an empty context. \
-                 `handles` are the handles the child is to hold, and it holds no other.",
+                 `handles` are the handles the child is to hold, and it holds no other. \
+                 Children that only read run at the same time where one response starts \
+                 several in a row.",
                 json!({
                     "type": "object",
                     "properties": {

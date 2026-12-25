@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_oplib::vector;
+use commonfabric_core_kernel::PrincipalClaim;
+use commonfabric_core_oplib::{profile::BootstrapLibraryOp, vector};
 
 use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::plan_exec::{Change, CollectionEdit, Destination, Read, Reference, library, numeric};
@@ -43,19 +44,42 @@ impl Machine<'_, '_, '_> {
         Ok(Datum::new(Value::literal(value, &label), label))
     }
 
+    /// An optional field of a record holds the value itself, or no value. Its
+    /// one label covers the presence and the value.
+    fn record_field(&mut self, ty: Option<TypeId>, id: u32, value: Datum) -> Step<Datum> {
+        let types = &self.plan.types;
+        let (Some(TypeDef::Record { fields }), Value::Some(content)) =
+            (ty.and_then(|ty| types.get(ty.0 as usize)), &*value.value)
+        else {
+            return Ok(value);
+        };
+        let field = fields.get(&id).ok_or(RunFault::InvalidPlan)?;
+        let ty = types
+            .get(field.ty.0 as usize)
+            .ok_or(RunFault::InvalidPlan)?;
+        if !field.optional || matches!(ty, TypeDef::Optional { .. } | TypeDef::Available { .. }) {
+            return Ok(value);
+        }
+        let mut content = content.clone();
+        content.label = self.labels.observe(&content.label, &value.label)?;
+        Ok(content)
+    }
+
     fn record_entries(
         &mut self,
         frame: &Frame<'_>,
+        ty: Option<TypeId>,
         fields: &[RecordEntry],
         mut entries: BTreeMap<u32, Datum>,
     ) -> Step<BTreeMap<u32, Datum>> {
         self.charge(fields.len() as u64)?;
-        let shape = self.operands.clone();
-        for field in fields {
-            entries.insert(field.field, self.arg(frame, field.value)?);
-        }
-        self.operands = shape;
-        Ok(entries)
+        self.members(|vm| {
+            for field in fields {
+                let value = vm.arg(frame, field.value)?;
+                entries.insert(field.field, vm.record_field(ty, field.field, value)?);
+            }
+            Ok(entries)
+        })
     }
 
     pub(super) fn operation(
@@ -76,7 +100,12 @@ impl Machine<'_, '_, '_> {
                 Value::Bool(!value)
             }
             BoolEq { left, right } | EnumEq { left, right } | BlobEq { left, right } => {
-                Value::Bool(self.arg(frame, *left)?.value == self.arg(frame, *right)?.value)
+                let left = self.arg(frame, *left)?.value;
+                let right = self.arg(frame, *right)?.value;
+                if matches!(*left, Value::Reason(_)) || matches!(*right, Value::Reason(_)) {
+                    return Err(RunFault::InvalidValue.into());
+                }
+                Value::Bool(left == right)
             }
             RefEq { left, right } => {
                 let left = self.arg(frame, *left)?;
@@ -92,7 +121,7 @@ impl Machine<'_, '_, '_> {
                             row: b, field: fb, ..
                         },
                     ) => a == b && fa == fb,
-                    _ => self.equal_data(&left, &right)?,
+                    _ => left.value == right.value,
                 })
             }
             NumberArithmetic { op, left, right } | IntArithmetic { op, left, right } => {
@@ -153,14 +182,27 @@ impl Machine<'_, '_, '_> {
                 arguments,
                 regex,
             } => {
+                if let Some(from) = BootstrapLibraryOp::elements_from(op.0)
+                    && self.environment.library.contains_key(op)
+                {
+                    return self.choose_elements(frame, *op, from, arguments);
+                }
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
+                let in_place = self
+                    .environment
+                    .library
+                    .get(op)
+                    .is_some_and(|op| op.reads_in_place());
                 for argument in &arguments {
-                    self.inspect(argument, true)?;
+                    self.inspect(argument, !in_place)?;
+                    if in_place {
+                        self.branch_on()?;
+                        self.charge(1)?;
+                    }
                 }
                 let label = self.operation_label()?;
-                let value = if matches!(*op, LibraryOpId::JSON_PARSE | LibraryOpId::JSON_STRINGIFY)
-                {
+                let value = if op.is_json() {
                     let ([value], Some(shape)) = (arguments.as_slice(), regex) else {
                         return Err(RunFault::InvalidPlan.into());
                     };
@@ -185,16 +227,19 @@ impl Machine<'_, '_, '_> {
                 let mutable = matches!(value, Value::Array(_));
                 return self.result(value, mutable).map(Some);
             }
-            RecordNew { fields } => {
-                Value::Record(self.record_entries(frame, fields, BTreeMap::new())?)
-            }
+            RecordNew { fields } => Value::Record(self.record_entries(
+                frame,
+                instruction.result,
+                fields,
+                BTreeMap::new(),
+            )?),
             RecordGet { record, field } => {
                 let value = self.arg(frame, *record)?;
                 let Value::Record(fields) = &*value.value else {
                     return Err(RunFault::InvalidValue.into());
                 };
                 if let Some(field) = fields.get(field) {
-                    return self.select_field(&value, field);
+                    return self.select(field);
                 } else {
                     Value::Undefined
                 }
@@ -206,19 +251,11 @@ impl Machine<'_, '_, '_> {
                 };
                 self.branch_on()?;
                 self.charge(previous.len() as u64)?;
-                let previous = previous
-                    .iter()
-                    .map(|(&key, value)| Ok((key, self.child(&record, value)?)))
-                    .collect::<Step<_>>()?;
-                Value::Record(self.record_entries(frame, fields, previous)?)
+                let previous = previous.clone();
+                Value::Record(self.record_entries(frame, instruction.result, fields, previous)?)
             }
             OptionalNone => Value::Undefined,
-            OptionalSome { value } => {
-                let shape = self.operands.clone();
-                let child = self.arg(frame, *value)?;
-                self.operands = shape;
-                Value::Some(child)
-            }
+            OptionalSome { value } => Value::Some(self.members(|vm| vm.arg(frame, *value))?),
             OptionalIsSome { value } => {
                 let value = self.arg(frame, *value)?;
                 self.branch_on()?;
@@ -230,19 +267,14 @@ impl Machine<'_, '_, '_> {
                 match &*value.value {
                     Value::Undefined => return Err(RunFault::Range.into()),
                     Value::Some(inner) => {
-                        return self.select(&value, inner);
+                        return self.select(inner);
                     }
                     // Map and array lookups use the selected datum directly.
-                    _ if value.alias.is_some() || value.selected => {
-                        return self.select(&value, &value);
-                    }
-                    value => value.clone(),
+                    _ => return self.select(&value),
                 }
             }
             UnionNew { tag, value } => {
-                let shape = self.operands.clone();
-                let payload = self.arg(frame, *value)?;
-                self.operands = shape;
+                let payload = self.members(|vm| vm.arg(frame, *value))?;
                 Value::Union { tag: *tag, payload }
             }
             UnionTag { value } => {
@@ -265,7 +297,7 @@ impl Machine<'_, '_, '_> {
                 if tag != actual {
                     return Err(RunFault::Range.into());
                 }
-                return self.select(&value, payload);
+                return self.select(payload);
             }
             ArrayNew { .. }
             | ArrayLen { .. }
@@ -328,7 +360,11 @@ impl Machine<'_, '_, '_> {
                     self.environment.clearance,
                     fields.iter().map(|v| &v.label),
                     &observed,
-                    *kind == atom_kind::REPRESENTS_PRINCIPAL,
+                    match *kind {
+                        atom_kind::REPRESENTS_PRINCIPAL => PrincipalClaim::Represents,
+                        atom_kind::AUTHORED_FOR => PrincipalClaim::AuthoredFor,
+                        _ => PrincipalClaim::AuthoredBy,
+                    },
                 )?;
                 let result = if let Some(reason) = fields.iter().find_map(|v| match *v.value {
                     Value::Reason(r) => Some(r),
@@ -375,10 +411,7 @@ impl Machine<'_, '_, '_> {
                         return Err(RunFault::InvalidValue.into());
                     }
                     self.existence(key, &link)?.ok_or(RunFault::MissingRow)?;
-                    if link.selected {
-                        return self.select(&link, &link);
-                    }
-                    Value::Reference(Reference::Row(key.clone()))
+                    return self.select(&link);
                 }
             }
             RowMoveAfter { row, previous } => {
@@ -405,12 +438,11 @@ impl Machine<'_, '_, '_> {
                 let link = self.arg(frame, *row)?;
                 if let Value::Record(fields) = &*link.value {
                     return match fields.get(&field.0) {
-                        Some(value) => self.select_field(&link, value),
+                        Some(value) => self.select(value),
                         None => self.result(Value::Undefined, false).map(Some),
                     };
                 }
-                return Ok(Some(Slot::immutable(self.project_field(
-                    frame,
+                return Ok(Some(Slot::immutable(self.read_field(
                     Self::row_key(&link)?,
                     *field,
                     &link,
@@ -425,9 +457,7 @@ impl Machine<'_, '_, '_> {
                 let Reference::Field { row, field, .. } = Self::reference(&link)? else {
                     return Err(RunFault::InvalidValue.into());
                 };
-                return Ok(Some(Slot::immutable(
-                    self.project_field(frame, row, *field, &link)?,
-                )));
+                return Ok(Some(Slot::immutable(self.read_field(row, *field, &link)?)));
             }
             RowCreate {
                 relation,
@@ -603,7 +633,7 @@ impl Machine<'_, '_, '_> {
                 bindings,
             } => {
                 let reference = self.arg(frame, *reference)?;
-                self.pattern_bind(frame, &reference, bindings)?
+                self.pattern_bind(frame, &reference, bindings, false)?
             }
             InstanceCreate { sub_plan, bindings } => {
                 let reference = Datum::new(
@@ -625,12 +655,7 @@ impl Machine<'_, '_, '_> {
             }
             LabelMeets { value, requirement } => {
                 let value = self.arg(frame, *value)?;
-                let label = if frame.unconditional() {
-                    value.label
-                } else {
-                    self.labels.without_authorship(&value.label)?
-                };
-                Value::Bool(self.meets_requirement(*requirement, &label)?)
+                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
             }
             BlobType { value } | BlobSize { value } => {
                 let input = self.arg(frame, *value)?;
@@ -670,8 +695,7 @@ impl Machine<'_, '_, '_> {
             ReasonIs { value, reason } => {
                 let value = self.arg(frame, *value)?;
                 let value = if let Value::Some(child) = &*value.value {
-                    let observed = self.child(&value, child)?;
-                    self.operand(&observed.label)?;
+                    self.operand(&child.label)?;
                     &child.value
                 } else {
                     &value.value
@@ -762,9 +786,6 @@ impl Machine<'_, '_, '_> {
                 let mut slot = frame.slot(*value)?;
                 let datum = self.datum(&slot)?;
                 slot.datum.label = self.with_branch(datum)?.label;
-                if !frame.unconditional() {
-                    slot.datum = self.without_authorship(slot.datum)?;
-                }
                 let mut locals = frame.locals.borrow_mut();
                 *locals
                     .get_mut(local.0 as usize)
@@ -772,6 +793,26 @@ impl Machine<'_, '_, '_> {
                 return Ok(None);
             }
             Issue { .. } => {
+                Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
+            }
+            Request {
+                rule,
+                arguments,
+                owner,
+            } => {
+                if let Some(owner) = owner {
+                    self.arg(frame, *owner)?;
+                }
+                let query = self.plan.rules[rule].query;
+                let arguments = self.frozen_args(frame, arguments)?;
+                let asked = self.query(query, arguments, &Cardinality::Many, calls)?;
+                // No answer is stored here, so the request is pending. Which
+                // request it is depends on everything that it holds.
+                let mut parts = vec![&asked];
+                while let Some(part) = parts.pop() {
+                    self.operand(&part.label)?;
+                    parts.extend(part.children());
+                }
                 Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
             }
             Embedding { sink, text } => {
@@ -872,10 +913,7 @@ impl Machine<'_, '_, '_> {
                 self.charge(datum.value.allocation_bytes() as u64)?;
                 self.allocate_value(&datum.value)?;
                 let datum = self.with_branch(datum)?;
-                let mut copy = Datum::new((*datum.value).clone(), datum.label);
-                if datum.selected {
-                    copy.mark_selected();
-                }
+                let copy = Datum::new((*datum.value).clone(), datum.label);
                 let mutable = matches!(
                     &*copy.value,
                     Value::Array(_) | Value::Map(_) | Value::Set(_)
@@ -916,67 +954,26 @@ impl Machine<'_, '_, '_> {
         Ok(Some(Slot::immutable(self.read(request)?)))
     }
 
-    /// Pattern reference equality includes labels on bound inputs. Compare
-    /// their effective labels in structural order after the depth check in
-    /// `inspect`, leaving shared bindings and live aliases in place.
-    fn equal_data(&mut self, left: &Datum, right: &Datum) -> Step<bool> {
-        if !left.pending_selection && !right.pending_selection {
-            return Ok(left.value == right.value);
-        }
-        let same_shape = match (&*left.value, &*right.value) {
-            (
-                Value::Reference(Reference::Pattern {
-                    use_id: a,
-                    bindings: x,
-                }),
-                Value::Reference(Reference::Pattern {
-                    use_id: b,
-                    bindings: y,
-                }),
-            ) => a == b && x.keys().eq(y.keys()),
-            (Value::Record(a), Value::Record(b)) => a.keys().eq(b.keys()),
-            (Value::Object(a), Value::Object(b)) => {
-                a.iter().map(|p| &p.0).eq(b.iter().map(|p| &p.0))
-            }
-            (Value::Array(a), Value::Array(b)) | (Value::Set(a), Value::Set(b)) => {
-                a.len() == b.len()
-            }
-            (Value::Map(a), Value::Map(b)) => a.len() == b.len(),
-            (Value::Some(_), Value::Some(_)) => true,
-            (Value::Union { tag: a, .. }, Value::Union { tag: b, .. }) => a == b,
-            _ => false,
-        };
-        if !same_shape {
-            return Ok(false);
-        }
-        for (a, b) in left.children().zip(right.children()) {
-            let a = self.child(left, a)?;
-            let b = self.child(right, b)?;
-            if a.label != b.label || !self.equal_data(&a, &b)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
+    /// Adds arguments to a pattern. With `freeze`, a later change of an array no
+    /// longer reaches them.
     fn pattern_bind(
         &mut self,
         frame: &Frame<'_>,
         reference: &Datum,
         additions: &BTreeMap<InputId, ValueId>,
+        freeze: bool,
     ) -> Step<Value> {
         let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
             return Err(RunFault::InvalidValue.into());
         };
         self.inspect(reference, true)?;
         let mut bindings = bindings.clone();
-        if reference.selected {
-            for binding in bindings.values_mut() {
-                self.strip_authorship(binding)?;
-            }
-        }
         for (input, value) in additions {
-            let value = self.arg(frame, *value)?;
+            let value = if freeze {
+                self.frozen_arg(frame, *value)?
+            } else {
+                self.arg(frame, *value)?
+            };
             self.inspect(&value, true)?;
             if bindings.insert(*input, value).is_some() {
                 return Err(RunFault::InvalidValue.into());
@@ -1001,9 +998,15 @@ impl Machine<'_, '_, '_> {
             .get(&use_id)
             .ok_or(RunFault::InvalidPlan)?
             .site;
-        let target = self.pattern_bind(frame, reference, bindings)?;
+        // An array can have changed since it went into an argument. The new
+        // instance gets what is there now, and its label.
+        let reference = self.freeze(reference.clone(), 0)?;
+        let target = self.pattern_bind(frame, &reference, bindings, true)?;
+        // An argument can have as many levels as a value can, and the instance
+        // adds one.
+        self.allocate_value(&target)?;
         let label = self.operation_label()?;
-        let target = self.freeze(Datum::new(target, label), 0)?;
+        let target = Datum::new(target, label);
         let instance = Value::Reference(Reference::Handle(self.created_id(site)?));
         let label = self.operation_label()?;
         let instance = Datum::new(instance, label.clone());
