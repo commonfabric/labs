@@ -82,6 +82,10 @@ async fn an_added_row_comes_last_after_changes_removals_and_restarts() {
             .collect()
     };
     for round in 0..3 {
+        // The server can write the line of an event after its answer, but
+        // before it answers the next request to the space.
+        rows(&mut owner, app.app, app.export("items"), None).await;
+        let before = events(&log).len();
         for verb in [
             "add", "add", "mark", "add", "add", "drop", "add", "turn", "add", "drop", "drop",
             "turn", "drop", "add",
@@ -101,11 +105,11 @@ async fn an_added_row_comes_last_after_changes_removals_and_restarts() {
                 _ => {}
             }
         }
-        let read = events(&log);
-        let [_, _, _, after, again, ..] = read[read.len() - 14..] else {
-            panic!("{read:?}")
+        rows(&mut owner, app.app, app.export("items"), None).await;
+        let [_, _, _, after, again, ..] = events(&log)[before..] else {
+            panic!("missing lines")
         };
-        assert_eq!(after, again, "round {round}: {read:?}");
+        assert_eq!(after, again, "round {round}");
 
         // Two sessions add at the same time.
         let mut other = server.socket(1).await;
