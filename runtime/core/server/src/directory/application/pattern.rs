@@ -166,9 +166,9 @@ impl Origin {
     }
 
     /// Derives a number from the content, so that a page gets the same one each
-    /// time that it is read. A lock counts the numbers of a plan's own patterns up
-    /// from one. The highest bit keeps the two apart, so that a number of another
-    /// instance's world never names a pattern of this one.
+    /// time that it is read. A view can export only a stored reference, so a number
+    /// that another instance reads is one of these, and not one of a plan's own
+    /// patterns.
     fn number(&self, attempt: u32, labels: &LabelDictionary) -> SubPlanUseId {
         let mut content = b"CF/directory/reference/1".to_vec();
         content.extend(self.lineage.0);
@@ -188,7 +188,7 @@ impl Origin {
             }
         }
         let [a, b, c, d, ..] = commonfabric_core_ir::bundle::content_hash(&content);
-        SubPlanUseId(u32::from_le_bytes([a, b, c, d]) | 1 << 31)
+        SubPlanUseId(u32::from_le_bytes([a, b, c, d]))
     }
 
     /// The instances that a page depends on when it applies the reference.
@@ -548,7 +548,6 @@ mod tests {
             assert_ne!(number, first);
         }
         assert_eq!(origins.known.len(), 4);
-        assert!(origins.known.keys().all(|number| number.0 >= 1 << 31));
         assert_eq!(origins.add(&none, origin(9, 1, &ada), &labels), first);
 
         // A world that uses the number for a pattern of its own chooses another.
