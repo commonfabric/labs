@@ -227,9 +227,12 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
                 from,
                 function,
                 sub_key: None,
-            } if rest[i + 1..]
-                .iter()
-                .all(|n| matches!(n.operator, Operator::Map { .. })) =>
+            } if rest[i + 1..].iter().all(|n| {
+                matches!(
+                    n.operator,
+                    Operator::Map { .. } | Operator::Project { filter: false, .. }
+                )
+            }) =>
             {
                 let reads = &plan.functions.get(function.0 as usize)?.effects.reads;
                 if reads.relations.iter().any(|r| *r != relation)

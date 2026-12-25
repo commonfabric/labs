@@ -1,6 +1,11 @@
 //! Values that refer to a row of a long list which is not in memory.
 
-use super::*;
+use super::{
+    cross_space_verbs::holds,
+    refused_plans::{Desk, PAGE},
+    undone_rows::{gets, joined, press},
+    *,
+};
 
 const LIST: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type PerUser,type Principal} from '@commonfabric/pattern-language';
@@ -31,13 +36,9 @@ const follow = handler<{},State>((_,s)=>{
   s.said=s.note===undefined ? "nothing" : `said ${s.note.about.title}`;
 });
 const mark = handler<{},State>((_,s)=>{ if (s.selected!==undefined) s.selected.title="marked"; });
-const drop = handler<{},State>((_,s)=>{
-  const item=s.items.find(i=>i.at===7);
-  if (item!==undefined) s.items.remove(item);
-});
 export const List = pattern((s:PatternState<State>)=>({
   fill:fill(s), choose:choose(s), last:last(s), fresh:fresh(s), write:write(s), open:open(s),
-  tick:tick(s), tell:tell(s), follow:follow(s), mark:mark(s), drop:drop(s),
+  tick:tick(s), tell:tell(s), follow:follow(s), mark:mark(s),
   said:s.said, titles:s.items.map(i=>i.title),
   [UI]:<main><b>{s.ticks}</b>
     {s.items.toSorted((a,b)=>b.at-a.at).slice(0,3).map(i=><p>{i.title}</p>)}</main>
@@ -59,12 +60,11 @@ async fn a_reference_to_a_row_loads_that_row_and_not_its_list() {
     let mut press = async |owner: &mut Socket, verb: &str| {
         n += 1;
         let sent = invoke(owner, app.call(n, verb)).await;
-        println!("OUTCOME {verb} {:?}", sent.outcomes);
+        assert_eq!(result(&sent), &Value::Unit, "{verb}");
     };
-    press(&mut owner, "fill").await;
-    press(&mut owner, "choose").await;
-    press(&mut owner, "write").await;
-    press(&mut owner, "open").await;
+    for verb in ["fill", "choose", "write", "open"] {
+        press(&mut owner, verb).await;
+    }
     drop(server);
     let server = Binary::launch(dir.path(), serde_json::json!({}));
     let mut owner = server.socket(1).await;
@@ -74,23 +74,130 @@ async fn a_reference_to_a_row_loads_that_row_and_not_its_list() {
     let (space, instance) = (app.app.0.to_vec(), app.app.1.to_vec());
     let (mut page, _) =
         socket::subscription(browser, space, instance, false, app.export("[UI]")).await;
-    for verb in [
-        "tick", "tell", "follow", "mark", "tell", "last", "tell", "fresh", "tell", "choose",
-        "drop", "tell", "tick",
+    for (verb, text) in [
+        ("tick", ""),
+        ("tell", "said item7"),
+        ("follow", "said item9"),
+        ("mark", "said item9"),
+        ("tell", "said marked"),
+        ("last", "said marked"),
+        ("tell", "said item399"),
+        // The event that writes the row also refers to it.
+        ("fresh", "said item399"),
+        ("tell", "said fresh"),
+        ("choose", "said fresh"),
+        ("tell", "said marked"),
+        ("tick", "said marked"),
     ] {
         press(&mut owner, verb).await;
         let wait = std::time::Duration::from_millis(700);
         let _ = tokio::time::timeout(wait, receive(&mut page)).await;
         let said = rows(&mut owner, app.app, app.export("said"), None).await;
-        let text = fs::read_to_string(&log).unwrap();
-        for line in text.lines().skip(seen) {
+        assert!(holds(&said, text), "{verb}: {text}");
+        let log = fs::read_to_string(&log).unwrap();
+        for line in log.lines().skip(seen) {
             seen += 1;
             let line: serde_json::Value = serde_json::from_str(line).unwrap();
-            println!(
-                "ROWS {verb} {} {} {}",
-                line["request"], line["rows_decoded"], line["writer"]["rows_decoded"]
-            );
+            let decoded = [&line["rows_decoded"], &line["writer"]["rows_decoded"]];
+            println!("ROWS {verb} {} {decoded:?}", line["request"]);
+            // The check of a narrowed read also loads the list.
+            if std::env::var_os("CF_CHECK_LOADS").is_none() {
+                let decoded: u64 = decoded.iter().map(|n| n.as_u64().unwrap()).sum();
+                assert!(decoded < 20, "{verb}: {line}");
+            }
         }
-        println!("SAID {verb} {said:?}");
     }
+}
+
+const RESERVED: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type Confidential,type Verb,type JSX} from "@commonfabric/pattern-language";
+type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"READER"}];
+interface Item {title:string; at:number}
+interface State {items:Default<Item[],[]>; chosen:Confidential<Default<Item|null,null>,Reader>;
+  told:Confidential<Default<string,"nothing">,Reader>}
+type Output = {fill:Verb<void>; choose:Verb<void>; clear:Verb<void>; tell:Verb<void>; count:number;
+  told:Confidential<string,Reader>; [UI]:JSX.Element};
+const fill = handler<void,State>((_,s)=>{
+  for (let n=0;n<400;n++) s.items.push({title:`item${n}`,at:n});
+});
+const choose = handler<void,State>((_,s)=>{
+  const item=s.items.find(i=>i.at===7);
+  if (item!==undefined) s.chosen=item;
+});
+const clear = handler<void,State>((_,s)=>{ s.chosen=null; });
+const tell = handler<void,State>((_,s)=>{
+  s.told=s.chosen===null ? "no row" : `row ${s.chosen.title}`;
+});
+export const Page = pattern<State,Output>((s:PatternState<State>)=>({
+  fill:fill(s), choose:choose(s), clear:clear(s), tell:tell(s), count:s.items.length, told:s.told,
+  [UI]:<p>{s.told}</p>
+}));
+"#;
+
+/// The row that a private field refers to is as private as the field, and so is
+/// the answer that it refers to none.
+#[tokio::test]
+async fn a_private_reference_tells_nobody_else_whether_there_is_a_row() {
+    let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let app = desk
+        .install(&RESERVED.replace("READER", &did(&id(1))))
+        .await;
+    press(&mut desk, app.address, "fill").await;
+    joined(&mut desk).await;
+    for (verb, told) in [
+        ("choose", "row item7"),
+        ("clear", "no row"),
+        ("choose", "row item7"),
+    ] {
+        desk = desk.restart().await;
+        press(&mut desk, app.address, verb).await;
+        press(&mut desk, app.address, "tell").await;
+        assert!(gets(&mut desk, app.address, "told", None, told).await);
+        // Another owner of the space gets neither answer.
+        desk.owner = desk.server.connect(2).await;
+        assert!(!gets(&mut desk, app.address, "told", None, "row").await);
+    }
+    desk.server.stop().await;
+}
+
+const OWN: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
+interface Item {title:string; at:number}
+interface State {items:Default<Item[],[]>; selected:PerUser<Item|undefined>; said:PerUser<Default<string,"">>}
+const fill = handler<void,State>((_,s)=>{
+  for (let n=0;n<400;n++) s.items.push({title:`item${n}`,at:n});
+});
+const first = handler<void,State>((_,s)=>{ s.selected=s.items.find(i=>i.at===7); });
+const last = handler<void,State>((_,s)=>{ s.selected=s.items.find(i=>i.at===399); });
+const tell = handler<void,State>((_,s)=>{
+  s.said=s.selected===undefined ? "no row" : `row ${s.selected.title}`;
+});
+export const Page = pattern((s:PatternState<State>)=>({
+  fill:fill(s), first:first(s), last:last(s), tell:tell(s), count:s.items.length, said:s.said,
+  [UI]:<p>{s.said}</p>
+}));
+"#;
+
+/// Each person has a chosen row of their own.
+#[tokio::test]
+async fn two_people_refer_to_different_rows_of_one_list() {
+    let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let app = desk.install(OWN).await;
+    press(&mut desk, app.address, "fill").await;
+    press(&mut desk, app.address, "first").await;
+    desk = desk.restart().await;
+    joined(&mut desk).await;
+    let mut other = desk.server.connect(1).await;
+    for (verb, theirs) in [(None, "no row"), (Some("last"), "row item399")] {
+        if let Some(verb) = verb {
+            press(&mut desk, app.address, verb).await;
+        }
+        press(&mut desk, app.address, "tell").await;
+        assert!(gets(&mut desk, app.address, "said", None, theirs).await);
+        std::mem::swap(&mut desk.owner, &mut other);
+        press(&mut desk, app.address, "tell").await;
+        assert!(gets(&mut desk, app.address, "said", None, "row item7").await);
+        std::mem::swap(&mut desk.owner, &mut other);
+    }
+    desk.server.stop().await;
 }
