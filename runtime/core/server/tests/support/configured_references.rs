@@ -674,7 +674,8 @@ async fn linked_patterns_can_be_saved_again() {
     let texts = ["one.", "two.", "Team ", "Reds", "Blues"];
     assert_eq!(room.page(&texts).await, [1; 5]);
     // The chat can ask for all that the other source gives. That source then has
-    // to give it until the chat asks for less again.
+    // to give it until the chat asks for less again. The open form has a verb of
+    // the chat for a row that refers to the offered patterns.
     let asks = changed(&chat, &more[..1]);
     assert!(room.save(&asks, &mut chat_lock).await);
     assert!(!room.save(&first, &mut offers_lock).await);

@@ -940,11 +940,12 @@ fn verb_fits(old: &PlanSchema<'_>, new: &PlanSchema<'_>, v: &VerbSource) -> bool
             || (captures(old)
                 && captures(new)
                 && a.state == b.state
+                // The handler reads the captured row from its own space.
                 && old
                     .inputs
                     .get(&InputId(v.captured_input))
                     .zip(new.inputs.get(&InputId(v.captured_input)))
-                    .is_some_and(|(input, next)| old.accepts_export(input.ty, new, next.ty))))
+                    .is_some_and(|(input, next)| old.keeps_stored(input.ty, new, next.ty))))
         && old.interface.owner_handlers.contains(&id) == new.interface.owner_handlers.contains(&id)
         && old.interface.sender_handlers.contains(&id)
             == new.interface.sender_handlers.contains(&id)
