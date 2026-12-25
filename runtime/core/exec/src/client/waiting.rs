@@ -291,18 +291,24 @@ pub(super) fn reads_space(plan: &ExecutablePlan, run: &crate::runtime::Run, worl
         || reads.people
 }
 
-/// The fields of the tab from which the page computes `column` of a view, or
-/// any column. Where the function of the view does not show it, these are all
-/// fields that the view reads.
+/// What a control sends of the row that it stands in.
+#[derive(Clone, Copy)]
+pub(super) enum Sent {
+    Column(FieldId),
+    Computed(FunctionId),
+}
+
+/// The fields of the tab from which the page computes what a control in `view`
+/// sends. Where the plan does not show it, these are all fields that the view
+/// reads.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(super) fn shown_by(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     view: ViewId,
-    column: Option<FieldId>,
+    sent: Sent,
 ) -> PlanKeys<FieldUse> {
-    column
-        .and_then(|column| trace(plan, policy, view, column))
+    Trace::sent(plan, policy, view, sent)
         .unwrap_or_else(|| views::session_fields(plan, policy, std::iter::once(view)))
 }
 
@@ -310,6 +316,8 @@ pub(super) fn shown_by(
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Node {
     Slot(ValueId),
+    /// One field of a row or a record.
+    Part(ValueId, u32),
     Local(LocalId),
     /// The answer to a query. The code does not show what it depends on.
     Query,
@@ -348,9 +356,17 @@ impl Sources {
             let mut found = Found::default();
             found.visit(plan, &instruction.operation)?;
             let mut from = found.reads;
-            (instruction.operation.clone()).visit_operands(|slot| {
-                from.insert(Node::Slot(*slot));
-            });
+            match &instruction.operation {
+                Operation::RowGet { row, field } => {
+                    from.insert(Node::Part(*row, field.0));
+                }
+                Operation::RecordGet { record, field } => {
+                    from.insert(Node::Part(*record, *field));
+                }
+                operation => operation.clone().visit_operands(|slot| {
+                    from.insert(Node::Slot(*slot));
+                }),
+            }
             if let Some(ty) = instruction.result {
                 let slot = ValueId(types.len() as u32);
                 sources.add(Node::Slot(slot), &from);
@@ -365,18 +381,23 @@ impl Sources {
             // Each list or map that it takes can now hold the other values.
             // The same one can also be in what it was taken from.
             let holds = |node: &Node| match node {
-                Node::Slot(slot) => !types.get(slot.0 as usize).is_some_and(|ty| plain(*ty)),
+                Node::Slot(slot) | Node::Part(slot, _) => {
+                    !types.get(slot.0 as usize).is_some_and(|ty| plain(*ty))
+                }
                 Node::Local(_) => true,
                 Node::Query => false,
             };
             let mut changed = PlanSet::new();
             let mut pending: Vec<_> = from.iter().copied().filter(holds).collect();
             while let Some(node) = pending.pop() {
-                if changed.insert(node)
-                    && let Some(origins) = sources.0.get(&node)
-                {
-                    pending.extend(origins.iter().copied().filter(holds));
+                if !changed.insert(node) {
+                    continue;
                 }
+                if let Node::Part(slot, _) = node {
+                    pending.push(Node::Slot(slot));
+                }
+                let origins = sources.0.get(&node).into_iter().flatten();
+                pending.extend(origins.copied().filter(holds));
             }
             for &node in &changed {
                 sources.add(node, &from);
@@ -481,65 +502,275 @@ fn of_tab(plan: &ExecutablePlan, field: &FieldUse) -> bool {
         .is_some_and(|def| def.scope == Scope::PerSession && !def.presence())
 }
 
-/// The fields of the tab that lead to a column, or `None` where the function of
-/// the view does not show them.
-fn trace(
-    plan: &ExecutablePlan,
-    policy: &BrowserPolicy,
-    view: ViewId,
-    column: FieldId,
-) -> Option<PlanKeys<FieldUse>> {
-    let query = plan.queries.get(&plan.views.get(&view)?.query)?;
-    let Operator::ApplyWithArguments {
-        sources: rows_of,
-        arguments,
-        function,
-        ..
-    } = &query.nodes.get(query.output.node.0 as usize)?.operator
-    else {
-        return None;
-    };
-    let body = &plan.functions.get(function.0 as usize)?.body;
-    let Exit::Return { value: Some(rows) } = body.exit else {
-        return None;
-    };
-    let sources = Sources::of(plan, body)?;
-    let record = views::single_record(body, rows)?;
-    let (_, Operation::RecordNew { fields }) = views::producer(body, record)? else {
-        return None;
-    };
-    let column = fields.iter().find(|entry| entry.field == column.0)?.value;
-    let mut pending = vec![Node::Slot(column)];
-    let mut seen = PlanSet::new();
-    let mut found = PlanKeys::new();
-    while let Some(node) = pending.pop() {
-        if !seen.insert(node) {
-            continue;
-        }
-        pending.extend(sources.0.get(&node).into_iter().flatten().copied());
-        let index = match node {
-            Node::Slot(slot) => slot.0 as usize,
-            Node::Local(_) => continue,
-            Node::Query => return None,
+/// What to follow of a row.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Part {
+    /// The reference to a stored row, whatever its fields hold.
+    Itself,
+    Field(u32),
+    All,
+}
+
+/// A list that a query passes to a function, one of its rows, or a value.
+#[derive(Clone, Copy)]
+enum Given<'a> {
+    List(NodeId),
+    Row(NodeId),
+    Value(&'a QueryArgument),
+    /// A field of what a function returns for the lists and the values before
+    /// the first of these.
+    Shared(FunctionId, u32),
+}
+
+/// Follows a value back through a query to the fields of the tab. Each method
+/// returns `None` where the plan does not show what a value depends on.
+struct Trace<'a> {
+    plan: &'a ExecutablePlan,
+    policy: &'a BrowserPolicy,
+    query: &'a QueryDef,
+    /// What it has followed of each node, and whether as a whole list.
+    seen: PlanSet<(NodeId, Part, bool)>,
+    found: PlanKeys<FieldUse>,
+}
+
+impl<'a> Trace<'a> {
+    fn sent(
+        plan: &'a ExecutablePlan,
+        policy: &'a BrowserPolicy,
+        view: ViewId,
+        sent: Sent,
+    ) -> Option<PlanKeys<FieldUse>> {
+        let query = plan.queries.get(&plan.views.get(&view)?.query)?;
+        let mut trace = Self {
+            plan,
+            policy,
+            query,
+            seen: PlanSet::new(),
+            found: PlanKeys::new(),
         };
-        if index >= body.parameters.len() {
-            continue;
+        // The person saw this row. A field that only decides which rows the
+        // page shows does not count.
+        let row = query.output.node;
+        match sent {
+            Sent::Column(field) => trace.node(row, Part::Field(field.0), false)?,
+            Sent::Computed(function) => trace.result(function, Part::All, &[Given::Row(row)])?,
         }
-        let argument = arguments.get(index.checked_sub(rows_of.len())?)?;
+        Some(trace.found)
+    }
+
+    /// Follows one row of a node, or its whole `list` with all that decides
+    /// which rows it has.
+    fn node(&mut self, id: NodeId, part: Part, list: bool) -> Option<()> {
+        if !self.seen.insert((id, part, list)) {
+            return Some(());
+        }
+        match &self.query.nodes.get(id.0 as usize)?.operator {
+            Operator::Scan { relation } => self.stored(*relation, part),
+            Operator::PointRead {
+                relation,
+                reference,
+            } => {
+                self.argument(reference)?;
+                self.stored(*relation, part)
+            }
+            Operator::Filter { from, predicate } => {
+                if list {
+                    self.result(*predicate, Part::All, &[Given::Row(from.node)])?;
+                }
+                self.node(from.node, part, list)
+            }
+            Operator::Sort { from, compare } => {
+                if list {
+                    self.result(*compare, Part::All, &[Given::Row(from.node); 2])?;
+                }
+                self.node(from.node, part, list)
+            }
+            Operator::Map { from, function, .. } => {
+                if list {
+                    self.node(from.node, Part::All, true)?;
+                }
+                self.result(*function, part, &[Given::Row(from.node)])
+            }
+            Operator::Window { from, spec } => {
+                if list {
+                    let anchor = match &spec.anchor {
+                        WindowAnchor::Cursor { value } => Some(value),
+                        _ => None,
+                    };
+                    (anchor.into_iter().chain(&spec.offset).chain([&spec.count]))
+                        .try_for_each(|value| self.argument(value))?;
+                }
+                self.node(from.node, part, list)
+            }
+            Operator::Union { sources } => {
+                (sources.iter()).try_for_each(|source| self.node(source.node, part, list))
+            }
+            Operator::Apply { sources, function } => {
+                self.result(*function, part, &Self::given(sources, &[]))
+            }
+            Operator::ApplyWithArguments {
+                sources,
+                arguments,
+                function,
+                ..
+            } => self.result(*function, part, &Self::given(sources, arguments)),
+            Operator::Project {
+                from,
+                sources,
+                arguments,
+                function,
+                filter,
+                first,
+            } => {
+                // The function receives the row last.
+                let mut given = Self::given(sources, arguments);
+                given.push(Given::Row(from.node));
+                // Another row can become the first one.
+                let list = list || *first;
+                if list {
+                    self.node(from.node, Part::All, true)?;
+                }
+                if !*filter {
+                    return self.result(*function, part, &given);
+                }
+                if list {
+                    self.result(*function, Part::All, &given)?;
+                }
+                self.node(from.node, part, false)
+            }
+            _ => None,
+        }
+    }
+
+    fn given(sources: &[QueryEdge], arguments: &'a [QueryArgument]) -> Vec<Given<'a>> {
+        let lists = sources.iter().map(|from| Given::List(from.node));
+        let values = arguments.iter().map(|argument| match argument {
+            QueryArgument::Shared { function, field } => Given::Shared(*function, *field),
+            argument => Given::Value(argument),
+        });
+        lists.chain(values).collect()
+    }
+
+    /// A field of a stored row counts if the row belongs to the tab.
+    fn stored(&mut self, relation: RelationId, part: Part) -> Option<()> {
+        let def = self.plan.relations.get(&relation)?;
+        let Some(TypeDef::Row { fields }) = self.plan.types.get(def.row_type.0 as usize) else {
+            return None;
+        };
+        for &field in fields.keys() {
+            let place = FieldUse { relation, field };
+            if (part == Part::All || part == Part::Field(field.0)) && of_tab(self.plan, &place) {
+                self.found.insert(place);
+            }
+        }
+        Some(())
+    }
+
+    fn argument(&mut self, argument: &QueryArgument) -> Option<()> {
         let id = match argument {
             QueryArgument::Parameter { id }
             | QueryArgument::GuardedParameter { id, .. }
             | QueryArgument::ComputeWithParameter { id, .. } => id,
-            QueryArgument::Constant { .. } => continue,
+            QueryArgument::Constant { .. } | QueryArgument::Compute { .. } => return Some(()),
             _ => return None,
         };
-        let parameter = query.parameters.iter().find(|given| given.id == *id)?;
+        let parameter = self.query.parameters.iter().find(|given| given.id == *id)?;
         if let ParameterSource::Input { input } = parameter.source
-            && let Some(field) = policy.inputs.get(&input)
-            && of_tab(plan, field)
+            && let Some(field) = self.policy.inputs.get(&input)
+            && of_tab(self.plan, field)
         {
-            found.insert(field.clone());
+            self.found.insert(field.clone());
         }
+        Some(())
     }
-    Some(found)
+
+    /// Follows a part of the row that a function returns, or its whole result.
+    fn result(&mut self, function: FunctionId, part: Part, all: &[Given<'_>]) -> Option<()> {
+        let body = &self.plan.functions.get(function.0 as usize)?.body;
+        let Exit::Return { value: Some(value) } = body.exit else {
+            return None;
+        };
+        if body.parameters.len() != all.len() {
+            return None;
+        }
+        let sources = Sources::of(self.plan, body)?;
+        let mut pending = vec![match part {
+            // A function that makes the only row of a view returns a list.
+            Part::Field(field) => {
+                Node::Part(views::single_record(body, value).unwrap_or(value), field)
+            }
+            _ => Node::Slot(value),
+        }];
+        // Whether the value is still the one that the function returns, and
+        // not yet an operand of a computation.
+        let mut returned = true;
+        let mut seen = PlanSet::new();
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            let (slot, part) = match node {
+                Node::Query => return None,
+                Node::Local(_) => (None, Part::All),
+                Node::Slot(slot) if returned && pending.is_empty() => (Some(slot), Part::Itself),
+                Node::Slot(slot) => (Some(slot), Part::All),
+                Node::Part(slot, field) => (Some(slot), Part::Field(field)),
+            };
+            if let Some(slot) = slot
+                && let Some(given) = all.get(slot.0 as usize)
+            {
+                match *given {
+                    Given::List(node) => self.node(node, Part::All, true)?,
+                    Given::Row(node) => self.node(node, part, false)?,
+                    Given::Value(argument) => self.argument(argument)?,
+                    Given::Shared(function, field) => {
+                        let shared = |given: &Given<'_>| matches!(given, Given::Shared(..));
+                        let before = all.split(shared).next().unwrap_or_default();
+                        self.result(function, Part::Field(field), before)?;
+                    }
+                }
+            }
+            pending.extend(sources.0.get(&node).into_iter().flatten().copied());
+            let made = slot.and_then(|slot| views::producer(body, slot));
+            let within = match (made.map(|(_, operation)| operation), part) {
+                (Some(Operation::RecordNew { fields }), Part::Field(field)) => {
+                    (fields.iter().find(|entry| entry.field == field))
+                        .map(|entry| Node::Slot(entry.value))
+                }
+                (
+                    Some(
+                        Operation::RowResolve { row: value, .. }
+                        | Operation::Copy { value }
+                        | Operation::OptionalSome { value }
+                        | Operation::OptionalGet { value },
+                    ),
+                    Part::Field(field),
+                ) => Some(Node::Part(*value, field)),
+                _ => None,
+            };
+            // The row behind a reference can belong to the tab.
+            if let Some((_, Operation::RowResolve { relation, .. })) = made
+                && part != Part::Itself
+            {
+                self.stored(*relation, part)?;
+            }
+            if let Some(within) = within {
+                pending.push(within);
+                continue;
+            }
+            returned &= matches!(
+                made,
+                Some((
+                    _,
+                    Operation::RowResolve { .. }
+                        | Operation::Copy { .. }
+                        | Operation::OptionalSome { .. }
+                ))
+            );
+            if let (Some(slot), Part::Field(_)) = (slot, part) {
+                pending.extend((sources.0.get(&Node::Slot(slot))).into_iter().flatten());
+            }
+        }
+        Some(())
+    }
 }

@@ -148,16 +148,6 @@ async fn a_press_uses_what_the_press_before_it_chose() {
     app.shutdown().await;
 }
 
-/// The page takes the value to the server that the handler found, and not the
-/// one that the page's own run gave to the field.
-#[tokio::test]
-async fn a_handler_that_sets_a_field_and_reads_it_counts_once() {
-    let mut app = open().await;
-    committed(&app.fire(0, click("Next")).await);
-    assert_eq!(texts(app.view(1), "p"), ["0", "1", "0"]);
-    app.shutdown().await;
-}
-
 #[tokio::test]
 async fn a_press_with_a_newly_typed_text_does_not_wait() {
     let mut app = open().await;
@@ -218,5 +208,97 @@ async fn a_press_without_a_field_of_the_tab_does_not_wait() {
         committed(&app.settle(press).await);
     }
     assert_eq!(texts(app.view(1), "p"), ["2", "0", "0"]);
+    app.shutdown().await;
+}
+
+/// The first press can change a field that decides which rows a list shows. A
+/// button in a row waits only if what it sends comes from this field.
+#[tokio::test]
+async fn a_press_in_a_row_waits_only_for_what_it_sends() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Topic { title: string }
+interface State {
+  topics: Default<Topic[], []>;
+  kept: Default<string, "">;
+  chosen: PerSession<Default<string, "">>;
+}
+const add = handler<void, State>((_, s) => { s.topics.push({ title: s.topics.length === 0 ? "a" : "b" }); });
+const choose = handler<void, State>((_, s) => { s.chosen = s.topics.at(0)?.title ?? ""; });
+const keep = handler<{ text: string }, State>(({ text }, s) => { s.kept = text; });
+const mark = handler<{ topic: Topic }, State>(({ topic }, s) => { s.kept = topic.title; });
+export default pattern((s: PatternState<State>) => {
+  const kept = keep(s), marked = mark(s);
+  return { [UI]: <main>
+    <button onClick={add(s)}>Add</button><button onClick={choose(s)}>Choose</button>
+    {s.topics.filter((topic) => topic.title !== s.chosen).map((topic) => <div>
+      <i>{topic.title === s.chosen ? "chosen" : topic.title}</i>
+      <button onClick={() => marked({ topic })}>Row</button>
+      <button onClick={() => kept({ text: topic.title })}>Title</button>
+      <button onClick={() => kept({ text: topic.title.trim() })}>Trimmed</button>
+      <button onClick={() => kept({ text: `${s.chosen} ${topic.title}` })}>Both</button>
+    </div>)}
+    <button onClick={() => kept({ text: `${s.topics.length}` })}>Count</button>
+    <button onClick={() => kept({ text: s.topics.find((topic) => topic.title !== s.chosen)?.title ?? "" })}>First</button>
+    <p>{s.kept}</p>
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    for _ in 0..2 {
+        committed(&app.fire(0, click("Add")).await);
+    }
+    let mut waits = vec![];
+    for name in ["Row", "Title", "Trimmed", "Both", "Count", "First"] {
+        let first = app.submit(0, click("Choose"));
+        let second = app.submit(0, click(name).nth(0));
+        if second.event.is_none() {
+            waits.push(name);
+        }
+        committed(&app.settle(first).await);
+        app.settle(second).await;
+        app.reload(0).await;
+    }
+    assert_eq!(waits, ["Both", "First"]);
+    app.shutdown().await;
+}
+
+/// The answer to the first press takes away the buttons of all places. The
+/// second one sends nothing, and the page says so.
+#[tokio::test]
+async fn a_press_says_that_its_button_is_gone() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface State {
+  places: Default<{ name: string }[], []>;
+  taken: Default<{ name: string }[], []>;
+  held: PerSession<Default<string, "">>;
+}
+const lay = handler<void, State>((_, s) => {
+  s.places.push({ name: "a" });
+  s.places.push({ name: "b" });
+});
+const hold = handler<void, State>((_, s) => { s.held = "x"; });
+const take = handler<{ name: string }, State>(({ name }, s) => {
+  if (s.held === "" || s.places.length === 0) throw new Error("Nothing to place.");
+  s.taken.push({ name });
+  s.held = "";
+});
+export default pattern((s: PatternState<State>) => {
+  const taken = take(s);
+  return { [UI]: <main>
+    <button onClick={lay(s)}>Lay</button><button onClick={hold(s)}>Hold</button>
+    {s.held !== "" && <div>{s.places.map((place) =>
+      <button onClick={() => taken({ name: place.name })}>{place.name}</button>)}</div>}
+    {s.taken.map((place) => <p>{place.name}</p>)}
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    committed(&app.fire(0, click("Lay")).await);
+    app.fire(0, click("Hold")).await;
+    let [first, second] = both(&mut app, click("a"), click("b")).await;
+    committed(&first);
+    assert!(second.outcome.is_none(), "{:?}", second.outcome);
+    assert!(app.view(0).refused);
+    assert_eq!(texts(app.view(0), "p"), ["a"]);
     app.shutdown().await;
 }

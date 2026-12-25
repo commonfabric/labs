@@ -17,11 +17,14 @@ mod collaborative;
 mod collections;
 mod isolation;
 mod operations;
+mod positions;
 mod seek;
 use crate::eval::{EvalCounters, Evaluator};
 #[cfg(not(target_arch = "wasm32"))]
 mod projection;
 mod state;
+pub(crate) use positions::Positions;
+use positions::Searched;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use projection::Projection;
 
@@ -356,6 +359,7 @@ struct Machine<'p, 'e, 'k> {
     /// A failed expression leaves the others of the same view available.
     isolated: bool,
     trace_reads: bool,
+    positions: Option<Positions>,
     #[cfg(not(target_arch = "wasm32"))]
     projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -376,6 +380,7 @@ pub(crate) struct QueryInputs {
     pub handed: Option<Handed>,
     pub scans: Vec<(usize, ScanRows)>,
     pub trace_reads: bool,
+    pub positions: Option<Positions>,
     #[cfg(not(target_arch = "wasm32"))]
     pub projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -464,6 +469,7 @@ pub(crate) fn execute(
         allocated: 0,
         collections: Vec::new(),
         trace_reads: query.trace_reads,
+        positions: query.positions,
         #[cfg(not(target_arch = "wasm32"))]
         projection: query.projection,
         #[cfg(not(target_arch = "wasm32"))]
@@ -1129,6 +1135,7 @@ impl<'p> Machine<'p, '_, '_> {
             if let Some(instruction) = top.block.instructions.get(top.next) {
                 let pc = top.next as u32;
                 top.next += 1;
+                let mut resumed = None;
                 let nested = match &instruction.operation {
                     Operation::Block { arm } => Some((0, &arm.body, &arm.arguments)),
                     Operation::If { condition, yes, no } => {
@@ -1155,11 +1162,21 @@ impl<'p> Machine<'p, '_, '_> {
                             .ok_or_else(Failure::invalid_plan)?;
                         Some((index as u32, &arm.body, &arm.arguments))
                     }
-                    Operation::Loop { initial, body } => Some((0, body.as_ref(), initial)),
+                    Operation::Loop { initial, body } => {
+                        match self.search(top, instruction)? {
+                            Searched::Runs => {}
+                            Searched::Resumes(inputs) => resumed = Some(inputs),
+                            Searched::Done => continue,
+                        }
+                        Some((0, body.as_ref(), initial))
+                    }
                     _ => None,
                 };
                 if let Some((arm, body, inputs)) = nested {
-                    let args = self.branch_arguments(top, inputs)?;
+                    let args = match resumed {
+                        Some(args) => args,
+                        None => self.branch_arguments(top, inputs)?,
+                    };
                     if matches!(instruction.operation, Operation::Loop { .. }) {
                         self.charge(1)?;
                     }

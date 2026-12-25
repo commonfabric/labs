@@ -699,9 +699,11 @@ an old one: a second press on "File" would file the same topic twice.
   event of the page for the same instance has no outcome, and one of these holds
   for a session-scope field that the earlier handler can write:
   - The page computed an argument of the press, or the value that the control
-    shows and sends, from the field. The core follows the column of the view
-    back to the fields. Where it cannot, it takes every session-scope field that
-    the view reads.
+    shows and sends, from the field. The core follows the value back through
+    the query of the view, its functions and the rows of its lists. A field that
+    only decides which rows a list shows does not count for a control in one of
+    these rows, because the person saw the row. Where the core cannot follow the
+    value, it takes every session-scope field that the view reads.
   - The handler of the press reads the field, and the client does not know what
     the earlier handler did to it. It knows if its own run of the handler ended
     without a refusal and read nothing that the space stores.

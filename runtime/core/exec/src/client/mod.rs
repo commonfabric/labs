@@ -1789,17 +1789,17 @@ impl BrowserCore {
             let mut computed = Vec::new();
             let mut shown = PlanKeys::new();
             let view = verified.executable().templates[&shown_in].view;
-            let used = |column| waiting::shown_by(&verified, &policy, view, column);
+            let used = |sent| waiting::shown_by(&verified, &policy, view, sent);
             for (field, argument) in &binding.arguments {
                 let fields = match argument {
-                    EventArgument::Column { field } => used(Some(*field)),
-                    EventArgument::Compute { .. } => used(None),
+                    EventArgument::Column { field } => used(waiting::Sent::Column(*field)),
+                    EventArgument::Compute { function } => used(waiting::Sent::Computed(*function)),
                     _ => continue,
                 };
                 shown.extend(fields.iter().cloned());
                 computed.push((field.0, fields));
             }
-            let sent = sent.map(|column| (column, used(Some(column))));
+            let sent = sent.map(|column| (column, used(waiting::Sent::Column(column))));
             shown.extend(sent.iter().flat_map(|(_, fields)| fields.iter().cloned()));
             let mut read = session_fields.clone();
             let handler = own.map(|id| &verified.handlers[&id]);
@@ -1951,6 +1951,7 @@ impl BrowserCore {
                         known = run.result.is_ok()
                             && !waiting::reads_space(verified.executable(), &run, &world);
                         observed.allocations = observed.extend_reads(run.observations);
+                        prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
                         edits = run.changes;
                     }
                     // The handler refused the gesture, so nothing is sent.
