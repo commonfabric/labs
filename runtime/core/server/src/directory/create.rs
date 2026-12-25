@@ -2219,8 +2219,10 @@ impl Shared {
     }
 
     /// Opens the spaces that are free, several at a time, and returns their
-    /// turns. It leaves out a space that it could not open. The calling thread
-    /// opens spaces too, so it needs no helper to finish.
+    /// turns. It leaves out a space that it could not open, and every cold
+    /// projection. Opening a projection takes the turns of the projections in
+    /// its chain, so a caller that kept one could not open the next. The calling
+    /// thread opens spaces too, so it needs no helper to finish.
     pub(super) fn wake_together(&self, ids: &[SpaceId]) -> Vec<Turn> {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let opened = Mutex::new(Vec::with_capacity(ids.len()));
@@ -2228,7 +2230,10 @@ impl Shared {
         let host = tokio::runtime::Handle::try_current().ok();
         let open = || {
             while let Some(&id) = ids.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                // Binding a projection takes its turn, so the answer holds for
+                // as long as this has the turn.
                 if let Ok(mut turn) = self.available(id)
+                    && !self.projects(id)
                     && turn.slot.wake(self, id).is_ok()
                     && turn.slot.live.is_some()
                 {
