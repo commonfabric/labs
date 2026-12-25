@@ -100,3 +100,41 @@ async fn names_the_limit(notes: &str, text: &str, named: bool) {
     }
     server.stop().await;
 }
+
+/// A page can read the first rows of a list from an index and leave the list
+/// itself out. What it loaded is public then, and only the label of the query
+/// tells that the limit depends on a private value.
+const FIRST_NOTES: &str = r#"
+import {handler,pattern,UI,type Default,type PatternState,type Confidential} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type Note = {size:Confidential<number,Owner>};
+type State = {notes:Default<Note[],[]>};
+const keep = handler<{size:Confidential<number,Owner>},State>(({size},s)=>{s.notes.push({size});});
+export const Page = pattern((s:PatternState<State>)=>({
+    keep:keep(s),
+    [UI]: <main>{s.notes.slice(0,2).map((note)=><p>{`size ${"x".repeat(note.size).length}`}</p>)}</main>
+}));
+"#;
+
+#[tokio::test]
+async fn a_limit_is_not_named_when_a_row_from_an_index_is_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 10, grant).await;
+    let source = FIRST_NOTES.replace("OWNER", &did(&id(1)));
+    let lock = pattern(&mut owner, space, &source, 3).await;
+    let app = instance(&mut owner, space, &lock, 4, &[]).await;
+    call(&mut owner, app, "keep", 50, size(2e7)).await;
+    for viewer in [2, 1] {
+        let reply = answer(&server, viewer, app, &lock).await;
+        let ServerMessage::Refusal(refusal) = reply else {
+            panic!("{viewer} {reply:?}")
+        };
+        let named = matches!(refusal.reason, Refusal::Limit { .. });
+        assert_eq!(named, viewer == 1, "{viewer} {refusal:?}");
+    }
+    server.stop().await;
+}
