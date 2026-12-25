@@ -4,7 +4,7 @@
 use super::{
     cross_space_verbs::{described, holds},
     part_lookups,
-    refused_plans::{App, Desk, PAGE, replace_on},
+    refused_plans::{App, Desk, PAGE},
     *,
 };
 
@@ -263,6 +263,24 @@ async fn a_merge_knows_the_creator_of_an_instance() {
     desk.server.stop().await;
 }
 
+/// Saves the second version of a pattern, which can declare more than the first one.
+async fn save_next(desk: &mut Desk, app: &App, source: String, branch: Option<u64>) -> SaveResult {
+    let save = SourceMessage::SavePattern {
+        request_id: 4,
+        space: desk.space.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source)].into(),
+            lock: Some(app.lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let mut options = options(desk.next(), Condition::ExpectedRevision(1));
+    options.branch = branch;
+    save_message(&mut desk.owner, save, options).await.0
+}
+
 /// The installation of a root page describes its plan on the main line. A version that is
 /// saved on the branch has a field that this plan does not have.
 #[tokio::test]
@@ -276,7 +294,7 @@ async fn an_event_writes_a_field_that_a_save_on_its_branch_added() {
         )
         .replace("add:add(s),", "add:add(s), raise:raise(s), level:s.level,");
     let branch = desk.branch().await;
-    let (saved, _) = replace_on(&mut desk, &root, &source, Some(branch)).await;
+    let saved = save_next(&mut desk, &root, source, Some(branch)).await;
     let SaveResult::Accepted {
         plan_hash, lock, ..
     } = saved
@@ -317,7 +335,10 @@ export const Page = pattern((s:PatternState<State>)=>({
 /// session that reads for person 1, whose Home offers one.
 #[tokio::test]
 async fn a_merge_reads_nothing_that_only_the_merging_session_was_lent() {
-    let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let dir = tempfile::tempdir().unwrap();
+    // Each of two people has a Home and a profile beside the space.
+    std::fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let (mut desk, _) = Desk::rooted_in(dir, &PAGE.replace("NAME", "root")).await;
     let app = desk.install(GREET).await;
     for owner in [2, 3] {
         let grant = SpaceVerb::Grant(person(owner), Role::Owner);
@@ -398,20 +419,8 @@ async fn an_update_of_a_card_keeps_undo_for_every_pattern_of_the_space() {
         "type Notes = {",
         "type Notes = {pinned:Default<boolean,false>; ",
     );
-    let save = SourceMessage::SavePattern {
-        request_id: 4,
-        space: desk.space.0.to_vec(),
-        expected_plan_hash: None,
-        lock_mode: LockMode::Update,
-        bundle: SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), updated)].into(),
-            lock: Some(app.lock.to_json().unwrap().into_bytes()),
-        },
-    };
-    let condition = options(desk.next(), Condition::ExpectedRevision(1));
-    let saved = save_message(&mut desk.owner, save, condition).await;
-    assert!(matches!(saved.0, SaveResult::Accepted { .. }), "{saved:?}");
+    let saved = save_next(&mut desk, &app, updated, None).await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
     desk.add(&app).await;
     let cards = cards(&desk, &[&root, &app]);
     assert_eq!(cards.len(), 2);

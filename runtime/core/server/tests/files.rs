@@ -1350,12 +1350,15 @@ async fn a_merge_keeps_a_file_that_was_added_on_a_branch() {
     use commonfabric_core_abi::space::arguments;
     use commonfabric_core_server::protocol::{Disposition, Shown, call};
     let dir = tempfile::tempdir().unwrap();
+    // A read of the file while the server has it open would keep the server from
+    // its work, so the position of the branch is read before.
+    seed(dir.path(), 7, &gesture::compile(SOURCE));
+    let read = commonfabric_core_store::binding::ParkedRead::open(installed::path(dir.path(), 7));
+    let head = read.unwrap().head().batch;
     let site = Site::start(dir.path()).await;
     let (mut owner, token, _) = site.connect(1).await;
     let bytes = |value: Vec<u8>| arguments(&[(1, call::Value::Bytes(value))].into()).unwrap();
-    let file = installed::path(dir.path(), 7);
-    let read = commonfabric_core_store::binding::ParkedRead::open(file).unwrap();
-    let at = bytes(read.head().batch.to_le_bytes().to_vec());
+    let at = bytes(head.to_le_bytes().to_vec());
     let fork = site.administer(&mut owner, SpaceVerbId::Branch, at).await;
     let Outcome::Receipt(receipt) = &fork.replies[0].kind else {
         panic!("{fork:?}")
