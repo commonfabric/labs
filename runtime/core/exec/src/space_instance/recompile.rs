@@ -7,7 +7,6 @@ use commonfabric_core_store::{
     history::HOST,
     schema::Value,
 };
-
 use commonfabric_core_verify::upgrade::UpgradeRejection;
 
 use super::{ReasonClass, admin::*, projection};

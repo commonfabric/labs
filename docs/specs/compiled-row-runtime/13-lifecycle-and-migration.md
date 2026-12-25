@@ -306,9 +306,9 @@ source with the plan.
   An owner can save a new version of an unavailable instance, or of one that
   is bound to it. The comparison (LIFE-10) needs the replaced plan and its
   imports to decode and to pass the checks for a stored plan. These are all
-  checks of the plan verifier except those of pages, which count only for a
-  plan that runs. When they fail, the save is refused as `unavailable`. A new
-  check outside the pages therefore leaves stored plans out where the
+  checks of the plan verifier except those inside a page's template, which count
+  only for a plan that runs. When they fail, the save is refused as `unavailable`. A new
+  check outside the templates therefore leaves stored plans out where the
   comparison does not rely on it. A check of label flows does not, because the
   plan can have written rows whose label is too open. When the plan at the
   other end of a binding does not decode or pass, the binding counts as broken
@@ -340,27 +340,37 @@ source with the plan.
   once a space has opened and first uses the plan. A _refused_ plan is one
   that the core does not run, or that links such a plan (LIFE-98). An
   _outdated_ plan runs, but has a form that the compiler no longer gives and
-  that a space serves only in part. The core names each such form. There is
-  one: a page that reads the response to a request through an input, and so
-  shows only the input's default. No plan is replaced for its age alone.
+  that a space serves only in part, or it links such a plan. The core names
+  each such form. There is one: a page that reads the response to a request
+  through an input, and so shows only the input's default. No plan is replaced
+  for its age alone.
 
   The space is open meanwhile, and an outdated plan runs until it is
   replaced. The server compiles only a plan whose source record names a lower
   version than its own compiler has (PLAN-96), because the same compiler
   gives the same plan. It runs these compiles one at a time, under its own
   principal's bounds (SERVER-53), and installs the result only if the lineage
-  still runs the old plan. A version that an owner saves in the meantime
-  stays. If an owner goes back to an outdated plan that the server has
-  replaced, that stays too.
+  still runs the old plan. Spaces that run one plan from one bundle share a
+  compile. A version that an owner saves in the meantime stays. If an owner
+  goes back to an outdated plan that the server has replaced, that stays too.
+
+  A followed lineage stays followed, and the next release replaces the
+  server's plan as it would replace the release's own (LIFE-90). A space that
+  was restored from a backup first gets the releases that it lacks
+  (FOLLOW-46).
 
   The space records for the lineage which compiler version tried, and why the
   try gave no plan. If the source does not compile, or the space does not take
-  the result, the same compiler version does not try again. A compile can also
-  end without an answer, because it took too long, or because the compiler or
-  the server stopped. After three of those, a day has to pass before each
-  further one. A full compile queue does not count. The server's log names the
-  plans by their hashes. The reason of a failure can quote the source, so only
-  the space keeps it.
+  the result, the same compiler version does not try again. The rest of the
+  space can also be the reason, as with a binding to another lineage. The
+  server then tries again when the space opens anew.
+
+  A compile can also end without an answer, because it took too long, or
+  because the compiler or the server stopped. The second one starts after a
+  minute and the third one after ten. Before each further one, a day has to
+  pass and the space has to open anew. The server's log names the plans by
+  their hashes. The reason of a failure can quote the source, so only the space
+  keeps it. The inspector shows it.
 
   The comparison with a refused plan works under the conditions that LIFE-98
   sets for an owner's save. A plan that does not decode is therefore not
@@ -800,7 +810,9 @@ an outcome, a retry key, and a place in the batch log
   event tests the condition when it commits. Where the lineage's
   revision differs, the event is refused with class `guard`, installs
   nothing, and tells an owner the present revision. A save with no
-  condition installs over whatever the space holds.
+  condition installs over whatever the space holds. A version that the
+  server compiled from the same bundle (LIFE-90) does not count as a
+  difference, because the editor has read its source.
 - **LIFE-65.** The condition and the claim of LIFE-54 are two checks, and
   a save may carry either, both, or neither:
 
@@ -1134,11 +1146,16 @@ an outcome, a retry key, and a place in the batch log
   and compiles that plan's bundle. The instances then run with the rows they
   had, without an act of an owner. The bundle and the lock are the same, the
   source record names the server's compiler, and the version names the host.
-  The same holds for a plan that links the refused one. Where the source does
-  not compile, or the space cannot take the result, the plan stays unavailable,
-  and the next server with that compiler does not compile it. After three
-  compiles that ended without an answer, the server waits for a day. A version
-  that an owner saves during the compile stays. A page that reads a response
+  The same holds for a plan that links the refused one, and for the plan of a
+  followed release in two spaces, which share one compile. The next release
+  then installs in one of them. That space is restored from a backup from
+  before the server's plan, and runs the server's plan and the release again in
+  that order. Where the source does not compile, or the space cannot take the
+  result, the plan stays unavailable, and the next server with that compiler
+  does not compile it. After three compiles that ended without an answer, the
+  server waits for a day. A version that an owner saves during the compile
+  stays, and a save on the revision before the server's version is accepted.
+  A page that reads a response
   through an input opens before and after its plan is replaced, and an owner
   who goes back to the old plan keeps it. A plan of an older compiler that is
   neither refused nor outdated is not compiled, and the space records nothing

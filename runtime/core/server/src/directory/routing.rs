@@ -16456,7 +16456,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             } else {
                 refused.lock().unwrap().insert(hash);
             }
-            directory.park_idle(std::time::Duration::ZERO)?;
+            park(&directory, space.id).await?;
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
             for _ in 0..2 {

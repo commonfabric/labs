@@ -156,6 +156,45 @@ fn only_an_intact_plan_that_does_not_decode_is_refused() {
 }
 
 #[test]
+fn a_plan_reaches_the_plans_that_it_links() {
+    use commonfabric_core_ir::plan::{
+        SiteId, SubPlanMode, SubPlanUse, SubPlanUseId, TemplateId, TemplateNode,
+    };
+    let space = SpacePlans::default();
+    let (part, bytes) = stored(1);
+    let library = InstalledPlan::install_with_imports(&bytes, part, &[]).unwrap();
+    let mut plan = crate::exec_core::fixture::fixture();
+    let site = SubPlanUseId(4);
+    plan.sub_plans.insert(
+        site,
+        SubPlanUse {
+            site: SiteId([13; 32]),
+            target: SubPlanTarget::Plan { hash: part },
+            mode: SubPlanMode::Once,
+            bindings: Default::default(),
+        },
+    );
+    let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    let application = TemplateNode::Application {
+        sub_plan: site,
+        bindings: Default::default(),
+    };
+    template.root = TemplateNode::Fragment {
+        children: vec![template.root.clone(), application],
+    };
+    let bytes = encode_executable(&plan).unwrap();
+    let root = executable_hash(&plan).unwrap();
+    let installed = InstalledPlan::install_with_imports(&bytes, root, &[&library]).unwrap();
+    space.keep(
+        root,
+        PlanAsset::new(bytes.into(), installed, Parts::default()),
+    );
+    assert!(space.reaches(root, &[part].into()));
+    assert!(space.reaches(part, &[part].into()));
+    assert!(!space.reaches(root, &[stored(2).0].into()));
+}
+
+#[test]
 fn a_plan_read_inside_a_snapshot_is_kept() {
     let space = SpacePlans::default();
     let (hash, bytes) = stored(1);

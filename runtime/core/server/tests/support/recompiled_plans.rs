@@ -170,18 +170,39 @@ fn save_with_other_files(
     }
 }
 
-/// Waits until the last try to compile the plan of `app` again has ended.
-async fn ended(mut desk: Desk, app: &App) -> (Desk, Recompile) {
-    for _ in 0..20 {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let last;
-        (desk, last) = between_servers(desk, |space| space.recompile(lineage(app)).unwrap()).await;
-        if let Some(last) = last.filter(|last| last.refused.is_some()) {
-            return (desk, last);
+/// Reads a copy of the files of the space. The server goes on meanwhile.
+fn read_copy<T>(desk: &Desk, read: impl FnOnce(&SpaceInstance) -> T) -> T {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("space.sqlite");
+    let path = sharded_path(&desk.dir.path().join("directory/data"), desk.space.0);
+    rusqlite::Connection::open(path.join("space.sqlite"))
+        .unwrap()
+        .execute("VACUUM INTO ?", [copy.to_str().unwrap()])
+        .unwrap();
+    read(&SpaceInstance::open(Store::open(copy).unwrap(), true).unwrap())
+}
+
+/// Reads copies until `read` finds something.
+async fn found<T>(desk: &Desk, read: impl Fn(&SpaceInstance) -> Option<T>) -> T {
+    let search = async {
+        loop {
+            if let Some(result) = read_copy(desk, &read) {
+                return result;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
-        desk.withheld(app).await;
-    }
-    panic!("no try ended")
+    };
+    let limit = std::time::Duration::from_secs(60);
+    tokio::time::timeout(limit, search).await.unwrap()
+}
+
+/// Waits until the last try to compile the plan of `app` again has ended.
+async fn ended(desk: &Desk, app: &App) -> Recompile {
+    let last = |space: &SpaceInstance| space.recompile(lineage(app)).unwrap();
+    found(desk, |space| {
+        last(space).filter(|last| last.refused.is_some())
+    })
+    .await
 }
 
 #[tokio::test]
@@ -305,15 +326,18 @@ async fn a_server_does_not_repeat_a_try_that_gave_no_plan() {
     UNDECLARED.lock().unwrap().insert(app.plan);
     desk = desk.stricter(app.plan).await;
     desk.withheld(&app).await;
-    let (desk, first) = ended(desk, &app).await;
+    let first = ended(&desk, &app).await;
     let reason = first.refused.as_deref().unwrap();
     assert!(reason.contains("cannot be compared"), "{reason}");
     assert_eq!((first.plan, first.starts), (app.plan, 1));
 
     // The next server finds the result and leaves the plan alone.
     UNDECLARED.lock().unwrap().remove(&app.plan);
-    let (mut desk, second) = ended(desk, &app).await;
-    assert_eq!(second, first);
+    let mut desk = desk.restart().await;
+    desk.withheld(&app).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let second = read_copy(&desk, |space| space.recompile(lineage(&app)).unwrap());
+    assert_eq!(second, Some(first.clone()));
     desk.works(&root, 0).await;
     desk.withheld(&app).await;
 
@@ -461,8 +485,7 @@ async fn a_source_that_no_longer_compiles_changes_nothing() {
     .await;
     let mut desk = desk.stricter(app.plan).await;
     desk.withheld(&app).await;
-    let (mut desk, last) = ended(desk, &app).await;
-    let reason = last.refused.unwrap();
+    let reason = ended(&desk, &app).await.refused.unwrap();
     assert!(reason.starts_with("main.tsx:1:"), "{reason}");
     desk.withheld(&app).await;
     desk.works(&root, 0).await;
@@ -541,24 +564,17 @@ async fn an_outdated_plan_is_replaced_once() {
 
     // The server finds the plan when a page needs it. The page opens before
     // and after the server has replaced it.
-    let mut installed = None;
-    for _ in 0..20 {
-        shows(&desk, address, page).await;
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let running;
-        (desk, running) = between_servers(desk, |space| space.running(lineage).unwrap()).await;
-        if running.actor == HOST {
-            installed = Some(running);
-            break;
-        }
-    }
-    let installed = installed.expect("the server did not replace the plan");
-    assert_ne!(installed.plan_hash, hash);
     shows(&desk, address, page).await;
-    let (mut desk, [old, new]) = between_servers(desk, |space| {
-        [hash, installed.plan_hash].map(|plan| space.installed_source(plan).unwrap().unwrap())
+    let running = |space: &SpaceInstance| space.running(lineage).unwrap();
+    let installed = found(&desk, |space| {
+        Some(running(space)).filter(|saved| saved.actor == HOST)
     })
     .await;
+    assert_ne!(installed.plan_hash, hash);
+    shows(&desk, address, page).await;
+    let [old, new] = read_copy(&desk, |space| {
+        [hash, installed.plan_hash].map(|plan| space.installed_source(plan).unwrap().unwrap())
+    });
     assert_eq!((new.bundle_hash, new.bytes), (old.bundle_hash, old.bytes));
 
     // An owner goes back to the old plan. The server leaves it there.
@@ -570,24 +586,18 @@ async fn an_outdated_plan_is_replaced_once() {
         matches!(back, SaveResult::Accepted { plan_hash, .. } if plan_hash == hash.0),
         "{back:?}"
     );
-    let mut starts = vec![];
     for _ in 0..2 {
+        desk = desk.restart().await;
         shows(&desk, address, page).await;
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let (running, last);
-        (desk, (running, last)) = between_servers(desk, |space| {
-            (
-                space.running(lineage).unwrap(),
-                space.recompile(lineage).unwrap(),
-            )
-        })
-        .await;
-        assert_eq!(running.plan_hash, hash);
-        assert_ne!(running.actor, HOST);
-        starts.push(last.unwrap().starts);
+        let (saved, last) = read_copy(&desk, |space| {
+            (running(space), space.recompile(lineage).unwrap())
+        });
+        assert_eq!(saved.plan_hash, hash);
+        assert_ne!(saved.actor, HOST);
+        // No further compile was started for it.
+        assert_eq!(last.unwrap().starts, 1);
     }
-    // No further compile was started for it.
-    assert_eq!(starts[0], starts[1]);
     desk.works(&root, 0).await;
     desk.server.stop().await;
 }
