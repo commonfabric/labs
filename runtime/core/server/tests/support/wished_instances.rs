@@ -1,7 +1,7 @@
 //! Instances that find each other, or themselves, through a lookup (XSPACE-59).
 
 use super::{
-    instance_bindings::{self, instance, open_view, pattern},
+    instance_bindings::{self, instance, pattern},
     part_lookups::{Tab, call, times},
     *,
 };
@@ -14,7 +14,7 @@ const MOST: usize = 17;
 /// What the place of an instance or a part shows that is not drawn.
 const NOT_DRAWN: &str = "This item is not available.";
 
-/// A root that offers the instances added to it as `c0`, `c1`, and so on.
+/// A root that offers a text, and the instances added to it as `c0`, `c1`, and so on.
 fn home() -> String {
     let offers = (0..MOST + 4).map(|n| format!("c{n}:s.cards.at({n})?.card,"));
     r#"
@@ -22,7 +22,7 @@ import {pattern,handler,type PatternState,type InstanceRef,type Default} from "@
 type Card = {title:string;finds:string};
 type State = {cards:Default<{card:InstanceRef<Card>}[],[]>};
 const add = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.cards.push({card});});
-export const Home = pattern((s:PatternState<State>)=>({OFFERS add:add(s)}));
+export const Home = pattern((s:PatternState<State>)=>({OFFERS mark:"marked",add:add(s)}));
 "#
     .replace("OFFERS", &offers.collect::<String>())
 }
@@ -60,13 +60,17 @@ export const Page = pattern((s:PatternState<State>)=>({
     }
 }
 
-const TEXTS: [&str; 6] = [
+const TEXTS: [&str; 10] = [
     "Ada",
     "Grace",
     "unavailable",
     "nothing",
     "no note",
     "note: ",
+    "marked",
+    "no role",
+    "role: owner",
+    "role: reader",
 ];
 
 /// Each text of the page, as often as it is painted.
@@ -98,7 +102,7 @@ impl Cards {
 
     async fn of(cards: &[(u8, &str, &str)], card: impl Fn(&str) -> String) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("creation.json"), r#"{"default":8}"#).unwrap();
+        fs::write(dir.path().join("creation.json"), r#"{"default":12}"#).unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
         let source = home();
@@ -150,8 +154,8 @@ impl Cards {
         cards
     }
 
-    /// Adds a card to the home, which offers it as `c` and `n`.
-    async fn offer(&mut self, app: Space, n: u8) {
+    /// Looks up an instance, so that the owner's events can name it.
+    async fn find(&mut self, app: Space) {
         let address = format!(
             "cf://{}/{}/cfrow1:{}",
             self.server.addr,
@@ -160,6 +164,11 @@ impl Cards {
         );
         let found = lookup_address(&mut self.owner, address).await;
         assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
+    }
+
+    /// Adds a card to the home, which offers it as `c` and `n`.
+    async fn offer(&mut self, app: Space, n: u8) {
+        self.find(app).await;
         let card = if app.0 == self.home.0 {
             Argument::Handle(app.1)
         } else {
@@ -596,7 +605,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     }
 }
 
-/// A page that stores references to cards and shows their titles.
+/// A page that lists cards and shows their titles.
 const SHELF: &str = r#"
 import {pattern,handler,UI,isUnavailable,type PatternState,type InstanceRef,type Default} from "@commonfabric/pattern-language";
 type Card = {title:string;finds:string};
@@ -607,6 +616,22 @@ export const Page = pattern((s:PatternState<State>)=>({
     [UI]: <ol>
         <li>{s.title}</li>
         {s.cards.map(row=><li>{isUnavailable(row.card.title) ? "unavailable" : row.card.title}</li>)}
+    </ol>
+}));
+"#;
+
+/// A page that shows the title of one card and the viewer's role in the card's space.
+const SINGLE: &str = r#"
+import {pattern,handler,UI,isUnavailable,myRole,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Card = {title:string;finds:string};
+type State = {title:string;card?:InstanceRef<Card>};
+const add = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.card=card;});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), title:s.title, finds:"itself",
+    [UI]: <ol>
+        <li>{s.title}</li>
+        <li>{s.card===undefined ? "nothing" : isUnavailable(s.card.title) ? "unavailable" : s.card.title}</li>
+        <li>{s.card===undefined ? "nothing" : isUnavailable(myRole(s.card)) ? "no role" : "role: "+myRole(s.card)}</li>
     </ol>
 }));
 "#;
@@ -623,50 +648,53 @@ export const Page = pattern((s:PatternState<{title:string;card:InstanceRef<Card>
 "#;
 
 impl Cards {
-    /// Makes a page in a space of its own that stores a reference to the last
-    /// card of the home. The second person is a reader of that space.
-    async fn shelf(&mut self) -> (Space, PlanLock) {
-        let (space, app, lock) = self.apart(12, "Ada", SHELF).await;
+    /// Makes a page in space `number`, which the second person may read, and adds
+    /// `card` to it.
+    async fn shared(
+        &mut self,
+        number: u8,
+        name: &str,
+        source: &str,
+        card: Option<Space>,
+    ) -> (Space, PlanLock) {
+        let (space, app, lock) = self.apart(number, name, source).await;
         let reader = SpaceVerb::Grant(person(2), Role::Reader);
-        commit(&mut self.owner, space, 80, reader).await;
-        let (space, instance) = self.cards.last().unwrap().0;
-        let card = vec![("card", Argument::ExternalInstance { space, instance })];
-        call(&mut self.owner, app, "add", 90, card).await;
+        commit(&mut self.owner, space, 80 + number, reader).await;
+        if let Some((space, instance)) = card {
+            let card = vec![("card", Argument::ExternalInstance { space, instance })];
+            call(&mut self.owner, app, "add", 130 + number, card).await;
+        }
         (app, lock)
     }
 
-    /// Opens a page as the second person.
-    async fn visit(
+    /// Opens a page and returns its texts, or the reason of the refusal.
+    async fn look(
         &self,
         (app, lock): &(Space, PlanLock),
+        viewer: u8,
         grant: Option<&[u8]>,
-    ) -> (Tab, Vec<&'static str>) {
+    ) -> String {
         let url = format!("ws://{}/ws", self.server.addr);
-        let (socket, _) = socket::open_with_reader(url, 2, socket::browser(), grant).await;
-        let (tab, page) = Tab::show(socket, "a visit", *app, lock).await;
-        (tab, shown(&page))
+        let (socket, _) = socket::open_with_reader(url, viewer, socket::browser(), grant).await;
+        match Tab::attempt(socket, *app, lock).await {
+            Ok((_, page)) => shown(&page).join(", "),
+            Err(reason) => format!("{reason:?}"),
+        }
     }
 }
 
-/// A session that reads for a person shows the instances that the person sees,
-/// in the person's home and on a page of another space (IDENT-24). A bound on the
-/// grant withholds only what comes from the home.
+/// A session that reads for a person shows the cards of that person's home as the
+/// person sees them (IDENT-24), also where only the person may know of the card.
 #[tokio::test]
 async fn a_reader_for_a_person_sees_the_cards_that_the_person_sees() {
-    let mut cards = Cards::new(&[(1, "Ada", "c1"), (1, "Grace", "")]).await;
-    let shelf = cards.shelf().await;
+    let cards = Cards::new(&[(1, "Ada", "c1"), (1, "Grace", "")]).await;
     let grant = observations::read_grant(1, false);
-    for (n, page) in cards.cards.iter().chain([&shelf]).enumerate() {
-        let (_, own) = Tab::open(&cards.server, "the person's", page.0, &page.1).await;
-        let own = shown(&own);
-        assert!(
-            own.contains(&"Ada") && own.contains(&"Grace"),
-            "{n}: {own:?}"
-        );
-        assert_eq!(cards.visit(page, Some(&grant)).await.1, own, "page {n}");
+    for (n, page) in cards.cards.iter().enumerate() {
+        let own = cards.look(page, 1, None).await;
+        assert!(own.contains("Ada") && own.contains("Grace"), "{n}: {own}");
+        assert_eq!(cards.look(page, 2, Some(&grant)).await, own, "page {n}");
     }
 
-    // The same holds where only the person may know of the card.
     let plain = |card: &str| {
         if card.is_empty() {
             PLAIN.into()
@@ -683,41 +711,100 @@ async fn a_reader_for_a_person_sees_the_cards_that_the_person_sees() {
             known.server = Server::start(known.dir.path(), 99).await;
         }
         for (n, page) in known.cards[1..].iter().enumerate() {
-            let own = Tab::open(&known.server, "the person's", page.0, &page.1).await;
-            let own = shown(&own.1);
-            assert!(own.contains(&"Grace"), "{n}, {protected}: {own:?}");
-            let read = known.visit(page, Some(&grant)).await.1;
+            let own = known.look(page, 1, None).await;
+            assert!(own.contains("Grace"), "{n}, {protected}: {own}");
+            let read = known.look(page, 2, Some(&grant)).await;
             assert_eq!(read, own, "page {n}, {protected}");
         }
     }
-
-    let bounded = observations::read_grant(1, true);
-    let (_, texts) = cards.visit(&shelf, Some(&bounded)).await;
-    assert_eq!(texts, ["Ada", "unavailable"]);
 }
 
-/// Another person does not see a card of the home. A session that reads for its
+/// What a page outside a person's home shows of a card in the home and of one in
+/// another space. The card has its place on every page, and "unavailable" stands there
+/// if the session may not read it or the page may not show it. Reading for a person
+/// gives no role in the card's space (LANG-125).
+#[tokio::test]
+async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
+    let mut cards = Cards::new(&[(1, "Grace", "c9")]).await;
+    let kept = cards.cards[0].0;
+    let other = cards.shared(12, "Grace", &card("c9"), None).await.0;
+    cards.find(other).await;
+    // Because of the lookup, a session that reads the home for its owner may show the
+    // owner's values on this page.
+    let beside = SINGLE
+        .replace("card?:", "mark?:Wish<string,\"home\",\"mark\">;card?:")
+        .replace("type InstanceRef}", "type InstanceRef,type Wish}")
+        .replace(
+            "</ol>",
+            "<li>{isUnavailable(s.mark) ? \"unavailable\" : s.mark ?? \"nothing\"}</li></ol>",
+        );
+    let pages = [
+        ("no card", 13, SHELF.into(), None),
+        ("a card of the home", 14, SHELF.into(), Some(kept)),
+        ("one card of the home", 15, SINGLE.into(), Some(kept)),
+        ("the same beside a lookup", 16, beside, Some(kept)),
+        ("a card of a space", 17, SHELF.into(), Some(other)),
+        ("one card of a space", 18, SINGLE.into(), Some(other)),
+        ("a lookup", 19, card("c0"), None),
+    ];
+    let mut seen = vec![];
+    for (name, number, source, card) in pages {
+        let page = cards.shared(number, "Ada", &source, card).await;
+        let mut texts = vec![
+            cards.look(&page, 1, None).await,
+            cards.look(&page, 2, None).await,
+        ];
+        for spaces in [&[1][..], &[1, number]] {
+            for bounded in [false, true] {
+                let grant = observations::read_grant_for(spaces, bounded);
+                texts.push(cards.look(&page, 2, Some(&grant)).await);
+            }
+        }
+        seen.push(format!("{name}: {}", texts.join(" | ")));
+    }
+    // The owner of the home, another reader of the page, and that reader's sessions
+    // that read for the owner: in the home, there with a bound that names nobody, in
+    // the home and on the page, and there with this bound.
+    //
+    // The home keeps the card of the lookup in its own space, and a page of another
+    // space has no address for it yet (SIDE-224). No rule asks for this.
+    let expected = [
+        "no card: Ada | Ada | Ada | Ada | Ada | Ada",
+        "a card of the home: Ada, Grace | Ada, unavailable | Ada, unavailable \
+         | Ada, unavailable | Ada, Grace | Ada, unavailable",
+        "one card of the home: Ada, Grace, role: owner | Ada, unavailable, no role \
+         | Ada, unavailable, no role | Ada, unavailable, no role \
+         | Ada, Grace, no role | Ada, unavailable, no role",
+        "the same beside a lookup: Ada, Grace, marked, role: owner \
+         | Ada, unavailable, nothing, no role \
+         | Ada, Grace, marked, no role | Ada, unavailable, marked, no role \
+         | Ada, Grace, marked, no role | Ada, unavailable, marked, no role",
+        "a card of a space: Ada, Grace | Ada, Grace | Ada, Grace | Ada, Grace \
+         | Ada, Grace | Ada, Grace",
+        "one card of a space: Ada, Grace, role: owner | Ada, Grace, role: reader \
+         | Ada, Grace, role: reader | Ada, Grace, role: reader \
+         | Ada, Grace, role: reader | Ada, Grace, role: reader",
+        "a lookup: Ada, unavailable, unavailable, no note | Ada, nothing, nothing, no note \
+         | Ada, unavailable, unavailable, no note | Ada, unavailable, unavailable, no note \
+         | Ada, unavailable, unavailable, no note | Ada, unavailable, unavailable, no note",
+    ];
+    assert_eq!(seen, expected);
+}
+
+/// Another person cannot open a card of the home. A session that reads for its
 /// owner does, until the grant is revoked.
 #[tokio::test]
-async fn a_card_of_a_home_is_unavailable_without_a_grant() {
+async fn a_revoked_grant_ends_the_session_that_shows_a_card() {
     let mut cards = Cards::new(&[(1, "Grace", "c9")]).await;
-    let shelf = cards.shelf().await;
-    assert_eq!(cards.visit(&shelf, None).await.1, ["Ada", "unavailable"]);
+    let page = cards.cards[0].clone();
+    assert_eq!(cards.look(&page, 2, None).await, "NotFound");
 
     let grant = observations::read_grant(1, false);
-    let (mut tab, texts) = cards.visit(&shelf, Some(&grant)).await;
-    assert_eq!(texts, ["Ada", "Grace"]);
-    // The next read of the session finds the card prepared.
-    let (app, lock) = &shelf;
-    let view = lock.views.active["entry#Page.[UI]"];
-    let again = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
-    let ClientMessage::Subscribe(mut again) = again else {
-        unreachable!()
-    };
-    again.sub_id += 1;
-    let again = ClientMessage::Subscribe(again).encode().unwrap();
-    let again = open_view(&mut tab.socket, again).await.encode().unwrap();
-    assert_eq!(shown(&tab.paint(&again)), ["Ada", "Grace"]);
+    let url = format!("ws://{}/ws", cards.server.addr);
+    let open = socket::open_with_reader(url, 2, socket::browser(), Some(&grant));
+    let (mut tab, first) = Tab::show(open.await.0, "for its owner", page.0, &page.1).await;
+    let expected = ["Grace", "nothing", "nothing", "no note"];
+    assert_eq!(shown(&first), expected);
 
     let id = commonfabric_core_identity::ReadDelegation::decode(&grant)
         .unwrap()

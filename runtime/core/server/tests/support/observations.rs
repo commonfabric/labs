@@ -1211,6 +1211,10 @@ export const Threads=pattern((s:PatternState<State>)=>({
 
 /// Lets the second person read `space` for the first.
 pub(super) fn read_grant(space: u8, restricted: bool) -> Vec<u8> {
+    read_grant_for(&[space], restricted)
+}
+
+pub(super) fn read_grant_for(spaces: &[u8], restricted: bool) -> Vec<u8> {
     use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor};
     ReadDelegation::issue(
         &key(1),
@@ -1218,7 +1222,7 @@ pub(super) fn read_grant(space: u8, restricted: bool) -> Vec<u8> {
         Some(key(99).did().clone()),
         ReadsFor,
         Scope {
-            spaces: Covered::Only(vec![key(space).did().clone()]),
+            spaces: Covered::Only(spaces.iter().map(|&n| key(n).did().clone()).collect()),
             role: Ceiling::Reader,
             further: false,
             verbs: Covered::Only(vec![]),

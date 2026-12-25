@@ -1671,9 +1671,11 @@ impl Live {
         if let Some(engine) = &mut self.engine {
             for client in engine.clients.values() {
                 if let Some(peer) = client.peer.upgrade() {
-                    if !peer
-                        .read_role(&engine.id, |person| self.core.role(person))
-                        .is_some_and(|r| r.can_read())
+                    // A limit on what the session reads does not end its connection,
+                    // because it can still write.
+                    let reads = |person| self.core.role(person).is_some_and(Role::can_read);
+                    if !reads(peer.session.principal)
+                        && !peer.verified.reader(&engine.id).is_some_and(reads)
                     {
                         peer.update_presence(engine.id, |reads| *reads = Default::default());
                         peer.closed.cancel();

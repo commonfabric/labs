@@ -7866,13 +7866,100 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
             [0..3, 3..6, 6..7, 7..9].map(|who| shown[who].join(" "));
         seen.push(format!("{name}: {owner} | {agent} | {reader} | {profile}"));
     }
-    // The sessions in the order above.
+    // The sessions in the order above. A session that acts or reads for the owner does
+    // not find what the main page exports for the owner, and a page that shows a value
+    // beyond the limit of its session is refused as a whole. Change 8.1 of
+    // docs/plans/runtime-layers gives such a session the lookup and the rest of the page.
     let expected = [
         "main page: secret refused secret | secret refused secret | refused | secret refused",
-        "lookup: secret none secret | secret none secret | none | secret none",
+        "lookup: secret refused refused | refused refused refused | none | none none",
         "near: secret withheld secret | secret withheld secret | withheld | secret withheld",
-        "far: secret withheld secret | secret withheld secret | withheld | withheld withheld",
+        "far: secret refused secret | secret refused secret | withheld | withheld withheld",
     ];
     assert_eq!(seen, expected);
+    server.stop().await;
+}
+
+const PASSED: &str = r#"
+import {handler,pattern,type AdmitsSender,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State = {title:string;renamed:Default<string,"no">};
+const rename = handler<AdmitsSender<{}>,State>((_,s)=>{s.renamed="yes";});
+export const Page = pattern((s:PatternState<State>)=>({title:s.title,renamed:s.renamed,rename:rename(s)}));
+"#;
+
+// IDENT-24, LANG-125. Someone who reads the space for a member sees what a page shows of
+// another instance, also if they may only send or are no member. The grant gives them no
+// role: the page shows their own, and they write only what their role admits. That the
+// list of members (LANG-129) needs a role of their own is how it works today and not a
+// rule. Change 8.1 of docs/plans/runtime-layers can give them the list of the person
+// whom they read for.
+#[tokio::test]
+async fn a_page_shows_another_instance_to_a_reader_for_a_member() {
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, near, PASSED, 1).await;
+    let note = instance(&mut owner, near, &lock, 2, &[("title", text("first"))]).await;
+    let content = r#"<p>{s.card.title}</p><button onClick={s.card.rename}>Rename</button>
+        <p>{isUnavailable(myRole(s.card))?"no role":myRole(s.card)}</p>
+        <p>{isUnavailable(members(s.card).length)?"no list":"the list"}</p>"#;
+    let mut n = 3;
+    let mut pages = vec![];
+    for editing in [false, true] {
+        let state = "card:InstanceRef<{title:string;rename:Verb<{}>}>";
+        let page = owned_page(state, content, editing)
+            .replace("import {", "import {members,myRole,type Verb,");
+        let page = pattern(&mut owner, near, &page, n).await;
+        let bound = [("card", Value::Ref(note.1))];
+        let app = instance(&mut owner, near, &page, n + 1, &bound).await;
+        n += 2;
+        pages.push((editing, app, page));
+    }
+    let url = format!("ws://{}/ws", server.addr);
+    let grant = observations::read_grant(10, false);
+    let changes = [
+        ("reader", None),
+        ("sender", Some(SpaceVerb::Grant(person(2), Role::Sender))),
+        ("no role", Some(SpaceVerb::Revoke(person(2)))),
+    ];
+    let mut wrong = vec![];
+    for (role, change) in changes {
+        if let Some(change) = change {
+            commit(&mut owner, near, n, change).await;
+            n += 1;
+        }
+        let kind = socket::browser();
+        let (mut tab, _) = socket::open_with_reader(url.clone(), 2, kind, Some(&grant)).await;
+        for (editing, app, page) in &pages {
+            let view = page.views.active["entry#Page.[UI]"];
+            let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+            let list = if role == "reader" {
+                "the list"
+            } else {
+                "no list"
+            };
+            for expected in ["first", role, list] {
+                if !matches!(&reply, ServerMessage::First(first)
+                    if contains_value(&first.rows, text(expected)))
+                {
+                    wrong.push(format!(
+                        "{role}, editor {editing}: not {expected} but {reply:?}"
+                    ));
+                }
+            }
+        }
+        for (target, verb, admitted) in [
+            (note, "rename", role != "no role"),
+            (pages[0].1, "copy", false),
+        ] {
+            n += 1;
+            let event = unit_event(&mut owner, target, verb, n).await;
+            let reply = invoke(&mut tab, event).await;
+            let committed = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
+            if committed != admitted {
+                wrong.push(format!("{role}, {verb}: {:?}", reply.outcomes[0].kind));
+            }
+        }
+        n += 1;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }

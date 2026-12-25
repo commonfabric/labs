@@ -786,7 +786,7 @@ impl BrowserBindings {
                 limit: limit.cloned(),
                 ..Default::default()
             },
-            viewer_role: self.roots.read_role(actor),
+            viewer_role: role(actor.principal, &self.roots.roles),
             time: time.max(0) as u64 / 1000,
             position: labels.position(),
             instance,
@@ -1273,7 +1273,7 @@ impl BrowserBindings {
             .check_local(actor, labels, projection.classes.keys().copied())?;
         self.bind_local_roles(
             plan,
-            &policy,
+            self.roots.access(actor),
             &browser(&self.connections, actor),
             projection,
             labels,
@@ -2469,13 +2469,9 @@ impl BrowserBindings {
                         .wish
                         .as_ref()
                         .is_some_and(|w| w.source == WishSource::Space)
-                }) && self
-                    .roots
-                    .local
-                    .get(&peer.actor.principal.0)
-                    .is_some_and(|snapshot| {
-                        changed.iter().any(|(k, _)| k.lineage == snapshot.lineage())
-                    });
+                }) && self.roots.local_root(peer.actor).is_some_and(
+                    |snapshot| changed.iter().any(|(k, _)| k.lineage == snapshot.lineage()),
+                );
                 if request.is_none()
                     && !root_advanced
                     && !matches!(reset, Some(Reset::Retire))
@@ -5088,11 +5084,12 @@ impl Receipts {
             .map(|_| ())
     }
 
-    /// Filters a receipt for a person whose event ran without their session.
+    /// Filters a receipt for a person whose event ran without their session, or for
+    /// a limited session that made the event.
     pub(crate) fn deliver_to(
         &self,
         store: &Store,
-        actor: PrincipalId,
+        (actor, session): (PrincipalId, Option<&crate::lifecycle::chain::Verified>),
         target: &[u8],
         receipt: &mut call::Outcome,
     ) -> HostResult<()> {
@@ -5105,7 +5102,7 @@ impl Receipts {
                 Ok(check_delivery(
                     s,
                     &self.roles,
-                    (actor, None),
+                    (actor, session),
                     instance,
                     target,
                     &self.policies,

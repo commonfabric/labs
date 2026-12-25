@@ -5,6 +5,7 @@ use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
+use super::composition::SpaceAccess;
 use crate::lifecycle::chain::Verified;
 use std::sync::RwLock;
 
@@ -281,7 +282,7 @@ impl WishInputs {
         wish: &WishSpec,
     ) -> ([u8; 32], Option<&'a Arc<Snapshot>>) {
         match wish.source {
-            WishSource::Space => (roots.space, roots.local.get(&actor.principal.0)),
+            WishSource::Space => (roots.space, roots.local_root(actor)),
             WishSource::Home => {
                 let root = self.home(&wish.name);
                 let profile = self.profile.as_ref().map(|(_, profile)| profile);
@@ -999,14 +1000,12 @@ impl Roots {
             .then_some(person)
     }
 
-    /// The role with which a session reads this space: its own, or that of a
-    /// reader for a person who lets it read as the person (IDENT-24).
-    pub(super) fn read_role(&self, actor: ActingSession) -> Option<Role> {
-        let person = self.sessions.get(&actor.id).and_then(|auth| {
-            auth.live(crate::lifecycle::now()).ok()?;
-            self.reader(actor)
-        });
-        role(actor.principal, &self.roles).max(person.map(|_| Role::Reader))
+    /// How a session reads this space, if it may.
+    pub(super) fn access(&self, actor: ActingSession) -> Option<SpaceAccess> {
+        let auth = self.sessions.get(&actor.id);
+        let for_person = auth.is_some_and(|auth| auth.live(crate::lifecycle::now()).is_ok())
+            && self.reader(actor).is_some();
+        SpaceAccess::new(role(actor.principal, &self.roles), for_person)
     }
 
     /// The labels that the session's profile or the person whom it reads for may
@@ -1164,6 +1163,17 @@ impl Roots {
         self.designate(actor, plan, world)
     }
 
+    /// The main page of this space as the session reads it: with its own role, or
+    /// for the person who lets it read as that person (IDENT-24). A limit that the
+    /// readers of the space exceed leaves none (IDENT-17), as it does for a page.
+    pub(super) fn local_root(&self, actor: ActingSession) -> Option<&Arc<Snapshot>> {
+        let auth = self.sessions.get(&actor.id);
+        self.local
+            .get(&actor.principal.0)
+            .filter(|_| auth.is_none_or(|auth| auth.admits_space(&self.roles)))
+            .or_else(|| self.local.get(&self.reader(actor)?.0))
+    }
+
     /// Attaches the roots that a part reads. Parameters that the page has bound
     /// stay as they are.
     fn designate(
@@ -1173,7 +1183,8 @@ impl Roots {
         world: &mut World,
     ) -> WishInputs {
         world.wishes.reset(self.space);
-        if let Some(root) = self.local.get(&actor.principal.0) {
+        let local = self.local_root(actor).cloned();
+        if let Some(root) = &local {
             world.wishes.designate(self.space, root.clone());
         } else {
             world.wishes.no_root(self.space);
@@ -1185,7 +1196,7 @@ impl Roots {
             &[],
             world,
         );
-        inputs.local = self.local.get(&actor.principal.0).cloned();
+        inputs.local = local;
         inputs
     }
 

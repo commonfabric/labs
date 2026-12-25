@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     exec_core::composition::{
-        Declaration, Exported, Frame, MemberSelection, Unreadable, transfer_export,
+        Declaration, Exported, Frame, MemberSelection, SpaceAccess, Unreadable, transfer_export,
     },
     http::PlanAssets,
 };
@@ -838,13 +838,14 @@ impl Live {
                 if !peer.active() || peer.verified.live(now()).is_err() {
                     return None;
                 }
-                let role = peer.read_role(&address.space, |person| head.roles.role(person))?;
-                if !role.can_read() {
+                let shared = peer.shares(&source.audience, host.session.clearance());
+                let Some(access) = peer.access_by(&address.space, &head.roles, shared) else {
+                    head.roles.role(peer.session.principal)?;
                     host.world
                         .project_sender(handle, &did(&peer.session.principal.0), labels)
                         .ok()?;
                     return None;
-                }
+                };
                 let audience = labels.intern(source.audience.clone()).ok()?;
                 *known = audience.clone();
 
@@ -853,7 +854,7 @@ impl Live {
                     handle,
                     interface,
                     audience: audience.clone(),
-                    role,
+                    access,
                 };
                 if let Some(exports) = &source.exports {
                     exports.record_sources(worker, address.space)?;
@@ -1026,7 +1027,7 @@ impl Live {
             handle,
             (
                 viewer.as_str().into(),
-                commonfabric_core_store::schema::Role::Reader,
+                Some(commonfabric_core_store::schema::Role::Reader),
                 audience,
             ),
         );
@@ -1195,7 +1196,7 @@ impl Live {
                     selected: Some(fields),
                     handle: site.handle,
                     interface: site.interface,
-                    role: site.role,
+                    access: site.access,
                     audience: site.audience.clone(),
                 },
                 &program.declaration(),
@@ -1237,16 +1238,16 @@ impl Live {
         trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, known) = edge;
-        let role = peer.read_access(self)?;
-        if !role.can_read() {
+        let readers = super::super::views::members_label(self);
+        let Some(access) = peer.access_for(self, &readers, session.clearance()) else {
+            peer.access(self)?;
             if peer.verified.live(now()).is_ok() {
                 world
                     .project_sender(handle, &did(&peer.session.principal.0), labels)
                     .ok()?;
             }
             return None;
-        }
-        let readers = super::super::views::members_label(self);
+        };
         if readers.confidentiality.iter().any(Vec::is_empty) {
             return None;
         }
@@ -1282,7 +1283,7 @@ impl Live {
             handle,
             interface,
             audience: audience.clone(),
-            role,
+            access,
         };
         let mut expiry = nested.provider_expiry;
         if target.plan.interface.delegate.is_some() {
@@ -1345,19 +1346,23 @@ impl Live {
             Some((live, address)) => (live, address.instance, Some(address)),
             None => (self, handle, None),
         };
-        let role = peer.read_access(live)?;
-        if !role.can_read() {
+        let readers = external.map(|_| super::super::views::members_label(live));
+        let access = match &readers {
+            Some(readers) => peer.access_for(live, readers, host.session.clearance()),
+            None => peer.space_access(live),
+        };
+        let Some(access) = access else {
+            peer.access(live)?;
             if external.is_some() && peer.verified.live(now()).is_ok() {
                 host.world
                     .project_sender(handle, &did(&peer.session.principal.0), labels)
                     .ok()?;
             }
             return None;
-        }
+        };
         // SPACE-10 is implicit only inside the source. Guard availability
         // before checking the instance, including absent optional exports.
-        let mut audience = if external.is_some() {
-            let readers = super::super::views::members_label(live);
+        let mut audience = if let Some(readers) = readers {
             if readers.confidentiality.iter().any(Vec::is_empty) {
                 return None;
             }
@@ -1476,7 +1481,7 @@ impl Live {
             handle,
             interface,
             audience: audience.clone(),
-            role,
+            access,
         };
         if spread && external.is_none() {
             let result = live.project_inherited(
@@ -2278,7 +2283,7 @@ impl Live {
                     id,
                     (
                         current.session.principal.as_str().into(),
-                        current.policy.viewer_role?,
+                        current.policy.viewer_role,
                         existence.clone(),
                     ),
                 );
@@ -2466,7 +2471,7 @@ impl Live {
                                     handle: id,
                                     interface,
                                     audience: existence.clone(),
-                                    role: peer.read_access(self)?,
+                                    access: peer.space_access(self)?,
                                 },
                                 &declaration,
                                 || selected.query_plan(None),
@@ -2495,7 +2500,7 @@ impl Live {
                         );
                     }
                     if current.historical.is_some() && installed.plan.reads_membership() {
-                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role?;
+                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role;
                     }
                     continue;
                 }
@@ -2512,7 +2517,7 @@ impl Live {
                         handle: id,
                         interface,
                         audience: existence.clone(),
-                        role: peer.read_access(self)?,
+                        access: peer.space_access(self)?,
                     };
                     frame
                         .project_reference(
@@ -2530,7 +2535,7 @@ impl Live {
                     // project_reference installs the role it checked for access.
                     // Only the audit projection needs the earlier display role.
                     if current.historical.is_some() && installed.plan.reads_membership() {
-                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role?;
+                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role;
                     }
                     continue;
                 }
@@ -2545,7 +2550,10 @@ impl Live {
                                     handle: id,
                                     interface,
                                     audience: existence.clone(),
-                                    role: current.policy.viewer_role?,
+                                    access: SpaceAccess::new(
+                                        current.policy.viewer_role,
+                                        peer.reader(self).is_some(),
+                                    )?,
                                 },
                                 &provider,
                                 &frame,

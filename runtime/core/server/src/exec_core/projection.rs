@@ -499,7 +499,7 @@ impl Read<'_> {
         let limit = self.policy.access.limit.as_ref();
         self.host.bind_local_roles(
             plan,
-            self.policy,
+            self.roots.access(self.actor),
             self.session,
             projection,
             self.labels,

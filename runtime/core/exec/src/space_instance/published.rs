@@ -85,6 +85,11 @@ impl PublishedRoles {
         self.lookup(id).0
     }
 
+    /// Whether every principal may read the space.
+    pub fn everyone_reads(&self) -> bool {
+        self.everyone.is_some_and(Role::can_read)
+    }
+
     /// Returns the decision and the number of radix nodes visited.
     pub fn lookup(&self, id: PrincipalId) -> (Option<Role>, usize) {
         let mut visited = 0;

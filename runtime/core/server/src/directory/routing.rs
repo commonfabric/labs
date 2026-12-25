@@ -17,7 +17,9 @@ use commonfabric_core_abi::{
     resolve::ResolvedMessage,
     space::{CreateResult, Created, reviewed_verb},
 };
-use commonfabric_core_exec::space_instance::{BranchView, Role, SPACE_VERBS, Session, SpaceVerbId};
+use commonfabric_core_exec::space_instance::{
+    BranchView, PublishedRoles, Role, SPACE_VERBS, Session, SpaceVerbId,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -30,7 +32,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    exec_core::Retry,
+    exec_core::{Retry, composition::SpaceAccess},
     http::socket::Request,
     interconnect::WritePermit,
     protocol::{
@@ -364,17 +366,61 @@ impl Peer {
             .max(self.reader(live).map(|_| Role::Reader))
     }
 
-    /// The same, where `role` knows the roles in `space` and the space is not
-    /// open. The caller has checked that the session is active, and that its bounds
-    /// admit what the space governs.
-    pub(super) fn read_role(
+    /// How the session reads the space, if it may.
+    pub(super) fn space_access(&self, live: &Live) -> Option<SpaceAccess> {
+        SpaceAccess::new(self.direct_read(live), self.reader(live).is_some())
+    }
+
+    /// The same, for the roles at a published position of `space`. `shared` tells whether the page may show what the person reads there,
+    /// as in [`Self::shares`]. The caller has checked that the session is active.
+    pub(super) fn access_by(
         &self,
         space: &SpaceId,
-        role: impl Fn(PrincipalId) -> Option<Role>,
-    ) -> Option<Role> {
-        let own = role(self.session.principal).map(|role| role.min(self.verified.cap()));
-        let person = self.verified.reader(space).and_then(&role);
-        own.max(person.filter(|role| role.can_read()).map(|_| Role::Reader))
+        roles: &PublishedRoles,
+        shared: bool,
+    ) -> Option<SpaceAccess> {
+        let own = roles
+            .role(self.session.principal)
+            .map(|role| role.min(self.verified.cap()))
+            .filter(|_| self.verified.admits_published(roles));
+        let person = self.verified.reader(space).filter(|_| shared);
+        let for_person = person
+            .and_then(|person| roles.role(person))
+            .is_some_and(Role::can_read)
+            && self.verified.admits_read_published(roles);
+        SpaceAccess::new(own, for_person)
+    }
+
+    /// How a page with this clearance reads another space, whose readers have the
+    /// label `audience`.
+    pub(super) fn access_for(
+        &self,
+        live: &Live,
+        audience: &commonfabric_core_kernel::Label,
+        page: &commonfabric_core_kernel::Clearance,
+    ) -> Option<SpaceAccess> {
+        if self.shares(audience, page) {
+            self.space_access(live)
+        } else {
+            SpaceAccess::new(self.direct_read(live), false)
+        }
+    }
+
+    /// Whether a page with this clearance shows what the readers of another space
+    /// share, whose label is `audience`. A session that reads the space for a person
+    /// (IDENT-24) needs a page that may show the person's values, and a grant whose
+    /// bound holds them. For any other page it reads the space as its own profile.
+    pub(super) fn shares(
+        &self,
+        audience: &commonfabric_core_kernel::Label,
+        page: &commonfabric_core_kernel::Clearance,
+    ) -> bool {
+        use commonfabric_core_kernel::{Atom, FactoredLabel};
+        let own = Atom::User(crate::auth::did(&self.session.principal.0));
+        let clauses = &audience.confidentiality;
+        clauses.iter().all(|readers| readers.contains(&own))
+            || self.verified.admits_read_label(audience)
+                && FactoredLabel::try_from(audience.clone()).is_ok_and(|label| page.allows(&label))
     }
 
     pub(super) fn authenticated(&self) -> bool {

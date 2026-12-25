@@ -1292,7 +1292,17 @@ async fn a_view_tells_a_value_that_can_still_arrive_from_a_refused_one() -> Host
         ..profile("Ada", 1)
     };
     let page = crate::http::web_view(host.plan.verified().executable()).unwrap();
+    // The page may not show what only the readers of this space may read.
+    let others = Label {
+        confidentiality: vec![vec![Atom::User(did(&[9; 32]))]],
+        ..Default::default()
+    };
+    let withheld = ExportImage {
+        audience: others,
+        ..profile("Ada", 1)
+    };
     for (answer, expected) in [
+        (ready(withheld), "unavailable"),
         (RemoteLookup::Pending, "syncing"),
         (RemoteLookup::Unavailable, "syncing"),
         (ready(waiting), "syncing"),
