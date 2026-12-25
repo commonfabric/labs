@@ -204,7 +204,7 @@ export const FabriChat = pattern(
     }
     const direct = s.direct === "direct";
     const role = myRole();
-    const title = s.title;
+    const title = s.title === "" ? s.firstTitle : s.title;
     const owner = role === "owner";
     const discard = drop(s);
     const visible = main.slice(-s.count);
@@ -234,7 +234,7 @@ export const FabriChat = pattern(
     const participants = s.members.filter((p) => p.room === current);
     const join = joinAsViewer(s);
     return {
-      title: s.title,
+      title,
       role,
       profileName: name,
       participants: participants.map((p) => ({
