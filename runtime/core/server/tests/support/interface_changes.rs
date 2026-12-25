@@ -19,8 +19,8 @@ export const Page = pattern((s:PatternState<{name:string}>)=>({title:s.name,note
 /// Makes cards that give the same, and stores them and the cards of others. Shows
 /// each card with its title, and the title of the instance that is bound to it.
 const PAGE: &str = r#"
-import {handler,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
-interface Shown {title:string}
+import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
+interface Shown {title:string;[UI]:JSX.Element}
 type State = {peer?:InstanceRef<Shown>;cards:Default<{card?:InstanceRef<Shown>}[],[]>};
 const Card = pattern((s:PatternState<{name:string}>)=>({title:s.name,note:"note of "+s.name,[UI]:<b>{s.name}</b>}));
 const add = handler<{name:string},State>(({name},s)=>{
@@ -32,22 +32,24 @@ export const Page = pattern((s:PatternState<State>)=>({
     add:add(s), keep:keep(s),
     peer:s.peer===undefined ? "none" : s.peer.title,
     cards:s.cards.map(c=>({text:c.card?.title ?? "none"})),
-    [UI]:<ul>{s.cards.map(c=><li>{c.card}<i>{c.card?.title}</i></li>)}</ul>
+    [UI]:<ul>{s.cards.map(c=><li>{c.card ? <b>{c.card}</b> : null}<i>{c.card?.title}</i></li>)}</ul>
 }));
 "#;
 
+/// Asks for these fields, and reads the note in place of the title.
 fn asking(shown: &str) -> String {
-    PAGE.replace("{title:string}", shown)
+    PAGE.replace("title:string;[UI]", &format!("{shown}[UI]"))
         .replace("s.peer.title", "s.peer.note")
         .replace("c.card?.title", "c.card?.note")
 }
 
-/// Asks for the note of each card too.
+/// Asks for the note of each card too, and shows it in place of the title.
 fn with_notes() -> String {
-    let text = "text:c.card?.title ?? \"none\"";
-    PAGE.replace("{title:string}", "{title:string;note:string}")
-        .replace(text, &format!("{text},note:c.card?.note ?? \"none\""))
-        .replace("<i>{c.card?.title}</i>", "<i>{c.card?.note}</i>")
+    let cards = "cards:s.cards.map(c=>({text:c.card?.title ?? \"none\"})),";
+    let notes = "notes:s.cards.map(c=>({text:c.card?.note ?? \"none\"})),";
+    PAGE.replace("title:string;[UI]", "title:string;note:string;[UI]")
+        .replace(cards, &format!("{cards}{notes}"))
+        .replace("{c.card?.title}", "{c.card?.note ?? \"none\"}")
 }
 
 struct Room {
@@ -142,6 +144,12 @@ impl Room {
         let rows = rows(&mut self.owner, self.app, view, None).await;
         texts.map(|text| times(&rows, text))
     }
+
+    /// Counts texts in what the page paints first.
+    async fn page<const N: usize>(&self, texts: [&str; N]) -> [usize; N] {
+        let (_, page) = Tab::open(&self.server, "the page", self.app, &self.lock).await;
+        texts.map(|text| times(&page, text))
+    }
 }
 
 #[tokio::test]
@@ -151,7 +159,7 @@ async fn a_source_can_ask_another_interface_of_its_instances() {
     assert_eq!(room.read("peer", ["Ada"]).await, [1]);
     assert_eq!(room.read("cards", ["one"]).await, [1]);
     // Asks for more, and then for something else than at first.
-    for shown in ["{title:string;note:string}", "{note:string}"] {
+    for shown in ["title:string;note:string;", "note:string;"] {
         assert!(room.save(&asking(shown)).await);
         assert_eq!(room.read("peer", ["note of Ada"]).await, [1]);
         assert_eq!(room.read("cards", ["note of one"]).await, [1]);
@@ -181,26 +189,29 @@ async fn a_stored_instance_can_give_less_than_its_page_asks() {
     ] {
         room.call("keep", "card", card).await;
     }
-    let texts = ["Ann", "Bob", "Cem", "note of Ann", "note"];
-    assert_eq!(room.read("cards", texts).await, [1, 1, 1, 0, 0]);
-    let (_, page) = Tab::open(&room.server, "the titles", room.app, &room.lock).await;
-    // The page draws no instance of another space.
-    assert_eq!(texts.map(|text| times(&page, text)), [2, 2, 1, 0, 0]);
+    let titles = ["Ann", "Bob", "Cem"];
+    assert_eq!(room.read("cards", titles).await, [1, 1, 1]);
+    // The view of a card has its title too.
+    assert_eq!(room.page(["Ann", "Bob"]).await, [2, 2]);
     assert!(room.save(&with_notes()).await);
-    assert_eq!(room.read("cards", texts).await, [2, 1, 1, 1, 1]);
-    let (_, page) = Tab::open(&room.server, "the notes", room.app, &room.lock).await;
-    assert_eq!(texts.map(|text| times(&page, text)), [2, 1, 0, 1, 1]);
+    assert_eq!(room.read("cards", titles).await, [1, 1, 1]);
+    let shown = ["Ann", "note of Ann", "Bob", "note of", "none"];
+    assert_eq!(room.page(shown).await, [2, 1, 1, 1, 0]);
+    // A read of the list by itself has no place for a note that is missing.
+    let notes = room.lock.views.active["entry#Page.notes"];
+    assert_hidden(&mut room.owner, room.app, notes).await;
     room.add("Dan").await;
-    assert_eq!(room.read("cards", ["Dan", "note of Dan"]).await, [2, 1]);
+    assert_eq!(room.read("cards", ["Bob", "Dan"]).await, [1, 1]);
+    assert_eq!(room.page(["Bob", "note of Dan"]).await, [1, 1]);
     assert!(room.save(PAGE).await);
-    assert_eq!(room.read("cards", texts).await, [1, 1, 1, 0, 0]);
+    assert_eq!(room.page(["Ann", "Bob", "note"]).await, [2, 2, 0]);
 }
 
 #[tokio::test]
 async fn a_source_cannot_ask_more_than_a_bound_instance_gives() {
     let less = PEER.replace("note:\"note of \"+s.name,", "");
     let mut room = Room::new(&less).await;
-    assert!(!room.save(&asking("{title:string;note:string}")).await);
+    assert!(!room.save(&asking("title:string;note:string;")).await);
     assert_eq!(room.read("peer", ["Ada"]).await, [1]);
 }
 
@@ -214,7 +225,7 @@ async fn an_optional_field_of_another_type_is_not_absent() {
         let peer = room.peer(room.space, &source, name).await;
         room.call("keep", "card", Argument::Handle(peer.1)).await;
     }
-    let source = with_notes().replace("note:string}", "note?:string}");
+    let source = with_notes().replace("note:string;", "note?:string;");
     assert!(room.save(&source).await);
-    assert_eq!(room.read("cards", ["Bob", "Eve", "none"]).await, [1, 1, 1]);
+    assert_eq!(room.page(["Bob", "Eve", "none"]).await, [1, 1, 1]);
 }
