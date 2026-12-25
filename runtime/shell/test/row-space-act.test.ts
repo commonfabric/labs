@@ -265,7 +265,7 @@ function interruptedLeave() {
       home.leave(did, instance, membership, attempt),
 
     /** Opens a page and returns the text of its notices. */
-    async open() {
+    async open(showActs = true) {
       messages = createElement();
       const { shown } = await resumeInterrupted(
         messages as unknown as HTMLElement,
@@ -282,7 +282,7 @@ function interruptedLeave() {
               instance,
             ),
           ),
-        true,
+        showActs,
       );
       await shown;
       return messages.children.map((notice) => notice.textContent);
@@ -366,6 +366,15 @@ describe("resumeInterrupted()", () => {
       runs: [],
       acts: [],
     });
+  });
+
+  it("finishes the run of Home in a page that shows no actions", async () => {
+    using page = interruptedLeave();
+    const { state } = page;
+    await page.begin();
+    expect(await page.open(false)).toEqual([]);
+    expect(state.log).toEqual(["left"]);
+    expect(state).toMatchObject({ spaces: [], runs: [] });
   });
 
   it("tells the control in the space before the person leaves", async () => {

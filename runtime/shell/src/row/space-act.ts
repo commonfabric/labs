@@ -1140,8 +1140,9 @@ export async function resumeInterrupted(
     }
     const key = leaveKey(change);
     if (known.has(key)) continue;
-    known.add(key);
+    // A page without notices resumes Home's own run below.
     if (!showActs) continue;
+    known.add(key);
     const answered = Promise.withResolvers<void>();
     shown.push(
       showLeave(parent, connect, home, change, answered.resolve).catch(
