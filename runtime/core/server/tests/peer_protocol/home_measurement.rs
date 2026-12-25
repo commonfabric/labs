@@ -179,8 +179,9 @@ impl Real {
                 instance: made.row(),
             };
             let root = Argument::Text(made.instance.to_string().as_str().into());
-            let fields = vec![("root", root), ("target", target)];
-            session.call("addProfile", fields, 230 + n as u8).await;
+            let fields = [("root", root), ("target", target)].into();
+            real.event(&mut session, "addProfile", fields, 5000 + n)
+                .await;
             session.committed().await;
         }
         drop(owner);
@@ -220,7 +221,7 @@ impl Real {
                 action: Action::Event(Box::new(Event {
                     target: interaction::Target {
                         instance: self.pair.home.row(),
-                        handler: *handler,
+                        handler: definition.exported_verb.map_or(*handler, |id| id.0),
                         owning_row: None,
                     },
                     plan_hash: hash.0,
