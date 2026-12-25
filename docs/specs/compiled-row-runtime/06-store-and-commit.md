@@ -726,15 +726,17 @@ A _position_ is a point in a space's order of commits.
   fails the copy or the commit. Writing in portions makes nothing durable and
   replaces no sync. It needs `sync_file_range()`. On systems other than Linux
   the disk gets a large write all at once.
-- **STORE-93.** After an error in a copy of the log into the database file, the
-  next copy and every read transaction that starts use the whole log again, as
-  after a recovery. The store refuses every later write with an error, so the
-  server closes the space and opens it again
-  ([SERVER-64](11-server-host.md)), without the pages and rows that it kept in
-  memory. The system reports a page that the disk did not take only once, and
-  possibly to a later copy than the one that wrote the page. Until a copy hears
-  of the loss, a read can find the page's old content. A commit that starts
-  before then and changes the page keeps that content.
+- **STORE-93.** The system reports a page that the disk did not take only once,
+  and possibly to a later copy of the log than the one that wrote the page. After
+  such an error the next copy starts at the beginning of the log again, and reads
+  take every page that the log has from the log. An open connection can still
+  have the page's old content in memory, so the store refuses its first write or
+  copy after the error reached it, and all later ones. The server then closes the
+  space and opens it again ([SERVER-64](11-server-host.md)), without the pages
+  and rows that it had in memory. Until then a read can find the old content, and
+  a commit that started before the store knew of the error can keep it. Other
+  errors of a copy, such as a full disk, lose nothing and refuse nothing: the log
+  keeps its pages, and commits go on until it is full (STORE-52).
 - **STORE-94.** A transaction starts while the log has less than 24,576 pages.
   Only one that finds more waits in its turn for the copy. A large event, of
   more than 32 KiB, such as a batch of an import, starts only while the log has
@@ -1160,7 +1162,9 @@ after the database is closed and reopened.
   sync and, on Linux, once by a portion that the disk refuses. The store then
   refuses a commit and a copy. While a connection keeps the index of the log
   open, the store closes and opens again. A read finds every row, and a commit
-  succeeds. After one more copy the database file alone holds all rows.
+  succeeds. After one more copy the database file alone holds all rows. A copy in
+  the background that ends with an error of the disk refuses the next write, and
+  one that finds the disk full does not.
 - **T-STORE-34. A copy of the log beside saves.** While the log is full and its
   copy is held, a small transaction commits. One session sends a large event and
   a small one, and another session sends a small one. The other session's event

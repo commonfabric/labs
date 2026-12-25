@@ -12,7 +12,7 @@ use std::{
     thread,
 };
 
-use rusqlite::OpenFlags;
+use rusqlite::{ErrorCode, OpenFlags};
 
 use super::{
     Error, Result,
@@ -90,9 +90,7 @@ fn pool() -> Result<Sender<Job>> {
                     );
                     let result = checkpoint(&job.connection.db, "PRAGMA wal_checkpoint(PASSIVE)");
                     let copied = matches!(result, Ok(left) if left < CHECKPOINT_PAGES as i32);
-                    job.connection.error = result
-                        .err()
-                        .filter(|error| !matches!(error, Error::CheckpointBusy));
+                    job.connection.error = result.err();
                     let waiting = job.waiting.lock().expect("checkpoint waiters").take();
                     let _ = job.reply.send(job.connection);
                     for ended in waiting.into_iter().flatten() {
@@ -135,25 +133,25 @@ impl Checkpointer {
         })
     }
 
-    /// Fails once a checkpoint has failed, and from then on (STORE-93). The
-    /// store's connections can then keep outdated pages in memory, and a write
-    /// would save them.
+    /// Fails once the disk has failed a checkpoint, and from then on (STORE-93).
+    /// The store's connections can then keep outdated pages in memory, and a
+    /// write would save them.
     pub(super) fn check(&self) -> Result<()> {
         if self.failed.get() {
             return Err(Error::CheckpointClosed);
         }
         let mut state = self.state.borrow_mut();
         if let State::Running(receiver, _) = &*state {
-            match receiver.try_recv() {
-                Ok(connection) => *state = State::Ready(connection),
-                Err(TryRecvError::Empty) => return Ok(()),
-                Err(TryRecvError::Disconnected) => return Err(Error::CheckpointClosed),
-            }
+            // The next barrier reports a pool that has ended.
+            let Ok(connection) = receiver.try_recv() else {
+                return Ok(());
+            };
+            *state = State::Ready(connection);
         }
         let State::Ready(connection) = &mut *state else {
             unreachable!()
         };
-        let Some(error) = connection.error.take() else {
+        let Some(error) = connection.error.take_if(|error| is_disk_failure(error)) else {
             return Ok(());
         };
         self.failed.set(true);
@@ -169,7 +167,9 @@ impl Checkpointer {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
             }
         }
-        if matches!(&*state, State::Ready(connection) if connection.error.is_some()) {
+        if matches!(&*state, State::Ready(connection)
+            if connection.error.as_ref().is_some_and(is_disk_failure))
+        {
             return;
         }
         let (reply, receiver) = mpsc::sync_channel(1);
@@ -248,10 +248,13 @@ impl Checkpointer {
             return Err(Error::CheckpointClosed);
         }
         let result = self.with_connection(|connection| match connection.error.take() {
-            Some(error) => Err(error),
-            None => checkpoint(&connection.db, sql).map(drop),
+            Some(error) if is_disk_failure(&error) => Err(error),
+            earlier => match (checkpoint(&connection.db, sql), earlier) {
+                (Err(Error::CheckpointBusy), Some(error)) => Err(error),
+                (result, _) => result.map(drop),
+            },
         });
-        if !matches!(result, Ok(()) | Err(Error::CheckpointBusy)) {
+        if result.as_ref().is_err_and(is_disk_failure) {
             self.failed.set(true);
         }
         result
@@ -264,6 +267,12 @@ impl Drop for Checkpointer {
             let _ = receiver.recv();
         }
     }
+}
+
+/// Whether the disk may have lost a page. A full disk refuses one and loses none.
+fn is_disk_failure(error: &Error) -> bool {
+    matches!(error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+        if error.code == ErrorCode::SystemIoFailure)
 }
 
 /// Returns the number of frames that are left to copy.
@@ -281,5 +290,37 @@ fn checkpoint(db: &Database, sql: &str) -> Result<i32> {
         &[(0, frames, copied)] => Ok(frames - copied),
         [(1, ..)] => Err(Error::CheckpointBusy),
         _ => Err(Error::Format("Unexpected WAL checkpoint result")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binding::Store;
+    use rusqlite::ffi;
+
+    #[test]
+    fn t_store_33_only_a_failure_of_the_disk_in_a_background_copy_refuses_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("space")).unwrap();
+        let checkpointer = store.checkpointer().unwrap();
+        let ended_with = |code| {
+            let error = rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+            let connection = checkpointer.with_connection(|connection| {
+                connection.error = Some(Error::Sqlite(error));
+                Ok(())
+            });
+            connection.unwrap();
+        };
+        ended_with(ffi::SQLITE_FULL);
+        checkpointer.check().unwrap();
+        checkpointer.backfill().unwrap();
+        ended_with(ffi::SQLITE_IOERR_FSYNC);
+        assert!(matches!(checkpointer.check(), Err(Error::Sqlite(_))));
+        for _ in 0..2 {
+            let refused = checkpointer.check();
+            assert!(matches!(refused, Err(Error::CheckpointClosed)));
+            assert!(checkpointer.backfill().is_err());
+        }
     }
 }
