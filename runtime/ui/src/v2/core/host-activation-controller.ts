@@ -1,4 +1,3 @@
-import { getLogger } from "@commonfabric/logger";
 import { forwardActivation } from "@commonfabric/ui-handles";
 import type { ReactiveController, ReactiveControllerHost } from "lit";
 
@@ -42,15 +41,12 @@ export interface HostActivationOptions {
  * `tabIndex` of 0 (or -1 while disabled). An activation key forwards a click
  * with its original keyboard event so a page's click handler sees
  * keyboard activation too. A click while disabled is stopped in the
- * capture phase, before any handler on the host, a page's included, runs,
- * and counted under the host's tag name in the logger counts. A host out
- * of the document answers no click or key.
+ * capture phase, before any handler on the host, a page's included, runs.
+ * A host out of the document answers no click or key.
  */
 export class HostActivationController implements ReactiveController {
   readonly #host: ReactiveControllerHost & HTMLElement;
   readonly #options: HostActivationOptions;
-  // Made up front, so a page can turn it on before the first drop.
-  readonly #logger;
 
   constructor(
     host: ReactiveControllerHost & HTMLElement,
@@ -58,10 +54,6 @@ export class HostActivationController implements ReactiveController {
   ) {
     this.#host = host;
     this.#options = options;
-    this.#logger = getLogger(host.localName, {
-      enabled: false,
-      level: "debug",
-    });
     host.addController(this);
     // Listeners on the host itself live as long as it does, and added here
     // they run before any listener a page adds.
@@ -91,11 +83,6 @@ export class HostActivationController implements ReactiveController {
 
   #dropWhileDisabled = (event: MouseEvent): void => {
     if (!this.#options.isDisabled()) return;
-    this.#logger.debug("dropped", () => [
-      `${this.#host.localName} dropped a click while disabled (${
-        JSON.stringify(this.#host.textContent?.trim() ?? "")
-      })`,
-    ]);
     event.preventDefault();
     event.stopImmediatePropagation();
   };
