@@ -9,7 +9,6 @@ import { didFromDigest } from "@commonfabric/lib-shell/row";
 
 import {
   type Bytes,
-  decodeClientMessage,
   decodeServerMessage,
   decodeTextEdit,
   encodeMessage,
@@ -25,6 +24,8 @@ import {
 } from "../../client/integration/browser.ts";
 import { createSpace } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
+import { routeFrame } from "../../client/src/protocol/codec.ts";
+import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
 import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/mod.ts";
@@ -270,16 +271,15 @@ async function exerciseInstance(
 
 /** Returns the edit of a shared text in a message of the page, if it has one. */
 function editIn(bytes: Bytes) {
-  let message: ReturnType<typeof decodeClientMessage>;
-  try {
-    message = decodeClientMessage(bytes);
-  } catch {
-    // The messages of the session itself have another format.
-    return;
-  }
-  if (message.kind !== "event" || message.handler !== textHandler) return;
-  return decodeTextEdit(message.arguments);
+  // The page signs its events, which no other kind of message has.
+  if (bytes[5] !== 41) return;
+  const event = decodeSigned(bytes);
+  if (event.kind !== "event" || event.target.handler !== textHandler) return;
+  return { ...decodeTextEdit(event.arguments), session: event.sessionSlot };
 }
+
+/** The kinds of the server's messages that start with their number. */
+const numbered = [4, 5, 6, 7, 10, 11, 21, 23, 25, 27, 29, 34, 36];
 
 describe("directory instances", { ignore: unavailable }, () => {
   for (const standalone of [true, false]) {
@@ -518,16 +518,27 @@ describe("directory instances", { ignore: unavailable }, () => {
         let refuse: (() => void) | undefined;
         await page.routeWebSocket(/\/ws$/, (socket) => {
           const server = socket.connectToServer();
+          /** The number of the last message in each session. */
+          const last = new Map<number, bigint>();
+          server.onMessage((message) => {
+            socket.send(message);
+            if (typeof message === "string") return;
+            const bytes = new Uint8Array(message);
+            if (!numbered.includes(bytes[5]!)) return;
+            const seq = new DataView(bytes.buffer).getBigUint64(10, true);
+            last.set(routeFrame(bytes).session, seq);
+          });
           socket.onMessage((message) => {
             const edit = typeof message !== "string" &&
               editIn(new Uint8Array(message));
             if (!edit) return server.send(message);
             // The edit gets lost, and then the person may not see the text.
-            const { subId, view, hole, at } = edit;
+            const { subId, view, hole, at, session } = edit;
             refuse = () =>
               socket.send(Buffer.from(encodeMessage({
                 kind: "editorClosed",
-                seq: 1n,
+                ...(session && { session }),
+                seq: last.get(session)! + 1n,
                 subId,
                 view,
                 hole,
