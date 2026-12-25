@@ -642,6 +642,8 @@ async fn a_non_local_linked_space_in_a_gated_directory_is_busy_not_absent() -> H
             "expected GateRefusal from load_home for {location:?} Home, got: {err}"
         );
         assert!(directory.shared.homes.get(remote).is_none());
+        let waits = location != SpaceLocation::Elsewhere;
+        assert_eq!(directory.shared.home_wait(remote).is_some(), waits);
     }
 
     let sealed_home = SigningKey::from_seed(&[21; 32]).did().digest();
@@ -653,6 +655,17 @@ async fn a_non_local_linked_space_in_a_gated_directory_is_busy_not_absent() -> H
         err.is::<GateRefusal>(),
         "expected GateRefusal for sealed Home: {err}"
     );
+    assert!(directory.shared.home_wait(sealed_home).is_some());
+
+    // 4. A rule waits for a Home that is mounted here, also while the gate does
+    // not know it. After an unmount it goes on without the Home.
+    let mounted = SigningKey::from_seed(&[22; 32]).did().digest();
+    let files = tempfile::tempdir()?;
+    assert_eq!(directory.shared.home_wait(mounted), None);
+    directory.shared.mount(mounted, files.path()).await?;
+    assert!(directory.shared.home_wait(mounted).is_some());
+    directory.shared.unmount(mounted).await?;
+    assert_eq!(directory.shared.home_wait(mounted), None);
     Ok(())
 }
 
@@ -739,7 +752,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             let turn = reads.target(&directory, target.space)?;
             let result = (|| {
                 let live = turn.slot.live.as_ref()?;
-                let role = peer.access(live).filter(|r| r.can_read())?;
+                let role = peer.direct_read(live).filter(|r| r.can_read())?;
                 let address = Address::new(
                     peer.authority.clone(),
                     Some(crate::auth::did(&target.space)),
@@ -1626,7 +1639,7 @@ impl Live {
         policy: &CreationPolicy,
         ended: &mut Vec<(u32, u32)>,
     ) -> HostResult<Self> {
-        if !peer.access(&self).is_some_and(|r| r.can_read()) {
+        if !peer.read_access(&self).is_some_and(|r| r.can_read()) {
             self.end_browser_reads(peer, ended);
             return self.disconnect(peer.id, policy);
         }

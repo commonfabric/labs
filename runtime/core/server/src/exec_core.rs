@@ -4568,7 +4568,10 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             Ok(report) => report,
             Err(error) => {
                 resources.worlds.reset(self);
-                let unsettled = |event: &AdmittedRequest| self.bindings.unsettled(event.session.id);
+                let unsettled = |event: &AdmittedRequest| {
+                    let refused = rejected.remove(&event.ingress());
+                    refused.or_else(|| self.bindings.unsettled(event.session.id))
+                };
                 let Some(outcomes) = events.iter().map(unsettled).collect::<Option<Vec<_>>>()
                 else {
                     return Err(error.into());
@@ -5325,7 +5328,9 @@ fn check_delivery(
             })
     };
     let requirements = policies.get(&target).copied().unwrap_or_default();
-    if !permits(requirements.disposition)
+    // An outcome with no label is governed by the space (D38, CALL-16).
+    if !authority.is_none_or(|authority| authority.admits_space(roles))
+        || !permits(requirements.disposition)
         || snapshot.instance_label(instance)?.is_some_and(|class| {
             !labels
                 .label(class)

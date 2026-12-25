@@ -1,7 +1,7 @@
 //! Client-side construction of publication statements and unreviewed
 //! owner calls. Only the session's local key signs a publication.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::ControlFlow};
 
 use commonfabric_core_identity::{
     Kind, MlDsa65Did,
@@ -232,6 +232,101 @@ async fn verify_history(
     Ok(json!({"publisher":publisher.as_str(),"number":number}))
 }
 
+/// How often a search goes back without finding a new row before it fails.
+const MAX_STEPS_BACK: usize = 64;
+
+/// Searches a list of the space instance, page by page, for a row of the
+/// lineage. The server refuses a page after a row that was removed since, so
+/// the search then goes on from an earlier row.
+struct Search<A> {
+    column: &'static str,
+    lineage: String,
+    accept: A,
+    /// The rows that were read, without those that it went back over.
+    path: Vec<Id>,
+    seen: std::collections::BTreeSet<Id>,
+    /// How many rows it goes back if the next page is refused.
+    back: usize,
+    /// How often it went back since the last new row.
+    steps_back: usize,
+}
+
+impl<A: Fn(&Json) -> bool> Search<A> {
+    fn new(name: &str, lineage: Id, accept: A) -> Self {
+        Self {
+            column: match name {
+                "instances" => "2",
+                "follows" => "4",
+                _ => "1",
+            },
+            lineage: hex::encode(lineage),
+            accept,
+            path: vec![],
+            seen: Default::default(),
+            back: 1,
+            steps_back: 0,
+        }
+    }
+
+    /// The row that the next page begins after.
+    fn after(&self) -> Option<Id> {
+        self.path.last().copied()
+    }
+
+    /// Takes the page after [`Self::after`]. Ends with the row, or with nothing
+    /// if the list has none.
+    fn take(&mut self, page: Result<Json>) -> Result<ControlFlow<Option<Json>>> {
+        let after = self.after();
+        let window = match page {
+            Err(error)
+                if after.is_some() && self.steps_back < MAX_STEPS_BACK && not_found(&*error) =>
+            {
+                self.steps_back += 1;
+                self.path
+                    .truncate(self.path.len().saturating_sub(self.back));
+                self.back *= 2;
+                return Ok(ControlFlow::Continue(()));
+            }
+            page => page?,
+        };
+        self.back = 1;
+        let mut placed = Vec::new();
+        for edit in window["edits"].as_array().ok_or("Missing catalog edits")? {
+            let fields = &edit["fields"];
+            if edit["op"] == "update"
+                && fields[self.column] == self.lineage.as_str()
+                && (self.accept)(fields)
+            {
+                return Ok(ControlFlow::Break(Some(fields.clone())));
+            }
+            if edit["op"] == "place" {
+                let row = parse_lenient(field(edit, "address")?, None)?;
+                let Some(Entity::Row(id)) = row.entity() else {
+                    return Err("Invalid row address".into());
+                };
+                placed.push((edit["at"].as_u64().ok_or("Missing row index")?, *id));
+            }
+        }
+        // A page can end before its count where the values are long. The server
+        // says of each page of these lists whether more rows follow. Without that,
+        // a page that was cut would look like the end of the list.
+        if !window["more"].as_bool().ok_or("Missing continuation")? {
+            return Ok(ControlFlow::Break(None));
+        }
+        placed.sort();
+        if placed.last().is_none_or(|(_, id)| after == Some(*id)) {
+            return Err("Repeated catalog cursor".into());
+        }
+        for (_, id) in placed {
+            self.path.push(id);
+            if self.seen.insert(id) {
+                self.steps_back = 0;
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+}
+
 impl Client {
     /// Resolves a system publication at this session's signed deployment.
     pub fn system_source(&self, name: &str, lineage: Id) -> Option<Source> {
@@ -443,46 +538,17 @@ impl Client {
     ) -> Result<Option<Json>> {
         let address = export(base, name)?;
         let count = self.limits.window.min(100);
-        let mut after = None;
+        let mut search = Search::new(name, lineage, accept);
         loop {
-            let page = self
-                .read(
-                    &address,
-                    Read {
-                        count: Some(count),
-                        after,
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            let mut placed = Vec::new();
-            for edit in page["edits"].as_array().ok_or("Missing catalog edits")? {
-                if edit["op"] == "update"
-                    && edit["fields"][match name {
-                        "instances" => "2",
-                        "follows" => "4",
-                        _ => "1",
-                    }] == hex::encode(lineage)
-                    && accept(&edit["fields"])
-                {
-                    return Ok(Some(edit["fields"].clone()));
-                }
-                if edit["op"] == "place" {
-                    let row = parse_lenient(field(edit, "address")?, None)?;
-                    let Some(Entity::Row(id)) = row.entity() else {
-                        return Err("Invalid row address".into());
-                    };
-                    placed.push((edit["at"].as_u64().ok_or("Missing row index")?, *id));
-                }
+            let read = Read {
+                count: Some(count),
+                after: search.after(),
+                ..Default::default()
+            };
+            let page = self.read(&address, read).await;
+            if let ControlFlow::Break(found) = search.take(page)? {
+                return Ok(found);
             }
-            if placed.len() < count as usize {
-                return Ok(None);
-            }
-            let next = placed.into_iter().max().ok_or("Missing cursor")?.1;
-            if after == Some(next) {
-                return Err("Repeated catalog cursor".into());
-            }
-            after = Some(next);
         }
     }
 
@@ -856,6 +922,93 @@ mod tests {
         })
         .await;
         (result, cursors)
+    }
+
+    /// Reads pages with `page` until the search for `[wanted; 32]` ends.
+    fn run(wanted: u8, mut page: impl FnMut(Option<Id>) -> Result<Json>) -> Result<Option<Json>> {
+        let mut search = Search::new("instances", [wanted; 32], |_: &Json| true);
+        loop {
+            let read = page(search.after());
+            if let ControlFlow::Break(found) = search.take(read)? {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// Reads the row of the lineage `[wanted; 32]` from a list with the rows
+    /// 1 to 6, two on a page. Each row has the lineage with its own number.
+    /// The rows `gone` leave after the second page. Returns the cursors too.
+    fn search(wanted: u8, gone: &[u8]) -> (Result<Option<Json>>, Vec<u8>) {
+        let mut rows: Vec<u8> = (1..=6).collect();
+        let mut cursors = vec![];
+        let found = run(wanted, |after| {
+            if cursors.len() == 2 {
+                rows.retain(|row| !gone.contains(row));
+            }
+            let row = after.map_or(0, |id| id[0]);
+            cursors.push(row);
+            let start = match rows.iter().position(|&n| n == row) {
+                Some(at) => at + 1,
+                None if row == 0 => 0,
+                None => return Err(Failure(json!({"status":"not-found"})).into()),
+            };
+            let page = rows[start..].iter().take(2).enumerate();
+            let edits = page.flat_map(|(at, &n)| {
+                let space = MlDsa65Did::from_digest(SOURCE);
+                let address = format!("cf://example.com/{space}/cfrow1:{}", hex::encode([n; 32]));
+                [
+                    json!({"op":"place","at":at,"address":address}),
+                    json!({"op":"update","address":address,"fields":{"2":hex::encode([n; 32])}}),
+                ]
+            });
+            Ok(json!({"edits":edits.collect::<Vec<_>>(),"more":start + 2 < rows.len()}))
+        });
+        (found, cursors)
+    }
+
+    #[test]
+    fn a_search_goes_on_after_the_last_row_of_a_page_was_removed() {
+        for (wanted, gone, cursors) in [
+            (6, &[][..], &[0, 2, 4][..]),
+            (6, &[4], &[0, 2, 4, 3]),
+            // It goes back by one row, then by two, and then to the start.
+            (6, &[1, 2, 3, 4], &[0, 2, 4, 3, 1, 0]),
+        ] {
+            let (found, read) = search(wanted, gone);
+            assert!(found.unwrap().is_some(), "{gone:?}");
+            assert_eq!(read, cursors, "{gone:?}");
+        }
+        assert!(search(9, &[4]).0.unwrap().is_none());
+    }
+
+    #[test]
+    fn a_search_ends_if_the_pages_make_no_progress() {
+        let space = MlDsa65Did::from_digest(SOURCE);
+        let page = |entity: String| {
+            let address = format!("cf://example.com/{space}{entity}");
+            json!({"edits":[{"op":"place","at":0,"address":address}],"more":true})
+        };
+        let row = page(format!("/cfrow1:{}", hex::encode([1; 32])));
+
+        // The page after the only row is refused each time.
+        let mut reads = 0;
+        let refused = run(9, |after| {
+            reads += 1;
+            match after {
+                None => Ok(row.clone()),
+                Some(_) => Err(Failure(json!({"status":"not-found"})).into()),
+            }
+        });
+        assert!(not_found(&*refused.unwrap_err()));
+        assert!(reads < 200, "{reads}");
+
+        for (page, expected) in [
+            (row, "Repeated catalog cursor"),
+            (page(String::new()), "Invalid row address"),
+        ] {
+            let found = run(9, |_| Ok(page.clone()));
+            assert_eq!(found.unwrap_err().to_string(), expected);
+        }
     }
 
     #[tokio::test]

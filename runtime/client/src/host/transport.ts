@@ -141,6 +141,9 @@ class SocketSigner {
   #seq = 0n;
   skipped?: (seq: bigint) => void;
 
+  /** The number of events and saves that wait for signing coordinates. */
+  held = 0;
+
   constructor(
     readonly socket: WebSocket,
     readonly binding: Session,
@@ -354,6 +357,14 @@ const authorities = new WeakMap<WebSocket, string>();
 /** Returns the deployment authority associated with a socket, if pinned. */
 export function socketAuthority(socket: WebSocket) {
   return authorities.get(socket);
+}
+
+/**
+ * Whether an event or a save that a transport of `socket` has accepted waits for
+ * signing coordinates. The server does not have it yet.
+ */
+export function holdsWrites(socket: WebSocket): boolean {
+  return !!signers.get(socket)?.held;
 }
 
 /** Reserves the next event number on the session that signs gestures. */
@@ -686,8 +697,9 @@ export function authenticateSocket(
           signingKey,
           signature: proof,
           ...interactionFeatures(
-            options.core ? [...understands, "mount-reuse"] : understands,
+            understands,
             options.requires,
+            options.core,
           ),
           scope: options.scope,
           chain: links.map((link) => link.statement),
@@ -1064,12 +1076,14 @@ export class WebSocketRowTransport implements RowTransport {
         const queued = this.#writes.get(space);
         if (queued) {
           queued.push({ invocation, createdAtMs });
+          signer.held++;
           return true;
         }
         const pending = signer.prepare(invocation);
         if (pending) {
           const writes = [{ invocation, createdAtMs }];
           this.#writes.set(space, writes);
+          signer.held++;
           this.#drain(signer, writes, pending).catch((error) => {
             if (socket === this.#socket) this.#listener?.fail(error);
           });
@@ -1119,6 +1133,7 @@ export class WebSocketRowTransport implements RowTransport {
       }
     } finally {
       if (this.#writes.get(space) === writes) this.#writes.delete(space);
+      signer.held -= writes.length;
     }
   }
 

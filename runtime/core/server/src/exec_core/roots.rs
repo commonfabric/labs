@@ -195,7 +195,7 @@ impl Homes {
         plan: &ExecutablePlan,
         parts: &[lookups::Lookup],
     ) -> Option<PrincipalId> {
-        let person = auth.read_home()?;
+        let person = auth.read_home().filter(|_| auth.admits_read_home())?;
         plan.inputs
             .values()
             .filter_map(|i| i.wish.as_ref())
@@ -232,7 +232,8 @@ impl Homes {
         self.report_misfits(world);
         let address = address(actor);
         let covered = verified.is_none_or(|v| v.covers(&actor.0));
-        if covered && self.waits(actor.0) {
+        let waits = self.waits(actor.0);
+        if waits && covered && verified.is_none_or(Verified::owner_metadata) {
             world.wishes.close(address, actor.0);
             return WishInputs::default();
         }
@@ -254,7 +255,7 @@ impl Homes {
         }
         // A session that may not read the home does not learn whether it
         // offers something.
-        let offers = match covered {
+        let offers = match covered && !waits {
             true => self.find(actor.0),
             false => Offers::Unknown,
         };
@@ -284,7 +285,8 @@ impl Homes {
             }
         }
         if let Some(root) = own
-            && verified.is_none_or(|v| root.admits(|label| v.admits_label(label)))
+            && verified
+                .is_none_or(|v| v.owner_metadata() && root.admits(|label| v.admits_label(label)))
         {
             world.wishes.designate(address, root.clone());
             return WishInputs {
@@ -809,7 +811,7 @@ impl Snapshot {
             partition: partition(actor),
             ..Default::default()
         };
-        let lock = core.lineage_lock(root.lineage)?;
+        let lock = core.instance_lock(root.lineage, root.plan)?;
         let relations = plan
             .relations
             .iter()
@@ -1140,13 +1142,18 @@ impl Roots {
     /// The person whom the session reads for, if the person may read the space.
     pub(super) fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
         let person = self.sessions.get(&actor.id)?.reader(&self.space)?;
-        role(person, &self.roles)?.can_read().then_some(person)
+        let auth = self.sessions.get(&actor.id)?;
+        (role(person, &self.roles)?.can_read() && auth.admits_read_space(&self.roles))
+            .then_some(person)
     }
 
     /// The person whom a policy names as the current one: the actor, or the person
     /// that the session reads for if the actor may not read here.
     pub(super) fn current_person(&self, actor: ActingSession) -> PrincipalId {
-        if role(actor.principal, &self.roles).is_some_and(Role::can_read) {
+        let auth = self.sessions.get(&actor.id);
+        if role(actor.principal, &self.roles).is_some_and(Role::can_read)
+            && auth.is_none_or(|auth| auth.admits_space(&self.roles))
+        {
             return actor.principal;
         }
         self.reader(actor).unwrap_or(actor.principal)
@@ -1157,6 +1164,10 @@ impl Roots {
             .get(&actor.id)
             .is_none_or(|auth| auth.live(crate::lifecycle::now()).is_ok())
             && (role(actor.principal, &self.roles).is_some_and(Role::can_read)
+                && self
+                    .sessions
+                    .get(&actor.id)
+                    .is_none_or(|auth| auth.admits_space(&self.roles))
                 || self.reader(actor).is_some())
     }
 
@@ -1229,6 +1240,7 @@ impl Roots {
             auth,
             (auth.covers(&self.space)
                 && auth.cap().can_read()
+                && auth.admits_space(&self.roles)
                 && role(actor.principal, &self.roles).is_some_and(Role::can_read))
             .then_some(actor.principal),
             self.reader(actor),

@@ -16,7 +16,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
-    binding::{Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
+    binding::{self, Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
     image::Cursor,
     schema::{Index, RelationKey, Value},
 };
@@ -2282,9 +2282,12 @@ fn a_snapshot_compares_its_table_with_an_earlier_plan() {
     let compare = |store: &Store, plan: &ExecutablePlan| {
         let def = &plan.relations[&RELATION.relation];
         let compared = store.read(|s| {
+            // It misses no index, and a row that it writes lacks one.
             assert!(s.has_indexes(RELATION, &unindexed));
-            assert!(s.has_indexes(absent, def));
+            assert!(!s.follows(RELATION, &unindexed));
+            assert!(s.has_indexes(absent, def) && s.follows(absent, def));
             assert_eq!(s.other_fields(absent, def), None);
+            assert_eq!(s.follows(RELATION, def), s.has_indexes(RELATION, def));
             Ok((
                 s.active_plan(LINEAGE)?,
                 s.other_fields(RELATION, def),
@@ -2307,6 +2310,60 @@ fn a_snapshot_compares_its_table_with_an_earlier_plan() {
     assert_eq!(compare(&store, &later), (Some(installed), None, true));
     let fields = Some([2, 25, 31].into());
     assert_eq!(compare(&store, &earlier), (Some(installed), fields, false));
+}
+
+/// A field that becomes optional keeps its values where they are. For other
+/// changes of a type the store names the field.
+#[test]
+fn a_required_field_becomes_optional_without_a_new_table() {
+    let with = |change: &dyn Fn(&mut FieldDef)| {
+        let mut plan = plan();
+        let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+        let field = relation.fields.get_mut(&FieldId(2)).unwrap();
+        change(field);
+        let ty = field.ty.clone();
+        let TypeDef::Row { fields } = &mut plan.types[relation.row_type.0 as usize] else {
+            panic!()
+        };
+        fields.insert(FieldId(2), ty);
+        plan
+    };
+    let required = with(&|field| field.ty.optional = false);
+    let optional = with(&|_| {});
+    let another = with(&|field| field.ty.ty = TypeId(4));
+    let changed = |store: &Store, prior: Option<&ExecutablePlan>, plan: &ExecutablePlan| {
+        let changed = store.read(|s| binding::changed_type(s, prior, plan));
+        changed.unwrap()
+    };
+    let named = Some((RELATION.relation, FieldId(2)));
+
+    let mut store = Store::open_in_memory().unwrap();
+    assert_eq!(changed(&store, None, &required), None);
+    store.install_plan(&required).unwrap();
+    let first = row(1, GRANTED);
+    store.write(|write| write.upsert(RELATION, &first)).unwrap();
+    assert_eq!(changed(&store, None, &optional), None);
+    assert_eq!(changed(&store, None, &another), named);
+    // A branch compares with its own plan.
+    assert_eq!(changed(&store, Some(&another), &another), None);
+    assert_eq!(changed(&store, Some(&another), &optional), named);
+
+    store.install_plan(&optional).unwrap();
+    let mut second = row(2, GRANTED);
+    second.fields.remove(&2);
+    store
+        .write(|write| write.upsert(RELATION, &second))
+        .unwrap();
+    for row in [&first, &second] {
+        let stored = store.read(|s| s.get(RELATION, &row.id)).unwrap().unwrap();
+        assert_eq!(stored.fields, row.fields);
+    }
+    // The second row has no value that it could keep.
+    assert_eq!(changed(&store, None, &required), named);
+    for refused in [&required, &another] {
+        let error = store.install_plan(refused).unwrap_err();
+        assert!(matches!(error, Error::Format(_)), "{error:?}");
+    }
 }
 
 #[test]
