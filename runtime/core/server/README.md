@@ -131,7 +131,9 @@ the responses of external services, and the checkpoint `restore/ab/cd/<id>`,
 which counts the entries. Back up and move both, with the files that SQLite
 keeps beside the entries, such as `<id>.entries-wal`. Each leaf uses the full
 64-character lowercase hexadecimal ID. Readers also accept flat entries directly
-under each tree. A deleted space keeps its registration tombstone and, in the
+under each tree. The server moves the database directory of a deleted space to
+`data/.tmp-<id>` before it removes the files, and a start removes what a stop
+left there. A deleted space keeps its registration tombstone and, in the
 checkpoint, the revocations that it signed.
 
 The entries keep the response of an external service for some time after its
