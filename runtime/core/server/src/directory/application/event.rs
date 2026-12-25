@@ -2767,7 +2767,7 @@ impl Execution<'_> {
             kept.retain(|&(_, interface)| {
                 installed.branch.is_none()
                     && self.live.is_some()
-                    && commonfabric_core_exec::instances::reads_instance(
+                    && commonfabric_core_exec::issues::reads_instance(
                         plan,
                         definition.function,
                         interface,

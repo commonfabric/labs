@@ -8,13 +8,13 @@ use commonfabric_core_ir::{
 use std::{cell::RefCell, rc::Rc};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod reads;
+mod reads;
 #[cfg(not(target_arch = "wasm32"))]
 mod rows;
 #[cfg(not(target_arch = "wasm32"))]
 mod trigger;
 #[cfg(not(target_arch = "wasm32"))]
-pub use reads::{Reads, markers, reads};
+pub use reads::{Reads, markers, reads, reads_instance};
 #[cfg(not(target_arch = "wasm32"))]
 pub use rows::RowSteps;
 #[cfg(not(target_arch = "wasm32"))]

@@ -112,7 +112,7 @@ pub(super) fn payload(
     mut lists: TabLists,
     labels: &mut LabelDictionary,
 ) -> Result<TabLists, Refusal> {
-    for (relation, rows) in &mut lists {
+    for (relation, rows) in lists.iter_mut() {
         for (field, value) in rows.iter_mut().flat_map(|row| &mut row.fields) {
             field_payload(
                 plan,
@@ -188,6 +188,7 @@ pub fn valid_lists(
 
 /// Whether the person may name every row that the stated rows refer to. The
 /// stated rows themselves have to be in the evaluator's world.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn may_name(evaluator: &Evaluator, lists: &TabLists, labels: &mut LabelDictionary) -> bool {
     let rows = lists.values().flatten();
     rows.flat_map(|row| row.fields.values())
