@@ -1494,7 +1494,7 @@ impl Live {
         let engine = self.engine.as_mut().expect("active engine");
         if let Some(sub) = subscription {
             let session = engine.clients[&peer.id].session.acting.id;
-            let refused = engine.core.get_mut().refused_views(session);
+            let refused = crate::queue::SpaceCore::refused_views(engine.core.get_mut(), session);
             let mut subs = peer.subs.lock().unwrap();
             if engine.paused().is_subscribed(session, sub) {
                 subs.insert(sub, id.to_vec());
