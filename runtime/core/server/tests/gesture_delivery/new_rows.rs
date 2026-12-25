@@ -446,3 +446,73 @@ async fn a_name_does_not_tell_which_branch_ran() {
     assert_eq!(texts(app.view(0), "p"), ["new:", "new:struck"]);
     app.shutdown().await;
 }
+
+/// A tab can put the name of any row into an event. The answer is the same for a
+/// row that its person may not know of and for one that is not there.
+#[tokio::test]
+async fn an_answer_does_not_tell_whether_a_named_row_exists() {
+    let source = r#"
+import {
+  type Confidential, type Default, handler, pattern, type PatternState, type PerSession, UI,
+} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+interface Row { name: string }
+interface State {
+  open: Default<Row[], []>;
+  closed: Confidential<Default<Row[], []>, Owner>;
+  report: Default<string, "">;
+  chosen?: PerSession<Row>;
+}
+const add = handler<void, State>((_, s) => { s.open.push({ name: "open" }); });
+const hide = handler<void, State>((_, s) => { s.closed.push({ name: "closed" }); });
+const choose = handler<{ row: Row }, State>(({ row }, s) => { s.chosen = row; });
+const report = handler<void, State>((_, s) => { s.report = s.chosen === undefined ? "none" : "chosen"; });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button><button onClick={hide(s)}>Hide</button>
+  <button onClick={report(s)}>Report</button><p>{s.report}</p>
+  <b>{s.chosen === undefined ? "none" : "chosen"}</b>
+  {s.open.map((row) => <div><button onClick={() => choose(s)({ row })}>Choose</button></div>)}
+</main> }));"#
+        .replace("OWNER", &socket::key(1).did().to_string());
+    let compiled = compile(&source);
+    let relation = |name: &str| {
+        let name = format!("{}.{name}", compiled.root);
+        compiled.updated_lock.relations.active[&name].to_le_bytes()
+    };
+    let row = |list: &str, id: [u8; 32]| [&relation(list)[..], &id[..]].concat();
+    let mut app = Harness::install(compiled.clone(), &[1, 2]).await;
+    let open = created(&app.fire(0, click("Add")).await.outcome);
+    let hidden = created(&app.fire(0, click("Hide")).await.outcome);
+    app.fire(1, click("Choose")).await;
+    let mut answers = vec![];
+    for (list, id) in [
+        ("closed", hidden),
+        ("closed", [0x55; 32]),
+        ("open", [0x55; 32]),
+        ("open", open),
+    ] {
+        let mut press = app.submit(1, click("Report"));
+        let values = &mut press.event.as_mut().unwrap().session_values;
+        let own = row("open", open);
+        let at = values.windows(own.len()).position(|part| part == own);
+        let at = at.expect("the row that the tab chose");
+        values.splice(at..at + own.len(), row(list, id));
+        let done = app.settle(press).await;
+        let outcome = match done.outcome {
+            Some(Outcome::Committed { .. }) => "committed".to_string(),
+            other => format!("{other:?}"),
+        };
+        let answer = ServerMessage::Frame(done.answer.unwrap()).encode().unwrap();
+        // The answer names the rows that the page has to treat as removed.
+        let named = answer.windows(32).any(|part| part == id);
+        answers.push((named, outcome, app.view(0).one("p").text.clone()));
+    }
+    assert!(answers[0].0, "{answers:?}");
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0], answers[2]);
+    let present = (false, "committed".to_string(), "chosen".to_string());
+    assert_eq!(answers[3], present);
+    // The page itself still has the row that it chose.
+    assert_eq!(app.view(1).one("b").text, "chosen");
+    app.shutdown().await;
+}

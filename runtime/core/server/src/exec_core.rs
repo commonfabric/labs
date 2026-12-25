@@ -1942,10 +1942,12 @@ impl BrowserBindings {
             &rows,
         )?;
         if self.names_removed(actor) {
+            let knows = self.knows(actor, &session, &policy, read.labels)?;
             policy.removed = demand.removed(
                 image.sequenced(),
                 plan,
                 &self.reader(actor.principal, policy.instance),
+                knows,
                 rows.iter().chain(&support),
             )?;
         }
@@ -2104,6 +2106,27 @@ impl BrowserBindings {
         session.is_some_and(|session| session.removed_rows)
     }
 
+    /// Whether a session may know of a row, by the label class of the row's
+    /// existence.
+    fn knows<'a>(
+        &'a self,
+        actor: ActingSession,
+        session: &BrowserSession,
+        policy: &BrowserPolicy,
+        labels: &'a LabelStore,
+    ) -> HostResult<impl Fn(u32) -> bool + use<'a>> {
+        let (reader, _) = checked(policy.session(session, 0, labels.dictionary()))?;
+        let clearance = reader.clearance().clone();
+        Ok(move |class| {
+            class == 0
+                || cursor::resolved_class(labels, class).is_some_and(|l| clearance.allows(l))
+                    && self
+                        .roots
+                        .check_local(actor, labels, std::iter::once(class))
+                        .is_ok()
+        })
+    }
+
     /// Work on a detached recipient. The sequencer cannot advance while a
     /// worker borrows the committed head and its clearance inputs.
     #[allow(clippy::too_many_arguments)]
@@ -2232,6 +2255,14 @@ impl BrowserBindings {
                     // An event can bring a value of the tab and change no row.
                     let named = self.names_removed(peer.actor);
                     let moved = moved || named && demand.chosen != demand.chosen(plan);
+                    // The person may have got or lost access to such a row.
+                    let moved = moved
+                        || named
+                            && !demand.chosen.is_empty()
+                            && peer.recipient.policy(sub).is_none_or(|shown| {
+                                shown.viewer_role != policy.viewer_role
+                                    || shown.position != policy.position
+                            });
                     if !demand.targets.is_empty() && !moved {
                         let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
                         policy.removed.clone_from(&shown.removed);
@@ -2245,7 +2276,8 @@ impl BrowserBindings {
                         let support = demand.support(root, plan, viewer.clone(), &rows)?;
                         if named {
                             let rows = rows.iter().chain(&support);
-                            policy.removed = demand.removed(root, plan, &viewer, rows)?;
+                            let knows = self.knows(peer.actor, &peer.session, &policy, labels)?;
+                            policy.removed = demand.removed(root, plan, &viewer, knows, rows)?;
                         }
                         let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
                         for old in peer

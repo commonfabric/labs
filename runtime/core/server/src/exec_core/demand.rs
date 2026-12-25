@@ -918,11 +918,16 @@ impl Demand {
     /// The rows that optional references in `rows` and in the values of the
     /// tab name and that this reader does not find. Only the browser evaluates
     /// some views, and it lacks a row for other reasons too.
+    ///
+    /// A tab can name any row. So a row that the reader may not know of is among
+    /// them, like one that is not there (DATA-15). `knows` decides that from the
+    /// label class of a row's existence.
     pub fn removed<'a>(
         &mut self,
         root: &image::Root,
         plan: &ExecutablePlan,
         reader: &Reader,
+        knows: impl Fn(u32) -> bool,
         rows: impl IntoIterator<Item = &'a ConfirmedRow>,
     ) -> HostResult<Vec<Id>> {
         if self.targets.is_empty() {
@@ -946,7 +951,9 @@ impl Demand {
                     .relation(key(plan, relation))
                     .ok_or("Missing support relation")?;
                 let row = source.slot(&id).and_then(|slot| source.row(slot));
-                found |= row.is_some_and(|row| reader.visible(plan, relation, &row));
+                found |= row.is_some_and(|row| {
+                    reader.visible(plan, relation, &row) && knows(row.labels.existence)
+                });
             }
             if !found {
                 removed.push(Id::from_bytes(id));
@@ -956,7 +963,6 @@ impl Demand {
     }
 }
 
-/// Whether an optional reference to a row can be in the field.
 /// The rows that optional references in the values of a tab name.
 pub(super) fn named_rows(
     plan: &ExecutablePlan,
@@ -983,6 +989,7 @@ pub(super) fn named_rows(
     named
 }
 
+/// Whether an optional reference to a row can be in the field.
 fn can_be_absent(plan: &ExecutablePlan, field: &FieldUse) -> bool {
     let ty = &plan.relations[&field.relation].fields[&field.field].ty;
     client::optional_field_targets(plan, ty).next().is_some()
