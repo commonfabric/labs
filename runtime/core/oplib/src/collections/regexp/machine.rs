@@ -204,7 +204,7 @@ impl Decision {
 }
 
 /// The fuel for each position of the input, whose row was computed before or not.
-const POSITION_COST: u64 = 1;
+const POSITION_COST: u64 = 4;
 
 /// Numbers of rows and of kinds of characters.
 type Numbers = BTreeMap<u64, u32>;

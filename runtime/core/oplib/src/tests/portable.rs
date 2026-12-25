@@ -387,7 +387,7 @@ fn regexp_costs_the_same_for_each_unit_of_a_long_text() {
         };
         let (short, long) = (cost(40), cost(2_000));
         assert!(long < short * 1.05, "{pattern}: {short} {long}");
-        assert!(long < 10., "{pattern}: {long}");
+        assert!(long < 13., "{pattern}: {long}");
     }
 }
 

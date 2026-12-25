@@ -905,7 +905,7 @@ a group as a constant.
 
 A regular expression can search a long text. Its cost grows with the length of
 the text, also for an expression such as `/(a|ab)*c/`, for which other engines
-need a time that grows much faster. A handler can search about 150,000
+need a time that grows much faster. A handler can search about 100,000
 characters once, or a shorter text more often. In a longer text the event ends
 with the limit `fuel` and stores nothing: [Read a long text in several
 events](#read-a-long-text-in-several-events). `matchAll`, `match` with the flag

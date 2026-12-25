@@ -110,14 +110,14 @@ fn a_handler_searches_a_long_text() {
     assert_eq!(app.written(&run, "written"), json::text(&expected));
 }
 
-/// The fuel of one event is enough to search 150,000 characters of a mail.
+/// The fuel of one event is enough to search 100,000 characters of a mail.
 #[test]
-fn an_event_searches_a_hundred_and_fifty_thousand_characters() {
+fn an_event_searches_a_hundred_thousand_characters() {
     let mail = format!(
         "{}On 12 May 2026, Ada <ada@example.org> wrote:\r\n",
         "A line of a mail that somebody wrote on some day.\r\n".repeat(30)
     );
-    let mail = mail.repeat(150_000 / mail.len());
+    let mail = mail.repeat(100_000 / mail.len());
     for search in [r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g", "^On (.*) wrote:$/gm"] {
         let mut app = app(&format!(
             "let found = 0;
