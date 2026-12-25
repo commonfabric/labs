@@ -18,9 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         version:
-          - { name: base, ref: 8be9825287d1256e44fe4e50a93eaed226e3dc99 }
-          - { name: merged, ref: 4c7423d8b57bc71dc927c157d643e839bc32e254 }
-          - { name: effects, ref: 474782e0f0048f9094643a5638d049e6db9ba2b5 }
+          - { name: rulebusy, ref: 3937c4e1ac091de2f46f67d46c347f488f4d8993 }
+          - { name: effects, ref: d6baa8f74665679f9ca2afaa96f74f728573c6bd }
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,12 +42,17 @@ jobs:
         run: |
           cargo fetch --locked
           cargo test --locked -p commonfabric-core-server --lib --no-run
-          t=rules_of_two_spaces_that_read_each_other_stop
-          for n in $(seq 40); do
-            cargo test --locked -q -p commonfabric-core-server --lib -- $t > out 2>&1 && echo "COMPARE $t ok" || { echo "COMPARE $t FAILED"; grep -a "CF_CHECK_LOADS\|left:" out | cut -c1-200; }
-          done
           if [ "${{ matrix.version.name }}" = effects ]; then
             cargo test --locked -p commonfabric-core-server --lib -- a_page_keeps_the_private_text_of_a_conditional --nocapture > out 2>&1 || true
-            grep -a "EFFECTS\|CF_CHECK_LOADS" out | cut -c1-900
-            for t in $(grep -l "a_called_verb_can_create_an_instance_that_calls_back" server/tests/*.rs server/tests/*/*.rs | head -3); do echo "FILE $t"; done
+            grep -a "^EFFECTS\|^CF_CHECK_LOADS" out | cut -c1-1500
+            for t in $(cd server/tests; grep -l "cross_space_verbs" *.rs | sed 's/\.rs$//'); do
+              echo "PROGRAM $t"
+              cargo test --locked -p commonfabric-core-server --test $t -- a_called_verb_can_create_an_instance_that_calls_back --nocapture > out 2>&1 || true
+              grep -a "^EFFECTS\|^CF_CHECK_LOADS\|^test result\|panicked" out | cut -c1-1500
+            done
+          else
+            for t in rules_of_two_spaces_that_read_each_other_stop a_rule_runs_for_a_write_that_was_staged_before_its_edge; do for n in $(seq 40); do
+              cargo test --locked -q -p commonfabric-core-server --lib -- $t --nocapture > out 2>&1 && echo "COMPARE $t ok" || { echo "COMPARE $t FAILED"; grep -a "CF_CHECK_LOADS\|left:" out | cut -c1-200; }
+              grep -a "RULE BUSY" out || true
+            done; done
           fi
