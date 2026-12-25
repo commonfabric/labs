@@ -2365,10 +2365,11 @@ export default pattern((s: PatternState<State>) => ({
             Meanwhile::Title(title) => {
                 assert_committed(&invoke(&mut owner, rename(n, title)).await);
                 // The new view replaces the one that the press names.
+                let text: Vec<u8> = title.encode_utf16().flat_map(u16::to_le_bytes).collect();
                 while !receive(&mut browser)
                     .await
-                    .windows(title.len())
-                    .any(|part| part == title.as_bytes())
+                    .windows(text.len())
+                    .any(|part| part == text)
                 {}
             }
             Meanwhile::Role(role) => {
