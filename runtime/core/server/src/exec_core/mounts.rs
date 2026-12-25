@@ -939,7 +939,7 @@ fn application(
             world
         }
     };
-    own.label_own_lists(child, &mut world, labels);
+    own.label_own_lists(child, &relations, &mut world, labels);
     world.query_parameters.extend(parameters);
     world.member_arrays.extend(arrays);
     world.left_out = left_out;

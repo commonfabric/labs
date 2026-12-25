@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{Datum, Value, runtime::Versioned};
 use commonfabric_core_kernel::{IntegrityPattern, Label};
+use std::collections::BTreeSet;
 
 type Floors = ir::PlanTable<ir::PolicyId, Vec<IntegrityPattern>>;
 
@@ -184,25 +185,40 @@ impl PartPolicies {
         world.integrity = self.floors.clone();
     }
 
-    /// Labels the lists that only the part declares. Its page has neither their
-    /// rows nor a label for them. A list whose policy does not resolve gets none,
-    /// and a read of it is then refused.
+    /// Labels the lists that the page does not pass to the part, as `resolve` does
+    /// for a page. Each program numbers its own lists, so the label that the page
+    /// has under such a number can belong to another list. A list whose policy does
+    /// not resolve gets no label, and a read of it is then refused.
     pub fn label_own_lists(
         &self,
         part: &ir::ExecutablePlan,
+        passed: &BTreeSet<ir::RelationId>,
         world: &mut World,
         labels: &LabelDictionary,
     ) {
+        let public = labels.public();
+        let get = |policy: Option<ir::PolicyId>| match policy {
+            Some(policy) => self.ceilings.get(&policy),
+            None => Some(&public),
+        };
         for (&relation, def) in &part.relations {
-            if world.existence.contains_key(&relation) {
+            if passed.contains(&relation) && world.existence.contains_key(&relation) {
                 continue;
             }
-            let label = match def.policies.existence {
-                Some(policy) => self.ceilings.get(&policy).cloned(),
-                None => Some(labels.public()),
+            let policies = &def.policies;
+            let existence = get(policies.existence);
+            // PLAN-87 binds the default membership ceiling to the collection floor.
+            let ceiling = match policies.write_ceiling {
+                None if policies.existence == policies.declared_floor => existence,
+                ceiling => get(ceiling),
             };
-            if let Some(label) = label {
-                world.existence.insert(relation, label);
+            if let (Some(existence), Some(ceiling)) = (existence, ceiling) {
+                if world.existence.get(&relation) != Some(existence) {
+                    world.existence.insert(relation, existence.clone());
+                }
+                world.existence_ceilings.insert(relation, ceiling.clone());
+            } else {
+                world.existence.remove(&relation);
             }
         }
     }
