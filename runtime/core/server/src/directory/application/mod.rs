@@ -53,10 +53,11 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{Row, Store},
     instances::{Binding, Source},
     labels::LabelStore,
     schema::RelationKey,
+    sequencer::{EventOverlay, RowKey},
 };
 use commonfabric_core_verify::VerifiedPlan;
 pub(super) use event::{RuleKey, RuleRetry, Setter};
@@ -168,8 +169,10 @@ pub(super) struct Worker {
 #[derive(Default)]
 struct Sequencing {
     pub(super) state: Option<commonfabric_core_store::sequencer::SequencerState>,
-    /// The first free position among the rows one owner holds in a relation.
-    /// A commit that does anything but append to the relation drops it.
+    /// A position after all the rows that one owner holds in a relation.
+    /// Finding it reads a list from end to end, so it is kept between commits.
+    /// Changed and removed rows can leave it higher than the first free one.
+    /// Lists have gaps anyway, because no row moves up when another is removed.
     positions: BTreeMap<(RelationKey, [u8; 32]), u64>,
     /// The plans of recent commits that index rows by functions of them.
     checked: crate::exec_core::Checked,
@@ -178,7 +181,72 @@ struct Sequencing {
     misfits: std::collections::BTreeSet<PlanHash>,
 }
 
+/// The owner and the position of each row that a commit replaces or adds, and
+/// nothing for a row that it removes or whose text it edits.
+#[derive(Default)]
+struct Written(BTreeMap<RowKey, Option<([u8; 32], Option<u64>)>>);
+
+impl Written {
+    fn add(&mut self, overlay: &EventOverlay) {
+        let position = |row: &Row| {
+            let bytes = row.occurrence.as_deref()?.try_into().ok()?;
+            Some(u64::from_be_bytes(bytes))
+        };
+        let rows = overlay.upserts.iter();
+        self.0
+            .extend(rows.map(|(key, row)| ((*key, row.id), Some((row.owner, position(row))))));
+        let gone = overlay.deletes.iter();
+        self.0.extend(gone.map(|&row| (row, None)));
+    }
+
+    /// Notes a row whose text a commit edits. The row keeps its position.
+    fn edit(&mut self, row: RowKey) {
+        self.0.entry(row).or_default();
+    }
+}
+
 impl Sequencing {
+    /// How many positions are kept. One takes about 100 bytes.
+    const POSITIONS: usize = 4096;
+
+    /// Keeps the positions after a commit. `changed` are the rows that it
+    /// changed, and `appended` the positions after the rows that it appended.
+    fn keep_positions(
+        &mut self,
+        changed: &[RowKey],
+        written: &Written,
+        appended: &[((RelationKey, [u8; 32]), u64)],
+    ) {
+        for row in changed {
+            match written.0.get(row) {
+                Some(None) => {}
+                Some(&Some((owner, position))) => {
+                    let Some(kept) = self.positions.get_mut(&(row.0, owner)) else {
+                        continue;
+                    };
+                    match position.and_then(|position| position.checked_add(1)) {
+                        Some(next) => *kept = next.max(*kept),
+                        // A row without a position comes after all others.
+                        None => {
+                            self.positions.remove(&(row.0, owner));
+                        }
+                    }
+                }
+                // The commit changed more rows than the event wrote.
+                None => self.positions.retain(|&(relation, _), _| relation != row.0),
+            }
+        }
+        for &(list, next) in appended {
+            if changed.iter().any(|row| row.0 == list.0) {
+                if self.positions.len() >= Self::POSITIONS {
+                    self.positions.clear();
+                }
+                let kept = self.positions.entry(list).or_default();
+                *kept = next.max(*kept);
+            }
+        }
+    }
+
     /// The position an earlier commit left, if the store is as it left it.
     fn position(&self, store: &Store, relation: RelationKey, owner: [u8; 32]) -> Option<u64> {
         let position = *self.positions.get(&(relation, owner))?;
@@ -2315,11 +2383,7 @@ pub(crate) fn input_columns(
 /// Labels each required field without a value that has its value `elsewhere`,
 /// and removes the label of the others. The store takes a row without a
 /// required value only if it has a label for it (STORE-23).
-pub(crate) fn label_absent(
-    def: &RelationDef,
-    row: &mut commonfabric_core_store::binding::Row,
-    elsewhere: impl Fn(FieldId) -> bool,
-) {
+pub(crate) fn label_absent(def: &RelationDef, row: &mut Row, elsewhere: impl Fn(FieldId) -> bool) {
     for (field, column) in &def.fields {
         if column.ty.optional || row.fields.contains_key(&field.0) {
             continue;
@@ -2536,6 +2600,65 @@ fn admission(store: &mut Store) -> HostResult<ReadAdmission> {
     let (config, mut reservations) = reservations(store)?;
     let block = reservations.take_block(store)?;
     Ok(ReadAdmission::open(store, config, block)?)
+}
+
+#[cfg(test)]
+#[test]
+fn a_kept_position_only_rises() {
+    use commonfabric_core_ir::plan::LineageId;
+    let list = |n| RelationKey {
+        lineage: LineageId([1; 32]),
+        relation: RelationId(n),
+    };
+    let row = |n: u8| (list(1), [n; 32]);
+    let (ann, ben) = ((list(1), [1; 32]), (list(1), [2; 32]));
+    let written = |rows: &[(u8, [u8; 32], Option<u64>)], gone: &[u8]| {
+        let written = rows
+            .iter()
+            .map(|&(n, owner, at)| (row(n), Some((owner, at))));
+        Written(
+            written
+                .chain(gone.iter().map(|&n| (row(n), None)))
+                .collect(),
+        )
+    };
+    let mut kept = Sequencing::default();
+    let mut commit = |written: Written, extra: &[RowKey], appended: &[_]| {
+        let changed: Vec<_> = written.0.keys().chain(extra).copied().collect();
+        kept.keep_positions(&changed, &written, appended);
+        (
+            kept.positions.get(&ann).copied(),
+            kept.positions.get(&ben).copied(),
+        )
+    };
+    // Two people append to lists of their own.
+    let first = written(&[(1, ann.1, Some(6)), (2, ben.1, Some(3))], &[]);
+    assert_eq!(
+        commit(first, &[], &[(ann, 7), (ben, 4)]),
+        (Some(7), Some(4))
+    );
+    // An edit and a removal of the last row leave the position.
+    let edit = written(&[(1, ann.1, Some(6))], &[]);
+    assert_eq!(commit(edit, &[], &[]), (Some(7), Some(4)));
+    assert_eq!(commit(written(&[], &[1]), &[], &[]), (Some(7), Some(4)));
+    // An event that loaded the whole list can number its rows again. The
+    // position rises if it has to, and never falls.
+    let lower = written(&[(3, ann.1, Some(2))], &[]);
+    assert_eq!(commit(lower, &[], &[(ann, 3)]), (Some(7), Some(4)));
+    let higher = written(&[(3, ann.1, Some(9))], &[]);
+    assert_eq!(commit(higher, &[], &[]), (Some(10), Some(4)));
+    // A commit in another list changes neither.
+    assert_eq!(
+        commit(Written::default(), &[(list(2), [9; 32])], &[]),
+        (Some(10), Some(4))
+    );
+    // After a row without a position, or one that the event did not write,
+    // the list is read again.
+    let bare = written(&[(4, ann.1, None)], &[]);
+    assert_eq!(commit(bare, &[], &[]), (None, Some(4)));
+    assert_eq!(commit(Written::default(), &[row(5)], &[]), (None, None));
+    // What an event would have appended counts only if it was stored.
+    assert_eq!(commit(Written::default(), &[], &[(ann, 1)]), (None, None));
 }
 
 #[cfg(test)]

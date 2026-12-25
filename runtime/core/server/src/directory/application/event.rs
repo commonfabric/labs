@@ -642,9 +642,15 @@ impl Live {
         let sequencing = &mut self.application.sequencing;
         let state = match sequencing.state.take() {
             Some(state) if state.holds(&store)? => state,
-            _ => SequencerState::open(&mut store, BatchLimits::default())?,
+            _ => {
+                sequencing.positions.clear();
+                SequencerState::open(&mut store, BatchLimits::default())?
+            }
         };
-        sequencing.positions.clear();
+        let mut written = super::Written::default();
+        for overlay in &overlays {
+            written.add(overlay);
+        }
         let mut seq = Sequencer::resume(&mut store, sequencing.state.insert(state));
         let coarse_time_ms = time.max(seq.coarse_time_ms());
         if calls[..events.len()]
@@ -685,7 +691,8 @@ impl Live {
                     }
                 }
                 report => {
-                    let report = report?;
+                    let report = report.inspect_err(|_| sequencing.positions.clear())?;
+                    sequencing.keep_positions(&report.changed, &written, &[]);
                     store = Self::install_batch(
                         &mut self.engine,
                         &mut self.application,
@@ -5335,6 +5342,14 @@ fn commit_batch(
     };
     let mut sequencer = Sequencer::resume(store, sequencing.state.insert(state));
     let time = time.max(sequencer.coarse_time_ms());
+    let mut written = super::Written::default();
+    written.add(&overlay);
+    if let Some((_, edit)) = &paired {
+        written.add(edit);
+    }
+    for (field, ..) in &effects.edits {
+        written.edit((field.relation, field.row));
+    }
     let mut prepared = Some((overlay, requests));
     let check = OutboxCheck {
         sinks: registry.specs(),
@@ -5485,16 +5500,7 @@ fn commit_batch(
         reviews.remove(&crate::auth::hex(&id));
     }
     match &report {
-        Ok(batch) => {
-            let changed = |relation| batch.changed.iter().any(|row| row.0 == relation);
-            sequencing
-                .positions
-                .retain(|&(relation, _), _| !changed(relation));
-            let appended = effects.positions.iter().copied();
-            sequencing
-                .positions
-                .extend(appended.filter(|((relation, _), _)| changed(*relation)));
-        }
+        Ok(batch) => sequencing.keep_positions(&batch.changed, &written, &effects.positions),
         Err(_) => sequencing.positions.clear(),
     }
     // Only the WAL guard confirms rollback. Retire the projections so a
