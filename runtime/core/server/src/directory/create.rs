@@ -916,6 +916,9 @@ pub(crate) struct Shared {
     pub(super) awaiting_projection: tokio::sync::Notify,
     #[cfg(test)]
     pub(super) awaited_sources: tokio::sync::watch::Sender<BTreeSet<SpaceId>>,
+    /// The runs of rules that wait for the gate or to try again.
+    #[cfg(test)]
+    pub(super) resting_runs: tokio::sync::watch::Sender<BTreeSet<(SpaceId, SpaceId)>>,
     /// Keeps the sweeper from reopening fenced spaces.
     #[cfg(test)]
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
@@ -944,6 +947,8 @@ pub(crate) struct Shared {
     /// since. Empty at a start, for the files can have changed before it.
     revocations_read: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
+    /// The chain of rules that runs in each space (VIEW-70).
+    pub(super) chains: Mutex<BTreeMap<SpaceId, super::routing::Chain>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     /// What follows the gate for each space in `watchers`. Locked after it.
     pub(super) followed: Mutex<BTreeMap<SpaceId, tokio_util::sync::DropGuard>>,
@@ -963,6 +968,9 @@ pub(crate) struct Shared {
     pub(super) view_timers: Mutex<super::clock::Timers>,
     /// Limits the spaces that wait for `deliveries` at the end of a period.
     pub(super) view_refreshes: Arc<tokio::sync::Semaphore>,
+    /// Limits the rules that run outside the waves at one time. They have places
+    /// of their own, so that `deliveries` stays free for the pages.
+    pub(super) rule_runs: Arc<tokio::sync::Semaphore>,
     /// Host-level files: the catalog, the writer lock, parking and follow
     /// settings, file jobs. A space's own files (its record, data
     /// directory and restore journal) live here too unless it has a root
@@ -1268,6 +1276,10 @@ impl Directory {
             }
         }
         let catalog = Catalog::open(&root, records || data)?;
+        // The next start tries again. The other spaces do not wait for it.
+        if let Err(error) = remove_moved(&root) {
+            crate::auth::log_error("Cannot remove the files of a deleted space", error);
+        }
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
@@ -1294,6 +1306,8 @@ impl Directory {
             #[cfg(test)]
             awaited_sources: Default::default(),
             #[cfg(test)]
+            resting_runs: Default::default(),
+            #[cfg(test)]
             hold_fences: Default::default(),
             #[cfg(test)]
             issue_busy: Default::default(),
@@ -1304,6 +1318,7 @@ impl Directory {
             federation: Default::default(),
             waves: Default::default(),
             published: Default::default(),
+            chains: Default::default(),
             watchers: Default::default(),
             followed: Default::default(),
             commits: Default::default(),
@@ -1320,6 +1335,7 @@ impl Directory {
             calling: Default::default(),
             view_timers: Default::default(),
             view_refreshes: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
+            rule_runs: Arc::new(tokio::sync::Semaphore::new(workers.div_ceil(2))),
             preview_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
@@ -1479,9 +1495,17 @@ fn reconcile(
     let recovered = SpaceSlot::new(read_registration(root, id)?);
     match recovered.record {
         Registration::Active { owner, .. } if owner == active.owner => {
-            if let Some(live) = recovered.open(root, policy, id, effects)? {
+            if let Some(mut live) = recovered.open(root, policy, id, effects)? {
                 super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
-                let live = live.drain_issues(None, policy)?.0;
+                // The server can have stopped after the last commit and before
+                // the catalog had the rules in other spaces that it evaluates.
+                // The session that made the commit has ended.
+                let head = live.core.store().read(|s| s.image_positions())?;
+                let cut = (head.generation, head.space_position);
+                let writer = super::routing::RuleWriter::ended(PrincipalId(owner));
+                catalog.queue_rules(id, cut, &writer, &catalog.unqueued_rules(id, cut)?)?;
+                // A scan can read other spaces, which only an open directory has.
+                let scans = live.restore_scans()?;
                 if !live.core.store().list_follows()?.is_empty() {
                     catalog.replace_follows(id, &super::follow::index(&live)?)?;
                     checkpoint(root, id, live.core.store())?;
@@ -1498,7 +1522,7 @@ fn reconcile(
                         .iter()
                         .map(|(&ingress, &at)| (id, ingress, at)),
                 );
-                let pending = live.application.undelivered();
+                let pending = scans || live.application.undelivered();
                 let dirty = live.park()?;
                 if !pending && !dirty {
                     catalog.parked(id)?;
@@ -1665,11 +1689,44 @@ pub(super) fn remove_deleted(
     cleared
 }
 
+/// Removes the directory of a space, which moves away first. Another space can
+/// read the database at this moment, and SQLite then makes a file beside it.
 pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
     let path = layout::locate(&root.join("data"), id)?;
+    let moved = moved_data(root, id);
+    let tree = root.join("data");
+    // An earlier removal can have failed.
+    if moved.try_exists()? {
+        fs::remove_dir_all(&moved)?;
+        File::open(&tree)?.sync_all()?;
+    }
     if path.try_exists()? {
-        fs::remove_dir_all(&path)?;
+        fs::rename(&path, &moved)?;
         File::open(path.parent().unwrap())?.sync_all()?;
+        File::open(&tree)?.sync_all()?;
+        fs::remove_dir_all(&moved)?;
+        File::open(&tree)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Begins the name of a space's directory during its removal. The walk over the
+/// spaces leaves such a name out.
+const MOVED: &str = ".tmp-";
+
+fn moved_data(root: &Path, id: SpaceId) -> PathBuf {
+    root.join("data").join(format!("{MOVED}{}", hex(&id)))
+}
+
+/// Finishes the removals that a stop interrupted.
+fn remove_moved(root: &Path) -> HostResult<()> {
+    let tree = root.join("data");
+    for entry in fs::read_dir(&tree)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(MOVED) {
+            fs::remove_dir_all(entry.path())?;
+            File::open(&tree)?.sync_all()?;
+        }
     }
     Ok(())
 }
@@ -1858,7 +1915,7 @@ impl SpaceSlot {
             } else {
                 directory.catch_up(id)?;
             }
-            if let Some(live) = self.reopen(directory, id)? {
+            if let Some(mut live) = self.reopen(directory, id)? {
                 directory.failed_effects.lock().unwrap().remove(&id);
                 if let Some(cut) = super::restore::transfer_engine_intent(
                     live.core.store(),
@@ -1871,10 +1928,16 @@ impl SpaceSlot {
                         .ok_or("Directory stopped")?
                         .resume_cut(cut, None)?;
                 }
-                let mut live = live;
                 live.application.plans = SpacePlans::new(directory.plans.clone());
-                live = live.drain_issues(None, &directory.policy)?.0;
                 directory.prepare_live(id, &mut live, self.home(id))?;
+                // The rules can read other spaces, so the space needs the
+                // directory first.
+                if live.restore_scans()? {
+                    live = live.drain_issues(None, &directory.policy)?.0;
+                    live = live.advance_image(&directory.policy)?;
+                    let shared = directory.weak.upgrade().ok_or("Directory stopped")?;
+                    shared.finish_sources(&mut live)?;
+                }
                 directory.following.watch(&mut live)?;
                 // The deliveries wait for the turn that opened the space.
                 if let Some(shared) = directory.weak.upgrade() {
@@ -2068,9 +2131,9 @@ impl Shared {
 
     /// Waits for the writer on behalf of work the gate has already admitted,
     /// whose permit the turn then holds.
-    // A source cannot publish the next writer's rows until its rule
-    // consumers have evaluated the current cut. Projection reads still
-    // need the source turn while that wave is in flight.
+    // A source cannot publish the next writer's rows until the spaces of its
+    // wave have read the current cut. Projection reads still need the source
+    // turn while that wave is in flight.
     pub(super) async fn turn_holding(&self, id: SpaceId, permit: Option<WritePermit>) -> Turn {
         self.adopt_runtime();
         let mut turn = loop {
@@ -2090,6 +2153,13 @@ impl Shared {
         let lease = self.lease(id);
         let guard = lease.slot.clone().lock_owned().await;
         lease.turn(guard)
+    }
+
+    /// The turn of `id`, if nobody has it or waits for it.
+    pub(super) fn free_turn(&self, id: SpaceId) -> Option<Turn> {
+        let lease = self.lease(id);
+        let guard = lease.slot.clone().try_lock_owned().ok()?;
+        Some(lease.turn(guard))
     }
 
     /// The turns of `spaces` for one read. Returns `None` if the gate refuses a
@@ -2211,9 +2281,7 @@ impl Shared {
     }
 
     pub(super) fn available(&self, id: SpaceId) -> Result<Turn, Unavailable> {
-        let lease = self.lease(id);
-        let guard = lease.slot.clone().try_lock_owned();
-        let mut turn = lease.turn(guard.map_err(|_| Unavailable::Busy)?);
+        let mut turn = self.free_turn(id).ok_or(Unavailable::Busy)?;
         turn.permit = self.admit_local(id).map_err(Unavailable::Refused)?;
         Ok(turn)
     }
@@ -2373,6 +2441,10 @@ impl Shared {
             .unwrap()
             .retain(|id, _| watchers.contains_key(id));
         self.published
+            .lock()
+            .unwrap()
+            .retain(|id, _| registry.slots.contains_key(id));
+        self.chains
             .lock()
             .unwrap()
             .retain(|id, _| registry.slots.contains_key(id));
@@ -2728,7 +2800,8 @@ impl Shared {
     pub(super) fn reopen_fenced(self: &Arc<Self>, mut turn: Turn) {
         let id = turn.id;
         // A wave settles its causes by whether a participant is fenced when it
-        // ends, so a participant fenced during a wave stays so until then.
+        // ends, so a participant fenced during a wave stays so until then. A run
+        // of rules learns from each attempt whether a fence ended it.
         if !turn.slot.fenced() || self.waves.lock().unwrap().reserved.contains_key(&id) {
             return;
         }
@@ -2789,6 +2862,7 @@ impl Shared {
             for (id, ingress, deadline) in deadlines {
                 shared.schedule_issue(id, HeldBy::Commit(ingress), deadline, Default::default());
             }
+            shared.resume_stalled()?;
         }
         let mut recovering = self.recovering.lock().unwrap();
         if deliver {
@@ -2988,7 +3062,7 @@ impl Shared {
         Ok(())
     }
 
-    fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
+    pub(super) fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
         let id = turn.id;
         self.revocations_read.lock().unwrap().remove(&id);
         let slot = &mut turn.slot;
@@ -3212,6 +3286,52 @@ async fn settlement_keeps_an_earlier_sorting_subscriber_with_its_hub() -> HostRe
         shared.settlement_blocked(BTreeSet::new(), ancestors),
         [subscriber, hub].into()
     );
+    Ok(())
+}
+
+/// SQLite makes the index of the write-ahead log for whoever opens the database,
+/// which can be while its directory is removed.
+#[test]
+fn the_files_of_a_space_go_while_others_open_its_database() -> HostResult<()> {
+    use commonfabric_core_store::binding::ParkedRead;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let id = [7; 32];
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("data"))?;
+    let kept = dir.path().join("space.sqlite");
+    Store::open(&kept)?.park()?;
+    ParkedRead::open(&kept)?;
+    let data = layout::prepare(&dir.path().join("data"), id)?;
+    let file = data.join("space.sqlite");
+    let (done, opened) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let removals = || -> HostResult<()> {
+        for _ in 0..100 {
+            fs::create_dir(&data)?;
+            fs::copy(&kept, &file)?;
+            // Somebody reads the space when its removal begins.
+            let before = opened.load(Ordering::Relaxed);
+            while opened.load(Ordering::Relaxed) == before {
+                std::thread::yield_now();
+            }
+            remove_data(dir.path(), id)?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let read = ParkedRead::open(&file);
+                    opened.fetch_add(usize::from(read.is_ok()), Ordering::Relaxed);
+                }
+            });
+        }
+        let removed = removals();
+        done.store(true, Ordering::Relaxed);
+        removed
+    })?;
+    assert!(!data.exists());
+    assert!(!moved_data(dir.path(), id).exists());
     Ok(())
 }
 
