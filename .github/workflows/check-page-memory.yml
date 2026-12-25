@@ -1,0 +1,29 @@
+# One measurement with generated data. Nothing is deployed. The branch is deleted afterwards.
+name: Measure the page memory of SQLite (not a release)
+
+on:
+  push:
+    branches: [claude/measure-page-memory]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the same source twice
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cd runtime/core
+          cargo build --locked --release -p commonfabric-core-cf --bin cf
+          cp target/release/cf "$RUNNER_TEMP/out/cf-shared"
+          LIBSQLITE3_FLAGS=-USQLITE_ENABLE_MEMORY_MANAGEMENT cargo build --locked --release -p commonfabric-core-cf --bin cf
+          cp target/release/cf "$RUNNER_TEMP/out/cf-separate"
+          ! cmp "$RUNNER_TEMP/out/cf-shared" "$RUNNER_TEMP/out/cf-separate"
+      - name: Measure
+        run: python3 measure/memory.py "$RUNNER_TEMP/out" "$PWD/runtime/core/workloads/mail/main.ts" "$RUNNER_TEMP/stores"
