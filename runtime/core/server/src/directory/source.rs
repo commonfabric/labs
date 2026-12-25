@@ -728,15 +728,43 @@ fn stored_request(
     Ok(request)
 }
 
-/// An old source can fail with this compiler or exceed a new limit.
-fn no_longer_compiles(error: &CompileError) -> bool {
-    matches!(
-        error,
+/// Why the installed source gives no second plan, or the error that ends the save.
+/// An old source can fail with this compiler or exceed a new limit. Where the
+/// compiler may loosen nothing, a compile that the server did not finish ends the
+/// save, because the next one can succeed.
+fn no_basis(
+    error: CompileError,
+    needed: Needed,
+    never_relax: bool,
+) -> Result<Unjudged, CompileError> {
+    match error {
+        CompileError::Timeout | CompileError::CompilerFailed if never_relax => Err(error),
         CompileError::SizeLimit
-            | CompileError::MemoryLimit
-            | CompileError::Timeout
-            | CompileError::CompilerFailed
-    )
+        | CompileError::MemoryLimit
+        | CompileError::Timeout
+        | CompileError::CompilerFailed => Ok(Some(FAILED)),
+        _ if needed == Needed::Report => Ok(None),
+        _ => Err(error),
+    }
+}
+
+#[test]
+fn an_unfinished_compile_ends_a_save_only_where_the_compiler_may_loosen_nothing() {
+    use Needed::{Report, Verdict};
+    let busy = || CompileError::Busy { retry_after_ms: 1 };
+    for unfinished in [|| CompileError::Timeout, || CompileError::CompilerFailed] {
+        assert!(matches!(
+            no_basis(unfinished(), Verdict, false),
+            Ok(Some(FAILED))
+        ));
+        assert!(no_basis(unfinished(), Verdict, true).is_err());
+    }
+    for never_relax in [false, true] {
+        let refused = no_basis(CompileError::MemoryLimit, Verdict, never_relax);
+        assert!(matches!(refused, Ok(Some(FAILED))));
+        assert!(no_basis(busy(), Verdict, never_relax).is_err());
+        assert!(matches!(no_basis(busy(), Report, never_relax), Ok(None)));
+    }
 }
 
 async fn wait(submitted: Submitted) -> Compilation {
@@ -789,7 +817,7 @@ impl Compilations {
 
     /// Compiles the installed source again where the comparison with
     /// `compiled` can depend on it. If the server has no capacity for that and the
-    /// verdict needs it, the save fails and the owner can send it again.
+    /// verdict needs it, the save fails and the owner can send it again (`no_basis`).
     async fn judge(
         &mut self,
         (request, response): (CompileRequest, CompileResponse),
@@ -800,6 +828,7 @@ impl Compilations {
         let Some(installed) = installed else {
             return Ok((request, response));
         };
+        let never_relax = installed.never_relax;
         // This decodes a whole plan.
         let compare = move || (installed.needs_basis(&response), response, installed.source);
         let (needed, response, source) = tokio::task::spawn_blocking(compare)
@@ -809,9 +838,8 @@ impl Compilations {
             (Err(why), _) => Err(why),
             (Ok(_), Err(_)) => Err(Some(FAILED)),
             (Ok(needed), Ok(again)) => match wait(submit(pool, peer, &again)).await {
-                Err(error) if no_longer_compiles(&error) => Err(Some(FAILED)),
-                Err(_) if needed == Needed::Report => Err(None),
-                result => Ok(result?),
+                Ok(compiled) => Ok(compiled),
+                Err(error) => Err(no_basis(error, needed, never_relax)?),
             },
         };
         self.recompiled.insert(source.bundle_hash, recompiled);
@@ -1240,6 +1268,14 @@ impl Live {
             compilations.basis(bundle)
         };
         let again = basis.as_ref().ok().map(Prepared::basis).transpose()?;
+        let unjudged = basis.as_ref().err().copied().flatten();
+        if let Some((why, version)) = unjudged.zip(current)
+            && version.1 != prepared.hash
+            && let Ok(plan) = self.core.plan(PlanHash(version.1))
+            && self.core.never_relaxes(&plan).unwrap_or(true)
+        {
+            notices.push(unchecked(&files, why));
+        }
         if peer.access(self) != Some(core::Role::Owner) {
             return Ok((
                 reply.failure(ReasonClass::NotFound, SaveResult::Refused),
@@ -1290,7 +1326,6 @@ impl Live {
                 .collect(),
             refusal: None,
         };
-        let unjudged = basis.as_ref().err().copied().flatten();
         let saved = match result {
             Ok(core::SaveResult::Checked(check)) => {
                 reply.options.report = Some(report(&check.comparison));
@@ -1369,6 +1404,23 @@ impl Live {
                 .read(|s| Ok(s.image_positions()?.space_position + 1))?;
         }
         Ok((Some(bytes), true))
+    }
+}
+
+/// Tells the owner that the save was accepted without the check that a statement of
+/// LIFE-91 asks for.
+fn unchecked(files: &SourceFiles, why: &str) -> wire::Diagnostic {
+    wire::Diagnostic {
+        file: files.entry.clone(),
+        line: 1,
+        column: 1,
+        rule: "never-relax".into(),
+        severity: wire::Severity::Notice,
+        message: format!(
+            "The source or an owner states that no runtime update loosens this pattern. \
+             The server could not tell what the compiler loosened, because {why}. \
+             It judged only the labels of stored rows"
+        ),
     }
 }
 
@@ -1857,14 +1909,21 @@ fn diagnosis(reason: SaveRefusal) -> Option<(&'static str, String)> {
         SaveRefusal::HeldBack {
             difference,
             by_owner,
+            by_source,
         } => {
             let Difference { kind, part, at } = difference;
             let at = at.map(|at| format!(" {at}")).unwrap_or_default();
-            let who = if by_owner {
-                "An owner states that no runtime update loosens this pattern. \
-                 `cf runtime-updates SPACE INSTANCE allow` withdraws that"
-            } else {
-                "The pattern's source states that no runtime update loosens it"
+            let who = match (by_owner, by_source) {
+                (true, false) => {
+                    "An owner states that no runtime update loosens this pattern. \
+                     `cf runtime-updates SPACE LINEAGE allow` withdraws that"
+                }
+                (true, true) => {
+                    "The source and an owner state that no runtime update loosens this. \
+                     `cf runtime-updates SPACE LINEAGE allow` withdraws only what the \
+                     owner states"
+                }
+                (false, _) => "The source states that no runtime update loosens this",
             };
             let message = format!(
                 "The compiler and not the source changed this: {}, at {part}{at}. {who}. \
@@ -1923,13 +1982,14 @@ fn a_refused_save_reports_its_class_and_rule() {
                     at: Some(5),
                 },
                 by_owner: false,
+                by_source: true,
             },
             "invalid",
             None,
             rejected(
                 "never-relax",
                 "The compiler and not the source changed this: writers, at handler 5. \
-                 The pattern's source states that no runtime update loosens it. \
+                 The source states that no runtime update loosens this. \
                  A source that states the stricter form itself can be saved",
             ),
         ),

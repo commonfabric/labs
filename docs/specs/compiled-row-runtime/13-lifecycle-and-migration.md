@@ -254,10 +254,13 @@ source with the plan.
   anything that this result loosens, in the pattern itself or in one that it
   embeds. The refusal names the change and says whether the source or an owner
   made the statement. So a source that states the stricter form itself is
-  accepted. Changes are compared by their place. If the compiler and the source
-  both let another handler write one field, the save is refused. In the cases
+  accepted. Changes are compared by their place, and an embedded pattern is
+  also found where the source moved it. If the compiler and the source both
+  let another handler write one field, the save is refused. In the cases
   above where the stored bundle gives no second plan, nobody can tell which
-  changes the compiler made. Then only the labels of stored rows are judged.
+  changes the compiler made. Then only the labels of stored rows are judged,
+  and the report of the save says why. A second compile that the server did
+  not finish is no such case. The save then fails and can be sent again.
 
   This holds for the saves that owners send. A server installs the patterns
   it ships, and the releases of a follow, against the plan the space runs
@@ -288,19 +291,18 @@ source with the plan.
   compares again. Spaces that run one release share the result of one
   compile. The server runs these compiles one at a time, under its own
   principal's bounds (SERVER-53).
-- **LIFE-91.** A pattern's source, or an owner for an instance, may state
-  that a runtime update never loosens anything. This covers all that a
+- **LIFE-91.** A pattern's source, or an owner for a lineage in a space, may
+  state that a runtime update never loosens anything. This covers all that a
   comparison of the two plans shows: labels, writers, required gestures,
   and integrity floors, and a writer that the new plan adds. Such an
   update is then not installed in that space until an owner admits it.
   What counts is the statement that applied when the update began. A new
   plan cannot remove it, and only an owner ends one that an owner made.
-  Because all instances of a lineage in a space run one plan (LIFE-15),
-  the statement on one instance holds back all of them. It stays when that
-  instance is removed, because whoever made an instance can remove it. It ends
-  when an owner withdraws it through any instance, or forgets the lineage. A
-  statement in the source of a pattern also covers the patterns that it embeds,
-  and one in the source of an embedded pattern covers that pattern. Where the
+  An owner's statement stays until an owner withdraws it or forgets the
+  lineage. Whoever removes an instance does not end it. A statement in the
+  source of a pattern also covers the patterns that it embeds, and one in the
+  source of an embedded pattern covers that pattern. A release that a follow
+  installs is the publisher's update, so no statement holds it back. Where the
   core no longer runs the plan they hold, the instances stop until an owner
   decides. The statement is off by default, and no surface offers it unasked.
 - **LIFE-92.** A build that replaces a form of plan, or an operation's
@@ -1177,12 +1179,13 @@ an outcome, a retry key, and a place in the batch log
   release that an owner has taken over is judged in the same way once a
   server got its plan from its bundle, and against the installed plan alone
   before.
-- **T-LIFE-31. An update that may not loosen.** An owner states about one of
-  two instances of a lineage that no runtime update loosens it. A save whose
+- **T-LIFE-31. An update that may not loosen.** An owner states that no
+  runtime update loosens a pattern of the space. A save whose
   label only a newer compiler made looser is then refused, also after a
   restart and after a writer has removed the instance that the writer made. It
   is admitted before the statement and after an owner withdraws it. The same
-  holds for the label of a view, and for a label of an embedded pattern. A
+  holds for the label of a view, for a label of an embedded pattern, also if
+  the source moves it into another pattern, for a rehearsal, and for a merge. A
   source that states the stricter label itself is admitted throughout. A
   statement in the source has the same effect, and the next source cannot drop
   it together with the label. A member who is no owner can neither make nor

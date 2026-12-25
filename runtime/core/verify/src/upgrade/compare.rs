@@ -244,34 +244,52 @@ pub fn loosened(
             let all = differences(before, after).into_iter();
             found.extend(all.filter(|d| d.kind.loosens()).map(|d| (plan, d)));
         }
-        for (id, uses) in zip(&before.sub_plans, &after.sub_plans) {
+        for (id, (used, later)) in zip(&before.sub_plans, &after.sub_plans) {
             // What a new use can write is a difference of the plan that has it.
-            let (Some(x), Some(y)) = uses else { continue };
+            let Some(used) = used else { continue };
             // The hash of a plan covers the plans that it links.
-            if x.target == y.target {
+            if later.is_some_and(|later| later.target == used.target) {
                 continue;
             }
-            let next = match (&x.target, &y.target) {
-                (SubPlanTarget::Plan { hash: x }, SubPlanTarget::Plan { hash: y }) => {
-                    let plans = old.plans.get(x).zip(new.plans.get(y));
-                    plans.map(|plans| (*x, *y, plans))
-                }
-                _ => None,
+            let child = match &used.target {
+                SubPlanTarget::Plan { hash } => old.plans.get_key_value(hash),
+                SubPlanTarget::Reference { .. } => None,
             };
-            match next {
-                Some((x, y, (before, after))) => {
-                    if seen.insert((x, y, stated)) {
-                        pending.push((Some(x), before, after, stated));
+            let after: Vec<_> = match later.map(|later| &later.target) {
+                Some(SubPlanTarget::Plan { hash }) => {
+                    new.plans.get_key_value(hash).into_iter().collect()
+                }
+                Some(SubPlanTarget::Reference { .. }) => vec![],
+                // The source can use the same pattern in another place.
+                None => {
+                    let same = |plan| child.is_some_and(|(_, child)| same_pattern(child, plan));
+                    new.plans.iter().filter(|(_, plan)| same(plan)).collect()
+                }
+            };
+            match child {
+                Some((&x, before)) if !after.is_empty() => {
+                    for (&y, after) in after {
+                        if x != y && seen.insert((x, y, stated)) {
+                            pending.push((Some(x), before, after, stated));
+                        }
                     }
                 }
-                None if stated => {
+                _ if stated && later.is_some() => {
                     found.insert((plan, unpaired(Some(id.0))));
                 }
-                None => {}
+                _ => {}
             }
         }
     }
     found
+}
+
+/// Whether two plans were compiled from one declaration. The lock numbers what a
+/// pattern exports by the pattern's name, and not by where it is used.
+fn same_pattern(one: &ExecutablePlan, other: &ExecutablePlan) -> bool {
+    let verbs = &other.interface.verbs;
+    one.views.keys().any(|id| other.views.contains_key(id))
+        || one.interface.verbs.keys().any(|id| verbs.contains_key(id))
 }
 
 /// A linked plan without a counterpart in the other compile.
@@ -431,6 +449,41 @@ impl<'a> Pair<'a> {
     ) {
         let (a, b) = (policy(self.old, old), policy(self.new, new));
         self.policy(part, at, a, b);
+    }
+
+    // The floor of a relation holds for each field too. So where a restriction only
+    // moved between the two, the readers of the field stay the same.
+    fn field_floor(
+        &mut self,
+        at: u32,
+        old: (&RelationPolicies, Option<PolicyId>),
+        new: (&RelationPolicies, Option<PolicyId>),
+    ) {
+        let readers = |plan: &'a ExecutablePlan, (relation, field): (&RelationPolicies, _)| {
+            let own = policy(plan, field).map(|p| &p.confidentiality);
+            let floors = [policy(plan, relation.declared_floor), policy(plan, field)];
+            let floors = floors.into_iter().flatten();
+            let clauses = floors.flat_map(|p| p.confidentiality.clauses.iter().cloned());
+            let clauses = clauses.collect();
+            (own, Confidentiality { clauses })
+        };
+        let ((a, x), (b, y)) = (readers(self.old, old), readers(self.new, new));
+        for (kind, holds) in [
+            (
+                Kind::ConfidentialityRelaxed,
+                restricts(a, b) || restricts(Some(&x), Some(&y)),
+            ),
+            (
+                Kind::ConfidentialityTightened,
+                restricts(b, a) || restricts(Some(&y), Some(&x)),
+            ),
+        ] {
+            if !holds {
+                self.note(kind, "floor", Some(at));
+            }
+        }
+        let (a, b) = (policy(self.old, old.1), policy(self.new, new.1));
+        self.integrity("floor", at, a, b);
     }
 
     // What a ceiling bounds has to flow to it, so a higher one lets more pass.
@@ -709,7 +762,9 @@ impl<'a> Pair<'a> {
                 source,
             } = a;
             // Only the person that the owner column names can change a statement.
-            self.same(Kind::Writers, "statement", at, kind, &b.kind);
+            if *kind != b.kind {
+                self.writers("statement", at, *kind == RowKind::Record);
+            }
             if *owner_column != b.owner_column {
                 self.writers("owner", at, owner_column.is_none());
             }
@@ -759,7 +814,7 @@ impl<'a> Pair<'a> {
                 self.same(Kind::Stored, "nested path", at, nested_path, &y.nested_path);
                 self.same(Kind::Stored, "storage", at, storage, &y.storage);
                 self.default(Kind::Stored, at, *default, y.default);
-                self.policies("floor", at, *floor, y.floor);
+                self.field_floor(at, (p, *floor), (q, y.floor));
                 self.write_ceiling(at, (p, Some(x)), (q, Some(y)));
             }
             // An ordered index is numbered by position too.

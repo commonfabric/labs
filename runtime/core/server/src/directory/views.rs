@@ -290,7 +290,7 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
             ],
             Remove => &[("instance", "bytes")],
             Forget => &[("lineage", "bytes")],
-            RuntimeUpdates => &[("instance", "bytes"), ("neverRelax", "bool")],
+            RuntimeUpdates => &[("lineage", "bytes"), ("neverRelax", "bool")],
             Recover | Branch => &[("position", "bytes")],
             Merge | Discard => &[("branch", "bytes")],
             Undo => &[("event", "bytes"), ("sender?", "bytes")],

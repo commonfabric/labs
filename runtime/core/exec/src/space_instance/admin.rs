@@ -155,11 +155,12 @@ pub enum SaveRefusal {
     Upgrade(UpgradeRejection),
     MigrationRequired,
 
-    /// The compiler loosened this and the source did not. The pattern's source or,
-    /// with `by_owner`, an owner states that no runtime update may (LIFE-91).
+    /// The compiler loosened this and the source did not. An owner, the source, or
+    /// both state that no runtime update may (LIFE-91).
     HeldBack {
         difference: Difference,
         by_owner: bool,
+        by_source: bool,
     },
 
     /// The installation did not fit in one commit (STORE-83).
@@ -255,8 +256,8 @@ pub(super) struct Administration {
     binders: BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>,
     removed: HashMap<Id, std::ops::Range<u64>>,
     // The lineages whose plans no runtime update may loosen, by an owner's
-    // statement. It outlives the instance that the owner named, because anyone who
-    // made an instance can remove it.
+    // statement. Removing an instance ends none, because anyone who made an
+    // instance can remove it.
     never_relax: BTreeSet<LineageId>,
     root_made: bool,
     root: Option<Id>,
@@ -1669,13 +1670,16 @@ impl SpaceInstance {
             let held = self.held_back(saved, verified, update.plan, update.imports)?;
             if !held.is_empty() {
                 let left = self.held_back(saved, verified, root.plan, imports)?;
-                refusal =
-                    held.intersection(&left)
-                        .next()
-                        .map(|&(_, difference)| SaveRefusal::HeldBack {
-                            difference,
-                            by_owner: self.admin.never_relax.contains(&lineage),
-                        });
+                if let Some(first) = held.intersection(&left).next() {
+                    let next: &ExecutablePlan = update.plan;
+                    let next = (next, update.imports);
+                    let source = self.loosened(saved, verified, next, false)?;
+                    refusal = Some(SaveRefusal::HeldBack {
+                        difference: first.1,
+                        by_owner: self.admin.never_relax.contains(&lineage),
+                        by_source: source.contains(first),
+                    });
+                }
             }
         }
         // A source installation can only apply changes that need no
@@ -2709,23 +2713,22 @@ impl SpaceInstance {
         })
     }
 
-    /// States that no runtime update may loosen the pattern of an instance, or
-    /// withdraws what an owner stated before (LIFE-91). All instances of a lineage
-    /// run one plan, so this holds for the lineage. It leaves a statement in the
-    /// pattern's source as it is.
+    /// States that no runtime update may loosen the pattern of a lineage, or
+    /// withdraws what an owner stated before (LIFE-91). It leaves a statement in
+    /// the pattern's source as it is.
     pub fn set_runtime_updates(
         &mut self,
         session: Session,
-        id: Id,
+        lineage: LineageId,
         never_relax: bool,
         now_ms: i64,
     ) -> Result<()> {
         let actor = session.principal;
         self.owner(actor)?;
-        let instance = self.admin.instances.get(&id).ok_or(ReasonClass::NotFound)?;
-        let change = Change::RuntimeUpdates(instance.lineage, never_relax);
+        self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
         let verb = SpaceVerbId::RuntimeUpdates;
-        let call = self.invocation(actor, verb, None, *id.as_bytes(), now_ms)?;
+        let call = self.invocation(actor, verb, None, lineage.0, now_ms)?;
+        let change = Change::RuntimeUpdates(lineage, never_relax);
         self.write_admin(call, change, |_| Ok(()))
     }
 
@@ -2749,6 +2752,18 @@ impl SpaceInstance {
         next: &ExecutablePlan,
         imports: &[SourcePlan<'_>],
     ) -> Result<BTreeSet<(Option<PlanHash>, Difference)>> {
+        let stated = self.admin.never_relax.contains(&installed.header.lineage);
+        self.loosened(saved, installed, (next, imports), stated)
+    }
+
+    // The same, where `stated` says whether an owner forbids it.
+    fn loosened(
+        &self,
+        saved: Saved,
+        installed: &ExecutablePlan,
+        (next, imports): (&ExecutablePlan, &[SourcePlan<'_>]),
+        stated: bool,
+    ) -> Result<BTreeSet<(Option<PlanHash>, Difference)>> {
         let linked = |all: Vec<_>| all.into_iter().collect::<BTreeMap<PlanHash, _>>();
         let before = linked(self.schema_imports(saved, installed).map_err(undecodable)?);
         let after = linked(
@@ -2757,7 +2772,6 @@ impl SpaceInstance {
         );
         let [old, new] =
             [(installed, &before), (next, &after)].map(|(root, plans)| Linked { root, plans });
-        let stated = self.admin.never_relax.contains(&installed.header.lineage);
         Ok(loosened(old, new, stated))
     }
 

@@ -236,13 +236,13 @@ pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Re
         Remove { space, instance } => (space, "remove", json!({"instance":row(space,instance)?})),
         RuntimeUpdates {
             space,
-            instance,
+            lineage,
             setting,
         } => (
             space,
             "runtime-updates",
             json!({
-                "instance": row(space, instance)?,
+                "lineage": lineage,
                 "neverRelax": *setting == Setting::NeverRelax,
             }),
         ),

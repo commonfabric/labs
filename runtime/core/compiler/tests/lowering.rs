@@ -938,6 +938,7 @@ fn a_pattern_states_that_no_runtime_update_loosens_it() {
         format!(
             "import {{ pattern, type PatternState, UI }} from '@commonfabric/pattern-language';\n\
              const render = {render};\n\
+             const stated = {{ runtimeUpdates: 'never-relax' }} as const;\n\
              export const Page = pattern({options});"
         )
     };

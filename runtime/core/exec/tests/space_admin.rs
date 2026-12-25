@@ -1265,9 +1265,8 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
     versions(&f.open());
 }
 
-/// T-LIFE-31. An owner states about one instance that no runtime update loosens its
-/// pattern. The statement holds for the lineage, because all its instances run one
-/// plan, and until an owner withdraws it.
+/// T-LIFE-31. An owner states that no runtime update loosens a pattern. That holds
+/// until an owner withdraws it, also while the pattern has no instance.
 #[test]
 fn a_save_keeps_what_an_owner_states_that_no_runtime_update_may_loosen() {
     let f = Fixture::new("never-relax");
@@ -1297,6 +1296,7 @@ fn a_save_keeps_what_an_owner_states_that_no_runtime_update_may_loosen() {
         Some(SaveRefusal::HeldBack {
             difference,
             by_owner: true,
+            by_source: false,
         }) => {
             assert_eq!(difference.kind.name(), "confidentiality relaxed");
             true
@@ -1307,20 +1307,17 @@ fn a_save_keeps_what_an_owner_states_that_no_runtime_update_may_loosen() {
         let all = s.lineages(OWNER).unwrap().into_iter();
         all.map(|v| v.never_relax).collect::<Vec<_>>()
     };
-    let instance = |s: &mut SpaceInstance, by| {
-        let created = s.instantiate(by, LINEAGE, &BTreeMap::new(), false, 100);
-        created.unwrap().instance_id
-    };
-    let (stated, other) = (instance(&mut s, writer), instance(&mut s, owner));
+    let created = s.instantiate(writer, LINEAGE, &BTreeMap::new(), false, 100);
+    let instance = created.unwrap().instance_id;
     assert!(!held(&mut s));
     assert_eq!(listed(&s), [false]);
 
-    policy(s.set_runtime_updates(writer, stated, true, 100));
+    policy(s.set_runtime_updates(writer, LINEAGE, true, 100));
     assert!(!held(&mut s));
-    s.set_runtime_updates(owner, stated, true, 100).unwrap();
+    s.set_runtime_updates(owner, LINEAGE, true, 100).unwrap();
     assert!(held(&mut s));
     assert_eq!(listed(&s), [true]);
-    policy(s.set_runtime_updates(writer, stated, false, 100));
+    policy(s.set_runtime_updates(writer, LINEAGE, false, 100));
 
     // The source can take back what the compiler loosened. What the source loosens
     // itself is refused as such.
@@ -1333,30 +1330,29 @@ fn a_save_keeps_what_an_owner_states_that_no_runtime_update_may_loosen() {
     ));
 
     // Whoever made an instance can remove it, and ends no statement of an owner.
-    s.remove(writer, stated, 100).unwrap();
+    s.remove(writer, instance, 100).unwrap();
     assert!(held(&mut s));
-    let gone = s.set_runtime_updates(owner, stated, false, 100);
-    assert!(matches!(
-        gone,
-        Err(AdminError::Refused(ReasonClass::NotFound))
-    ));
     drop(s);
 
     let mut s = f.open();
     assert!(held(&mut s), "after the server opens the space again");
-    s.set_runtime_updates(owner, other, false, 100).unwrap();
+    s.set_runtime_updates(owner, LINEAGE, false, 100).unwrap();
     assert!(!held(&mut s));
     assert_eq!(listed(&s), [false]);
 
     // The statement ends with the lineage, and it is about this lineage alone.
-    s.set_runtime_updates(owner, other, true, 100).unwrap();
+    s.set_runtime_updates(owner, LINEAGE, true, 100).unwrap();
     let mut unrelated = strict.clone();
     unrelated.header.lineage = LineageId([7; 32]);
+    let unknown = s.set_runtime_updates(owner, unrelated.header.lineage, true, 100);
+    assert!(matches!(
+        unknown,
+        Err(AdminError::Refused(ReasonClass::NotFound))
+    ));
     assert!(s.never_relaxes(&strict).unwrap());
     assert!(!s.never_relaxes(&unrelated).unwrap());
     unrelated.interface.never_relax = true;
     assert!(s.never_relaxes(&unrelated).unwrap());
-    s.remove(owner, other, 100).unwrap();
     s.forget(owner, LINEAGE, 100).unwrap();
     assert!(!s.never_relaxes(&strict).unwrap());
 }

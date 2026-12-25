@@ -466,11 +466,11 @@ cf read "$app/count"
   [number and text encodings](#read-and-call) for negative zero, NaN,
   infinities or unpaired surrogates. `remove SPACE INSTANCE` removes an instance.
   `forget SPACE LINEAGE` forgets an unused lineage.
-- `runtime-updates SPACE INSTANCE never-relax` states, as an owner, that no
-  update of the runtime loosens the instance's pattern, for example a label or
-  who may write. It holds for all instances of the same lineage in the space,
-  and it stays when the instance is removed. A save is then refused if it keeps
-  something that only a newer compiler loosened. `allow` withdraws the
+- `runtime-updates SPACE LINEAGE never-relax` states, as an owner, that no
+  update of the runtime loosens a pattern, for example a label or who may
+  write. A save is then refused if it keeps something that only a newer
+  compiler loosened. The statement does not hold back a release that a follow
+  installs, because that is the publisher's update. `allow` withdraws the
   statement. It leaves a statement in the pattern's source as it is. `lineages`
   shows the statement in the column `neverRelax`.
 - `delete SPACE` requests reviewed deletion of the space.

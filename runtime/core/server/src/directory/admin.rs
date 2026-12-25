@@ -471,9 +471,9 @@ impl Live {
                 let Value::Bool(never_relax) = arg(2)? else {
                     return Err(invalid());
                 };
-                let instance = Id::from_bytes(fixed(first)?);
+                let lineage = LineageId(fixed(first)?);
                 self.core
-                    .set_runtime_updates(session, instance, *never_relax, time)?;
+                    .set_runtime_updates(session, lineage, *never_relax, time)?;
             }
             (13, 1) => {
                 let image = super::branch::Image::fork(self, actor)?;

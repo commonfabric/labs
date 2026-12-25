@@ -912,6 +912,53 @@ fn a_linked_plan_without_a_counterpart_counts_as_loosened() {
     assert!(!found(&one, &plan(), true).contains(&missing));
 }
 
+/// The source moves the pattern that the compiler loosened, unchanged or with another
+/// change, into a pattern of its own.
+#[test]
+fn a_linked_plan_is_compared_where_the_source_moved_it() {
+    let [strict, loose, moved, frame] = [1, 2, 3, 4].map(|n| PlanHash([n; 32]));
+    let inner = |loose: bool| {
+        let mut plan = plan();
+        if loose {
+            plan.views.get_mut(&VIEW).unwrap().label = LabelExpr::Dynamic;
+        }
+        plan
+    };
+    let linking = |site: u32, target, view: u32| {
+        let mut plan = plan();
+        let mut used = child(Default::default());
+        used.target = SubPlanTarget::Plan { hash: target };
+        plan.sub_plans.insert(SubPlanUseId(site), used);
+        let exported = plan.views[&VIEW].clone();
+        plan.views = [(ViewId(view), exported)].into();
+        plan.interface.verbs = Default::default();
+        plan
+    };
+    let mut changed = inner(true);
+    changed.constants[0] = Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 2 },
+    };
+    let old = (linking(40, strict, 50), [(strict, inner(false))].into());
+    let found = |plans: Vec<(PlanHash, ExecutablePlan)>, root| {
+        let new: (_, BTreeMap<_, _>) = (root, plans.into_iter().collect());
+        let old: &(_, BTreeMap<_, _>) = &old;
+        let [old, new] = [old, &new].map(|(root, plans)| Linked { root, plans });
+        let found = loosened(old, new, true).into_iter();
+        let found = found.filter(|(at, _)| at.is_some());
+        found.map(|(at, d)| (at, d.kind)).collect::<Vec<_>>()
+    };
+    let relaxed = [(Some(strict), ConfidentialityRelaxed)];
+    let again = found(vec![(loose, inner(true))], linking(40, loose, 50));
+    assert_eq!(again, relaxed);
+    for (hash, plan) in [(loose, inner(true)), (moved, changed)] {
+        let plans = vec![(hash, plan), (frame, linking(41, hash, 51))];
+        assert_eq!(found(plans, linking(42, frame, 50)), relaxed);
+    }
+    let kept = vec![(strict, inner(false)), (frame, linking(41, strict, 51))];
+    assert_eq!(found(kept, linking(42, frame, 50)), []);
+}
+
 #[test]
 fn only_a_change_that_can_let_more_through_loosens() {
     let loosens = [ConfidentialityRelaxed, IntegrityRelaxed, Writers, Unpaired];
@@ -1406,6 +1453,15 @@ fn every_kind_of_change_is_listed_at_its_number() {
         changed(|plan| field(plan).floor = None),
         [(ConfidentialityRelaxed, "floor", Some(2))]
     );
+    // The rule of a relation holds for its fields. A restriction that moves there
+    // lets nobody else read the field, and one that moves back does.
+    let mut moved = plan();
+    let floor = field(&mut moved).floor.take();
+    relation(&mut moved).policies.declared_floor = floor;
+    let tightened = [(ConfidentialityTightened, "floor", Some(1))];
+    assert_eq!(between(&plan(), &moved), tightened);
+    let relaxed = [(ConfidentialityRelaxed, "floor", Some(1))];
+    assert_eq!(between(&moved, &plan()), relaxed);
     assert_eq!(
         changed(|plan| field(plan).ty.requires_integrity = Some(OTHER)),
         [(IntegrityTightened, "field type", Some(2))]
@@ -1520,6 +1576,12 @@ fn every_kind_of_change_is_listed_at_its_number() {
     assert_eq!(between(&owned, &plan()), [(Writers, "owner", Some(1))]);
     assert_eq!(
         changed(|plan| relation(plan).kind = RowKind::Statement { subject: FIELD }),
+        [(WritersRemoved, "statement", Some(1))]
+    );
+    let mut statement = plan();
+    relation(&mut statement).kind = RowKind::Statement { subject: FIELD };
+    assert_eq!(
+        between(&statement, &plan()),
         [(Writers, "statement", Some(1))]
     );
     let holes = || [(HoleId(0), INPUT)].into_iter().collect();
