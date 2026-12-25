@@ -806,36 +806,48 @@ async fn a_part_shows_what_an_instance_without_a_page_computes() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// Two parts of one pattern each create such an instance, and each shows what its
-/// own instance computes.
+/// Several instances of one pattern, created by parts of one pattern or by the page.
+/// Each part shows what its own instance computes.
 #[tokio::test]
-async fn two_parts_of_one_pattern_show_their_own_instances() {
+async fn parts_show_their_own_instances_of_one_pattern() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
-    let source = format!(
-        "{GREETING}export const Page = pattern((s:PatternState<State>)=>({{\
-         rename:rename(s),own:own(s),\
-         [UI]:<main><Card name={{s.name}}/><Card name={{s.mine}}/></main>}}));\
-         export default Page;"
-    );
-    let lock = pattern(&mut owner, space, &source, 20).await;
-    let app = instance(&mut owner, space, &lock, 21, &[]).await;
-    let mut n = 22;
-    for (verb, name, expected) in [
-        ("", "", ["Hello Ada", "Hello nobody"]),
-        ("rename", "Eve", ["Hello Eve", "Hello nobody"]),
-        ("own", "Flo", ["Hello Eve", "Hello Flo"]),
-    ] {
-        if !verb.is_empty() {
-            let name = Argument::Text(name.into());
-            call(&mut owner, app, verb, n, vec![("name", name)]).await;
-            n += 1;
-        }
-        let (_, painted) = Tab::open(&server, "Page", app, &lock).await;
-        assert_eq!(times(&painted, "Hello "), 2, "{expected:?}");
-        for text in expected {
-            assert_eq!(times(&painted, text), 1, "{text} of {expected:?}");
+    let cards = "<Card name={s.name}/>{s.people.map((one)=><Card name={one.name}/>)}";
+    let two = "<Shown greeting={shared}/><Shown greeting={private_}/>";
+    let created =
+        "const shared = Greeting({name:s.name}); const private_ = Greeting({name:s.mine});";
+    for (n, (created, content, before, after)) in [
+        (
+            "",
+            cards,
+            vec!["Ada", "Bea", "Cyd"],
+            vec!["Eve", "Bea", "Cyd"],
+        ),
+        (created, two, vec!["Ada", "nobody"], vec!["Eve", "nobody"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = 10 * n as u8 + 20;
+        let source = format!(
+            "{GREETING}export const Page = pattern((s:PatternState<State>)=>{{{created}\
+             return {{rename:rename(s),[UI]:<main>{content}</main>}};}});\
+             export default Page;"
+        );
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        for names in [before, after] {
+            let (_, painted) = Tab::open(&server, content, app, &lock).await;
+            for name in &names {
+                let text = format!("Hello {name}");
+                assert_eq!(times(&painted, &text), 1, "{text}: {content}");
+            }
+            assert_eq!(times(&painted, "Hello "), names.len(), "{content}");
+            if names[0] == "Ada" {
+                let name = Argument::Text("Eve".into());
+                call(&mut owner, app, "rename", n + 2, vec![("name", name)]).await;
+            }
         }
     }
 }
