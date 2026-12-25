@@ -521,6 +521,51 @@ impl Live {
         self.readable_instance(peer, id, branch)
     }
 
+    /// Whether a session may read what carries this label: with its own access if
+    /// `direct`, or for the person that it reads for.
+    fn admits(
+        &self,
+        peer: &super::Peer,
+        direct: bool,
+        label: &commonfabric_core_kernel::FactoredLabel,
+        labels: &commonfabric_core_store::labels::LabelStore,
+        branch: Option<u64>,
+    ) -> bool {
+        let allows = |person| {
+            let limit = peer.verified.limit_as(person);
+            crate::describe::clearance(person, labels, limit.as_ref()).allows(label)
+        };
+        direct && allows(peer.session.principal)
+            || branch.is_none() && peer.reader(self).is_some_and(allows)
+    }
+
+    /// The person of this session, who follows the delegated exports of an
+    /// instance.
+    pub(super) fn path_reader<'a>(
+        &'a self,
+        peer: &'a super::Peer,
+        branch: Option<u64>,
+    ) -> crate::resolve::PathReader<'a> {
+        // A policy that names the current person means the one whose access this
+        // read uses. A session that may not read here itself reads for another
+        // person, and only with the access of that person.
+        let access = peer.access(self);
+        let reads = access.is_some_and(|role| role.can_read());
+        let reader = || peer.reader(self).filter(|_| branch.is_none());
+        let person = (!reads).then(reader).flatten();
+        let direct = person.is_none() && access.is_some();
+        crate::resolve::PathReader::new(
+            crate::auth::did(&person.unwrap_or(peer.session.principal).0),
+            Box::new(move |label, labels| {
+                label
+                    .clone()
+                    .try_into()
+                    .is_ok_and(|shape| self.admits(peer, direct, &shape, labels, branch))
+            }),
+        )
+        .with_plans(&self.application.plans)
+    }
+
     /// Checks current authority and existence labels on a retained instance.
     pub(super) fn readable_instance(
         &self,
@@ -532,6 +577,7 @@ impl Live {
         // tests the session's bound on reads with `read_access`.
         peer.access(self)
             .or(peer.reader(self).map(|_| Role::Reader))?;
+        let direct = peer.access(self).is_some();
         let mut reader = self.reader.borrow_mut();
         let row = reader.read(|s| s.instance(id)).ok()??;
         let existence = if let Some(class) = reader.read(|s| s.instance_label(id)).ok()? {
@@ -544,13 +590,7 @@ impl Live {
                 confidentiality: l.confidentiality().to_vec(),
                 integrity: l.integrity().to_vec(),
             };
-            let allows = |person| {
-                let limit = peer.verified.limit_as(person);
-                crate::describe::clearance(person, &labels, limit.as_ref()).allows(l)
-            };
-            let direct = peer.access(self).is_some() && allows(peer.session.principal);
-            let delegated = branch.is_none() && peer.reader(self).is_some_and(allows);
-            if !l.exchange_units().is_empty() || !(direct || delegated) {
+            if !l.exchange_units().is_empty() || !self.admits(peer, direct, l, &labels, branch) {
                 return None;
             }
             label
@@ -873,7 +913,8 @@ impl Live {
                     return self.found(address, entity, unavailable(&row));
                 };
                 let kind = if let [name] = address.tokens() {
-                    let mut path = crate::resolve::ExportPath::default();
+                    let reader = self.path_reader(peer, branch);
+                    let mut path = crate::resolve::ExportPath::new(&reader);
                     loop {
                         let locks = crate::resolve::lock::retained(
                             self.core.store(),

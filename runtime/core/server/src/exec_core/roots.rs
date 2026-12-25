@@ -1073,6 +1073,15 @@ impl Roots {
             })
     }
 
+    /// The person whom a policy names as the current one: the actor, or the person
+    /// that the session reads for if the actor may not read here.
+    pub(super) fn current_person(&self, actor: ActingSession) -> PrincipalId {
+        if role(actor.principal, &self.roles).is_some_and(Role::can_read) {
+            return actor.principal;
+        }
+        self.reader(actor).unwrap_or(actor.principal)
+    }
+
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {
         self.sessions
             .get(&actor.id)
@@ -1136,6 +1145,12 @@ impl Roots {
                 .filter(|&id| id != 0)
                 .map(|id| labels.class_shape(id)),
         )
+    }
+
+    /// Whether this session also reads for another person.
+    pub(super) fn has_read_grant(&self, actor: ActingSession) -> bool {
+        let auth = self.sessions.get(&actor.id);
+        auth.is_some_and(|auth| auth.has_read_grant())
     }
 
     pub(super) fn check_shapes<'a>(

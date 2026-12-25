@@ -100,8 +100,9 @@ else.
   access, the installed plans, and authenticated instance bindings.
   For a result spread (LANG-61), the server checks access again at every
   provider. It follows only an absent name. A reserved name, an ambiguous
-  match, a denial, or a failed read ends that lookup. A repeated instance
-  or a path beyond sixteen edges stops traversal.
+  match, a denial, or a failed read ends that lookup, and so does an input
+  that the caller may not read. A repeated instance or a path beyond
+  sixteen edges stops traversal.
 
   Each inherited export retains its owning instance, lineage, plan hash,
   and identifier. The caller resolves the provider's address for a read,

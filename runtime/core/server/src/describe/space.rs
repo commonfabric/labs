@@ -100,6 +100,7 @@ impl Resolver<'_> {
         describe_path(
             store,
             request,
+            &self.path_reader(),
             |member, names| {
                 let id = Id::from_bytes(member.instance);
                 let instance = store.read(|s| s.instance(id)).ok()??;
