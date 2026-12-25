@@ -471,6 +471,7 @@ pub(crate) fn shows(
 }
 
 /// Applies field policy to an encoded value without decoding its payload.
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub(crate) fn project_label(
     world: &World,
     ty: &ir::FieldType,
