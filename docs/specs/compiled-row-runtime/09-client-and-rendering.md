@@ -132,10 +132,11 @@ dedicated worker.
   the server waits. When the last of these answers is applied, the field shows
   the latest value. The core's immediate result for the last edit, or for a
   gesture after it, does not wait once the field has reported its text
-  (CLIENT-10). If the answer to an edit says that a value is not kept (CALL-31),
-  the page has the only copy of the text. If the person is still in the field
-  and it shows that text, every value waits until they leave the field or it
-  reports another text. While an edit is unanswered, what the core received
+  (CLIENT-10). If the answer to the last edit says that a value is not kept
+  (CALL-31), the page may have the only copy of the text. If the person is
+  still in the field and it shows that text, or what the core's immediate
+  result made of it, values from the server wait until they leave the field or
+  it reports another text. While an edit is unanswered, what the core received
   before a gesture is painted before that gesture is submitted, because the
   reply contains both. When a view waits for a new baseline, that paint is not
   possible, and the text field values in the reply wait too. A composition

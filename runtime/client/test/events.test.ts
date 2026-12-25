@@ -430,12 +430,12 @@ describe("events", () => {
           const edits = f.renderer.pendingEdits;
           const document = { activeElement: focused ? f.host : null };
           Object.assign(f.host, { getRootNode: () => document });
-          const type = (value: string) => {
+          const type = (value: string, id = value) => {
             f.inner.value = value;
             f.host.dispatch(new CustomEvent("cf-input", { detail: { value } }));
             const gesture = f.events.at(-1)!;
             edits.start(gesture);
-            edits.sent(gesture, value);
+            edits.sent(gesture, id);
           };
           const show = (value: string) =>
             expect(f.renderer.apply([setHole(1, 0, value)])).toEqual([]);
@@ -470,6 +470,51 @@ describe("events", () => {
           f.type("mine too");
           f.show("mine too");
           f.renderer.pendingEdits.settle(() => false);
+          f.show("later");
+          expect(f.inner.value).toBe("later");
+        });
+
+        it("keeps what the handler made of it", () => {
+          const f = lost("mine");
+          expect(f.renderer.apply([setHole(1, 0, "MINE")], f.events[0]))
+            .toEqual([]);
+          f.answer("mine", "default");
+          expect(f.inner.value).toBe("MINE");
+        });
+
+        it("shows what a later gesture of the person makes of the field", () => {
+          const f = lost("mine");
+          f.answer("mine", "default");
+          f.submit("mine");
+          expect(f.renderer.apply([setHole(1, 0, "")], f.events.at(-1)))
+            .toEqual([]);
+          expect(f.inner.value).toBe("");
+          f.show("later");
+          expect(f.inner.value).toBe("later");
+        });
+
+        it("keeps it when the person submits the text", () => {
+          const f = lost("mine");
+          f.answer("mine", "default");
+          f.submit("mine");
+          f.renderer.pendingEdits.settle(() => false);
+          expect(f.inner.value).toBe("mine");
+        });
+
+        it("shows later values if only an earlier edit of the same text was lost", () => {
+          const f = lost("mine");
+          f.type("mine too");
+          f.type("mine", "again");
+          f.answer("mine", "mine");
+          f.renderer.pendingEdits.settle(() => false);
+          f.show("later");
+          expect(f.inner.value).toBe("later");
+        });
+
+        it("shows later values if the field lost the focus without an event", () => {
+          const f = lost("mine");
+          f.answer("mine", "default");
+          f.document.activeElement = null;
           f.show("later");
           expect(f.inner.value).toBe("later");
         });
