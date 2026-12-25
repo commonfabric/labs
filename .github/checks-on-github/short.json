@@ -1,12 +1,15 @@
 [
     {
         "pulls": [
-            "11200"
+            "11490"
         ],
-        "commit": "854943b5f8767329cc7be4ae209c9492a526187b",
-        "main": "325c85e95ec6771839f46d75b9be8540f46a327a",
+        "commit": "757ef0243963aaaf15329075ea359bfdf50c3602",
+        "main": "319ebf4156fc1174de2d098b00ae8b0b80b50fc2",
         "kinds": [
-            "browser runtime/shell/test/row-entry.test.ts"
+            "rust 2/2"
+        ],
+        "previous": [
+            "193741378f"
         ]
     }
 ]
