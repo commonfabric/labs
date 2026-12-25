@@ -436,13 +436,13 @@ impl Read<'_> {
         let plan = verified.executable();
         let policy = BrowserPolicy {
             time: self.policy.time,
+            position: self.policy.position,
+            viewer_role: self.policy.viewer_role,
+            space_members: self.policy.space_members.clone(),
             ..basis.policy.clone()
         };
         // A change outside of the rows empties the cache.
-        let same = demand.cache.retained() > 0
-            && demand.position == self.policy.position
-            && policy == *self.policy
-            && basis.grants == self.labels.grant_revision()
+        let same = policy == *self.policy
             && basis.policy.time <= self.policy.time
             && !basis.expiry.passed(self.policy.time as i64)
             && basis.positions.current(&self.page_positions(plan, demand))

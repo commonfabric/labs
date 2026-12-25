@@ -2226,10 +2226,6 @@ impl BrowserBindings {
                 if demand.targets_read.iter().any(|target| matches!(target, Target::Handle(handle) if changed.iter().any(|(_,id)|id==handle))) {
                     demand.links = Default::default();
                 }
-                if role_changed {
-                    demand.links = Default::default();
-                    demand.cache.park();
-                }
                 if let Some(w) = request {
                     demand.subscription.window = window(&w.window)?;
                     demand.cache.park();
@@ -2259,9 +2255,7 @@ impl BrowserBindings {
                 // delta of the page has to name them.
                 let kept = request.is_none()
                     && !unavailable
-                    && !role_changed
                     && demand.withdrawn.is_none()
-                    && peer.recipient.policy_position(sub) == Some(policy.position)
                     && (silent || demand.released_relations().next().is_none())
                     && read.unchanged(&verified, demand, peer.recipient.views(sub));
                 if kept && silent {
