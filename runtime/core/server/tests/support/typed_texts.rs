@@ -9,10 +9,13 @@ use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_protocol::argument::Argument;
 
 const PAGE: &str = r#"
-import {cfcAtom,handler,pattern,UI,type AnyOf,type AuthoredByCurrentUser,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
-const readers = [cfcAtom.user("ONE"), cfcAtom.user("TWO")] as const;
+import {handler,pattern,UI,type AnyOf,type AuthoredByCurrentUser,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Readers = readonly [AnyOf<readonly [
+    {type:"https://commonfabric.org/cfc/atom/User"; subject:"ONE"},
+    {type:"https://commonfabric.org/cfc/atom/User"; subject:"TWO"},
+]>];
 type State = {
-    shared: Confidential<Default<{url:string}[],[]>, readonly [AnyOf<typeof readers>]>;
+    shared: Confidential<Default<{url:string}[],[]>, Readers>;
     signed: Default<{url:AuthoredByCurrentUser<string>}[],[]>;
     noted: Default<{url?:string}[],[]>;
 };

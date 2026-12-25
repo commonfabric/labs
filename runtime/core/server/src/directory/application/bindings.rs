@@ -2877,7 +2877,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
                 "{s.bookmarks.map(b=><a href={b.url}>{b.label}</a>)}",
             ),
         ] {
-            check_link_copy(write, destination, LinkSource::CONTROL, LinkOutcome::Direct);
+            check_link_copy(write, destination, LinkSource::TYPED, LinkOutcome::Direct);
         }
     }
 
@@ -2886,7 +2886,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         check_link_copy(
             "s.bookmark=e.value;",
             r#"<span>{s.flag ? "Open" : "Closed"}</span><a href={s.bookmark}>Bookmark</a>"#,
-            LinkSource::CONTROL,
+            LinkSource::TYPED,
             LinkOutcome::Direct,
         );
     }
@@ -2903,7 +2903,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
                 r#"<a href={s.bookmarks.at(0)?.url ?? ""}>First</a>"#,
             ),
         ] {
-            check_link_copy(write, destination, LinkSource::CONTROL, LinkOutcome::Direct);
+            check_link_copy(write, destination, LinkSource::TYPED, LinkOutcome::Direct);
         }
     }
 
@@ -2937,7 +2937,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
             r#"for(const url of ["https://example.org/first",e.value]) s.bookmark=url;"#,
             "s.bookmark=either(s.flag,s.composed,e.value);",
         ] {
-            check_link_copy(write, link, LinkSource::CONTROL, LinkOutcome::Direct);
+            check_link_copy(write, link, LinkSource::TYPED, LinkOutcome::Direct);
         }
         for write in [
             r#"s.bookmark=e.value+"";"#,
@@ -2947,7 +2947,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
             "s.bookmark=`${e.value}`;",
             r#"s.bookmark=either(s.flag,s.composed,e.value.replace("a","b"));"#,
         ] {
-            check_link_copy(write, link, LinkSource::CONTROL, LinkOutcome::Withheld);
+            check_link_copy(write, link, LinkSource::TYPED, LinkOutcome::Withheld);
         }
     }
 
@@ -2956,7 +2956,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         check_link_copy(
             "s.maybe=e.value.trim();",
             "{s.maybe===undefined ? <i>None</i> : <a href={s.maybe}>Bookmark</a>}",
-            LinkSource::CONTROL,
+            LinkSource::TYPED,
             LinkOutcome::Direct,
         );
     }
@@ -2971,7 +2971,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         ] {
             let source = LinkSource {
                 reader: Some(reader),
-                ..LinkSource::CONTROL
+                ..LinkSource::TYPED
             };
             for write in [
                 r#"s.bookmark=s.secret==="secret"?e.value:s.composed;"#,
@@ -2987,13 +2987,13 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         check_link_copy(
             "s.authField=e.value;",
             "<a href={s.authField}>Auth</a>",
-            LinkSource::CONTROL,
+            LinkSource::TYPED,
             LinkOutcome::NoWriter,
         );
         check_link_copy(
             "s.required=e.value;",
             "<a href={s.required}>Required</a>",
-            LinkSource::CONTROL,
+            LinkSource::TYPED,
             LinkOutcome::MissingIntegrity,
         );
     }
@@ -3016,7 +3016,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
     }
 
     impl LinkSource {
-        const CONTROL: Self = Self {
+        const TYPED: Self = Self {
             exported: false,
             from_view: true,
             reader: None,
