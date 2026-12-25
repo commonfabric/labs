@@ -680,6 +680,17 @@ the only source of confirmed state.
   - A view stage the server evaluates, such as a count over rows the client
     does not hold, is predicted through its operator's incremental form where
     it has one, applied to the confirmed output.
+  - The client holds the state of each `once` or `agent` call without a key that
+    a view it computes reads (LANG-136), under an identifier made from the call
+    and the row or instance that makes it. A result that the viewer may not read
+    is left out of the state, and only what shows that result is unavailable
+    (VIEW-79). A query that needs such a result to choose or order its rows
+    reads each call whose result the viewer may not read as pending. A viewer
+    who may not know that the event was sent also reads it as pending. The same
+    holds for a session that reads for a person and may read less than they do.
+    Only the server can tell which state belongs to a key, and it has the rows
+    that a result refers to. So it evaluates a view that reads a call with a
+    key, or a call whose result holds a reference.
   - Where neither applies, the hole keeps its confirmed value until the frame
     arrives.
 - **CLIENT-50.** A handler that needs a row the client does not hold is not

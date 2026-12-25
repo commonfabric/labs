@@ -2928,7 +2928,7 @@ export const rules = test("rules", t => {{
         );
         list_test(source, &tests)
     };
-    for (note, error) in [("closed", r#""handler""#), ("open", "undefined")] {
+    let withheld = [("closed", r#""handler""#), ("open", "undefined")].map(|(note, error)| {
         let seen = format!("sam.sees(app.errors, [{{ error: {error} }}])");
         let report = run(note, "fig", &seen);
         assert_eq!(report.kind, ResultKind::Passed, "{report}");
@@ -2940,9 +2940,16 @@ export const rules = test("rules", t => {{
             "fig",
             "lin.sees(app.errors, rows => rows.length === 1)",
         );
-        let failure = report.tests[0].failure.as_ref().expect("a refused read");
-        assert!(failure.detail.starts_with("query refused"), "{report}");
-    }
+        let failure = report.tests[0].failure.as_ref().expect("a withheld error");
+        // The runner adds a line for the author when it refused an event.
+        failure.detail.lines().next().map(str::to_owned)
+    });
+    // Lin gets the list without the error, and does not learn whether the call
+    // was refused (VIEW-79).
+    assert_eq!(
+        withheld,
+        [(); 2].map(|()| Some("a value is unavailable (error)".into()))
+    );
 }
 
 /// The server refuses it as well, because a rule's event has no creator.

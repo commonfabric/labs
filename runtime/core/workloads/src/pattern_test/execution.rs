@@ -803,7 +803,6 @@ impl Runner<'_> {
         )?;
         let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
             .map_err(|e| format!("policy resolution: {e:?}"))?;
-        world.issue_instance = Some(Id::from_bytes(instance.id));
         commonfabric_core_server::directory::attach(&plan, &policy, &mut world)
             .ok_or("invalid collection input")?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;

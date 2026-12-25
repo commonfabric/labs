@@ -7647,8 +7647,9 @@ export const Page = pattern((s:PatternState<State>)=>{{
     for (viewer, view) in [(1, hidden), (1, open), (2, open)] {
         sees(&server, viewer, app, view, "done").await;
     }
+    // This person may not know that the owner's request was sent (LANG-136).
+    sees(&server, 2, app, hidden, "waiting").await;
     let mut reader = server.connect(2).await;
-    assert_hidden(&mut reader, app, hidden).await;
 
     let updated = upgrade(&mut owner, target, &source("", ""), &before, 4, 1).await;
     let SaveResult::Accepted { lock, .. } = updated else {

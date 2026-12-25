@@ -7184,6 +7184,8 @@ export const Requests = pattern((s: PatternState<State>) => {{
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
     let done = || Value::text(&"done".into());
+    // For a person who may not know that the request was sent (LANG-136).
+    let waits = || Value::text(&"waits".into());
     for (n, first, second) in [(10, secret, public), (11, public, secret)] {
         let target = (id(n), create(&mut owner, &genesis(n, 1, 7)).await);
         let join = SpaceVerb::Grant(person(3), Role::Reader);
@@ -7218,7 +7220,7 @@ export const Requests = pattern((s: PatternState<State>) => {{
             };
             let mut reader = server.connect(3).await;
             if first == secret {
-                assert_hidden(&mut reader, app, state).await;
+                assert_value(&rows(&mut reader, app, state, None).await, waits());
             } else {
                 assert_value(&rows(&mut reader, app, state, None).await, done());
             }
@@ -7249,7 +7251,7 @@ export const Requests = pattern((s: PatternState<State>) => {{
         // The new run has a row of its own, with the label of its own input.
         let mut reader = server.connect(3).await;
         if second == secret {
-            assert_hidden(&mut reader, app, state).await;
+            assert_value(&rows(&mut reader, app, state, None).await, waits());
         } else {
             assert_value(&rows(&mut reader, app, state, None).await, done());
         }

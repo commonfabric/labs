@@ -1958,7 +1958,6 @@ impl Execution<'_> {
         } else {
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
-            world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
                     .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)

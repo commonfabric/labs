@@ -4733,15 +4733,20 @@ export default pattern((s: PatternState<State>) => {
 });
 "#;
 
-/// Serves the pattern to two members. The page lists the first.
-async fn letters(source: &str) -> Harness {
+/// Serves the pattern to two members. Its handlers can make instances of the
+/// patterns that it links, which needs their saved source.
+async fn with_saved_source(source: &str) -> Harness {
     let compiled = compile(source);
     let lock = compiled.updated_lock.clone();
     let app = Harness::install(compiled, &[1, 2]).await;
-    // Creating an instance needs the saved source of the pattern it links. The
-    // server starts again so that the views open after the save.
     socket::save_pattern(app.addr, installed::id(7), &lock, 1, source).await;
-    let mut app = app.restart(compile(source), &[1, 2]).await;
+    // The server starts again so that the views open after the save.
+    app.restart(compile(source), &[1, 2]).await
+}
+
+/// Serves the pattern to two members. The page lists the first.
+async fn letters(source: &str) -> Harness {
+    let mut app = with_saved_source(source).await;
     let joined = app.fire(0, click("Join")).await;
     assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
     app
@@ -4864,6 +4869,521 @@ async fn a_tab_value_that_depends_on_stored_rows_reaches_the_next_handler() {
     }
     assert_eq!(rows(app.view(0)), ["spring: ", "count 1: ", "no count: "]);
     app.shutdown().await;
+}
+
+/// Four calls: one of the space, one of the person, one that its handler
+/// refuses, and one for each row.
+const CALLS: &str = r#"
+import { handler, once, pattern, UI, type Default, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+interface State {
+  open: Default<boolean, false>;
+  visits: Default<number, 0>;
+  greeting: PerUser<Default<string, "not greeted">>;
+  greeted: Default<number, 0>;
+  rooms: Default<{ name: string }[], []>;
+}
+const visit = handler<{ by: number }, State>(({ by }, s) => {
+  s.visits += by;
+  return s.visits;
+});
+const greet = handler<{ text: string }, State>(({ text }, s) => {
+  s.greeting = text;
+  s.greeted += 1;
+  return s.greeted;
+});
+const refuse = handler<{ by: number }, State>(({ by }, s) => {
+  if (by > 0) throw new Error("Closed");
+  s.visits = by;
+});
+const prepare = handler<{ name: string }, State>(({ name }, s) => { s.visits += name.length; });
+const add = handler<void, State>((_, s) => {
+  s.open = true;
+  s.rooms.push({ name: "hall" });
+});
+export const Calls = pattern((s: PatternState<State>) => {
+  const visiting = visit(s);
+  const greeting = greet(s);
+  const refusing = refuse(s);
+  const preparing = prepare(s);
+  const whole = once<number>(visiting, s.open ? { by: 1 } : undefined);
+  const own = once<PerUser<number>>(greeting, { text: "hello" });
+  const refused = once(refusing, s.open ? { by: 1 } : undefined);
+  return { visiting, greeting, refusing, preparing, add: add(s), [UI]: <div>
+    <p>{whole.pending ? "waits" : whole.result === undefined ? "none" : `result ${whole.result}`}</p>
+    <p>{own.pending ? "waits" : own.result === undefined ? "none" : `${s.greeting} ${own.result}`}</p>
+    <p>{refused.pending ? "waits" : refused.error === undefined ? "sent" : "refused"}</p>
+    {s.rooms.map((room) => <p>{once(preparing, { name: room.name }).pending ? "waits" : room.name}</p>)}
+    <button type="button" onClick={add(s)}>Add</button>
+  </div> };
+});
+"#;
+
+/// LANG-136: a page that is open while a call finishes shows its state, and so
+/// does a page that opens later.
+#[tokio::test]
+async fn a_page_shows_that_a_call_is_finished() {
+    let plan = || compile(CALLS);
+    let mut app = Harness::install(plan(), &[1, 2]).await;
+    let shown = |view: &View| texts(view, "p");
+    // Each person has their own greeting, which counts the ones so far.
+    let mut greetings = Vec::new();
+    for viewer in 0..2 {
+        app.wait(viewer, |view| shown(view)[1] != "waits").await;
+        greetings.push(shown(app.view(viewer)).swap_remove(1));
+        assert_eq!(
+            shown(app.view(viewer)),
+            ["waits", &greetings[viewer], "waits"]
+        );
+    }
+    assert!(greetings.iter().all(|text| text.starts_with("hello ")));
+    assert_ne!(greetings[0], greetings[1]);
+    app.fire(0, click("Add")).await;
+    let after = |viewer: usize| ["result 1", &greetings[viewer], "refused", "hall"];
+    for viewer in 0..2 {
+        app.wait(viewer, |view| shown(view) == after(viewer)).await;
+        app.reload(viewer).await;
+        assert_eq!(shown(app.view(viewer)), after(viewer));
+    }
+    let app = app.restart(plan(), &[1, 2]).await;
+    for viewer in 0..2 {
+        assert_eq!(shown(app.view(viewer)), after(viewer));
+    }
+    app.shutdown().await;
+}
+
+/// The same for the call of an instance that another page lists.
+#[tokio::test]
+async fn a_page_shows_that_a_call_of_a_listed_instance_is_finished() {
+    const NOTE: &str = r#"
+interface Marks { opened: Default<boolean, false>; marks: Default<number, 0> }
+const open = handler<void, Marks>((_, s) => { s.opened = true; });
+const mark = handler<{ by: number }, Marks>(({ by }, s) => { s.marks += by; });
+export const Note = pattern((s: PatternState<Marks>) => {
+  const marking = mark(s);
+  const marked = once(marking, s.opened ? { by: 1 } : undefined);
+  return { title: "Note", toggle: open(s), marking, [UI]: <main>
+    <b>{marked.pending ? "waits" : `marked ${s.marks}`}</b>
+    <button type="button" onClick={open(s)}>Open</button>
+  </main> };
+});
+export const Poll"#;
+    // The handler says which contract the pattern fits. Nothing calls it.
+    const MAKER: &str = r#"interface Made { notes: Default<{ note: InstanceRef<Card> }[], []> }
+const make = handler<void, Made>((_, s) => {
+  const note: InstanceRef<Card> = Note({});
+  s.notes.push({ note });
+});
+export const Maker = pattern((s: PatternState<Made>) => ({ make: make(s) }));
+interface Reader {"#;
+    let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
+    let (_, after) = rest.split_once("export const Poll").unwrap();
+    let before = before.replace("import { handler,", "import { handler, once,");
+    let after = after
+        .replace("  const note = Note({});\n", "")
+        .replace("<Adapter item={note}/>", "")
+        .replace("interface Reader {", MAKER);
+    let plan = compile(&format!("{before}{NOTE}{after}"));
+    let mut app = Harness::members(plan.clone(), &[1, 2], None).await;
+    let marked = |view: &View| view.one("b").text.clone();
+    for viewer in 0..2 {
+        assert_eq!(marked(app.view(viewer)), "waits");
+    }
+    app.fire(1, click("Open")).await;
+    for viewer in 0..2 {
+        app.wait(viewer, |view| marked(view) == "marked 1").await;
+        app.reload(viewer).await;
+        assert_eq!(marked(app.view(viewer)), "marked 1");
+    }
+    let app = app.restart(plan, &[1, 2]).await;
+    for viewer in 0..2 {
+        assert_eq!(marked(app.view(viewer)), "marked 1");
+    }
+    app.shutdown().await;
+}
+
+/// A page with `body`, whose button counts and makes the call due. `KEY` is
+/// empty, or the third argument of the call.
+fn page_with_call(state: &str, body: &str, key: &str) -> String {
+    r#"
+import { handler, once, pattern, UI, type Confidential, type CurrentPrincipal, type Default, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+interface State { count: Default<number, 0>; marks: Default<number, 0>; STATE }
+const mark = handler<{ by: number }, State>(({ by }, s) => { s.marks += by; });
+const add = handler<void, State>((_, s) => { s.count += 1; });
+export const Page = pattern((s: PatternState<State>) => {
+  const marking = mark(s);
+  const marked = once(marking, s.count > 0 ? { by: 1 } : undefined KEY);
+  return { marking, add: add(s), [UI]: <div>
+    <h1>{s.count}</h1><p>{marked.pending ? "waits" : `marked ${s.marks}`}</p>BODY
+    <button type="button" onClick={add(s)}>Add</button>
+  </div> };
+});
+"#
+    .replace("STATE", state)
+    .replace("BODY", body)
+    .replace("KEY", key)
+}
+
+/// A press on a page that shows a call has its result before the server answers.
+#[tokio::test]
+async fn a_press_beside_a_call_has_its_result_at_once() {
+    for (state, body) in [
+        ("", ""),
+        (
+            "rooms: Default<{ name: string }[], []>;",
+            "{s.rooms.map((r) => <i>{r.name}</i>)}",
+        ),
+        (r#"mine: PerUser<Default<string, "x">>;"#, "<i>{s.mine}</i>"),
+    ] {
+        let source = page_with_call(state, body, "");
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        for count in ["1", "2"] {
+            let pressed = app.submit(0, click("Add"));
+            assert_eq!(pressed.predicted.one("h1").text, count, "{state}");
+            app.settle(pressed).await;
+            for viewer in 0..2 {
+                app.wait(viewer, |view| {
+                    view.one("h1").text == count && view.one("p").text == "marked 1"
+                })
+                .await;
+            }
+        }
+        app.shutdown().await;
+    }
+}
+
+/// The label of a call says who wrote the text that it sends.
+#[tokio::test]
+async fn a_page_shows_the_result_of_a_call_with_an_authors_text() {
+    let source = page_with_call(
+        "rooms: Default<{ name: string }[], []>;",
+        r#"{s.rooms.map((r) => <i>{once<string>(naming, { name: r.name }).result ?? "none"}</i>)}
+    <cf-input value="" oncf-submit={open(s)} />"#,
+        "",
+    )
+    .replace(
+        "const add =",
+        r#"const name = handler<{ name: string }, State>(({ name }) => `room ${name}`);
+const open = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  s.rooms.push({ name: detail.value });
+});
+const add ="#,
+    )
+    .replace(
+        "  return { marking,",
+        "  const naming = name(s);\n  return { naming, marking,",
+    );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    let mut shown = Vec::new();
+    for (actor, title) in [(0, "hall"), (1, "attic")] {
+        app.fire(actor, publish(title)).await;
+        shown.push(format!("room {title}"));
+        for viewer in 0..2 {
+            app.wait(viewer, |view| texts(view, "i") == shown).await;
+            app.reload(viewer).await;
+            assert_eq!(texts(app.view(viewer), "i"), shown);
+        }
+    }
+    app.shutdown().await;
+}
+
+/// A call with a key has a state for each key. The page shows the one for the
+/// key of now, which the server chooses.
+#[tokio::test]
+async fn a_page_shows_the_state_for_the_current_key() {
+    let source = page_with_call(
+        "",
+        r#"<i>{asked.result ?? "none"}</i>
+    <button type="button" onClick={back(s)}>Back</button>"#,
+        "",
+    )
+    .replace(
+        "const add =",
+        r#"const ask = handler<{ by: number }, State>(({ by }) => `answer ${by}`);
+const back = handler<void, State>((_, s) => { s.count -= 1; });
+const add ="#,
+    )
+    .replace(
+        "  return { marking,",
+        r#"  const asking = ask(s);
+  const asked = once<string>(asking, { by: s.count }, s.count);
+  return { asking, back: back(s), marking,"#,
+    );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    for (press, answer) in [
+        ("Add", "answer 1"),
+        ("Add", "answer 2"),
+        ("Back", "answer 1"),
+        ("Back", "answer 0"),
+    ] {
+        app.fire(0, click(press)).await;
+        for viewer in 0..2 {
+            app.wait(viewer, |view| view.one("i").text == answer).await;
+        }
+    }
+    app.reload(1).await;
+    assert_eq!(app.view(1).one("i").text, "answer 0");
+    app.shutdown().await;
+}
+
+/// An `agent` call stores its answer in the same kind of state. No agent works
+/// here, so the call fails, and the test stores an answer while the server is
+/// stopped.
+#[tokio::test]
+async fn a_page_shows_the_answer_of_an_agent() {
+    let source = page_with_call(
+        "",
+        r#"<i>{asked.pending ? "asks" : asked.error !== undefined ? "failed" : asked.result ?? ""}</i>"#,
+        "",
+    )
+    .replace("import { handler,", "import { agent, handler,")
+    .replace(
+        "  return { marking,",
+        r#"  const asked = agent<string>(s.count > 0 ? { prompt: "Look" } : undefined);
+  return { marking,"#,
+    );
+    let plan = || compile(&source);
+    let mut app = Harness::install(plan(), &[1, 2]).await;
+    assert_eq!(app.view(0).one("i").text, "asks");
+    app.fire(0, click("Add")).await;
+    for viewer in 0..2 {
+        app.wait(viewer, |view| view.one("i").text == "failed")
+            .await;
+    }
+    let app = app
+        .change_states(plan(), &[1, 2], |row, _| {
+            use commonfabric_core_store::schema::Value;
+            // The error, and the result after the progress.
+            if let Some(Value::Record(state)) = row.fields.get_mut(&11)
+                && state.remove(&0).is_some()
+            {
+                state.insert(3, Value::text(&"found".into()));
+            }
+        })
+        .await;
+    for viewer in 0..2 {
+        assert_eq!(app.view(viewer).one("i").text, "found");
+    }
+    app.shutdown().await;
+}
+
+/// A page that was away while the calls finished gets their states with the
+/// rows that it missed.
+#[tokio::test]
+async fn a_page_that_returns_shows_that_a_call_is_finished() {
+    let mut app = Harness::install(compile(&page_with_call("", "", "")), &[1, 2]).await;
+    let done = |view: &View| view.one("p").text == "marked 1";
+    let away = app.leave().await;
+    app.fire(0, click("Add")).await;
+    app.wait(0, done).await;
+    assert!(app.returns(away).await);
+    assert!(done(app.view(1)), "{:?}", app.view(1));
+    app.shutdown().await;
+}
+
+/// A removed row takes its call along, and a new row has a call of its own.
+#[tokio::test]
+async fn a_page_shows_the_calls_of_the_rows_that_remain() {
+    let source = CALLS
+        .replace(
+            "export const Calls",
+            r#"const clear = handler<void, State>((_, s) => {
+  const first = s.rooms.at(0);
+  if (first !== undefined) s.rooms.remove(first);
+});
+export const Calls"#,
+        )
+        .replace(
+            "onClick={add(s)}>Add</button>",
+            r#"onClick={add(s)}>Add</button><button type="button" onClick={clear(s)}>Clear</button>"#,
+        );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    let rooms = |view: &View| texts(view, "p").split_off(3);
+    for (press, shown) in [
+        ("Add", &["hall"][..]),
+        ("Add", &["hall"; 2]),
+        ("Clear", &["hall"]),
+        ("Clear", &[]),
+        ("Add", &["hall"]),
+    ] {
+        app.fire(0, click(press)).await;
+        for viewer in 0..2 {
+            app.wait(viewer, |view| rooms(view) == shown).await;
+        }
+    }
+    app.shutdown().await;
+}
+
+/// One call returns what only the creator may read, and another one is sent
+/// because of it. Everybody else keeps the page, without what shows either of
+/// them. The second press takes the event of the second call back for a public
+/// reason, and everybody then reads this call as pending.
+#[tokio::test]
+async fn a_result_that_a_person_may_not_read_leaves_the_rest_of_the_page() {
+    let source = page_with_call(
+        r#"note: PerUser<Confidential<Default<string, "plan">, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>>;"#,
+        r#"<i>{told.result ?? "none"}</i><b>{kept.pending ? "waits" : "kept"}</b>"#,
+        "",
+    )
+    .replace(
+        "const add =",
+        "const tell = handler<{ by: number }, State>((_, s) => s.note);\nconst add =",
+    )
+    .replace(
+        "  return { marking,",
+        r#"  const telling = tell(s);
+  const told = once<string>(telling, s.count > 0 ? { by: 1 } : undefined);
+  const kept = once<string>(telling, s.count > 1 ? undefined : told.result === "plan" ? { by: 2 } : undefined);
+  return { telling, marking,"#,
+    );
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    app.wait(0, |view| {
+        view.one("i").text == "plan" && view.one("b").text == "kept"
+    })
+    .await;
+    for reload in [false, true] {
+        if reload {
+            app.reload(1).await;
+        }
+        app.wait(1, |view| view.one("p").text == "marked 1").await;
+        assert_eq!(app.view(1).one("h1").text, "1");
+        assert_eq!(app.view(1).one("i").text, "");
+        assert_eq!(app.view(1).one("b").text, "");
+    }
+    app.fire(0, click("Add")).await;
+    for (viewer, told) in [(0, "plan"), (1, "")] {
+        app.wait(viewer, |view| view.one("h1").text == "2").await;
+        assert_eq!(app.view(viewer).one("i").text, told);
+        assert_eq!(app.view(viewer).one("b").text, "waits");
+        assert_eq!(app.received(viewer, "plan"), viewer == 0);
+    }
+    app.shutdown().await;
+}
+
+/// Two calls with results, and a list that a third result filters and counts.
+fn page_with_results() -> CompiledPlan {
+    let body = r#"<i>{told.result ?? "none"}</i><b>{kept.pending ? "waits" : "kept"}</b>
+    <ul>{listed.map((room) => <li><strong>{room.name}</strong></li>)}</ul><em>{listed.length}</em>
+    <ol>{asked.filter((room) => room.answer === undefined).map((room) => <li><small>{room.name}</small></li>)}</ol>
+    {s.rooms.filter((room) => room.name !== told.result).map((room) => <h4>{room.name}</h4>)}"#;
+    let source = page_with_call("rooms: Default<{ name: string }[], []>;", body, "")
+        .replace(
+            "const add =",
+            "const tell = handler<{ by: number }, State>(({ by }) => `note ${by}`);\nconst add =",
+        )
+        .replace(
+            "s.count += 1; });",
+            r#"s.count += 1; s.rooms.push({ name: "hall" }); });"#,
+        )
+        .replace(
+            "  return { marking,",
+            r#"  const telling = tell(s);
+  const told = once<string>(telling, s.count > 0 ? { by: 1 } : undefined);
+  const kept = once<string>(telling, s.count > 0 ? { by: 2 } : undefined);
+  const listed = s.rooms.filter(() => once<string>(telling, { by: 3 }).result === undefined);
+  const asked = s.rooms.map((room) => {
+    const answer = once<string>(telling, { by: 3 });
+    return { name: room.name, answer: answer.result };
+  });
+  return { telling, marking,"#,
+        );
+    compile(&source)
+}
+
+/// Gives the results that `page_with_results` shows a label for the first person
+/// alone, and the fact that the second note was sent as well.
+fn keep_for_the_first(row: &mut commonfabric_core_store::binding::Row, private: u32) {
+    use commonfabric_core_store::schema::Value;
+    let Some(Value::Record(state)) = row.fields.get(&11) else {
+        return;
+    };
+    let note = |by| state.get(&2) == Some(&Value::text(&format!("note {by}").as_str().into()));
+    if note(2) {
+        row.labels.existence = private;
+    }
+    if (1..4).any(note) {
+        row.field_labels.insert(11, private);
+    }
+}
+
+/// A list that needs such a result to choose its rows takes the call as pending,
+/// and the number that the page computes from it is left out. A session that reads
+/// for the first person with a limit of its own gets the same page as somebody
+/// else.
+#[tokio::test]
+async fn a_limited_session_keeps_the_page_and_its_lists() {
+    let home = commonfabric_core_ir::plan::decode_executable(&compile(HOME).plan_bytes).unwrap();
+    let dir = Harness::seed(&page_with_results(), &[1, 2]);
+    installed::root(dir.path(), 1, &socket::key(1), &home);
+    let mut app = Harness::start(dir, page_with_results(), &[1, 2]).await;
+    let shown = |view: &View| {
+        let one = |tag| view.one(tag).text.clone();
+        let rows = |tag| texts(view, tag).len();
+        (
+            ["p", "h1", "i", "b", "em"].map(one),
+            ["strong", "small", "h4"].map(rows),
+        )
+    };
+    let page = |parts: [&str; 5], rows: [usize; 3]| (parts.map(String::from), rows);
+    let all = |count: usize| {
+        page(
+            ["marked 1", &count.to_string(), "note 1", "kept", "0"],
+            [0, 0, count],
+        )
+    };
+    // The row that the second press adds has calls of its own, which are public.
+    let some = |count: usize| {
+        page(
+            ["marked 1", &count.to_string(), "", "waits", ""],
+            [1, 1, count],
+        )
+    };
+    app.fire(0, click("Add")).await;
+    for viewer in 0..2 {
+        app.wait(viewer, |view| shown(view) == all(1)).await;
+    }
+    let mut app = app
+        .change_states(page_with_results(), &[1, 2], keep_for_the_first)
+        .await;
+    let limited = app.read_for_the_first(3).await;
+    for (viewer, page) in [(0, all(1)), (1, some(1)), (limited, some(1))] {
+        assert_eq!(shown(app.view(viewer)), page, "{viewer}");
+    }
+    app.fire(0, click("Add")).await;
+    for (viewer, page) in [(0, all(2)), (1, some(2)), (limited, some(2))] {
+        app.wait(viewer, |view| shown(view) == page).await;
+        assert_eq!(app.received(viewer, "note 1"), viewer == 0);
+    }
+    app.shutdown().await;
+}
+
+/// The server answers a page that returns with what it missed or with a whole
+/// page. Which of the two it is must not tell a person that there is a call that
+/// they may not know of.
+#[tokio::test]
+async fn a_returning_page_does_not_say_that_a_call_was_sent() {
+    let plan = || compile(&page_with_call("", "", ""));
+    for (hidden, continues, shown) in [(true, true, "waits"), (false, false, "")] {
+        let mut app = Harness::install(plan(), &[1, 2]).await;
+        app.fire(0, click("Add")).await;
+        app.wait(0, |view| view.one("p").text == "marked 1").await;
+        let mut app = app
+            .change_states(plan(), &[1, 2], |row, private| {
+                if hidden {
+                    row.labels.existence = private;
+                }
+                row.field_labels.insert(11, private);
+            })
+            .await;
+        assert_eq!(app.view(1).one("p").text, shown);
+        let away = app.leave().await;
+        app.fire(0, click("Add")).await;
+        assert_eq!(app.returns(away).await, continues, "{hidden}");
+        assert_eq!(app.view(1).one("h1").text, "2");
+        assert_eq!(app.view(1).one("p").text, shown);
+        app.shutdown().await;
+    }
 }
 
 /// The server also sends the identity of a row that the page does not show, so

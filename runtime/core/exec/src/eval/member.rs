@@ -702,6 +702,8 @@ impl QuerySource {
             // here too.
             let result = Evaluator {
                 isolated: reader.isolated,
+                unread_as_pending: reader.unread_as_pending,
+                needed_unread: reader.needed_unread,
                 provider_indexes: Some(Lookup {
                     query: view.query,
                     plan: &plan,
@@ -1352,27 +1354,120 @@ mod tests {
         }
     }
 
+    fn verified(source: &str) -> Rc<commonfabric_core_verify::InstalledPlan> {
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&CompileRequest {
+            entry: "main.ts".into(),
+            modules: [("main.ts".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        })
+        else {
+            panic!("{source}")
+        };
+        let (_, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+        let plan = commonfabric_core_verify::InstalledPlan::install(&compiled.plan_bytes, hash);
+        Rc::new(plan.unwrap())
+    }
+
+    /// Another instance says that it needed the result of a call that the reader
+    /// may not read. When the reader asks again, that call reads as pending.
+    #[test]
+    fn a_query_of_another_instance_reads_a_withheld_call_as_its_reader_does() {
+        let provider = verified(
+            r#"import {handler, once, pattern, type PatternState} from "@commonfabric/pattern-language";
+type State = {title: string};
+const keep = handler<{note: string}, State>(({note}, s) => { s.title = note; });
+export const Page = pattern((s: PatternState<State>) => {
+  const kept = keep(s);
+  return {kept, detail: (q: {text: string}) => ({text: once(kept, {note: "x"}).pending ? q.text : "kept"})};
+});"#,
+        );
+        let reader = verified(
+            r#"import {pattern, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Card = {detail: (q: {text: string}) => {text: string}};
+export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
+  shown: s.card.detail({text: "waiting"}).text,
+}));"#,
+        );
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let [clearance, private] = ["reader", "other"].map(|name| Atom::User(name.into()));
+        let clearance = Clearance::new(
+            &make_principal(0, &[clearance]),
+            &[],
+            MemoPosition::default(),
+        );
+        let private = Label {
+            confidentiality: vec![vec![private]],
+            integrity: vec![],
+        };
+        let private = labels.intern(private).unwrap();
+        let session = Session::authenticated(
+            "reader".into(),
+            public.clone(),
+            clearance,
+            vec![1],
+            vec![],
+            0,
+        );
+        let finished = Datum::new(Value::Bool(false), public.clone());
+        let output = Datum::new(Value::Record([(1, finished)].into()), private);
+        let rule = *provider.verified().rules.keys().next().unwrap();
+        let state = RowKey {
+            relation: RelationId(rule.0),
+            id: crate::issues::held(rule, Id::from_bytes([0; 32])),
+        };
+        let mut world = World::default();
+        let row = crate::Row {
+            existence: public.clone(),
+            fields: [(FieldId(11), output)].into(),
+        };
+        world.rows.insert(state, row);
+        let source = QuerySource::new(provider, world, session.clone(), None, public.clone(), true);
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let reader = reader.verified();
+        let contract = reader.interface.requires.values().next().unwrap();
+        let method = *contract.queries.keys().next().unwrap();
+        let world = World::default();
+        let (bindings, authority) = Default::default();
+        let text = Datum::new(Value::Text("waiting".into()), public.clone());
+        let args = [Datum::new(
+            Value::Record([(0, text)].into()),
+            public.clone(),
+        )];
+        for unread_as_pending in [false, true] {
+            let needed = std::cell::Cell::new(false);
+            let evaluator = Evaluator {
+                isolated: true,
+                unread_as_pending,
+                needed_unread: Some(&needed),
+                ..Evaluator::new(&reader, &world, &session, &identity, &bindings, &authority)
+            };
+            let member = Member::Method(method);
+            let answer = source.call(
+                &evaluator,
+                contract,
+                member,
+                &args,
+                &mut labels,
+                &mut 1_000_000,
+            );
+            let answer = answer.ok().unwrap().value;
+            let waiting = Value::Text("waiting".into());
+            let shown = matches!(&*answer.value, Value::Record(fields)
+                if fields.get(&0).is_some_and(|text| *text.value == waiting));
+            assert_eq!(shown, unread_as_pending);
+            assert_eq!(needed.get(), !unread_as_pending);
+        }
+    }
+
     #[test]
     fn a_reader_pays_for_a_query_of_another_instance_that_fails() {
-        let verified = |source: &str| {
-            let CompileResponse::Analyzed {
-                executable: Some(compiled),
-                ..
-            } = compile_in_process(&CompileRequest {
-                entry: "main.ts".into(),
-                modules: [("main.ts".into(), source.into())].into(),
-                lock: None,
-                edits: Default::default(),
-                lock_mode: LockMode::Init,
-                limits: Default::default(),
-            })
-            else {
-                panic!("{source}")
-            };
-            let (_, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
-            let plan = commonfabric_core_verify::InstalledPlan::install(&compiled.plan_bytes, hash);
-            Rc::new(plan.unwrap())
-        };
         let provider = verified(
             r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
 const count = (text: string): number => {

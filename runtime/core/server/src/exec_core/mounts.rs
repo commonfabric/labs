@@ -975,6 +975,7 @@ pub(crate) fn captured_world(
 ) -> World {
     let mut world = World {
         issue_instance: parent.issue_instance,
+        unread_states: parent.unread_states.clone(),
         issues: None,
         requests: Some(std::rc::Rc::new(commonfabric_core_exec::requests::Unsent)),
         presence: Default::default(),
@@ -1132,7 +1133,7 @@ impl Source for Windows<'_, '_> {
             )
             .ok()?;
         read.roots
-            .check_local(read.actor, read.labels, guard.classes.keys().copied())
+            .check_projection(read.actor, read.labels, &mut guard)
             .ok()?;
         self.demand
             .expiry

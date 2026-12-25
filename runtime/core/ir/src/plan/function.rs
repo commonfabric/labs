@@ -748,6 +748,14 @@ impl ExecutablePlan {
     /// Reports whether a type holds an instance reference at any depth, of
     /// one contract or of any.
     pub fn holds_instance(&self, ty: TypeId, interface: Option<InterfaceId>) -> bool {
+        self.holds_reference(ty, |kind| {
+            matches!(kind, RefKind::Instance { interface: id }
+                if interface.is_none_or(|i| i == *id))
+        })
+    }
+
+    /// Reports whether a type holds a reference that passes `test`, at any depth.
+    pub fn holds_reference(&self, ty: TypeId, test: impl Fn(&RefKind) -> bool) -> bool {
         let mut seen = std::collections::BTreeSet::new();
         let mut pending = vec![ty];
         while let Some(ty) = pending.pop() {
@@ -755,9 +763,7 @@ impl ExecutablePlan {
                 continue;
             }
             match self.types.get(ty.0 as usize) {
-                Some(TypeDef::Reference {
-                    kind: RefKind::Instance { interface: id },
-                }) if interface.is_none_or(|i| i == *id) => return true,
+                Some(TypeDef::Reference { kind }) if test(kind) => return true,
                 Some(TypeDef::Row { fields }) => pending.extend(fields.values().map(|f| f.ty)),
                 Some(TypeDef::Record { fields }) => pending.extend(fields.values().map(|f| f.ty)),
                 Some(TypeDef::Array { element } | TypeDef::Set { element }) => {
