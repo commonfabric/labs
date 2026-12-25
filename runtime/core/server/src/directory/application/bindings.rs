@@ -543,9 +543,9 @@ pub(super) fn collection<'a>(
                                     // to a row of the main line.
                                     if key.lineage == installed.plan.header.lineage
                                         && installed.plan.relations.contains_key(&key.relation)
-                                        && context::contextual(&installed.plan, key.relation)
+                                        && let Some(row) = contextual.get(key, *id)
                                     {
-                                        return Ok(contextual.get(&(key, *id)).cloned());
+                                        return Ok(row.cloned());
                                     }
                                     let clearance =
                                         crate::describe::clearance_at(principal, classes, time);

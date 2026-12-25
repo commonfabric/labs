@@ -302,6 +302,17 @@ pub(super) type Version = ([u8; 32], commonfabric_core_compiler::PlanLock);
 
 /// Saves the second version of a pattern on a branch.
 pub(super) async fn save_on(desk: &mut Desk, app: &App, source: String, branch: u64) -> Version {
+    save_after(desk, (1, &app.lock), source, branch).await
+}
+
+/// Saves a version on a branch that has the revision `before`.
+pub(super) async fn save_after(
+    desk: &mut Desk,
+    before: (u64, &commonfabric_core_compiler::PlanLock),
+    source: String,
+    branch: u64,
+) -> Version {
+    let (revision, lock) = before;
     let save = SourceMessage::SavePattern {
         request_id: 4,
         space: desk.space.0.to_vec(),
@@ -310,10 +321,10 @@ pub(super) async fn save_on(desk: &mut Desk, app: &App, source: String, branch: 
         bundle: SourceBundle {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source)].into(),
-            lock: Some(app.lock.to_json().unwrap().into_bytes()),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
         },
     };
-    let mut options = options(desk.next(), Condition::ExpectedRevision(1));
+    let mut options = options(desk.next(), Condition::ExpectedRevision(revision));
     options.branch = Some(branch);
     let (saved, _) = save_message(&mut desk.owner, save, options).await;
     let SaveResult::Accepted {

@@ -12,7 +12,7 @@ pub(crate) use demand::{Missing, Requests};
 pub(crate) mod inputs;
 mod layout;
 mod pattern;
-pub(super) use context::Edit;
+pub(super) use context::Edits;
 mod event;
 pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
@@ -1088,7 +1088,7 @@ impl Execution<'_> {
         let mut borrowed = std::collections::BTreeSet::new();
         let mut member_branch = None;
         let mut branch_keys = None;
-        let mut contextual = context::Rows::new();
+        let mut contextual = context::Rows::default();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
         let mut pending_windows = Vec::new();
@@ -1124,29 +1124,24 @@ impl Execution<'_> {
                 .iter()
                 .flat_map(|(&key, rows)| rows.keys().map(move |&id| (key, id)))
                 .collect::<std::collections::BTreeSet<_>>();
-            contextual = context::resolve(&branch, installed, &store, base)?;
-            for (&(key, _), row) in &contextual {
-                collect(key, row.clone().into());
-            }
-            keys.extend(image.candidates.iter().filter_map(|&(owner, number, id)| {
-                let relation = RelationId(number);
-                (plan.relations.contains_key(&relation) && owns(relation, owner)).then_some((
-                    RelationKey {
-                        lineage: plan.header.lineage,
-                        relation,
-                    },
-                    id,
-                ))
-            }));
+            let lineage = plan.header.lineage;
+            let candidates = image.candidates.iter();
+            let candidates = candidates.map(|&(owner, number, id)| (owner, RelationId(number), id));
+            let written = candidates.chain(image.edits.owned(lineage));
+            keys.extend(
+                written
+                    .filter(|&(owner, relation, _)| {
+                        plan.relations.contains_key(&relation) && owns(relation, owner)
+                    })
+                    .map(|(_, relation, id)| (RelationKey { lineage, relation }, id)),
+            );
             branch_keys = Some(keys.clone());
-            keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             let clearance = crate::describe::clearance_at(actor, &store, time);
             let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
-            for (key, id) in keys {
-                if let Some(row) = reader.get(key, &id).ok()? {
-                    collect(key, row.clone().into());
-                }
-            }
+            contextual =
+                context::read(&branch, installed, &store, &mut reader, keys, |key, row| {
+                    collect(key, row.into())
+                })?;
             let bindings = core
                 .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
                 .ok()?;

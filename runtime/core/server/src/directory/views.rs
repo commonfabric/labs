@@ -755,7 +755,8 @@ impl Live {
         if plan.header.lineage != row.lineage {
             return None;
         }
-        if branch.is_none() || linked {
+        // The image of a branch has no lock for a version that came with a release.
+        if branch.is_none() || linked || lock.is_none() {
             lock = self.core.instance_lock(row.lineage, hash).ok().flatten();
         }
         Some(InstancePlan {

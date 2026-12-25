@@ -1165,7 +1165,7 @@ impl Live {
                     label: argument_class,
                 }];
                 // A browser invocation retains its session captures for replay.
-                // The last argument in either form holds overlay candidate keys.
+                // The last argument in each form holds overlay candidate keys.
                 if let Some(ui) = ui {
                     let Some(label) = ui.supplied(self.core.store(), actor) else {
                         release(&mut self.application)?;
@@ -1372,11 +1372,13 @@ impl Live {
                                 label: 0,
                             });
                         }
-                        let candidates = overlay
-                            .upserts
-                            .iter()
-                            .map(|(key, row)| (row.owner, key.relation.0, row.id))
-                            .collect::<Vec<_>>();
+                        let written = overlay.upserts.iter();
+                        let written = written.map(|(key, row)| (row.owner, key.relation.0, row.id));
+                        // Nobody owns a row that is removed. Its key tells that the store
+                        // has the last write.
+                        let removed = overlay.deletes.iter();
+                        let removed = removed.map(|(key, id)| ([0; 32], key.relation.0, *id));
+                        let candidates = written.chain(removed).collect::<Vec<_>>();
                         queued.arguments.push(LoggedArgument {
                             value: crate::persistence::encode(&candidates)?,
                             label: 0,
@@ -3930,14 +3932,16 @@ impl Execution<'_> {
                 crate::describe::clearance_at(actor, &classes, event.admitted_at_seconds());
             let keys = changed
                 .iter()
-                .filter(|k| !super::context::contextual(plan, k.relation))
-                .map(|k| (relation_key(k.relation), *k.id.as_bytes()));
+                .map(|k| (relation_key(k.relation), *k.id.as_bytes()))
+                .filter(|&(relation, id)| contextual.get(relation, id).is_none());
             let rows = self
                 .core
                 .ok_or(ReasonClass::Invalid)?
                 .branch_rows(actor, view.branch_id, &clearance, keys)
                 .map_err(|_| ReasonClass::NotFound)?;
-            contextual.extend(rows.into_iter().map(|(key, row)| ((key, row.id), row)));
+            for (key, row) in rows {
+                contextual.insert(key, row);
+            }
             Some(contextual)
         } else {
             None
@@ -3981,7 +3985,7 @@ impl Execution<'_> {
             let previous = if let Some(row) = prefix.and_then(|rows| rows.get(&(relation, id))) {
                 Some(row.clone())
             } else if let Some(rows) = &mut branch_rows {
-                rows.remove(&(relation, id))
+                rows.remove(relation, id)
             } else {
                 self.reader
                     .borrow_mut()

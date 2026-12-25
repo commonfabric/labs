@@ -6,7 +6,8 @@ use super::{
     instance_bindings::instance,
     refused_plans::{App, Desk, PAGE},
     undone_rows::{
-        OTHER, answered, counted, gets, granted, press_on_branch, save_on, shows, verb_of,
+        OTHER, answered, counted, gets, granted, press_on_branch, save_after, save_on, shows,
+        verb_of,
     },
     *,
 };
@@ -162,4 +163,94 @@ async fn an_owned_field_of_an_instance_leaves_a_branch_usable() {
 async fn an_owned_field_of_the_root_leaves_a_branch_usable() {
     let (desk, root) = Desk::rooted(OWNED).await;
     keeps_an_owned_field(desk, root).await;
+}
+
+/// Only the owner may write one of the fields. A branch keeps the row of the
+/// other fields in the log of the directory then, and else in the store.
+const LEVELS: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type PerSession,type Cfc,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Own = {ownerPrincipal:CurrentPrincipal};
+type State = {items:Default<{title:string}[],[]>; other:Default<string,"none">; owned:Cfc<Default<string,"not yet">,Own>; draft:PerSession<Default<string,"">>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"added"}); s.other = `wrote ${s.items.length}`;});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), count:s.items.length, other:s.other, [UI]:<p>{s.other}{s.owned}{s.draft}</p>
+}));
+"#;
+
+#[tokio::test]
+async fn a_branch_keeps_its_values_when_a_version_changes_who_may_write_a_field() {
+    let (mut desk, root) = Desk::rooted(LEVELS).await;
+    desk.add(&root).await;
+    let at = root.address;
+    let branch = desk.branch().await;
+    press_on_branch(&mut desk, at, "add", branch).await;
+
+    // The version has no field that asks for the owner.
+    let open = LEVELS
+        .replace(r#" owned:Cfc<Default<string,"not yet">,Own>;"#, "")
+        .replace("{s.owned}", "");
+    let version = save_on(&mut desk, &root, open.clone(), branch).await;
+    counted(&mut desk, &root, Some(branch), 2).await;
+    assert!(gets(&mut desk, at, "other", Some(branch), "wrote 2").await);
+    assert!(page_shows(&mut desk, &root, branch, "wrote 2").await);
+    let event = verb_of(&mut desk, &root, &version, "add").await;
+    let reply = answered(&mut desk, &event, branch).await;
+    assert_eq!(result(&reply), &Value::Unit);
+    assert!(gets(&mut desk, at, "other", Some(branch), "wrote 3").await);
+
+    // This one has another such field.
+    let owned = open.replace("draft:", r#"mine:Cfc<Default<string,"no">,Own>; draft:"#);
+    save_after(&mut desk, (2, &version.1), owned, branch).await;
+    counted(&mut desk, &root, Some(branch), 3).await;
+    assert!(gets(&mut desk, at, "other", Some(branch), "wrote 3").await);
+    assert!(page_shows(&mut desk, &root, branch, "wrote 3").await);
+    assert!(gets(&mut desk, at, "other", None, "wrote 1").await);
+    desk.server.stop().await;
+}
+
+/// Each scope has a field that only the owner may write.
+const PRIVATE: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type PerSession,type PerUser,type Cfc,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Own = {ownerPrincipal:CurrentPrincipal};
+type Me = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:CurrentPrincipal}];
+type State = {items:Default<{title:string}[],[]>; owned:Cfc<Default<string,"not yet">,Own>; other:Default<string,"none">; secret:Confidential<Default<string,"empty">,Me>;
+    mine:PerUser<Cfc<Default<string,"nothing">,Own>>; copied:PerUser<Default<string,"not copied">>; draft:PerSession<Default<string,"">>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"added"}); s.secret = "a secret"; s.mine = "a note"; s.other = "public";});
+const copy = handler<void,State>((_,s)=>{s.copied = `${s.mine} copied`;});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), count:s.items.length, copy:copy(s), other:s.other, secret:s.secret, mine:s.mine, copied:s.copied, [UI]:<p>{s.other}{s.secret}{s.mine}{s.copied}{s.draft}</p>
+}));
+"#;
+
+/// A branch withholds what the main line withholds.
+#[tokio::test]
+async fn a_branch_shows_nobody_the_private_values_of_another_person() {
+    let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let app = desk.install(PRIVATE).await;
+    let at = app.address;
+    desk.add(&app).await;
+    granted(&mut desk, OTHER, Role::Owner).await;
+    for person in [1, OTHER] {
+        desk.owner = desk.server.connect(person).await;
+        let author = person != OTHER;
+        let branch = desk.branch().await;
+        for line in [None, Some(branch)] {
+            assert!(gets(&mut desk, at, "other", line, "public").await);
+            for (name, text) in [("secret", "a secret"), ("mine", "a note")] {
+                let read = gets(&mut desk, at, name, line, text).await;
+                assert_eq!(read, author, "{person} {name} {line:?}");
+            }
+        }
+        for text in ["a secret", "a note"] {
+            assert_eq!(page_shows(&mut desk, &app, branch, text).await, author);
+        }
+        press_on_branch(&mut desk, at, "copy", branch).await;
+        let copied = if author {
+            "a note copied"
+        } else {
+            "nothing copied"
+        };
+        assert!(gets(&mut desk, at, "copied", Some(branch), copied).await);
+    }
+    desk.server.stop().await;
 }
