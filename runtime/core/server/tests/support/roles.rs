@@ -174,3 +174,95 @@ async fn a_value_of_two_roles_opens_only_to_who_is_in_both_lists() {
     }
     server.stop().await;
 }
+
+/// Rows that name the person who created them, beside a role and as its
+/// alternative.
+const MIXED: &str = r#"
+import {pattern, UI, type AnyOf, type Confidential, type CurrentPrincipal, type PatternState,
+    type Principal, type UserRole} from "@commonfabric/pattern-language";
+type Me = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
+type State = {
+    title: Principal[];
+    either: {name: Confidential<string, readonly [AnyOf<readonly [Me, UserRole<"title">]>]>}[];
+    both: {name: Confidential<string, readonly [Me, UserRole<"title">]>}[];
+};
+export const Page = pattern((s: PatternState<State>) => ({
+    either: s.either.map(i => i.name).join(" "), both: s.both.map(i => i.name).join(" "),
+    [UI]: <p>{s.title.length}</p>
+}));
+"#;
+
+/// A session of an agent that may only read for `person`. It is sent private
+/// values, or only what everyone may read.
+async fn agent(server: &Server, person: u8, private: bool) -> Socket {
+    let start = now() / 1000 * 1000;
+    let scope = Scope {
+        role: Ceiling::Reader,
+        reads: (!private).then(Vec::new),
+        ..Scope::ALL
+    };
+    let link = Delegation::issue(
+        &key(person),
+        key(7).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        scope,
+        start,
+        Some(start + 55_000),
+    );
+    let chain = vec![link.unwrap().encode().unwrap()];
+    let (socket, control) = server.open(7, chain).await;
+    assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+    socket
+}
+
+/// A row that an instance gets when it is made keeps its creator among its
+/// readers. Another member does not take their place. An agent reads what its
+/// person reads, within its grant.
+#[tokio::test]
+async fn a_row_from_the_creation_keeps_the_person_who_created_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = start(&server).await;
+    let page = pattern(&mut ana, space, MIXED, 40).await;
+    let row = |list: &str| {
+        let relation = page.relations.active[&format!("entry#Page.{list}")];
+        let name = page.fields[&relation].active["name"];
+        let fields = [(name, text("given name"))].into();
+        Value::Array(vec![Some(Value::Record(fields))])
+    };
+    // Who reads each list, if the role has these people from the start.
+    let cases: [(&[u8], &[u8], &[u8]); 3] = [
+        (&[], &[ANA], &[]),
+        (&[ANA, BEN], &[ANA, BEN], &[ANA]),
+        (&[BEN], &[ANA, BEN], &[]),
+    ];
+    for (n, (role, either, both)) in (41..).zip(cases) {
+        let given = [
+            ("title", people(role)),
+            ("either", row("either")),
+            ("both", row("both")),
+        ];
+        let app = instance(&mut ana, space, &page, n, &given).await;
+        let readers = [
+            (ANA, true, server.connect(ANA).await),
+            (BEN, true, server.connect(BEN).await),
+            (CARL, true, server.connect(CARL).await),
+            (ANA, true, agent(&server, ANA, true).await),
+            (BEN, true, agent(&server, BEN, true).await),
+            (CARL, true, agent(&server, CARL, true).await),
+            (ANA, false, agent(&server, ANA, false).await),
+            (BEN, false, agent(&server, BEN, false).await),
+        ];
+        for (n, (who, private, mut reader)) in readers.into_iter().enumerate() {
+            for (list, allowed) in [("either", either), ("both", both)] {
+                let view = page.views.active[&format!("entry#Page.{list}")];
+                let shown = read_bytes(&mut reader, app, view, vec![], None).await;
+                let read = holds(&shown, "given name");
+                let expected = private && allowed.contains(&who);
+                assert_eq!(read, expected, "{role:?} reader {n} {list}");
+            }
+        }
+    }
+    server.stop().await;
+}
