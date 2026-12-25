@@ -373,7 +373,11 @@ bounded (CORE-111), so the time one batch can take is bounded.
   An event with a row that its table cannot hold is refused with
   `unavailable`. Such a row lacks a required field, or has a value of another
   type, a field that the table does not have, or not one visibility class for
-  each index.
+  each index. An input whose value comes from a wish or from another instance
+  has a label and no value in the row, which does not lack that field. If a
+  later save gives the field no such source, the row keeps the label until a
+  handler writes a value. If the save gives the required field a default, that
+  is its value.
 - **STORE-24.** A batch is an optimization. Its rows, labels, refusals,
   outcomes, and the firings of rules that fire for each occurrence are those
   of the same events committed one at a time in the same order. A rule that
