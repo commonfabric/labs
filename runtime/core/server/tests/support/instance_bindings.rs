@@ -2685,7 +2685,8 @@ fn team(member: u8) -> Value {
 
 /// The command line and an agent call a verb without opening the page. A policy that
 /// names people does not stop them: in a new instance, after a save that adds the policy,
-/// and on a branch. Each instance has a team of its own, so that no other one prepares it.
+/// on a branch and at its merge. Each instance has a team of its own, so that no other one
+/// registers it. A branch keeps the team that it started with.
 #[tokio::test]
 async fn a_verb_can_be_the_first_use_of_a_page_with_a_team() {
     let open = r#"
@@ -2713,10 +2714,10 @@ export const Page = pattern((s:PatternState<Lines>)=>({add:add(s), count:s.lines
     };
     let note = ("note", text("For the team"));
     let lock = pattern(&mut owner, space, &closed, 1).await;
-    let new = instance(&mut owner, space, &lock, 2, &[team(&[1, 2]), note.clone()]).await;
-    let branched = instance(&mut owner, space, &lock, 3, &[team(&[1, 4]), note]).await;
+    let new = instance(&mut owner, space, &lock, 2, &[team(&[1, 2]), note]).await;
     let first = pattern(&mut owner, space, open, 4).await;
     let saved = instance(&mut owner, space, &first, 5, &[team(&[1, 2, 3])]).await;
+    let branched = instance(&mut owner, space, &first, 3, &[team(&[1, 4])]).await;
     let save = upgrade(&mut owner, space, &closed, &first, 6, 1).await;
     assert!(matches!(save, SaveResult::Accepted { .. }), "{save:?}");
     for app in [new, saved] {
@@ -2742,11 +2743,17 @@ export const Page = pattern((s:PatternState<Lines>)=>({add:add(s), count:s.lines
         panic!("{fork:?}")
     };
     let branch = u64::from_le_bytes(fork.as_slice().try_into().unwrap());
+    let roster = lock.exports.active["input:entry#Page.team"];
+    let other_team = team(&[1, 5]).1;
+    bind_input(&mut owner, space, branched.1, roster, 9, other_team).await;
     let press = unit_event(&mut owner, branched, "add", 8).await;
     let press = ClientMessage::Event(press).encode_scoped(Some(branch));
     let reply = exchange(&mut owner, press.unwrap()).await;
     let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
     assert_eq!(result(&reply), &Value::Unit);
+    let merge = one(branch.to_le_bytes());
+    let merge = event(space, 10, SpaceVerbId::Merge, merge, None);
+    crate::assert_merge(result(&invoke(&mut owner, merge).await), &[None]);
     server.stop().await;
 }
 
