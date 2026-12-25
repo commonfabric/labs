@@ -1368,6 +1368,17 @@ async fn a_button_that_reads_a_closed_space_waits_for_it() {
     let answer = sent(&mut page, &look).await;
     assert!(matches!(answer, Outcome::Busy { .. }), "{answer:?}");
 
+    // Another change of the same page waits for its turn (SERVER-21) for at most
+    // five seconds, and not until the space reopens.
+    let (space, instance) = spaces.board;
+    let instance = Id::from_bytes(instance);
+    let handle = *ExternalInstance { space, instance }.handle().as_bytes();
+    let choose = spaces.exported("choose", [Argument::Handle(handle)]);
+    let limit = std::time::Duration::from_secs(20);
+    let chosen = tokio::time::timeout(limit, reply(&mut page, choose)).await;
+    let chosen = chosen.expect("An unrelated change waits for the closed space");
+    assert_eq!(refused(&chosen), None, "{chosen:?}");
+
     std::fs::remove_dir(&file).unwrap();
     std::fs::rename(&aside, &file).unwrap();
     let looked = reply(&mut page, look).await;
