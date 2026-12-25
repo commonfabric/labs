@@ -4,9 +4,10 @@
 
 use super::{
     instance_bindings::{address, instance, open_view, pattern, text},
-    part_lookups::call,
+    part_lookups::{call, paint, paints},
     *,
 };
+use commonfabric_core_abi::Core;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_protocol::argument::Argument;
 use commonfabric_core_server::exec_core::LEFT_OUT;
@@ -80,7 +81,9 @@ struct Page<'a> {
     person: u8,
     root: Space,
     view: u32,
-    socket: Option<Socket>,
+    tab: Option<(Socket, Core)>,
+    /// What it painted since the last question.
+    painted: Vec<u8>,
 }
 
 impl World {
@@ -134,45 +137,48 @@ impl<'a> Page<'a> {
             person,
             root,
             view: lock.views.active["entry#Page.[UI]"],
-            socket: None,
+            tab: None,
+            painted: vec![],
         }
     }
 
-    /// Waits until the page shows a text.
+    /// Waits until the page paints a text.
     async fn shows(&mut self, expected: &str) {
+        self.painted.clear();
         let shown = async {
-            loop {
-                let Some(socket) = &mut self.socket else {
+            while !paints(&self.painted, expected) {
+                let Some((socket, core)) = &mut self.tab else {
                     let url = format!("ws://{}/ws", self.server.addr);
                     let mut socket = socket::authenticate_url(url, self.person).await;
                     let request = subscription(self.root.0, self.root.1, self.view);
-                    let reply = open_view(&mut socket, request).await;
-                    let ServerMessage::First(first) = reply else {
-                        panic!("{reply:?}")
-                    };
-                    self.socket = Some(socket);
-                    if contains_value(&first.rows, text(expected)) {
-                        return;
-                    }
+                    let first = open_view(&mut socket, request).await;
+                    assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+                    let mut core = Core::default();
+                    let render = paint(&mut core, &first.encode().unwrap());
+                    self.painted.extend(render);
+                    self.tab = Some((socket, core));
                     continue;
                 };
                 let Some(Ok(Message::Binary(bytes))) = socket.next().await else {
-                    self.socket = None;
+                    self.tab = None;
                     continue;
                 };
-                let (frame, ended) = FrameMessage::decode_batch(&bytes)
+                let (_, ended) = FrameMessage::decode_batch(&bytes)
                     .unwrap_or_else(|error| panic!("{error:?}: {bytes:?}"));
-                let mut deltas = frame.deltas.iter();
-                if deltas.any(|d| contains_value(&d.delta, text(expected))) {
-                    return;
-                }
+                self.painted.extend(paint(core, &bytes));
                 if !ended.is_empty() {
-                    self.socket = None;
+                    self.tab = None;
                 }
             }
         };
         let shown = timeout(LIMIT, shown).await;
-        assert!(shown.is_ok(), "The page never showed {expected:?}");
+        let painted: Vec<_> = self.painted.iter().copied().filter(|b| *b != 0).collect();
+        assert!(
+            shown.is_ok(),
+            "{:?} did not paint {expected:?}: {}",
+            self.root,
+            painted.escape_ascii()
+        );
     }
 }
 

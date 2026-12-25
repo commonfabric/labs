@@ -139,18 +139,19 @@ mod tests {
         let mut revisions = Revisions::default();
         revisions.attribute(&before, image.sequenced(), 1, &changed);
         revisions.commit(1, &changed);
-        let of = |owner| revisions.of(relation, [owner; 32]);
-        assert_eq!([1, 2, 3, 4, 5, 6].map(of), [1, 1, 0, 1, 1, 0]);
+        let of = |revisions: &Revisions, owner| revisions.of(relation, [owner; 32]);
+        let last = [1, 2, 3, 4, 5, 6].map(|owner| of(&revisions, owner));
+        assert_eq!(last, [1, 1, 0, 1, 1, 0]);
 
         // An image that has the batch already does not tell the earlier owner.
         revisions.attribute(image.sequenced(), image.sequenced(), 1, &changed);
         revisions.commit(1, &changed);
-        assert_eq!(of(3), 1);
+        assert_eq!(of(&revisions, 3), 1);
 
         // Without the rows of the relation, nobody knows the owners.
         let unloaded = MemoryImage::new(Default::default());
         revisions.attribute(unloaded.sequenced(), image.sequenced(), 2, &changed);
-        assert_eq!(revisions.of(relation, [6; 32]), 2);
+        assert_eq!(of(&revisions, 6), 2);
         Ok(())
     }
 
