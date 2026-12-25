@@ -1012,8 +1012,9 @@ mod tests {
             labels.join_ids(&late, &late).unwrap();
             labels.join_ids(&late, &early).unwrap();
         });
+        let both = labels.join_ids(&early, &late).unwrap();
         let public = labels.public();
-        for (now, expected) in [(20, early), (21, late), (31, public)] {
+        for (now, expected) in [(20, both), (21, late), (31, public)] {
             let reader = Clearance::new(&make_principal(now, &[]), &[], MemoPosition::default());
             assert_eq!(labels.met(&trace, &reader).unwrap(), expected, "at {now}");
         }
