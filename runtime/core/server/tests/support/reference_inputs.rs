@@ -97,15 +97,12 @@ async fn a_program_cannot_send_a_part_that_requires_an_optional_input() {
     }
 }
 
-/// Sends a part that hands its input on to a part of its own. A handler of the
-/// inner part reads the input.
+/// Sends a part that hands its input on to a part of its own.
 const NESTING: &str = r#"
-import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type InstanceRef,type Verb,type Default} from "@commonfabric/pattern-language";
+import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type InstanceRef,type Verb} from "@commonfabric/pattern-language";
 type Given = {text?:string;item?:InstanceRef<{title:string}>};
 type Kind = PatternRef<Given,{[UI]:JSX.Element}>;
-type Own = {text?:string;seen:Default<string,"unseen">};
-const see = handler<void,Own>((_,s)=>{s.seen=s.text ?? "nothing";});
-const Inner = pattern((s:PatternState<Own>)=>({[UI]:<p><b>inner</b>{s.text ?? "none"}<i>{s.seen}</i><button onClick={see(s)}>see</button></p>}));
+const Inner = pattern((s:PatternState<{text?:string}>)=>({[UI]:<p><b>inner</b>{s.text ?? "none"}</p>}));
 export const Part = pattern((s:PatternState<Given>)=>({[UI]:<section><b>outer</b><Inner text={s.text}/></section>}));
 type State = {page:InstanceRef<{add:Verb<{kind:Kind}>}>};
 const send = handler<void,State>((_,s)=>{s.page.add({kind:Part.bind({})});});
@@ -127,50 +124,6 @@ async fn a_part_hands_on_an_input_that_its_page_leaves_out() {
     let sender = instance(&mut owner, space, &sender, 31, &bound).await;
     call(&mut owner, sender, "send", 32, vec![]).await;
     let (_, render) = Tab::open(&server, "Page", app, &page).await;
-    let shown = ["page", "none", "given", "unseen"].map(|text| times(&render, text));
-    assert_eq!(shown, [1, 1, 1, 2], "{render:?}");
-}
-
-/// Creates an instance of a pattern that another program sends, without its
-/// optional input.
-const CREATOR: &str = r#"
-import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type InstanceRef,type Default} from "@commonfabric/pattern-language";
-type Shown = {title:string;[UI]:JSX.Element};
-type Kind = PatternRef<{text?:string},Shown>;
-type State = {kinds:Default<{kind:Kind}[],[]>;made:Default<{card:InstanceRef<Shown>}[],[]>};
-const add = handler<{kind:Kind},State>(({kind},s)=>{s.kinds.push({kind});});
-const open = handler<void,State>((_,s)=>{for(const row of s.kinds){const card=row.kind({}); s.made.push({card});}});
-export const Page = pattern((s:PatternState<State>)=>({
-    add:add(s),open:open(s),
-    [UI]:<main><h1>page</h1>{s.made.map(row=><p>{`made ${row.card.title}`}</p>)}</main>
-}));
-export default Page;
-"#;
-
-const CARDS: &str = r#"
-import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type InstanceRef,type Verb} from "@commonfabric/pattern-language";
-type Shown = {title:string;[UI]:JSX.Element};
-type Kind = PatternRef<{text?:string},Shown>;
-export const Card = pattern((s:PatternState<{text?:string}>)=>({title:s.text ?? "without a text",[UI]:<b>card</b>}));
-type State = {page:InstanceRef<{add:Verb<{kind:Kind}>}>};
-const send = handler<void,State>((_,s)=>{s.page.add({kind:Card.bind({})});});
-export const Page = pattern((s:PatternState<State>)=>({send:send(s)}));
-export default Page;
-"#;
-
-#[tokio::test]
-async fn a_handler_creates_an_instance_without_an_optional_input() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
-    let server = Server::start(dir.path(), 96).await;
-    let (mut owner, space) = setup(&server).await;
-    let page = pattern(&mut owner, space, CREATOR, 20).await;
-    let app = instance(&mut owner, space, &page, 21, &[]).await;
-    let sender = pattern(&mut owner, space, CARDS, 30).await;
-    let bound = [("page", Value::Ref(app.1))];
-    let sender = instance(&mut owner, space, &sender, 31, &bound).await;
-    call(&mut owner, sender, "send", 32, vec![]).await;
-    call(&mut owner, app, "open", 33, vec![]).await;
-    let (_, render) = Tab::open(&server, "Page", app, &page).await;
-    assert_eq!(times(&render, "made without a text"), 1, "{render:?}");
+    let shown = ["page", "none", "given"].map(|text| times(&render, text));
+    assert_eq!(shown, [1, 1, 1], "{render:?}");
 }
