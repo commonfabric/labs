@@ -422,9 +422,15 @@ pub(crate) fn verify_delegated(
         let [link] = links.as_slice() else {
             return Err(invalid);
         };
+        // The delegation has to cover everything the person can do. Whether
+        // the device may delegate further makes no difference to the space.
+        let owns_all = Scope {
+            further: link.scope.further,
+            ..Scope::ALL
+        };
         if link.kind != Kind::Represents
             || link.expires.is_none()
-            || link.scope != Scope::ALL
+            || link.scope != owns_all
             || stated.is_some()
             || reads_for.is_some()
             || g.space_id != link.issuer.digest()

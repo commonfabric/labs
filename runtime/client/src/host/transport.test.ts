@@ -3,7 +3,10 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
+  DeviceKey,
   openStatement,
+  parseDid,
+  type SessionKey,
   SigningKey,
   verifyCose,
   verifySignature,
@@ -23,7 +26,11 @@ import {
   readCoseSign1,
   type SubscribeMessage,
 } from "../protocol/mod.ts";
-import { attachSession, sessionAnchor } from "../trusted/interaction.ts";
+import {
+  attachSession,
+  decodeSigned,
+  sessionAnchor,
+} from "../trusted/interaction.ts";
 import {
   authenticateSocket,
   discontinuity,
@@ -106,9 +113,10 @@ async function challenge(
   client: WebSocket,
   server: WebSocket,
   fault?: "signature" | "binding" | "offer",
+  key: SessionKey = new SigningKey(),
+  expires = 1000n,
 ) {
   const deployment = new SigningKey();
-  const key = new SigningKey();
   const ready = authenticateSocket(client, { key, identity: deployment.did });
   const response = next(server);
   const nonce = new Uint8Array(16);
@@ -142,7 +150,7 @@ async function challenge(
     kind: "welcome",
     offers: fault === "offer" ? ["base"] : ["base", "d52-compact"],
     principal: key.did,
-    expires: 1000n,
+    expires,
     renewalNonce,
     retryWindowMs: 100n,
     limits: { message: 100000, window: 100, eventsPerSecond: 10 },
@@ -217,6 +225,57 @@ describe("WebSocketRowTransport", {
       );
       server.send(baseline(1n, 1, { space: 0n }));
       expect(decodeServerMessage(await delivery).kind).toBe("first");
+    }));
+  it("sends what a device key signs in order, before it closes the socket", () =>
+    pair(async (client, server) => {
+      const key = (await DeviceKey.generate())!;
+      const { ready } = await challenge(
+        client,
+        server,
+        undefined,
+        key,
+        60_000n,
+      );
+      await ready;
+      const received: (bigint | string)[] = [];
+      const closed = Promise.withResolvers<void>();
+      server.onclose = () => closed.resolve();
+      server.onmessage = ({ data }) => {
+        const bytes = new Uint8Array(data);
+        if (bytes[5] >= 13 && bytes[5] <= 19) return;
+        if (bytes[5] < 39) {
+          received.push(decodeClientMessage(bytes).kind);
+          return;
+        }
+        const event = decodeSigned(bytes);
+        if (event.kind !== "event") throw new Error("Expected an event");
+        received.push(event.eventSeq, event.clientEventId.toHex());
+      };
+      const ids = ["01", "02", "03"].map((byte) => byte.repeat(32));
+      const transport = new WebSocketRowTransport(client);
+
+      for (const clientEventId of ids) {
+        transport.send(encodeMessage({
+          kind: "event",
+          space: parseDid(key.did)!.toHex(),
+          instance: "04".repeat(32),
+          planHash: "05".repeat(32),
+          handler: 1,
+          arguments: empty,
+          sessionValues: empty,
+          dependencies: [],
+          createdAtMs: 1,
+          clientEventId,
+        }));
+      }
+      transport.send(encodeMessage({ kind: "unsubscribe", subId: 1 }));
+      transport.close();
+      await closed.promise;
+
+      expect(received).toEqual([
+        ...ids.flatMap((id, index) => [BigInt(index + 1), id]),
+        "unsubscribe",
+      ]);
     }));
   it("T-CONN-11 installs an unsolicited First without reopening or replaying", () =>
     pair(async (client, server) => {

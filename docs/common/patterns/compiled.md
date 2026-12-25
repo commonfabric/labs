@@ -48,6 +48,9 @@ Sorting stored rows requires a comparator.
 in a handler or in a function at module scope, on an array that this code made
 itself
 ([Work with local arrays and records](#work-with-local-arrays-and-records)).
+A handler changes a list of the state by its name: `s.rows.push(row)` adds a
+row, and `s.tags = [...s.tags, tag]` replaces a list of plain values. A function
+that adds rows is declared in the handler.
 
 If a function that computes a displayed value throws, that value shows nothing
 and the rest of the view stays. Use `isUnavailable` to show something in its
@@ -286,7 +289,10 @@ the earlier version. A new list is no problem, because it gets a table of its
 own.
 
 If you remove the created pattern from the source, its instances stay too. The
-pages that refer to them still show them.
+pages that refer to them still show them. If the server cannot load the version
+of an instance that a page draws, only the place of that instance is unavailable,
+and the rest of the page stays. If the page reads an exported value of such an
+instance, ask `isUnavailable` first.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -1163,6 +1169,19 @@ A `PerUser` field that a person has not written yet reads as its default, and
 reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
 the home of a person without a home reads as `undefined`.
+
+A handler can read a `PerSession` list and store what it finds there, as in
+`s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
+of the list to the server, with the fields that the handler reads. A long list
+or long texts can therefore make a press too large. It then changes nothing, and
+the person sees `budget`. A press is also refused if the handler reads a list
+with a value that not everybody may read, or stores a reference to a row of the
+list. Store the texts and numbers of the row instead. If a handler reads a
+stored value as well, as in `s.count = s.count + 1`, the page can lose what the
+handler changes in the list. Change the list in a handler that reads no stored
+value. A page cannot show a `PerSession` list of objects yet: in a view it has
+no rows, and its length is 0. Keep a list that people need to see in a `PerUser`
+field.
 
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
@@ -2547,5 +2566,10 @@ for revision guards and examples.
 
 An entry with `interface:` in its name is what the pattern declares of another
 one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
-that type. Pass `--rename` for these entries, because an existing connection has
-their ID. After `--retire`, the save is refused while an instance is connected.
+that type. If an update changes one such entry, it keeps its ID and there is
+nothing to confirm. If it changes several at once, confirm which new entry
+continues which earlier one with `--rename exports:OLD=NEW`. That can happen with
+one type too, because the entry of a type also changes with each such type inside
+it. The entries of the type's verbs and policies follow by their names, so a verb
+with a new name gets a new ID. An existing connection has the ID of the type, so
+after `--retire` the save is refused while an instance is connected.

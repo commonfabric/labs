@@ -1006,10 +1006,11 @@ pub struct Rights {
     pub roles: u64,
 }
 
-/// The rows that optional references in the values of a tab name.
-pub(super) fn named_rows(
+/// The rows that optional references in the values of a tab name, for each
+/// field that has a value here. A field of a list has a value in each row.
+pub(crate) fn named_rows<'a>(
     plan: &ExecutablePlan,
-    values: &client::SessionFields,
+    values: impl IntoIterator<Item = (FieldUse, &'a Datum)>,
 ) -> BTreeMap<FieldUse, BTreeSet<[u8; 32]>> {
     fn collect(value: &Datum, ids: &mut BTreeSet<[u8; 32]>) {
         if let Value::Reference(Reference::Row(row)) = &*value.value {
@@ -1018,15 +1019,9 @@ pub(super) fn named_rows(
         value.children().for_each(|child| collect(child, ids));
     }
     let mut named = BTreeMap::new();
-    for ((row, field), value) in values {
-        let field = FieldUse {
-            relation: row.relation,
-            field: *field,
-        };
+    for (field, value) in values {
         if can_be_absent(plan, &field) {
-            let mut ids = BTreeSet::new();
-            collect(value, &mut ids);
-            named.insert(field, ids);
+            collect(value, named.entry(field).or_default());
         }
     }
     named

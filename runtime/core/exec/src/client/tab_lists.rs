@@ -1,0 +1,342 @@
+//! The lists of a tab that an event takes to the server (CLIENT-53).
+//!
+//! The server holds no row of session scope. A handler that reads such a list
+//! finds there the rows that its event states, in the order of the list.
+
+use super::*;
+use crate::{
+    Reference, Row, RowKey,
+    runtime::{Observations, Run},
+};
+
+/// A row of a list, with the fields that the handler reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabRow {
+    pub id: Id,
+    pub fields: PlanTable<FieldId, Datum>,
+}
+
+/// The rows of each list in their order. A list without rows is stated too.
+pub type TabLists = PlanTable<RelationId, Vec<TabRow>>;
+
+/// Whether one of the lists has a row with this identifier.
+pub fn has_row(lists: &TabLists, id: &[u8]) -> bool {
+    (lists.values().flatten()).any(|row| row.id.as_bytes() == id)
+}
+
+/// The values of a tab that an event takes to the server.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabValues {
+    /// The fields that the tab has once.
+    pub fields: SessionFields,
+    pub lists: TabLists,
+}
+
+impl TabValues {
+    /// The values of the fields and of the rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn iter(&self) -> impl Iterator<Item = (FieldUse, &Datum)> {
+        let slot = |relation, field| FieldUse { relation, field };
+        let fields = self.fields.iter();
+        let fields = fields.map(move |((row, field), value)| (slot(row.relation, *field), value));
+        let listed = self.lists.iter().flat_map(move |(&relation, rows)| {
+            let values = rows.iter().flat_map(|row| row.fields.iter());
+            values.map(move |(&field, value)| (slot(relation, field), value))
+        });
+        fields.chain(listed)
+    }
+
+    /// As `iter`, to change the values.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (FieldUse, &mut Datum)> {
+        let slot = |relation, field| FieldUse { relation, field };
+        let fields = self.fields.iter_mut();
+        let fields = fields.map(move |((row, field), value)| (slot(row.relation, *field), value));
+        let listed = self.lists.iter_mut().flat_map(move |(&relation, rows)| {
+            let values = rows.iter_mut().flat_map(|row| row.fields.iter_mut());
+            values.map(move |(&field, value)| (slot(relation, field), value))
+        });
+        fields.chain(listed)
+    }
+}
+
+/// Whether `relation` is a list of the tab, and not the row of its own fields.
+fn is_list(plan: &ExecutablePlan, policy: &BrowserPolicy, relation: RelationId) -> bool {
+    plan.relations.get(&relation).is_some_and(|def| {
+        def.scope == Scope::PerSession
+            && !def.presence()
+            && !policy.inputs.values().any(|own| own.relation == relation)
+    })
+}
+
+/// Adds the relations of the rows that `value` names.
+fn relations(value: &Datum, named: &mut Vec<RelationId>) {
+    if let Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) = &*value.value {
+        named.push(row.relation);
+    }
+    for child in value.children() {
+        relations(child, named);
+    }
+}
+
+/// Collects the lists that a handler can read, and the lists of the rows that
+/// the tab's fields in `observed` name. The fields of their rows leave
+/// `declared`, and the reads of them join `observed`.
+///
+/// The message has no labels. A list with a value that is not public therefore
+/// stays in the browser, and the server refuses a handler that reads it.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(super) fn collect(
+    evaluator: &Evaluator,
+    policy: &BrowserPolicy,
+    handler: Option<HandlerId>,
+    declared: &mut PlanKeys<FieldUse>,
+    observed: &mut Observations,
+    labels: &mut LabelDictionary,
+) -> TabLists {
+    let plan = evaluator.plan().executable();
+    let mut fields = Vec::new();
+    declared.retain(|field| {
+        let own = !is_list(plan, policy, field.relation);
+        if !own {
+            fields.push(field.clone());
+        }
+        own
+    });
+    let mut pending: Vec<_> = fields.iter().map(|field| field.relation).collect();
+    if let Some(def) = handler.and_then(|id| plan.handlers.get(&id)) {
+        pending.extend(&def.effects.reads.relations);
+    }
+    for value in observed.fields.values() {
+        relations(value, &mut pending);
+    }
+    let mut lists = TabLists::new();
+    let mut seen = PlanSet::new();
+    while let Some(relation) = pending.pop() {
+        if !is_list(plan, policy, relation) || !seen.insert(relation) {
+            continue;
+        }
+        let read = fields.iter().filter(|used| used.relation == relation);
+        let Some(rows) = public_rows(evaluator, relation, read, labels) else {
+            continue;
+        };
+        observed.scans.insert(relation);
+        let mut stated = Vec::with_capacity(rows.len());
+        for (key, fields) in rows {
+            for (&field, value) in &fields {
+                relations(value, &mut pending);
+                observed.fields.insert((key.clone(), field), value.clone());
+            }
+            stated.push(TabRow { id: key.id, fields });
+        }
+        lists.insert(relation, stated);
+    }
+    lists
+}
+
+/// As `event_payload`, for the fields of rows.
+pub(super) fn payload(
+    plan: &ExecutablePlan,
+    world: &World,
+    mut lists: TabLists,
+    labels: &mut LabelDictionary,
+) -> Result<TabLists, Refusal> {
+    for (relation, rows) in lists.iter_mut() {
+        for row in rows {
+            let key = RowKey {
+                relation: *relation,
+                id: row.id,
+            };
+            for (field, value) in row.fields.iter_mut() {
+                world.restore_reference(&key, *field, value);
+                let ty = &plan.relations[relation].fields[field].ty;
+                field_payload(plan, ty, value, labels)?;
+            }
+        }
+    }
+    Ok(lists)
+}
+
+type PublicRow = (RowKey, PlanTable<FieldId, Datum>);
+
+/// Reads `fields` of every row of a list, or nothing if one is not public.
+fn public_rows<'a>(
+    evaluator: &Evaluator,
+    relation: RelationId,
+    fields: impl Iterator<Item = &'a FieldUse> + Clone,
+    labels: &mut LabelDictionary,
+) -> Option<Vec<PublicRow>> {
+    let world = evaluator.world;
+    // Everybody may know how many rows there are, also if there are none.
+    let membership = crate::cfc::membership(world, relation, labels).ok()?;
+    if !labels.is_public(&membership) {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for key in world.ordered_keys(relation) {
+        if !evaluator.in_scope(&key) {
+            continue;
+        }
+        evaluator.public_session_row(&key, labels)?;
+        let order = world.row_order.get(&key);
+        if order.is_some_and(|(_, label)| !labels.is_public(label)) {
+            return None;
+        }
+        let mut read = PlanTable::new();
+        for used in fields.clone() {
+            let value = evaluator.public_session_input(&key, used.field, labels)?;
+            read.insert(used.field, value);
+        }
+        rows.push((key, read));
+    }
+    Some(rows)
+}
+
+/// Whether each list is one that a tab can have, with values of the fields that
+/// the handler declares.
+pub fn valid_lists(
+    plan: &ExecutablePlan,
+    handler: &HandlerDef,
+    policy: &BrowserPolicy,
+    lists: &TabLists,
+) -> bool {
+    let declared = session_reads(plan, handler, policy);
+    lists.iter().all(|(&relation, rows)| {
+        let mut ids = PlanSet::new();
+        is_list(plan, policy, relation)
+            && rows.iter().all(|row| {
+                ids.insert(row.id)
+                    && row.fields.iter().all(|(&field, value)| {
+                        declared.contains(&FieldUse { relation, field })
+                            && valid_input(
+                                plan,
+                                &plan.relations[&relation].fields[&field].ty,
+                                value,
+                            )
+                    })
+            })
+    })
+}
+
+/// Whether the person may name every row that the stated rows refer to, or the
+/// event knows that the person does not find it. The stated rows themselves have
+/// to be in the evaluator's world.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn may_name(evaluator: &Evaluator, lists: &TabLists, labels: &mut LabelDictionary) -> bool {
+    let rows = lists.values().flatten();
+    rows.flat_map(|row| row.fields.values())
+        .all(|value| evaluator.finds(value, evaluator.gone, labels))
+}
+
+/// Whether the run of a handler on the server knew every field and list of the
+/// tab that it read.
+pub fn knew_reads(plan: &ExecutablePlan, run: &Run, values: &TabValues) -> bool {
+    let of_tab = |id: &RelationId| plan.relations[id].scope == Scope::PerSession;
+    let stated: PlanTable<_, _> = (values.lists.iter())
+        .flat_map(|(&relation, rows)| rows.iter().map(move |row| ((relation, row.id), row)))
+        .collect();
+    let reads = &run.observations;
+    let known = |(row, field): &(RowKey, FieldId)| {
+        values.fields.contains_key(&(row.clone(), *field))
+            || reads.allocations.contains_key(&row.id)
+            || (stated.get(&(row.relation, row.id)))
+                .is_some_and(|row| row.fields.contains_key(field))
+    };
+    let listed = |id: &RelationId| plan.relations[id].presence() || values.lists.contains_key(id);
+    let ranges = reads.ranges.iter().map(|range| &range.relation);
+    (reads.fields.keys()).all(|read| !of_tab(&read.0.relation) || known(read))
+        && (reads.scans.iter().chain(ranges)).all(|id| !of_tab(id) || listed(id))
+}
+
+/// Whether a run writes a reference to a row of the tab where the tab does not
+/// keep it.
+pub fn leaves_row(plan: &ExecutablePlan, run: &Run) -> bool {
+    let names_row = |value: &Datum| {
+        let mut named = Vec::new();
+        relations(value, &mut named);
+        named
+            .iter()
+            .any(|id| (plan.relations.get(id)).is_some_and(|of| of.scope == Scope::PerSession))
+    };
+    let mut kept = run.changes.iter().filter(|entry| !entry.is_session(plan));
+    kept.any(|entry| match &entry.change {
+        RowChange::Create(_, row) => row.fields.values().any(names_row),
+        change => change.clone().payloads().any(|value| names_row(value)),
+    })
+}
+
+/// Whether a run in the browser read something that the space stores. `world`
+/// has empty rows for the stored fields that the handler can write.
+pub(super) fn reads_space(plan: &ExecutablePlan, run: &Run, world: &World) -> bool {
+    let reads = &run.observations;
+    let of_space = |id: &RelationId| plan.relations[id].scope != Scope::PerSession;
+    let found = |row: &RowKey| of_space(&row.relation) && !reads.allocations.contains_key(&row.id);
+    let own = |row: &RowKey| world.inputs.values().any(|(own, _)| own == row);
+    let ranges = reads.ranges.iter().map(|range| &range.relation);
+    reads.fields.keys().any(|(row, _)| found(row))
+        || reads.rows.iter().any(|row| found(row) && !own(row))
+        || reads.scans.iter().chain(ranges).any(of_space)
+        || !reads.members.is_empty()
+        || reads.people
+}
+
+/// Returns `world` with the lists that a pending event stated, whatever the tab
+/// has done to them since.
+pub(super) fn as_stated<'a>(
+    world: &'a World,
+    lists: &TabLists,
+    session: &Session,
+    labels: &LabelDictionary,
+) -> std::borrow::Cow<'a, World> {
+    let mut world = std::borrow::Cow::Borrowed(world);
+    if !lists.is_empty() {
+        state_lists(world.to_mut(), lists, session, &labels.public());
+    }
+    world
+}
+
+/// Gives `world` the stated lists in the place of those that it has. A row that
+/// it already had keeps the fields that are not stated.
+pub fn state_lists(world: &mut World, lists: &TabLists, session: &Session, label: &TimedLabel) {
+    for (&relation, rows) in lists {
+        let mut known = PlanTable::new();
+        for key in world.ordered_keys(relation) {
+            world.row_order.remove(&key);
+            if let Some(row) = world.rows.remove(&key) {
+                known.insert(key.id, row.fields);
+            }
+        }
+        for (position, row) in rows.iter().enumerate() {
+            let key = RowKey {
+                relation,
+                id: row.id,
+            };
+            let order = (position as u64, label.clone());
+            world.row_order.insert(key.clone(), order);
+            world
+                .partitions
+                .insert(key.clone(), session.partition().to_vec());
+            let mut fields = known.remove(&row.id).unwrap_or_default();
+            fields.extend(row.fields.clone());
+            let row = Row {
+                existence: label.clone(),
+                fields,
+            };
+            world.rows.insert(key, row);
+        }
+    }
+}
+
+/// Gives the rows that `state_lists` put into `world` the values that they have
+/// after `settle_tab_values`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn restate_lists(world: &mut World, lists: &TabLists) {
+    for (&relation, rows) in lists {
+        for row in rows {
+            let id = row.id;
+            if let Some(stated) = world.rows.get_mut(&RowKey { relation, id }) {
+                stated.fields.extend(row.fields.clone());
+            }
+        }
+    }
+}

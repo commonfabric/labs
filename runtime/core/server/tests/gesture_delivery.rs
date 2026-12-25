@@ -23,6 +23,8 @@ mod missed_changes;
 mod new_rows;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
+#[path = "gesture_delivery/tab_lists.rs"]
+mod tab_lists;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
@@ -1454,7 +1456,8 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     let saved = app.settle(save).await;
     assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("p").text, "Bread");
-    assert_eq!(app.resumed_values(0), Some(vec![]));
+    let kept = app.resumed_values(0).unwrap();
+    assert!(!kept.windows(5).any(|text| text == b"Bread"), "{kept:?}");
     app.shutdown().await;
 }
 
@@ -2316,15 +2319,18 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     assert_eq!(texts(&app, 0), [chosen, none, none]);
     assert_eq!(texts(&app, 1), [chosen, none, chosen]);
     assert_eq!(app.view(1).one("strong").text, chosen);
-    app.fire(1, click("Ask")).await;
-    assert_eq!(app.view(1).one("span").text, "1");
-    assert_eq!(app.view(1).one("strong").text, none);
+    // The second event carries the reference too, although it reads as absent.
+    for asked in ["1", "2"] {
+        app.fire(1, click("Ask")).await;
+        assert_eq!(app.view(1).one("span").text, asked);
+        assert_eq!(app.view(1).one("strong").text, none);
+    }
 
     app.fire(0, click("Remove")).await;
     assert_eq!(texts(&app, 1), [none; 3]);
     assert_eq!(texts(&app, older), [chosen, chosen, none]);
     app.fire(older, click("Ask")).await;
-    assert_eq!(app.view(older).one("span").text, "2");
+    assert_eq!(app.view(older).one("span").text, "3");
 
     // Pages that open after the removal show the same.
     let app = app.restart(compiled, &signers).await;
