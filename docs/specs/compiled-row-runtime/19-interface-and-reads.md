@@ -269,9 +269,9 @@ struct Export {
   It sends no empty window, which would say that the view ends there. The
   reader asks again with an earlier row of those it has read, or for the
   first window, and leaves out the rows that it has already. So a row must
-  keep its place in its view. The `members` view does not do this yet: its
-  rows are in the order of their last change, so a change of a role can
-  make a reader miss members. That is an open problem.
+  keep its place in its view, as in the `members` view, which is in the
+  order of the members' identities. A row that is added before the place
+  that a reader has reached is not in the pages that follow.
 
 ## Failure modes this design rules out
 

@@ -803,6 +803,46 @@ async fn a_page_after_a_removed_row_is_refused() {
     server.stop().await;
 }
 
+/// READ-21. A change of a role moves nobody in the list, so a reader who goes
+/// through its pages meanwhile meets each member once.
+#[tokio::test]
+async fn a_member_keeps_their_place_when_their_role_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    for n in 2..8 {
+        let grant = SpaceVerb::Grant(person(n), Role::Reader);
+        commit(&mut owner, target, 40 + n, grant).await;
+    }
+    let who = |rows: &[u8]| {
+        let mut people = 1..8;
+        people.find(|&n| contains_value(rows, Value::Bytes(id(n).to_vec())))
+    };
+    let mut listed: Vec<([u8; 32], u8)> = vec![];
+    let everybody = loop {
+        let after = listed.last().map(|(row, _)| *row);
+        let first = page(&mut owner, target, 3, after, 1).await.unwrap();
+        listed.push((ids(&first.rows)[0], who(&first.rows).unwrap()));
+        if first.dictionaries.identifiers.last() == Some(&0) {
+            break listed.iter().map(|(_, n)| *n).collect::<Vec<_>>();
+        }
+        // The roles of the member just read and of one further on change.
+        if listed.len() == 3 {
+            let next = listed[2].1;
+            let unread = (2..8).filter(|n| listed.iter().all(|(_, read)| read != n));
+            for n in unread.take(1).chain([next]).filter(|&n| n != 1) {
+                let grant = SpaceVerb::Grant(person(n), Role::Writer);
+                commit(&mut owner, target, 60 + n, grant).await;
+            }
+        }
+    };
+    let mut expected: Vec<_> = (1..8).map(|n| (id(n), n)).collect();
+    expected.sort();
+    let expected: Vec<_> = expected.into_iter().map(|(_, n)| n).collect();
+    assert_eq!(everybody, expected);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn administration_branch_and_reviewed_recovery() {
     let dir = tempfile::tempdir().unwrap();
