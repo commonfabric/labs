@@ -855,6 +855,94 @@ fn a_replaced_field_needs_a_rename_or_a_retirement() {
     assert_eq!(diff.retired, [(section, "price".into(), id)]);
 }
 
+/// Declares a contract for each item: the digit that makes its name, its verbs
+/// and its fields with a policy.
+fn contracts(items: &[(char, &[&str], &[&str])]) -> Declarations {
+    let mut decl = order_declarations();
+    for (digit, verbs, fields) in items {
+        let path = contract(*digit);
+        for verb in *verbs {
+            decl.handlers.push(format!("{path}.{verb}"));
+            decl.handlers.push(format!("provide:{path}.{verb}"));
+        }
+        let policies = fields.iter().map(|f| format!("{path}.{f}:Confidential"));
+        decl.policies.extend(policies);
+        decl.exports.push(path);
+    }
+    decl
+}
+
+fn contract(digit: char) -> String {
+    format!("interface:{}", digit.to_string().repeat(64))
+}
+
+#[test]
+fn a_changed_contract_keeps_its_ids_without_a_decision() {
+    let lock = initial(&contracts(&[('a', &["send", "stop"], &["note"])]));
+    let mut next = contracts(&[('b', &["send", "open"], &["note"])]);
+    // Another change in the same section is not about the contract.
+    next.exports.retain(|name| name != "show");
+    let (saved, diff) = reconciled(LockMode::Update, Some(&lock), &next, &[]).unwrap();
+    let (old, new) = (contract('a'), contract('b'));
+    assert_eq!(saved.exports.active[&new], lock.exports.active[&old]);
+    for name in ["{}.send", "provide:{}.send"] {
+        let [old, new] = [&old, &new].map(|path| name.replace("{}", path));
+        assert_eq!(saved.handlers.active[&new], lock.handlers.active[&old]);
+    }
+    let note = |path: &str| format!("{path}.note:Confidential");
+    assert_eq!(
+        saved.policies.active[&note(&new)],
+        lock.policies.active[&note(&old)]
+    );
+    let retired = |name: &str| diff.retired.iter().any(|(_, old, _)| old == name);
+    assert!(
+        retired("show") && retired(&format!("{old}.stop")),
+        "{diff:?}"
+    );
+    assert!(saved.handlers.active.contains_key(&format!("{new}.open")));
+}
+
+#[test]
+fn only_contracts_that_changed_together_need_a_decision() {
+    let lock = initial(&contracts(&[('a', &["send"], &[]), ('b', &["send"], &[])]));
+    let next = contracts(&[('c', &["send"], &[]), ('d', &["send"], &[])]);
+    let names = |digits: [char; 2]| digits.map(contract).to_vec();
+    assert_eq!(
+        reconciled(LockMode::Update, Some(&lock), &next, &[]),
+        Err(LockError::Ambiguous {
+            section: "exports".into(),
+            missing: names(['a', 'b']),
+            added: names(['c', 'd']),
+        })
+    );
+    // One decision leaves one contract on each side.
+    let edits = Edits {
+        renames: vec![(contract('a'), contract('d'))],
+        ..Default::default()
+    };
+    let edits = [("exports".into(), edits)];
+    let (saved, _) = reconciled(LockMode::Update, Some(&lock), &next, &edits).unwrap();
+    for (old, new) in [('a', 'd'), ('b', 'c')] {
+        let [old, new] = [old, new].map(contract);
+        assert_eq!(saved.exports.active[&new], lock.exports.active[&old]);
+        let [old, new] = [old, new].map(|path| format!("{path}.send"));
+        assert_eq!(saved.handlers.active[&new], lock.handlers.active[&old]);
+    }
+
+    let one = initial(&contracts(&[('a', &["send"], &[])]));
+    let edits = Edits {
+        retire: vec![contract('a')],
+        ..Default::default()
+    };
+    let edits = [("exports".into(), edits)];
+    let next = contracts(&[('b', &["send"], &[])]);
+    let (saved, _) = reconciled(LockMode::Update, Some(&one), &next, &edits).unwrap();
+    let id = one.exports.active[&contract('a')];
+    assert_ne!(saved.exports.active[&contract('b')], id);
+    assert_eq!(saved.exports.retired, [id]);
+    assert_eq!(saved.handlers.retired.len(), 2);
+}
+
 #[test]
 fn site_ids_require_an_active_and_unique_path() {
     let lock = initial(&order_declarations());

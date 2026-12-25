@@ -401,8 +401,15 @@ pub(crate) fn build(
                     )
                 }
                 lock::LockError::Ambiguous { section, missing, added } => format!(
-                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
-                    edit_names(&missing), edit_names(&added)
+                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>{}",
+                    edit_names(&missing),
+                    edit_names(&added),
+                    if section == "exports" && missing.iter().all(|name| lock::is_contract(name)) {
+                        ". An `interface:` name stands for the fields of an `InstanceRef` or another \
+                         contract. Where a save changes only one contract, there is nothing to confirm"
+                    } else {
+                        ""
+                    }
                 ),
                 lock::LockError::Invalid(reason) => reason,
             };
