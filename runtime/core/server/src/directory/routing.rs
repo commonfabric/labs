@@ -15865,6 +15865,20 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<()> {
+            self.submit_from(shared, turn, (n, peer), name, argument, vec![0; 4])
+        }
+
+        /// Calls the verb `name` from a page that keeps `session_values` for its
+        /// tab.
+        fn submit_from(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            (n, peer): (u8, &Arc<Peer>),
+            name: &str,
+            argument: Option<commonfabric_core_protocol::argument::Argument>,
+            session_values: Vec<u8>,
+        ) -> HostResult<()> {
             let mut verbs = self.plan.interface.verbs.iter();
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
@@ -15881,7 +15895,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 )
                 .unwrap(),
                 evidence: None,
-                session_values: vec![0; 4],
+                session_values,
                 owning_row: None,
                 dependencies: vec![],
             };
@@ -16361,6 +16375,75 @@ export const Wall=pattern((s:PatternState<State>)=>({hang:hang(s),write:write(s)
             assert_eq!(read.contains(&board.id), reads, "{name}");
         }
         assert!(noted(&wall, &turn, "a")? && noted(&wall, &turn, "3")?);
+        Ok(())
+    }
+
+    /// T-VIEW-28: a press reads an instance that its tab keeps. The handler does
+    /// not read the list whose row refers to the same instance.
+    #[tokio::test]
+    async fn a_press_reads_the_instance_that_its_tab_keeps() -> HostResult<()> {
+        use commonfabric_core_exec::{Datum, Reference, Value, client};
+        use commonfabric_core_ir::{
+            identity::Id,
+            plan::{FieldId, HandlerId, PlanHash},
+        };
+        use commonfabric_core_kernel::LabelDictionary;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let code = r#"
+import {pattern,handler,UI,type PatternState,type PerSession,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {boards:Default<{board:Board}[],[]>; notes:Default<{note:string}[],[]>; open?:PerSession<Board>}
+const hang=handler<{board:Board},State>(({board},s)=>{s.boards.push({board});});
+const tell=handler<void,Pick<State,"notes"|"open">>((_,s)=>{
+ const board=s.open;
+ if(board!==undefined) s.notes.push({note:`${board.n}`});
+});
+export const Wall=pattern((s:PatternState<State>)=>({[UI]:<p>{s.notes.length}</p>,hang:hang(s),tell:tell(s)}));"#;
+        let (wall, board) = install_wall(&directory, &peer, code).await?;
+        let mut turn = directory.shared.turn(wall.id).await?;
+        turn.slot.wake(&directory.shared, wall.id)?;
+        let relation = wall.relation("open").relation;
+        let open = FieldId(wall.lock.fields[&relation.0].active["open"]);
+        let partition = crate::exec_core::partition(peer.session.principal);
+        let row = client::session_key(wall.instance, relation, partition);
+        let board = Value::Reference(Reference::Handle(Id::from_bytes(board.instance)));
+        let board = Datum::new(board, LabelDictionary::new().public());
+        let page = client::Event {
+            subscription: 1,
+            id: vec![2; 32],
+            space: wall.id.to_vec(),
+            instance: wall.instance.to_vec(),
+            plan: PlanHash(wall.hash),
+            handler: HandlerId(0),
+            target: None,
+            causes: Default::default(),
+            session_values: [((row, open), board)].into(),
+            created_at: 0.,
+            owning_row: None,
+            arguments: Default::default(),
+            dependencies: vec![],
+        };
+        let page = commonfabric_core_abi::Core::encode_event(&page).unwrap();
+        let ClientMessage::Event(page) = ClientMessage::decode(&page)? else {
+            panic!("Expected an event")
+        };
+        let values = page.session_values;
+        wall.submit_from(
+            &directory.shared,
+            &mut turn,
+            (2, &peer),
+            "tell",
+            None,
+            values,
+        )?;
+        assert!(noted(&wall, &turn, "3")?);
         Ok(())
     }
 
