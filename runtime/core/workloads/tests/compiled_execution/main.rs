@@ -1316,10 +1316,18 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
             ("seen", app.value(Value::Bool(false))),
         ],
     );
-    assert!(matches!(
-        app.try_paint(&mut Default::default()),
-        Err(Refusal::Refused)
-    ));
+    // The row of a note without that proof is not drawn. The other one is.
+    let only_task = |app: &mut Survey| {
+        let page = app.paint(&mut Default::default());
+        assert_eq!(owners(&page), [task.id]);
+        rendered(&page, number(7.));
+        let failed = page.iter().filter(|c| {
+            matches!(c, render::Command::Minimum { text: Some(shown), .. }
+                if *shown.value == text("This item is not available."))
+        });
+        assert_eq!(failed.count(), 1);
+    };
+    only_task(&mut app);
     let title = app.field(note.relation, "title");
     let unrelated = app
         .labels
@@ -1337,10 +1345,7 @@ fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
         .unwrap()
         .fields
         .insert(title, Datum::new(text("Memo"), unrelated));
-    assert!(matches!(
-        app.try_paint(&mut Default::default()),
-        Err(Refusal::Refused)
-    ));
+    only_task(&mut app);
     app.world
         .rows
         .get_mut(&note)
