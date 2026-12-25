@@ -426,7 +426,9 @@ fn lineage(lock: &PlanLock) -> LineageId {
 
 pub(super) const LINKED_TITLE: &str = r#"
 import {pattern,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:Text}>)=>({title:s.title,[UI]: <p>{s.title}</p>}));
+export const Page = pattern((s:PatternState<{title:Text}>)=>({
+    title:s.title, marked:(q:{mark:string})=>q.mark, [UI]: <p>{s.title}</p>
+}));
 "#;
 
 async fn field_reference(
@@ -10118,4 +10120,132 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
+}
+
+// A person who may not read an input of the card gets no answer from its method.
+// The page can ask for that, and the rest of it stays.
+#[tokio::test]
+async fn a_page_with_a_text_editor_withholds_a_method_as_any_other_page_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = field_reference(dir.path(), alice(), None).await;
+    let source = r#"
+import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{marked:(q:{mark:string})=>string}>;
+type State = {card?:Card;body:Default<Text,"">};
+const connect = handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+export const Page = pattern((s:PatternState<State>)=>({
+    connect:connect(s),
+    [UI]:<div><cf-code-editor $value={s.body}/><p>{s.card===undefined?"none"
+        :isUnavailable(s.card.marked({mark:"marked"}))?"gone":s.card.marked({mark:"marked"})}</p></div>
+}));
+"#;
+    let plain = source
+        .replace("<cf-code-editor $value={s.body}/>", "")
+        .replace("body:Default<Text,\"\">", "");
+    assert!(!plain.contains("Text,\""));
+    let mut owner = link.server.connect(1).await;
+    for (n, source) in [(15, plain.as_str()), (17, source)] {
+        let page = pattern(&mut owner, link.target, source, n).await;
+        let app = instance(&mut owner, link.target, &page, n + 1, &[]).await;
+        call_connect(&link.server, dir.path(), link.target, app, link.consumer).await;
+        shows(open(&link.server, 1, app, &page).await, "marked");
+        let withheld = shows(open(&link.server, 2, app, &page).await, "gone");
+        assert!(!contains_value(&withheld.rows, text("marked")));
+    }
+    link.server.stop().await;
+}
+
+/// Temporary: what a page shows for a method that reads what its reader may not read.
+async fn probe_291(rows: bool, editor: bool, labeled: bool, elsewhere: bool) {
+    let owner_atom = r#"type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];"#;
+    let card = r#"
+import {pattern,type Confidential,type PatternState} from "@commonfabric/pattern-language";
+ATOM
+type State = {title:string;secret:Confidential<string,Owner>;items:{name:string;note:Confidential<string,Owner>}[]};
+type Out = {title:string;marked:(q:{mark:string})=>Confidential<string,Owner>};
+export const Page = pattern((s:PatternState<State>):Out=>({title:s.title,marked:(q:{mark:string})=>BODY}));
+"#
+    .replace("ATOM", owner_atom)
+    .replace("OWNER", &did(&id(1)))
+    .replace("BODY", if rows {
+        r#"{const row=s.items.find(i=>i.name===q.mark);return row===undefined?"none":row.note;}"#
+    } else {
+        "q.mark+s.secret"
+    });
+    let page = r#"
+import {handler,isUnavailable,pattern,type Confidential,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+ATOM
+type Card = InstanceRef<{title:string;marked:(q:{mark:string})=>RESULT}>;
+type State = {card?:Card;FIELD};
+const connect = handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+export const Page = pattern((s:PatternState<State>)=>({
+    connect:connect(s),
+    [UI]:<div>EDITOR<b>{s.card===undefined?"none":s.card.title}</b><p>{s.card===undefined?"none"
+        :isUnavailable(s.card.marked({mark:"a"}))?"gone":s.card.marked({mark:"a"})}</p></div>
+}));
+"#
+    .replace("ATOM", owner_atom)
+    .replace("OWNER", &did(&id(1)))
+    .replace("RESULT", if labeled { "Confidential<string,Owner>" } else { "string" })
+    .replace("FIELD", if editor { r#"body:Default<Text,"">"# } else { "" })
+    .replace("EDITOR", if editor { "<cf-code-editor $value={s.body}/>" } else { "" });
+    let name = format!("rows={rows} editor={editor} labeled={labeled} elsewhere={elsewhere}");
+    let (dir, server, mut owner, [near, far, _]) = three_spaces().await;
+    let home = if elsewhere { far } else { near };
+    let cards = pattern(&mut owner, home, &card, 1).await;
+    let relation = cards.relations.active["entry#Page.items"];
+    let fields = &cards.fields[&relation].active;
+    let item = Value::Record(
+        [
+            (fields["name"], text("a")),
+            (fields["note"], text("asecret")),
+        ]
+        .into(),
+    );
+    let bound = [
+        ("title", text("shown")),
+        ("secret", text("secret")),
+        ("items", Value::Array(vec![Some(item)])),
+    ];
+    let shown = instance(&mut owner, home, &cards, 2, &bound).await;
+    let lock = pattern(&mut owner, near, &page, 3).await;
+    let app = instance(&mut owner, near, &lock, 4, &[]).await;
+    match connect_reply(&server, dir.path(), near, app, shown).await {
+        Ok(reply) => println!("PROBE291 {name}: connect {}", reply["status"]),
+        Err(e) => println!("PROBE291 {name}: connect refused {e}"),
+    }
+    for viewer in [1, 2] {
+        let result = match open(&server, viewer, app, &lock).await {
+            ServerMessage::First(first) => {
+                let has = |t: &str| {
+                    [
+                        &first.rows,
+                        &first.support_rows,
+                        &first.dictionaries.identifiers,
+                    ]
+                    .iter()
+                    .any(|table| contains_value(table, text(t)))
+                };
+                format!(
+                    "opened title={} gone={} secret={}",
+                    has("shown"),
+                    has("gone"),
+                    has("asecret")
+                )
+            }
+            other => format!("NOT OPENED {other:?}"),
+        };
+        println!("PROBE291 {name}: viewer {viewer} {result}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn probe_a_method_that_reads_a_private_field() {
+    for n in 0..16 {
+        let run = probe_291(n & 1 != 0, n & 2 != 0, n & 4 != 0, n & 8 != 0);
+        if let Err(e) = tokio::spawn(run).await {
+            println!("PROBE291 case {n}: {e:?}");
+        }
+    }
 }
