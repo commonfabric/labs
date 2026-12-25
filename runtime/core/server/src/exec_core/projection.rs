@@ -374,6 +374,9 @@ impl Read<'_> {
         let Demand {
             // A page with one of these is computed at each commit.
             join_responses,
+            // A basis for a page with parts also has to have the instance that
+            // each stored pattern reference comes from, the parts that failed,
+            // and the values that the tab holds for each drawn instance.
             project_children,
             missing_requests,
             applied,
