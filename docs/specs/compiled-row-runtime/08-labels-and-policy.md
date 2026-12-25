@@ -49,16 +49,18 @@ across viewers is in
   `RequiresIntegrity` on an input, on a field of a query's row type, or on
   an event's argument. The kernel decides whether a value meets the
   requirement with the comparison that decides a write (LABEL-47), over
-  the label the value has at the read. A value that does not meet it is
-  withheld from that reader, as a value above the reader's clearance is.
+  the label the value has at the read. For an optional value or a union
+  this is the label of the value inside, and evidence of what is around it
+  does not count. A value that does not meet it is withheld from that
+  reader, as a value above the reader's clearance is.
   Everything that holds for a withheld value holds here: a single value is
   unavailable and refused (VIEW-79), a row in a row-set read falls under
   the read's row mode (LABEL-40, VIEW-82), and an aggregate over the rows
   is typed as LABEL-91 says. The outcome carries the confidentiality of
-  the value tested, and where it decides which rows appear it goes to
-  their existence (LABEL-36). Nothing gains integrity by being read. This
-  requirement is proposed, and is a row of
-  [Rulings needed](#rulings-needed).
+  the value tested and of each optional value or union around it, and
+  where it decides which rows appear it goes to their existence
+  (LABEL-36). Nothing gains integrity by being read. This requirement is
+  proposed, and is a row of [Rulings needed](#rulings-needed).
 - **LABEL-93.** A handler that requires integrity of an input is not run
   when the input does not carry it, and its event is refused as an event
   of the wrong type is (VIEW-84). A derived computation that requires it

@@ -245,9 +245,7 @@ impl Machine<'_, '_, '_> {
         value: &Datum,
     ) -> Step<()> {
         if let Some(requirement) = requirement {
-            self.operand(&value.label)?;
-            let tested = value.tested();
-            self.operand(&tested.label)?;
+            let tested = self.tested(value)?;
             self.branch_on()?;
             if !self.meets_requirement(requirement, &tested.label)? {
                 return Err(RunFault::ReadRefused.into());
@@ -445,10 +443,7 @@ impl Machine<'_, '_, '_> {
         // it by a press, also in an optional field or one of several types,
         // which wraps the value.
         if self.environment.origin == EventOrigin::Engine {
-            let mut written = value;
-            while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
-                written = inner;
-            }
+            let written = value.tested();
             evidence.extend(
                 self.labels
                     .resolve(&written.label)?

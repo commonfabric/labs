@@ -556,9 +556,7 @@ impl Machine<'_, '_, '_> {
         value: &Datum,
     ) -> Step<()> {
         if let Some(requirement) = requirement {
-            self.operand(&value.label)?;
-            let tested = crate::cfc::tested(value);
-            self.operand(&tested.label)?;
+            let tested = self.tested(value)?;
             self.branch_on()?;
             if !self.meets_requirement(requirement, &tested.label)? {
                 return Err(Failure::read_refused());
@@ -831,13 +829,11 @@ impl Machine<'_, '_, '_> {
     /// (LABEL-108): who wrote it, and who gave it by a press (LABEL-129). A
     /// person's own event writes under its own name instead. An optional field,
     /// or one of several types, wraps the value that a person wrote.
-    fn passed_claims(&self, mut value: &Datum) -> Step<Vec<IntegrityAtom>> {
+    fn passed_claims(&self, value: &Datum) -> Step<Vec<IntegrityAtom>> {
         if self.environment.origin != EventOrigin::Engine {
             return Ok(vec![]);
         }
-        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*value.value {
-            value = inner;
-        }
+        let value = crate::cfc::tested(value);
         Ok(Self::resolve(self.labels, &value.label)?
             .integrity()
             .iter()
@@ -1498,14 +1494,16 @@ impl Machine<'_, '_, '_> {
         value.label = self.operation_label()?;
         self.add_evidence(&mut value, kept)?;
         self.attest(key, field, &mut value, false, None)?;
-        crate::cfc::cover(&mut value);
         let text = self.text_write(
             (key.clone(), field),
             &value,
             field_info.storage == StorageClass::CollaborativeText,
             row.fields.get(&field),
         )?;
-        row.fields.insert(field, value.clone());
+        // The commit recognizes a copy by the identity of the staged value.
+        let mut read = value.clone();
+        crate::cfc::cover(&mut read);
+        row.fields.insert(field, read);
         self.stage(
             frame,
             Destination::Field(key.relation, field),

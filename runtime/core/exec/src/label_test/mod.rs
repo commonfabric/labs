@@ -33,7 +33,10 @@ fn refused(label: &TimedLabel) -> Unavailable {
 impl Required<'_> {
     pub fn read(&mut self, value: &Datum) -> Outcome<Datum> {
         if cfc::readable(value, self.viewer, self.labels) != Ok(true)
-            || self.labels.satisfies_integrity_id(self.floor, &value.label) != Ok(true)
+            || self
+                .labels
+                .satisfies_integrity_id(self.floor, &cfc::tested(value).label)
+                != Ok(true)
         {
             return Err(refused(&value.label));
         }

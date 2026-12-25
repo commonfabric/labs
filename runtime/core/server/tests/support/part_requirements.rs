@@ -3,7 +3,7 @@
 
 use super::{
     instance_bindings::{address, instance, open_view, save_with},
-    part_lookups::{Tab, call, paints},
+    part_lookups::{Tab, call, paints, send},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -18,6 +18,21 @@ type Kind = PatternRef<Given,{[UI]:JSX.Element}>;
 type Private = Confidential<Default<string,"secret">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
 type Author = readonly [{kind:"authored-by";subject:CurrentPrincipal}];
 type Subject = readonly [{kind:"represents-principal";subject:CurrentPrincipal}];
+"#;
+
+/// The handler `approve` certifies `one` and `two`. The others copy one field.
+const COPIES: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type AddIntegrity,type RequiresIntegrity} from "@commonfabric/pattern-language";
+type State = {
+    one?:AddIntegrity<number,"approved">; oneChecked?:RequiresIntegrity<number,["approved"]>; onePlain?:number;
+    two?:AddIntegrity<number|string,"approved">; twoChecked?:RequiresIntegrity<number|string,["approved"]>; twoPlain?:number|string;
+};
+const approve = handler<void,State>((_,s)=>{s.one=1;s.two="two";s.onePlain=1;s.twoPlain="two";});
+const copyOptional = handler<void,State>((_,s)=>{s.oneChecked=s.one;});
+const copyUnion = handler<void,State>((_,s)=>{s.twoChecked=s.two;});
+const plainOptional = handler<void,State>((_,s)=>{s.oneChecked=s.onePlain;});
+const plainUnion = handler<void,State>((_,s)=>{s.twoChecked=s.twoPlain;});
+export default pattern((s:PatternState<State>)=>({approve:approve(s),copyOptional:copyOptional(s),copyUnion:copyUnion(s),plainOptional:plainOptional(s),plainUnion:plainUnion(s),[UI]:<p>Copies</p>}));
 "#;
 
 /// The page of `parts`, which also shows each part that another program adds.
@@ -229,5 +244,26 @@ async fn a_part_shows_an_optional_value_or_a_union_that_has_its_required_author(
         // No one wrote the changed text or the absent one.
         let others = ["changed", "absent"];
         assert_eq!(others.map(|text| paints(&shown, text)), [false; 2], "{n}");
+    }
+}
+
+/// A copy of a whole field keeps its certificate, also if the field is optional
+/// or has one of several types.
+#[tokio::test]
+async fn a_copy_of_an_optional_value_or_a_union_keeps_its_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = save_with(&mut owner, space, COPIES, 1, lineage(1)).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    for (n, verb, refused) in [
+        (3, "approve", false),
+        (4, "copyOptional", false),
+        (5, "copyUnion", false),
+        (6, "plainOptional", true),
+        (7, "plainUnion", true),
+    ] {
+        let refusal = send(&mut owner, app, verb, n, vec![]).await;
+        assert_eq!(refusal.is_some(), refused, "{verb}: {refusal:?}");
     }
 }

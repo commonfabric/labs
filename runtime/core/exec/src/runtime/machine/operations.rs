@@ -375,8 +375,7 @@ impl Machine<'_, '_, '_> {
                 return self.select(payload);
             }
             LabelMeets { requirement, .. } => {
-                let tested = crate::cfc::tested(&value);
-                self.operand(&tested.label)?;
+                let tested = self.tested(&value)?;
                 Value::Bool(self.meets_requirement(*requirement, &tested.label)?)
             }
             BlobType { .. } | BlobSize { .. } => {
@@ -915,10 +914,15 @@ impl Machine<'_, '_, '_> {
             }
             PrincipalOf { values, kind } => {
                 let fields = self.args(frame, values)?;
+                // The kernel compares these labels as it does for `LabelMeets`.
+                let tested = fields
+                    .iter()
+                    .map(|value| self.tested(value))
+                    .collect::<Step<Vec<_>>>()?;
                 let observed = self.operation_label()?;
                 let (subject, label) = self.labels.principal_of(
                     self.environment.session.clearance(),
-                    fields.iter().map(|v| &v.label),
+                    tested.iter().map(|v| &v.label),
                     &observed,
                     match *kind {
                         atom_kind::REPRESENTS_PRINCIPAL => PrincipalClaim::Represents,

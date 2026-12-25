@@ -1,7 +1,10 @@
 //! A requirement for integrity on an optional value and on a union. Only the
 //! evidence of the value inside counts, and not that of what is around it.
 
-use super::*;
+use super::{
+    authorship::{author, differential},
+    *,
+};
 use commonfabric_core_exec::eval::EventOrigin;
 use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
 
@@ -13,9 +16,16 @@ enum Wrapper {
     None,
     Optional,
     Union,
+    /// An optional union.
+    Both,
 }
 
-const WRAPPERS: [Wrapper; 3] = [Wrapper::None, Wrapper::Optional, Wrapper::Union];
+const WRAPPERS: [Wrapper; 4] = [
+    Wrapper::None,
+    Wrapper::Optional,
+    Wrapper::Union,
+    Wrapper::Both,
+];
 
 impl Wrapper {
     fn ty(self, plan: &mut ExecutablePlan) -> TypeId {
@@ -26,6 +36,10 @@ impl Wrapper {
                 let string = plan_type(plan, TypeDef::String);
                 let cases = [(0, INT), (1, string)].into();
                 plan_type(plan, TypeDef::Union { cases })
+            }
+            Self::Both => {
+                let value = Self::Union.ty(plan);
+                plan_type(plan, TypeDef::Optional { value })
             }
         }
     }
@@ -40,6 +54,10 @@ impl Wrapper {
                     payload: inner,
                 };
                 Datum::new(value, own)
+            }
+            Self::Both => {
+                let value = Self::Union.wrap(inner, own.clone());
+                Datum::new(Value::Some(value), own)
             }
         }
     }
@@ -263,8 +281,9 @@ fn a_wrapper_does_not_make_the_refusal_of_a_private_value_public() {
         if !certified {
             assert_eq!(refusals[0], Err(private), "{name}");
         }
-        assert_eq!(refusals[1], refusals[0], "{certified} {name}");
-        assert_eq!(refusals[2], refusals[0], "{certified} {name}");
+        for (refusal, wrapper) in refusals.iter().zip(WRAPPERS) {
+            assert_eq!(*refusal, refusals[0], "{wrapper:?} {certified} {name}");
+        }
     }
 }
 
@@ -325,4 +344,112 @@ fn a_handler_accepts_an_event_with_the_evidence_inside_an_optional_value_or_a_un
             assert_eq!(result.map(|_| ()), expected, "{wrapper:?} {certified}");
         }
     }
+}
+
+/// Runs a function in the engine and in the reference with the policy `FLOOR`.
+fn compared(
+    plan: &ExecutablePlan,
+    function: FunctionId,
+    args: Vec<Datum>,
+    labels: &mut LabelDictionary,
+) -> Datum {
+    let verified = verify_plan(plan).unwrap();
+    let viewer = session(labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[44; 32]);
+    let world = certified_world(labels);
+    let (bindings, writers) = Default::default();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let expected = oracle_run(&evaluator, function, &args, labels);
+    let run = evaluator.function(function, args, labels, 1_000_000);
+    let run = run.unwrap();
+    assert_eq!(run.fuel_used, expected.fuel_used);
+    let result = run.result.unwrap();
+    assert_eq!(oracle_value(&result), expected.result.unwrap());
+    result
+}
+
+/// A secret can decide which of two public values a union holds, before the
+/// union becomes an optional value.
+#[test]
+fn an_answer_is_as_private_as_a_choice_between_the_wrappers() {
+    for certified in [true, false] {
+        let mut plan = plan();
+        let ty = Wrapper::Both.ty(&mut plan);
+        let boolean = plan_type(&mut plan, TypeDef::Bool);
+        let mut body = PureBody::new(vec![ty]);
+        let (value, requirement) = (ValueId(0), FLOOR);
+        let meets = body.add(boolean, Operation::LabelMeets { value, requirement });
+        let function = body.finish(&mut plan, boolean, meets);
+        let mut labels = LabelDictionary::new();
+        let inner = Datum::new(Value::Int(17), public(&labels, certified));
+        let choice = Wrapper::Union.wrap(inner, private(&labels, false));
+        let value = Wrapper::Optional.wrap(choice, labels.public());
+        let answer = compared(&plan, function, vec![value], &mut labels);
+        assert_eq!(*answer.value, Value::Bool(certified));
+        let readers = labels.resolve(&answer.label).unwrap().confidentiality();
+        assert_eq!(readers, [vec![Atom::User("reader".into())]], "{certified}");
+    }
+}
+
+/// An optional value holds the list itself, and not a copy of it.
+#[test]
+fn a_list_that_changes_inside_an_optional_value_is_tested_as_it_is() {
+    for certified in [true, false] {
+        let mut plan = plan();
+        let list = plan_type(&mut plan, TypeDef::Array { element: INT });
+        let optional = plan_type(&mut plan, TypeDef::Optional { value: list });
+        let boolean = plan_type(&mut plan, TypeDef::Bool);
+        let mut body = PureBody::new(vec![INT, INT]);
+        let elements = vec![ValueId(0)];
+        let array = body.add(list, Operation::ArrayNew { elements });
+        let value = body.add(optional, Operation::OptionalSome { value: array });
+        let added = ValueId(1);
+        body.add(
+            INT,
+            Operation::ArrayPush {
+                array,
+                value: added,
+            },
+        );
+        let requirement = FLOOR;
+        let meets = body.add(boolean, Operation::LabelMeets { value, requirement });
+        let function = body.finish(&mut plan, boolean, meets);
+        let mut labels = LabelDictionary::new();
+        let args = [(1, true), (2, certified)]
+            .map(|(value, certified)| Datum::new(Value::Int(value), public(&labels, certified)));
+        let answer = compared(&plan, function, args.to_vec(), &mut labels);
+        assert_eq!(*answer.value, Value::Bool(certified));
+    }
+}
+
+/// `principalOf` finds an author where a requirement for that author is met.
+#[test]
+fn the_principal_of_an_optional_value_is_that_of_the_value_inside() {
+    let mut plan = fixture();
+    let string = plan_type(&mut plan, TypeDef::String);
+    let optional = plan_type(&mut plan, TypeDef::Optional { value: string });
+    let principal = plan_type(&mut plan, TypeDef::Principal);
+    let result = plan_type(&mut plan, TypeDef::Optional { value: principal });
+    let mut body = PureBody::new(vec![string]);
+    let value = ValueId(0);
+    let value = body.add(optional, Operation::OptionalSome { value });
+    let found = body.add(
+        result,
+        Operation::PrincipalOf {
+            values: vec![value],
+            kind: atom_kind::AUTHORED_BY,
+        },
+    );
+    let function = body.finish(&mut plan, result, found);
+    let mut labels = LabelDictionary::new();
+    let label = Label {
+        integrity: vec![author("alice")],
+        ..Default::default()
+    };
+    let text = Datum::new(Value::Text("text".into()), labels.intern(label).unwrap());
+    let found = differential(&plan, function, vec![text], &mut labels).unwrap();
+    let Value::Some(found) = &*found.value else {
+        panic!("expected a principal, not {:?}", found.value);
+    };
+    assert_eq!(*found.value, Value::Principal("alice".into()));
 }
