@@ -36,7 +36,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 
 
 class Late(Exception):
-    """A request took longer than LIMIT."""
+    """`cf` gave up waiting, or a request took longer than LIMIT."""
 
 
 class Server:
@@ -92,6 +92,8 @@ class Server:
             )
         except subprocess.TimeoutExpired:
             raise Late from None
+        if "timed out" in done.stdout + done.stderr:
+            raise Late
         assert done.returncode == 0, (arguments[0], done.stdout[-900:], done.stderr[-900:])
         return json.loads(done.stdout.strip().splitlines()[-1])
 
@@ -126,7 +128,7 @@ def timed(work):
 
 
 def shown(seconds):
-    return f"over {LIMIT} s" if seconds is None else f"{seconds:.2f} s"
+    return "`cf` gave up" if seconds is None else f"{seconds:.2f} s"
 
 
 def beside(work, other):
@@ -172,7 +174,7 @@ def measure(server, case):
     others = lambda n: [notes[m] for m in links[n]]
     for n in range(count - 1):
         if timed(lambda: server.link(notes[n], others(n))) is None:
-            return [f"over {LIMIT} s already for note {n + 1}", "", "", ""]
+            return [f"`cf` gave up already for note {n + 1}", "", "", ""]
     write = lambda: server.link(alone, [])
     save = beside(lambda: server.link(notes[-1], others(count - 1)), write)
     if None in save:
@@ -208,7 +210,7 @@ def main():
     base = pathlib.Path(sys.argv[1]).resolve()
     binaries = [part.split("=", 1) for part in sys.argv[2:] if "=" in part]
     cases = [part for part in sys.argv[2:] if "=" not in part]
-    cases = cases or ["4", "6", "8", "10", "ring", "spaces"]
+    cases = cases or ["4", "6", "8", "10", "14", "ring", "spaces"]
     print("| Notes | Build | Save one more link | Another write meanwhile "
           "| Read one title | Another write meanwhile |")
     print("| --- | --- | --- | --- | --- | --- |", flush=True)
