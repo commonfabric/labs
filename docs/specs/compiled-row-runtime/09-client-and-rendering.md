@@ -627,20 +627,22 @@ the only source of confirmed state.
   checked ([Declared
   effects](03-compiler-and-plan.md#label-derivations-and-declared-effects)): the
   lists and fields that they read and write. It compares no single rows, so two
-  changes of the same field are dependent also in different rows. The core does
-  not run the handlers for this, because the browser cannot run most handlers
-  that write stored rows. It counts two events as dependent if the plan does not
-  tell. This is so if a handler sends another event, creates an instance, or
-  changes a field that a policy of the plan names. It is also so if the event
-  belongs to an instance that the page shows inside another one, if it goes to a
-  verb of another instance, for an edit of a text, and for an event that was
-  kept from before the page was loaded again. Events of two instances are
-  dependent if one of them uses values of another instance. Two events that both
-  ask for an effect outside of the server (EFFECT-1) are dependent. What the
-  earlier event starts after its commit, such as an event of a `once` call or a
-  change of a computed value, does not count. The later event then runs before
-  it, as an event of another person can. With each event the core tells the host
-  which of the earlier pending events it can run before.
+  changes of the same field are dependent also in different rows. The plan does
+  not state which rows a handler changes. Once it does, the comparison can
+  become finer. The core does not run the handlers for this, because the browser
+  cannot run most handlers that write stored rows. It counts two events as
+  dependent if the plan does not tell. This is so if a handler sends another
+  event, creates an instance, or changes a field that a policy of the plan
+  names. It is also so if the event belongs to an instance that the page shows
+  inside another one, if it goes to a verb of another instance, for an edit of a
+  text, and for an event that was kept from before the page was loaded again.
+  Events of two instances are dependent if one of them uses values of another
+  instance. Two events that both ask for an effect outside of the server
+  (EFFECT-1) are dependent. What the earlier event starts after its commit, such
+  as an event of a `once` call or a change of a computed value, does not count.
+  The later event then runs before it, as an event of another person can. With
+  each event the core tells the host which of the earlier pending events it can
+  run before.
 - **CLIENT-45.** When a frame changes a row that a pending event's handler
   read, the core runs that handler again on the new visible state, and then
   the pending events after it. A pending event is never carried forward as a

@@ -527,6 +527,81 @@ describe("directory instances", { ignore: unavailable }, () => {
       )
     );
   });
+  it("saves a change that needs nothing from one that waits (CLIENT-139)", async () => {
+    const ada = ownerWithSeed();
+    const ben = ownerWithSeed();
+    await chrome((page) =>
+      withDirectory(
+        ada.key,
+        ben.key.did,
+        async (deployment, _, assets) => {
+          const dir = dirname(assets);
+          const { url, identity } = deployment;
+          const make = (writer?: string, signer?: SigningKey) =>
+            createSpace(url, identity, ada.key, undefined, writer, signer);
+          const { space } = await make(ben.key.did);
+          // The key of a person is the key of their home too.
+          const home = spaceDatabase(
+            dir,
+            (await make(undefined, ada.key)).space,
+          );
+          const { route, file } = await placeInstance(
+            new URL("./waiting-changes.fixture.tsx", import.meta.url),
+            { ...deployment, space },
+            dir,
+            ada,
+          );
+          const other = join(dir, "other.key");
+          await Deno.writeFile(other, ben.seed, { mode: 0o600 });
+          const context = await page.context().browser()!.newContext();
+          const reader = await context.newPage();
+          for (const [view, key] of [[page, file], [reader, other]] as const) {
+            await view.goto(route.href);
+            await view.getByLabel("Identity key file").setInputFiles(key);
+            await view.getByText("People: 0").waitFor();
+          }
+          const press = (name: string) =>
+            page.getByRole("button", { name, exact: true }).click();
+          await press("Add");
+          await reader.getByText("Tea is open").waitFor();
+
+          return {
+            space,
+            async stopped() {
+              await Deno.rename(home, home + ".aside");
+              await Deno.mkdir(home);
+            },
+            async visit() {
+              for (const name of ["Join", "Sign", "Publish", "Tick"]) {
+                await press(name);
+              }
+              await reader.getByText("Tea is done").waitFor({
+                timeout: 90_000,
+              });
+              // What reads Ada's home waits, and so does what follows from it.
+              const waiting = /cannot be opened now\. 3 changes are not saved/;
+              await page.getByText(waiting).waitFor({ timeout: 60_000 });
+              await reader.getByText("Published: nothing").waitFor();
+              expect(await reader.getByText("People: 0").count()).toBe(1);
+
+              await Deno.remove(home);
+              await Deno.rename(home + ".aside", home);
+              // The server waits up to 30 seconds before it tries again.
+              await reader.getByText("Published: Plan of a guest").waitFor({
+                timeout: 90_000,
+              });
+              await reader.getByText("People: 1").waitFor();
+            },
+          };
+        },
+        installBuild("../shell/src/row/start.ts"),
+        false,
+        {},
+        "commonfabric-row-server",
+        3,
+      )
+    );
+  });
   it("keeps every letter that a person types before the server answers", async () => {
     await exerciseInstance(
       new URL("./optional-draft.fixture.tsx", import.meta.url),
