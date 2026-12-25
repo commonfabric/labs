@@ -23,7 +23,11 @@ import { CollaborativeEditor } from "../bindings/collaborative.ts";
 import {
   type Bytes,
   decodeMessage,
+  type EditorAddress,
+  type EditorDeliveries,
+  type EditorDelivery,
   editorOccurrence,
+  type EditorUpdate,
   encodeMessage,
   encodeOutcomeQuery,
   encodeTextEdit,
@@ -303,6 +307,9 @@ interface BoundEditor {
   /** What the template belongs to, once the core has answered. */
   place?: PaintedPlace;
 }
+
+/** What a message has for the editors with each mount. */
+type EditorUpdates = Map<number | undefined, [EditorAddress, EditorUpdate][]>;
 
 interface PreparedReview {
   readonly sub: Subscription;
@@ -1379,6 +1386,57 @@ export class RowClientHost {
     else editor.close("unsupported");
   }
 
+  #receiveEditors(
+    message: EditorDelivery | EditorDeliveries,
+    bytes: number,
+  ): void {
+    const updates = message.kind === "editors"
+      ? message.updates
+      : [{ update: message, editors: [message] }];
+    const now: EditorUpdates = new Map(), later: EditorUpdates = new Map();
+    for (const { update, editors } of updates) {
+      // The text of a session with too many editors comes just before the end.
+      const waits = update.kind === "snapshot" || update.kind === "edit" ||
+        update.kind === "editorClosed" && update.reason === "limit";
+      const list = waits ? later : now;
+      for (const address of editors as readonly EditorAddress[]) {
+        const mount = address.at?.mount;
+        const same = list.get(mount);
+        if (same) same.push([address, update]);
+        else list.set(mount, [[address, update]]);
+      }
+    }
+    // A pending IME composition must never postpone a revocation.
+    for (const [editor, update] of this.#updatesByEditor(now)) {
+      if (update.kind === "editorClosed") editor.close(update.reason);
+      else if (update.kind === "presence") editor.presence(update);
+    }
+    if (!later.size || !this.#checkDeliveryCapacity(bytes)) return;
+    this.#enqueue(
+      async () => {
+        for (const [editor, update] of this.#updatesByEditor(later)) {
+          if (update.kind === "editorClosed") editor.close(update.reason);
+          else if (update.kind !== "presence") await editor.receive(update);
+        }
+      },
+      true,
+      bytes,
+    );
+  }
+
+  *#updatesByEditor(
+    updates: EditorUpdates,
+  ): Generator<[CollaborativeEditor, EditorUpdate]> {
+    for (const { editor, mount } of this.#editors) {
+      // An address without `at` has no mount.
+      for (const key of [undefined, mount]) {
+        for (const [address, update] of updates.get(key) ?? []) {
+          if (editor.matches(address)) yield [editor, update];
+        }
+      }
+    }
+  }
+
   /** Opens the streams again, but not those the core has yet to place. */
   #connectEditors(): void {
     for (const bound of this.#editors) {
@@ -1721,35 +1779,12 @@ export class RowClientHost {
       this.#sourceReply(message);
       return;
     }
-    // The text of a session with too many editors comes just before the end.
-    const last = message.kind === "editorClosed" && message.reason === "limit";
-    if (
-      message.kind === "presence" || message.kind === "editorClosed" && !last
-    ) {
-      // A pending IME composition must never postpone a revocation.
-      for (const { editor } of this.#editors) {
-        if (!editor.matches(message)) continue;
-        if (message.kind === "editorClosed") editor.close(message.reason);
-        else editor.presence(message);
-      }
-      return;
-    }
     if (
       message.kind === "snapshot" || message.kind === "edit" ||
-      message.kind === "editorClosed"
+      message.kind === "presence" || message.kind === "editorClosed" ||
+      message.kind === "editors"
     ) {
-      if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
-      this.#enqueue(
-        async () => {
-          for (const { editor } of this.#editors) {
-            if (!editor.matches(message)) continue;
-            if (message.kind === "editorClosed") editor.close(message.reason);
-            else await editor.receive(message);
-          }
-        },
-        true,
-        deliveryBytes,
-      );
+      this.#receiveEditors(message, deliveryBytes);
       return;
     }
     // A signing lookup can advance the socket while the core is painting.

@@ -126,6 +126,7 @@ export function encodeMessage(message: RowMessage): Bytes {
     case "edit":
     case "presence":
     case "editorClosed":
+    case "editors":
       writeEditor(writer, message);
       break;
     case "subscribe":
@@ -346,7 +347,7 @@ export function encodeMessage(message: RowMessage): Bytes {
 export function routeFrame(bytes: Bytes, target?: number) {
   const { kind, body } = readEnvelope(bytes);
   const reader = new FrameReader(body, "payload");
-  if (kind <= 12 || kind >= 34 && kind <= 36) {
+  if (kind <= 12 || kind >= 34 && kind <= 36 || kind === 45) {
     readMessage(reader, kind);
   } else if (kind >= 20 && kind <= 29) {
     if (kind % 2) reader.u64();
@@ -593,6 +594,7 @@ function readMessage(
     case 34:
     case 35:
     case 36:
+    case 45:
       return readEditor(read, kind);
     case 0: {
       const subId = read.u32();
