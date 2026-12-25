@@ -559,7 +559,9 @@ function find(s: PatternState<State>, title: string): Room | undefined {
 function shown(room: Room): Room { return room; }
 ";
     let build = |before: &str, body: &str, exports: &str| {
+        // A helper can return a row whose type is an interface.
         let source = LINKS
+            .replace("type Room={title:string};", "interface Room {title:string}")
             .replace(HANDLER, &format!("{helpers}{before}{HANDLER}"))
             .replace(LAST, body)
             .replace("add:add(s),", &format!("add:add(s),{exports}"));
@@ -604,12 +606,12 @@ function shown(room: Room): Room { return room; }
 /// that is nothing.
 #[test]
 fn a_handler_can_return_the_call_of_a_function_without_a_result() {
-    let helper = "function clear(s: PatternState<Pick<State, 'log'>>): void { s.log.push({ text: 'cleared' }); }";
+    let helper = "function drop(s: PatternState<Pick<State, 'items'>>, item: Item): void { s.items.remove(item); }";
     for body in [
-        "return clear(s);",
-        "{ return clear(s); }",
-        "if (s.log.length > 9) return clear(s); s.log.push({ text: 'more' });",
-        "if (s.log.length > 9) return clear(s); return;",
+        "return drop(s, it);",
+        "{ return drop(s, it); }",
+        "if (s.log.length > 9) return drop(s, it); s.log.push({ text: 'more' });",
+        "if (s.log.length > 9) return drop(s, it); return;",
     ] {
         let (_, plan) = accepted(&removal(helper, body));
         assert!(
