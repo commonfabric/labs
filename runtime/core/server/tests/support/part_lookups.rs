@@ -434,7 +434,7 @@ impl Tab {
     }
 }
 
-fn paints(render: &[u8], text: &str) -> bool {
+pub(super) fn paints(render: &[u8], text: &str) -> bool {
     times(render, text) > 0
 }
 

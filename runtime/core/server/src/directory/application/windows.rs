@@ -227,7 +227,6 @@ impl mounts::Source for DirectoryWindows<'_> {
             principal: did(&actor.0),
             id: peer.id.to_vec(),
         };
-        mounts::set_floors(part, open, &session.principal, page.session, world).ok()?;
         world.wishes.reset(live.core.space_id());
         let homes = &live.application.homes;
         let home = homes.attach(actor, Some(&peer.verified), part, &[], world);
