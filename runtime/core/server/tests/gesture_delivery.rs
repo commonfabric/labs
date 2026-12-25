@@ -5179,3 +5179,105 @@ async fn a_returned_tab_value_preserves_newer_typing() {
     assert_eq!(app.view(0).one("cf-input").value, "Rolls");
     app.shutdown().await;
 }
+
+/// TEMPORARY: how often a list of 1,000 rows is computed while the calls of some
+/// of its rows are answered.
+#[tokio::test]
+async fn measure_a_list_whose_rows_make_calls() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let taken = || {
+        [0, 1].map(|side| {
+            [0, 1].map(|again| {
+                commonfabric_core_exec::eval::EVALUATIONS[side][again].swap(0, Relaxed)
+            })
+        })
+    };
+    for call in [
+        "generateText",
+        "once",
+        "private once",
+        "filter by private once",
+    ] {
+        for calls in [1, 10, 50] {
+            let asked = format!("s.count > 5 && r.at < {calls}");
+            let answer = match call {
+                "generateText" => format!("generateText({{ prompt: {asked} ? r.name : \"\" }})"),
+                _ => format!("once<string>(telling, {asked} ? {{ by: r.at }} : undefined)"),
+            };
+            let list = match call {
+                "filter by private once" => format!(
+                    "s.rooms.filter((r) => {answer}.result === undefined).map((r) => <li>{{r.name}}</li>)"
+                ),
+                _ => format!("s.rooms.map((r) => <li>{{{answer}.result ?? r.name}}</li>)"),
+            };
+            let result = if call.contains("private") {
+                "s.note"
+            } else {
+                "`<${by}>`"
+            };
+            let source = format!(
+                r#"
+import {{ generateText, handler, once, pattern, UI, type Confidential, type CurrentPrincipal, type Default, type PatternState, type PerUser }} from "@commonfabric/pattern-language";
+interface State {{ count: Default<number, 0>; done: Default<number, 0>; rooms: Default<{{ name: string; at: number }}[], []>;
+  note: PerUser<Confidential<Default<string, "<plan>">, readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }}]>>; }}
+const tell = handler<{{ by: number }}, State>(({{ by }}, s) => {{ s.done += 1; return {result}; }});
+const add = handler<void, State>((_, s) => {{
+  s.count += 1;
+  if (s.count < 6) {{ for (let n = 0; n < 200; n += 1) {{ const at = (s.count - 1) * 200 + n; s.rooms.push({{ name: `r${{at}}`, at }}); }} }}
+}});
+export default pattern((s: PatternState<State>) => {{
+  const telling = tell(s);
+  return {{ telling, add: add(s), [UI]: <div>
+    <h1>{{s.count}}</h1><b>{{s.done}}</b><ul>{{{list}}}</ul>
+    <button type="button" onClick={{add(s)}}>Add</button>
+  </div> }};
+}});
+"#
+            );
+            let compiled = compile(&source);
+            let mut service = None;
+            let mut app = if call == "generateText" {
+                let dir = Harness::seed(&compiled, &[1, 2]);
+                let server = serve_requests(dir.path(), &compiled, "model", model()).await;
+                let prompts = Default::default();
+                service = Some(tokio::spawn(answer_prompts(
+                    server.service,
+                    prompts,
+                    Default::default(),
+                )));
+                let server = (server.ready.address, server.ready.stop, server.task);
+                Harness::open(dir, compiled, &[1, 2], server).await
+            } else {
+                Harness::install(compiled, &[1, 2]).await
+            };
+            for _ in 0..5 {
+                app.fire(0, click("Add")).await;
+            }
+            app.wait(1, |view| view.one("h1").text == "5").await;
+            taken();
+            let start = std::time::Instant::now();
+            app.fire(0, click("Add")).await;
+            for viewer in 0..2 {
+                app.wait(viewer, |view| {
+                    let shown = view.all("li").filter(|li| li.text.starts_with('<')).count();
+                    let done = match call {
+                        "generateText" => shown == calls,
+                        _ => view.one("b").text == calls.to_string(),
+                    };
+                    view.one("h1").text == "6" && done
+                })
+                .await;
+            }
+            let [browser, server] = taken();
+            eprintln!(
+                "MEASURED {call}, {calls} of 1000 rows ask, two people: browser {browser:?}, server {server:?} (computed, once more), {:?}",
+                start.elapsed()
+            );
+            app.shutdown().await;
+            if let Some(service) = service {
+                service.abort();
+            }
+        }
+    }
+    panic!("MEASURED all");
+}

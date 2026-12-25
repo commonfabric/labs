@@ -209,7 +209,13 @@ pub(super) fn evaluate(
         row_bytes: 0,
         unavailable: Vec::new(),
     };
+    let scanned = read.counts.rows_scanned;
     let result = read.query(query, arguments);
+    if read.counts.rows_scanned - scanned >= 900 {
+        let server = usize::from(evaluator.snapshot_reader().is_some());
+        EVALUATIONS[server][usize::from(evaluator.unread_as_pending)]
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // VIEW-8 includes the first refusal and its observation. Check headroom
     // after the final projection, whose cost depends on the returned rows.
     #[cfg(not(target_arch = "wasm32"))]
@@ -3592,6 +3598,11 @@ fn numeric_order(a: Option<f64>, b: Option<f64>, direction: &Direction) -> Order
         _ => a.is_none().cmp(&b.is_none()),
     }
 }
+
+/// TEMPORARY: evaluations of long lists in the browser and the server, first and
+/// repeated.
+pub static EVALUATIONS: [[std::sync::atomic::AtomicUsize; 2]; 2] =
+    [const { [const { std::sync::atomic::AtomicUsize::new(0) }; 2] }; 2];
 
 #[cfg(test)]
 mod tests {
