@@ -463,7 +463,7 @@ fn a_draft_has_the_limits_of_a_private_text_that_the_page_copied_into_it() {
     let [page, card] = mounts[..] else {
         panic!("the page shows one card: {mounts:?}")
     };
-    assert_eq!(core.submit(click(card), 2.).unwrap().event, None);
+    assert!(core.submit(click(card), 2.).unwrap().event.is_none());
     let event = core.submit(click(page), 3.).unwrap().event.unwrap();
     let sent: Vec<_> = (event.session_values.values())
         .map(|value| (*value.value).clone())
