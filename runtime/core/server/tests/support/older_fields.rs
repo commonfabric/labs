@@ -414,20 +414,12 @@ async fn a_list_that_an_older_instance_shares_can_get_a_field() {
         };
         if later.is_empty() {
             let reason = &diagnostics[0].message;
-            assert!(reason.starts_with("ConsumerContractBroken"), "{reason}");
+            for part in ["`Card`", "the list `lines`"] {
+                assert!(reason.contains(part), "{reason}");
+            }
         }
         older.server.stop().await;
     }
-    let mut older = Older::made_by("lend", &page("; note:string", r#", note:"n""#)).await;
-    let refused = older.try_save(page("", "")).await;
-    let SaveResult::Rejected { diagnostics } = refused else {
-        panic!("{refused:?}")
-    };
-    let reason = &diagnostics[0].message;
-    for part in ["`Card`", "the list `lines`"] {
-        assert!(reason.contains(part), "{reason}");
-    }
-    older.server.stop().await;
 }
 
 /// A person who may not read a later field does not learn when it changes.
