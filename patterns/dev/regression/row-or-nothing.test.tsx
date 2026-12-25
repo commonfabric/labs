@@ -1,6 +1,6 @@
 /** Tests a choice between a row and nothing where the type does not name the list. */
 
-import { test } from "@commonfabric/pattern-language/test";
+import { control, test } from "@commonfabric/pattern-language/test";
 
 import Subject from "./row-or-nothing.tsx";
 
@@ -13,13 +13,13 @@ export const choices = test("keeps the row that a choice gives", (t) => {
     notes: [{ text: "Milk", hidden: false }, { text: "Gift", hidden: true }],
   });
   return [
-    owner.sees(subject.after, [{ text: "done" }, { text: "Call" }]),
-    owner.sees(subject.before, [{ text: "Bake" }, { text: "open" }]),
-    owner.sees(subject.nullable, [{ text: "done" }, { text: "Call" }]),
-    owner.sees(subject.second, [{ text: "Dust" }]),
-    owner.sees(subject.notes, [{ text: "Milk" }, { text: "hidden" }]),
+    owner.sees(control("group", "After").textContent, "done;Call;"),
+    owner.sees(control("group", "Before").textContent, "Bake;open;"),
+    owner.sees(control("group", "Nullable").textContent, "done;Call;"),
+    owner.sees(control("group", "Second").textContent, "Dust;"),
+    owner.sees(control("group", "Notes").textContent, "Milk;hidden;"),
     owner.sends(subject.rename, { title: "Boil" }),
-    owner.sees(subject.before, [{ text: "Boil" }, { text: "open" }]),
-    owner.sees(subject.second, [{ text: "Dust" }]),
+    owner.sees(control("group", "Before").textContent, "Boil;open;"),
+    owner.sees(control("group", "Second").textContent, "Dust;"),
   ];
 });

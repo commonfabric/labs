@@ -7,6 +7,7 @@ import {
   handler,
   pattern,
   type PatternState,
+  UI,
 } from "@commonfabric/pattern-language";
 
 interface Task {
@@ -30,24 +31,38 @@ const rename = handler<{ title: string }, State>(({ title }, s) => {
 
 export default pattern((s: PatternState<State>) => ({
   rename: rename(s),
-  after: s.open.map((task) => {
-    const chosen = task.done ? undefined : task;
-    return { text: chosen ? chosen.title : "done" };
-  }),
-  before: s.open.map((task) => {
-    const chosen = task.done ? task : undefined;
-    return { text: chosen ? chosen.title : "open" };
-  }),
-  nullable: s.open.map((task) => {
-    const chosen = task.done ? null : task;
-    return { text: chosen ? chosen.title : "done" };
-  }),
-  notes: s.notes.map((note) => {
-    const chosen = note.hidden ? undefined : note;
-    return { text: chosen ? chosen.text : "hidden" };
-  }),
-  second: s.closed.map((task) => {
-    const chosen = task.done ? task : undefined;
-    return { text: chosen?.title ?? "open" };
-  }),
+  [UI]: (
+    <section>
+      <ul role="group" aria-label="After">
+        {s.open.map((task) => {
+          const chosen = task.done ? undefined : task;
+          return <li>{chosen ? chosen.title : "done"};</li>;
+        })}
+      </ul>
+      <ul role="group" aria-label="Before">
+        {s.open.map((task) => {
+          const chosen = task.done ? task : undefined;
+          return <li>{chosen ? chosen.title : "open"};</li>;
+        })}
+      </ul>
+      <ul role="group" aria-label="Nullable">
+        {s.open.map((task) => {
+          const chosen = task.done ? null : task;
+          return <li>{chosen ? chosen.title : "done"};</li>;
+        })}
+      </ul>
+      <ul role="group" aria-label="Notes">
+        {s.notes.map((note) => {
+          const chosen = note.hidden ? undefined : note;
+          return <li>{chosen ? chosen.text : "hidden"};</li>;
+        })}
+      </ul>
+      <ul role="group" aria-label="Second">
+        {s.closed.map((task) => {
+          const chosen = task.done ? task : undefined;
+          return <li>{chosen ? chosen.title : "open"};</li>;
+        })}
+      </ul>
+    </section>
+  ),
 }));

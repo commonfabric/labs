@@ -252,15 +252,15 @@ fn a_choice_gives_a_row_or_nothing_where_the_type_does_not_name_the_list() {
     let source = |state: &str, body: &str| {
         request(&format!(
             r#"
-import {{pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+import {{pattern,UI,type Default,type PatternState}} from '@commonfabric/pattern-language';
 {state}
-export default pattern((s:PatternState<State>)=>({{out:s.open.map(task=>{{
+export default pattern((s:PatternState<State>)=>({{[UI]:<ul>{{s.open.map(task=>{{
     {body}
-}})}}));
+}})}}</ul>}}));
 "#
         ))
     };
-    let title = |chosen: &str| format!("const c={chosen};return {{t:c?c.title:'none'}};");
+    let title = |chosen: &str| format!("const c={chosen};return <li>{{c?c.title:'none'}}</li>;");
     for (name, state) in [("declared", declared), ("plain", plain), ("inline", inline)] {
         for chosen in [
             "task.done?task:undefined",
@@ -301,7 +301,7 @@ export default pattern((s:PatternState<State>)=>({{out:s.open.map(task=>{{
     // A record can hold the row that a variable has.
     accepted(&source(
         plain,
-        "const chosen=task.done?task:undefined;const r={chosen};return {t:r.chosen?.title??'none'};",
+        "const chosen=task.done?task:undefined;const r={chosen};return <li>{r.chosen?.title??'none'}</li>;",
     ));
 }
 
