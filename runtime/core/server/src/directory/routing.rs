@@ -402,6 +402,16 @@ impl Peer {
     /// LABEL-54. A UI can receive the changes from a UI commit as soon
     /// as they are ready. Service subscribers retain the periodic schedule.
     pub(super) fn wait_for_tick(&self, frame: &FrameMessage, origin: DeliveryOrigin) -> bool {
+        eprintln!(
+            "TRACE wait: session {:?} deltas {} outcomes {} gesture {} engine {} acts_for {} unrestricted {}",
+            self.session.id,
+            frame.deltas.len(),
+            frame.outcomes.len(),
+            origin == DeliveryOrigin::Gesture,
+            self.engine,
+            self.session.acts_for,
+            self.verified.unrestricted()
+        );
         if frame.deltas.is_empty() {
             return false;
         }
@@ -4359,6 +4369,13 @@ impl Shared {
                         && let Ok(instance) = event.instance.as_slice().try_into()
                     {
                         let hash = commonfabric_core_ir::plan::PlanHash(plan);
+                        eprintln!(
+                            "TRACE mark: directory {} engine {}",
+                            live.application.directory_mount(peer, instance, hash),
+                            live.engine
+                                .as_ref()
+                                .is_some_and(|e| e.mounted(peer, instance, hash))
+                        );
                         if live.application.directory_mount(peer, instance, hash)
                             || live
                                 .engine
@@ -4415,6 +4432,13 @@ impl Shared {
                 ClientMessage::Unsubscribe(m) => peer.engine && queued(m.sub_id),
                 _ => false,
             };
+            if let Request::View(ClientMessage::Event(event), _) = &request {
+                eprintln!(
+                    "TRACE event: session {session} export {} other instance {}",
+                    matches!(invocation, Some(super::engine::Invocation::Export(_))),
+                    event.instance != live.instance
+                );
+            }
             if session {
                 if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
                     peer.refuse(&request);

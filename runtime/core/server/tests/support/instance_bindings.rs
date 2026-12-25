@@ -9550,7 +9550,7 @@ export const Page = pattern((s: PatternState<State>) => ({
         println!("PHASE {name}");
         let began = std::time::Instant::now();
         let mut presses = 0;
-        while began.elapsed().as_secs() < 20 {
+        while (began.elapsed().as_secs() as usize) < setting("PROFILE_SECONDS", 20) {
             press(&mut owner, name).await;
             presses += 1;
             if name == "editLink" {

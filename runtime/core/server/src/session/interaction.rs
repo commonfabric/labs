@@ -79,6 +79,11 @@ impl super::chain::Verified {
     }
 
     pub(crate) fn delivery_origin(&self, event: &EventMessage, committed: bool) -> DeliveryOrigin {
+        eprintln!(
+            "TRACE origin: committed {committed} submission {} held {}",
+            self.ui_submission(&event.space, &event.client_event_id),
+            self.invocation.lock().is_ok_and(|held| held.is_some())
+        );
         if committed && self.ui_submission(&event.space, &event.client_event_id) {
             DeliveryOrigin::Gesture
         } else {
