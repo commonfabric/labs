@@ -247,6 +247,39 @@ describe("typecheck", () => {
       }
     });
 
+    it("returns what reads a changed file, and the modules importing that", async () => {
+      const root = await tree({
+        "runtime/a/table.json": "{}\n",
+        "runtime/a/table.ts": "export const table = 1;\n",
+        "runtime/a/a.test.ts": 'import "./table.ts";\n',
+        "runtime/apart/apart.test.ts": "export const apart = 1;\n",
+      });
+      try {
+        const asked: string[] = [];
+        const reach = await changeReach(
+          root,
+          () => ["runtime/a/a.test.ts", "runtime/apart/apart.test.ts"],
+          (file, modules) => {
+            asked.push(file);
+            return [...modules].filter((module) =>
+              module === "runtime/a/table.ts"
+            );
+          },
+        );
+        expect(reach(new Set(["runtime/a/table.json"]))).toEqual(
+          new Map([
+            ["runtime/a/table.json", 0],
+            ["runtime/a/table.ts", 1],
+            ["runtime/a/a.test.ts", 2],
+          ]),
+        );
+        // What a module reads is asked of the change alone.
+        expect(asked).toEqual(["runtime/a/table.json"]);
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
+    });
+
     it("returns a member's modules and their importers for a change to its manifest", async () => {
       const root = await tree({
         "deno.jsonc": JSON.stringify({ workspace: ["./runtime/base"] }),
