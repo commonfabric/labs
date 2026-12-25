@@ -1046,6 +1046,7 @@ impl ConsumerContract<'_> {
                         return false;
                     };
                     let read = self.read.contains(&(*id, *column));
+                    eprintln!("PROBE {id:?} {column:?} read {read} evidence {} label {} x {:?} y {:?}", evidence(old, &x.ty, next, &y.ty), same_column_label(old, old.views[id].query, x.field, next, next.views[id].query, y.field), x.ty, y.ty);
                     evidence(old, &x.ty, next, &y.ty)
                         && (read
                             || present(&x.ty, &y.ty) && old.accepts_export(x.ty.ty, next, y.ty.ty))
@@ -1174,6 +1175,7 @@ pub fn same_parameters(
 
 fn same_query(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: QueryId) -> bool {
     let (a, b) = (&old.queries[&from], &new.queries[&to]);
+    eprintln!("PROBE query identity {} mode {:?} {:?} parameters {} order {}", a.identity == b.identity, a.row_set_mode, b.row_set_mode, same_parameters(old, &a.parameters, new, &b.parameters), order(old, a).eq(order(new, b)));
     a.identity == b.identity
         && a.row_set_mode == b.row_set_mode
         && same_parameters(old, &a.parameters, new, &b.parameters)
