@@ -867,14 +867,20 @@ impl BrowserBindings {
         Ok(changed)
     }
 
-    /// Stores the labels that the policies of `instances` have for every reader,
-    /// so that an open page can go on with the people of now.
+    /// Stores the labels that the policies of `instances` have for everybody with an
+    /// open page, so that the page can go on with the people of now. A page that
+    /// opens later stores its own.
     pub(super) fn register_roles(
         &self,
         sequencer: &mut Sequencer<'_>,
         labels: &mut LabelStore,
         instances: &BTreeSet<[u8; 32]>,
     ) -> HostResult<()> {
+        if instances.is_empty() {
+            return Ok(());
+        }
+        let open = self.peers.values().filter(|peer| !peer.demand.is_empty());
+        let readers: BTreeSet<_> = open.map(|peer| peer.actor.principal).collect();
         let mut missing = vec![];
         for instance in instances {
             let Some(directory) = &self.installations[instance].selection.directory else {
@@ -882,8 +888,11 @@ impl BrowserBindings {
             };
             let asset = self.assets.root(directory.plan);
             let plan = asset.ok_or("Missing directory asset")?.installed.verified();
-            for &principal in &self.principals {
-                for def in plan.policies.values() {
+            for def in plan.policies.values() {
+                // A policy that does not name the reader has one label for all.
+                let names_reader = inputs::names_reader(def);
+                let count = if names_reader { readers.len() } else { 1 };
+                for &principal in readers.iter().take(count) {
                     // The step that binds the policies refuses one without readers.
                     let Ok(label) = audience(def, &subject(principal), &directory.roles) else {
                         continue;

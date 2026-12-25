@@ -661,7 +661,12 @@ fn lasting(policy: &PolicyDef) -> PolicyDef {
 }
 
 pub(super) fn uses_principal(plan: &ExecutablePlan) -> bool {
-    parameters(plan).any(|p| {
+    plan.policies.values().any(names_reader)
+}
+
+/// Whether the readers of a policy depend on who reads.
+pub(crate) fn names_reader(policy: &PolicyDef) -> bool {
+    policy_parameters(std::iter::once(policy)).any(|p| {
         matches!(
             p,
             AtomParameter::Context {
