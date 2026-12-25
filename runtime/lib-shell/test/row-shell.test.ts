@@ -9,6 +9,7 @@ import { FakeTime } from "@std/testing/time";
 import { sha256 } from "@commonfabric/content-hash";
 import {
   type Bytes,
+  type Control,
   coseToBeSigned,
   decodeClientMessage,
   decodeControl,
@@ -59,6 +60,7 @@ import {
   guestChannel,
   hostChannel,
   interfaceView,
+  mintPersona,
   type RecoveryPeer,
   registerHome,
   RowSession,
@@ -557,7 +559,9 @@ describe("Compiled-row shell", () => {
       globalThis.fetch = original.request;
       const server = await browserDeployment(origin);
       const channels = server.channels!;
+      expect(channels.inUse).toBe(false);
       const { socket: old } = await deviceChannel(server);
+      expect(channels.inUse).toBe(true);
       let attempts = 0;
       globalThis.fetch = (input) =>
         ++attempts === 1
@@ -566,6 +570,7 @@ describe("Compiled-row shell", () => {
       const refresh = channels.refresh();
       expect(channels.refresh()).toBe(refresh);
       expect(old.readyState).toBe(WebSocket.CLOSED);
+      expect(channels.inUse).toBe(false);
       const { socket: replacement } = await deviceChannel(server);
       expect(attempts).toBe(2);
       expect(endpoints).toEqual([
@@ -850,6 +855,77 @@ describe("Compiled-row shell", () => {
     deliver({ kind: "refused", reason: "authentication", features: [] });
     await expect(opening).rejects.toThrow("Session ended (authentication)");
     expect(ended).toEqual(["authentication"]);
+  });
+
+  it("waits to create a persona while the server refuses sessions as unavailable (T-CONN-5)", async () => {
+    using time = new FakeTime();
+    const { fetch: request, WebSocket: transport } = globalThis;
+    const original = deployment();
+    const refusals: Control[] = [
+      {
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 5000,
+      },
+      {
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 700,
+      },
+      { kind: "refused", reason: "authentication", features: [] },
+    ];
+    const opened: number[] = [];
+    let closed = 0;
+    try {
+      globalThis.fetch = original.request;
+      globalThis.WebSocket = new Proxy(transport, {
+        construct() {
+          const refusal = encodeControl(refusals[opened.length]);
+          opened.push(Date.now());
+          const socket = {
+            readyState: Number(WebSocket.OPEN),
+            onmessage(_event: MessageEvent) {},
+            onclose() {},
+            send() {},
+            close() {
+              closed++;
+              socket.readyState = WebSocket.CLOSED;
+              socket.onclose();
+            },
+          };
+          setTimeout(() =>
+            socket.onmessage(
+              new MessageEvent("message", { data: refusal.slice().buffer }),
+            )
+          );
+          return socket;
+        },
+      });
+      const { did: rootPrincipal } = new SigningKey();
+      let waiting = true;
+      const minted = mintPersona(
+        original,
+        { rootPrincipal } as DeviceIdentity,
+        () => Promise.reject(new Error("Not asked")),
+        "Work",
+      ).finally(() => waiting = false);
+      const refused = expect(minted).rejects.toThrow("authentication");
+      while (waiting) {
+        if (!await time.nextAsync() && waiting) {
+          throw new Error("The setup waits for an answer that never comes");
+        }
+      }
+      await refused;
+      expect(opened).toHaveLength(3);
+      expect(opened[1] - opened[0]).toBeGreaterThanOrEqual(5000);
+      expect(opened[2] - opened[1]).toBeGreaterThanOrEqual(700);
+      expect(closed).toBeGreaterThanOrEqual(3);
+    } finally {
+      globalThis.fetch = request;
+      globalThis.WebSocket = transport;
+    }
   });
 
   it("releases waiting devices immediately when closed during backoff", async () => {
