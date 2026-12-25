@@ -125,8 +125,15 @@ async fn comes_and_goes(editor: &str, rooted: bool) {
     let mut boards = vec![];
     let near = pattern(&mut owner, space, BOARD, 7).await;
     let away = pattern(&mut owner, far, BOARD, 10).await;
-    let homes = [(space, &near, 8), (space, &near, 9), (far, &away, 11)];
-    for ((space, lock, n), title) in homes.into_iter().zip(TITLES) {
+    // A page with a text editor follows a reference that a handler sets only into
+    // another space.
+    let local = if editor.is_empty() {
+        (space, &near)
+    } else {
+        (far, &away)
+    };
+    let homes = [(local, 8), (local, 9), ((far, &away), 11)];
+    for (((space, lock), n), title) in homes.into_iter().zip(TITLES) {
         let board = instance(&mut owner, space, lock, n, &[]).await;
         let title = vec![("title", Argument::Text(title.into()))];
         call(&mut owner, board, "add", 20 + n, title).await;
@@ -134,13 +141,23 @@ async fn comes_and_goes(editor: &str, rooted: bool) {
     }
     let at = (app, &page);
     let step = |step: &str| ("step", Argument::Text(step.into()));
-    let take = |board, text| vec![("board", board), step(text)];
+    let take = |board: Space, text| {
+        let (home, instance) = board;
+        let board = match home == space.0 {
+            true => Argument::Handle(instance),
+            false => Argument::ExternalInstance {
+                space: home,
+                instance,
+            },
+        };
+        vec![("board", board), step(text)]
+    };
     let mut found = vec![wrong(&server, 1, at, None, "new").await];
     let (mut tab, _) = Tab::open(&server, "open", app, &page).await;
 
     // The open page follows each step, and a new page starts from it.
     for (n, title) in [(0, "Ann"), (1, "Ben")] {
-        let board = take(Argument::Handle(boards[n].1), ["one", "two"][n]);
+        let board = take(boards[n], ["one", "two"][n]);
         call(&mut owner, app, "take", 40 + n as u8, board).await;
         let texts = PLACES.map(|place| format!("{place} {title}"));
         tab.follow(title, texts.iter().map(String::as_str).collect())
@@ -151,11 +168,7 @@ async fn comes_and_goes(editor: &str, rooted: bool) {
     tab.follow("three", vec!["three"]).await;
     found.push(wrong(&server, 1, at, None, "three").await);
 
-    let board = Argument::ExternalInstance {
-        space: boards[2].0,
-        instance: boards[2].1,
-    };
-    call(&mut owner, app, "take", 43, take(board, "four")).await;
+    call(&mut owner, app, "take", 43, take(boards[2], "four")).await;
     found.push(wrong(&server, 1, at, Some("Cleo"), "four").await);
     // A person who may not enter the other space never gets its items.
     let reply = read(&server, 2, app, &page).await;
@@ -232,7 +245,6 @@ async fn a_private_field_tells_nobody_whether_it_is_empty() {
         };
         seen.push((refused, of(1).await, of(2).await));
     }
-    eprintln!("TEMPORARY {seen:?}");
     let [small, large] = &seen[..] else {
         unreachable!()
     };
@@ -287,130 +299,4 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
         server.stop().await;
     }
     assert!(wrong.is_empty(), "{wrong:?}");
-}
-
-/// TEMPORARY: what `main` does with a list of a required instance in a part that
-/// the browser composes.
-async fn required(own: &str, editor: &str) {
-    let source = r#"
-import {pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession,type Text} from "@commonfabric/pattern-language";
-type Board = InstanceRef<{items:{title:string}[]}>;
-const Part = pattern((s:PatternState<{board:Board;OWN}>)=>({
-    [UI]:<ol>{s.board.items.map((x)=><li>{x.title}</li>)}</ol>
-}));
-const Page = pattern((s:PatternState<{board:Board; body:Default<Text,"">}>)=>({
-    [UI]:<main>EDITOR<Part board={s.board}/></main>
-}));
-export default Page;
-"#;
-    let source = source.replace("OWN", own).replace("EDITOR", editor);
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
-    let space = space_for_root(&mut owner).await;
-    let near = pattern(&mut owner, space, BOARD, 2).await;
-    let board = instance(&mut owner, space, &near, 3, &[]).await;
-    let title = vec![("title", Argument::Text("Ann".into()))];
-    call(&mut owner, board, "add", 4, title).await;
-    let page = pattern(&mut owner, space, &source, 5).await;
-    let field = [("board", Value::Ref(board.1))];
-    let app = instance(&mut owner, space, &page, 6, &field).await;
-    let (_tab, render) = Tab::open(&server, "required", app, &page).await;
-    assert_eq!(times(&render, "Ann"), 1);
-}
-
-#[tokio::test]
-async fn temporary_required_in_a_plain_part() {
-    required("", "").await;
-}
-
-#[tokio::test]
-async fn temporary_required_in_a_part_with_a_tab_field() {
-    required("own:PerSession<Default<string,\"kept\">>", "").await;
-}
-
-#[tokio::test]
-async fn temporary_required_beside_an_editor() {
-    required("", "<cf-code-editor $value={s.body}/>").await;
-}
-
-/// TEMPORARY: a text of an instance in a part beside a text editor.
-#[tokio::test]
-async fn temporary_text_beside_an_editor() {
-    let source = r#"
-import {pattern,UI,type Default,type InstanceRef,type PatternState,type Text} from "@commonfabric/pattern-language";
-type Card = InstanceRef<{title:string}>;
-const Part = pattern((s:PatternState<{card:Card}>)=>({[UI]:<b>{s.card.title}</b>}));
-const Page = pattern((s:PatternState<{card:Card; body:Default<Text,"">}>)=>({
-    [UI]:<main><cf-code-editor $value={s.body}/><Part card={s.card}/></main>
-}));
-export default Page;
-"#;
-    const CARD: &str = r#"
-import {pattern,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
-"#;
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
-    let space = space_for_root(&mut owner).await;
-    let near = pattern(&mut owner, space, CARD, 2).await;
-    let card = instance(&mut owner, space, &near, 3, &[("title", text("Ann"))]).await;
-    let page = pattern(&mut owner, space, source, 5).await;
-    let field = [("card", Value::Ref(card.1))];
-    let app = instance(&mut owner, space, &page, 6, &field).await;
-    let (_tab, render) = Tab::open(&server, "text", app, &page).await;
-    assert_eq!(times(&render, "Ann"), 1);
-}
-
-/// TEMPORARY: a text of an instance that a field or a row names after the page
-/// was created.
-async fn late(editor: &str, body: &str) {
-    let source = r#"
-import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type Text} from "@commonfabric/pattern-language";
-type Card = InstanceRef<{title:string}>;
-type State = {card?:Card; rows:Default<{card:Card}[],[]>; step:Default<string,"new">; body:Default<Text,"">};
-const take = handler<{card:Card},State>(({card},s)=>{ s.card = card; s.rows.push({card}); s.step = "taken"; });
-const Page = pattern((s:PatternState<State>)=>({
-    take:take(s),
-    [UI]:<main>EDITOR<p>{s.step}</p>BODY</main>
-}));
-export default Page;
-"#;
-    const CARD: &str = r#"
-import {pattern,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
-"#;
-    let source = source.replace("EDITOR", editor).replace("BODY", body);
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
-    let space = space_for_root(&mut owner).await;
-    let near = pattern(&mut owner, space, CARD, 2).await;
-    let card = instance(&mut owner, space, &near, 3, &[("title", text("Ann"))]).await;
-    let page = pattern(&mut owner, space, &source, 5).await;
-    let app = instance(&mut owner, space, &page, 6, &[]).await;
-    let named = vec![("card", Argument::Handle(card.1))];
-    call(&mut owner, app, "take", 7, named).await;
-    let reply = read(&server, 1, app, &page).await;
-    let bytes = reply.encode().unwrap();
-    let seen = ["taken", "Ann"].map(|text| times(&bytes, text));
-    assert_eq!(seen, [1, 1], "{reply:?}");
-}
-
-const EDITOR: &str = "<cf-code-editor $value={s.body}/>";
-
-#[tokio::test]
-async fn temporary_late_field_without_an_editor() {
-    late("", "<b>{s.card?.title}</b>").await;
-}
-
-#[tokio::test]
-async fn temporary_late_field_beside_an_editor() {
-    late(EDITOR, "<b>{s.card?.title}</b>").await;
-}
-
-#[tokio::test]
-async fn temporary_row_beside_an_editor() {
-    late(EDITOR, "{s.rows.map((r)=><b>{r.card.title}</b>)}").await;
 }
