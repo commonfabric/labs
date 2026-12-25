@@ -10,6 +10,7 @@ use crate::{
     runtime::{Destination, Run},
 };
 use commonfabric_core_ir::identity::Id;
+use commonfabric_core_kernel::Label;
 
 /// Every session value that the committed run of one event wrote.
 #[derive(Clone, Debug, PartialEq)]
