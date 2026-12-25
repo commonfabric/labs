@@ -54,6 +54,9 @@ export interface Deployment {
 
   /** Live channels owned by a shell tab, shared across its authenticated sessions. */
   channels?: {
+    /** Whether a session is open, or waits for its handshake. */
+    readonly inUse: boolean;
+
     open(
       login?: boolean,
     ): Promise<{ socket: WebSocket; homeRoot?: string; profileRoot?: string }>;
@@ -114,6 +117,9 @@ export async function browserDeployment(
         BigInt(date + 1000 * Math.floor((performance.now() - received) / 1000))
       : undefined,
     channels: {
+      get inUse() {
+        return sockets.inUse;
+      },
       async open(login) {
         if (refreshing) await refreshing;
         if (closed) throw new Error("Deployment closed");

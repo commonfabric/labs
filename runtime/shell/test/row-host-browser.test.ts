@@ -234,13 +234,19 @@ interface Network {
   silent?: string;
 
   /**
-   * The server is lost as soon as a session that opened with this chain sends
-   * its first request.
+   * Each session that opened with this chain loses its connection as soon as
+   * it sends its first request.
    */
   lost?: string;
 
   /** Called for each socket that closed for that reason. */
   onRefused?: () => void;
+
+  /** The number of next sockets that the server refuses as unavailable. */
+  unavailable: number;
+
+  /** Called for each socket that the server refused as unavailable. */
+  onUnavailable?: () => void;
 }
 
 /** One session socket of the page, as its route saw it. */
@@ -273,6 +279,18 @@ async function routeSessions(page: Page, server: string, network: Network) {
       network.onRefused?.();
       return;
     }
+    if (network.unavailable) {
+      network.unavailable--;
+      route.send(Buffer.from(encodeControl({
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 100,
+      })));
+      route.close();
+      network.onUnavailable?.();
+      return;
+    }
     const upstream = route.connectToServer();
     const session: Session = { kind: "", chain: "", open: true, page: route };
     sessions.push(session);
@@ -286,7 +304,6 @@ async function routeSessions(page: Page, server: string, network: Network) {
     };
     route.onMessage((message) => {
       if (session.kind && session.chain === network.lost) {
-        network.down = true;
         closed();
         route.close();
         upstream.close();
@@ -395,7 +412,7 @@ async function drive(page: Page) {
         }
         listed.publish(build, deployment, served);
         unlisted.publish(build, deployment, served);
-        const network: Network = { down: false };
+        const network: Network = { down: false, unavailable: 0 };
         const sessions = await routeSessions(page, deployment.url, network);
         const ready = () =>
           page.locator("body[data-ready=true]").waitFor({ state: "attached" });
@@ -459,7 +476,27 @@ async function drive(page: Page) {
             [first, owner.did],
           ),
         ).toEqual([owner.did, did, expect.any(String)]);
+        // A mount whose element leaves the page stops waiting.
+        const waiting = Promise.withResolvers<void>();
+        network.unavailable = Infinity;
+        network.onUnavailable = waiting.resolve;
+        const gone = page.evaluate((a) => {
+          const element = document.createElement("section");
+          element.id = "gone";
+          document.body.append(element);
+          return host.failure("gone", a);
+        }, address);
+        await waiting.promise;
+        await page.evaluate(() => document.getElementById("gone")!.remove());
+        expect(await gone).toBe("The element left the page");
+        const attempts = { after: 0 };
+        network.onUnavailable = () => attempts.after++;
+
+        // An unavailable server delays a mount and does not end it.
+        network.unavailable = 2;
         await mount("first");
+        expect(network.unavailable).toBe(0);
+        expect(attempts.after).toBe(2);
         await mount("second");
         await both(1);
         expect(sessions.map((s) => s.kind)).toEqual(["engine", "engine"]);
@@ -560,19 +597,23 @@ async function drive(page: Page) {
 
         // So does the server's notice of a restart, after the interval it
         // states.
-        for (const session of sessions.filter((s) => s.open)) {
-          session.page.send(Buffer.from(encodeControl({
-            kind: "closing",
-            reason: "restart",
-            retryAfterMs: 200,
-          })));
-          session.page.close();
-        }
+        const restart = () => {
+          for (const session of sessions.filter((s) => s.open)) {
+            session.page.send(Buffer.from(encodeControl({
+              kind: "closing",
+              reason: "restart",
+              retryAfterMs: 200,
+            })));
+            session.page.close();
+          }
+        };
+        restart();
         await counter("first", 4).click();
         await kept(5);
 
         // The page also learns of the loss when a renewal's new connection
-        // drops while the journal asks for the answer to a click.
+        // drops while the journal asks for the answer to a click. Either view
+        // can be the first to move.
         await page.evaluate(() => {
           host.connections.length = 0;
         });
@@ -589,9 +630,18 @@ async function drive(page: Page) {
           );
         await heard(false);
         network.lost = undefined;
-        network.down = false;
         await heard(true);
         await kept(6);
+        // Each view reports one loss and one return, or nothing where it lost
+        // no connection.
+        await page.waitForFunction(() =>
+          host.connections.findLast(([id]) => id === "second")?.[1] !== false
+        );
+        const told = await page.evaluate(() => host.connections);
+        const toldBy = (view: string) =>
+          told.filter(([id]) => id === view).map(([, now]) => now);
+        expect(toldBy("first")).toEqual([false, true]);
+        expect([[], [false, true]]).toContainEqual(toldBy("second"));
         expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // After a reload the page restores the renewed device.
@@ -600,7 +650,27 @@ async function drive(page: Page) {
         const restored = await page.evaluate(() => host.restore());
         expect(restored?.slice(0, 2)).toEqual([owner.did, did]);
         await mount("first");
-        await counter("first", 6).waitFor();
+        await mount("second");
+        await both(6);
+
+        // Views wait while a server that restarted refuses sessions. The
+        // intervals between attempts are short again in the new page.
+        await stale(6);
+        restart();
+        network.unavailable = 3;
+        await counter("first", 6).click();
+        await kept(7);
+        expect(network.unavailable).toBe(0);
+        expect(await page.evaluate(() => host.errors)).toEqual([]);
+        // The host hears of the wait once, and not of each attempt.
+        await heard(true);
+        expect(
+          await page.evaluate(() =>
+            host.connections.filter(([id]) => id === "first").map(([, now]) =>
+              now
+            )
+          ),
+        ).toEqual([false, true]);
 
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
@@ -614,7 +684,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 6).waitFor();
+        await counter("third", 7).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);

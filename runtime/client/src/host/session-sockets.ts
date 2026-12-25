@@ -75,6 +75,12 @@ export class SessionSockets {
     return channel;
   }
 
+  /** Whether a session is open, or waits for its handshake. */
+  get inUse(): boolean {
+    return [...this.#waiting].some(isLive) ||
+      [...this.#wires].some((wire) => wire.inUse);
+  }
+
   /** Ends every session, including pending handshakes. */
   close() {
     this.#closed = true;
@@ -108,6 +114,11 @@ export class SessionSockets {
       wire.open(channel);
     }
   }
+}
+
+/** Whether the caller of a session still uses it. */
+function isLive(channel: Channel) {
+  return channel.readyState < WebSocket.CLOSING;
 }
 
 /** A binary event stream with the property listeners used by the row driver. */
@@ -295,6 +306,12 @@ class Wire {
   /** Whether the connection has a pending proof exchange. */
   get busy() {
     return !!this.#opening;
+  }
+
+  /** Whether this connection carries a session, or opens one. */
+  get inUse() {
+    return !!this.#opening && isLive(this.#opening) ||
+      [...this.#sessions.values()].some(isLive);
   }
 
   /** Whether another session can wait for a slot on this connection. */

@@ -398,6 +398,7 @@ function personalSpace(
         base,
         identity: server.did,
         channels: {
+          inUse: false,
           open() {
             // The server speaks first, once the client listens.
             setTimeout(() =>

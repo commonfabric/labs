@@ -9,6 +9,7 @@ import { FakeTime } from "@std/testing/time";
 import { sha256 } from "@commonfabric/content-hash";
 import {
   type Bytes,
+  type Control,
   coseToBeSigned,
   decodeClientMessage,
   decodeControl,
@@ -59,11 +60,15 @@ import {
   guestChannel,
   hostChannel,
   interfaceView,
+  mintPersona,
   mountAddress,
   type RecoveryPeer,
+  registerHome,
   RowSession,
+  ServerUnavailable,
   signGenesis,
   type UnconfirmedAction,
+  whenAvailable,
 } from "../src/row/mod.ts";
 
 const origin = new URL("https://server.invalid/");
@@ -214,6 +219,7 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
       base: origin,
       identity: key.did,
       channels: {
+        inUse: false,
         open: () => Promise.resolve({ socket: socket as WebSocket }),
         refresh: () => Promise.resolve(),
         close: () => socket.close(),
@@ -555,7 +561,9 @@ describe("Compiled-row shell", () => {
       globalThis.fetch = original.request;
       const server = await browserDeployment(origin);
       const channels = server.channels!;
+      expect(channels.inUse).toBe(false);
       const { socket: old } = await deviceChannel(server);
+      expect(channels.inUse).toBe(true);
       let attempts = 0;
       globalThis.fetch = (input) =>
         ++attempts === 1
@@ -564,6 +572,7 @@ describe("Compiled-row shell", () => {
       const refresh = channels.refresh();
       expect(channels.refresh()).toBe(refresh);
       expect(old.readyState).toBe(WebSocket.CLOSED);
+      expect(channels.inUse).toBe(false);
       const { socket: replacement } = await deviceChannel(server);
       expect(attempts).toBe(2);
       expect(endpoints).toEqual([
@@ -800,6 +809,72 @@ describe("Compiled-row shell", () => {
     expect(socket.readyState).toBe(WebSocket.CLOSED);
   });
 
+  it("leaves a refusal of an unavailable server to the caller (CONN-11)", async () => {
+    const { server, device, socket, listening, deliver } = await handshake();
+    const ended: string[] = [];
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      (message) => {
+        ended.push(message.reason);
+        return Promise.resolve();
+      },
+    );
+    await listening;
+    deliver({
+      kind: "refused",
+      reason: "unavailable",
+      features: [],
+      retryAfterMs: 1000,
+    });
+    const error = await opening.catch((error) => error);
+    expect(error).toBeInstanceOf(ServerUnavailable);
+    expect(error.retryAfterMs).toBe(1000);
+    expect(ended).toEqual([]);
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("rejects with the stated time when the owner's session is unavailable (CONN-11)", async () => {
+    const listening = Promise.withResolvers<(event: MessageEvent) => void>();
+    const socket = {
+      readyState: Number(WebSocket.OPEN),
+      onclose: () => {},
+      set onmessage(listener: (event: MessageEvent) => void) {
+        listening.resolve(listener);
+      },
+      close() {
+        socket.readyState = WebSocket.CLOSED;
+        socket.onclose();
+      },
+    };
+    const registering = registerHome({
+      base: origin,
+      identity: new SigningKey().did,
+      channels: {
+        inUse: false,
+        open: () => Promise.resolve({ socket: socket as unknown as WebSocket }),
+        refresh: () => Promise.resolve(),
+        close() {},
+      },
+    }, new SigningKey()).catch((error) => error);
+    const receive = await listening.promise;
+    receive(
+      new MessageEvent("message", {
+        data: encodeControl({
+          kind: "refused",
+          reason: "unavailable",
+          features: [],
+          retryAfterMs: 1000,
+        }).buffer,
+      }),
+    );
+    const error = await registering;
+    expect(error).toBeInstanceOf(ServerUnavailable);
+    expect(error.retryAfterMs).toBe(1000);
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
   it("reports a refused engine before exposing the driver", async () => {
     const { server, device, listening, deliver } = await handshake();
     const ended: string[] = [];
@@ -816,6 +891,78 @@ describe("Compiled-row shell", () => {
     deliver({ kind: "refused", reason: "authentication", features: [] });
     await expect(opening).rejects.toThrow("Session ended (authentication)");
     expect(ended).toEqual(["authentication"]);
+  });
+
+  it("waits to create a persona while the server refuses sessions as unavailable (T-CONN-5)", async () => {
+    using time = new FakeTime();
+    const { fetch: request, WebSocket: transport } = globalThis;
+    const original = deployment();
+    const refusals: Control[] = [
+      {
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 5000,
+      },
+      {
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 700,
+      },
+      { kind: "refused", reason: "authentication", features: [] },
+    ];
+    const opened: number[] = [];
+    let closed = 0;
+    try {
+      globalThis.fetch = original.request;
+      globalThis.WebSocket = new Proxy(transport, {
+        construct() {
+          const refusal = encodeControl(refusals[opened.length]);
+          opened.push(Date.now());
+          const socket = {
+            readyState: Number(WebSocket.OPEN),
+            onmessage(_event: MessageEvent) {},
+            onclose() {},
+            send() {},
+            close() {
+              closed++;
+              socket.readyState = WebSocket.CLOSED;
+              socket.onclose();
+            },
+          };
+          setTimeout(() =>
+            socket.onmessage(
+              new MessageEvent("message", { data: refusal.slice().buffer }),
+            )
+          );
+          return socket;
+        },
+      });
+      const { did: rootPrincipal } = new SigningKey();
+      let waiting = true;
+      const minted = mintPersona(
+        original,
+        { rootPrincipal } as DeviceIdentity,
+        () => Promise.reject(new Error("Not asked")),
+        "Work",
+        whenAvailable,
+      ).finally(() => waiting = false);
+      const refused = expect(minted).rejects.toThrow("authentication");
+      while (waiting) {
+        if (!await time.nextAsync() && waiting) {
+          throw new Error("The setup waits for an answer that never comes");
+        }
+      }
+      await refused;
+      expect(opened).toHaveLength(3);
+      expect(opened[1] - opened[0]).toBeGreaterThanOrEqual(5000);
+      expect(opened[2] - opened[1]).toBeGreaterThanOrEqual(700);
+      expect(closed).toBeGreaterThanOrEqual(3);
+    } finally {
+      globalThis.fetch = request;
+      globalThis.WebSocket = transport;
+    }
   });
 
   it("releases waiting devices immediately when closed during backoff", async () => {

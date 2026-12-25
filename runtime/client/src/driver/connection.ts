@@ -56,6 +56,14 @@ import {
 /** A lost transport leaves in-flight invocations eligible for receipt lookup. */
 export class RowDisconnected extends Error {}
 
+/** The server cannot open a session now, and may say how long to wait. */
+export class ServerUnavailable extends Error {
+  /** Constructs an instance with the wait in milliseconds, where one is given. */
+  constructor(readonly retryAfterMs?: number) {
+    super("Server unavailable");
+  }
+}
+
 /** Proofs for a single principal, checked against the challenge clock. */
 export interface SessionOptions {
   /** Ordered acting and representation delegations ending at the signer. */
@@ -378,7 +386,9 @@ export class Connection {
     if (message.kind === "refused") {
       this.#opening = undefined;
       opening.ready.reject(
-        new Error([message.reason, ...message.features].join(" ")),
+        message.reason === "unavailable"
+          ? new ServerUnavailable(message.retryAfterMs)
+          : new Error([message.reason, ...message.features].join(" ")),
       );
       if (!opening.further || !this.#leases.size) this.#socket.close();
       return;

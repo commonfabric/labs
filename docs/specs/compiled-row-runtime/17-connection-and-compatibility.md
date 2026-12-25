@@ -299,7 +299,7 @@ reads them only after it has sent `welcome`.
   | `features` | The client requires a feature the server lacks | Reports the features. A new build of the server is needed |
   | `update-required` | The client lacks a feature the server requires, or its core runs none of the server's plan formats and profiles | Loads a newer build (CONN-21) or reports that the tool has to be updated |
   | `authentication` | The signature, the chain, or the stated scope does not hold | Does not retry with the same credentials |
-  | `unavailable` | The server cannot open a session now | Waits the stated time and connects again |
+  | `unavailable` | The server cannot open a session now | Waits at least the stated time and connects again. It waits longer after each refusal, up to 10 seconds or the stated time, and adds a random part |
 
   A principal the deployment's configuration does not admit gets
   `authentication`. Nothing in a `refused` depends on a space.
@@ -583,7 +583,9 @@ struct Welcome {
   open and events unsettled, with and without a restart of the server.
   On the new session the client receives the changes since its positions
   or the window again, each event settles once, and the server holds no
-  state of the earlier session, counted in its tables.
+  state of the earlier session, counted in its tables. A server that
+  answers `unavailable` a few times delays the first session of a page,
+  and a later one, and ends neither.
 - **T-CONN-6. A changed generation.** A space is restored from a backup
   while a client is connected and holds rows from after the backup. On
   its next session the client discards them, receives the restored rows,

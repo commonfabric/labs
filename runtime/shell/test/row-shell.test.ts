@@ -12,6 +12,7 @@ import {
   RowDisconnected,
   RowSession,
   RowUnavailable,
+  ServerUnavailable,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
 import {
@@ -52,6 +53,7 @@ import {
   joinRowSpace,
   pageParameters,
   readLocation,
+  resumeRun,
   rowLocation,
   showRowPath,
   showUnconfirmed,
@@ -64,6 +66,7 @@ import {
 } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
+import { openWithNotice } from "../src/row/busy.ts";
 import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
 import { installGlobals } from "./browser-globals.ts";
 
@@ -93,7 +96,12 @@ class Control {
     }
   }
 
+  get isConnected() {
+    return !!this.parentNode;
+  }
+
   replaceChildren(...children: Control[]) {
+    for (const child of this.children) child.parentNode = undefined;
     this.children = [];
     this.append(...children);
   }
@@ -107,6 +115,8 @@ class Control {
   }
 
   remove() {
+    const siblings = this.parentNode?.children;
+    siblings?.splice(siblings.indexOf(this), 1);
     this.parentNode = undefined;
   }
 
@@ -372,6 +382,96 @@ function invitations() {
   };
   return { wire, buffers, terms, client };
 }
+
+describe("resumeRun()", () => {
+  const instance = "12".repeat(32);
+  const membershipId = "34".repeat(16);
+  const run = {
+    kind: "leave",
+    did: space,
+    instance,
+    invitationId: "",
+    needsSecret: false,
+    membershipId,
+    id: "23".repeat(32),
+  } as const;
+
+  /** A person who has asked to leave a space that Home still lists. */
+  function leaving(leaves: boolean, instanceOfSpace = instance) {
+    let runs = [run];
+    let saved = [{ did: space, name: "Garden", membershipId, role: "writer" }];
+    let member = true;
+    const sent: number[] = [];
+    const outcome = (clientEventId: string) => ({
+      kind: "committed",
+      generation: 0n,
+      clientEventId,
+      minted: [],
+      positions: { space: 1n },
+      result: { kind: "withheld" },
+    } as const);
+    const unexpected = () => {
+      throw new Error("Unexpected join");
+    };
+    return {
+      sent,
+      home: {
+        principal: "guest",
+        pending: () => Promise.resolve(runs),
+        spaces: () => Promise.resolve(saved),
+        join: unexpected,
+        record: unexpected,
+        remove(_run: unknown, clientEventId: string) {
+          runs = [];
+          saved = [];
+          return Promise.resolve(outcome(clientEventId));
+        },
+      },
+      target: {
+        principal: "guest",
+        did: space,
+        instance: instanceOfSpace,
+        me: () =>
+          Promise.resolve(
+            member ? { membershipId, role: "writer" } : undefined,
+          ),
+        send(handler: number, _args: Uint8Array, clientEventId: string) {
+          sent.push(handler);
+          member = !leaves;
+          return Promise.resolve(outcome(clientEventId));
+        },
+      },
+    };
+  }
+
+  it("removes a space from Home once the person is no longer a member", async () => {
+    const { home, target, sent } = leaving(true);
+    expect(await resumeRun(home, target, run.id)).toBe("complete");
+    expect(sent).toEqual([spaceVerbs.leave]);
+    expect(await home.spaces()).toEqual([]);
+    // A run that has finished sends nothing more.
+    expect(await resumeRun(home, target, run.id)).toBe("complete");
+    expect(sent).toHaveLength(1);
+  });
+
+  it("keeps a space in Home while the person is still a member", async () => {
+    const { home, target } = leaving(false);
+    await expect(resumeRun(home, target, run.id)).rejects.toThrow(
+      "Leave unconfirmed (committed)",
+    );
+    expect(await home.pending()).toEqual([run]);
+    expect(await home.spaces()).toHaveLength(1);
+  });
+
+  it("sends nothing to another instance than the one the person left", async () => {
+    const { home, target, sent } = leaving(true, "45".repeat(32));
+    await expect(resumeRun(home, target, run.id)).rejects.toThrow(
+      "Target instance unconfirmed",
+    );
+    expect(sent).toEqual([]);
+    expect(await home.spaces()).toHaveLength(1);
+  });
+});
 
 describe("joinRowSpace()", () => {
   const principal = "guest";
@@ -1629,6 +1729,164 @@ describe("Row shell browser", () => {
     expect(reloads).toBe(0);
     dialog.children[2].onclick!({ isTrusted: true });
     expect(reloads).toBe(1);
+  });
+
+  it("waits and says so when either session of a new person is unavailable (CONN-11)", async () => {
+    const body = new Control();
+    const restore = installGlobals({
+      document: { body, createElement: () => new Control() },
+    });
+    try {
+      const shown: string[] = [];
+      const waits: (number | undefined)[] = [];
+      const server: Deployment = {
+        base: new URL("https://server.invalid/"),
+        identity: new SigningKey().did,
+        channels: {
+          inUse: false,
+          open: () => Promise.reject(new Error("Unexpected socket")),
+          refresh(ms) {
+            shown.push(body.children.map((c) => c.textContent).join());
+            waits.push(ms);
+            return Promise.resolve();
+          },
+          close() {},
+        },
+      };
+      const root = new SigningKey();
+      const conn = {
+        socket: { close() {} },
+        welcome: { offers: [] },
+        driver: { resolve: () => Promise.resolve({ kind: "notFound" }) },
+      } as unknown as DeviceConnection;
+      const log: string[] = [];
+      const refusing = <T>(name: string, value: T) => {
+        let refused = false;
+        return () => {
+          log.push(name);
+          refused = !refused;
+          return refused
+            ? Promise.reject(new ServerUnavailable(1000))
+            : Promise.resolve(value);
+        };
+      };
+      const candidate = { principal: root.did } as unknown as DeviceIdentity;
+      const opened = await openEnrolledConnection(
+        server,
+        root,
+        candidate,
+        false,
+        {
+          connect: refusing("connect", conn),
+          establish: refusing("establish", undefined),
+        },
+      );
+      expect(opened).toBe(conn);
+      expect(log).toEqual([
+        "connect",
+        "connect",
+        "establish",
+        "establish",
+        "connect",
+        "connect",
+      ]);
+      expect(waits.every((ms) => ms! >= 1000 && ms! <= 1500)).toBe(true);
+      expect(shown).toEqual(
+        Array(3).fill("The server is busy. Trying again…"),
+      );
+      expect(body.children).toEqual([]);
+    } finally {
+      restore();
+    }
+  });
+
+  for (const end of ["opens", "refuses", "is no longer wanted"]) {
+    it(`takes the notice away when a wait ${end}, and keeps it on a page that is drawn again (CONN-11)`, async () => {
+      const body = new Control();
+      const restore = installGlobals({
+        document: { body, createElement: () => new Control() },
+      });
+      try {
+        const shown: string[] = [];
+        let attempts = 0;
+        const waiting = openWithNotice(
+          {
+            base: new URL("https://server.invalid/"),
+            identity: new SigningKey().did,
+            channels: {
+              inUse: false,
+              open: () => Promise.reject(new Error("Unexpected socket")),
+              refresh() {
+                shown.push(body.children.map((c) => c.textContent).join());
+                // The page is drawn again before the next attempt.
+                body.replaceChildren();
+                return Promise.resolve();
+              },
+              close() {},
+            },
+          },
+          () => {
+            if (++attempts < 3) return Promise.reject(new ServerUnavailable(1));
+            return end === "opens" ? Promise.resolve("opened") : Promise.reject(
+              end === "refuses"
+                ? new Error("authentication")
+                : new ServerUnavailable(1),
+            );
+          },
+          () => end !== "is no longer wanted" || attempts < 3,
+        );
+        if (end === "opens") expect(await waiting).toBe("opened");
+        else {
+          await expect(waiting).rejects.toThrow(
+            end === "refuses" ? "authentication" : "Server unavailable",
+          );
+        }
+        expect(attempts).toBe(3);
+        expect(shown).toEqual(
+          Array(2).fill("The server is busy. Trying again…"),
+        );
+        expect(body.children).toEqual([]);
+      } finally {
+        restore();
+      }
+    });
+  }
+
+  it("reads the server's address again only while the page has no session", async () => {
+    const body = new Control();
+    const restore = installGlobals({
+      document: { body, createElement: () => new Control() },
+    });
+    try {
+      for (const inUse of [true, false]) {
+        let refreshes = 0;
+        let attempts = 0;
+        const opened = await openWithNotice(
+          {
+            base: new URL("https://server.invalid/"),
+            identity: new SigningKey().did,
+            channels: {
+              inUse,
+              open: () => Promise.reject(new Error("Unexpected socket")),
+              refresh() {
+                refreshes++;
+                return Promise.resolve();
+              },
+              close() {},
+            },
+          },
+          () =>
+            attempts++
+              ? Promise.resolve("opened")
+              : Promise.reject(new ServerUnavailable(1)),
+        );
+        expect(opened).toBe("opened");
+        expect(attempts).toBe(2);
+        expect(refreshes).toBe(inUse ? 0 : 1);
+      }
+    } finally {
+      restore();
+    }
   });
 
   it("handles monolithic and distributed enrollment fallback in openEnrolledConnection", async () => {

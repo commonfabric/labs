@@ -17,8 +17,10 @@ import {
   type PatternAssets,
   type RecordStatement,
   type RowSession,
+  ServerUnavailable,
   spaceDigest,
   verifiedBuild,
+  whenAvailable,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
 import { parseAddressStrict } from "@commonfabric/client/address";
@@ -57,6 +59,7 @@ import {
   registrationStatus,
 } from "./panels.ts";
 import { deviceLogin, promptRoot } from "./sign-in.ts";
+import { openWithNotice } from "./busy.ts";
 import { proposeSpaceAct } from "./space-act.ts";
 import { installTheme } from "./theme.ts";
 import {
@@ -261,9 +264,6 @@ async function browserRuntime(
   let stopped = false;
   let ending = false;
   let restartDelay: number | undefined;
-  // An unavailable server is no end while the page tries again. Attempts can
-  // overlap when a new connection closes at once.
-  const recovering = new Set<symbol>();
   const backoff = new Backoff();
   const statementKey = "cf.row.delegation." + server.identity;
   const statements = binaryRecords();
@@ -288,13 +288,29 @@ async function browserRuntime(
     end,
     requestedPersona ? undefined : firstView,
   );
+  const wanted = () => !stopped && !ending;
+  /** Opens a session for a person who waits for it. */
+  const opened = <T>(open: () => Promise<T>) =>
+    openWithNotice(server, open, wanted);
+  /**
+   * Opens a session. The first one waits for an unavailable server. Later,
+   * `reconnect()` waits, with the page as it is.
+   */
+  const open = (
+    as: typeof rootDevice,
+    did: string,
+    address?: string,
+  ): Promise<DeviceConnection> => {
+    const connect = () => connectDevice(server, as, did, end, address);
+    return primary ? connect() : opened(connect);
+  };
   let initial = enrolled;
   const connectRoot = (did: string, address?: string) => {
     const linked = initial;
     initial = undefined;
     return linked?.socket.readyState === WebSocket.OPEN
       ? Promise.resolve(linked)
-      : connectDevice(server, rootDevice, did, end, address);
+      : open(rootDevice, did, address);
   };
   let device = rootDevice;
   if (requestedPersona && requestedPersona !== rootDevice.principal) {
@@ -381,10 +397,6 @@ async function browserRuntime(
   }
   async function end(message: EndSession) {
     if (ending || stopped) return;
-    if (recovering.size && message.reason === "unavailable") {
-      restartDelay = message.retryAfterMs;
-      throw new DeviceHandshakeInterrupted("Server unavailable");
-    }
     if (!session) {
       // Initial enrollment can require an update before a principal or
       // journal has been selected. No pending actions have been opened yet.
@@ -446,26 +458,21 @@ async function browserRuntime(
     // A restart can end every session on a connection. Retire the whole
     // group before the remaining close notices can start another recovery.
     const previous = primary;
-    const attempt = Symbol();
     while (!stopped && !ending) {
       retire();
-      const delay = Math.max(backoff.next(), restartDelay ?? 0);
+      const delay = backoff.next(restartDelay);
       restartDelay = undefined;
       await server.channels?.refresh(delay);
       if (stopped || ending) return;
-      recovering.add(attempt);
       try {
         if (!await moveViews()) await session.boot();
         return;
       } catch (error) {
         // After welcome the new primary has its own close listener.
-        if (
-          !(error instanceof DeviceHandshakeInterrupted) || primary !== previous
-        ) {
-          throw error;
-        }
-      } finally {
-        recovering.delete(attempt);
+        if (primary !== previous) throw error;
+        if (error instanceof ServerUnavailable) {
+          restartDelay = error.retryAfterMs;
+        } else if (!(error instanceof DeviceHandshakeInterrupted)) throw error;
       }
     }
   }
@@ -476,7 +483,7 @@ async function browserRuntime(
       const address = movable() ? undefined : firstView(device);
       return device === rootDevice
         ? connectRoot(did, address)
-        : connectDevice(server, device, did, end, address);
+        : open(device, did, address);
     },
     () => stopped || ending,
   );
@@ -569,7 +576,7 @@ async function browserRuntime(
   ) {
     const conn = target === device
       ? await connect(target.principal)
-      : await connectRoot(target.principal);
+      : await whenAvailable(() => connectRoot(target.principal), wanted);
     const owned = target !== device;
     try {
       const { driver } = conn;
@@ -752,7 +759,10 @@ async function browserRuntime(
               if (!(await recording).ready) return [];
               const conn = rootDevice === device
                 ? await connect(rootDevice.principal)
-                : await connectRoot(rootDevice.principal);
+                : await whenAvailable(
+                  () => connectRoot(rootDevice.principal),
+                  wanted,
+                );
               const owned = rootDevice !== device;
               try {
                 const rootHome = await directoryFor(
@@ -792,10 +802,11 @@ async function browserRuntime(
                 rootDevice,
                 promptRoot,
                 label,
+                opened,
               );
               const conn = rootDevice === device
                 ? await connect(rootDevice.principal)
-                : await connectRoot(rootDevice.principal);
+                : await opened(() => connectRoot(rootDevice.principal));
               const owned = rootDevice !== device;
               try {
                 const rootHome = await directoryFor(
