@@ -18,9 +18,9 @@ jobs:
       fail-fast: false
       matrix:
         version:
-          - { name: main, ref: 97bc3ffa96e41ca456a58ceb109a274cac733836 }
-          - { name: "11163", ref: 12e881b749c458db2897f04c7dfc6ae1ed84d393 }
-          - { name: "11166", ref: 65a1e87ce4af93552d4377c99f3c541e0d4bfc96 }
+          - { name: base, ref: 8be9825287d1256e44fe4e50a93eaed226e3dc99 }
+          - { name: merged, ref: 4c7423d8b57bc71dc927c157d643e839bc32e254 }
+          - { name: effects, ref: 474782e0f0048f9094643a5638d049e6db9ba2b5 }
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,10 +42,13 @@ jobs:
           CF_CHECK_LOADS: "1"
         run: |
           cargo fetch --locked
-          cargo test --locked -p commonfabric-core-server --lib --test compile --no-run
-          for n in $(seq 15); do
-            for t in rules_of_two_spaces_that_read_each_other_stop a_page_keeps_the_private_text_of_a_conditional_editor_from_other_readers; do
-              cargo test --locked -q -p commonfabric-core-server --lib -- $t > out 2>&1 && echo "COMPARE $t ok" || { echo "COMPARE $t FAILED"; grep -a "CF_CHECK_LOADS\|left:\|right:" out | cut -c1-300; }
-            done
+          cargo test --locked -p commonfabric-core-server --lib --no-run
+          t=rules_of_two_spaces_that_read_each_other_stop
+          for n in $(seq 40); do
+            cargo test --locked -q -p commonfabric-core-server --lib -- $t > out 2>&1 && echo "COMPARE $t ok" || { echo "COMPARE $t FAILED"; grep -a "CF_CHECK_LOADS\|left:" out | cut -c1-200; }
           done
-          cargo test --locked -p commonfabric-core-server --test compile
+          if [ "${{ matrix.version.name }}" = effects ]; then
+            cargo test --locked -p commonfabric-core-server --lib -- a_page_keeps_the_private_text_of_a_conditional --nocapture > out 2>&1 || true
+            grep -a "EFFECTS\|CF_CHECK_LOADS" out | cut -c1-900
+            for t in $(grep -l "a_called_verb_can_create_an_instance_that_calls_back" server/tests/*.rs server/tests/*/*.rs | head -3); do echo "FILE $t"; done
+          fi
