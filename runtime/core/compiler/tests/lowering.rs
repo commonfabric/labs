@@ -2,10 +2,10 @@
 
 use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
-    Attribute, Block, Cardinality, Constant, ConstantId, ExecutablePlan, Exit, ExportName,
-    ExportQuery, ExportQueryId, FunctionKind, Instruction, JsonShape, Literal, Operation, Operator,
-    Prediction, QueryArgument, QueryId, Scope, SubPlanUseId, TemplateNode, Text, TypeDef, TypeId,
-    ValueId, ValueShape, WorkCounts, decode_hashed_executable,
+    Attribute, Block, Cardinality, Constant, ConstantId, EventArgument, ExecutablePlan, Exit,
+    ExportName, ExportQuery, ExportQueryId, FunctionKind, Instruction, JsonShape, Literal,
+    Operation, Operator, Prediction, QueryArgument, QueryId, Scope, SubPlanUseId, TemplateNode,
+    Text, TypeDef, TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -3037,8 +3037,8 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<svg><line onClick={add
         ("class={\"a\"}", "A drawing has no attribute `class`"),
         ("className=\"a\"", "A drawing has no attribute `class`"),
         (
-            "transform=\"scale(2)\"",
-            "A drawing has no attribute `transform`",
+            "transform=\"scale(2)deg\"",
+            "`transform` on `line` does not accept this value",
         ),
         (
             "style={{color:\"red\"}}",
@@ -3056,8 +3056,8 @@ export const App=pattern((s:PatternState<State>)=>({[UI]:<svg><line onClick={add
         ),
         ("class={`a${s.n}`}", "A drawing has no attribute `class`"),
         (
-            "transform={`rotate(${s.n})`}",
-            "A drawing has no attribute `transform`",
+            "fillRule={`${s.n}`}",
+            "A drawing has no attribute `fill-rule`",
         ),
         (
             "stroke={s.n > 1 ? \"red\" : \"url(#a)\"}",
@@ -3090,14 +3090,16 @@ fn svg_follows_data() {
             r#"import {{pattern,UI,type Default,type PatternState}} from '@commonfabric/pattern-language';
         interface Line {{ path:string; color:string; width?:number }}
         type State={{n:number;open:boolean;color?:string;none:string|null;dot?:{{x:number;y:number}};lines:Default<Line[],[]>}};
-        export const App=pattern((s:PatternState<State>)=>({{[UI]:<div>{content}</div>}}));"#,
+        const Badge=pattern((_:PatternState<{{}}>)=>({{[UI]:<b>new</b>}}));
+        export default pattern((s:PatternState<State>)=>({{[UI]:<div>{content}</div>}}));"#,
         ))
     };
     let (_, plan) = accepted(&view(
         r#"<svg viewBox={`0 0 ${s.n} 10`} aria-label={`Map of ${s.n}`} aria-hidden={s.open}>
             <ellipse cx={s.n} cy={s.lines.length} rx="4" ry={s.open ? 2 : 3} fillOpacity={s.n}/>
             <polyline points={`0,0 ${s.n},1`} fill={s.open ? "none" : "red"} stroke={s.color}/>
-            <polygon points="0 0 1 1" stroke-opacity="0.5" opacity={s.n}/></svg>"#,
+            <polygon points="0 0 1 1" stroke-opacity="0.5" opacity={s.n}/>
+            <g transform={`translate(${s.n} 4) rotate(-45)`}/></svg>"#,
     ));
     let sinks = plan
         .templates
@@ -3105,7 +3107,7 @@ fn svg_follows_data() {
         .flat_map(|t| t.holes.values())
         .map(|hole| hole.sink.clone())
         .collect::<Vec<_>>();
-    assert_eq!(sinks, vec![SinkClass::Attribute; 11]);
+    assert_eq!(sinks, vec![SinkClass::Attribute; 12]);
     let (_, plan) = accepted(&view(
         r#"<svg><g>{s.lines.map((line) => <path d={line.path} stroke={line.color} strokeWidth={line.width}/>)}</g>
             {s.dot && <circle cx={s.dot.x} cy={s.dot.y} r="9"/>}
@@ -3133,6 +3135,11 @@ fn svg_follows_data() {
         ("<svg>{s.n}</svg>", "A drawing holds only the shapes"),
         ("<svg><p/></svg>", "A drawing holds only the shapes"),
         ("<svg><cf-card/></svg>", "A drawing holds only the shapes"),
+        ("<svg><Badge/></svg>", "A drawing holds only the shapes"),
+        (
+            "<svg>{s.open && <Badge/>}</svg>",
+            "A drawing holds only the shapes",
+        ),
         (
             "<svg>{s.open && <p/>}</svg>",
             "A drawing holds only the shapes",
@@ -3149,7 +3156,7 @@ fn svg_follows_data() {
             diagnostic.message.starts_with(message),
             "{content}: {diagnostic:?}"
         );
-        assert_eq!(diagnostic.line, 4, "{content}");
+        assert_eq!(diagnostic.line, 5, "{content}");
     }
     for (content, message) in [
         ("<svg><path d={s.n}/></svg>", "is not assignable"),
@@ -5986,7 +5993,7 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
     ));
     refused(
         &request(&source.replace(CHOOSE, "oncf-click={(e: {label: string}) => pick(s)(e)}")),
-        "PLAN-61",
+        "Type error",
     );
 }
 
@@ -6475,20 +6482,241 @@ fn fixed_precision_is_a_binary_library_call_even_when_omitted() {
     }
 }
 
+const EVENT_ARROW: &str = r#"
+import {handler,pattern,UI,type BlobRef,type Default,type PatternState,type Principal,type Text} from "@commonfabric/pattern-language";
+interface State {round:Default<number,47>;text:Default<string,"">;body:Text;file?:BlobRef;who?:Principal}
+const note=handler<{round:number;text:string},State>((e,s)=>{s.round=e.round;s.text=e.text;});
+const tick=handler<{round:number;on:boolean},State>((e,s)=>{s.round=e.round;s.text=e.on?"on":"off";});
+const at=handler<{round:number;x:number},State>((e,s)=>{s.round=e.round+e.x;});
+const attach=handler<{round:number;files:{file:BlobRef;name:string}[]},State>((e,s)=>{
+  s.round=e.round;s.file=e.files[0]?.file;});
+const pick=handler<{round:number;who:Principal},State>((e,s)=>{s.round=e.round;s.who=e.who;});
+export default pattern((s:PatternState<State>)=>{
+  const send=note(s);const ticks=tick(s);const place=at(s);const add=attach(s);const choose=pick(s);
+  return {[UI]:<div>VIEW</div>};
+});"#;
+
+/// The names of the values that the view's one event takes from the host, and the
+/// number of values that it takes from the row.
+fn event_arguments(plan: &ExecutablePlan) -> (Vec<String>, usize) {
+    let mut pending: Vec<_> = plan.templates.values().map(|t| &t.root).collect();
+    let mut names = vec![];
+    let mut computed = 0;
+    while let Some(node) = pending.pop() {
+        let (events, children) = match node {
+            TemplateNode::Element {
+                events, children, ..
+            }
+            | TemplateNode::Component {
+                events, children, ..
+            } => (Some(events), children),
+            TemplateNode::Fragment { children } => (None, children),
+            _ => continue,
+        };
+        pending.extend(children);
+        for argument in events
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, e)| e.arguments.values())
+        {
+            match argument {
+                EventArgument::Payload { name } => {
+                    names.push(String::from_utf16(&name.to_utf16()).unwrap());
+                }
+                EventArgument::Column { .. } => computed += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    (names, computed)
+}
+
 #[test]
-fn message_forwarding_requires_the_bound_event_detail() {
-    let src = r#"import {handler,pattern,UI,type PatternState} from '@commonfabric/pattern-language';
-        type S={text:string};
-        const append=handler<{message:string},S>((e,s)=>{s.text=e.message;});
-        export const App=pattern((s:PatternState<S>)=>{
-          const send=append(s);
-          const other={detail:{message:s.text}};
-          return {[UI]:<cf-message-input oncf-send={(event:{detail:{message:string}})=>send(event.detail)}/>};
-        });"#;
-    accepted(&request(src));
-    refused(
-        &request(&src.replace("send(event.detail)", "send(other.detail)")),
-        "PLAN-61",
+fn an_event_arrow_joins_what_the_event_sends_with_values_of_the_view() {
+    for (view, sent) in [
+        (
+            "<input onChange={(e)=>send({round:s.round,text:e.value})}/>",
+            "value",
+        ),
+        (
+            "<textarea onInput={(e)=>send({round:s.round,text:e.value})}/>",
+            "value",
+        ),
+        (
+            "<input type=\"checkbox\" onChange={(e)=>ticks({round:s.round,on:e.checked})}/>",
+            "checked",
+        ),
+        (
+            "<cf-input oncf-submit={(e)=>send({round:s.round,text:e.value})}/>",
+            "value",
+        ),
+        (
+            "<cf-input oncf-submit={(e)=>send({round:s.round,text:e.detail.value})}/>",
+            "value",
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>send({round:s.round,text:e.message})}/>",
+            "message",
+        ),
+        (
+            "<cf-message-input oncf-send={(e:{message:string})=>send({round:s.round,text:e.message})}/>",
+            "message",
+        ),
+        (
+            "<cf-message-input oncf-send={({message})=>send({round:s.round,text:message})}/>",
+            "message",
+        ),
+        (
+            "<cf-message-input oncf-send={s.round>0?(e)=>send({round:s.round,text:e.message}):undefined}/>",
+            "message",
+        ),
+        (
+            "<cf-file oncf-files={(e)=>add({round:s.round,files:e.files})}/>",
+            "files",
+        ),
+        (
+            "<cf-principal-input oncf-change={(e)=>choose({round:s.round,who:e.value})}/>",
+            "value",
+        ),
+        (
+            "<cf-person-input oncf-pick-principal={(e)=>choose({round:s.round,who:e.value})}/>",
+            "value",
+        ),
+        (
+            "<cf-code-editor $value={s.body} oncf-change={(e)=>place({round:s.round,x:e.from})}/>",
+            "from",
+        ),
+        (
+            "<cf-code-editor $value={s.body} oncf-selection-change={(e)=>place({round:s.round,x:e.detail.to})}/>",
+            "to",
+        ),
+        (
+            "<div onPointerMove={(e)=>place({round:s.round,x:e.x})}/>",
+            "x",
+        ),
+    ] {
+        let (_, plan) = accepted(&request(&EVENT_ARROW.replace("VIEW", view)));
+        assert_eq!(event_arguments(&plan), (vec![sent.to_owned()], 1), "{view}");
+    }
+}
+
+/// The form is for text that the person types. What the arrow takes from the
+/// event is that text, and other text has to be disclosed (LANG-122).
+#[test]
+fn a_reviewed_form_takes_the_typed_text_through_an_arrow() {
+    let source = r#"
+import {handler,pattern,UI,type Default,type PatternState,type TrustedActionWrite} from "@commonfabric/pattern-language";
+interface State {
+  title:Default<string,"Garden room">; saved:Default<string,"Text from the view">;
+  notes:TrustedActionWrite<{text:string}[],typeof add,"Send","Room">;
+}
+const add=handler<{message:string},State>(({message},s)=>{s.notes.push({text:message});});
+export default pattern((s:PatternState<State>)=>{
+  const send=add(s);
+  return {[UI]:<div><strong>{s.title}</strong>
+    <cf-message-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Send"
+      discloses={[s.title]} oncf-send={(e)=>send({message:e.message})}/></div>};
+});"#;
+    let (_, plan) = accepted(&request(source));
+    assert_eq!(event_arguments(&plan), (vec!["message".to_owned()], 0));
+    accepted(&request(
+        &source.replace("message:e.message", "message:s.title"),
+    ));
+    let undisclosed = source.replace("message:e.message", "message:s.saved");
+    let error = refused(&request(&undisclosed), "LANG-122");
+    assert!(error.message.contains("does not disclose"), "{error:?}");
+    let control = undisclosed
+        .lines()
+        .position(|line| line.contains("<cf-message-input"));
+    assert_eq!(error.line, control.unwrap() + 1, "{error:?}");
+}
+
+#[test]
+fn an_event_arrow_says_what_it_cannot_do() {
+    const UNCHANGED: &str = "passes a value of the event unchanged";
+    for (view, message) in [
+        (
+            "<cf-message-input oncf-send={(e)=>send({round:s.round,text:e.detail.message})}/>",
+            "can use `e.message`",
+        ),
+        (
+            "<cf-message-input oncf-send={(e:{detail:{message:string}})=>send({round:s.round,text:e.detail.message})}/>",
+            "can use `e.message`",
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>send({round:s.round,text:e.message.trim()})}/>",
+            UNCHANGED,
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>send({round:e.message.length,text:\"\"})}/>",
+            UNCHANGED,
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>send({round:s.round,text:`${e.message}!`})}/>",
+            UNCHANGED,
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>send({round:s.round,text:e.message===\"\"?\"none\":\"some\"})}/>",
+            UNCHANGED,
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>send(e)}/>",
+            "Name each field that the handler takes",
+        ),
+        (
+            "<cf-code-editor $value={s.body} oncf-selection-change={(e)=>place({round:s.round,x:e.detail})}/>",
+            "Name each field that the handler takes",
+        ),
+        (
+            "<cf-message-input oncf-send={(e)=>{send({round:s.round,text:e.message});}}/>",
+            "write one handler call",
+        ),
+        (
+            "<cf-message-input oncf-send={({message=\"\"})=>send({round:s.round,text:message})}/>",
+            "without a default",
+        ),
+        (
+            "<cf-message-input oncf-send={(e,other)=>send({round:s.round,text:e.message})}/>",
+            "take only the event",
+        ),
+        (
+            "<cf-message-input oncf-send={(e={message:\"\"})=>send({round:s.round,text:e.message})}/>",
+            "name the event without a default",
+        ),
+        (
+            "<cf-message-input oncf-send={({[\"message\"]:text})=>send({round:s.round,text})}/>",
+            "name the field of the event",
+        ),
+        (
+            "<cf-message-input oncf-send={([text])=>send({round:s.round,text})}/>",
+            "or its fields without a default",
+        ),
+        (
+            "<button onClick={(e)=>send({round:s.round,text:\"\"})}>Send</button>",
+            "`oncf-send` of a `<cf-message-input>`",
+        ),
+        (
+            "<cf-input oncf-focus={(e)=>send({round:s.round,text:\"\"})}/>",
+            "On `<cf-input>`",
+        ),
+    ] {
+        refused_with(&request(&EVENT_ARROW.replace("VIEW", view)), message, view);
+    }
+    // The file is in every event, so the handler's field is not optional.
+    let source = EVENT_ARROW
+        .replace(
+            "files:{file:BlobRef;name:string}[]",
+            "files?:{file:BlobRef;name:string}[]",
+        )
+        .replace("e.files[0]?.file", "undefined")
+        .replace(
+            "VIEW",
+            "<cf-file oncf-files={(e)=>add({round:s.round,files:e.files})}/>",
+        );
+    refused_with(
+        &request(&source),
+        "write it without `?`",
+        "an optional file",
     );
 }
 
@@ -11640,6 +11868,11 @@ export const App = pattern((s: PatternState<{{wide: Default<string, "1px">; tint
             "z-index:var(--cf-theme-spacing-unit)",
         ),
         (
+            r#"style="transform: rotateX(45deg)""#,
+            r#""transform"#,
+            "transform: rotateX(45deg)",
+        ),
+        (
             r##"style={{width: s.wide, color: s.wide === "1px" ? "red" : "var(--cf-theme-color-text, #333)"}}"##,
             r#""var"#,
             "color:var(--cf-theme-color-text, #333)",
@@ -11659,6 +11892,7 @@ export const App = pattern((s: PatternState<{{wide: Default<string, "1px">; tint
     for attribute in [
         r#"style={"color: var(--cf-theme-color-text)"}"#,
         "style={`color: red; width: ${s.wide}; height: calc(${s.wide} + 1px); top: 0`}",
+        "style={`transform: rotate(${s.wide}) scale(2); transition: transform 0.6s`}",
         r#"style={{width: s.wide, color: s.wide === "1px" ? "red" : "var(--cf-theme-color-text)"}}"#,
     ] {
         accepted(&request(&app(attribute)));
