@@ -706,8 +706,7 @@ fn t_follow_15_pairs_only_the_signed_sinks_and_verbs() {
     other.types.push(TypeDef::Bool);
     let other = verify_plan(&other).unwrap();
     let replacement = |released| {
-        let running = (&other, released);
-        origin.replacement(f, NOW, Apply::Auto, running, &target, &next)
+        origin.replacement(f, NOW, Apply::Auto, (&other, released), &target, &next)
     };
     assert!(replacement(other.hash()).is_none());
     assert_eq!(replacement(old.hash()).unwrap().evidence(), map.evidence());

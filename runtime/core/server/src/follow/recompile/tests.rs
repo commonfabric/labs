@@ -83,7 +83,7 @@ async fn publish(host: &mut Host, space: SpaceId, lineage: Hash, number: u8) {
         base: u64::from(number) - 1,
         offer_source: true,
     };
-    let event = [30 + number; 32];
+    let event = content_hash(&[&lineage[..], &[number]].concat());
     let published = host
         .client
         .publish(&address, lineage, options, event, |_| {});
