@@ -710,7 +710,20 @@ fn mount(
         // What a part looks up is another instance's to choose, so the
         // same holds for any error of such a part.
         Err(_) if dynamic || looks_up => return Some(()),
-        Err(_) => return None,
+        Err(refusal) => {
+            eprintln!(
+                "MEASURED window of a part refused: {refusal:?}; inputs {:?}; relations of the part {:?}; rows in its world {:?}; page reads {:?}",
+                world.inputs.keys().collect::<Vec<_>>(),
+                verified.relations.keys().collect::<Vec<_>>(),
+                world
+                    .rows
+                    .iter()
+                    .map(|(k, _)| k.0)
+                    .collect::<std::collections::BTreeSet<_>>(),
+                host.views.keys().collect::<Vec<_>>(),
+            );
+            return None;
+        }
     };
     if let Some(((_, next), input)) = cache {
         next.remember(key, hash, view, input, &image);
