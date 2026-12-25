@@ -14,7 +14,7 @@ mod request_queue;
 
 use std::{fs, net::SocketAddr, sync::Arc};
 
-use commonfabric_core_address::{Address, Authority, Entity};
+use commonfabric_core_address::{Address, Authority, Entity, parse_lenient};
 use commonfabric_core_client::{self as client, Client, Credentials, Journal, Read};
 use commonfabric_core_identity::{Delegation, Kind, Scope};
 use commonfabric_core_kernel::Atom;
@@ -349,23 +349,16 @@ async fn a_personal_value_keeps_its_floor_in_what_is_written_after_it() {
 async fn a_described_instance_of_a_private_space_is_called_and_managed() {
     let office = Office::start().await;
     let mut agent = office.open(person(1)).await.unwrap();
-    let input = json!({"lineage":office.lineage,"bindings":{},"root":false});
-    let made = agent.call("fabric_instantiate", input, &[]).await;
-    assert_eq!(made.disposition, Disposition::Ok, "{made:?}");
+    let another = json!({"lineage":office.lineage,"bindings":{},"root":false});
     let mut owner = office.person(1).await;
-    let listed = office.at(Entity::SpaceInstance, "instances");
-    let listed = owner.read(&listed, Read::default()).await.unwrap();
-    let root = owner.resolve(&office.view("")).await.unwrap();
-    // The listing also names the space's own instance, as its address.
-    let copy = listed["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row.as_str().unwrap())
-        .find(|row| *row != root["address"])
-        .unwrap_or_else(|| panic!("the space lists one instance: {listed}"));
-    let copy = copy.rsplit_once(':').unwrap().1;
-    let copy = office.at(Entity::Row(client::fixed(copy).unwrap()), "");
+    let made = office.at(Entity::SpaceInstance, "instantiate");
+    let made = owner
+        .call(&made, another.clone(), [4; 32], &mut |_| Ok(false))
+        .await
+        .unwrap();
+    assert_eq!(made["status"], "committed", "{made}");
+    let copy = client::fixed(made["result"].as_str().unwrap()).unwrap();
+    let copy = office.at(Entity::Row(copy), "");
 
     let on = [("/instance", &copy)];
     let named = json!({"instance":copy.to_string()});
@@ -390,7 +383,17 @@ async fn a_described_instance_of_a_private_space_is_called_and_managed() {
     let note = other.read(&note, Read::default()).await.unwrap();
     assert!(note.to_string().contains("in the copy"), "{note}");
 
-    let removed = agent.call("fabric_remove", named, &on).await;
+    // The agent makes an instance within its own ceiling, and removes it.
+    let made = agent.call("fabric_instantiate", another, &[]).await;
+    assert_eq!(made.disposition, Disposition::Ok, "{made:?}");
+    let [own] = made.referents.as_slice() else {
+        panic!("{made:?}")
+    };
+    let own = parse_lenient(&own.identity, None).unwrap();
+    let named = json!({"instance":own.to_string()});
+    let removed = agent
+        .call("fabric_remove", named, &[("/instance", &own)])
+        .await;
     assert_eq!(removed.disposition, Disposition::Ok, "{removed:?}");
     drop((owner, other));
     office.stop().await;
