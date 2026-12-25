@@ -213,7 +213,8 @@ impl SourcePlan for commonfabric_core_verify::InstalledPlan {
     }
 }
 
-/// The queries of one instance. One that it does not have gives the reason.
+/// Where the queries of one instance are answered, or why this reader gets no answer,
+/// as in [`World::member_unavailable`].
 pub type QuerySources = PlanTable<Member, Result<Rc<QuerySource>, Datum>>;
 
 /// The provider's rows, identities and policy snapshot have the lifetime
