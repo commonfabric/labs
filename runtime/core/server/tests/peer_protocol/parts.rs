@@ -6,6 +6,7 @@ use super::{
     *,
 };
 use commonfabric_core_abi::resolve::mount_delivery;
+use commonfabric_core_client::parse_lenient;
 use commonfabric_core_exec::client::views::{Opening, PartAddress};
 use commonfabric_core_ir::plan::{TemplateNode, ViewId};
 use commonfabric_core_protocol::session::PARTS;
@@ -320,7 +321,7 @@ async fn an_instance_that_a_viewer_cannot_read_keeps_its_address() {
     let mut owner = pair.consumer.client(OWNER).await;
     for (source, n) in [(DRAWING, 40), (&editing(DRAWING), 60)] {
         pair.replace_home(&mut owner, n, source).await;
-        grant(&mut owner, &pair.home, READER, n + 3).await;
+        grant(&mut owner, &pair.home, READER, Role::Reader, n + 3).await;
         let far = pair.consumer.install(&mut owner, n + 4, DRAWN).await;
         show(&mut owner, &pair.home.instance, &far.instance, n + 7).await;
         assert_eq!(
@@ -377,11 +378,11 @@ async fn private_choice(source: &str) {
     let expected = marked([(Private, quiet), (Private, far), (Private, near)]);
     assert_eq!(pair.parts(OWNER).await, expected, "{source}");
 
-    grant(&mut owner, &room, READER, 60).await;
+    grant(&mut owner, &room, READER, Role::Reader, 60).await;
     let expected = marked([(Private, quiet), (Asks, far), (Private, near)]);
     assert_eq!(pair.parts(OWNER).await, expected, "{source}");
 
-    grant(&mut owner, &pair.home, READER, 61).await;
+    grant(&mut owner, &pair.home, READER, Role::Reader, 61).await;
     let expected = marked([(Private, quiet), (Asks, far), (Asks, near)]);
     assert_eq!(pair.parts(OWNER).await, expected, "{source}");
     // A reader of the board does not see the private list.
@@ -400,7 +401,7 @@ async fn an_unreadable_reference_leaves_its_place_empty() {
     let mut owner = pair.consumer.client(OWNER).await;
     for (source, n) in [(HIDDEN, 40), (&editing(HIDDEN), 60)] {
         pair.replace_home(&mut owner, n, source).await;
-        grant(&mut owner, &pair.home, READER, n + 3).await;
+        grant(&mut owner, &pair.home, READER, Role::Reader, n + 3).await;
         let near = pair.neighbor(&mut owner, n + 4, DRAWN).await;
         show(&mut owner, &pair.home.instance, &near, n + 6).await;
         let expected = marked([(Opening::Private, &near)]);
@@ -445,7 +446,7 @@ async fn a_private_choice_reaches_the_rooms_inside_a_part() {
     let mut owner = pair.consumer.client(OWNER).await;
     for (source, n) in [(DRAWING, 40), (&editing(DRAWING), 70)] {
         pair.replace_home(&mut owner, n, source).await;
-        grant(&mut owner, &pair.home, READER, n + 3).await;
+        grant(&mut owner, &pair.home, READER, Role::Reader, n + 3).await;
         let quiet = pair.neighbor(&mut owner, n + 4, DRAWN).await;
         let room = pair.neighbor(&mut owner, n + 6, ROOM).await;
         for (shown, n) in [&quiet, &room].into_iter().zip(n + 8..) {
@@ -603,7 +604,7 @@ async fn a_private_choice_opens_a_made_instance_that_shows_nobody() {
         let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
         let mut owner = pair.consumer.client(OWNER).await;
         pair.replace_home(&mut owner, 40, source).await;
-        grant(&mut owner, &pair.home, READER, 43).await;
+        grant(&mut owner, &pair.home, READER, Role::Reader, 43).await;
         let make = format!("{}/make", pair.home.instance);
         call(&mut owner, &make, json!({}), 44).await;
         let parts = parts(&pair.first(OWNER).await);
