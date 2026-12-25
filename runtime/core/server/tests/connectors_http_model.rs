@@ -605,7 +605,11 @@ async fn a_header_repeats_the_model_and_an_open_schema_is_not_strict() {
     let others = json!({
         "properties": { "a": { "type": "string" } }, "required": ["a"], "type": "object",
     });
-    for schema in [optional, others] {
+    let misnamed = json!({
+        "additionalProperties": false, "properties": { "a": { "type": "string" } },
+        "required": ["b"], "type": "object",
+    });
+    for schema in [optional, others, misnamed] {
         let payload = json!({ "prompt": "test", "schema": schema }).to_string();
         let mut effect = Effect::commit(payload.into_bytes());
         effect.dispatch(&mut connector);
@@ -909,6 +913,7 @@ async fn model_rejects_invalid_json_malformed_events_and_reflected_tokens_withou
         "data: {}\n\n",
         json!({ "choices": [], "error": "Bearer host-only-token" })
     );
+    let named = format!("event: error\n{}data: [DONE]\n\n", part("some"));
     for (mime, body) in [
         ("application/json", "broken"),
         ("application/json", "[1,2]"),
@@ -923,6 +928,7 @@ async fn model_rejects_invalid_json_malformed_events_and_reflected_tokens_withou
         ("text/event-stream", "data: [DONE]\n\n"),
         ("text/event-stream", &error),
         ("text/event-stream", &split),
+        ("text/event-stream", &named),
         ("application/x-ndjson", r#"{"choices":[]}"#),
     ] {
         let mut effect = Effect::commit(generate());

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use axum::http::{HeaderName, Request, StatusCode, header::CONTENT_TYPE};
+use axum::http::{HeaderName, HeaderValue, Request, StatusCode, header::CONTENT_TYPE};
 use commonfabric_core_exec::outbox::{Failure, SinkId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -88,9 +88,12 @@ struct Completion<'a> {
 /// Whether a provider can hold the answer to the schema. Providers refuse that
 /// for an object with an optional property, or with others than it names.
 fn requires_every_property(schema: &Value) -> bool {
-    let required = schema["required"].as_array().map_or(0, Vec::len);
+    let required = schema["required"].as_array();
+    let required = |name: &String| required.is_some_and(|names| names.iter().any(|n| n == name));
     let here = match schema["properties"].as_object() {
-        Some(properties) => properties.len() == required && schema["additionalProperties"] == false,
+        Some(properties) => {
+            properties.keys().all(required) && schema["additionalProperties"] == false
+        }
         None => true,
     };
     here && match schema {
@@ -128,6 +131,10 @@ impl ModelConnector {
             || models.iter().any(|name| name.trim().is_empty())
             || config.headers.contains_key(CONTENT_TYPE)
             || header.as_ref().is_some_and(taken)
+            || header.is_some()
+                && models
+                    .iter()
+                    .any(|name| HeaderValue::from_str(name).is_err())
         {
             return Err(Failure::Destination);
         }
@@ -380,9 +387,10 @@ impl Stream {
                 self.data.push('\n');
             }
             self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
-        } else if ![":", "id:", "event:", "retry:"]
-            .iter()
-            .any(|field| line.starts_with(field))
+        } else if line.strip_prefix("event:").map(str::trim) == Some("error")
+            || ![":", "id:", "event:", "retry:"]
+                .iter()
+                .any(|field| line.starts_with(field))
         {
             return Err(ExchangeFailure::DecodeError);
         }

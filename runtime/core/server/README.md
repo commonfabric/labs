@@ -187,9 +187,11 @@ because an older catalog can lack later revocations.
 A directory without a catalog requires a one-time scan to import registrations
 and recover writers. The server logs this. Subsequent starts reconcile only
 marked writers, interrupted creations and deletions, and pending effects. A
-pending effect whose service has no entry any more ends with an error. The
-catalog also holds creator counts, revocations, one-shot wake deadlines and
-follow subscriptions. Deleting the catalog loses schedules and subscriptions.
+pending effect whose service has no entry any more waits until its time is over
+(`request_ms`, one hour by default) and then ends with an error. If the entry
+comes back before that, the server sends it. The catalog also holds creator
+counts, revocations, one-shot wake deadlines and follow subscriptions. Deleting
+the catalog loses schedules and subscriptions.
 
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates

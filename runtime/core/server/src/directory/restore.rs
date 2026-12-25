@@ -50,7 +50,7 @@ struct ListedAttempt {
 impl Restore {
     /// Whether the entries must hold an attempt to send a request.
     pub fn attempted(&self) -> bool {
-        self.rows.contains_key(ATTEMPT)
+        self.rows.get(ATTEMPT).is_some_and(|&count| count > 0)
     }
 
     /// Requires the entries to hold as many rows as the lists named.
@@ -1487,7 +1487,9 @@ fn capture_attempt(
             added.push(ATTEMPT);
         }
         // After a restore the journal can know the end that the space lacks.
-        Some(saved) if saved == *attempt || !ended && saved.reservation == attempt.reservation => {
+        Some(saved)
+            if saved.agrees(attempt) || !ended && saved.reservation == attempt.reservation =>
+        {
             tx.commit()?;
             return Ok(added);
         }

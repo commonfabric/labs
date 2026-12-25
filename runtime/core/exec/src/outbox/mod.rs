@@ -350,6 +350,10 @@ impl OutboxCheck<'_> {
             _ => Failure::Destination,
         };
         let sink = senders.sink(&request.sink_id).ok_or(gone)?;
+        // The service may have done what an earlier attempt asked for.
+        if request.state == State::Pending && request.attempt > 0 && !sink.idempotent {
+            return Err(Failure::Destination);
+        }
         let value = senders.labels.label(request.request_label).cloned();
         let value = value.ok_or(Failure::Denied)?;
         // The person can lose access while the request waits, and a limit in time

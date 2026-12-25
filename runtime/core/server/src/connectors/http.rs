@@ -207,13 +207,9 @@ impl HttpConnector {
         if !safe_target(&head.path) {
             return Err("the path must begin with one slash, without spaces and \"#\"".into());
         }
-        if let Some(name) = head
-            .response_headers
-            .difference(&self.response_headers)
-            .next()
-        {
-            let name: String = name.chars().take(100).collect();
-            return Err(format!("its \"response_headers\" do not list {name:?}"));
+        if !head.response_headers.is_subset(&self.response_headers) {
+            // The name can be a text of the space, so the log does not get it.
+            return Err("its \"response_headers\" do not list one that the request names".into());
         }
         let mut request = Request::builder().method(method).uri(head.path);
         for (name, value) in head.headers {
@@ -437,6 +433,50 @@ impl Endpoint {
         }
     }
 
+    /// How many bytes at the end of `pending` may be the start of a credential,
+    /// also with the escapes of JSON. An escape writes one byte of it with six, or
+    /// with more where a string is JSON again, because that doubles the
+    /// backslashes. From a run of `DEEPEST` backslashes on, no part of the answer
+    /// is shown before its end, when the whole of it is checked.
+    fn withheld(&self, pending: &[u8]) -> usize {
+        const DEEPEST: usize = 32;
+        const LONGEST_ESCAPE: usize = DEEPEST + "u0000".len();
+        let Some(longest) = self.secrets.iter().map(Vec::len).max() else {
+            return 0;
+        };
+        let mut runs = pending.windows(DEEPEST);
+        let end = runs.position(|run| run.iter().all(|byte| *byte == b'\\'));
+        let end = end.unwrap_or(pending.len());
+        let first = end.saturating_sub(longest * LONGEST_ESCAPE);
+        // Any other byte stands for itself, and no credential begins with it.
+        let can_start = |byte: &u8| {
+            *byte == b'\\'
+                || self
+                    .secrets
+                    .iter()
+                    .any(|secret| secret.first() == Some(byte))
+        };
+        let start = (first..end)
+            .filter(|&at| can_start(&pending[at]))
+            .find(|&at| self.starts_credential(&pending[at..end]));
+        pending.len() - start.unwrap_or(end)
+    }
+
+    /// Whether the credential of this endpoint can continue where `part` ends.
+    fn starts_credential(&self, part: &[u8]) -> bool {
+        let mut text = Cow::Borrowed(part);
+        loop {
+            let whole = whole_escapes(&text);
+            if self.secrets.iter().any(|secret| secret.starts_with(whole)) {
+                return true;
+            }
+            if !whole.contains(&b'\\') {
+                return false;
+            }
+            text = Cow::Owned(without_escapes(whole));
+        }
+    }
+
     /// One deadline includes DNS, writes, response decoding, and backpressure.
     pub fn send<Fut>(
         self: &Arc<Self>,
@@ -570,6 +610,21 @@ impl Endpoint {
             held: 0,
         })
     }
+}
+
+/// The bytes without an escape of a JSON string that is cut off at their end.
+fn whole_escapes(text: &[u8]) -> &[u8] {
+    let mut at = 0;
+    while let Some(next) = text[at..].iter().position(|b| *b == b'\\') {
+        let start = at + next;
+        let rest = &text[start + 1..];
+        let cut = |digits: &[u8]| digits.len() < 4 && digits.iter().all(u8::is_ascii_hexdigit);
+        if rest.is_empty() || rest.strip_prefix(b"u").is_some_and(cut) {
+            return &text[..start];
+        }
+        at = start + 2;
+    }
+    text
 }
 
 /// The bytes with each escape of a JSON string replaced by what it stands for.
@@ -758,18 +813,7 @@ impl Response {
         if !self.endpoint.valid(pending) {
             return Err(ExchangeFailure::DecodeError);
         }
-        self.held = self
-            .endpoint
-            .secrets
-            .iter()
-            .map(|secret| {
-                (1..=pending.len().min(secret.len() - 1))
-                    .rev()
-                    .find(|&n| pending.ends_with(&secret[..n]))
-                    .unwrap_or(0)
-            })
-            .max()
-            .unwrap_or(0);
+        self.held = self.endpoint.withheld(pending);
         let visible = &pending[..pending.len() - self.held];
         if !visible.is_empty() {
             self.tx
@@ -813,7 +857,11 @@ mod tests {
     }
 
     fn endpoint(url: &str) -> Arc<Endpoint> {
-        Endpoint::new(HttpConfig {
+        Endpoint::new(config(url)).unwrap()
+    }
+
+    fn config(url: &str) -> HttpConfig {
+        HttpConfig {
             name: "test".into(),
             sink_id: [0; 32],
             url: url.parse().unwrap(),
@@ -821,8 +869,41 @@ mod tests {
             idempotency_header: HeaderName::from_static("x-request-key"),
             timeout: Duration::from_secs(30),
             max_response_bytes: 4096,
-        })
-        .unwrap()
+        }
+    }
+
+    /// An answer reaches a page in parts, before all of it is checked. No part
+    /// may show the start of the credential, in any spelling.
+    #[test]
+    fn a_part_of_an_answer_does_not_show_the_start_of_a_credential() {
+        let mut config = config("http://example.org/");
+        let credential = HeaderValue::from_static("Bearer token-1");
+        config.headers.insert("authorization", credential);
+        let endpoint = Endpoint::new(config).unwrap();
+        // A string of JSON in others, with every character as an escape.
+        let spelled = |backslashes: usize| {
+            let characters = "token".bytes();
+            let escapes = characters.map(|c| format!("{}u{c:04x}", r"\".repeat(backslashes)));
+            format!("a {}", escapes.collect::<String>())
+        };
+        let (deep, deeper) = (spelled(16), spelled(64));
+        for (pending, shown) in [
+            ("a tok", "a "),
+            ("a token-2", "a token-2"),
+            (r"a \u0074ok", "a "),
+            (r"a t\u006fke", "a "),
+            (r"a \\u0074ok", "a "),
+            // The next part can end an escape in the credential.
+            (r"a tok\u00", "a "),
+            (r"a \", "a "),
+            (r"a\nb", r"a\nb"),
+            (r"a \u0062ok", r"a \u0062ok"),
+            (&deep, "a "),
+            (&deeper, "a "),
+        ] {
+            let withheld = endpoint.withheld(pending.as_bytes());
+            assert_eq!(&pending[..pending.len() - withheld], shown, "{pending}");
+        }
     }
 
     #[test]

@@ -122,10 +122,11 @@ impl DirectoryInputs {
             .filter(|(_, b)| matches!(b.source, Source::Reference(_)))
     }
 
-    pub fn reference_labels(&self) -> impl Iterator<Item = &FactoredLabel> {
-        self.references
-            .iter()
-            .flat_map(|refs| refs.values().map(|r| &r.label))
+    /// The labels of the linked values for one reader.
+    pub fn reference_labels(&self, reader: PrincipalId) -> Vec<Option<FactoredLabel>> {
+        let reader = subject(reader);
+        let references = self.references.iter().flat_map(|refs| refs.values());
+        references.map(|r| r.label(&reader)).collect()
     }
 
     pub fn available(&self) -> bool {
@@ -145,15 +146,26 @@ impl DirectoryInputs {
             .then_some(&self.roles)
     }
 
-    pub fn readable(&self, principal: PrincipalId, labels: &LabelStore, time: u64) -> bool {
+    /// Whether a session may read the inputs. `person` is the one it reads for
+    /// (IDENT-24), whose access also counts for a linked value.
+    pub fn readable(
+        &self,
+        principal: PrincipalId,
+        person: Option<PrincipalId>,
+        labels: &LabelStore,
+        time: u64,
+    ) -> bool {
         let clearance = crate::describe::clearance_at(principal, labels, time);
+        let granted = person.map(|p| crate::describe::clearance_at(p, labels, time));
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
         };
+        let reader = subject(principal);
         bindings.iter().all(|(id, b)| match &b.source {
-            Source::Reference(_) => references
-                .get(id)
-                .is_some_and(|r| r.readable(&clearance, time)),
+            Source::Reference(_) => references.get(id).is_some_and(|r| {
+                let mut access = std::iter::once(&clearance).chain(&granted);
+                access.any(|c| r.readable(&reader, c, time))
+            }),
             _ => inputs::readable(b, labels, &clearance).is_some(),
         })
     }
@@ -248,6 +260,7 @@ impl DirectoryInputs {
     pub fn apply_references(
         &self,
         plan: &ExecutablePlan,
+        reader: PrincipalId,
         world: &mut commonfabric_core_exec::World,
         labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> HostResult<()> {
@@ -255,7 +268,7 @@ impl DirectoryInputs {
             .references
             .as_ref()
             .ok_or("Instance input unavailable")?;
-        inputs::apply_references(plan, references, world, labels)
+        inputs::apply_references(plan, references, &subject(reader), world, labels)
             .ok_or("Invalid reference input")?;
         Ok(())
     }
@@ -263,6 +276,8 @@ impl DirectoryInputs {
 
 pub(super) struct State {
     pub lineage: LineageId,
+    /// Who made the instance, if the space lists it.
+    pub creator: Option<PrincipalId>,
     pub selection: Arc<Selection>,
     pub members: BTreeMap<u32, MemberInput>,
     pub owner: [u8; 32],
@@ -563,6 +578,7 @@ impl BrowserBindings {
                 root.map(|root| s.bindings(root.id)).transpose()
             })?;
             state.bound = seed::bound_columns(&state.inputs, &bindings.unwrap_or_default());
+            state.creator = space.instance_creator(owner);
         }
         self.reference_consumers.clear();
         self.programs.clear();
@@ -655,6 +671,7 @@ impl BrowserBindings {
                 owner,
                 State {
                     lineage,
+                    creator: Some(view.created_by),
                     owner,
                     inputs,
                     selection: Arc::new(Selection {
@@ -1020,6 +1037,7 @@ impl BrowserBindings {
                     owner,
                     State {
                         lineage,
+                        creator: None,
                         members: current.members.clone(),
                         selection: Arc::new(Selection {
                             directory: None,

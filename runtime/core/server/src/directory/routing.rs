@@ -860,6 +860,9 @@ impl super::application::Subscription {
 
 impl Demand {
     fn suppress_unchanged(&mut self, live: &Live, peer: &Peer, sub: u32) -> bool {
+        if self.application.is_none() {
+            return self.unchanged;
+        }
         let Some(read) = self.application.as_mut().filter(|read| read.unchanged) else {
             return false;
         };
@@ -4422,9 +4425,10 @@ impl Shared {
                 }
                 let mut message = message.clone();
                 if let ClientMessage::Event(event) = &mut message
-                    && let Some(hash) = upgraded
+                    && let Some((hash, arguments)) = upgraded
                 {
                     event.plan = Some(hash.0);
+                    event.arguments = arguments;
                 }
                 if let ClientMessage::Subscribe(m) = &mut message
                     && (options.generation.is_some_and(|g| g != live.generation)
@@ -4528,10 +4532,11 @@ impl Shared {
             }
         }
         let mut stated = None;
-        if let Some(hash) = upgraded
+        if let Some((hash, arguments)) = upgraded
             && let Request::View(ClientMessage::Event(event), _) = &mut request
         {
-            stated = event.plan.replace(hash.0);
+            let arguments = std::mem::replace(&mut event.arguments, arguments);
+            stated = Some((event.plan.replace(hash.0), arguments));
         }
         // Row clients and browser mounts resolve the same viewer-dependent
         // classes, including on the first one-shot read by a new member.
@@ -4953,6 +4958,44 @@ impl Shared {
                     }
                 }
                 return Ok(());
+            }
+            Request::View(ClientMessage::Event(m), _)
+                if m.instance == live.instance && super::requests::is_verb(m.handler) =>
+            {
+                let mut result = if branch.is_some() {
+                    crate::queue::rejected(crate::protocol::ReasonClass::Invalid)
+                } else {
+                    match super::requests::settle(live, peer, m) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            slot.fence(&*error);
+                            return Err(error);
+                        }
+                    }
+                };
+                let committed = matches!(
+                    &result,
+                    crate::protocol::Outcome::Receipt(receipt)
+                        if matches!(receipt.disposition, crate::protocol::Disposition::Committed { .. })
+                );
+                if committed && let Err(refusal) = self.finish_administrative(slot, peer, permit)? {
+                    return peer.refuse_permit(&request, refusal);
+                }
+                let live = slot.live.as_mut().expect("live directory entry");
+                // The sender may not be allowed to know that it committed.
+                if let crate::protocol::Outcome::Receipt(receipt) = &mut result {
+                    live.space_observation(peer, m.handler, receipt)?;
+                }
+                return live.publish(
+                    peer,
+                    Some(EventOutcome {
+                        client_event_id: m.client_event_id.clone(),
+                        kind: result,
+                    }),
+                    committed,
+                    branch,
+                    Publication::Requests,
+                );
             }
             Request::View(ClientMessage::Event(m), _) if m.instance == live.instance => {
                 if (21..=27).contains(&m.handler) {
@@ -5388,10 +5431,11 @@ impl Shared {
                     *write = false;
                     *permit = None;
                     // The event will run from the start, as it was sent.
-                    if stated.is_some()
+                    if let Some((plan, arguments)) = stated
                         && let Request::View(ClientMessage::Event(event), _) = &mut request
                     {
-                        event.plan = stated;
+                        event.plan = plan;
+                        event.arguments = arguments;
                     }
                     *aside.lock().unwrap() = Some(SetAside {
                         request,
@@ -5467,6 +5511,8 @@ impl Shared {
 
 pub(super) enum Publication {
     Releases,
+    /// A person or their harness changed something about a request.
+    Requests,
     Home(BTreeSet<SpaceId>),
     Merge,
     /// The time in seconds. No row, right or plan changed.
@@ -5822,6 +5868,7 @@ impl Live {
                         (None, Publication::Releases) if !matches!(demand.view, 15 | 16) => {
                             return true;
                         }
+                        (None, Publication::Requests) if demand.view != 18 => return true,
                         (None, Publication::Private)
                             if demand.view < 6
                                 || peer.access(self) != Some(Role::Owner)
@@ -5863,7 +5910,10 @@ impl Live {
                     };
                     if let Some(delta) = released {
                         // Do not announce writes that changed no visible row.
-                        if outcome.is_none() && demand.suppress_unchanged(self, &peer, sub) {
+                        // Of a request, not even the sender may know them.
+                        if (outcome.is_none() || demand.view == 18)
+                            && demand.suppress_unchanged(self, &peer, sub)
+                        {
                             return true;
                         }
                         let deltas = if demand.application.as_ref().is_some_and(|r| r.is_browser())
@@ -15687,6 +15737,113 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             Value::Record([(0, Value::text(&"budget".into())), (1, Value::Bool(false))].into());
         let refused = rows.iter().filter(|row| row.fields[&11] == refused);
         assert_eq!(refused.count(), 3);
+        Ok(())
+    }
+
+    /// Each answer from outside starts the count of events again, so an import
+    /// that reads one page after the other has no limit on its pages.
+    #[tokio::test]
+    async fn an_answer_starts_the_count_of_hops_again() -> HostResult<()> {
+        use crate::connectors::{Connector, Delivery, Registry, Reply, test_service};
+        use commonfabric_core_exec::firing::HOP_LIMIT;
+        const PAGES: usize = HOP_LIMIT as usize + 8;
+        /// Answers with one page after the other.
+        struct Pages(Arc<Mutex<usize>>);
+        impl Connector for Pages {
+            fn sink_id(&self) -> [u8; 32] {
+                [7; 32]
+            }
+            fn accepts(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn decodes(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn send(&mut self, _: Delivery<'_>) -> Reply {
+                let mut page = self.0.lock().unwrap();
+                *page += 1;
+                let next = if *page < PAGES { *page + 1 } else { 0 };
+                // The head, and the body of the answer after it.
+                let answer = format!("{{\"headers\":{{}},\"status\":200}}\n{{\"next\":{next}}}");
+                Reply::Immediate(Ok(answer.into_bytes()))
+            }
+        }
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,fetchJson,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {page:Default<number,0>;read:Default<{seen:number}[],[]>}
+const start=handler<void,State>((_,s)=>{s.page=1;});
+const save=handler<{next:number},State>(({next},s)=>{s.read.push({seen:s.page});s.page=next;});
+export const Pages=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ const answer=fetchJson<{next:number}>({url:s.page>0?`/?page=${s.page}`:undefined});
+ return {start:start(s),send,pending:once(send,answer.result,s.page).pending};
+});"#;
+        let space = RuleSpace::install(&directory, &peer, code, |_| ()).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+
+        let asked = Arc::new(Mutex::new(0));
+        let minute = std::time::Duration::from_secs(60);
+        let mut registry = Registry::default();
+        registry.register("http", minute, test_service(7, true), Pages(asked.clone()))?;
+        turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
+        space.submit(shared, &mut turn, 1, &peer, "start")?;
+        shared.deliver(turn);
+        shared.tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(60), shared.tasks.wait()).await?;
+
+        assert_eq!(*asked.lock().unwrap(), PAGES);
+        let turn = shared.turn(space.id).await.unwrap();
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let read = store.read(|s| s.scan_relation(space.relation("seen")))?;
+        assert_eq!(read.len(), PAGES);
+        Ok(())
+    }
+
+    /// A pattern that searches the longest text that a field can hold, one
+    /// part in each event. `once` sends all these events after one act.
+    #[tokio::test]
+    async fn a_pattern_searches_the_longest_text() -> HostResult<()> {
+        use commonfabric_core_protocol::argument::Argument;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = include_str!("../../../../../patterns/dev/regression/long-text-in-parts.tsx");
+        let space = RuleSpace::install(&directory, &peer, code, |_| ()).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+
+        let words = "word ".repeat(1_990);
+        let last = "https://example.org/z";
+        let mut text = format!("{words}https://example.org/a\n").repeat(106);
+        text.truncate(1_048_576 - last.len());
+        text.push_str(last);
+        let text = Argument::Text(text.as_str().into());
+        space.submit_with(shared, &mut turn, (1, &peer), "load", Some(text))?;
+        shared.deliver(turn);
+        shared.tasks.close();
+        tokio::time::timeout(std::time::Duration::from_secs(60), shared.tasks.wait()).await?;
+
+        let turn = shared.turn(space.id).await.unwrap();
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let links = store.read(|s| s.scan_relation(space.relation("url")))?;
+        // The text has 105 whole lines, and a link in its last characters.
+        assert_eq!(links.len(), 106);
         Ok(())
     }
 

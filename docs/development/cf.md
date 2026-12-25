@@ -136,9 +136,11 @@ A pattern sends to a `post` service with the path `/`, as in
 the address. The service gets the `body` and the headers of the call.
 
 Everybody who can open a page can cause its requests, and a service can cost
-money. A request counts for the person whose page or event caused it. Each
-person has two limits for a second: `max_requests` for all their requests to the
-service, and 64 for each call of a pattern, or the number in the option
+money. A request counts for the person whose page or event caused it. A rule
+such as `once` reads and asks with the access of the creator, but its requests
+count for the person whose event started it, or for the creator if nobody's did.
+Each person has two limits for a second: `max_requests` for all their requests to
+the service, and 64 for each call of a pattern, or the number in the option
 `maxRequests` of the call. Visitors who are not in the member list of a space
 share one limit there. This limits the number of requests and not their price.
 
@@ -150,10 +152,10 @@ answers and refusals: pages and rules send their `GET` requests and model calls
 again, and the model calls cost money again. What a handler sent is not sent
 again.
 
-List under `models` only models that accept an answer schema
-(`response_format` with `json_schema`), because `generateObject` sends one and
-fails without it. A model writes at most 16,384 tokens for a call that states no
-`maxTokens`.
+If a pattern uses `generateObject`, list under `models` only models that accept
+an answer schema (`response_format` with `json_schema`). The call sends one and
+fails without it. `generateText` sends none. A model writes at most 16,384
+tokens for a call that states no `maxTokens`.
 
 `attempt_ms` limits how long the service may take to answer, counted from the
 moment the server sends the request. `request_ms` is counted from the event that
@@ -161,7 +163,8 @@ made the request and includes the time it waits in the server. A request waits
 behind those that were made before it, so `request_ms` must be longer than the
 longest such wait. Hundreds of requests can wait where a pattern makes one for
 each row of a long list. A request that passes its `request_ms` unsent fails as
-`Expired`, and one whose answer is too late as `Timeout`.
+`Expired`, or as `Canceled` if the server no longer has its service. One whose
+answer is too late fails as `Timeout`.
 
 A server that stops in the middle of an attempt sends the request again after
 its next start only if a repetition changes nothing: for a `model`, for an

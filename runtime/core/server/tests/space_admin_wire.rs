@@ -2762,6 +2762,11 @@ export const Page = pattern((s: PatternState<State>) => {
         assert_value(&rows, Value::Text("MissingService".into()));
     }
     server.stop().await;
+    // From its next start on, the space opens with this instance as its root.
+    let server = Server::start(dir.path(), 99).await;
+    let rows = rows(&mut server.connect(1).await, app, view, None).await;
+    assert_value(&rows, Value::Text("MissingService".into()));
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -6290,6 +6295,8 @@ mod cross_space_verbs;
 mod instance_bindings;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
+#[path = "support/part_requirements.rs"]
+mod part_requirements;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]

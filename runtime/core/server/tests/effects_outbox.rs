@@ -951,6 +951,22 @@ fn retry_policy_bounds_attempts_and_preserves_each_egress() {
     assert_eq!(sink.record().effects, [id]);
 }
 
+/// The operator can say between two attempts that the service does not recognize
+/// a repeated request.
+#[test]
+fn a_failed_request_is_not_repeated_for_a_service_that_stopped_recognizing_repeats() {
+    let (_dir, mut d, id, mut sink) = fixture();
+    d.sinks_mut().get_mut(&SINK).unwrap().max_retries = 1;
+    sink.mode = Mode::Error(Failure::Closed);
+    d.dispatch(&mut sink, 1010).unwrap();
+    assert!(d.outbox().egress(id, 1).unwrap().unwrap().retry);
+    d.sinks_mut().get_mut(&SINK).unwrap().idempotent = false;
+    d.dispatch(&mut sink, 1020).unwrap();
+    assert_eq!(sink.record().received.len(), 1);
+    let response = OutboxResponse::Error(Failure::Destination);
+    assert_settled(&d, id, State::Canceled, response);
+}
+
 /// The store writes the payload again when the attempt number grows.
 #[test]
 fn a_large_request_is_sent_again() {
