@@ -2,7 +2,9 @@
 //! instance asks, or an owner of the space. The request row owns coalescing
 //! across restarts.
 
-use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Subscription};
+use super::{
+    BrowserPolicy, Execution, InstancePlan, Live, Peer, Projection, ProviderExpiry, Subscription,
+};
 use crate::{
     HostResult,
     connectors::{Registry, Service, UnsentRequests, note_refusal},
@@ -286,6 +288,27 @@ fn session_binding(plan: &ExecutablePlan, policy: &BrowserPolicy, query: QueryId
 }
 
 impl Activation {
+    /// The rows that the request reads, and whether another space was in use when
+    /// they were loaded. For a session they include the members of other
+    /// instances. A member in a space that is in use is withheld.
+    fn rows(&self, execution: &Execution, reader: &Reader) -> (Option<Projection>, bool) {
+        let (instance, installed) = (self.site.instance, &self.installed);
+        let (Some(peer), Some(live)) = (reader.peer, execution.live) else {
+            let rows = execution.project_for(reader.actor, reader.peer, instance, installed, false);
+            return (rows, false);
+        };
+        let named = crate::exec_core::cursor::rule(&installed.plan, self.id);
+        let windows = Default::default();
+        let worker = &live.application;
+        // The page does not wait for what the request waits for.
+        let before = (worker.busy_sources.take(), worker.blocked.take());
+        worker.remote.borrow_mut().request = true;
+        let rows = live.projection_of(peer, instance, installed, false, named, &windows, None);
+        worker.remote.borrow_mut().request = false;
+        worker.blocked.replace(before.1);
+        (rows, !worker.busy_sources.replace(before.0).is_empty())
+    }
+
     /// Computes each request again and checks it before transferring it to the
     /// dispatch handler. A request that no longer passes is left out.
     pub(super) fn arguments(
@@ -296,15 +319,14 @@ impl Activation {
         fuel: &mut u64,
     ) -> Result<Vec<Datum>, ReasonClass> {
         let verified = &self.installed.plan.verified();
-        let mut viewer = execution
-            .project_for(
-                reader.actor,
-                reader.peer,
-                self.site.instance,
-                &self.installed,
-                false,
-            )
-            .ok_or_else(|| execution.application.unshown(ReasonClass::Policy))?;
+        // A request waits like one over the rate if it reads a space that is in
+        // use, or if its rows cannot be loaded meanwhile.
+        let (viewer, busy) = self.rows(execution, reader);
+        let missing = match busy {
+            true => ReasonClass::Budget,
+            false => ReasonClass::Policy,
+        };
+        let mut viewer = viewer.ok_or(missing)?;
         let (session, _) = viewer.policy.session(&viewer.session, 0, &viewer.labels)?;
         let bindings = Default::default();
         let authority = Default::default();
@@ -323,14 +345,17 @@ impl Activation {
         let whole = *fuel;
         let mut compute = |params: &[Datum], labels: &mut LabelDictionary| {
             let mut work = Default::default();
-            let result = match eval.query(rule.query, params, labels, *fuel, &mut work) {
+            viewer.world.withheld.take_read();
+            let result = eval.query(rule.query, params, labels, *fuel, &mut work);
+            let result = match result {
+                // The query can go on without a value that was not loaded.
+                _ if viewer.world.withheld.take_read().is_some() => {
+                    return Err(missing);
+                }
                 Ok(result) => result,
                 // A request that alone needs more than all fuel never passes.
                 Err(Refusal::Limit) if *fuel == whole => return Err(ReasonClass::Invalid),
-                Err(refusal) => {
-                    let unread = execution.application.unread(&viewer.world, refusal.into());
-                    return Err(unread);
-                }
+                Err(refusal) => return Err(refusal.into()),
             };
             *fuel = fuel.saturating_sub(work.fuel_used);
             let [row] = result.rows.as_slice() else {
@@ -417,8 +442,8 @@ impl Activation {
             match accept() {
                 Ok(argument) => arguments.push(argument),
                 // Only a request over the rate, over the fuel that the ones
-                // before it left, or with a source that is away can pass later.
-                Err(ReasonClass::Budget | ReasonClass::Unavailable) => {
+                // before it left, or that reads a space in use can pass later.
+                Err(ReasonClass::Budget) => {
                     self.waits.borrow_mut().insert(asked.response);
                 }
                 Err(reason) => refused = reason,
@@ -650,10 +675,7 @@ impl Live {
         let mut changed = false;
         // A later interval has a new rate, and what could not be read can be
         // there by then. No other refusal ends by itself.
-        let all_wait = matches!(
-            prepared,
-            Err(ReasonClass::Budget | ReasonClass::Unavailable)
-        );
+        let all_wait = matches!(prepared, Err(ReasonClass::Budget));
         let mut waits = call.waits.take();
         if let Ok((overlay, requests, effects)) = prepared
             && overlay.commit_decision.applied()
