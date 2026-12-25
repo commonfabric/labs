@@ -2331,15 +2331,16 @@ mod tests {
             };
             let event = Some(vec![1; 32]);
             let action = Action::Resume { base: 1, event };
-            Request { editor, action }.encode().unwrap()
+            Request { editor, action }.encode()
         };
-        assert!(Request::decode(&open(32)).is_some());
-        assert!(Request::decode(&open(33)).is_none());
+        let longest = open(32).unwrap();
+        assert!(Request::decode(&longest).is_some());
+        assert!(open(33).is_none());
         let route = Route {
             session: u16::MAX.into(),
             ..Default::default()
         };
-        assert!(route.attach(open(32)).unwrap().len() <= SMALL_REQUEST);
+        assert!(route.attach(longest).unwrap().len() <= SMALL_REQUEST);
     }
 
     #[test]
