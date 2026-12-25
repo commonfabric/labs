@@ -284,7 +284,10 @@ enum Covered<T> { All, Only(Vec<T>) }
   and the delegation lasts at most 7 days, also where a service issues it
   (IDENT-27). A seed that a page has stored
   is replaced by a key in the key store, under the same identifier, as
-  soon as the browser can hold it. A saved delegation
+  soon as the browser can hold it. The page stores a device with a held key
+  under another storage key than one with a seed, and removes the other
+  record in the same transaction. A build that knows only seeds then finds
+  no device and asks the person to sign in. A saved delegation
   that names no server is discarded, and one for another server is not used:
   the person signs in again. The root key signs
   the delegation and the personal genesis. Only the device opens a

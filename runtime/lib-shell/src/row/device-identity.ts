@@ -116,7 +116,20 @@ export async function readKeyFile(file: File) {
   return signingKeyFromSeed(new Uint8Array(await file.arrayBuffer()));
 }
 
-const storageKey = "cf.row.device.v1";
+/**
+ * Where the page stores a device with a seed. Builds from before the browser
+ * held keys read only this key, and stop at a record without a seed.
+ */
+const seedKey = "cf.row.device.v1";
+
+/** Where the page stores a device whose key the browser holds. */
+const heldKey = "cf.row.device.v2";
+
+/**
+ * Both places of a stored device. Every write here fills one and empties the
+ * other, so a record beside a held key is a later one of an older build.
+ */
+const deviceKeys = [seedKey, heldKey] as const;
 const actions = {
   1: "Grant",
   2: "Revoke",
@@ -166,6 +179,29 @@ async function restoreDeviceKey(
       stored: { deviceSeed },
       seed: deviceSeed,
     };
+}
+
+/** Returns the records under `deviceKeys` that store `device`. */
+function placed(device: Record<string, unknown>) {
+  return "deviceKey" in device ? [undefined, device] : [device, undefined];
+}
+
+/** Replaces the stored device, and any copy of an older build. */
+async function store(
+  storage: StoragePort,
+  device: { principal: string; chain: Bytes[] } & StoredKey,
+) {
+  await binaryRecords(storage).updateAll(deviceKeys, () => placed(device));
+  storage.removeItem(seedKey);
+}
+
+/** Whether both stored devices hold the same key, in the same form. */
+function sameKey(a: Record<string, unknown>, b: Record<string, unknown>) {
+  const part = ({ deviceKey, deviceSeed }: Record<string, unknown>) =>
+    isPlainObject(deviceKey) ? deviceKey.publicKey : deviceSeed;
+  const [one, other] = [part(a), part(b)];
+  return "deviceKey" in a === "deviceKey" in b && recordBytes(one) &&
+    recordBytes(other) && one.toHex() === other.toHex();
 }
 
 /** Erases the seed of a key that has been stored. */
@@ -457,12 +493,14 @@ export class DeviceIdentity {
         saved.expires < expires;
     };
     if (this.#storage) {
-      await binaryRecords(this.#storage).update(
-        storageKey,
-        (current) =>
-          isPlainObject(current) && earlier(current)
-            ? { ...current, chain: [copy] }
-            : current,
+      await binaryRecords(this.#storage).updateAll(
+        deviceKeys,
+        (saved) =>
+          saved.map((current) =>
+            isPlainObject(current) && earlier(current)
+              ? { ...current, chain: [copy] }
+              : current
+          ),
       );
     }
     if (expires <= this.#expires) return;
@@ -840,12 +878,7 @@ export class DeviceIdentity {
             now,
             storage,
           );
-          await binaryRecords(storage).write(storageKey, {
-            principal,
-            ...stored,
-            chain: [copy],
-          });
-          storage.removeItem(storageKey);
+          await store(storage, { principal, ...stored, chain: [copy] });
           return device;
         } finally {
           eraseSeed(stored);
@@ -914,28 +947,29 @@ export class DeviceIdentity {
         }
       }
       await record("record-delegation", statement.slice());
-      await binaryRecords(storage).write(storageKey, {
+      await store(storage, {
         principal: link.issuer,
         ...stored,
         chain: [statement],
       });
-      storage.removeItem(storageKey);
       return device;
     } finally {
       eraseSeed(stored);
     }
   }
 
-  /** Forgets both copies so a future restore cannot recreate the link. */
+  /** Forgets every copy so a future restore cannot recreate the link. */
   static async unlink(storage: StoragePort) {
-    storage.removeItem(storageKey);
-    await binaryRecords(storage).write(storageKey, undefined);
+    storage.removeItem(seedKey);
+    await binaryRecords(storage).updateAll(deviceKeys, () => []);
   }
 
   /**
    * Verifies the signed link before migrating a local storage record. A saved
    * seed is replaced by its key where the browser can hold that, under the
-   * same identifier, so the link still holds.
+   * same identifier, so the link still holds. The device then moves away from
+   * where an older build looks for it, so that such a build finds no device
+   * and asks the person to sign in.
    *
    * @param server The identity of the deployment the page connects to, where
    *   it knows it.
@@ -950,8 +984,9 @@ export class DeviceIdentity {
     server?: string,
   ) {
     const records = binaryRecords(storage);
-    const saved = await records.read(storageKey);
-    const text = storage.getItem(storageKey);
+    const [older, held] = await records.readAll(deviceKeys);
+    const saved = older ?? held;
+    const text = storage.getItem(seedKey);
     if (saved === undefined && text === null) return;
     const data: unknown = saved === undefined ? JSON.parse(text!) : saved;
     if (
@@ -980,7 +1015,17 @@ export class DeviceIdentity {
         return;
       }
       if (link.expires !== undefined && link.expires <= now()) {
-        if (text !== null) storage.removeItem(storageKey);
+        if (text !== null) storage.removeItem(seedKey);
+        // An older build cannot read a held key, even one with an expired link.
+        if (isPlainObject(older) && "deviceKey" in older) {
+          await records.updateAll(
+            deviceKeys,
+            ([current, held]) =>
+              isPlainObject(current) && sameKey(current, older)
+                ? placed(current)
+                : [current, held],
+          );
+        }
         return;
       }
       const device = new DeviceIdentity(
@@ -992,24 +1037,27 @@ export class DeviceIdentity {
       );
       try {
         if (saved === undefined) {
-          await records.update(storageKey, (current) =>
-            current ?? {
-              principal: data.principal,
-              ...stored,
-              chain: [statement],
-            });
-        } else if (seed && "deviceKey" in stored) {
+          const device = {
+            principal: data.principal,
+            ...stored,
+            chain: [statement],
+          };
+          await records.updateAll(
+            deviceKeys,
+            ([current, held]) =>
+              current ?? held ? [current, held] : placed(device),
+          );
+        } else if (older !== undefined && "deviceKey" in stored) {
           // Another tab can have linked the device again, or renewed its link.
-          await records.update(storageKey, (current) => {
-            if (
-              !isPlainObject(current) || !recordBytes(current.deviceSeed) ||
-              current.deviceSeed.toHex() !== seed.toHex()
-            ) return current;
+          await records.updateAll(deviceKeys, ([current, held]) => {
+            if (!isPlainObject(current) || !sameKey(current, data)) {
+              return [current, held];
+            }
             const { deviceSeed: _, ...rest } = current;
-            return { ...rest, ...stored };
+            return placed({ ...rest, ...stored });
           });
         }
-        if (text !== null) storage.removeItem(storageKey);
+        if (text !== null) storage.removeItem(seedKey);
       } catch (error) {
         // The saved record still opens the device, and the next load tries
         // again.

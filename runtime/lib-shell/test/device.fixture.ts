@@ -16,11 +16,17 @@ import {
 } from "../../client/src/trusted/interaction.ts";
 import { DeviceKey } from "../../client/src/identity/mod.ts";
 
-/** Returns the persisted fields after checking that they hold no seed. */
+/** Where a page stores a device with a seed, and one with a held key. */
+export const deviceKeys = ["cf.row.device.v1", "cf.row.device.v2"] as const;
+
+/**
+ * Returns the persisted fields after checking that they hold no seed and lie
+ * where an older build does not read them.
+ */
 export async function savedDevice(storage: object) {
-  const data = await binaryRecords(storage).read("cf.row.device.v1");
+  const [older, data] = await binaryRecords(storage).readAll(deviceKeys);
   if (
-    !isPlainObject(data) || "deviceSeed" in data ||
+    older !== undefined || !isPlainObject(data) || "deviceSeed" in data ||
     typeof data.principal !== "string" || !Array.isArray(data.chain) ||
     data.chain.length !== 1 || !recordBytes(data.chain[0])
   ) throw new Error("Invalid device");

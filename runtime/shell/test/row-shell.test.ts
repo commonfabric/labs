@@ -323,7 +323,7 @@ async function endedPage(
           page.body.children.find((c) => c.className === "row-interruption") ||
         null,
     },
-    indexedDB: recordStore(new Map([["cf.row.device.v1", device]])),
+    indexedDB: recordStore(new Map([["cf.row.device.v2", device]])),
     localStorage: storage,
     fetch: () => {
       discoveries++;
