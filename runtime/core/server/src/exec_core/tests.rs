@@ -802,6 +802,8 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         (Change::Row(hidden, 8), 102, [0, 0, 2]),
         (Change::Role(Role::Reader), 103, [1, 1, 2]),
         (Change::Row(hidden, 9), 104, [0, 0, 2]),
+        (Change::Role(Role::Writer), 104, [1, 1, 2]),
+        (Change::Row(hidden, 14), 104, [0, 0, 2]),
         (Change::Unnamed(REL, 10), 105, [1, 1, 3]),
         (Change::Row(hidden, 11), 106, [0, 0, 3]),
         // The class of a label does not hold its deadline, so nobody may read

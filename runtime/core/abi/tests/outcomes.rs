@@ -1,6 +1,7 @@
 //! Exercises the portable receipt independently of subscriptions and server logs.
 
 use commonfabric_core_abi::outcome::*;
+use commonfabric_core_store::schema;
 
 #[test]
 fn t_call_8_closed_classes_and_separate_observations() {
@@ -50,6 +51,9 @@ fn t_call_8_closed_classes_and_separate_observations() {
         (Evidence, Some(Detail::Field(2))),
         (Budget, None),
         (Unavailable, None),
+        (Role(schema::Role::Owner), None),
+        (Session(SessionReason::Scope), None),
+        (Unsupported(schema::outcome::Unsupported::Proposal), None),
     ] {
         let reason = Reason::new(class);
         assert_eq!(reason.detail(), None);
@@ -116,8 +120,39 @@ fn unknown_class_skips_the_complete_detail() {
             reason: Reason::new(ReasonClass::Unavailable)
         })
     );
-    bytes[1] = ReasonClass::NotFound as u8;
+    bytes[1] = ReasonClass::NotFound.code();
     assert_eq!(Response::decode(None, &bytes), None);
+}
+
+#[test]
+fn an_unknown_case_keeps_its_class() {
+    use schema::outcome::{SessionReason, Unsupported};
+    for (class, shown) in [
+        (
+            ReasonClass::Role(schema::Role::Sender),
+            ReasonClass::Unavailable,
+        ),
+        (
+            ReasonClass::ENDED,
+            ReasonClass::Session(SessionReason::Other),
+        ),
+        (
+            ReasonClass::Unsupported(Unsupported::Branch),
+            ReasonClass::Unsupported(Unsupported::Other),
+        ),
+    ] {
+        let reason = Reason::new(class);
+        let mut bytes = Response::Rejected { reason }.encode().unwrap();
+        // Tag, class and the length of the case, which is one byte.
+        assert_eq!(bytes[2..7], [1, 0, 0, 0, 0]);
+        bytes[6] = 255;
+        let reason = Reason::new(shown);
+        assert_eq!(
+            Response::decode(None, &bytes),
+            Some(Response::Rejected { reason })
+        );
+        assert_eq!(shown.case(), None);
+    }
 }
 
 #[cfg(feature = "tooling")]

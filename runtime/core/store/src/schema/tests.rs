@@ -4,7 +4,7 @@ use commonfabric_core_ir::plan::PlanTable;
 use commonfabric_core_oplib::text::Text;
 
 use super::{
-    Value,
+    BlobRef, Upload, Value,
     key::{Kind, encode},
     packed::Layout,
 };
@@ -402,4 +402,35 @@ fn a_withheld_outcome_tells_only_that_the_event_has_one() {
         observation: None,
     };
     assert_eq!(outcome, told);
+}
+
+#[test]
+fn an_upload_keeps_its_stored_form_and_a_picture_from_an_address_adds_one_item() {
+    let file = |from_address| {
+        Value::Blob(Box::new(BlobRef {
+            space: [1; 32],
+            hash: [2; 32],
+            media_type: "image/png".into(),
+            size: 3,
+            upload: Some(Box::new(Upload {
+                id: [4; 32],
+                received_at: 5,
+                from_address,
+            })),
+        }))
+    };
+    let [upload, picture] = [false, true].map(|from_address| {
+        let value = file(from_address);
+        let bytes = rmp_serde::to_vec(&value).unwrap();
+        assert_eq!(Kind::Compound.store(&value).unwrap(), bytes);
+        assert_eq!(Kind::Compound.load(&bytes).unwrap(), value);
+        assert_eq!(rmp_serde::from_slice::<Value>(&bytes).unwrap(), value);
+        bytes
+    });
+    // The last items are the list of the evidence, its identifier and its time.
+    let evidence = upload.len() - (1 + 3 + 32 + 1);
+    assert_eq!(upload[evidence], 0x92);
+    assert_eq!(picture[evidence], 0x93);
+    assert_eq!(upload[evidence + 1..], picture[evidence + 1..upload.len()]);
+    assert_eq!(picture[upload.len()..], [0xc3]);
 }

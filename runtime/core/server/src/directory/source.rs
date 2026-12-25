@@ -1618,8 +1618,14 @@ pub(super) fn replay(
     };
     // The signature on the rehearsal records its origin. The principal
     // merging it must be able to install this save now (LIFE-22, LIFE-23).
-    if req.bundle_hash().ok() != Some(bundle_hash) || !peer.active() || !peer.permits_save() {
-        return Err(call::ReasonClass::Policy.into());
+    if req.bundle_hash().ok() != Some(bundle_hash) {
+        return Err(call::ReasonClass::Invalid.into());
+    }
+    if !peer.active() {
+        return Err(call::ReasonClass::ENDED.into());
+    }
+    if !peer.permits_save() {
+        return Err(call::ReasonClass::SCOPE.into());
     }
     let compiled = NativeEmitter
         .emit(&req, &lineage, &analysis, executable)

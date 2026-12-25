@@ -18,6 +18,7 @@ import { limits } from "../src/protocol/limits.ts";
 import {
   readObservation,
   readResponse,
+  type Reason,
   writeObservation,
   writeResponse,
 } from "../src/protocol/outcome.ts";
@@ -224,6 +225,31 @@ describe("protocol", () => {
       broken[at + offset] = byte;
       expect(() => decodeServerMessage(broken)).toThrow();
     }
+  });
+
+  it("keeps the class of a reason whose case it does not know", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const encode = (reason: Reason) =>
+      encodeMessage({
+        ...frame,
+        outcomes: [{
+          clientEventId: "62",
+          kind: "refused",
+          generation: 1n,
+          reason,
+        }],
+      });
+    const encoded = encode({ class: "session", case: "scope" });
+    // The case precedes two extension counts.
+    const offset = encoded.length - (1 + 4 + 4);
+    expect(encoded[offset]).toBe(1);
+    encoded[offset] = 255;
+    const result = decodeServerMessage(encoded);
+    if (result.kind !== "frame") throw new Error("Missing event frame");
+    const [outcome] = result.outcomes;
+    if (outcome.kind !== "refused") throw new Error("Missing refusal");
+    expect(outcome.reason).toEqual({ class: "session" });
+    expect(encode(outcome.reason)).toEqual(encoded);
   });
 
   it("round-trips every CALL-29 bound with its value", () => {

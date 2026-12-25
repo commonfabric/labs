@@ -5,7 +5,7 @@
 
 use crate::{
     plans::verified::{Declared, SpacePlans},
-    protocol::ReasonClass,
+    protocol::{ReasonClass, Unsupported},
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{client::ConfirmedRow, upgrade::missing_defaults};
@@ -213,7 +213,7 @@ impl Layout {
                     ),
                 );
             }
-            return Err(ReasonClass::Unavailable);
+            return Err(ReasonClass::Unsupported(Unsupported::Tables));
         }
         Ok(table)
     }
@@ -365,7 +365,8 @@ mod tests {
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);
         for _ in 0..2 {
             let refused = layout.fit(def, &mut row, class, |_| None, &reported);
-            assert_eq!(refused.unwrap_err(), ReasonClass::Unavailable);
+            let expected = ReasonClass::Unsupported(Unsupported::Tables);
+            assert_eq!(refused.unwrap_err(), expected);
         }
         // The log names the field once, however often a client tries.
         let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
