@@ -285,8 +285,17 @@ impl Activation {
         // The page does not wait for what the request waits for.
         let before = (worker.busy_sources.take(), worker.blocked.take());
         worker.remote.borrow_mut().request = true;
+        let limit = peer.limit(live);
         let rows = live.projection_of(
-            peer, instance, installed, false, named, &windows, None, true,
+            peer,
+            instance,
+            installed,
+            false,
+            named,
+            &windows,
+            None,
+            limit.as_ref(),
+            true,
         );
         worker.remote.borrow_mut().request = false;
         worker.blocked.replace(before.1);
