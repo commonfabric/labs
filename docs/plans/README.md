@@ -14,6 +14,9 @@ a record: archive it to `docs/history/plans/` following the procedure in
   fifteen plans for the places where the code and the specifications differ from
   [Runtime layers](../development/runtime-layers.md). Its overview gives the
   order of the pull requests, the open decisions and what to check first.
+- [Show a change before the server answers](show-changes-at-once.md) says why
+  most presses wait for the server, what a person sees after each step, and which
+  controls each step covers.
 - [Benchmarks for the Rust runtime](benchmarks.md) ranks the benchmarks to
   build after the switch and says how they run, how their timings stay
   comparable, and how a slowdown fails a check.

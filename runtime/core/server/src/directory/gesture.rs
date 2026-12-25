@@ -818,6 +818,12 @@ impl Transaction for Approval<'_> {
             let known = args
                 .keys()
                 .all(|id| current.captures.contains_key(id) || current.inputs.contains_key(id));
+            // The control need not show each value that it sends. The person
+            // chose the action with the values that their page had.
+            let unchanged = current.captures.iter().all(|(id, value)| {
+                args.get(id)
+                    .is_some_and(|sent| sent.value.same_key(&value.value))
+            });
             let confirmed = current.inputs.iter().all(|(id, key)| {
                 let value = match (args.get(id), current.input_wrappers.get(id)) {
                     (Some(arg), Some(field)) => match &*arg.value {
@@ -829,7 +835,7 @@ impl Transaction for Approval<'_> {
                 };
                 value.is_some_and(|v| matches!(&*v.value, Runtime::Text(text) if text == &action.arguments[key].as_str().into()))
             });
-            return self.peer.active() && known && confirmed;
+            return self.peer.active() && known && unchanged && confirmed;
         }
         self.peer.active()
             && commonfabric_core_abi::space::arguments(&fields).as_deref() == Some(self.arguments)
