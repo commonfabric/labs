@@ -80,6 +80,21 @@ pub(super) type RuleRun = (
     bool,
 );
 
+/// The server's own session for the creator of instances, and what their rules
+/// read. It has no subscription that says so.
+pub(super) struct Creator {
+    peer: Arc<Peer>,
+    /// The handles of the instances of other spaces that each rule of an
+    /// instance last read.
+    reads: BTreeMap<[u8; 32], BTreeMap<RuleId, std::collections::BTreeSet<Id>>>,
+}
+
+impl Creator {
+    pub(super) fn forget_reads(&mut self) {
+        self.reads.clear();
+    }
+}
+
 pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
@@ -93,8 +108,13 @@ pub(super) struct Worker {
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
-    /// The server's own session for each creator whose rules have run.
-    pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
+    /// What the calls of each instance read of others, or `None` where they can
+    /// read none. An instance without an entry was not looked at yet.
+    pub(super) call_reads: BTreeMap<[u8; 32], Option<event::CallReads>>,
+    /// The chains of the scans that the change of another instance queued.
+    pub(super) chains: BTreeMap<u64, event::Chain>,
+    /// Each creator whose rules have run.
+    pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Creator>,
     /// The plan and the cause that the operator was told of each failed rule.
     pub(super) failed_triggers: BTreeMap<RuleRun, (PlanHash, String)>,
     /// The rules that have no event left to send, and what can change that.
@@ -392,6 +412,8 @@ impl Worker {
             reviewed: policy.reviewed_verbs(),
             writer: Default::default(),
             issue_deadlines: Default::default(),
+            call_reads: Default::default(),
+            chains: Default::default(),
             creators: Default::default(),
             failed_triggers: Default::default(),
             settled_rules: Default::default(),
@@ -856,6 +878,7 @@ impl Execution<'_> {
         labels: &mut LabelDictionary,
         named: Option<cursor::Named>,
     ) -> Option<Projection> {
+        let _t = crate::directory::application::tally::Site(0, std::time::Instant::now());
         let plan = &installed.plan;
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
             let core = self.core?;
@@ -866,7 +889,10 @@ impl Execution<'_> {
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
         let mut reader = self.reader.borrow_mut();
         let (store, head) = reader
-            .read(|s| Ok((LabelStore::load(s), s.image_positions()?)))
+            .read(|s| {
+                let _t = tally::Site(1, std::time::Instant::now());
+                Ok((LabelStore::load(s), s.image_positions()?))
+            })
             .ok()?;
         let mut store = store.ok()?;
         let mut rows = vec![];
@@ -983,6 +1009,8 @@ impl Execution<'_> {
                     .ok_or(commonfabric_core_store::binding::Error::Format(
                         "Missing directory relation",
                     ))?;
+            tally::rows(source.slots().count() as u64);
+            let _t = tally::Site(2, std::time::Instant::now());
             if cursor::check_loads() {
                 // Live reads also establish the sequenced image for the next
                 // commit. Check the portable fields and labels against SQLite
@@ -2438,4 +2466,45 @@ fn repeated_reads_keep_verification_bound_to_the_installation() {
     let again = worker.plans.plan(&store, hash, &bytes).unwrap().unwrap();
     assert!(Arc::ptr_eq(&installed.plan, &again));
     assert!(Arc::ptr_eq(&checked, &again));
+}
+
+/// TEMPORARY: how often and how long the steps of a commit run.
+pub(crate) mod tally {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static COUNT: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static NANOS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static ROWS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) struct Site(pub usize, pub std::time::Instant);
+    impl Drop for Site {
+        fn drop(&mut self) {
+            COUNT[self.0].fetch_add(1, Relaxed);
+            NANOS[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+    pub(crate) fn rows(n: u64) {
+        ROWS.fetch_add(n, Relaxed);
+    }
+    /// The tally since the last call, for each of `n` commits.
+    #[cfg(test)]
+    pub(crate) fn take(n: f64) -> String {
+        const NAMES: [&str; 10] = [
+            "project",
+            "labels",
+            "rows of all owners",
+            "prepare",
+            "commit",
+            "install",
+            "publish",
+            "follow",
+            "evaluate",
+            "drain",
+        ];
+        let mut out = format!("rows {:.0}", ROWS.swap(0, Relaxed) as f64 / n);
+        for (i, name) in NAMES.iter().enumerate() {
+            let count = COUNT[i].swap(0, Relaxed) as f64 / n;
+            let ms = NANOS[i].swap(0, Relaxed) as f64 / 1e6 / n;
+            out += &format!("; {name} {count:.0}x {ms:.1} ms");
+        }
+        out
+    }
 }

@@ -55,6 +55,15 @@ impl Passes {
         }
     }
 
+    /// The passes of a chain whose next event has the depth `first`, because it
+    /// began in another instance.
+    pub fn starting(plan: &ExecutablePlan, first: u32) -> Self {
+        Self {
+            depth: first,
+            ..Self::new(plan)
+        }
+    }
+
     /// The passes of a retry, which sends the events that a commit left held
     /// and what they cause. A held event has a depth of at least one, so the
     /// pass before that sends nothing. It only finds the other events.

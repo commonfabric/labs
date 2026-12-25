@@ -2764,24 +2764,19 @@ impl Shared {
         }
         let mut retry = BTreeSet::new();
         let mut waits = vec![];
-        live.application
-            .foreign
-            .get_mut()
-            .retain(|&(peer, source, instance, ..), entry| {
-                let handle = commonfabric_core_store::instances::ExternalInstance {
-                    space: source,
-                    instance,
-                }
-                .handle();
-                let retained = live.subscribers.get(&peer).is_some_and(|sub| {
+        let reads = live.creator_reads();
+        let foreign = live.application.foreign.get_mut();
+        foreign.retain(|&(peer, handle, ..), entry| {
+            let retained = reads.contains(&(peer, handle)) && entry.answers()
+                || live.subscribers.get(&peer).is_some_and(|sub| {
                     sub.demands.values().any(|d| {
                         d.application
                             .as_ref()
                             .is_some_and(|r| r.dependencies.contains(handle.as_bytes()))
                     })
                 });
-                retained && entry.current(self.heads.get(source).as_ref())
-            });
+            retained && entry.current(self.heads.get(entry.space).as_ref())
+        });
         let mut watchers = self.watchers.lock().unwrap();
         for source in std::mem::take(&mut live.application.watching) {
             if let Some(entries) = watchers.get_mut(&source) {
@@ -5617,6 +5612,7 @@ impl Live {
     }
 
     pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
+        let _t = crate::directory::application::tally::Site(6, std::time::Instant::now());
         self.release(
             None,
             true,
@@ -6439,6 +6435,9 @@ fn install_pre_select_refused_hook(
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod creator;
+    mod readers;
+
     use super::*;
     use crate::{
         lifecycle::{Deployment, open_bytes},
@@ -16068,7 +16067,21 @@ export const Pages=pattern((s:PatternState<State>)=>{
     const QUERY_FUEL: u64 = 2048;
     const COPIES: u64 = 256;
 
+    /// Runs `test` on the stack of a directory worker. An evaluation nests deeply.
+    fn on_worker_stack<F: Future<Output = HostResult<()>>>(test: impl FnOnce() -> F + Send) {
+        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            let run = || runtime.unwrap().block_on(test()).unwrap();
+            let run = thread.spawn_scoped(scope, run).unwrap();
+            run.join().unwrap();
+        });
+    }
+
     /// One instance of a compiled pattern whose rules fire in its commits.
+    #[derive(Clone)]
     pub(in crate::directory) struct RuleSpace {
         pub(in crate::directory) id: [u8; 32],
         pub(in crate::directory) instance: [u8; 32],
@@ -16104,6 +16117,17 @@ export const Pages=pattern((s:PatternState<State>)=>{
             panic!("{response:?}")
         };
         (request, compiled)
+    }
+
+    /// TEMPORARY: `n` in every byte, or a new value for each call with 255.
+    fn unique(n: u8) -> [u8; 32] {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut id = [n; 32];
+        if n == 255 {
+            let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            id[..8].copy_from_slice(&next.to_le_bytes());
+        }
+        id
     }
 
     impl RuleSpace {
@@ -16223,6 +16247,24 @@ export const Pages=pattern((s:PatternState<State>)=>{
             self.submit_with(shared, turn, (n, peer), name, None)
         }
 
+        /// Another instance of the pattern in the same space.
+        fn another(&self, turn: &mut Turn, peer: &Peer, seed: u8) -> HostResult<Self> {
+            let live = turn.slot.live.as_mut().unwrap();
+            let instance = live.core.instantiate_event(
+                peer.session,
+                self.plan.header.lineage,
+                &Default::default(),
+                false,
+                self.created as i64,
+                Some((&unique(seed), live.position + 1)),
+            );
+            let instance = *instance.unwrap().instance_id.as_bytes();
+            Ok(Self {
+                instance,
+                ..self.clone()
+            })
+        }
+
         /// Calls the verb `name` as event `n`, with a value for its first field.
         fn submit_with(
             &self,
@@ -16254,7 +16296,7 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 space: self.id.to_vec(),
                 instance: self.instance.to_vec(),
                 handler: verb.0,
-                client_event_id: vec![n; 32],
+                client_event_id: unique(n).to_vec(),
                 plan: Some(self.hash),
                 created_at_ms: self.created as f64,
                 arguments: commonfabric_core_protocol::argument::encode_arguments(
@@ -17576,51 +17618,49 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_rule_waits_for_the_turn_of_a_space_that_it_reads() -> HostResult<()> {
-        check_occupied_space(Meanwhile::Nothing).await
+    #[test]
+    fn a_rule_waits_for_the_turn_of_a_space_that_it_reads() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::Nothing));
     }
 
-    #[tokio::test]
-    async fn a_rule_waits_for_the_turn_of_a_space_that_its_handler_reads() -> HostResult<()> {
-        check_occupied_space(Meanwhile::HandlerReads).await
+    #[test]
+    fn a_rule_waits_for_the_turn_of_a_space_that_its_handler_reads() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::HandlerReads));
     }
 
-    #[tokio::test]
-    async fn two_rules_run_whose_handlers_read_the_space_that_has_changed() -> HostResult<()> {
-        check_occupied_space(Meanwhile::HandlersReadBoard).await
+    #[test]
+    fn two_rules_run_whose_handlers_read_the_space_that_has_changed() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::HandlersReadBoard));
     }
 
-    #[tokio::test]
-    async fn an_agent_that_waited_works_for_the_person_who_made_the_last_change() -> HostResult<()>
-    {
-        check_occupied_space(Meanwhile::Change).await
+    #[test]
+    fn an_agent_that_waited_works_for_the_person_who_made_the_last_change() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::Change));
     }
 
-    #[tokio::test]
-    async fn an_agent_whose_event_waited_works_for_the_person_who_made_the_last_change()
-    -> HostResult<()> {
-        check_occupied_space(Meanwhile::HandlerReadsThenChange).await
+    #[test]
+    fn an_agent_whose_event_waited_works_for_the_person_who_made_the_last_change() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::HandlerReadsThenChange));
     }
 
-    #[tokio::test]
-    async fn an_event_that_waited_is_sent_after_its_space_was_sealed() -> HostResult<()> {
-        check_occupied_space(Meanwhile::HandlerReadsAndSeal).await
+    #[test]
+    fn an_event_that_waited_is_sent_after_its_space_was_sealed() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::HandlerReadsAndSeal));
     }
 
-    #[tokio::test]
-    async fn a_rule_waits_while_the_space_that_has_changed_is_sealed() -> HostResult<()> {
-        check_occupied_space(Meanwhile::BoardSeal).await
+    #[test]
+    fn a_rule_waits_while_the_space_that_has_changed_is_sealed() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::BoardSeal));
     }
 
-    #[tokio::test]
-    async fn a_rule_runs_when_a_space_that_it_waited_for_has_left() -> HostResult<()> {
-        check_occupied_space(Meanwhile::Departure).await
+    #[test]
+    fn a_rule_runs_when_a_space_that_it_waited_for_has_left() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::Departure));
     }
 
-    #[tokio::test]
-    async fn a_rule_runs_when_a_space_that_it_waited_for_is_sealed() -> HostResult<()> {
-        check_occupied_space(Meanwhile::Seal).await
+    #[test]
+    fn a_rule_runs_when_a_space_that_it_waited_for_is_sealed() {
+        on_worker_stack(|| check_occupied_space(Meanwhile::Seal));
     }
 
     /// Another member caused the events with a change in another space, and may
@@ -17954,9 +17994,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// arrives starts it.
     #[test]
     fn an_answer_starts_an_agent_only_for_the_person_who_began() {
-        /// The stack of a directory worker. An evaluation nests deeply.
-        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
-        let test = async {
+        on_worker_stack(|| async {
             let principal = |seed: u8| SigningKey::from_seed(&[seed; 32]).did().digest();
             let (writer, sender) = ((5, Role::Writer), (6, Role::Sender));
             // The store does not return them in the order of their names.
@@ -17970,14 +18008,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             }
             check_agent_after_answers(&writers, false, true).await?;
             check_agent_after_answers(&[writer], true, false).await
-        };
-        let mut runtime = tokio::runtime::Builder::new_current_thread();
-        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
-        std::thread::scope(|scope| {
-            let thread = std::thread::Builder::new().stack_size(STACK);
-            let run = || runtime.unwrap().block_on(test).unwrap();
-            let run = thread.spawn_scoped(scope, run).unwrap();
-            run.join().unwrap();
         });
     }
 

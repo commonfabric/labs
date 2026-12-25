@@ -51,7 +51,7 @@ type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
 pub(in crate::directory) use issues::RuleRetry;
-pub(super) use issues::{RuleKey, Settled};
+pub(super) use issues::{CallReads, Chain, RuleKey, Settled};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
@@ -409,6 +409,7 @@ impl Live {
         combine: std::collections::BTreeSet<SpaceId>,
         origin: DeliveryOrigin,
     ) -> HostResult<(Store, crate::directory::engine::BrowserFrames)> {
+        let _t = crate::directory::application::tally::Site(5, std::time::Instant::now());
         // Only a contiguous application batch preserves the provider set.
         application
             .plans
@@ -2391,6 +2392,7 @@ impl Execution<'_> {
         full: bool,
         prefix: Option<&Prefix>,
     ) -> Result<Prepared, ReasonClass> {
+        let _t = crate::directory::application::tally::Site(3, std::time::Instant::now());
         let plan = &installed.plan;
         let assets;
         let checked;
@@ -5118,6 +5120,7 @@ fn commit(
     (overlay, requests, effects): Prepared,
     caller: Option<Caller<'_>>,
 ) -> binding::Result<BatchReport> {
+    let _t = crate::directory::application::tally::Site(4, std::time::Instant::now());
     commit_batch(
         None,
         None,

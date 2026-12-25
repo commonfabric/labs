@@ -1355,7 +1355,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (LANG-12). It is in the space scope unless a scope type wraps its result
   type argument, as `once<PerUser<Result>>(verb, event)`. A space-scope call
   whose event reads a field of the user scope is a compile error that offers
-  `PerUser`. In the space scope the event is sent after the commit that first
+  `PerUser`. What an instance shows has the scope of the field that holds the
+  instance. In the space scope the event is sent after the commit that first
   makes `event` a value other than `undefined` for a key under which none was
   sent. Nobody has to be reading: what sends it is the data and not demand. In
   the user scope it is sent for a user by that user's own act: a commit of
