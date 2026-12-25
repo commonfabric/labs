@@ -8,8 +8,9 @@ cf="$1"
 commit="$2"
 shift 2
 [ $# = 0 ] && exit 0
-old=$(deno run -A "$here/published.ts" "$commit" "$RUNNER_TEMP/release-before" | tail -1) || exit 1
-unset GH_TOKEN
+# Only the downloads get the token, and no program that a check starts.
+export -n GH_TOKEN
+old=$(GH_TOKEN="$GH_TOKEN" deno run -A "$here/published.ts" "$commit" "$RUNNER_TEMP/release-before" | tail -1) || exit 1
 failed=0
 
 # Runs "CF test" for each of two files.
@@ -19,7 +20,7 @@ both() { "$1" "$2" "$3" && "$1" "$2" "$4"; }
 # has no evidence of a press.
 earlier() {
   local before
-  before=$(deno run -A "$here/published.ts" 57846c0882 "$RUNNER_TEMP/without-evidence" | tail -1) || return 1
+  before=$(GH_TOKEN="$GH_TOKEN" deno run -A "$here/published.ts" 57846c0882 "$RUNNER_TEMP/without-evidence" | tail -1) || return 1
   if python3 -I "$here/press/check_commands.py" "$before" "$1" "$2"; then
     echo "== RESULT: FAULT, no difference to 57846c0882"
     return 1
@@ -28,7 +29,12 @@ earlier() {
 }
 
 for name in "$@"; do
-  out="$RUNNER_TEMP/$name"
+  # NAME@COMMIT has a release before of its own.
+  if [[ $name = *@* ]]; then
+    commit=${name#*@} name=${name%@*}
+    old=$(GH_TOKEN="$GH_TOKEN" deno run -A "$here/published.ts" "$commit" "$RUNNER_TEMP/release-$commit" | tail -1) || exit 1
+  fi
+  out="$RUNNER_TEMP/$name-$commit"
   stores="$here/stores/store_check.py"
   case $name in
     press) what="Evidence of a press"
@@ -55,6 +61,8 @@ for name in "$@"; do
       run=(earlier "$cf" "$out") ;;
     older-card) what="A card whose list has a new field after a save"
       run=(python3 -I "$here/rows/older_card.py" "$old" "$cf") ;;
+    optional-field) what="An optional field, with $commit as the release before"
+      run=(python3 -I "$here/rows/optional_field.py" "$old" "$cf") ;;
     spaces) what="The time to open 1,000 spaces"
       run=(python3 -I "$here/rows/spaces.py" "$cf" 1000 --services) ;;
     *) echo "No check has the name $name"; exit 2 ;;
