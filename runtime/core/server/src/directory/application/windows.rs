@@ -190,7 +190,13 @@ impl mounts::Source for DirectoryWindows<'_> {
             // The page is read again when one of these changes, also while the
             // reference cannot be used.
             self.windows.dependencies.extend(origin.instances());
-            return self.windows.patterns.find(self.live, self.peer, origin);
+            let program = self.windows.patterns.find(self.live, self.peer, origin)?;
+            // The store has no plan that was saved on a branch only.
+            for (hash, assets) in program.plans() {
+                let known = self.windows.assets.entry(hash);
+                known.or_insert_with(|| assets.clone());
+            }
+            return Some(program);
         }
         self.windows.dependencies.insert(id);
         let source = self

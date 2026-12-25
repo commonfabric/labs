@@ -646,6 +646,11 @@ impl Program {
         })
     }
 
+    /// The plans of this source, each with what it needs to run.
+    pub(super) fn plans(&self) -> impl Iterator<Item = (PlanHash, &Arc<PlanAssets>)> {
+        self.assets.entries.keys().map(|&hash| (hash, &self.assets))
+    }
+
     /// Finds the pattern of this source that had the plan `earlier` in another
     /// version of it. A source cannot link its own plan.
     pub(super) fn successor(&self, earlier: &VerifiedPlan) -> Option<Self> {
