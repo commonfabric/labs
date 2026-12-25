@@ -32,7 +32,7 @@ export default pattern((s: PatternState<State>) => ({
       <h6>
         {s.title || <b>no title</b>}
         {s.note ?? <i>no note</i>}
-        {s.open ? s.rows.map((row) => <u>{row.name}</u>) : null}
+        {s.open ? s.rows.map((row) => <b>{row.name}</b>) : null}
       </h6>
       <p>
         {s.open && s.title && <b>{s.title.length}</b>}

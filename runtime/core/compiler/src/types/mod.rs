@@ -1496,7 +1496,7 @@ impl<'a> Checker<'a, '_> {
         let [(_, a), (_, b)] = &sides;
         if child && !matches!(b, T::Null | T::Undefined) && self.differ(a, b)? {
             for (side, ty) in &sides {
-                self.showable(*side, ty)?;
+                self.showable(side, ty)?;
             }
             return Ok(T::View);
         }
