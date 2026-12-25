@@ -1324,6 +1324,31 @@ fn t_store_34_a_small_commit_does_not_wait_for_a_copy_of_the_log() {
     assert!(release.join().unwrap());
 }
 
+/// A copy leaves out what is committed after it has started, so a wait for one
+/// that was under way does not show that the log is copied.
+#[cfg(feature = "test-support")]
+#[test]
+fn t_store_34_a_copy_under_way_does_not_count_as_a_copy_of_the_whole_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let held = store.hold_log_copies_for_test().unwrap();
+    store.fill_wal_for_test(COMMIT_PAGES as u32).unwrap();
+    assert!(store.is_copying_log());
+    let (ended, wait) = mpsc::channel();
+    let wait_for_copy = || {
+        let ended = ended.clone();
+        let copied = move |copied| ended.send(copied).unwrap();
+        store.copy_log(copied).unwrap();
+    };
+    wait_for_copy();
+    drop(held);
+    assert!(!wait.recv_timeout(Duration::from_secs(60)).unwrap());
+    assert!(!store.is_copying_log());
+    wait_for_copy();
+    assert!(wait.recv_timeout(Duration::from_secs(60)).unwrap());
+}
+
 #[test]
 fn t_store_8_bounded_wal_with_readers_and_reopen() {
     verify_wal(500);
@@ -2019,7 +2044,7 @@ fn t_store_8_rejects_a_transaction_over_the_frame_budget_and_reopens() {
     ));
     let work = store.take_work();
     assert_eq!(work.transactions, 0);
-    // Half of the frame allowance plus one WAL header.
+    // At most half of the longest log, and one WAL header.
     assert!(
         work.bytes_written <= (store.wal_bound_bytes() + 32) / 2,
         "{work:?}"

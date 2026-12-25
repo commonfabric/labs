@@ -741,15 +741,17 @@ A _position_ is a point in a space's order of commits.
   Only one that finds more waits in its turn for the copy. A large event, of
   more than 32 KiB, such as a batch of an import, starts only while the log has
   less than 12,288 pages. Otherwise it waits outside the space's turn until the
-  log is copied, so that the events of other sessions go on. Later events of its
-  own session wait behind it and keep their order, within the bounds that
+  log is copied, so that the events of other sessions go on. Later events of
+  its own session wait behind it and keep their order, within the bounds that
   [XSPACE-66](12-across-spaces-and-servers.md) sets for events that wait. The
   event waits until a copy has left almost nothing, and for three copies at
   most: one that was already running, one of the rest, and one of what others
-  wrote meanwhile. Then it copies what is left in its turn. The log never has
-  more than 36,864 pages, because the largest commit of STORE-83 adds 12,288.
-  This holds for the events in a space's queue. Rules, merges and events on a
-  branch have room up to the first number.
+  wrote meanwhile. Then it copies what is left in its turn. Until the copy of a
+  full log has ended, the space's maintenance waits too: merges of the text
+  index would take the room from the small events. The log never has more than
+  36,864 pages, because the largest commit of STORE-83 adds 12,288. This holds
+  for the events in a space's queue. Rules, merges and events on a branch have
+  room up to the first number.
 - **STORE-53.** Every connection sets a busy timeout. A read transaction
   lasts for one request, so no reader holds the log back indefinitely.
 - **STORE-54.** The binding counts rows read, rows written, pages read,
@@ -1166,11 +1168,12 @@ after the database is closed and reopened.
   the background that ends with an error of the disk refuses the next write, and
   one that finds the disk full does not.
 - **T-STORE-34. A copy of the log beside saves.** While the log is full and its
-  copy is held, a small transaction commits. One session sends a large event and
-  a small one, and another session sends a small one. The other session's event
-  commits. A large event that follows one its session has to repeat is answered
-  `busy` at once. After the copy has gone on, the first session's events commit in
-  their order, and the log has room again.
+  copy is held, a small transaction commits. One session sends a large event
+  and a small one, and another session sends a small one. The other session's
+  event commits, and maintenance waits. A copy that was already running does
+  not count as one that left almost nothing. A large event that follows one its
+  session has to repeat is answered `busy` at once. After the copy has gone on,
+  the first session's events commit in their order, and the log has room again.
 
 ## Interfaces to other modules
 

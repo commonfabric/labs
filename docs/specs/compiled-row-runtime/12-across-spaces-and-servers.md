@@ -315,10 +315,12 @@ over authenticated peer connections as follows:
   that space wait behind it and keep their order. When an answer arrives,
   the event is admitted again and runs from the start under the same event
   identifier. An event asks at most three times and waits at most five
-  seconds in all. A session has at most eight such events in a space, and a
-  space has at most sixty-four. Past any of these bounds, or when the peer
-  cannot be reached, the event is refused as unavailable with nothing
-  recorded, and the client can send the same event again. A refusal by the
+  seconds in all. Past these bounds, or when the peer cannot be reached, the
+  event is refused as unavailable with nothing recorded, and the client can
+  send the same event again. Both bounds begin again after a wait for the log
+  (STORE-94), because a copy can expire meanwhile. A session has at most eight
+  events that wait in a space, and a space has at most sixty-four. The next one
+  is answered `busy` (SERVER-21). A refusal by the
   other server reads as `NotFound` (XSPACE-56). A handler can store, pass,
   and compare a reference to the instance. It is refused as unavailable,
   again with nothing recorded, when it reads a value of the instance,

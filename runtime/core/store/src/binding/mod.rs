@@ -1809,11 +1809,18 @@ impl Store {
         Ok(self.checkpointer.is_some() && self.wal_bytes()? >= full)
     }
 
+    /// Whether the log is being copied on another connection.
+    pub fn is_copying_log(&self) -> bool {
+        self.checkpointer
+            .as_ref()
+            .is_some_and(Checkpointer::is_running)
+    }
+
     /// Copies the log into the database file on another connection, while
     /// reads and commits go on. When that has ended, calls `copied` with whether
     /// almost nothing is left to copy. If a copy is already running, waits for
-    /// that one, which can leave out the last commits. `copied` is dropped if the
-    /// copy panics.
+    /// that one, which can leave out the last commits, and says `false`.
+    /// `copied` is dropped if the copy panics.
     pub fn copy_log(&self, copied: impl FnOnce(bool) + Send + 'static) -> Result<()> {
         self.checkpointer()?.passive_then(copied);
         Ok(())

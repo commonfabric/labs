@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -196,9 +196,12 @@ impl Drop for Peer {
 }
 
 /// A queued event that its session has to send again, because it was answered
-/// `busy` in its turn.
+/// `busy`.
 struct Repeat {
     event: Vec<u8>,
+    /// The event's place among those of the space's queue. Earlier ones that
+    /// still wait there go on. Zero if none can.
+    order: u64,
     /// When the session's later events stop waiting for it.
     until: std::time::Instant,
 }
@@ -542,31 +545,43 @@ impl Peer {
     /// `event` again, so that they keep their order (SERVER-21). An event that
     /// did not come from the queue does not return through it.
     pub(super) fn await_repeat(&self, admission: &Admission, space: SpaceId, event: &[u8]) {
-        if admission.aside.is_none() {
-            return;
+        if admission.aside.is_some() {
+            self.await_repeat_at(space, event, 0);
         }
+    }
+
+    /// Makes the events after place `order` wait until `event` comes again. If
+    /// they wait for an earlier event already, it stays that one.
+    fn await_repeat_at(&self, space: SpaceId, event: &[u8], order: u64) {
         let now = std::time::Instant::now();
         let mut repeats = self.repeats.lock().unwrap();
         repeats.retain(|_, repeat| now < repeat.until);
-        repeats.insert(
-            space,
-            Repeat {
-                event: event.to_vec(),
-                until: now + Repeat::WAIT,
-            },
-        );
+        if repeats
+            .get(&space)
+            .is_some_and(|repeat| repeat.event != event && repeat.order < order)
+        {
+            return;
+        }
+        let repeat = Repeat {
+            event: event.to_vec(),
+            order,
+            until: now + Repeat::WAIT,
+        };
+        repeats.insert(space, repeat);
     }
 
-    /// Whether `event` has to wait for an earlier event of this session.
-    fn awaits_repeat(&self, space: SpaceId, event: &[u8]) -> bool {
+    /// Whether `event` at place `order` has to wait for an earlier event of
+    /// this session.
+    fn awaits_repeat(&self, space: SpaceId, event: &[u8], order: u64) -> bool {
         let mut repeats = self.repeats.lock().unwrap();
-        let waits = repeats.get(&space).is_some_and(|repeat| {
-            repeat.event != event && std::time::Instant::now() < repeat.until
-        });
-        if !waits {
+        let Some(repeat) = repeats.get(&space) else {
+            return false;
+        };
+        if repeat.event == event || std::time::Instant::now() >= repeat.until {
             repeats.remove(&space);
+            return false;
         }
-        waits
+        repeat.order < order
     }
 
     /// Answers a post-commit gate refusal without acknowledging `Committed`:
@@ -1356,6 +1371,8 @@ struct Waiting {
     extensions: Options,
     done: tokio::sync::oneshot::Sender<HostResult<()>>,
     bytes: usize,
+    /// Rises with each event that joins a queue.
+    order: u64,
     fetches: Fetches,
     /// How often this event has waited for a copy of the space's log.
     log_waits: usize,
@@ -1395,8 +1412,9 @@ pub(super) struct Pending {
     in_flight: usize,
     /// Whether a task drains the queue.
     running: bool,
-    /// The sessions whose first event waits for a remote image. The rest of
-    /// each queue waits behind that event, so the session's order holds.
+    /// The sessions whose first event waits for a remote image or for a copy of
+    /// the log. The rest of each queue waits behind that event, so the session's
+    /// order holds.
     aside: BTreeMap<SpaceId, std::collections::VecDeque<Waiting>>,
     aside_bytes: usize,
 }
@@ -1506,6 +1524,14 @@ impl Waiting {
     fn defer(self) {
         self.peer.defer(&self.request);
         let _ = self.done.send(Ok(()));
+    }
+
+    /// Answers `busy` because too many events wait already. The session's later
+    /// events then wait until it sends this one again (SERVER-21).
+    fn overflow(self, space: SpaceId) {
+        let event = &self.event().client_event_id;
+        self.peer.await_repeat_at(space, event, self.order);
+        self.defer();
     }
 
     /// Ends the event without settling it, so its sender can repeat it.
@@ -1664,6 +1690,8 @@ impl Shared {
         let Request::View(ClientMessage::Event(m), _) = &request else {
             unreachable!()
         };
+        // Zero is before every place.
+        static ORDER: AtomicU64 = AtomicU64::new(1);
         let id: SpaceId = m.space.as_slice().try_into()?;
         let (done, wait) = tokio::sync::oneshot::channel();
         {
@@ -1684,13 +1712,13 @@ impl Shared {
                 extensions,
                 done,
                 bytes,
+                order: ORDER.fetch_add(1, Ordering::Relaxed),
                 fetches: Fetches::default(),
                 log_waits: 0,
             };
             if lane.aside.contains_key(&item.peer.id) {
                 if let Some(item) = lane.hold(item) {
-                    item.peer.defer(&item.request);
-                    return Ok(());
+                    item.overflow(id);
                 }
             } else {
                 lane.bytes += bytes;
@@ -1791,7 +1819,7 @@ impl Shared {
             }
         }
         for item in deferred {
-            item.defer();
+            item.overflow(id);
         }
     }
 
@@ -1923,7 +1951,8 @@ impl Shared {
         while let Next::Batch(batch) = &mut next
             && let Some(item) = lane.queue.front()
         {
-            if item.peer.awaits_repeat(id, &item.event().client_event_id) {
+            let event = &item.event().client_event_id;
+            if item.peer.awaits_repeat(id, event, item.order) {
                 lane.bytes -= item.bytes;
                 deferred.extend(lane.queue.pop_front());
                 continue;
@@ -1982,7 +2011,8 @@ impl Shared {
                     use commonfabric_core_store::binding::Error;
                     let reset = turn.slot.live.as_ref()?.core.store().reset_wal();
                     match reset {
-                        // The commit has room even if a reader is in the way.
+                        // If a reader is in the way, the commit still has room,
+                        // unless small ones have filled the log meanwhile.
                         Ok(()) | Err(Error::CheckpointBusy) => full = false,
                         Err(error) => {
                             turn.slot.fence(&error);
@@ -2111,6 +2141,7 @@ impl Shared {
                 extensions,
                 done,
                 bytes,
+                order,
                 fetches,
                 log_waits,
                 ..
@@ -2148,6 +2179,7 @@ impl Shared {
                         extensions,
                         done,
                         bytes,
+                        order,
                         fetches,
                         log_waits,
                     };
@@ -7191,19 +7223,29 @@ pub(super) mod tests {
         let expect = |remaining: Duration| {
             let repeat = Repeat {
                 event: first.to_vec(),
+                order: 7,
                 until: Instant::now() + remaining,
             };
             peer.repeats.lock().unwrap().insert(space, repeat);
         };
 
         expect(Duration::from_secs(60));
-        assert!(peer.awaits_repeat(space, &later));
-        assert!(!peer.awaits_repeat(other, &later));
-        assert!(!peer.awaits_repeat(space, &first));
-        assert!(!peer.awaits_repeat(space, &later));
+        assert!(peer.awaits_repeat(space, &later, 8));
+        assert!(!peer.awaits_repeat(other, &later, 8));
+        // The events that the session sent before it go on.
+        assert!(!peer.awaits_repeat(space, &[0; 32], 6));
+        assert!(!peer.awaits_repeat(space, &first, 9));
+        assert!(!peer.awaits_repeat(space, &later, 10));
 
         expect(Duration::ZERO);
-        assert!(!peer.awaits_repeat(space, &later));
+        assert!(!peer.awaits_repeat(space, &later, 8));
+
+        // The earliest of several events is the one to wait for.
+        peer.await_repeat_at(space, &first, 11);
+        peer.await_repeat_at(space, &later, 12);
+        assert!(peer.awaits_repeat(space, &later, 13));
+        assert!(!peer.awaits_repeat(space, &first, 14));
+        assert!(!peer.awaits_repeat(space, &later, 15));
         Ok(())
     }
 

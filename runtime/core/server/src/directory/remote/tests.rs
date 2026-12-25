@@ -879,6 +879,12 @@ async fn t_store_34_a_large_event_waits_for_the_log_without_the_turn() -> HostRe
     assert!(!import.is_finished() && !after.is_finished());
     assert!(importer.is_silent());
 
+    // The work in the background leaves the room in the log to such events.
+    let mut turn = host.directory.shared.turn(host.home).await?;
+    let live = turn.slot.live.as_mut().unwrap();
+    assert!(live.application.maintain(&mut live.core).is_err());
+    drop(turn);
+
     // An event behind an earlier one that its sender repeats does not wait here.
     let mut admission = Admission::default();
     admission.aside = Some(Default::default());
@@ -938,6 +944,40 @@ async fn an_arriving_image_commits_the_event_once_and_updates_live_views() -> Ho
     host.peers.answer(ready(profile("Grace", 2)));
     assert_eq!(viewer.texts().await, ["Grace"]);
     assert!(writer.is_silent());
+    Ok(())
+}
+
+/// Eight events of a session can wait. Nothing that it sends after the ninth
+/// runs before the ninth.
+#[tokio::test]
+async fn an_event_past_those_that_wait_keeps_its_place() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let mut writer = host.connect();
+    let mut waiting = vec![host.send(&writer, host.remote("addProfile", 1))];
+    host.requests.recv().await.unwrap();
+    for id in 2..=8 {
+        waiting.push(host.send(&writer, host.sign("early", id)));
+    }
+    let ninth = host.settle(&mut writer, host.sign("late", 9)).await?;
+    assert!(matches!(ninth, Outcome::Busy { .. }), "{ninth:?}");
+
+    host.peers.answer(ready(profile("Ada", 1)));
+    let mut last = 0;
+    for id in 1..=8 {
+        let (settled, outcome) = writer.outcome().await;
+        assert_eq!(settled, [id; 32]);
+        let position = committed(outcome);
+        assert!(position > last);
+        last = position;
+    }
+    for sent in waiting {
+        sent.await??;
+    }
+    let tenth = host.settle(&mut writer, host.sign("late", 10)).await?;
+    assert!(matches!(tenth, Outcome::Busy { .. }), "{tenth:?}");
+    for id in [9, 10] {
+        committed(host.settle(&mut writer, host.sign("late", id)).await?);
+    }
     Ok(())
 }
 

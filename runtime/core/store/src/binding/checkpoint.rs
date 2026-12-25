@@ -140,14 +140,11 @@ impl Checkpointer {
         if self.failed.get() {
             return Err(Error::CheckpointClosed);
         }
-        let mut state = self.state.borrow_mut();
-        if let State::Running(receiver, _) = &*state {
-            // The next barrier reports a pool that has ended.
-            let Ok(connection) = receiver.try_recv() else {
-                return Ok(());
-            };
-            *state = State::Ready(connection);
+        // The next barrier reports a pool that has ended.
+        if self.take_back().is_err() {
+            return Ok(());
         }
+        let mut state = self.state.borrow_mut();
         let State::Ready(connection) = &mut *state else {
             unreachable!()
         };
@@ -158,15 +155,27 @@ impl Checkpointer {
         Err(error)
     }
 
-    /// Coalesces requests while the connection is queued or in use.
-    pub(super) fn passive(&self) {
+    /// Takes the connection back if the last passive checkpoint has ended.
+    fn take_back(&self) -> std::result::Result<(), TryRecvError> {
         let mut state = self.state.borrow_mut();
         if let State::Running(receiver, _) = &*state {
-            match receiver.try_recv() {
-                Ok(connection) => *state = State::Ready(connection),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
-            }
+            let connection = receiver.try_recv()?;
+            *state = State::Ready(connection);
         }
+        Ok(())
+    }
+
+    /// Whether a passive checkpoint is queued or running.
+    pub(super) fn is_running(&self) -> bool {
+        self.take_back() == Err(TryRecvError::Empty)
+    }
+
+    /// Coalesces requests while the connection is queued or in use.
+    pub(super) fn passive(&self) {
+        if self.take_back().is_err() {
+            return;
+        }
+        let mut state = self.state.borrow_mut();
         if matches!(&*state, State::Ready(connection)
             if connection.error.as_ref().is_some_and(is_disk_failure))
         {
@@ -191,9 +200,11 @@ impl Checkpointer {
 
     /// Requests a passive checkpoint, or uses the one that is queued or
     /// running. When it has ended, calls `ended` with whether less than one
-    /// ordinary checkpoint is left to copy. Drops `ended` if the checkpoint
-    /// panics.
+    /// ordinary checkpoint is left to copy. One that was running does not
+    /// count the commits since it started, so `ended` then gets `false`. Drops
+    /// `ended` if the checkpoint panics.
     pub(super) fn passive_then(&self, ended: impl FnOnce(bool) + Send + 'static) {
+        let joined = self.take_back().is_err();
         self.passive();
         let waiting = match &*self.state.borrow() {
             State::Running(_, waiting) => waiting.upgrade(),
@@ -202,7 +213,7 @@ impl Checkpointer {
         if let Some(waiting) = waiting
             && let Some(waiting) = &mut *waiting.lock().expect("checkpoint waiters")
         {
-            waiting.push(Box::new(ended));
+            waiting.push(Box::new(move |copied| ended(copied && !joined)));
             return;
         }
         ended(false);
