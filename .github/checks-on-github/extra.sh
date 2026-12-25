@@ -38,6 +38,18 @@ earlier() {
   echo "== RESULT: the check fails with 57846c0882, as it has to"
 }
 
+# Succeeds if the check of the open tab, damaged as KIND says, prints WANTED.
+damaged() { # KIND WANTED OLD NEW DIR
+  deno run -A "$here/open-tab/open_tab.ts" "$3" "$4" "$5" "--break=$1" 2>&1 |
+    tee "$5.damaged"
+  if grep -q "$2" "$5.damaged"; then
+    echo "== RESULT: the check notices --break=$1, as it has to"
+  else
+    echo "== RESULT: FAULT, the check does not notice --break=$1"
+    return 1
+  fi
+}
+
 for name in "$@"; do
   # NAME@COMMIT has a release before of its own.
   if [[ $name = *@* ]]; then
@@ -87,6 +99,12 @@ for name in "$@"; do
       run=(patterns "$cf" "$old") ;;
     spaces) what="The time to open 1,000 spaces"
       run=(python3 -I "$here/rows/spaces.py" "$cf" 1000 --services) ;;
+    open-tab) what="A tab that stays open while the program changes, with $commit as the release before"
+      run=(deno run -A "$here/open-tab/open_tab.ts" "$old" "$cf" "$out") ;;
+    open-tab-frames | open-tab-text) what="The same with a damaged tab (${name#open-tab-})"
+      run=(damaged "${name#open-tab-}" "^== RESULT: [0-9]* faults" "$old" "$cf" "$out") ;;
+    open-tab-reload) what="The same with a tab that is loaded again"
+      run=(damaged reload "the tab was RELOADED" "$old" "$cf" "$out") ;;
     *) echo "No check has the name $name"; exit 2 ;;
   esac
   echo "::group::$what"

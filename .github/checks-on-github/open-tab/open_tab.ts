@@ -1,0 +1,692 @@
+/**
+ * Checks that a browser tab that is open during a deployment goes on working.
+ *
+ *   deno run -A open_tab.ts OLD NEW DIR [--break=KIND]
+ *
+ * OLD and NEW are two `cf` programs with the page built in, as they are
+ * published. Chrome is the program that `CHROME_PATH` names, or the installed
+ * one. DIR is created and holds the deployment,
+ * the logs of both programs and what each tab received. `page.tsx` and
+ * `counter.tsx` lie beside this file.
+ *
+ * 1. OLD serves a new deployment. A tab opens the page. OLD stops, and NEW
+ *    starts on the same folder and port. The tab stays open.
+ * 2. NEW still runs, and another tab opens the page. NEW stops, and OLD starts
+ *    on the same folder and port, as at a rollback. The tab stays open.
+ *
+ * Each button is pressed in the tab before and after the change of program.
+ * After each press, the text of the tab has to be the one of a page opened just
+ * then in another browser profile, and `cf read` has to return the same values.
+ *
+ * `--break` damages the tab on purpose, to show that the check notices it:
+ * `frames` drops what the second program sends to the tab after it reconnected,
+ * `text` changes one row on the page, and `reload` reloads the tab.
+ *
+ * Ends with 0 if there is no fault, and with 1 otherwise.
+ */
+
+/// <reference lib="dom" />
+
+import {
+  type BrowserContext,
+  chromium,
+  type Page,
+} from "npm:playwright-core@1.66.1";
+
+/** How long a condition may take, in milliseconds. A busy machine is slow. */
+const DEADLINE = 60_000;
+
+/** The same after the first fault, so that a broken tab ends the run soon. */
+const DEADLINE_AFTER_FAULT = 10_000;
+
+/** The whole run ends as a fault after this time. */
+const LONGEST_RUN = 15 * 60_000;
+
+const paths = Deno.args.filter((arg) => !arg.startsWith("--"));
+const options = Deno.args.filter((arg) => arg.startsWith("--"));
+const broken = options[0]?.replace("--break=", "");
+if (
+  paths.length !== 3 || options.length > 1 ||
+  broken !== undefined && !["frames", "text", "reload"].includes(broken)
+) {
+  console.error("open_tab.ts OLD NEW DIR [--break=frames|text|reload]");
+  Deno.exit(2);
+}
+const [old, next] = await Promise.all(
+  paths.slice(0, 2).map((path) => Deno.realPath(path)),
+);
+const chrome = Deno.env.get("CHROME_PATH") ?? [
+  "/opt/google/chrome/chrome",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+].find((path) => {
+  try {
+    return Deno.statSync(path).isFile;
+  } catch {
+    return false;
+  }
+});
+if (!chrome) {
+  console.error("There is no Chrome. Set CHROME_PATH to the program.");
+  Deno.exit(2);
+}
+await Deno.mkdir(paths[2]); // Fails if the folder exists.
+const dir = await Deno.realPath(paths[2]);
+for (const name of ["page.tsx", "counter.tsx"]) {
+  await Deno.writeTextFile(
+    `${dir}/${name}`,
+    await Deno.readTextFile(new URL(name, import.meta.url)),
+  );
+}
+await Deno.mkdir(`${dir}/home`);
+// The person who owns the space. The key exists only for this run.
+const seed = crypto.getRandomValues(new Uint8Array(32));
+await Deno.writeFile(`${dir}/owner`, seed, { mode: 0o600 });
+
+const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+const host = `127.0.0.1:${listener.addr.port}`;
+listener.close();
+
+// The programs get no setting and no token of the person who runs the check.
+const env: Record<string, string> = Object.fromEntries(
+  Object.entries(Deno.env.toObject()).filter(([name]) =>
+    !name.startsWith("CF_") && !/TOKEN|SECRET/.test(name)
+  ),
+);
+Object.assign(env, {
+  HOME: `${dir}/home`,
+  CF_KEY_FILE: `${dir}/owner`,
+  CF_SERVER: `ws://${host}`,
+  CF_JOURNAL: `${dir}/journal`,
+});
+
+const began = Date.now();
+const faults: string[] = [];
+const summary: string[] = [];
+const seconds = () => `${((Date.now() - began) / 1000).toFixed(0)} s`;
+
+function info(text: string) {
+  console.log(`   info  ${text}`);
+}
+
+function expect(what: string, ok: boolean, seen: unknown = "") {
+  if (ok) return console.log(`   ok    ${what}`);
+  const text = typeof seen === "string" ? seen : JSON.stringify(seen);
+  console.log(`   FAULT ${what}\n         ${text.slice(0, 1500)}`);
+  faults.push(what);
+}
+
+/** Calls `read` until `ok` accepts its result, and returns the last result. */
+async function until<T>(
+  read: () => Promise<T>,
+  ok: (value: T) => boolean,
+): Promise<T> {
+  const end = Date.now() + (faults.length ? DEADLINE_AFTER_FAULT : DEADLINE);
+  while (true) {
+    const value = await read();
+    if (ok(value) || Date.now() > end) return value;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+const same = (a: unknown, b: unknown) =>
+  JSON.stringify(a) === JSON.stringify(b);
+
+// ---- The programs ----
+
+interface Server {
+  binary: string;
+  name: string;
+  log: string;
+  child: Deno.ChildProcess;
+  ended: boolean;
+}
+let server: Server | undefined;
+
+/** How many times a server was started. Each start has a log of its own. */
+let starts = 0;
+
+/** Runs a command of the program whose server runs, and returns its reply. */
+// deno-lint-ignore no-explicit-any
+async function cf(...args: string[]): Promise<any> {
+  const { stdout, stderr } = await new Deno.Command(server?.binary ?? old, {
+    args,
+    env,
+    clearEnv: true,
+    cwd: dir,
+    signal: AbortSignal.timeout(2 * DEADLINE),
+  }).output();
+  const out = new TextDecoder().decode(stdout).trim();
+  try {
+    return JSON.parse(out.split("\n").at(-1)!);
+  } catch {
+    const error = new TextDecoder().decode(stderr);
+    return { status: "no reply", out: out.slice(-600), error };
+  }
+}
+
+/** Runs a command whose failure ends the check. */
+async function must(...args: string[]) {
+  const reply = await cf(...args);
+  if (reply.status === "committed") return reply;
+  throw new Error(`cf ${args[0]}: ${JSON.stringify(reply).slice(0, 2000)}`);
+}
+
+async function start(binary: string, name: string) {
+  const log = `${dir}/${++starts}-${name}.log`;
+  const file = await Deno.open(log, { createNew: true, append: true });
+  const child = new Deno.Command(binary, {
+    args: ["serve", "deployment", "--listen", host].concat(
+      ["--compile-mode", "in-process"],
+    ),
+    env,
+    clearEnv: true,
+    cwd: dir,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  // Both streams go to one file, in the order in which they arrive.
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.pipeTo(
+      new WritableStream({
+        async write(chunk) {
+          await file.write(chunk);
+        },
+      }),
+    ).catch(() => {});
+  }
+  const started: Server = { binary, name, log, child, ended: false };
+  child.status.then(() => started.ended = true);
+  server = started;
+  await until(
+    () => Deno.readTextFile(log),
+    (text) => started.ended || text.includes("listening on"),
+  );
+  const text = await Deno.readTextFile(log);
+  if (started.ended || !text.includes("listening on")) {
+    if (started.ended) server = undefined;
+    throw new Error(`${name} does not listen: ${text.slice(-2000)}`);
+  }
+}
+
+/** Stops the server as an operator does, and shows what it wrote. */
+async function stop() {
+  if (!server) return;
+  const { child, log, name } = server;
+  const kill = setTimeout(() => child.kill("SIGKILL"), DEADLINE);
+  if (!server.ended) child.kill("SIGINT");
+  const { signal } = await child.status;
+  clearTimeout(kill);
+  server = undefined;
+  const lines = (await Deno.readTextFile(log)).split("\n")
+    .filter((line) => line && !line.includes("listening on"));
+  for (const line of [...new Set(lines)].slice(0, 10)) {
+    console.log(`   log:  ${line.slice(0, 400)}`);
+  }
+  expect(`${name} stops when it is asked to`, signal !== "SIGKILL", signal);
+  const bad = lines.filter((line) => /fenced|panicked/.test(line));
+  expect(`${name} closes no space and does not panic`, !bad.length, bad);
+}
+
+/** The folder of the browser files that the running program serves. */
+async function servedBuild() {
+  const response = await fetch(`http://${host}/`);
+  const page = await response.text();
+  const build = /\/assets\/([a-f0-9]{64})\/commonfabric_core_wasm\.wasm/
+    .exec(page)?.[1];
+  if (build) return build;
+  throw new Error(
+    `${server?.name} serves no page (${response.status}). Was it built without the page?`,
+  );
+}
+
+// ---- The pages ----
+
+interface Tab {
+  page: Page;
+  build: string;
+
+  /** Connections of the tab that delivered something, oldest first. */
+  connections: Set<unknown>;
+
+  /** Builds whose files the tab asked for. */
+  builds: Set<string>;
+
+  /** Whether the page was loaded again since it was opened. */
+  reloaded(): Promise<boolean>;
+}
+
+/**
+ * Returns the visible lines of the pattern as a person sees them, also inside
+ * shadow roots, and the message of the shell about the connection.
+ */
+function visibleLines(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const lines: string[] = [];
+    const blocks = new Set(["MAIN", "P", "BUTTON", "UL", "LI", "SPAN"]);
+    let line = "";
+    function end() {
+      const text = line.replace(/\s+/g, " ").trim();
+      if (text) lines.push(text);
+      line = "";
+    }
+    function visit(node: Node) {
+      if (node instanceof Text) line += node.data;
+      if (node instanceof Element) {
+        if (["STYLE", "SCRIPT", "TEMPLATE"].includes(node.tagName)) return;
+        const style = getComputedStyle(node);
+        if (style.display === "none" || style.visibility === "hidden") return;
+        const block = blocks.has(node.tagName) || style.display !== "inline";
+        if (block) end();
+        const slotted = node instanceof HTMLSlotElement
+          ? node.assignedNodes()
+          : [];
+        const children = slotted.length
+          ? slotted
+          : (node.shadowRoot ?? node).childNodes;
+        for (const child of children) visit(child);
+        if (block) end();
+      }
+    }
+    visit(document.body);
+    return lines;
+  });
+}
+
+const signedIn = new WeakSet<BrowserContext>();
+
+/** Opens the page in a new tab. The first tab of a profile signs in. */
+async function open(context: BrowserContext, path: string, log?: string) {
+  const page = await context.newPage();
+  const connections = new Set<unknown>();
+  const builds = new Set<string>();
+  function note(text: string) {
+    if (!log) return;
+    const time = new Date().toISOString();
+    Deno.writeTextFileSync(`${dir}/${log}`, `${time} ${text}\n`, {
+      append: true,
+    });
+  }
+  page.on("pageerror", (error) => note(`error ${error.message}`));
+  page.on("console", (message) => note(`${message.type()} ${message.text()}`));
+  page.on("load", () => note(`loaded ${new URL(page.url()).pathname}`));
+  page.on("request", (request) => {
+    const build = /\/assets\/([a-f0-9]{64})\//.exec(request.url())?.[1];
+    if (build) builds.add(build);
+  });
+  page.on("websocket", (socket) => {
+    note("connects");
+    socket.on("framereceived", ({ payload }) => {
+      connections.add(socket);
+      // The sixth byte of a message is its kind.
+      const kind = typeof payload === "string" ? "text" : payload[5];
+      note(`received kind ${kind}, ${payload.length} bytes`);
+    });
+    socket.on("framesent", ({ payload }) => {
+      note(`sent ${payload.length} bytes`);
+    });
+    socket.on("close", () => note("connection closed"));
+  });
+  if (broken === "frames" && log) {
+    let connected = 0;
+    await page.routeWebSocket(/.*/, (socket) => {
+      const mine = ++connected;
+      const upstream = socket.connectToServer();
+      upstream.onMessage((message) => {
+        if (dropping && mine === connected) note("DROPPED the next message");
+        else socket.send(message);
+      });
+    });
+  }
+  const key = seed.toBase64({ alphabet: "base64url", omitPadding: true });
+  await page.goto(
+    `http://${host}${path}${signedIn.has(context) ? "" : `#k=${key}`}`,
+    { timeout: DEADLINE },
+  );
+  if (!signedIn.has(context)) {
+    await page.getByRole("button", { name: "Sign in", exact: true })
+      .click({ timeout: DEADLINE });
+    signedIn.add(context);
+  }
+  await page.getByRole("button", { name: "Press here", exact: true })
+    .waitFor({ timeout: DEADLINE });
+  await page.evaluate(() => {
+    Object.assign(globalThis, { openTabCheck: true });
+  });
+  const tab: Tab = {
+    page,
+    connections,
+    builds,
+    build: await page.evaluate(() =>
+      performance.getEntriesByType("resource").map(({ name }) =>
+        /\/assets\/([a-f0-9]{64})\/commonfabric_core_wasm\.wasm/.exec(name)
+          ?.[1]
+      ).find(Boolean) ?? "unknown"
+    ),
+    reloaded: () => page.evaluate(() => !("openTabCheck" in globalThis)),
+  };
+  return tab;
+}
+
+/** Set by `--break=frames` once the tab has the second program. */
+let dropping = false;
+
+// ---- The steps ----
+
+/** What the presses so far have to give. */
+const model = { total: 0, made: 0, rows: [] as string[] };
+
+/** The lines of the pattern, without the one that belongs to the tab. */
+const wantedLines = () => [
+  "Press here",
+  `Other instance: ${model.total}`,
+  "Add to the other instance",
+  `Rows: ${model.rows.length}`,
+  "Add a row",
+  ...model.rows.flatMap((row) => [`Drawn ${row}`, `Remove ${row}`]),
+];
+
+/** Splits the lines of a page into those for everyone and the tab's own. */
+function split(lines: string[]) {
+  const own = lines.filter((line) => line.startsWith("In this tab:"));
+  return { own, shared: lines.filter((line) => !own.includes(line)) };
+}
+
+const includesAll = (lines: string[], wanted: string[]) =>
+  lines.join("\n").includes(wanted.join("\n"));
+
+/** Returns the only scalar in a record, whose fields have numbers as names. */
+const leaf = (value: unknown): unknown =>
+  value !== null && typeof value === "object"
+    ? leaf(Object.values(value)[0])
+    : value;
+
+/** Reads the exports of both instances as a client without a page. */
+async function stored(page: string, counter: string) {
+  const [titles, total] = await Promise.all([
+    cf("read", `${page}/titles`, "--count", "50"),
+    cf("read", `${counter}/total`),
+  ]);
+  // deno-lint-ignore no-explicit-any
+  const values = (reply: any) => {
+    const fields = new Map(
+      // deno-lint-ignore no-explicit-any
+      (reply.edits ?? []).filter((edit: any) => edit.fields)
+        // deno-lint-ignore no-explicit-any
+        .map((edit: any) => [edit.address, leaf(edit.fields)]),
+    );
+    return reply.rows?.map((row: string) => fields.get(row)) ?? reply;
+  };
+  return { rows: values(titles), total: values(total)[0] };
+}
+
+interface Subject {
+  tab: Tab;
+  presses: number;
+  path: string;
+  instance: string;
+  counter: string;
+  others: BrowserContext;
+}
+
+/** Presses one button in the tab and compares the three sources. */
+async function press(subject: Subject, name: string, change: () => void) {
+  const { tab, path, instance, counter, others } = subject;
+  try {
+    await tab.page.getByRole("button", { name, exact: true }).click({
+      timeout: faults.length ? DEADLINE_AFTER_FAULT : DEADLINE,
+    });
+  } catch (error) {
+    const lines = await visibleLines(tab.page).catch(String);
+    return expect(`the tab has the button "${name}"`, false, {
+      error: String(error).split("\n")[0],
+      lines,
+    });
+  }
+  change();
+  const wanted = wantedLines();
+  const own = [`In this tab: ${subject.presses}`];
+  const shown = split(
+    await until(() => visibleLines(tab.page), (lines) => {
+      const text = split(lines);
+      return includesAll(text.shared, wanted) && same(text.own, own);
+    }),
+  );
+  const server = { rows: model.rows, total: model.total };
+  const read = await until(
+    () => stored(instance, counter),
+    (value) => same(value, server),
+  );
+  const fresh = await open(others, path);
+  let opened = split(
+    await until(
+      () => visibleLines(fresh.page),
+      (lines) => includesAll(split(lines).shared, wanted),
+    ),
+  );
+  // The parts of the page outside the pattern can arrive after it.
+  opened = split(
+    await until(async () => {
+      const lines = await visibleLines(fresh.page);
+      Object.assign(shown, split(await visibleLines(tab.page)));
+      return lines;
+    }, (lines) => same(split(lines).shared, shown.shared)),
+  );
+  const freshBuild = fresh.build;
+  await fresh.page.close();
+
+  const what = `"${name}":`;
+  expect(`${what} cf read returns the new values`, same(read, server), {
+    read,
+    wanted: server,
+  });
+  expect(
+    `${what} a page opened now shows them`,
+    includesAll(opened.shared, wanted) && same(opened.own, ["In this tab: 0"]),
+    { shown: opened, wanted },
+  );
+  expect(
+    `${what} the open tab shows the same text`,
+    includesAll(shown.shared, wanted) && same(shown.shared, opened.shared),
+    { tab: shown.shared, opened: opened.shared },
+  );
+  expect(`${what} the open tab has its own value`, same(shown.own, own), {
+    tab: shown.own,
+    wanted: own,
+  });
+  const served = await servedBuild();
+  if (freshBuild !== served) {
+    expect(`${what} the page opened now has the served files`, false, {
+      freshBuild,
+      served,
+    });
+  }
+}
+
+/** Presses every button once. The removed row is the oldest one. */
+async function pressAll(subject: Subject) {
+  await press(subject, "Press here", () => subject.presses++);
+  await press(subject, "Add to the other instance", () => model.total++);
+  const add = () => model.rows.push(`row ${++model.made}`);
+  await press(subject, "Add a row", add);
+  if (model.rows.length < 2) await press(subject, "Add a row", add);
+  await press(subject, `Remove ${model.rows[0]}`, () => model.rows.shift());
+}
+
+/**
+ * Goes from `before`, which runs, to `after` with a tab open. Returns whether
+ * `after` started.
+ */
+async function change(
+  label: string,
+  before: string,
+  after: string,
+  binary: string,
+  page: Omit<Subject, "tab" | "presses">,
+  people: BrowserContext,
+) {
+  const log = `tab-of-${before}.log`;
+  console.log(`== ${label}: a tab opened with ${before} (${seconds()})`);
+  const tab = await open(people, page.path, log);
+  const subject = { ...page, tab, presses: 0 };
+  const served = await servedBuild();
+  expect(`the tab has the browser files of ${before}`, tab.build === served, {
+    tab: tab.build,
+    served: served,
+  });
+  await pressAll(subject);
+  const ready = faults.length;
+
+  await stop();
+  const earlier = tab.connections.size;
+  const files = new Set(tab.builds);
+  try {
+    await start(binary, after);
+  } catch (error) {
+    // The open tab has no server then, so nothing more can be checked.
+    expect(`${after} starts on what ${before} left`, false, String(error));
+    summary.push(`${before} to ${after}: not checked, ${after} did not start`);
+    return false;
+  }
+  console.log(`== ${label}: ${after} serves the open tab (${seconds()})`);
+  const build = await servedBuild();
+  info(
+    build === tab.build
+      ? `${before} and ${after} have the same browser files, ${
+        build.slice(0, 12)
+      }`
+      : `the tab has the files ${tab.build.slice(0, 12)}, and ${after} serves ${
+        build.slice(0, 12)
+      }`,
+  );
+  if (broken === "reload") {
+    await tab.page.reload();
+    await tab.page.getByRole("button", { name: "Press here" }).waitFor();
+  }
+  const lines = await until(async () => {
+    // A tab that loads again has no page to ask for a moment.
+    const lines = await visibleLines(tab.page).catch(() => []);
+    return tab.connections.size > earlier ? lines : [];
+  }, (lines) =>
+    includesAll(split(lines).shared, wantedLines()) &&
+    !lines.some((line) => line.startsWith("Connection interrupted")));
+  expect(
+    "the tab connects again and shows the page",
+    includesAll(split(lines).shared, wantedLines()),
+    {
+      connected: tab.connections.size > earlier,
+      lines: await visibleLines(tab.page).catch(String),
+    },
+  );
+  dropping = broken === "frames";
+  if (broken === "text") {
+    const row = tab.page.getByText(`Drawn ${model.rows[0]}`, { exact: true });
+    await row.evaluate((node) => node.append(" twice"));
+  }
+  if (await tab.reloaded()) {
+    // A reload starts the values of the tab again, as the documentation says.
+    subject.presses = 0;
+  }
+  await pressAll(subject);
+  dropping = false;
+
+  const reloaded = await tab.reloaded();
+  const added = [...tab.builds].filter((build) => !files.has(build));
+  const result = reloaded
+    ? `the tab was RELOADED. After that it ran the files of ${after}, so ` +
+      `nothing here shows how an open tab of ${before} works with ${after}`
+    : added.length
+    ? `the tab was kept, but it loaded files of ${after}`
+    : `the tab was kept and ran the files of ${before} all the time`;
+  info(result);
+  summary.push(
+    `${before} to ${after}: ${result}. Faults after the change: ${
+      faults.length - ready
+    }`,
+  );
+  await tab.page.close();
+  return true;
+}
+
+// ---- The run ----
+
+const browser = await chromium.launch({
+  executablePath: chrome,
+  headless: true,
+  args: [
+    "--use-mock-keychain",
+    "--password-store=basic",
+    "--disable-updater-scheduler",
+  ],
+});
+
+/** Ends the programs that this run started. */
+async function end() {
+  await browser.close().catch(() => {});
+  if (server && !server.ended) {
+    const { child } = server;
+    const kill = setTimeout(() => child.kill("SIGKILL"), 10_000);
+    child.kill("SIGINT");
+    await child.status;
+    clearTimeout(kill);
+  }
+}
+async function abort(why: string) {
+  console.log(`   FAULT ${why}`);
+  await end();
+  console.log("== RESULT: 1 faults");
+  Deno.exit(1);
+}
+const longest = setTimeout(
+  () => abort(`the run takes longer than ${LONGEST_RUN / 60_000} minutes`),
+  LONGEST_RUN,
+);
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  Deno.addSignalListener(signal, () => abort(`stopped by ${signal}`));
+}
+
+try {
+  const deployment = await must(
+    ...["init", "deployment", "--creator-key", "owner"],
+    ...["--listen", "127.0.0.1:0"],
+  );
+  env.CF_DEPLOYMENT = deployment.deployment;
+  await start(old, "OLD");
+  await servedBuild();
+  const space = (await must("create")).address;
+  const make = async (name: string, ...bindings: string[]) => {
+    const save = ["save", space, `${name}.tsx`, "--first", "--lock"];
+    const { lineage } = await must(...save, `${name}.lock`);
+    return (await must("instantiate", space, lineage, ...bindings)).instance;
+  };
+  const counter = await make("counter");
+  const bindings = JSON.stringify({ counter });
+  const instance = await make("page", "--bindings", bindings);
+  const page = {
+    path: instance.slice(`cf://${host}`.length),
+    instance,
+    counter,
+    // The pages for comparison have a profile of their own, so that they share
+    // no stored file and no connection with the tab.
+    others: await browser.newContext(),
+  };
+  const people = await browser.newContext();
+  if (await change("deployment", "OLD", "NEW", next, page, people)) {
+    await change("rollback", "NEW", "OLD", old, page, people);
+  }
+  await stop();
+} catch (error) {
+  // The address that signs the tab in has the key of this run.
+  const text = String(error).replaceAll(/#k=[\w-]+/g, "#k=…");
+  expect("the check runs to its end", false, text);
+} finally {
+  clearTimeout(longest);
+  await end();
+}
+for (const line of summary) console.log(`== ${line}`);
+console.log(`== ${seconds()}, logs in ${dir}`);
+for (const fault of faults) console.log(`  - ${fault}`);
+console.log(
+  `== RESULT: ${faults.length ? `${faults.length} faults` : "no fault"}`,
+);
+Deno.exit(faults.length ? 1 : 0);
