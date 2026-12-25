@@ -434,7 +434,9 @@ states what a committed outcome and a refusal carry:
   asks again after the stated time. A `busy` that names the `subscribe` of
   an open view ends that view, for example because its space moves to
   another server, or because its instance runs another plan after a save.
-  The client then subscribes again in the same way.
+  The client then subscribes again in the same way. After a save, the server
+  can also close the connection with `restart`. The client then subscribes
+  again when it has connected again.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again
   under the same subscription identifier, naming the plans it holds. The
   `first` message carries the new plan and replaces the open view.
