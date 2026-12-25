@@ -231,7 +231,7 @@ enum Shown<T> { Value(T), Withheld }
 
   | Class | Stated when | Detail | Response or outcome |
   | --- | --- | --- | --- |
-  | `invalid` | The arguments do not decode against the event type, a `micro` or `seal` names a branch (LIFE-70), or a space-instance verb carries `sealed_burst` (SPACE-25) | The position in the event type | `rejected` |
+  | `invalid` | The arguments do not decode against the event type, a `micro` or `seal` names a branch (LIFE-70), or a space-instance verb carries `sealed_burst` (SPACE-25). Also when an instance to create has a role with nobody in it, or with people whom not everyone may read | The position in the event type, or the number of the role's input | `rejected`. Refused if a handler creates the instance |
   | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one, one the principal may not read, and a verb the caller's role does not admit are the same (DATA-61) | None | `rejected` |
   | `expired` | The created time is outside the retry window (STORE-17), or further ahead of the server's clock than CALL-6 allows | The window | `rejected` |
   | `expired-burst` | A standalone `seal` or an `event` carrying `LiveBurst` names a burst whose seal deadline passed or whose live slot is no longer open on this session, leaving `burst_id` and `client_event_id` unconsumed for recovery (CLIENT-116) | The `burst_id` | `rejected` |

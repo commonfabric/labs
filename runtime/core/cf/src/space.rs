@@ -182,6 +182,15 @@ pub(crate) async fn delegate(
     Ok(reply)
 }
 
+/// The input that names the people of a role, if the server refused an instance
+/// because the role has nobody or not everybody may read who has it.
+fn unusable_role(reply: &Value) -> Option<u32> {
+    if reply["status"] != "rejected" || reply["class"] != "invalid" {
+        return None;
+    }
+    reply["detail"]["Position"].as_u64()?.try_into().ok()
+}
+
 pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Result<Value> {
     use Command::*;
     let (space, name, args) = match &cli.command {
@@ -200,19 +209,23 @@ pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Re
             bindings,
             root,
         } => {
-            let bindings = crate::source::instance_bindings(
-                client,
-                &address(space)?,
-                fixed(lineage)?,
-                bindings.clone(),
-                *root,
-            )
-            .await?;
-            (
-                space,
-                "instantiate",
-                json!({"lineage":lineage,"bindings":bindings,"root":root}),
-            )
+            let (base, lineage_id) = (address(space)?, fixed(lineage)?);
+            let bindings = bindings.clone();
+            let bindings =
+                crate::source::instance_bindings(client, &base, lineage_id, bindings, *root)
+                    .await?;
+            let args = json!({"lineage":lineage,"bindings":bindings,"root":root});
+            let call = export(space, "instantiate")?;
+            let mut reply = client.call(&call, args, event_id(cli)?, review).await?;
+            if let Some(input) = unusable_role(&reply) {
+                let name = crate::source::input_name(client, &base, lineage_id, input).await?;
+                reply["message"] = json!(format!(
+                    "The server created no instance. The input {name} names the people of a role. \
+                     Its list is empty, or it links to a field that is gone or that not everybody \
+                     may read."
+                ));
+            }
+            return Ok(reply);
         }
         SetRoot { space, instance } => {
             return client

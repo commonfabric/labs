@@ -516,7 +516,7 @@ impl Inputs {
                 };
                 policy_roles(snapshot, &mut classes, &policies, &self.bindings, source)
             })?
-            .ok_or_else(invalid)?;
+            .map_err(|role| AdminError::Input(role.0))?;
         // Compare authenticated role assignments after resolving all
         // arguments, independent of their order on the wire.
         for (&input, binding) in &self.bindings {
@@ -675,7 +675,7 @@ pub(crate) fn roles_with_references(
     references: &References,
     labels: Option<&LabelStore>,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
-    resolve_roles(parameters(plan), bindings, references, labels)
+    resolve_roles(parameters(plan), bindings, references, labels).ok()
 }
 
 /// The policies that a plan declares for the values of one of its inputs: for
@@ -725,8 +725,9 @@ pub(crate) fn current(policies: &[&PolicyDef], references: &References, time: u6
     })
 }
 
-/// The members of the roles that these policies use. None if a role is not bound,
-/// has expired or has no members at this snapshot, or if not everyone may know them.
+/// The members of the roles that these policies use. The error names a role that is
+/// not bound, has expired or has no members at this snapshot, or whose members not
+/// everyone may know.
 /// `plan` returns the plan of an instance that supplies one, as in [`reference`].
 pub(crate) fn policy_roles(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
@@ -734,22 +735,25 @@ pub(crate) fn policy_roles(
     policies: &[&PolicyDef],
     bindings: &BTreeMap<InputId, Binding>,
     plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
-) -> commonfabric_core_store::binding::Result<Option<BTreeMap<InputId, Vec<String>>>> {
+) -> commonfabric_core_store::binding::Result<
+    std::result::Result<BTreeMap<InputId, Vec<String>>, InputId>,
+> {
     let used = || policy_parameters(policies.iter().copied());
+    let now = (crate::lifecycle::now() / 1000) as i64;
     let mut references = References::new();
     for parameter in used() {
         let AtomParameter::Input { input } = parameter else {
             continue;
         };
         let Some(binding) = bindings.get(input) else {
-            return Ok(None);
+            return Ok(Err(*input));
         };
         if let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)? {
+            if role.expiry.is_some_and(|end| end < now) {
+                return Ok(Err(*input));
+            }
             references.insert(*input, role);
         }
-    }
-    if !current(policies, &references, crate::lifecycle::now() / 1000) {
-        return Ok(None);
     }
     let labels = Some(&*labels);
     Ok(resolve_roles(used(), bindings, &references, labels))
@@ -779,7 +783,7 @@ fn same_roles(
         resolve_roles(parameters, bindings, &References::new(), labels)
     };
     let first = people(first);
-    first.is_some() && first == people(second)
+    first.is_ok() && first == people(second)
 }
 
 fn resolve_roles<'a>(
@@ -787,16 +791,12 @@ fn resolve_roles<'a>(
     bindings: &BTreeMap<InputId, Binding>,
     references: &References,
     labels: Option<&LabelStore>,
-) -> Option<BTreeMap<InputId, Vec<String>>> {
-    let mut roles = BTreeMap::new();
+) -> std::result::Result<BTreeMap<InputId, Vec<String>>, InputId> {
     let public = |class| labels.map_or(class == 0, |labels| labels.is_public(class));
     let principal = |v: &Value| {
         commonfabric_core_exec::space_instance::binding_principal(v).map(|did| did.to_string())
     };
-    for p in parameters {
-        let AtomParameter::Input { input } = p else {
-            continue;
-        };
+    let people = |input| {
         let value = match &bindings.get(input)?.source {
             Source::Value(v) if public(v.label) => &v.value,
             Source::Reference(_) => {
@@ -808,19 +808,21 @@ fn resolve_roles<'a>(
             }
             _ => return None,
         };
-        let names = match value {
+        match value {
             // An empty roster is a valid binding, but the instance has no
             // resolvable audience until the role has a member again.
-            Value::Array(items) if items.is_empty() => return None,
-            Value::Array(items) => items
-                .iter()
-                .map(|v| principal(v.as_ref()?))
-                .collect::<Option<Vec<_>>>()?,
-            v => vec![principal(v)?],
-        };
-        roles.insert(*input, names);
+            Value::Array(items) if items.is_empty() => None,
+            Value::Array(items) => items.iter().map(|v| principal(v.as_ref()?)).collect(),
+            v => Some(vec![principal(v)?]),
+        }
+    };
+    let mut roles = BTreeMap::new();
+    for p in parameters {
+        if let AtomParameter::Input { input } = p {
+            roles.insert(*input, people(input).ok_or(*input)?);
+        }
     }
-    Some(roles)
+    Ok(roles)
 }
 
 pub(crate) type References = BTreeMap<InputId, Reference>;
@@ -996,7 +998,8 @@ pub(crate) fn reference(
                 &bindings,
                 &References::new(),
                 Some(labels),
-            )?,
+            )
+            .ok()?,
             rules,
             required,
             evidence: evidence.try_into().ok()?,

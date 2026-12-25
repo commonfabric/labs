@@ -8,6 +8,7 @@ use super::{
     *,
 };
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_store::schema::outcome::Detail;
 
 /// A list of rows that each hold two lists of people.
 const PEOPLE: &str = r#"
@@ -162,12 +163,13 @@ async fn a_linked_role_without_readable_people_opens_nothing() {
     let empty = People::new(&server, &mut ana, space, &[], 30).await;
     let list = People::new(&server, &mut ana, space, &[ANA], 40).await;
     let notes = pattern(&mut ana, space, NOTES, 50).await;
+    let role = notes.exports.active["input:entry#Page.title"];
     for (n, field) in [(51, empty.field("title")), (52, list.field("hidden"))] {
         let made = link(&mut ana, space, &notes, field, n).await;
         let Outcome::Rejected { reason } = &made.replies[0].kind else {
             panic!("{n}: {made:?}")
         };
-        assert_eq!(reason.class(), ReasonClass::Invalid, "{n}");
+        assert_eq!(reason.detail(), Some(&Detail::Position(role)), "{n}");
     }
     let made = link(&mut ana, space, &notes, list.field("title"), 53).await;
     let app = (space.0, created(&made));

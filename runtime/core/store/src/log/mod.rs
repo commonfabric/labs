@@ -122,18 +122,27 @@ impl EventOutcome {
         if let Self::Invocation { receipt, applied } = self {
             *applied = false;
             if !matches!(receipt.disposition, Disposition::Undisclosed) {
-                // CALL-29. The bound depends on the handler's reads. Without
-                // an observation label only the budget class can be released.
-                if reason == RefusalReason::CommitPages && receipt.observation.is_some() {
-                    receipt.disposition = Disposition::Refused {
-                        reason: Reason::detailed(Detail::Limit {
-                            limit: Limit::CommitPages,
-                            value: crate::binding::COMMIT_PAGES as u64,
-                        }),
-                    };
+                // CALL-29. The detail depends on the handler's reads. Without
+                // an observation label only the class can be released.
+                let detailed = match &reason {
+                    RefusalReason::CommitPages => Some(Reason::detailed(Detail::Limit {
+                        limit: Limit::CommitPages,
+                        value: crate::binding::COMMIT_PAGES as u64,
+                    })),
+                    RefusalReason::Denied(reason) if reason.detail().is_some() => {
+                        Some(reason.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(reason) = detailed.filter(|_| receipt.observation.is_some()) {
+                    receipt.disposition = Disposition::Refused { reason };
                 } else {
                     receipt.observation = None;
-                    receipt.disposition = reason.disposition();
+                    receipt.disposition = match reason {
+                        RefusalReason::Denied(reason) => RefusalReason::class(reason.class()),
+                        other => other,
+                    }
+                    .disposition();
                 }
             }
         } else {

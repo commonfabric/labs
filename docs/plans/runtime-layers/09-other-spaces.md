@@ -57,6 +57,7 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 | Call to a verb that asks for a signed act | `calls.rs:1240` | `evidence` | build |
 | Any call to another server | `hosts`, `calls.rs:1707` | `not-found` | build |
 | Handler reads a value of another server | `project_remote`, `application/compose.rs:929` | Withheld | remove |
+| People of a role, listed in a field of another space | `reference`, `directory/application/inputs.rs` | Refused | build |
 | Role at another server | `peer_protocol/evidence.rs:96` | At most `reader` | remove |
 | Rows, parameters, a record with one failed field from another server | `directory/remote.rs`, `peer_protocol/stream.rs` | Nothing | build |
 | File of another space on a page | `fetch_from`, `directory/files.rs:376` | Needs a role in the file's space; never from another server | remove, build |
@@ -236,7 +237,10 @@ labs#11154 and labs#11168, and 1 after change 6 of plan 13.
 8. Remove `Pass::display` and the withheld instances. Rows go with a label each,
    a record states each failed field, and `Watch` accepts arguments. An image
    that cannot be renewed stays on the page for one day; one whose renewal is
-   refused goes at once. `load_home` delays only what needs Home.
+   refused goes at once. `load_home` delays only what needs Home. The people of
+   a role can come from a field of another space (open: whether a list that
+   cannot be renewed counts for the 15 seconds of `LEASE` or for the day, because
+   somebody who was removed from it reads on until then).
 9. `rule_sources` keeps sources on other servers, and `remote_changed`
    (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
    When that ends, the creator sees "Sign in to continue". A rule on one server

@@ -284,7 +284,8 @@ impl PathReader<'_> {
             };
             inputs::policy_roles(s, &mut labels, &policies, bindings, plan)
         })?;
-        Ok(roles.and_then(|roles| self.input_label(&policies, &roles, class, &labels)))
+        let label = |roles| self.input_label(&policies, &roles, class, &labels);
+        Ok(roles.ok().and_then(label))
     }
 }
 

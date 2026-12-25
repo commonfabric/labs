@@ -28,7 +28,7 @@ use commonfabric_core_store::{
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     schema::{
         RelationKey, Value,
-        outcome::{Disposition, ReasonClass},
+        outcome::{Detail, Disposition, Reason, ReasonClass},
     },
     sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer},
     signers::{self, SignedBy},
@@ -59,6 +59,8 @@ const REHEARSAL: &[u8] = b"CF/branch/save/1";
 #[derive(Debug)]
 pub enum AdminError {
     Refused(ReasonClass),
+    /// The instance cannot use the value of this input.
+    Input(u32),
     Save(SaveRefusal),
     Store(Error),
     History(history::Error),
@@ -2921,6 +2923,9 @@ impl SpaceInstance {
                     Err(AdminError::Refused(class)) => {
                         EventOutcome::Refused(RefusalReason::class(class))
                     }
+                    Err(AdminError::Input(input)) => EventOutcome::Refused(RefusalReason::Denied(
+                        Reason::detailed(Detail::Position(input)),
+                    )),
                     Err(AdminError::Save(reason)) => {
                         EventOutcome::Refused(RefusalReason::class(reason.class()))
                     }

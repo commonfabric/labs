@@ -353,6 +353,13 @@ describe("Compiled-row shell", () => {
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",
     );
+    expect(refusalMessage({ class: "invalid" })).toBe(
+      "The action could not be completed (invalid).",
+    );
+    expect(refusalMessage({ class: "invalid", detail: 7 })).toBe(
+      "The action creates an instance, and its input 7 must name at least one person. " +
+        "Everybody must be able to read who it names.",
+    );
   });
 
   it("selects each presentation independently of data exports and declaration order", () => {

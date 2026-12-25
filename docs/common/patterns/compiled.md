@@ -292,7 +292,7 @@ A new instance starts with public data only:
   instance in a later event.
 - An input that names the readers of the new instance, as `UserRole<"owner">`
   uses it, must name at least one person. Otherwise the event is refused with
-  `invalid`.
+  `invalid` and the number of that input.
 - A web address that a person typed opens as an outside link only from a field
   that their event wrote, or from a row that it added with `push`. An address in
   an argument or a first row does not open.
@@ -1312,9 +1312,14 @@ Each listed principal can satisfy that clause. Everyone must be able to read who
 is listed, but it does not matter who chose the names. Use `AnyOf` for
 alternatives across several inputs. In a composed instance a committed change to
 the bound `participants: Principal[]` field changes the audience on the next
-snapshot. Restrict who can edit that field. A list inside an unrelated row
-cannot supply this binding. To manage access to a whole room, use a separate
-space and change its membership.
+snapshot. The input of an instance can also link to a field of another instance
+in the same space, such as the list of people in one row. The audience then
+follows that field: a person who comes into the list later reads what was
+written before, and a person who leaves it reads nothing any more. If the row is
+removed, nobody reads the value. Restrict who can edit that field. When the
+instance is made, the list must have a person in it. If it has none, or if not
+everyone may read it, `cf instantiate` names the input. To manage access to a
+whole room, use a separate space and change its membership.
 Test removal from the audience as well as admission. A view filter alone
 cannot enforce confidentiality.
 

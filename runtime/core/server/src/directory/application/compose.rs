@@ -2999,8 +2999,9 @@ impl Child {
         &self,
         store: &mut Store,
         actor: PrincipalId,
-    ) -> binding::Result<Result<Vec<(RelationKey, binding::Row)>, crate::protocol::ReasonClass>>
-    {
+    ) -> binding::Result<
+        Result<Vec<(RelationKey, binding::Row)>, commonfabric_core_store::schema::outcome::Reason>,
+    > {
         let lineage = self.instance.lineage;
         let stored = store.read(|s| Ok(s.relations()))?;
         if self
@@ -3011,10 +3012,12 @@ impl Child {
             store.write(|writer| writer.install_child(&self.plan))?;
         }
         use commonfabric_core_exec::space_instance::AdminError;
+        use commonfabric_core_store::schema::outcome::{Detail, Reason};
         let inputs = inputs::Inputs::owned(self.bindings.clone(), self.rows.clone());
         match inputs.prepare(store, self.instance, &self.plan, actor) {
             Ok(state) => Ok(Ok(state.rows)),
-            Err(AdminError::Refused(class)) => Ok(Err(class)),
+            Err(AdminError::Refused(class)) => Ok(Err(Reason::new(class))),
+            Err(AdminError::Input(input)) => Ok(Err(Reason::detailed(Detail::Position(input)))),
             Err(AdminError::Store(error)) => Err(error),
             Err(_) => Err(binding::Error::Format("Child labels")),
         }
