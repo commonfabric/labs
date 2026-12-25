@@ -953,7 +953,8 @@ impl Read<'_> {
                 let failure = Failure::new(step, error).at("projection", view_id);
                 let bound = counters.limit.filter(|_| error == Refusal::Limit);
                 // Which limit was reached depends on every row given to the
-                // evaluation, and on those that its query read from an index.
+                // evaluation, and on what its query read from elsewhere, such
+                // as an index or a wish. The label of the query covers that.
                 let visible = bound.is_some()
                     && counters.take_failure_or_bound().is_some_and(|read| {
                         dictionary.can_access_id(&display, &read.label) == Ok(true)

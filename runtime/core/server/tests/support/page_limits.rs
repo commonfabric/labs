@@ -116,8 +116,9 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
 
 /// A server that has not loaded a list since its start can read the first rows
-/// from the index and leave the list out. The page then holds no private row,
-/// and only the label of its query tells that the limit depends on one.
+/// from the index and leave the list out. If that read stops at a limit, the
+/// server repeats it with the whole list, and the answer must then count the
+/// private rows. A page with a wish loads the list from the start.
 #[tokio::test]
 async fn a_limit_is_not_named_when_a_row_from_an_index_is_private() {
     let dir = tempfile::tempdir().unwrap();
