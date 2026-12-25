@@ -1410,8 +1410,8 @@ impl Live {
             .map(PlanLock::upgrade_snapshot)
             .transpose()
             .map_err(|_| "Invalid previous lock")?;
-        let created = parse_locks(self.core.created_locks(lineage)?)?;
-        let created_locks = lock_snapshots(&created)?;
+        let created = parse_locks(self.core.created_locks(lineage)?);
+        let created_locks = lock_snapshots(&created);
         let files = SourceFiles {
             entry: request.entry,
             modules: request
@@ -1801,27 +1801,22 @@ fn replay_and_system_publication_refuse_analyzed_errors_but_allow_notices() {
     );
 }
 
-/// The locks of the earlier sources whose instances a save can move.
-fn parse_locks(locks: BTreeMap<[u8; 32], Vec<u8>>) -> HostResult<Vec<([u8; 32], PlanLock)>> {
+/// The locks of the earlier sources whose instances a save can move. Instances
+/// whose lock this server cannot read stay on their version.
+fn parse_locks(locks: BTreeMap<[u8; 32], Vec<u8>>) -> Vec<([u8; 32], PlanLock)> {
     locks
         .into_iter()
-        .map(|(bundle, bytes)| {
-            let lock = PlanLock::parse(std::str::from_utf8(&bytes)?)
-                .map_err(|_| "Invalid lock of a created instance")?;
-            Ok((bundle, lock))
+        .filter_map(|(bundle, bytes)| {
+            let lock = PlanLock::parse(std::str::from_utf8(&bytes).ok()?).ok()?;
+            Some((bundle, lock))
         })
         .collect()
 }
 
-fn lock_snapshots(locks: &[([u8; 32], PlanLock)]) -> HostResult<Vec<([u8; 32], LockSnapshot<'_>)>> {
+fn lock_snapshots(locks: &[([u8; 32], PlanLock)]) -> Vec<([u8; 32], LockSnapshot<'_>)> {
     locks
         .iter()
-        .map(|(bundle, lock)| {
-            let lock = lock
-                .upgrade_snapshot()
-                .map_err(|_| "Invalid lock of a created instance")?;
-            Ok((*bundle, lock))
-        })
+        .filter_map(|(bundle, lock)| Some((*bundle, lock.upgrade_snapshot().ok()?)))
         .collect()
 }
 
@@ -1893,9 +1888,8 @@ pub(super) fn replay(
         .map(|p| p.lock.upgrade_snapshot().map(|v| (p.hash, v)))
         .transpose()
         .map_err(|_| call::ReasonClass::Invalid)?;
-    let created =
-        parse_locks(save.created_locks(lineage)?).map_err(|_| call::ReasonClass::Invalid)?;
-    let created_locks = lock_snapshots(&created).map_err(|_| call::ReasonClass::Invalid)?;
+    let created = parse_locks(save.created_locks(lineage)?);
+    let created_locks = lock_snapshots(&created);
     let result = with_plan_imports(&mut installed, || {
         save.install(
             || peer.active(),
@@ -2009,8 +2003,7 @@ impl Live {
             .upgrade_snapshot()
             .map_err(|_| SystemRefusal::compile("Invalid bundled lock"))?;
         let created = parse_locks(self.core.created_locks(lineage)?);
-        let created = created.map_err(SystemRefusal::compile)?;
-        let created_locks = lock_snapshots(&created).map_err(SystemRefusal::compile)?;
+        let created_locks = lock_snapshots(&created);
         let files = SourceFiles {
             entry: request.entry,
             modules: request
