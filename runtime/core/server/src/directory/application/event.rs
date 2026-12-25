@@ -1372,15 +1372,15 @@ impl Live {
                         );
                         // A branch holds no row of a relation that declares
                         // authorship or writers. The check precedes any write.
-                        // This server may not decode the plan that declares
-                        // the rows (LIFE-98).
+                        // The server may not know the declarations of a row
+                        // (LIFE-100).
                         let refused = match &committed {
                             Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
                                 Some(ReasonClass::Policy)
                             }
-                            Err(AdminError::History(HistoryError::Undecoded(_))) => {
-                                Some(ReasonClass::Unavailable)
-                            }
+                            Err(AdminError::History(
+                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
+                            )) => Some(ReasonClass::Unavailable),
                             _ => None,
                         };
                         if let Some(class) = refused {
@@ -3611,7 +3611,7 @@ impl Execution<'_> {
                     matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })
                 }) {
                     true => reviewed,
-                    false => has(IntegrityAtom::is_authorship),
+                    false => has(IntegrityAtom::is_of_one_value),
                 };
             if installed.branch.is_some() || !admitted {
                 return Err(ReasonClass::Policy);

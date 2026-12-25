@@ -120,6 +120,10 @@ export class ReviewPresses {
   readonly #controls = new Map<EventTarget, Control>();
   readonly #root: DomContainer;
   readonly #refuse: (reason: PressRefusal) => void;
+
+  /** Whether the document has a layout, as every document of a browser has. */
+  readonly #hasLayout: boolean;
+
   // Each input device type has at most one primary pointer.
   readonly #pointers = new Map<string, { id: number; press: Press }>();
   #keyboard?: Press;
@@ -142,6 +146,7 @@ export class ReviewPresses {
   constructor(root: DomContainer, refuse: (reason: PressRefusal) => void) {
     this.#root = root;
     this.#refuse = refuse;
+    this.#hasLayout = "elementsFromPoint" in document;
     for (const type of events) root.addEventListener(type, this.#handle, true);
     for (const type of ["wheel", "touchmove"]) {
       root.addEventListener(type, this.#moved, moving);
@@ -182,7 +187,7 @@ export class ReviewPresses {
 
   /** Keeps where the controls are, before the page changes. */
   remember() {
-    if (!this.#controls.size) return;
+    if (!this.#controls.size || !this.#hasLayout) return;
     const time = performance.now();
     this.#past = this.#past.filter((past) => time - past.time < SETTLED);
     const last = this.#past.at(-1);
@@ -265,7 +270,8 @@ export class ReviewPresses {
     const field = event.composedPath()[0];
     if (
       !(field instanceof HTMLInputElement ||
-        field instanceof HTMLTextAreaElement) || field.type === "password"
+        field instanceof HTMLTextAreaElement ||
+        field instanceof HTMLSelectElement) || field.type === "password"
     ) return;
     const text = field.value.trim();
     const isKnown = this.#typed.some((typed) => typed.text === text);
@@ -379,6 +385,7 @@ export class ReviewPresses {
     const control = this.#control(event);
     const unchanged = control?.capture();
     if (!control || !unchanged) return;
+    if (!this.#hasLayout) return { control, unchanged, stale: false };
     const repeated = this.#isRepeated(event);
     const problem = this.#problem(control, event);
     return { control, unchanged, stale: false, problem, repeated };

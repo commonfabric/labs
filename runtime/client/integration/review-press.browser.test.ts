@@ -533,6 +533,39 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.expect({ pressed: ["Send 25 euros to Ana"] });
   },
 
+  async "fields whose text the button confirms"(press, page) {
+    await press.apply([
+      mount(9, 5),
+      setHole(9, 0, "20 euros"),
+      setHole(9, 1, "Ana"),
+    ]);
+    const pay = page.locator("form > button");
+    await press.wait(SETTLED);
+    // What the person enters needs no wait, also when the server repeats it.
+    await page.locator("form > input").fill("90 euros");
+    // `selectOption()` would send events that no person made.
+    await page.locator("form > select").press("B");
+    await press.apply([setHole(9, 1, "Ben")]);
+    await pay.press("Enter");
+    await press.expect({ pressed: ["90 euros Ben"] });
+    // After a refusal by the host, the field goes back to the older amount.
+    await page.evaluate(() => document.pressApi.showCurrent());
+    expect(await page.locator("form > input").inputValue()).toBe("20 euros");
+    await press.wait(100);
+    await press.click("form > button");
+    await press.expect(changed);
+    await press.wait(SETTLED);
+    await pay.press("Enter");
+    await press.expect({ pressed: ["20 euros Ben"] });
+    // A value that replaces what the person entered is a change too, although
+    // the server had sent the same value before.
+    await page.locator("form > input").fill("70 euros");
+    await press.apply([setHole(9, 0, "20 euros")]);
+    await press.wait(100);
+    await press.click("form > button");
+    await press.expect(changed);
+  },
+
   async "a fade that has not ended"(press, page) {
     await press.wait(SETTLED);
     await page.locator("section").evaluate((section) => {

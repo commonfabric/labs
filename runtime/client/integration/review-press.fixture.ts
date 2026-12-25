@@ -8,7 +8,7 @@ import {
   Renderer,
   scrolledReview,
 } from "../src/render/mod.ts";
-import { activation } from "../src/render/renderer.ts";
+import { activation, type ReviewTarget } from "../src/render/renderer.ts";
 import { registerComponents } from "../src/boot/components.ts";
 import { componentBindings } from "../src/bindings/mod.ts";
 import { binding, element, key, listNode, template } from "../test/fixtures.ts";
@@ -68,9 +68,13 @@ function component(
 const root = document.querySelector("main")!;
 const pressed: string[] = [];
 const refused: string[] = [];
+let latest: ReviewTarget | undefined;
 const renderer = new Renderer(document, root, {
   components: componentBindings,
-  onReviewPress: () => () => true,
+  onReviewPress: (target) => {
+    latest = target;
+    return () => true;
+  },
   onReview: (target) =>
     target.onFocus ? undefined : (event) => {
       if (!activation(event)?.()) return;
@@ -147,6 +151,32 @@ renderer.registerTemplate(
   new Map([...constants, [5, "button"]]),
 );
 
+// The button confirms what a person enters into a field and a list of choices.
+renderer.registerTemplate(
+  key(5),
+  template(
+    element("form", [
+      element("input", [], [["value", { kind: "Hole", hole: 0 }]]),
+      element(
+        "select",
+        ["Ana", "Ben"].map((name) =>
+          element("option", [{ kind: "Text", value: name }])
+        ),
+        [["value", { kind: "Hole", hole: 1 }]],
+      ),
+      element("button", [{ kind: "Text", value: "Pay" }], [
+        ...surface,
+        ["type", { kind: "Constant", value: 5 }],
+      ], [reviewed(1, [0, 1])]),
+    ]),
+    [
+      { kind: "ComponentProperty", property: "value" },
+      { kind: "ComponentProperty", property: "value" },
+    ],
+  ),
+  new Map([...constants, [5, "button"]]),
+);
+
 const api = {
   pressed,
   refused,
@@ -154,6 +184,9 @@ const api = {
     const issues = renderer.apply(changes);
     if (issues.length) throw new Error(JSON.stringify(issues));
   },
+
+  /** Shows the core's values again, as after a refusal by the host. */
+  showCurrent: () => latest?.showCurrent(),
 
   /** Lays an element over another, with the given style. */
   cover(target: Element, style: string, content = "") {
