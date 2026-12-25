@@ -379,8 +379,10 @@ async fn a_stricter_label_closes_stored_rows() {
 /// the other person opens there as well, and none of its bytes hold the title.
 #[tokio::test]
 async fn a_stricter_label_leaves_the_rest_of_a_page_on_a_branch() {
+    // Each browser gets the plan with the constants of its handlers, so the title
+    // is a text that no constant holds.
     let source = SHELF.replace("PAGE", LIST);
-    let source = source.replace(r#"s.title = "alpha""#, r#"s.title = "secret""#);
+    let source = source.replace(r#""alpha";"#, r#"`secret ${s.items.length}`;"#);
     let mut shelf = Shelf::open(source, false).await;
     shelf.promote().await;
     let mut branches = Vec::new();
@@ -397,8 +399,8 @@ async fn a_stricter_label_leaves_the_rest_of_a_page_on_a_branch() {
         let page = shelf.page(person, Some(branch), shelf.shelf, view).await;
         let page = page.unwrap_or_else(|| panic!("{case}"));
         assert!(holds(&page, "list alpha"), "{case}");
-        assert!(person == OWNER || !holds(&page, "secret"), "{case}");
-        let title = shelf.shows(person, Some(branch), "title", "secret").await;
+        assert!(person == OWNER || !holds(&page, "secret 0"), "{case}");
+        let title = shelf.shows(person, Some(branch), "title", "secret 0").await;
         assert_eq!(title, person == OWNER, "{case}");
     }
     shelf.server.stop().await;
