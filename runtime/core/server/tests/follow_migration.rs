@@ -183,13 +183,17 @@ fn release_code(
     saved
 }
 
-/// A list whose rows belong to the person who added them.
-const PRIVATE: &str = r#"import {handler,pattern,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerSpace} from '@commonfabric/pattern-language';
+/// A list with the text of a person's private field in each row. The text brings
+/// the label of that person. The rule of the list alone keeps nobody out,
+/// because in a read `CurrentPrincipal` is the reader.
+const PRIVATE: &str = r#"import {handler,pattern,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerSpace,type PerUser} from '@commonfabric/pattern-language';
 type Private<T> = Confidential<T,readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:CurrentPrincipal}]>;
 interface Note {title:string}
-type State = {items:PerSpace<Private<Default<Note[],[]>>>};
-const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+type State = {draft:PerUser<Private<Default<string,''>>>; items:PerSpace<Private<Default<Note[],[]>>>};
+const write = handler<{title:string},Pick<State,'draft'>>(({title},s)=>{s.draft=title;});
+const append = handler<void,State>((_,s)=>{s.items.push({title:s.draft});});
 export const List = pattern((s:PatternState<State>)=>({
+    write:write(s),
     add:append(s),
     titles:s.items.map(i=>({title:i.title}))
 }));"#;
@@ -211,7 +215,9 @@ fn a_release_keeps_a_private_list_private() {
         .as_str()
         .unwrap()
         .to_owned();
-    append_as(&s, &app, 1, "first");
+    let title = json!({"title":"first"}).to_string();
+    s.call(1, &["call", &format!("{app}/write"), &title]);
+    s.call(1, &["call", &format!("{app}/add"), "{}"]);
     let private = |s: &Server, app: &str| {
         for (person, reads) in [(1, true), (2, false)] {
             s.call(person, &["describe", app]);
