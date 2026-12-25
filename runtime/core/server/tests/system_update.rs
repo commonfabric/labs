@@ -247,6 +247,8 @@ fn the_versions_of_the_base_commit_are_updated() {
                 saved if saved == "updated" => {
                     let (result, rows) = follow(&earlier, pattern);
                     println!("{dir}: {} relations had rows", rows.len());
+                    // An update of an instance without rows proves little.
+                    assert!(!rows.is_empty(), "Extend arguments() for {dir}");
                     result
                 }
                 result => result,
@@ -306,7 +308,8 @@ fn follow(earlier: &Pattern, pattern: &Pattern) -> (String, BTreeMap<u32, usize>
     let s = Server::start(root, &cli);
     let catalog = format!("cf://{}/{}", &s.origin[5..], did(9));
     let lineage = hex::encode(pattern.plan.header.lineage.0);
-    let space = s.call(1, &["create"])["address"]
+    // Only a person's own space takes proposals.
+    let space = s.call(1, &["create", "--home"])["address"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -392,6 +395,8 @@ fn arguments(event: &Value) -> Option<Value> {
     }
     let fields = event["record"].as_array()?.iter().map(|field| {
         let value = match field["type"].as_str()? {
+            // A proposal names the key that signs the session.
+            "string" if field["name"] == "delegate" => json!(did(1)),
             "string" => json!("used"),
             "number" | "int" => json!(1),
             "bool" => json!(true),
