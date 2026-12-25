@@ -863,7 +863,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             if remote.mixes(view, target.space, &image)
                 || observed
                     .iter()
-                    .any(|(_, head)| remote.contradicts(view, &head.basis()))
+                    .any(|(_, read)| remote.contradicts(view, &read.basis))
             {
                 return Ok(Err(UnavailableReason::Syncing));
             }
