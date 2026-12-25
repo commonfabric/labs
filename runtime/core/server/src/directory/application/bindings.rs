@@ -91,8 +91,8 @@ impl Ui {
         Some(())
     }
 
-    /// Resolves principal-dependent classes from the live catalog. A branch
-    /// cannot install new authority to satisfy a missing binding.
+    /// Finds the label classes that the plan's policies have for the acting person.
+    /// It adds none. An event adds its own before this, on a branch too.
     pub(super) fn bind(
         &self,
         plan: &ExecutablePlan,
@@ -585,6 +585,7 @@ pub(super) fn collection<'a>(
                             );
                             let mut execution = live.execution();
                             execution.member_asset = asset;
+                            execution.capture = Some(super::Capture::Member);
                             let mut data = execution
                                 .project_for(principal, Some(peer), row.instance, &child, false)
                                 .ok_or_else(unavailable)?;
@@ -666,6 +667,7 @@ pub(super) fn collection<'a>(
                 child.ui = Some(ui);
                 let mut execution = live.execution();
                 execution.member_asset = Some(asset);
+                execution.capture = Some(super::Capture::Member);
                 execution.render_positions = render_positions;
                 let mut data = execution.project_for(principal, Some(peer), id, &child, true)?;
                 // Publications identify the instance owning the relation. Keep
@@ -1419,7 +1421,7 @@ impl Subscription {
                     *failure = Some((error, error.visible(world, &display, labels)))
                 })
                 .ok()?;
-            windows.origins = projection.origins;
+            windows.add_origins(policy.instance, projection.origins);
             windows.position = positions.space;
             if browser && project {
                 // All mounted readers share one snapshot for this delivery. Only
