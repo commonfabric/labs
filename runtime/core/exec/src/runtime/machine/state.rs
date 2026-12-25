@@ -1138,7 +1138,8 @@ impl Machine<'_, '_, '_> {
             }
         }
         // Whoever stored a replaced value finds it gone. That may tell them
-        // only what everybody who knows the row may know (LABEL-131).
+        // only what everybody who knows the row may know.
+        // RULING-PENDING(LABEL-131)
         let decided = self.operation_label()?;
         let mut told = true;
         for (existence, _) in &replaced {
@@ -1252,6 +1253,7 @@ impl Machine<'_, '_, '_> {
     /// Adds the readers that the place declares through the acting person
     /// (LABEL-130). Admission comes first, so they do not limit the event's
     /// other writes.
+    // RULING-PENDING(LABEL-130)
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/173
     fn keep_readers(
         &mut self,

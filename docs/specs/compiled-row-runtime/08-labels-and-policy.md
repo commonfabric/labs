@@ -277,14 +277,16 @@ Checks run in four places:
   no clause, and neither does a field that each principal has for itself. A
   role in the clause is stored with the members it has at the write. The
   clause is added after the event is admitted, so it does not limit the
-  other writes of the event.
+  other writes of the event. This requirement is proposed, and is a row of
+  [Rulings needed](#rulings-needed).
 - **LABEL-131.** A write that replaces a value in such a place does not
   depend on the label of that value, if everybody who may know the row may
   also know what decided the event. Otherwise the label of the replaced
   value counts as something that decided the event, because the person who
   stored the value finds it gone (§8.12.5). A write to a collaborative text
   always depends on it: the edit says how long the text before it was, and
-  the field keeps its edits (LABEL-95).
+  the field keeps its edits (LABEL-95). This requirement is proposed, and is
+  part of the same row as LABEL-130.
 - **LABEL-74.** A check that lacks an input it needs refuses. This holds
   for a missing baseline in a comparison of declared labels, a missing set
   of members, a grant lookup that names no resource or no grantee, a
@@ -1389,8 +1391,7 @@ correspondence procedure, which is where its text and its proof belong.
 | Membership and order labels kept apart from value labels in a projection | Kept apart. What decided membership, joins, and order goes to the existence component (LABEL-36 to LABEL-38). |
 | Fields of a joined annotation keeping separate labels | They keep separate labels. |
 | Statements, acceptance rules, and private statements kept in the issuer's partition | A statement whose existence is confidential is stored in its issuer's partition (LABEL-44). |
-| A write that accompanies the creation of a row whose existence is confidential | Every write of the event that creates such a row carries the row's existence label, without the clause that only the declaration of the row's place adds (LABEL-130). |
-| A declaration of readers that names the acting principal | A write stores it bound to the principal of the event, and a later reader does not take that place (LABEL-130, LABEL-131). The specification states it in §8.12.5 ([specs#173](https://github.com/commonfabric/specs/pull/173)). |
+| A write that accompanies the creation of a row whose existence is confidential | Every write of the event that creates such a row carries the row's existence label. |
 | The canonical form of a joined label | The specification's canonical form, with the kinds of atom the kernel's table lists, exchange units first, kept as they are and not distributed (LABEL-62). |
 | `skip` on an aggregate | A schema permits `skip` for listings and for aggregates apart, and a `skip` aggregate is typed as possibly partial (LABEL-91). |
 | A member's fields read one member at a time | A collection of instances is a row-set read of its occurrences and one dereference per member, so one member the viewer may not read is shown as unavailable and does not refuse the list (DATA-70). |
@@ -1446,6 +1447,7 @@ proposed.
 | --- | --- |
 | Labels on rows and columns in place of paths in a document | The envelope of §4.6.4 is defined over paths |
 | The label of a test for a row's presence | LABEL-80 gives an absent result the existence label the relation declares. The specification's rule on existence labels has to confirm that this is the label, and say what a relation declares. |
+| A declaration of readers that names the acting principal | LABEL-130 stores it bound to the principal of the event, and LABEL-131 says when the label of a replaced value counts. The specification has to state both ([specs#173](https://github.com/commonfabric/specs/pull/173), open). Whether the ruling that every write carries the existence label of a row that the same event creates covers this clause has to be confirmed. As built it does not: an event that adds a private row can also write a shared field. |
 | A strict read and a withheld row outside its window | Whether a strict read is refused for a withheld row that no window of the result would show is not stated, and the answer decides what a refusal reveals |
 | What each row mode reveals | §8.17 has to state, for each mode, what a less-cleared viewer learns and who may declare the mode on which data |
 | An atom the engine classifies differently from the registry | Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under LABEL-15, and the difference between the two runtimes is a finding under LABEL-18. |
