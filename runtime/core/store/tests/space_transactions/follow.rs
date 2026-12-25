@@ -1156,22 +1156,19 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
         principal: OWNER.0,
         expires_at_ms: 500,
     });
+    let queued = |ingress| commonfabric_core_store::sequencer::QueuedEvent {
+        ingress,
+        principal: OWNER.0,
+        target: target(10).encode(),
+        retry_key: None,
+        plan_hash: hash.0,
+        arguments: vec![],
+        evidence: None,
+        admitted_at_ms: 100,
+        random_seed: [0; 32],
+    };
     private
-        .record(
-            &mut store,
-            commonfabric_core_store::sequencer::QueuedEvent {
-                ingress: branch_ingress,
-                principal: OWNER.0,
-                target: target(10).encode(),
-                retry_key: None,
-                plan_hash: hash.0,
-                arguments: vec![],
-                evidence: None,
-                admitted_at_ms: 100,
-                random_seed: [0; 32],
-            },
-            overlay,
-        )
+        .record(&mut store, queued(branch_ingress), overlay)
         .unwrap();
     assert_eq!(checkpoint(&store, 3)?.events_processed, 0);
     assert_eq!(checkpoint(&store, 3)?.events_processed, 0);
@@ -1278,6 +1275,11 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
         .join(labels.class_shape(other).unwrap());
     let joined_id = labels.next_class(0).unwrap();
     assert_eq!(joined.confidentiality().len(), 2);
+    // The next replay takes this step before the page, but from a snapshot that
+    // already has the label of the page.
+    let later = fresh(&mut store, OWNER, 14, 99).ingress();
+    let nothing = EventOverlay::new(EventOutcome::Accepted(vec![]));
+    private.record(&mut store, queued(later), nothing).unwrap();
     assert!(
         !migration.turn_with_labels(&mut store, 1, |_, mut inputs, _, additions| {
             let mut row = inputs.remove(&key.relation).unwrap();

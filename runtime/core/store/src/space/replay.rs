@@ -370,7 +370,7 @@ pub(crate) fn verify(batch: &BatchRecord) -> Result<()> {
     Ok(())
 }
 
-fn label_heads(db: &crate::binding::ReadOnlyDb<'_>) -> Result<[i64; 2]> {
+pub(crate) fn label_heads(db: &crate::binding::ReadOnlyDb<'_>) -> Result<[i64; 2]> {
     Ok(db.query("SELECT coalesce((SELECT max(id) FROM label_atoms),-1), coalesce((SELECT max(id) FROM label_dict),-1)", [], |r| Ok([r.get(0)?,r.get(1)?]))?[0])
 }
 

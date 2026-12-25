@@ -91,6 +91,17 @@ impl Dictionary {
     fn apply(&self, db: &Database) -> Result<()> {
         for (table, entries) in [("label_atoms", &self.atoms), ("label_dict", &self.classes)] {
             for (id, bytes) in entries {
+                // An earlier step can have brought it. A number never changes
+                // its meaning.
+                let stored = db.query(&format!("SELECT * FROM {table} WHERE id=?"), [id], |r| {
+                    r.get::<_, Vec<u8>>(1)
+                })?;
+                if stored
+                    .first()
+                    .is_some_and(|stored| stored == bytes.as_ref())
+                {
+                    continue;
+                }
                 db.execute(
                     &format!("INSERT INTO {table} VALUES (?,?)"),
                     params![id, bytes.as_ref()],
@@ -251,15 +262,19 @@ pub(crate) fn replay(
             let step: Step = from_bytes(&bytes)?;
             // Interleaved writers can reserve classes between a snapshot
             // and this page. Restore the append-only prefix before its delta.
-            let prefix = if let Step::LabeledPage(.., dictionary) = &step {
-                Some(crate::space::replay::label_suffix(
-                    source,
-                    store,
-                    dictionary.prior,
-                )?)
-            } else {
-                None
+            // An entry of a branch names its classes without their shapes, and
+            // the space can have got them outside of any batch.
+            use crate::space::replay::{label_heads, label_suffix};
+            let end = match &step {
+                Step::LabeledPage(.., dictionary) => Some(dictionary.prior),
+                Step::ReferencedBranch(..) | Step::Branch(..) | Step::ReservedBranch(..) => {
+                    Some(label_heads(source.db())?)
+                }
+                _ => None,
             };
+            let prefix = end
+                .map(|end| label_suffix(source, store, end))
+                .transpose()?;
             store.write_batch(|w| {
                 if let Some(prefix) = prefix {
                     prefix(w)?;
