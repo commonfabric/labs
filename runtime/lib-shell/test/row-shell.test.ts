@@ -760,6 +760,37 @@ describe("Compiled-row shell", () => {
     expect(went).toEqual([]);
   });
 
+  it("passes one proof of a host port to the device, and says no more if it fails", async () => {
+    const device = await DeviceIdentity.link(
+      disk(),
+      () => Promise.resolve(new SigningKey()),
+      new SigningKey().did,
+      BigInt(Date.now() + 60_000),
+      () => Promise.resolve(),
+    );
+    const asked: [string, string][] = [];
+    device.delegate = ({ origin, space }) => {
+      asked.push([origin, space]);
+      return Promise.reject(new Error("the person closed the prompt"));
+    };
+    const port = hostChannel("https://host.invalid", {
+      navigate: () => {},
+      device,
+      prompt: () => Promise.reject(new Error("no prompt")),
+      record: () => Promise.resolve(),
+      lifetimeMs: 1000n,
+    });
+    const proof = {
+      kind: "delegate",
+      space: "did:key:z6MkSpace",
+      key: new Uint8Array(32),
+      signature: new Uint8Array(64),
+    };
+    expect(await port.receive(proof)).toEqual({ kind: "refused" });
+    expect(await port.receive(proof)).toEqual({ kind: "refused" });
+    expect(asked).toEqual([["https://host.invalid", "did:key:z6MkSpace"]]);
+  });
+
   it("locates a guest holder on the page's origin only where one is named", () => {
     const assets = { worker: "/worker.js", wasm: "/core.wasm" };
     const original = Object.getOwnPropertyDescriptor(globalThis, "location");
