@@ -1,0 +1,50 @@
+# Runs the tests that the review asked for on #11221, and its new case with the
+# condition of main. This file is on a branch of its own and is not for main.
+name: Checks of 11221
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/workflows/checks-11221.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [old condition, wire tests, unit tests, compiled execution]
+    steps:
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 68697e68c2c5e030dba255306dc7e823e6bc8645
+          fetch-depth: 0
+          persist-credentials: false
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: 🧪 Run
+        working-directory: runtime/core
+        env:
+          CHECK: ${{ matrix.check }}
+        run: |
+          t() { cargo test --locked -p commonfabric-core-server "$@"; }
+          case "$CHECK" in
+            "old condition")
+              t --test space_admin_wire an_event_stores_a_value_whose_label_is_new
+              git checkout 3a36037329b6e108098f839c2df79778710dd9b3 -- server/src/directory/application/event.rs
+              if t --test space_admin_wire an_event_stores_a_value_whose_label_is_new; then echo "RESULT: passed with the old condition"; else echo "RESULT: failed with the old condition"; fi ;;
+            "wire tests") t --test space_admin_wire ;;
+            "unit tests") t --lib ;;
+            "compiled execution") t --test compiled_execution ;;
+          esac
