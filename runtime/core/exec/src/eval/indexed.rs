@@ -1170,10 +1170,18 @@ pub fn handler_reads(
     plan: &ExecutablePlan,
     handler: &commonfabric_core_ir::plan::HandlerDef,
 ) -> Option<HandlerReads> {
+    function_reads(plan, vec![handler.function], &handler.effects.removes)
+}
+
+/// The same for `functions` and what they call. `moved` holds the relations
+/// whose rows a move can place.
+pub fn function_reads<'a>(
+    plan: &ExecutablePlan,
+    mut functions: Vec<FunctionId>,
+    moved: impl IntoIterator<Item = &'a RelationId> + Copy,
+) -> Option<HandlerReads> {
     let mut seeks = BTreeSet::new();
     let mut mandatory = BTreeSet::new();
-    let effects = &handler.effects;
-    let mut functions = vec![handler.function];
     let mut visited = BTreeSet::new();
     while let Some(id) = functions.pop() {
         if !visited.insert(id) {
@@ -1193,7 +1201,7 @@ pub fn handler_reads(
                     Operation::RowScan { relation } | Operation::RowProbe { relation, .. } => {
                         mandatory.insert(*relation);
                     }
-                    Operation::RowMoveAfter { .. } => mandatory.extend(&effects.removes),
+                    Operation::RowMoveAfter { .. } => mandatory.extend(moved),
                     Operation::Block { arm } => blocks.push(&arm.body),
                     Operation::If { yes, no, .. } => blocks.extend([&yes.body, &no.body]),
                     Operation::Loop { body, .. } => blocks.push(body),

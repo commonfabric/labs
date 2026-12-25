@@ -280,6 +280,76 @@ fn followed(plan: &ExecutablePlan, inputs: &[&ViewInput]) -> BTreeSet<RelationId
     followed
 }
 
+/// The relations of which a view reads only rows that an input of the plan
+/// refers to, although it names each of them as a whole (`s.selected?.title`).
+fn point_reads(plan: &ExecutablePlan, view: ViewId) -> BTreeSet<RelationId> {
+    let mut points = BTreeSet::new();
+    let mut listed = BTreeSet::new();
+    let mut views = vec![view];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = views.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let def = &plan.views[&id];
+        let query = &plan.queries[&def.query];
+        let mut named = BTreeSet::new();
+        for input in def.inputs.iter().chain(&query.inputs) {
+            match input {
+                ViewInput::Relation { relation } => {
+                    named.insert(*relation);
+                }
+                ViewInput::View { view } => views.push(*view),
+                ViewInput::Binding { .. } => {}
+                input => listed.extend(collections(plan, [input.clone()])),
+            }
+        }
+        let mut read = BTreeSet::new();
+        let mut whole = BTreeSet::new();
+        let functions = query.dependencies(plan).functions.into_iter().collect();
+        let reads = commonfabric_core_exec::eval::indexed::function_reads(plan, functions, &[]);
+        // A parameter can be a row of a list that another view shows.
+        let mut known = query.parameters.is_empty()
+            && reads.is_some_and(|r| r.scans.is_empty() && r.seeks.is_empty());
+        for node in &query.nodes {
+            match &node.operator {
+                Operator::PointRead { relation, .. } => {
+                    read.insert(*relation);
+                }
+                Operator::Scan { relation } => {
+                    whole.insert(*relation);
+                }
+                Operator::Input { .. }
+                | Operator::Filter { .. }
+                | Operator::Map { .. }
+                | Operator::Apply { .. }
+                | Operator::Project { .. }
+                | Operator::Sort { .. }
+                | Operator::Window { .. }
+                | Operator::Union { .. } => {}
+                _ => known = false,
+            }
+        }
+        for relation in named {
+            if known && read.contains(&relation) && !whole.contains(&relation) {
+                points.insert(relation);
+            } else {
+                listed.insert(relation);
+            }
+        }
+    }
+    points.retain(|point| {
+        !listed.iter().any(|&relation| {
+            let mut targets = BTreeSet::new();
+            let types = plan.relations[&relation].fields.values().map(|f| f.ty.ty);
+            relation == *point
+                || include_type_targets(plan, types.collect(), &mut targets).is_none()
+                || targets.contains(point)
+        })
+    });
+    points
+}
+
 /// Direct reads bind both principal and session key to the viewer. The
 /// connection ID, controls, room snapshot and external authorities are
 /// private to each connection and must not contribute to a shared image.
@@ -561,7 +631,8 @@ pub(super) fn browser_view(
         // relation. Keep that row available to the same join as a full load.
         relations.extend(super::window::response_relations(plan, id));
         let inputs: Vec<_> = view.inputs.iter().chain(&query.inputs).collect();
-        let followed = followed(plan, &inputs);
+        let mut followed = followed(plan, &inputs);
+        followed.extend(point_reads(plan, id));
         for relation in sources(plan, inputs)? {
             if followed.contains(&relation) {
                 references.insert(relation);
@@ -1226,7 +1297,8 @@ struct Scanned {
 /// The relations a projection scans for a request that names `named`, and those
 /// of which it needs only the rows that an input or an argument refers to: the
 /// ones in `references`, and the ones that an input singleton can refer to. If
-/// one of `whole` is among them, it is scanned. A projection joins the responses of demand rules, so it needs what their
+/// one of `whole` is among them, it is scanned. A projection joins the responses
+/// of demand rules, so it needs what their
 /// queries read. The rule of a `once` or `agent` call has its own projection.
 fn scanned(
     plan: &ExecutablePlan,
