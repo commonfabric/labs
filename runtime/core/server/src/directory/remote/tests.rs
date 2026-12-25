@@ -1821,10 +1821,13 @@ async fn name_a_row_of_the_page(page: &str, card: &str, export: &str) -> HostRes
         let line = Argument::Row(line.relation.0, *line.id.as_bytes());
         host.event("mark", line, id)
     };
+    let again = host.named(&mut host.connect(), "given").await?;
+    assert_eq!(again, given);
     let outcome = host.settle(&mut viewer, mark(&given, 3)).await?;
     assert_eq!(host.stored(&own).await?, ["first"], "{outcome:?}");
+    assert_eq!(rejected(outcome), ReasonClass::NotFound);
     let texts = host.subscribe(&mut host.connect(), "own").await?;
-    assert_eq!(texts, ["first"], "{outcome:?}");
+    assert_eq!(texts, ["first"]);
     assert_ne!(given, own);
 
     // A handler that commits reads nothing from another server.

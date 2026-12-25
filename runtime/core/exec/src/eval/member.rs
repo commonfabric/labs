@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{Reference, across::transfer_observing, runtime::join_nested_labels};
-use commonfabric_core_ir::identity::{Cause, Id, mint};
+use commonfabric_core_ir::identity::{Cause, Derivation, mint};
 use commonfabric_core_verify::{MemberResult, Translation};
 use std::{cell::RefCell, rc::Rc};
 
@@ -603,32 +603,32 @@ fn names_row(value: &Datum) -> bool {
 
 /// Gives the rows that a value of another server names identities of their own. That
 /// server chooses the identities, and one of them could be that of a row of the
-/// reader. `handle` is the reader's name for the instance that gave the value.
-pub fn rename(value: &mut Datum, handle: Id) {
+/// reader. All instances of `space`, which holds the rows, get the same name for a
+/// row. The name is no secret, because `space` is known.
+pub fn rename(value: &mut Datum, space: &[u8; 32]) {
     if !names_row(value) {
         return;
     }
     match Rc::make_mut(&mut value.value) {
         Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) => {
-            let cause = Cause::Occurrence {
-                collection: key.id,
-                ingress: 0,
-                ordinal: 0,
+            let cause = Cause::Derived {
+                site: SiteId(*b"commonfabric/another-space/row/1"),
+                from: Derivation::Input(key.id),
             };
-            key.id = mint(&SpaceIdentity::new(handle.as_bytes()), &cause);
+            key.id = mint(&SpaceIdentity::new(space), &cause);
         }
-        Value::Record(fields) => fields.values_mut().for_each(|v| rename(v, handle)),
-        Value::Object(fields) => fields.iter_mut().for_each(|(_, v)| rename(v, handle)),
+        Value::Record(fields) => fields.values_mut().for_each(|v| rename(v, space)),
+        Value::Object(fields) => fields.iter_mut().for_each(|(_, v)| rename(v, space)),
         Value::Array(items) | Value::Set(items) => {
-            items.iter_mut().for_each(|v| rename(v, handle));
+            items.iter_mut().for_each(|v| rename(v, space));
         }
         Value::Map(items) => items.iter_mut().for_each(|(k, v)| {
-            rename(k, handle);
-            rename(v, handle);
+            rename(k, space);
+            rename(v, space);
         }),
-        Value::Union { payload, .. } | Value::Some(payload) => rename(payload, handle),
+        Value::Union { payload, .. } | Value::Some(payload) => rename(payload, space),
         Value::Reference(Reference::Pattern { bindings, .. }) => {
-            bindings.values_mut().for_each(|v| rename(v, handle));
+            bindings.values_mut().for_each(|v| rename(v, space));
         }
         _ => {}
     }
@@ -878,7 +878,7 @@ mod tests {
         assert_eq!(unknown.label, Err(Refusal::Refused));
     }
 
-    /// The new identity depends on the row and on the instance that gave the value.
+    /// The new identity depends on the row and on its space.
     #[test]
     fn a_row_that_another_server_names_gets_an_identity_of_its_own() {
         let public = LabelDictionary::new().public();
@@ -901,9 +901,9 @@ mod tests {
             datum(Value::Some(row(1))),
             record,
         ]));
-        let named = |handle: u8| {
+        let named = |space: u8| {
             let mut value = value.clone();
-            rename(&mut value, Id::from_bytes([handle; 32]));
+            rename(&mut value, &[space; 32]);
             let (mut keys, mut stack) = (vec![], vec![&value]);
             while let Some(item) = stack.pop() {
                 if let Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) =
@@ -919,6 +919,7 @@ mod tests {
             assert_eq!(keys.len(), 2, "{keys:?}");
             keys
         };
+        assert_eq!(named(8), named(8));
         let mut all = [named(8), named(9), vec![key(1).id, key(2).id]].concat();
         all.sort();
         all.dedup();

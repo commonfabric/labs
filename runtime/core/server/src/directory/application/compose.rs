@@ -1145,7 +1145,7 @@ impl Live {
             reader,
             &mut host.world,
             &host.session,
-            (handle, interface, known),
+            (address.space, handle, interface, known),
             labels,
         )?;
         Some(projected.map(|()| ProviderExpiry(None)))

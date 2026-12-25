@@ -185,7 +185,8 @@ A _reference_ is a value that names something. There are seven kinds:
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).
   A row identifier that another server sends never names a row of the
-  reader's space.
+  reader's space. The reader gives such a row a name of its own, which is
+  derived from the row's space and that identifier and is no secret.
 
 - **DATA-60.** A value that arrives from outside takes the data path. A
   connector's response and a client's argument never become a reference
