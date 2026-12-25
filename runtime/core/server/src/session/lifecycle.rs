@@ -108,6 +108,7 @@ impl Requirements {
                     | "restore-gap"
                     | "mount-reuse"
                     | "removed-rows"
+                    | "list-reason"
                     | RELEASE_SESSION
             )
         });
@@ -492,6 +493,7 @@ impl Deployment {
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
         let removed_rows = supports("removed-rows");
+        let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
         let mut requirements = Requirements {
             understands: m.understands,
@@ -591,6 +593,7 @@ impl Deployment {
             restore_gap,
             mount_reuse,
             removed_rows,
+            list_reason,
             release_session,
             interaction,
             presence,
@@ -785,6 +788,7 @@ impl Deployment {
             restore_gap: false,
             mount_reuse: false,
             removed_rows: false,
+            list_reason: false,
             release_session: false,
             interaction,
             presence: None,
@@ -813,6 +817,8 @@ pub(crate) struct Lease {
     pub restore_gap: bool,
     pub mount_reuse: bool,
     pub removed_rows: bool,
+    /// The page can show why a list has no rows.
+    pub list_reason: bool,
     pub release_session: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
