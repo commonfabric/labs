@@ -193,3 +193,73 @@ async fn a_page_shows_a_list_that_the_root_of_the_space_offers() {
         install_instance(&server, 12, "main.tsx", &modules, |_| [].into(), true).await;
     check(&server, &mut owner, root(space, &frame), space, "space").await;
 }
+
+/// Looks up a list in the viewer's home and one in the space. Its handlers write
+/// a field of the viewer, a field that everyone shares, and both.
+const BOTH: &str = r#"
+import {pattern,handler,UI,isReady,type PatternState,type PerUser,type Default,type Wish} from "@commonfabric/pattern-language";
+type State = {
+    mine:Wish<{text:string}[],"home","records">;
+    ours:Wish<{text:string}[],"space","records">;
+    prepared:PerUser<Default<boolean,false>>;
+    note:Default<string,"no note">;
+};
+const prepare = handler<{},State>((_,s)=>{s.prepared=true;});
+const write = handler<{},State>((_,s)=>{s.note="a note";});
+const finish = handler<{},State>((_,s)=>{s.prepared=false;s.note=`${s.mine.length} and ${s.ours.length}`;});
+export const Page = pattern((s:PatternState<State>)=>({
+    prepare:prepare(s),write:write(s),finish:finish(s),
+    [UI]:<main><h1>{s.note}</h1><h2>{s.prepared ? "prepared" : "waiting"}</h2>
+        <ul>{isReady(s.mine) && s.mine.map(tag=><li>{`mine ${tag.text}`}</li>)}</ul>
+        <ol>{isReady(s.ours) && s.ours.map(tag=><li>{`ours ${tag.text}`}</li>)}</ol>
+    </main>
+}));
+"#;
+
+#[tokio::test]
+async fn a_page_with_two_wished_lists_saves_its_own_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let mut owner = server.connect(1).await;
+    let mut roots = vec![];
+    for number in [1, 12] {
+        let modules = [("main.tsx", ROOT)];
+        let (frame, _, space) = install_instance_of(
+            &server,
+            1,
+            number,
+            "main.tsx",
+            &modules,
+            |_| [].into(),
+            true,
+        )
+        .await;
+        roots.push((root(space, &frame), space));
+    }
+    let [(home, _), (shared, space)] = roots[..] else {
+        unreachable!()
+    };
+    add(&mut owner, home, 90, "Red", 1.0).await;
+    add(&mut owner, shared, 91, "Blue", 2.0).await;
+    add(&mut owner, shared, 92, "Green", 3.0).await;
+    let lock = pattern(&mut owner, space, BOTH, 20).await;
+    let app = instance(&mut owner, space, &lock, 21, &[]).await;
+
+    let (mut tab, first) = Tab::open(&server, "both", app, &lock).await;
+    for text in ["no note", "waiting", "mine Red", "ours Blue", "ours Green"] {
+        assert_eq!(times(&first, text), 1, "{text}");
+    }
+    let presses = [
+        ("prepare", "prepared"),
+        ("write", "a note"),
+        ("finish", "1 and 2"),
+    ];
+    for (n, (verb, text)) in presses.into_iter().enumerate() {
+        call(&mut owner, app, verb, 100 + n as u8, vec![]).await;
+        tab.follow(verb, vec![text]).await;
+    }
+    add(&mut owner, home, 93, "Pink", 1.0).await;
+    tab.follow("home", vec!["mine Pink"]).await;
+    add(&mut owner, shared, 94, "Grey", 1.0).await;
+    tab.follow("space", vec!["ours Grey"]).await;
+}
