@@ -9,7 +9,7 @@ use crate::{
     protocol::{ReadOptions, SubscribeMessage},
     resolve::{Resolver, space_instance},
 };
-use commonfabric_core_exec::client::ConfirmedRow;
+use commonfabric_core_exec::{client::ConfirmedRow, space_instance::following};
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{Atom, Clearance, Label, make_principal};
 use commonfabric_core_store::{binding::Store, labels::LabelStore, schema::Value};
@@ -88,12 +88,14 @@ impl Resolver<'_> {
                 {
                     return None;
                 }
-                let bytes = store.read(|s| s.plan_bytes(instance.plan)).ok()??;
+                let bytes = store
+                    .read(|s| following::executable_bytes(s, instance.plan))
+                    .ok()??;
                 let plan = declared(instance.plan, &bytes)?;
                 if plan.header.lineage != instance.lineage {
                     return None;
                 }
-                let lock = store.source_lock(instance.plan).ok()?;
+                let lock = following::plan_lock(store, instance.plan).ok()?;
                 let described =
                     describe_plan(member, access, instance.plan, &plan, lock.as_deref(), names)?;
                 Some((plan, described))
