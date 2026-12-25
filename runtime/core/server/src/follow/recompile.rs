@@ -27,10 +27,6 @@ const WAITS: [Duration; 3] = [
     Duration::from_secs(24 * 60 * 60),
 ];
 
-/// A rule about proposals or a setting of the operator would no longer apply
-/// after the replacement, until LABEL-126 is built.
-const NAMED: &str = "a setting or rule of this server names it by its hash";
-
 /// What the bundle of a plan gives, or why it gives no plan.
 type Compiled = Result<(CompileRequest, Box<CompiledPlan>), String>;
 
@@ -65,7 +61,7 @@ pub(in crate::directory) fn start(dir: &Arc<Shared>, live: &mut Live) {
     let running = live.core.running_with_source();
     let running = running.filter(|r| plans.reaches(r.plan_hash, &found));
     for running in running.collect::<Vec<_>>() {
-        match wanted(rt, live, &running) {
+        match wanted(dir, rt, live, &running) {
             Ok(None) => {}
             Ok(Some(wait)) => {
                 let job = run(dir.clone(), live.core.space_id(), running, wait);
@@ -79,7 +75,12 @@ pub(in crate::directory) fn start(dir: &Arc<Shared>, live: &mut Live) {
 /// Returns the time until this server can compile the source of `running`
 /// again. Returns nothing where it may not, or where it knows that this gives
 /// no plan the space can run.
-fn wanted(rt: &Runtime, live: &Live, running: &Saved) -> HostResult<Option<Duration>> {
+fn wanted(
+    dir: &Shared,
+    rt: &Runtime,
+    live: &Live,
+    running: &Saved,
+) -> HostResult<Option<Duration>> {
     let Some(pool) = rt.compiler.pool() else {
         return Ok(None);
     };
@@ -88,9 +89,9 @@ fn wanted(rt: &Runtime, live: &Live, running: &Saved) -> HostResult<Option<Durat
         return Ok(None);
     };
     let refused = live.application.plans.refusal(running.plan_hash).is_some();
+    let plan = format!("Plan {} is not compiled again", hex(&running.plan_hash.0));
     if !is_older(&source.compiler_version, &VERSION.to_string()) {
         if refused {
-            let plan = format!("Plan {} stays refused", hex(&running.plan_hash.0));
             log_error(&plan, "it is not known to come from an older compiler");
         }
         return Ok(None);
@@ -101,6 +102,18 @@ fn wanted(rt: &Runtime, live: &Live, running: &Saved) -> HostResult<Option<Durat
         || stage::lacks_releases(live, running.lineage)?
         || !pool.is_isolated() && compare::from_peer(rt, live, running.lineage)?
     {
+        return Ok(None);
+    }
+    // What names a plan by its hash would not apply to the new one, until
+    // LABEL-126 is built.
+    if dir.policy.names_plans()
+        || dir.policy.supplied.proposals(running.plan_hash).is_some()
+        || live.application.effects.names_plans()
+    {
+        log_error(
+            &plan,
+            "this server has rules that name plans by their hashes",
+        );
         return Ok(None);
     }
     Ok(wait(&last(live, running)?))
@@ -321,12 +334,7 @@ fn finish(
     if !counted && count(live, &running)?.is_none() {
         return Ok(None);
     }
-    let names = dir.policy.named_plans();
-    let named = live.application.plans.reaches(running.plan_hash, &names);
     let installed = match compiled {
-        Ok((_, plan)) if named && !names.contains(&PlanHash(plan.plan_hash)) => {
-            Err(NAMED.to_owned().into())
-        }
         Ok((request, plan)) => {
             if let Err(error) = stage::retain_recompiled(dir, live, running.lineage, &plan) {
                 log_error("Keeping a plan for a restore failed", error);
@@ -344,12 +352,11 @@ fn finish(
             Ok(Some(()))
         }
         Err(declined) => {
-            // Another reason can quote the source, so only the space keeps it.
-            let reason = match declined.reason.as_str() {
-                NAMED => NAMED,
-                _ => "its source gives no plan to replace it",
-            };
-            log_error(&plan, format!("stays as it is: {reason}"));
+            // The reason can quote the source, so only the space keeps it.
+            log_error(
+                &plan,
+                "stays as it is: its source gives no plan to replace it",
+            );
             if !declined.for_now {
                 let mut entry = last(live, &running)?;
                 entry.refused = Some(declined.reason);

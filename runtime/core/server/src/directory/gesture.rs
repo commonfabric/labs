@@ -204,15 +204,9 @@ impl super::CreationPolicy {
         self.surface(plan, verb.0, None).is_some()
     }
 
-    /// The plans that a setting or a rule of this server names by their hash.
-    pub(crate) fn named_plans(&self) -> BTreeSet<PlanHash> {
-        let endorsed = self.endorsed_plans.iter();
-        let endorsed = endorsed.filter(|_| self.require_plan_endorsement);
-        let surfaces = self.reviewed_actions.iter().map(|surface| &surface.plan);
-        let settings = endorsed.chain(surfaces);
-        let settings = settings.filter_map(|hash| crate::auth::decode_hex(hash));
-        let settings = settings.map(PlanHash);
-        settings.chain(self.supplied.releases()).collect()
+    /// Whether a setting names plans by their hashes.
+    pub(crate) fn names_plans(&self) -> bool {
+        self.require_plan_endorsement || !self.reviewed_actions.is_empty()
     }
 
     /// The exported verbs for which the deployment configured a surface. The

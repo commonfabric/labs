@@ -360,22 +360,26 @@ source with the plan.
   (FOLLOW-6), so the server also compiles the bundle of a retracted one.
 
   Until LABEL-126 is built, what names the old plan by its hash does not cover
-  the plan that the server made from the same source. Two such cases matter
-  here:
+  the plan that the server made from the same source. The server therefore keeps
+  a plan, refused or outdated, in these cases, and its log names the plan and
+  the reason:
 
-  - A setting of the operator (CLIENT-70) and the server's own rules for agent
-    proposals (EFFECT-54) can apply to a plan by its hash, or to one that it
-    links. The server then keeps the old plan, refused or outdated, unless a
-    setting or such a rule names the new plan too, and its log says so. This
-    case ends with the settings and these rules, which the changes 7.3, 11.6a
-    and 11.6b of [this plan](../../plans/runtime-layers/README.md) remove.
-  - The replacement map of a deprecated lineage names the release's plan
-    (FOLLOW-57). A space whose plan the server has replaced does not take the
-    lineage that the map names.
+  - A setting of the operator names plans by their hashes: `reviewed_actions`
+    or `require_plan_endorsement` (CLIENT-70), or a connector binding for the
+    space. The server then replaces no plan that such a setting could name.
+  - The plan is a release of the Proposals pattern, to which the server applies
+    rules of its own (EFFECT-54).
 
-  Writer lists and stored values lose nothing. A writer list names handlers of
-  its own plan by their numbers, which the lock keeps. The evidence that a
-  value carries never names a plan or a handler.
+  These cases end with the changes 6.2a, 7.3, 11.6a and 11.6b of
+  [this plan](../../plans/runtime-layers/README.md), which remove the settings
+  and the rules. One loss is left. The replacement map of a deprecated lineage
+  names the release's plan (FOLLOW-57), so a space whose plan the server has
+  replaced does not take the lineage that the map names.
+
+  In this build, writer lists and stored values lose nothing. A writer list
+  names only handlers of its own plan, by numbers that the lock keeps, and the
+  evidence that a value carries names no plan and no handler. The forms that
+  LABEL-126 describes for both are not built.
 
   The space records for the lineage which compiler version tried, and why the
   try gave no plan. If the source does not compile, or the space does not take
@@ -1194,8 +1198,8 @@ an outcome, a retry key, and a place in the batch log
   stays, and a save on the revision before the server's version is accepted.
   A page that reads a response
   through an input opens before and after its plan is replaced, and an owner
-  who goes back to the old plan keeps it. A plan that a setting of the operator
-  names by its hash is not replaced. A plan of an older compiler that is
+  who goes back to the old plan keeps it. A server whose settings name plans by
+  their hashes replaces none, and the next server without them does. A plan of an older compiler that is
   neither refused nor outdated is not compiled, and the space records nothing
   for it.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's

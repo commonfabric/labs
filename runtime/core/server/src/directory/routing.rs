@@ -17918,6 +17918,7 @@ export const Letter=pattern((s:PatternState<State>)=>({{send:send(s),sent:s.sent
         );
         register(7, &[(before, old, 1), (after, added, 2)])?;
         register(8, &[(after, old, 3)])?;
+        assert!(registry.names_plans());
 
         let mut turn = shared.turn(space.id).await.unwrap();
         turn.slot.wake(shared, space.id)?;

@@ -190,6 +190,11 @@ impl Registry {
         Ok(())
     }
 
+    /// Whether a binding names a plan by its hash.
+    pub fn names_plans(&self) -> bool {
+        !self.bindings.is_empty()
+    }
+
     /// Resolves only the installed plan version and declared sink name.
     pub fn binding(
         &self,

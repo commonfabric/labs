@@ -494,34 +494,55 @@ async fn a_source_that_no_longer_compiles_changes_nothing() {
 }
 
 #[tokio::test]
-async fn a_plan_that_a_setting_names_by_its_hash_stays() {
+async fn a_server_whose_settings_name_plans_by_their_hashes_replaces_none() {
     let source = PAGE.replace("NAME", "neighbor z");
     let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root z")).await;
     let app = desk.install(&source).await;
     let source = source.replace("neighbor z", "neighbor z, second");
     let app = save_with_older_compiler(&mut desk, app, &source).await;
 
-    // The operator asks for a press before anybody adds a row to this page.
-    let settings = json!({"reviewed_actions": [{
-        "plan": hex::encode(app.plan.0),
-        "verb": app.lock.exports.active["verb:entry#Page.add"],
-        "template": hex::encode([2; 32]),
-        "action": "Add",
-        "purpose": "add a row",
-        "inputs": {},
-    }]});
     REFUSED.lock().unwrap().insert(app.plan);
-    let configure = |dir: &Path| {
-        // A test server with settings has its files in another folder.
-        fs::rename(dir.join("directory"), dir.join("spaces")).unwrap();
-        std::os::unix::fs::symlink("spaces", dir.join("directory")).unwrap();
-        fs::write(dir.join("creation.json"), settings.to_string()).unwrap();
-    };
-    let mut desk = desk.restart_after(configure).await;
-    desk.withheld(&app).await;
-    let reason = ended(&desk, &app).await.refused.unwrap();
-    assert!(reason.contains("names it by its hash"), "{reason}");
-    desk.withheld(&app).await;
+    let plan = hex::encode(app.plan.0);
+    let [settings, files, moved] = ["creation.json", "directory", "spaces"];
+    for named in [
+        // The operator asks for a press before anybody adds a row to this page.
+        json!({"reviewed_actions": [{
+            "plan": plan,
+            "verb": app.lock.exports.active["verb:entry#Page.add"],
+            "template": hex::encode([2; 32]),
+            "action": "Add",
+            "purpose": "add a row",
+            "inputs": {},
+        }]}),
+        json!({"require_plan_endorsement": true, "endorsed_plans": [plan]}),
+    ] {
+        desk = desk
+            .restart_after(|dir| {
+                // A test server with settings has its files in another folder.
+                if !dir.join(moved).exists() {
+                    fs::rename(dir.join(files), dir.join(moved)).unwrap();
+                    std::os::unix::fs::symlink(moved, dir.join(files)).unwrap();
+                }
+                fs::write(dir.join(settings), named.to_string()).unwrap();
+            })
+            .await;
+        desk.withheld(&app).await;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        desk.withheld(&app).await;
+        let last = read_copy(&desk, |space| space.recompile(lineage(&app)).unwrap());
+        assert_eq!(last, None);
+    }
+
+    // Without the settings, the next server replaces the plan.
+    desk = desk
+        .restart_after(|dir| {
+            fs::remove_file(dir.join(settings)).unwrap();
+            fs::remove_file(dir.join(files)).unwrap();
+            fs::rename(dir.join(moved), dir.join(files)).unwrap();
+        })
+        .await;
+    desk.runs_again(&app).await;
+    desk.works(&app, 0).await;
     desk.works(&root, 0).await;
     desk.server.stop().await;
 }

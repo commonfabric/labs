@@ -320,12 +320,6 @@ impl Supplied {
         self.earlier.get()?.iter().find(|r| r.plan == plan)
     }
 
-    /// The plans that `proposals` knows.
-    pub(super) fn releases(&self) -> impl Iterator<Item = PlanHash> {
-        let earlier = self.earlier.get().into_iter().flatten();
-        std::iter::once(CURRENT.plan).chain(earlier.map(|release| release.plan))
-    }
-
     /// The system patterns that this server could not update at its start, each
     /// with the rule that refused the update. Their installed versions stay in
     /// use.
