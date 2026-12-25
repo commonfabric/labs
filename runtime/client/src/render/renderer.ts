@@ -3,7 +3,8 @@ import { takeActivation } from "@commonfabric/ui-handles";
 
 import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
-import { PendingEdits, reportsEntry } from "./editing.ts";
+import { PendingSigns } from "./signs.ts";
+import { PendingEdits } from "./editing.ts";
 import { bindLink } from "./links.ts";
 import {
   bindGuest,
@@ -358,7 +359,7 @@ export interface RendererOptions {
     change: Extract<Change, { kind: "SlotError" }>,
   ) => void;
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
-  /** Receives rejected writes that waited for a composition or an answer. */
+  /** Receives rejected writes that waited for a composition, a report or an answer. */
   readonly onDeferredIssue?: (issue: SinkIssue) => void;
 
   readonly components?: ComponentBindingRegistry;
@@ -400,6 +401,7 @@ export class Renderer {
 
   readonly #pendingDisplays: PendingDisplays;
   readonly #pendingEdits: PendingEdits;
+  readonly #pendingSigns: PendingSigns;
   readonly #document: DomHost;
   readonly #root: DomContainer;
   readonly #observeTransitions: ReturnType<typeof observeTransitions>;
@@ -423,7 +425,11 @@ export class Renderer {
     if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
     this.#pendingDisplays = new PendingDisplays(document, root);
-    this.#pendingEdits = new PendingEdits(() => this.#writeDeferred());
+    this.#pendingSigns = new PendingSigns(document, root);
+    this.#pendingEdits = new PendingEdits(
+      () => this.#writeDeferred(),
+      (element) => this.#text(element),
+    );
     this.#observeTransitions = observeTransitions(document);
     this.#root = root;
     this.#options = options;
@@ -454,6 +460,11 @@ export class Renderer {
   /** Presentation of submitted gestures until their outcomes arrive. */
   get pendingDisplays() {
     return this.#pendingDisplays;
+  }
+
+  /** Pressed controls that the host marks until their events are answered. */
+  get pendingSigns() {
+    return this.#pendingSigns;
   }
 
   /** Text controls whose gestures the host reports as sent and answered. */
@@ -519,6 +530,7 @@ export class Renderer {
       throw new Error("Cannot dispose the renderer during a batch");
     }
     this.#disposed = true;
+    this.#pendingSigns.clear();
     this.#presses?.dispose();
     this.#composing = null;
     this.#deferredWrites.clear();
@@ -930,13 +942,15 @@ export class Renderer {
       ) {
         cleanups.push(bindPicker(element, this.#options.files, (files) => {
           if (this.#disposed || !this.#root.contains(element)) return;
-          this.#options.onEvent?.({
+          const gesture: RenderEvent = {
             instance,
             bindingIndex,
             eventType,
             handles: {},
             payload: { files },
-          });
+          };
+          this.#pendingSigns.capture(gesture, element, { type: eventType });
+          this.#options.onEvent?.(gesture);
         }));
         continue;
       }
@@ -1041,6 +1055,9 @@ export class Renderer {
       };
       element.addEventListener(eventType, listener);
       cleanups.push(() => element.removeEventListener(eventType, listener));
+    }
+    for (const path of blueprint.busy) {
+      this.#pendingSigns.exclude(atPath(fragment, path) as DomElement);
     }
     for (const path of blueprint.forms) {
       const form = atPath(fragment, path) as DomElement;
@@ -1286,9 +1303,13 @@ export class Renderer {
   #displayed(mounted: Mounted, hole: HoleId, pressed: DomNode): unknown {
     const [edited] = this.#entries(mounted, [hole], pressed);
     if (!edited) return mounted.shown.get(hole);
-    const { node } = edited;
-    return this.#options.components?.readText?.(node as DomElement) ??
-      Reflect.get(node, "value");
+    return this.#text(edited.node as DomElement);
+  }
+
+  /** Reads the text or value that a control shows. */
+  #text(element: DomElement): unknown {
+    return this.#options.components?.readText?.(element) ??
+      Reflect.get(element, "value");
   }
 
   /** Writes the core's value into each control that shows a superseded one. */
@@ -1303,7 +1324,7 @@ export class Renderer {
     }
   }
 
-  /** Returns whether a value could replace newer text of a control. */
+  /** Returns whether a value could replace text that only the page knows. */
   #isOlder(writer: HoleWriter, gesture?: RenderEvent): boolean {
     const waiting = this.#deferredWrites.has(writer);
     return writer.editingValue &&
@@ -1508,6 +1529,7 @@ export class Renderer {
       if (event.type === "cf-submit") event.preventDefault();
       return;
     }
+    if (this.#pendingEdits.repeats(element, event.type)) return;
 
     const handles = Object.fromEntries(handleNames.map((name) => {
       const result = this.#options.components?.readHandle?.(
@@ -1558,8 +1580,7 @@ export class Renderer {
       handles,
       ...(payloadNames.length > 0 ? { payload } : {}),
     };
-    const edited = reportsEntry(element, event.type);
-    this.#pendingEdits.capture(gesture, edited ? element : undefined);
+    this.#pendingEdits.capture(gesture, element);
     if (
       reviewed ? takeActivation(event) : event.isTrusted &&
         ["click", "keydown", "keyup", "submit"].includes(event.type)
@@ -1575,9 +1596,9 @@ export class Renderer {
         );
       }
     }
-    if (event.type === "click" || event.type === "cf-submit") {
+    const displayed = (event.type === "click" || event.type === "cf-submit") &&
       this.#pendingDisplays.capture(gesture, element);
-    }
+    if (!displayed) this.#pendingSigns.capture(gesture, element, event);
     send?.(gesture);
   }
 }
