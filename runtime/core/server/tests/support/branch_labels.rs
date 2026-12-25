@@ -2,7 +2,7 @@
 
 use super::{
     cross_space_verbs::holds,
-    instance_bindings::{fork_now, instance, pattern},
+    instance_bindings::{fork_now, instance, open, open_view, pattern},
     *,
 };
 use commonfabric_core_protocol::{
@@ -43,6 +43,12 @@ async fn an_event_on_a_branch_stores_a_value_whose_label_is_new() {
     let app = instance(&mut owner, space, &page, 2, &[]).await;
     let shown = page.views.active["entry#Page.[UI]/list/0"];
     let branch = fork_now(&mut owner, space, 3).await;
+    // A page in a browser keeps the labels of the space in memory.
+    let url = format!("ws://{}/ws", server.addr);
+    let mut tab = socket::authenticate_url(url, 1).await;
+    let view = subscription(app.0, app.1, page.views.active["entry#Page.[UI]"]);
+    let first = open_view(&mut tab, view.clone()).await;
+    assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
 
     let mut request = unit_event(&mut owner, app, "add", 4).await;
     let describe = Describe {
@@ -69,6 +75,13 @@ async fn an_event_on_a_branch_stores_a_value_whose_label_is_new() {
     let refused = matches!(receipt.disposition, Disposition::Refused { .. });
     assert!(!refused, "{receipt:?}");
 
+    // On the main line, the page goes on, and another person can open it.
+    let first = open(&server, 2, app, &page).await;
+    assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+    let again = open_view(&mut tab, view).await;
+    assert!(matches!(again, ServerMessage::First(_)), "{again:?}");
+    drop(tab);
+
     for restart in [false, true] {
         if restart {
             drop(owner);
@@ -84,7 +97,14 @@ async fn an_event_on_a_branch_stores_a_value_whose_label_is_new() {
 
     let branch = one(branch.to_le_bytes());
     let merge = event(space, 5, SpaceVerbId::Merge, branch, None);
-    invoke(&mut owner, merge).await;
+    let merged = invoke(&mut owner, merge).await;
+    let Value::Array(outcomes) = result(&merged) else {
+        panic!("{merged:?}")
+    };
+    let [Some(Value::Record(event))] = outcomes.as_slice() else {
+        panic!("{outcomes:?}")
+    };
+    assert_eq!(event[&2], text("committed"));
     for (reader, reads) in [(1, true), (2, true), (3, false)] {
         let mut socket = server.connect(reader).await;
         let rows = read_bytes(&mut socket, app, shown, vec![], None).await;

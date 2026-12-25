@@ -1365,6 +1365,10 @@ impl Live {
                         if !effects.staged_labels.is_empty() {
                             let (mut store, resume) = self.core.pause_rows()?;
                             record_classes(&mut store, &effects.staged_labels)?;
+                            if let Some(engine) = &mut self.engine {
+                                let labels = LabelStore::open(&store)?;
+                                engine.paused().replace_labels(labels);
+                            }
                             self.core = resume(store)?;
                         }
                         // Contextual rows move into the branch log below. Session
