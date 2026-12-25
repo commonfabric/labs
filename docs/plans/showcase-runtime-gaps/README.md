@@ -37,19 +37,21 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 30 | A page shows that a call of `once` is done | SHOW-47 | being given to the session that changes `once` | | ☐ | | | ☐ | ☐ | not for the builder; asked on 24 December; found while SHOW-18 was run again |
 | 31 | A copy button with private text of another space does not take the page away | SHOW-48 | Showcase builder | `claude/showcase-private-property` | ☐ | #11336 | | ☐ | ☐ | reproducing: a page at the root of its space is refused also for plain text; a test for both runs in CI (draft) |
 | 32 | A page that got too large says so, and can be repaired | SIDE-167 | fix session "pages" | | ☐ | | | ☐ | ☐ | not for the builder; that session takes it after its current repair |
-| 34 | The shell does not write the address before the content |  | Showcase confirmer | `claude/late-address-write` | ☐ | | | ☐ | ☐ | building: written and tested, the gain is being measured |
-| 35 | Socket, key storage and worker start at once |  |  | | ☐ | | | ☐ | ☐ | not started; with labs#11134 |
+| 34 | The shell does not write the address before the content |  | Showcase confirmer | `claude/late-address-write` | ☐ | | | ☐ | ☐ | built; saves about 20 ms, not 80 to 100 as first measured |
+| 35 | Socket, key storage and worker start at once |  |  | | ☐ | | | ☐ | ☐ | not started; measure the gain with `bench-pages` first; with labs#11134 |
 | 36 | Old history is trimmed after the answer |  | Showcase builder | `claude/showcase-trim-later` | ☐ | #11330 | | ☐ | ☐ | building: draft pull request, CI is its first Rust build |
 | 37 | A plan from an older compiler is compiled again |  | session "updates-server-recompile" | | ☐ | | | ☐ | ☐ | after #11237; the owner first counts which compiler changes save work |
 | 38 | The rows of a short list go to the page |  | session "incremental-views" | | ☐ | | | ☐ | ☐ | being examined; step 1 of the plan in #11304; the largest effect on presses; waits for the ruling of REPLICA-10 |
 | 39 | A verb that a parent passes in can be predicted |  |  | | ☐ | | | ☐ | ☐ | not started; part of step 2 of #11304 |
-| 40 | The first view is drawn from the server's list of changes |  |  | | ☐ | | | ☐ | ☐ | not started |
+| 40 | The first view is drawn from the server's list of changes |  |  | | ☐ | | | ☐ | ☐ | not started; measure the gain with `bench-pages` first |
 | 41 | The first message is smaller |  |  | | ☐ | | | ☐ | ☐ | not started; compression waits for an answer in the specification |
 | 42 | Unchanged views and parts are not computed again |  |  | | ☐ | | | ☐ | ☐ | not started; largest effect on the server; count the parts first |
 | 43 | A finished view is checked once |  |  | | ☐ | | | ☐ | ☐ | not started; CFC code |
 | 44 | A first opening does not open spaces one after another |  |  | | ☐ | | | ☐ | ☐ | not started |
 | 45 | The shell asks once for what it needs after the content |  |  | | ☐ | | | ☐ | ☐ | not started |
 | 46 | A handler bound directly to `oncf-selection-change` gets the selection, or is refused |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
+| 47 | A child may read a field that only one handler writes |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
+| 48 | A child with a handler may take an object written in place |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after item 47 |
 
 Items 34 to 45 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
 [latency.md](latency.md).
@@ -882,3 +884,34 @@ in a browser.
 
 **Confirm.**
 - [ ] A handler bound directly stores the selection, or the source is refused with a message that shows the arrow form.
+
+### 47. A child may read a field that only one handler writes
+
+Test pattern: [`cases/47-child-reads`](cases/47-child-reads).
+
+**Fault.** The page passes `s.title` to a child, and a handler of the child reads it. `title` is
+`WriteAuthorizedBy<…, typeof add>`. The compiler refuses the page with PLAN-50, "expected a declared handler on
+entry#default.title", although nobody but `add` writes the field. It compiles without `WriteAuthorizedBy`, and when no handler
+of the child reads the text. Found by the builder, reproduced with a build of `e9e0837d5d`.
+
+**Build.**
+- A child may read such a field in its view and in its handlers.
+- A child still cannot write it: neither directly nor through a verb that takes the field. That is refused as today, and the
+  message names the child's handler and the handler that may write.
+
+**Confirm.**
+- [ ] The test pattern compiles. After "Add", a press on "Use" counts.
+- [ ] A copy whose child writes `s.text` is refused.
+
+### 48. A child with a handler may take an object written in place
+
+Test pattern: [`cases/48-object-for-child`](cases/48-object-for-child).
+
+**Fault.** `<Pair both={{ title: s.title, price: "x" }} />` is refused with PLAN-61, "invalid executable:
+Invalid(InvalidBinding)", when a handler of `Pair` reads the object. When only the view of `Pair` reads it, it compiles. The
+message says nothing that helps an author. Passing the fields one by one works.
+
+**Build.** The compiler passes the fields. If that is much work, the message says "Pass the fields one by one" and names the line.
+
+**Confirm.**
+- [ ] The test pattern compiles, and a press counts. Or the message shows the way that works.

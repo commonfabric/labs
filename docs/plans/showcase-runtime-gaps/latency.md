@@ -13,6 +13,13 @@ a busy machine, and it records whether a press waits for the server. **Every ite
 `main` at `e9e0837d5d`, 14 showcase patterns with their real data, in Chrome on a Mac with a load of 85 to 200. So the
 times are too high, and the counts are right.
 
+**Correction of 25 December.** The tool of this first measurement attaches a debugger to the page and to its worker. That makes
+a load slower, by 100 to 200 ms for its content. `deno task bench-pages` does not have this fault: it agrees with a Chrome that
+nothing is attached to. With it, on the same busy Mac, the patterns that were installed from their source opened again in 166
+to 661 ms: 10 of 17 pages within 300 ms, and bar-42, Two Sleeves, One Paragraph and Line 4 in 336 to 661 ms. The figures for
+loads below, and what items 34, 35 and 40 are expected to save, are therefore too high. Measure with `bench-pages` before you
+build one of them. The figures for presses and for the server's work stay.
+
 | | Goal | Range of the medians |
 | - | - | - |
 | Open again, content drawn | 300 ms | 300 to 1,350 ms |
@@ -39,14 +46,15 @@ While it waits, the server computes the whole view again, whatever changed. That
 
 ## Why a page opens late
 
-Two Sleeves, opened again. The first number is the best of ten and stands for a quiet machine.
+Two Sleeves, opened again. The first number is the best of ten. All were measured with the debugger attached, so the order
+of the steps is right and the times are too high.
 
 | ms after the navigation | best | median | waits for |
 | - | -: | -: | - |
 | Script runs | 24 | 37 | cached file |
 | Key storage open | 56 | 77 | check of a signature |
 | Socket created | 155 | 310 | key storage |
-| Server's challenge received | 228 | 577 | `history.replaceState`, which stops Chrome's network process |
+| Server's challenge received | 228 | 577 | Chrome, longer after `history.replaceState` (item 34) |
 | Worker ready | 333 | 703 | description of the page |
 | First view received | 462 | 1,149 | server, 744 KB without compression |
 | Content drawn | 630 | 1,346 | worker, which computes the page again |
@@ -57,12 +65,12 @@ Ordered by effect for the effort. Paths are relative to `runtime/`. Items 34 to 
 
 ### 34. The shell does not write the address before the content
 
-**Fault.** `history.replaceState` makes Chrome ask macOS for camera and microphone permission, and the browser's next request
-waits. On an empty page a socket opens in 2 to 8 ms without the call and in 86 to 109 ms after it.
-**Build.** Skip the call when it changes nothing. Otherwise make it after the first view is drawn. The calls:
-`shell/src/row/update-controller.ts:95`, `shell/src/row/location.ts:91`, and perhaps `entry.ts:353` and `:369`. The id of a tab
-still survives a reload.
-**Expected,** from a trial with a changed page: 40 to 165 ms less in the best of ten loads.
+**Fault.** On a page that has just opened, a socket opens later after `history.replaceState`. In a Chrome with no debugger, with 150
+navigations each, the median is 24 ms without the call and 38 to 43 ms after it. (An earlier test with a debugger gave 86 to
+109 ms.)
+**Build.** Skip the call when it changes nothing. Otherwise make it after the first view is drawn. The id of a tab still
+survives a reload.
+**Expected.** About 20 ms. Whole loads vary too much on a busy machine to show it.
 **Confirm.** No call before the first view. After a reload the tab keeps its choices. Back and forward work.
 
 ### 35. Socket, key storage and worker start at once
@@ -71,8 +79,7 @@ still survives a reload.
 `lib-shell/src/row/mount.ts:177`.
 **Build.** Start all three with the script. The proof of the person's key is sent only after the server's signature is
 verified. labs#11134 changes the same start code. Also find out why Chrome compiles the WebAssembly anew in each load.
-**Expected,** from the same trial together with item 34: the best loads of bar-42, Shadow Line and Two Sleeves are complete at
-214 to 306 ms.
+**Expected.** Less than the first trial showed, because that had the debugger attached. Measure first.
 **Confirm.** The worker and the socket are requested before the description of the page arrives. A server with a wrong
 signature gets no proof.
 
@@ -125,7 +132,7 @@ the page waits until the worker has compiled its module and computed everything 
 **Build.** Send the list, accept it in `client/src/driver/engine.ts:154`, and allow it when the page holds plans
 (`core/server/src/directory/application/bindings.rs`, near line 1844). The checks of labels on a first view stay. A press waits
 for the worker.
-**Expected.** 80 to 120 ms, less after item 35. **Confirm.** The content is drawn without a reply of the worker.
+**Expected.** 80 to 120 ms with the debugger attached, so probably less. Measure first. **Confirm.** The content is drawn without a reply of the worker.
 
 ### 41. The first message is smaller
 
@@ -176,8 +183,9 @@ Revocations are still read.
 
 Computed, not measured:
 
-- **Server on the same machine:** items 34, 35 and 40 bring most pages below 300 ms. Two Sleeves also needs item 42.
-- **Server at 30 ms and 15 Mbit/s:** with items 34, 35, 40, 41 and 42, 250 to 350 ms.
+- **Server on the same machine:** most pages are below 300 ms today. bar-42, Two Sleeves, One Paragraph and Line 4 need items
+  40 and 42.
+- **Server at 30 ms and 15 Mbit/s:** has to be computed again without the debugger. Items 35, 41 and 45 count more there.
 - **Presses:** items 38 and 39 complete 35 of the 44 before the answer, and one is complete today. The other steps of labs#11304 cover most of the rest. A
   press that needs a review waits by design and shows that it waits (#11262).
 - **Server's work for a press:** even with all items, the large pages probably miss 1.5 ms. Cheaper single evaluations are the
