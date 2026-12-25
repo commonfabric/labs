@@ -1375,15 +1375,15 @@ impl Live {
                         );
                         // A branch holds no row of a relation that declares
                         // authorship or writers. The check precedes any write.
-                        // This server may not decode the plan that declares
-                        // the rows (LIFE-98).
+                        // The server may not know the declarations of a row
+                        // (LIFE-100).
                         let refused = match &committed {
                             Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
                                 Some(ReasonClass::Policy)
                             }
-                            Err(AdminError::History(HistoryError::Undecoded(_))) => {
-                                Some(ReasonClass::Unavailable)
-                            }
+                            Err(AdminError::History(
+                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
+                            )) => Some(ReasonClass::Unavailable),
                             _ => None,
                         };
                         if let Some(class) = refused {
@@ -3221,11 +3221,21 @@ impl Execution<'_> {
         let mut args = vec![argument];
         for &input in definition.state.values() {
             let value = match home_inputs.get(&input) {
-                Some(value) => value.clone(),
-                None => evaluator
-                    .input(input, &mut labels)
-                    .map_err(|error| self.application.unread(&world, error.into()))?,
+                Some(value) => Ok(value.clone()),
+                None => evaluator.input(input, &mut labels),
             };
+            let missing = match &value {
+                Ok(value) => matches!(*value.value, Value::Reason(_)),
+                Err(_) => true,
+            };
+            // A withheld read declines the event below, whatever it held.
+            if missing
+                && world.withheld.read().is_none()
+                && let Some(refusal) = evaluator.wish_refusal(input)
+            {
+                return declined(refusal);
+            }
+            let value = value.map_err(|error| self.application.unread(&world, error.into()))?;
             let place = world.inputs.get(&input);
             let supplied = place.is_some_and(|place| values.contains_key(place));
             given.add(plan, input, &value, place, supplied);
@@ -3412,10 +3422,25 @@ impl Execution<'_> {
                 .get(interface)
                 .and_then(|contract| contract.verbs.get(verb))
                 .ok_or(ReasonClass::Invalid)?;
-            let (id, owner) = live
-                .member_owner(peer, *id.as_bytes(), &contract_verb.name)
-                .map_err(|_| ReasonClass::Unavailable)?
-                .ok_or(ReasonClass::NotFound)?;
+            let passed = live
+                .member_owner(
+                    peer,
+                    &live.path_reader(peer, None),
+                    *id.as_bytes(),
+                    &contract_verb.name,
+                )
+                .map_err(|_| ReasonClass::Unavailable)?;
+            // The input decides where the receiver stores something, so everybody who
+            // may read that place would learn which instance the input names (CFC
+            // §14.3.5). The reason is the same wherever the input leads.
+            if passed.label != Default::default() {
+                let mut refused = declined(Disposition::Refused {
+                    reason: call::Reason::new(ReasonClass::Policy),
+                })?;
+                refused.0.commit_decision.record_observation(observation);
+                return Ok(refused);
+            }
+            let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {
@@ -3631,7 +3656,7 @@ impl Execution<'_> {
                     matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })
                 }) {
                     true => reviewed,
-                    false => has(IntegrityAtom::is_authorship),
+                    false => has(IntegrityAtom::is_of_one_value),
                 };
             if !admitted {
                 return Err(ReasonClass::Policy);
@@ -4146,7 +4171,16 @@ impl Execution<'_> {
                     )?)
                 }
             };
-            let def = layout.fit(def, &mut stored, stage, &self.application.unmatched)?;
+            let def = layout.fit(
+                def,
+                &mut stored,
+                stage,
+                |version| {
+                    let lock = self.reader.borrow_mut().read(|s| s.source_lock(version));
+                    lock.ok().flatten()
+                },
+                &self.application.unmatched,
+            )?;
             let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
             for &index in &layout.indexes {
                 let shape = {

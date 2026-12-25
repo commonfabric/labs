@@ -265,33 +265,33 @@ impl fmt::Display for Unfit {
     }
 }
 
-impl BatchRows {
-    /// Brings the rows into the form of their tables, or says why a table
-    /// cannot hold one of them.
-    pub(super) fn fit(
-        &mut self,
-        snapshot: &Snapshot<'_>,
-        upserts: &mut [(RelationKey, Row)],
-    ) -> Result<std::result::Result<(), Unfit>> {
-        for (relation, row) in upserts {
-            let schema = match self.schemas.entry(*relation) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(load_schema(snapshot.db(), *relation)?),
-            };
-            let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
-            let fits = schema.normalize_values(&mut fields);
-            row.fields = fields.into_owned();
-            if let Err(reason) = fits.and_then(|()| schema.accepts_columns(row)) {
-                return Ok(Err(Unfit {
-                    relation: *relation,
-                    field: schema.unfit_field(row),
-                    reason,
-                }));
-            }
+/// Brings the rows into the form of their tables, or says why a table cannot
+/// hold one of them. `schemas` keeps the tables that the batch has loaded.
+pub(super) fn fit(
+    schemas: &mut BTreeMap<RelationKey, Schema>,
+    snapshot: &Snapshot<'_>,
+    upserts: &mut [(RelationKey, Row)],
+) -> Result<std::result::Result<(), Unfit>> {
+    for (relation, row) in upserts {
+        let schema = match schemas.entry(*relation) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(load_schema(snapshot.db(), *relation)?),
+        };
+        let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
+        let fits = schema.normalize_values(&mut fields);
+        row.fields = fields.into_owned();
+        if let Err(reason) = fits.and_then(|()| schema.accepts_columns(row)) {
+            return Ok(Err(Unfit {
+                relation: *relation,
+                field: schema.unfit_field(row),
+                reason,
+            }));
         }
-        Ok(Ok(()))
     }
+    Ok(Ok(()))
+}
 
+impl BatchRows {
     /// Merges one accepted event or final derive pass in upsert-then-delete
     /// order. `fit` has prepared the rows.
     pub(super) fn merge(

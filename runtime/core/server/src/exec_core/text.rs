@@ -5,6 +5,7 @@ use crate::plans::verified::intact;
 use commonfabric_core_exec::{
     InstalledPlan,
     eval::postings::{Document as Projected, Site},
+    space_instance::following::executable_bytes,
 };
 use commonfabric_core_store::{
     LabelClassId,
@@ -579,9 +580,8 @@ fn stored_plan(
     snapshot: &binding::Snapshot,
     hash: PlanHash,
 ) -> binding::Result<(Vec<u8>, ExecutablePlan)> {
-    let bytes = snapshot
-        .plan_bytes(hash)?
-        .ok_or(Error::Format("Missing application plan"))?;
+    let bytes =
+        executable_bytes(snapshot, hash)?.ok_or(Error::Format("Missing application plan"))?;
     if !intact(hash, &bytes) {
         return Err(Error::Format("Application plan does not match its hash"));
     }
@@ -589,8 +589,7 @@ fn stored_plan(
     Ok((bytes, plan))
 }
 
-/// Verifies a stored plan with the plans that it mounts, which are stored
-/// beside it.
+/// Verifies a stored plan with the plans that it mounts.
 fn checked_plan(snapshot: &binding::Snapshot, hash: PlanHash) -> binding::Result<InstalledPlan> {
     let (bytes, plan) = stored_plan(snapshot, hash)?;
     let mut imports = Vec::new();
