@@ -780,13 +780,12 @@ A _position_ is a point in a space's order of commits.
   finds 18,432 pages in the log and they have run for 100 ms, and does not wait
   for them. A transaction without room lets no new read start, gives those that
   run 100 ms, tells them to end, and waits until they have. A read asks whether
-  it has to end before each statement and after each 1,000 steps of one. A large
-  event first waits outside the turn, for at most 30 seconds, until the reads
-  have ended that run when it finds the log full. The history is not trimmed
-  while such a read runs. The event that would have trimmed it goes on, and a
-  later one does it. Other reads are short or hold the turn. A commit without
-  room waits up to 30 seconds for them and then fails, and nothing ends them, so
-  a read that was ended gets through as one of these.
+  it has to end before each statement and after each 1,000 steps of one. A
+  large event first waits outside the turn, for at most 30 seconds, until the
+  reads have ended that run when it finds the log full. The history is not
+  trimmed while such a read runs (STORE-64). Other reads are short or hold the
+  turn. A commit without room waits up to 30 seconds for them and then fails,
+  and nothing ends them, so a read that was ended gets through as one of these.
 - **STORE-53.** Every connection sets a busy timeout. A read transaction
   lasts for one request, so no reader holds the log back indefinitely.
 - **STORE-54.** The binding counts rows read, rows written, pages read,
@@ -1232,8 +1231,7 @@ after the database is closed and reopened.
   36,864 pages. A person's save into a space with a full log ends a long read and
   commits. A large event waits for a long read while the event of another session
   commits, does not end the read, and commits after it with the later events of
-  its session in order. An event goes on although a read prevents the trim of the
-  history that comes before it.
+  its session in order.
 
 ## Interfaces to other modules
 
