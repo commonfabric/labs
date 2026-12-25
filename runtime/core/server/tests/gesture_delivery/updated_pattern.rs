@@ -176,10 +176,11 @@ async fn a_stated_private_text_reaches_nobody_else() {
     let private = with(
         &public,
         "draft: PerSession<string | undefined>",
-        r#"draft: PerSession<Confidential<string, readonly [{
+        r#"draft: PerSession<Confidential<Default<string, "">, readonly [{
     type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
-  }]> | undefined>"#,
+  }]>>"#,
     );
+    let private = with(&private, "s.draft = undefined;", r#"s.draft = "";"#);
     let private = with(
         &private,
         "  type Default,\n",
