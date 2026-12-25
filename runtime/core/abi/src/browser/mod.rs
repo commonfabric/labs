@@ -126,7 +126,9 @@ impl Core {
         let result = (|| {
             let mut read = Reader::new(bytes)?;
             let now_ms = time(&mut read)?;
+            let behind = read.u32()?;
             read.finish()?;
+            self.browser.wait_for(behind);
             let deadline = self.browser.next_deadline(now_ms);
             let mut output = self
                 .browser
@@ -1868,7 +1870,7 @@ mod tests {
             core.deliver(&request),
             b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0"
         );
-        let tick = b"CRAB\x01\0\0\0\0\0\0\0\0";
+        let tick = b"CRAB\x01\0\0\0\0\0\0\0\0\0\0\0\0";
         assert_eq!(
             core.tick(tick),
             b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x08\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"

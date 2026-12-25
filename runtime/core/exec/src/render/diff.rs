@@ -13,17 +13,48 @@ pub(crate) struct Mounted {
     regions: Vec<(Option<u32>, Option<Mounted>)>,
     pub(super) lists: Vec<Vec<(Id, Mounted)>>,
     slots: Vec<Slot>,
+    /// The first page on which the element stands for this row and values.
+    since: u32,
+    /// What it stood for on earlier pages, the latest last.
+    before: Option<Rc<Vec<Before>>>,
+}
+
+/// What an element stood for on the pages from `since` up to its next value.
+#[derive(Clone)]
+struct Before {
+    since: u32,
+    row: Option<OutputRow>,
 }
 
 impl Mounted {
+    /// Returns what the element stood for on `page`, with the values of that
+    /// page. Returns nothing if it stood for another row, or if the element no
+    /// longer knows.
+    pub fn on(&self, page: u32) -> Option<Option<&OutputRow>> {
+        if self.since <= page {
+            return Some(self.row.as_ref());
+        }
+        let before = self.before.iter().flat_map(|before| before.iter());
+        let shown = before.rev().find(|before| before.since <= page)?;
+        let row = shown.row.as_ref();
+        let same = row.is_none_or(|row| self.row.as_ref().is_some_and(|now| now.id == row.id));
+        same.then_some(row)
+    }
+
+    /// Gives a row its confirmed identifier. The elements that stand for it stay,
+    /// and they stood for it on the earlier pages too.
     pub fn rekey(&mut self, from: Id, to: Id, changes: &mut Vec<Change>) {
         if from == to {
             return;
         }
-        if let Some(row) = &mut self.row
-            && row.id == from
-        {
-            row.id = to;
+        let before = self.before.iter_mut();
+        let before = before.flat_map(|before| Rc::make_mut(before).iter_mut());
+        for row in before.map(|before| &mut before.row).chain([&mut self.row]) {
+            if let Some(row) = row
+                && row.id == from
+            {
+                row.id = to;
+            }
         }
         for (ordinal, list) in self.lists.iter_mut().enumerate() {
             if !list.iter().any(|(key, _)| *key == to)
@@ -94,12 +125,95 @@ impl Mounted {
 pub(crate) struct Renderer {
     next_id: u32,
     registered: PlanKeys<(PlanHash, TemplateId)>,
+    /// The number of the page that this renderer builds.
+    page: u32,
+    /// The oldest page on which a person can have made a gesture that is still
+    /// on its way.
+    oldest: u32,
+    /// Whether an element of the page stands for something else than before.
+    replaced: bool,
+    /// The rows that this browser made up for events without an answer. The
+    /// answer can say that such a row is one that the page already shows.
+    pub predicted: Vec<Id>,
 }
 
 impl Renderer {
     /// Keep local child IDs disjoint from externally mounted ancestors.
     pub(super) fn reserve_below(&mut self, first: u32) {
         self.next_id = self.next_id.max(first.saturating_sub(1));
+    }
+
+    /// Starts to build `page`. Nobody can name a page before `oldest` any more.
+    pub fn begin(&mut self, page: u32, oldest: u32) {
+        (self.page, self.oldest, self.replaced) = (page, oldest, false);
+    }
+
+    pub fn replaced(&self) -> bool {
+        self.replaced
+    }
+
+    /// Returns since when an element stands for `node`, and what it stood for
+    /// before. `old` is what the page shows at the same address, and `new` says
+    /// that no page has shown the address.
+    fn history(
+        &mut self,
+        old: Option<&Mounted>,
+        node: &Node,
+        new: bool,
+    ) -> (u32, Option<Rc<Vec<Before>>>) {
+        let Some(old) = old else {
+            // The address of a region can have stood for something else before
+            // the region closed.
+            self.replaced |= !new;
+            return (if new { 0 } else { self.page }, None);
+        };
+        let before = old.before.as_ref();
+        let same = old.template == node.template
+            && match (&old.row, &node.row) {
+                (Some(old), Some(row)) => {
+                    old.id == row.id
+                        && (Rc::ptr_eq(&old.record.value, &row.record.value)
+                            || old.record == row.record)
+                }
+                (old, row) => old.is_none() && row.is_none(),
+            };
+        if same && (before.is_none() || old.since > self.oldest) {
+            return (old.since, before.cloned());
+        }
+        if same {
+            return (old.since, None);
+        }
+        self.replaced = true;
+        if old.template != node.template {
+            return (self.page, None);
+        }
+        // CLIENT-21: the element forgets a row that it no longer shows, and what
+        // it showed of a row that the person may no longer read.
+        let refused = |row: &OutputRow| row.record.reason() == Some(UnavailableReason::Refused);
+        let now = node.row.as_ref().filter(|row| !refused(row));
+        let keeps = |row: &Option<OutputRow>| {
+            row.as_ref().is_none_or(|row| {
+                now.is_some_and(|now| now.id == row.id) || self.predicted.contains(&row.id)
+            })
+        };
+        let mut kept = Vec::new();
+        if keeps(&old.row) {
+            kept.push(Before {
+                since: old.since,
+                row: old.row.clone(),
+            });
+            // An entry ends where the next one starts.
+            let mut end = old.since;
+            for entry in before.iter().flat_map(|before| before.iter()).rev() {
+                if end <= self.oldest || !keeps(&entry.row) {
+                    break;
+                }
+                kept.push(entry.clone());
+                end = entry.since;
+            }
+            kept.reverse();
+        }
+        (self.page, (!kept.is_empty()).then(|| Rc::new(kept)))
     }
 
     pub fn diff(
@@ -145,7 +259,9 @@ impl Renderer {
             Some(mount) => mount.instance.clone(),
             None => self.mount(plan, node.template, Parent::Root, batch)?,
         };
-        self.update(plan, instance, previous, node, batch).map(Some)
+        let history = self.history(previous, &node, previous.is_none());
+        self.update(plan, instance, previous, node, history, batch)
+            .map(Some)
     }
 
     pub fn remove(current: &mut Option<Mounted>, changes: &mut Vec<Change>) {
@@ -180,6 +296,7 @@ impl Renderer {
         instance: InstanceRef,
         previous: Option<&Mounted>,
         node: Node,
+        (since, before): (u32, Option<Rc<Vec<Before>>>),
         batch: &mut RenderBatch,
     ) -> Result<Mounted, Refusal> {
         let mut set_hole = |hole, value| {
@@ -206,6 +323,7 @@ impl Renderer {
                 }
             }
         }
+        let new = previous.is_none() && since == 0;
         let mut regions = Vec::with_capacity(node.regions.len());
         for (index, (arm, node)) in node.regions.into_iter().enumerate() {
             let region = index as u32;
@@ -219,11 +337,11 @@ impl Renderer {
                 });
             }
             let child = if let Some(node) = node {
-                let old = previous
-                    .filter(|_| !changed)
-                    .and_then(|(_, mount)| mount.as_ref());
+                let old = previous.and_then(|(_, mount)| mount.as_ref());
+                let history = self.history(old, &node, new);
+                let old = old.filter(|_| !changed);
                 let child = InstanceRef::Region(Box::new(instance.clone()), region);
-                Some(self.update(plan, child, old, node, batch)?)
+                Some(self.update(plan, child, old, node, history, batch)?)
             } else {
                 None
             };
@@ -258,6 +376,8 @@ impl Renderer {
             regions,
             lists,
             slots: node.slots,
+            since,
+            before,
         })
     }
 
@@ -310,7 +430,9 @@ impl Renderer {
                 };
                 (mounted, Some(item))
             };
-            let mounted = self.update(plan, instance, old.map(|(_, mount)| mount), node, batch)?;
+            let old = old.map(|(_, mount)| mount);
+            let history = self.history(old, &node, old.is_none());
+            let mounted = self.update(plan, instance, old, node, history, batch)?;
             if let Some(item) = insert {
                 batch.changes.push(Change::ListInsert {
                     list: list.clone(),

@@ -57,7 +57,7 @@ export type SubmitResult =
 export interface HostCoreCodec {
   /**
    * Encodes one gesture as a CRAB request. The bridge adds the host time.
-   * `behind` counts the `Baseline` changes applied since the person made it.
+   * `behind` counts the `Replaced` changes applied since the person made it.
    */
   encodeGesture(event: RenderEvent, behind?: number): Bytes;
 

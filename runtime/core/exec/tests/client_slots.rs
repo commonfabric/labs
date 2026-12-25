@@ -75,7 +75,7 @@ fn member_events_follow_the_provider_through_moves_and_stop_on_removal() {
             let moved = core.tick_composed(2.).unwrap();
             assert!(matches!(
                 moved.changes.as_slice(),
-                [Change::ListMove { .. }]
+                [Change::ListMove { .. }, Change::Replaced]
             ));
             assert!(moved.children.is_empty());
         }
@@ -130,7 +130,7 @@ fn an_unpublished_paint_does_not_consume_child_ids_or_events() {
         handles: Default::default(),
         payload: Default::default(),
     };
-    is_outdated(core.submit(gesture, 1.).unwrap());
+    assert!(core.submit(gesture, 1.).is_err());
     assert!(core.tick_composed(2.).unwrap().children.is_empty());
 }
 

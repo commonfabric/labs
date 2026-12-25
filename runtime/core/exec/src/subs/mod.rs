@@ -279,13 +279,14 @@ impl BrowserMounts {
         }
     }
 
-    /// Moves the mounts of one subscription out.
-    pub(crate) fn take(&mut self, id: u32) -> Self {
-        let taken = self.entries.remove(&id).map(|it| (id, it));
-        Self {
-            entries: taken.into_iter().collect(),
-            renderer: Default::default(),
-        }
+    /// Starts to build a page ([`Renderer::begin`]).
+    pub(crate) fn begin(&mut self, page: u32, oldest: u32, predicted: Vec<Id>) {
+        self.renderer.predicted = predicted;
+        self.renderer.begin(page, oldest);
+    }
+
+    pub(crate) fn replaced(&self) -> bool {
+        self.renderer.replaced()
     }
 
     pub(crate) fn rekey(&mut self, id: u32, from: Id, to: Id, changes: &mut Vec<Change>) {

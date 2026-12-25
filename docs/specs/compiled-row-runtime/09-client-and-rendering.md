@@ -97,17 +97,21 @@ dedicated worker.
 - **CLIENT-10.** Changes that follow from a person's own gesture are applied
   when the core returns them, and are not held for the next frame. Changes
   that come from the server are collected and applied once per frame, or
-  before a gesture where CLIENT-11 requires it. If a view gets a new
-  baseline after a person made a gesture on it, or before the page has
-  painted that baseline, the gesture takes effect as long as its element
-  still stands for the same row and view. It uses the values that the page
-  showed. New baselines of other views do not matter. Otherwise, for example
-  because the conditional part around the element closed, the client refuses
-  the gesture for lack of evidence and tells the person that the page
-  changed. It also refuses a gesture that two new baselines of its
-  view overtook, because it keeps only one earlier page, and a gesture that
-  carries evidence, because the evidence names a delivery that the page no
-  longer shows (CLIENT-65).
+  before a gesture where CLIENT-11 requires it. The page can change after a
+  person made a gesture and before the core takes it, because of an update, a
+  new baseline or an earlier gesture. The gesture then uses the values that
+  the page showed when the person made it, as long as its element still stands
+  for the same row and view. If the element has gone, for example because the
+  conditional part around it closed, or stands for another row or view, the
+  client refuses the gesture for lack of evidence and tells the person that
+  the page changed. The client keeps the earlier values of an element for as
+  long as a gesture that was made on them can wait. It forgets them as soon as
+  the element stands for another row or view, or the person may no longer read
+  a value of the row (CLIENT-21), and then refuses a gesture that needs them.
+  This holds for a gesture with evidence too. CLIENT-65 says which delivery
+  its evidence names. A gesture that a separate confirmation follows counts as
+  made at the confirmation, and the server refuses it if the control then
+  stands for another action or row than the one that the person reviewed.
 - **CLIENT-11.** A text field's editing state stays in its component. A handle
   carries the field's value in and out under the component's debounce. A value
   that arrives from the core does not replace text a person is composing. It
@@ -1155,46 +1159,48 @@ collaboration were compared against the real-time targets:
   drawn from a verified template or on a separate confirmation (CLIENT-90).
   The browser cancels a direct pointer or Space press when the mounted
   control, owning row or disclosed slice (values, labels and provenance)
-  changes between press and activation, even if the original value
-  returns. Unrelated deliveries leave the press valid. On reconnect,
-  the browser refuses direct activations until the subscription has
-  a confirmed view on the new connection.
-  A disclosed text field, text area or native `select` shows what the person
-  entered, so that is part of the slice, also while the server has yet to
-  confirm it. The text of the activated control itself is an input of the
-  action, and not part of the slice unless an unreviewed handler also receives
-  its edits.
-  An activation discloses the slice that the page showed at that moment,
-  whatever the person types next. If the newest delivery holds other values,
-  the activation waits in the browser while an event of the page is unanswered,
-  unless a disclosed field shows a text that no answer can confirm any longer.
-  An activation also waits for the answer to an unanswered one of the same
-  control that the person made directly before it, with the same slice and the
-  same input. Later gestures of the page wait behind it, except the edits of a
-  shared text. The page shows no result of an activation that waits, because
-  closing the page would lose it. As soon as a delivery holds the disclosed
-  values, the shell signs the evidence from that delivery. If the wait ends
-  without such a delivery, or if the connection breaks first, the activation is
-  refused: nothing is sent, and no confirmation surface opens. A disclosed
-  field then shows what the core made of the person's entry, so that another
-  activation can succeed. It keeps a text that the server refused. If an event
-  committed at positions that the view has not reached, its rows can still
-  come, and the field keeps the text at the first refusal, unless the core gave
-  the field an older text before. The message of a refusal stays until something
-  that the person did after it commits. A repeated activation ends without a
-  message if that answer commits or refuses the first one, and the control is
-  then gone or discloses something else. After any other answer it is refused.
-  The evidence is signed
-  in zero extra round trips with the session's signing key
-  (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
-  together with the template hash, the action node and its target path, the
-  session's handles for the instance and the owning row the action belongs
-  to, the durable positions `rendered_positions` and the session delivery
-  sequence `be64(render_seq)` (the CLIENT-14 sequence number of the `first`
-  or `frame` that delivered that subscription's confirmed state to this
-  session) the surface was drawn at, `snapshot_digest` over the canonical
-  labeled render slice of that action (each disclosed binding's value, its
-  kernel label record, and the component provenance at
+  changes between press and activation, even if the original value returns.
+  Unrelated deliveries leave the press valid. On reconnect, the browser
+  refuses direct activations until the subscription has a confirmed view on
+  the new connection. A press that is held in the meantime, or a separate
+  confirmation that is open, stays valid if that view discloses the same
+  slice for the same control and owning row. The evidence then names the
+  delivery on the new connection. A disclosed text field, text area or
+  native `select` shows what the person entered, so that is part of the
+  slice, also while the server has yet to confirm it. The text of the
+  activated control itself is an input of the action, and not part of the
+  slice unless an unreviewed handler also receives its edits. An activation
+  discloses the slice that the page showed at that moment, whatever the
+  person types next. If the newest delivery holds other values, the
+  activation waits in the browser while an event of the page is unanswered,
+  unless a disclosed field shows a text that no answer can confirm any
+  longer. An activation also waits for the answer to an unanswered one of
+  the same control that the person made directly before it, with the same
+  slice and the same input. Later gestures of the page wait behind it,
+  except the edits of a shared text. The page shows no result of an
+  activation that waits, because closing the page would lose it. As soon as
+  a delivery holds the disclosed values, the shell signs the evidence from
+  that delivery. If the wait ends without such a delivery, or if the
+  connection breaks first, the activation is refused: nothing is sent, and
+  no confirmation surface opens. A disclosed field then shows what the core
+  made of the person's entry, so that another activation can succeed. It
+  keeps a text that the server refused. If an event committed at positions
+  that the view has not reached, its rows can still come, and the field
+  keeps the text at the first refusal, unless the core gave the field an
+  older text before. The message of a refusal stays until something that the
+  person did after it commits. A repeated activation ends without a message
+  if that answer commits or refuses the first one, and the control is then
+  gone or discloses something else. After any other answer it is refused.
+  The evidence is signed in zero extra round trips with the session's
+  signing key (`"cf-gesture-v2\0"`). The signature covers every field of
+  CLIENT-112 together with the template hash, the action node and its target
+  path, the session's handles for the instance and the owning row the action
+  belongs to, the durable positions `rendered_positions` and the session
+  delivery sequence `be64(render_seq)` (the CLIENT-14 sequence number of the
+  `first` or `frame` that delivered that subscription's confirmed state to
+  this session) the surface was drawn at, `snapshot_digest` over the
+  canonical labeled render slice of that action (each disclosed binding's
+  value, its kernel label record, and the component provenance at
   `rendered_positions`), the canonical value digest `discloses_digest` of
   the action's declared `discloses` bindings, and the digest of the values
   the person entered. No server-issued pre-flight nonce is requested or

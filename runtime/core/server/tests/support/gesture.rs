@@ -107,6 +107,7 @@ pub fn carries(message: &ServerMessage, text: &str) -> bool {
 pub struct View {
     elements: Vec<Element>,
     pub refused: bool,
+    replaced: bool,
 }
 
 impl View {
@@ -180,6 +181,13 @@ impl<'a> Gesture<'a> {
     }
 }
 
+/// A gesture of a viewer that the core does not have yet.
+pub struct Made {
+    actor: usize,
+    request: Vec<u8>,
+    page: u32,
+}
+
 /// Immediate DOM and outbound message before any network round trip.
 pub struct Submission {
     actor: usize,
@@ -235,6 +243,8 @@ struct Viewer {
     core: Core,
     renderer: Renderer,
     view: View,
+    // Counts the changes of what the page's elements stand for.
+    page: u32,
     request: u32,
     subscription: u32,
     positions: Positions,
@@ -274,6 +284,7 @@ impl Viewer {
             core: Core::default(),
             renderer: Renderer::new(),
             view: View::default(),
+            page: 0,
             request: first.request_id,
             subscription: first.sub_id,
             positions: first.positions,
@@ -286,6 +297,7 @@ impl Viewer {
 
     fn paint(&mut self, op: u8, reply: Vec<u8>) -> Option<EventMessage> {
         self.view = serde_json::from_slice(&self.renderer.request(op, success(&reply))).unwrap();
+        self.page += u32::from(self.view.replaced);
         let bytes = self.renderer.read();
         if bytes.is_empty() {
             return None;
@@ -310,7 +322,7 @@ impl Viewer {
             let count = u32::from_le_bytes(*count) as usize;
             self.held = hashes.as_chunks::<32>().0[..count].to_vec();
         }
-        let batch = self.core.tick(&timed(b"CRAB\x01".to_vec()));
+        let batch = self.core.tick(&timed(b"CRAB\x01\0\0\0\0".to_vec()));
         assert!(self.paint(b'T', batch).is_none());
     }
 
@@ -759,9 +771,34 @@ impl Harness {
 
     /// Stage a gesture separately to model two users acting on the same baseline.
     pub fn submit(&mut self, actor: usize, gesture: Gesture<'_>) -> Submission {
+        let made = self.make(actor, gesture);
+        self.submit_made(made)
+    }
+
+    /// Makes a gesture on the present page. The core gets it later.
+    pub fn make(&mut self, actor: usize, gesture: Gesture<'_>) -> Made {
         let viewer = &mut self.viewers[actor];
-        let encoded = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
-        self.predict(actor, encoded)
+        let request = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        let page = viewer.page;
+        Made {
+            actor,
+            request,
+            page,
+        }
+    }
+
+    /// Hands the core a gesture that a person can have made on an earlier page.
+    pub fn submit_made(&mut self, made: Made) -> Submission {
+        let Made {
+            actor,
+            mut request,
+            page,
+        } = made;
+        // A request ends with the number of pages that followed the gesture.
+        let behind = self.viewers[actor].page - page;
+        let end = request.len() - 4;
+        request[end..].copy_from_slice(&behind.to_le_bytes());
+        self.predict(actor, request)
     }
 
     /// Runs an SDK call on the rendered guest port and returns its final receipt.

@@ -105,6 +105,58 @@ async fn a_press_on_a_new_row_reaches_no_other_row() {
     }
 }
 
+/// The browser can take a press later than the person made it. By then another
+/// person can have closed the list, and the server can have answered the first
+/// press. The held press is on a button that reads the row that the first press
+/// chose.
+#[tokio::test]
+async fn a_held_press_reaches_no_row_in_another_place() {
+    let mut found = vec![];
+    let mut expected = vec![];
+    for (late, rows) in [
+        (r#"put("late")"#, ["late:"].as_slice()),
+        // The page did not expect a second row.
+        (r#"{ put("other"); put("late"); }"#, &["other:", "late:"]),
+    ] {
+        let add = format!(r#"if (s.open) put("mine"); else {late}; s.chosen = s.lines.at(-1);"#);
+        let source = lines("PerSpace", &add);
+        for button in ["Strike"] {
+            for list in [List::Kept, List::Closed] {
+                for answered in [false, true] {
+                    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+                    let added = app.submit(1, click("Add"));
+                    let held = app.make(1, click(button));
+                    if list == List::Closed {
+                        app.fire(0, click("Close")).await;
+                    }
+                    let pressed = if answered {
+                        app.settle(added).await;
+                        app.submit_made(held)
+                    } else {
+                        let pressed = app.submit_made(held);
+                        app.settle(added).await;
+                        pressed
+                    };
+                    let refused = pressed.predicted.refused;
+                    app.settle(pressed).await;
+                    let view = app.view(1);
+                    let refused = refused || view.refused;
+                    let case = (late, button, list, answered);
+                    found.push((case, texts(view, "p"), refused));
+                    let rows: &[&str] = match list {
+                        List::Kept => &["mine:struck"],
+                        List::Closed => rows,
+                    };
+                    let rows = rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>();
+                    expected.push((case, rows, list == List::Closed));
+                    app.shutdown().await;
+                }
+            }
+        }
+    }
+    assert_eq!(found, expected);
+}
+
 /// The name of a new row does not count the rows before it.
 #[tokio::test]
 async fn a_press_finds_its_row_after_a_skipped_one() {

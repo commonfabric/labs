@@ -1161,7 +1161,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
     let mut worlds = Worlds::default();
     use commonfabric_core_server::protocol::{FrameMessage, ServerMessage};
     let mut browser = commonfabric_core_abi::Core::default();
-    let tick = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+    let tick = [b"CRAB\x01".as_slice(), &[0; 12]].concat();
     let paint = |browser: &mut commonfabric_core_abi::Core,
                  message: ServerMessage|
      -> HostResult<Vec<u8>> {
@@ -1414,23 +1414,21 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         assert!(messages.next().is_none());
         (render, 5 + offset)
     };
-    // The page counts the paints that start a view anew.
-    let baseline = |read: &mut commonfabric_core_protocol::wire::Reader| {
-        assert_eq!(read.byte().unwrap(), 13); // Baseline
+    // The page counts the paints that give a button other values.
+    let replaced = |read: &mut commonfabric_core_protocol::wire::Reader| {
+        assert_eq!(read.byte().unwrap(), 13); // Replaced
     };
-    let hole_update = |render: &[u8], anew: bool| {
+    let hole_update = |render: &[u8]| {
         let mut read = commonfabric_core_protocol::wire::Reader::new(render).unwrap();
         assert_eq!(read.byte().unwrap(), 0);
         assert_eq!(read.u32().unwrap(), 0);
-        assert_eq!(read.u32().unwrap(), 1 + u32::from(anew));
+        assert_eq!(read.u32().unwrap(), 2);
         assert_eq!(read.byte().unwrap(), 2); // SetHole
         assert_eq!(read.byte().unwrap(), 0); // Explicit instance
         let instance = read.u32().unwrap();
         assert_eq!(read.u32().unwrap(), 0);
         let value = read.scalar().unwrap();
-        if anew {
-            baseline(&mut read);
-        }
+        replaced(&mut read);
         (instance, value)
     };
     use commonfabric_core_ir::function::Value as Scalar;
@@ -1449,14 +1447,14 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
             assert_eq!(read.u32().unwrap(), 0);
             keys.push(read.fixed::<32>().unwrap());
         }
-        baseline(&mut read);
+        replaced(&mut read);
         keys.sort();
         let mut expected = [row.id, removed.id];
         expected.sort();
         assert_eq!(keys, expected);
         1
     } else {
-        let (cleared, value) = hole_update(&render, resync);
+        let (cleared, value) = hole_update(&render);
         assert_eq!(value, Scalar::Unit);
         cleared
     };
@@ -1475,7 +1473,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         assert_eq!(frame.deltas.len(), 1);
         assert_eq!(frame.deltas[0].sub_id, 1);
         let render = advance(&mut browser, next_seq, frame)?;
-        assert_eq!(hole_update(&render, false), (cleared, Scalar::Int(42)));
+        assert_eq!(hole_update(&render), (cleared, Scalar::Int(42)));
         return Ok(());
     }
 
@@ -1505,7 +1503,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         next_seq,
         delivery.frames.remove(&actor.id).unwrap(),
     )?;
-    let (updated, value) = hole_update(&render, false);
+    let (updated, value) = hole_update(&render);
     assert_ne!(updated, cleared);
     assert_eq!(value, Scalar::Int(43));
     Ok(())
@@ -2347,7 +2345,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
     assert!(
         browser
-            .tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat())
+            .tick(&[b"CRAB\x01".as_slice(), &[0; 12]].concat())
             .starts_with(b"CRAB\x01\x00")
     );
     assert_eq!(ServerMessage::decode(&message.encode()?)?, message);
@@ -2400,7 +2398,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     assert!(resumed.deltas[0].positions.space > positions.space);
     let bytes = ServerMessage::Frame(resumed).encode()?;
     assert!(browser.deliver(&bytes).starts_with(b"CRAB\x01\x00"));
-    let render = browser.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
+    let render = browser.tick(&[b"CRAB\x01".as_slice(), &[0; 12]].concat());
     assert!(render.starts_with(b"CRAB\x01\x00"));
     assert_eq!(&render[6..10], &[0; 4]);
     assert!(u32::from_le_bytes(render[10..14].try_into()?) > 0);
@@ -2567,7 +2565,7 @@ fn a_refused_export_empties_only_the_part_that_looks_it_up() -> HostResult<()> {
     let mut paint = |message: ServerMessage| -> HostResult<Vec<u8>> {
         let reply = browser.deliver(&message.encode()?);
         assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
-        let render = browser.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
+        let render = browser.tick(&[b"CRAB\x01".as_slice(), &[0; 12]].concat());
         assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
         Ok(render)
     };

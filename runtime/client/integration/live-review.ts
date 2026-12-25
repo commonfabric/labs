@@ -37,10 +37,11 @@ root.addEventListener("reconnect", async () => {
     await new Promise<void>((resolve) => {
       root.addEventListener("release-reset", () => resolve(), { once: true });
     });
+    delete root.dataset.reset;
     return reply;
   };
   transport.connect(next);
-}, { once: true });
+});
 
 let events = 0;
 let refusals = 0;

@@ -140,12 +140,13 @@ export function openWorkerCore(
       },
       deliver: (bytes) =>
         call({ id: ++nextId, entry: "deliver", bytes: bytes.slice() }),
-      async deliverAndTick(bytes, nowMs) {
+      async deliverAndTick(bytes, nowMs, behind) {
         const result = await exchange({
           id: ++nextId,
           entry: "deliver",
           bytes: bytes.slice(),
           nowMs,
+          behind,
         });
         if (!result.tick) throw new Error("Missing worker tick");
         return [result.bytes, result.tick];
@@ -158,7 +159,8 @@ export function openWorkerCore(
           nowMs,
           ...(mode && { mode }),
         }, dispatched),
-      tick: (nowMs) => call({ id: ++nextId, entry: "tick", nowMs }),
+      tick: (nowMs, behind) =>
+        call({ id: ++nextId, entry: "tick", nowMs, behind }),
       unsubscribe: (target) =>
         call({ id: ++nextId, entry: "unsubscribe", target }),
     },

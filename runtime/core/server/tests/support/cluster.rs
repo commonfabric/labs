@@ -431,7 +431,7 @@ impl Session {
 pub fn paint(core: &mut Core, message: &ServerMessage) -> Vec<u8> {
     let reply = core.deliver(&message.encode().unwrap());
     assert!(reply.starts_with(b"CRAB\x01\0"), "{}", reply.escape_ascii());
-    let page = core.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
+    let page = core.tick(&[b"CRAB\x01".as_slice(), &[0; 12]].concat());
     assert!(page.starts_with(b"CRAB\x01\0"), "{}", page.escape_ascii());
     page
 }

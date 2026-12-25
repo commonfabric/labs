@@ -302,14 +302,46 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await message.locator("cf-button").click();
             await page.locator("main p", { hasText: "Save seeds" }).waitFor();
             expect(signed).toHaveLength(6);
+            // The connection is replaced while the button is held. Only a
+            // changed title cancels the press.
+            for (const renamed of [false, true]) {
+              const draft = renamed ? "Keep this one" : "Prune apples";
+              await message.locator("input").fill(draft);
+              await message.locator("cf-button").hover();
+              await page.mouse.down();
+              await main.dispatchEvent("reconnect");
+              await page.locator("main[data-reset=pending]").waitFor();
+              if (renamed) {
+                await rename.click();
+              } else {
+                await peer.locator("cf-submit-input input").fill("Dig beds");
+                await peer.locator("cf-submit-input input").press("Enter");
+              }
+              await main.dispatchEvent("release-reset");
+              // The page shows what changed while it had no connection.
+              await (renamed
+                ? title.filter({ hasText: "Garden room" })
+                : page.locator("main p", { hasText: "Dig beds" })).waitFor();
+              await page.mouse.up();
+              if (renamed) {
+                expect(await main.getAttribute("data-refusals")).toBe("12");
+                expect(await message.locator("input").inputValue()).toBe(draft);
+              } else {
+                await page.locator("main p", { hasText: draft }).waitFor();
+                expect(await main.getAttribute("data-refusals")).toBe("11");
+              }
+              expect(signed).toHaveLength(7);
+            }
             await peer.close();
             expect(await page.getByRole("dialog").count()).toBe(0);
             expect((await page.locator("main p").allTextContents()).sort())
               .toEqual([
                 "Add compost",
+                "Dig beds",
                 "Keep this draft",
                 "Pick mint",
                 "Plant roses",
+                "Prune apples",
                 "Save seeds",
                 "Sow peas",
                 "Water herbs",

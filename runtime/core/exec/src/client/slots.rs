@@ -71,6 +71,9 @@ pub(super) struct EventSource {
     pub instance: Vec<u8>,
     pub world: World,
     pub row: Option<OutputRow>,
+    /// The row as the page of the gesture showed it, unless the element stood
+    /// for something else there.
+    pub shown: Option<Option<OutputRow>>,
     pub binding: EventBinding,
     pub projected: Option<PlanHash>,
 }
@@ -136,49 +139,66 @@ impl Trees {
         self.trees.remove(&id);
     }
 
-    /// Moves the embedded views of one subscription out.
-    pub fn take(&mut self, id: u32) -> Self {
-        let taken = self.trees.remove(&id).map(|it| (id, it));
-        Self {
-            trees: taken.into_iter().collect(),
-            next: 0,
+    /// Starts to build a page. Nobody can name a page before `oldest` any more.
+    pub fn begin(&mut self, page: u32, oldest: u32) {
+        for tree in self.trees.values_mut() {
+            tree.composition.begin(page, oldest);
+            if let Some(windows) = &mut tree.windows {
+                windows.begin(page, oldest);
+            }
         }
     }
 
-    /// Finds the event binding of a gesture in an embedded view of a
-    /// subscription. Returns nothing if none shows its element any more.
+    /// Whether an element stands for something else than on the page before.
+    pub fn replaced(&self) -> bool {
+        self.trees.values().any(|tree| {
+            tree.composition.replaced() || tree.windows.as_ref().is_some_and(|w| w.replaced())
+        })
+    }
+
+    /// Finds the event binding of a gesture that a person made on `page` in an
+    /// embedded view of a subscription. Returns nothing if the element is gone,
+    /// or if it changed and has no such binding any more.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn event(
         &self,
         id: u32,
         gesture: &mut Gesture,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
-    ) -> Option<EventSource> {
-        let tree = self.trees.get(&id)?;
+        page: u32,
+    ) -> Result<Option<EventSource>, Refusal> {
+        let Some(tree) = self.trees.get(&id) else {
+            return Ok(None);
+        };
         let target = explicit(&mut gesture.instance);
-        *target = *tree.ids.iter().find(|(_, global)| *global == target)?.0;
+        let Some((&local, _)) = tree.ids.iter().find(|(_, global)| *global == target) else {
+            return Ok(None);
+        };
+        *target = local;
         if let Some(windows) = &tree.windows {
-            return windows.event(gesture, plans, id);
+            return windows.event(gesture, plans, id, page);
         }
-        for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
-            let plan = plans[&hash].verified();
-            if let Ok((key, binding, row)) = tree.composition.event(&plan, gesture) {
-                let context = tree
-                    .active
-                    .iter()
-                    .find(|c| c.hash == hash && &c.key == key)?;
-                return Some(EventSource {
-                    id,
-                    plan: hash,
-                    instance: context.instance.clone(),
-                    world: context.world.clone(),
-                    row: row.cloned(),
-                    binding: binding.clone(),
-                    projected: None,
-                });
-            }
-        }
-        None
+        let Some((key, mount)) = tree.composition.mounted(&gesture.instance) else {
+            return Ok(None);
+        };
+        let mut active = tree.active.iter();
+        let Some(context) = active.find(|c| c.hash == mount.plan && &c.key == key) else {
+            return Ok(None);
+        };
+        let plan = plans[&mount.plan].verified();
+        let template = &plan.executable().templates[&mount.template];
+        let shown = mount.on(page).map(|row| row.cloned());
+        let binding = render::gesture_binding(template, gesture, shown.is_some())?;
+        Ok(binding.map(|binding| EventSource {
+            id,
+            plan: mount.plan,
+            instance: context.instance.clone(),
+            world: context.world.clone(),
+            row: mount.row.clone(),
+            shown,
+            binding: binding.clone(),
+            projected: None,
+        }))
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -321,7 +341,7 @@ impl Trees {
                     | Change::ListRemove { list, .. }
                     | Change::Rekey { list, .. } => id(explicit(&mut list.instance))?,
                     Change::Refused { .. }
-                    | Change::Baseline
+                    | Change::Replaced
                     | Change::Outdated
                     | Change::Threw { .. } => {}
                 },

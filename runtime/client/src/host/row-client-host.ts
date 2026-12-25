@@ -277,6 +277,19 @@ interface Subscription {
   sessionValues?: Bytes;
 }
 
+/** The positions of a delivery, as signed evidence states them. */
+function reviewPositions({ space, user }: Positions): Review["positions"] {
+  return {
+    space: Number(space),
+    ...(user === undefined ? {} : { user: Number(user) }),
+  };
+}
+
+/** Whether two deliveries disclose the same values, labels and provenance. */
+function sameBindings(a: readonly Binding[], b: readonly Binding[]) {
+  return snapshotDigest(a).toHex() === snapshotDigest(b).toHex();
+}
+
 function compareBytes(a: object, b: object) {
   if (!(a instanceof Uint8Array && b instanceof Uint8Array)) return undefined;
   if (a.length !== b.length) return false;
@@ -391,8 +404,10 @@ export class RowClientHost {
   #nextRequest = 0;
   #heldPlanHashes: readonly string[] = [];
   #dirty = false;
-  /** How many new baselines of a shown view the page has painted. */
-  #baselines = 0;
+  /** The number of the page, which each `Replaced` change advances. */
+  #page = 0;
+  /** The pages on which people made the gestures that wait in the queue. */
+  readonly #waiting: number[] = [];
   #editorPaints = 0;
   #settlement?: PromiseWithResolvers<void>;
   #cancelSettlement?: () => void;
@@ -607,10 +622,9 @@ export class RowClientHost {
   #disclosure(sub: Subscription, target: ReviewTarget) {
     const digests = new Map<string, string>();
     return () => {
-      if (
-        !sub.render || !this.#reviewReady(sub) ||
-        this.#subscriptions.get(sub.view.subId) !== sub
-      ) return "changed";
+      if (!sub.render || this.#subscriptions.get(sub.view.subId) !== sub) {
+        return "changed";
+      }
       const bindings: Binding[] = [];
       let settled = false;
       for (const [name, column] of target.columns) {
@@ -637,14 +651,17 @@ export class RowClientHost {
     };
   }
 
+  // The result is unknown until a new connection has delivered the view.
   #reviewPress(target: ReviewTarget) {
-    if (!this.#connected) return () => false;
-    if (!this.#options.transport.welcome?.interaction) return;
+    if (this.#connected && !this.#options.transport.welcome?.interaction) {
+      return;
+    }
     const sub = this.#subscriptions.values().next().value;
     if (!sub) return () => false;
     const disclosure = this.#disclosure(sub, target);
-    const unchanged = () => disclosure() !== "changed";
-    return unchanged() ? unchanged : () => false;
+    if (disclosure() === "changed") return () => false;
+    return () =>
+      this.#reviewReady(sub) ? disclosure() !== "changed" : undefined;
   }
 
   /** Pins the delivery at activation, or at focus for a server-issued challenge. */
@@ -710,7 +727,7 @@ export class RowClientHost {
     if (direct) disclosure();
     return (event: RenderEvent) => {
       const mounted = activation(event);
-      const baselines = this.#baselines;
+      const page = this.#page;
       // Native form submission can be requested by script. Only a
       // forwarded submitter activation can replace shell confirmation.
       const activate = direct && (mounted !== undefined ||
@@ -742,12 +759,7 @@ export class RowClientHost {
           action_node: String(target.node),
           instance,
           owning_row: owningRow,
-          positions: {
-            space: Number(positions.space),
-            ...(positions.user === undefined
-              ? {}
-              : { user: Number(positions.user) }),
-          },
+          positions: reviewPositions(positions),
           disclosed_bindings: target.disclosed,
           inputs: Object.keys(values),
           decision: {
@@ -762,7 +774,7 @@ export class RowClientHost {
           // The session signs the complete invocation, including this render
           // slice. A direct gesture has no detached confirmation signature.
           const sign = () => {
-            const shown = disclosure();
+            const shown = this.#reviewReady(sub) ? disclosure() : "changed";
             const { positions } = sub;
             if (typeof shown === "string" || !positions) return;
             const review = describe(positions, target.owningRow ?? instance);
@@ -781,7 +793,7 @@ export class RowClientHost {
             undefined,
             undefined,
             undefined,
-            baselines,
+            page,
           );
           return;
         }
@@ -818,17 +830,30 @@ export class RowClientHost {
           }
         }
         if (left()) return;
-        if (replaced()) return this.#refuseChanged();
-        const evidence = render
-          ? templateEvidence(render, sub.view, positions, proof.payload)
-          : encodeSignedGestureEvidence(proof);
+        if (!replaced()) {
+          const evidence = render
+            ? templateEvidence(render, sub.view, positions, proof.payload)
+            : encodeSignedGestureEvidence(proof);
+          this.#submit(event, evidence, undefined, undefined, prepared);
+          return;
+        }
+        // The server knows only the deliveries of the new connection. The
+        // person confirmed after the latest one, which must disclose the same.
+        const shown = this.#reviewReady(sub) ? disclosure() : "changed";
+        if (
+          !render || !sub.positions || typeof shown === "string" ||
+          !sameBindings(render.bindings, shown.bindings)
+        ) return this.#refuseChanged();
+        const payload = JSON.stringify({
+          ...JSON.parse(proof.payload),
+          positions: reviewPositions(sub.positions),
+        });
         this.#submit(
           event,
-          evidence,
+          templateEvidence(shown, sub.view, sub.positions, payload),
           undefined,
           undefined,
           prepared,
-          baselines,
         );
       }).catch(() => {
         if (left()) return;
@@ -925,7 +950,7 @@ export class RowClientHost {
 
   /**
    * `proof` is the evidence of a reviewed gesture, or the press that signs it.
-   * `baselines` is the page's count when the person made the gesture.
+   * `page` is the number of the page on which the person made the gesture.
    */
   #submit(
     event: RenderEvent,
@@ -933,7 +958,7 @@ export class RowClientHost {
     submitted?: (result?: ReturnType<HostCoreCodec["decodeSubmit"]>) => void,
     signal?: AbortSignal,
     prepared?: PreparedReview,
-    baselines = this.#baselines,
+    page = this.#page,
   ): void {
     if (this.#closing) return;
     const mounted = activation(event);
@@ -965,8 +990,15 @@ export class RowClientHost {
       (callback, delayMs) => this.#scheduler.delay(callback, delayMs),
     );
     const submit = () => {
+      this.#waiting.splice(this.#waiting.indexOf(page), 1);
       const { core, codec } = this.#options;
       if (this.#closing || signal?.aborted) return edits.finish(event);
+      if (proof instanceof Uint8Array && epoch !== this.#recoveryEpoch) {
+        // The evidence names a delivery that the server has forgotten.
+        this.#refuseChanged();
+        submitted?.();
+        return edits.finish(event);
+      }
       let evidence = proof instanceof Uint8Array ? proof : undefined;
       let entered: EnteredPress | undefined;
       if (press) {
@@ -988,7 +1020,7 @@ export class RowClientHost {
       }
       let bytes: Bytes;
       try {
-        bytes = codec.encodeGesture(event, this.#baselines - baselines);
+        bytes = codec.encodeGesture(event, this.#page - page);
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
         submitted?.();
@@ -1047,6 +1079,9 @@ export class RowClientHost {
         () => core.submit(bytes, now, undefined, () => dispatched = true),
         (payload) => {
           const result = codec.decodeSubmit(payload);
+          // The reply still paints the other views of the page.
+          const left = result.event !== undefined &&
+            !this.#subscriptions.has(result.subId);
           if (preview && dispatched) {
             if (
               !result.event || result.subId !== preview.subId ||
@@ -1054,17 +1089,13 @@ export class RowClientHost {
             ) {
               throw new Error("Reviewed invocation changed during commit");
             }
-          } else if (result.event && this.#subscriptions.has(result.subId)) {
+          } else if (result.event && !left) {
             register(result.subId, result.event);
           } else {
             displays.discard(event);
-            if (result.event) {
-              edits.finish(event);
-              return submitted?.();
-            }
           }
-          submitted?.(result);
-          if (result.event) {
+          submitted?.(left ? undefined : result);
+          if (result.event && !left) {
             edits.sent(event, result.event.clientEventId);
             if (result.changes.length) {
               signs.finish(result.event.clientEventId);
@@ -1088,6 +1119,7 @@ export class RowClientHost {
       }
       return reply;
     };
+    this.#waiting.push(page);
     const gesture: Gesture = {
       waits: press && (() =>
         epoch === this.#recoveryEpoch &&
@@ -1914,12 +1946,14 @@ export class RowClientHost {
       const now = this.#clock.now();
       this.#options.entryCounter.count("deliver");
       this.#options.entryCounter.count("tick");
-      return core.deliverAndTick(fragment, now).then(([reply, tick]) => {
-        if (this.#closing) return;
-        accept(readCoreReply(reply));
-        this.#applyTick(readCoreReply(tick));
-        return done?.();
-      });
+      return core.deliverAndTick(fragment, now, this.#behind).then(
+        ([reply, tick]) => {
+          if (this.#closing) return;
+          accept(readCoreReply(reply));
+          this.#applyTick(readCoreReply(tick));
+          return done?.();
+        },
+      );
     }
     return this.#enter("deliver", () => core.deliver(fragment), (payload) => {
       accept(payload);
@@ -2543,9 +2577,19 @@ export class RowClientHost {
     this.#turn++;
     const { core } = this.#options;
     const now = this.#clock.now();
-    return this.#enter("tick", () => core.tick(now), (payload) => {
-      this.#applyTick(payload);
-    });
+    return this.#enter(
+      "tick",
+      () => core.tick(now, this.#behind),
+      (payload) => {
+        this.#applyTick(payload);
+      },
+    );
+  }
+
+  /** How many pages old the oldest gesture is that the core has yet to get. */
+  get #behind(): number {
+    const older = (page: number, other: number) => Math.min(page, other);
+    return this.#page - this.#waiting.reduce(older, this.#page);
   }
 
   /** Reserves the current frame so later deliveries share the next tick. */
@@ -2575,7 +2619,7 @@ export class RowClientHost {
       );
     }
     for (const change of batch.changes) {
-      if (change.kind === "Baseline") this.#baselines++;
+      if (change.kind === "Replaced") this.#page++;
       if (change.kind === "Refused" && typeof change.event === "string") {
         this.#cancel(change.event);
       }

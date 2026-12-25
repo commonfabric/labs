@@ -215,6 +215,9 @@ async function page(
   const refusals: Reason[] = [];
   const errors: unknown[] = [];
   const made = new Map<string, number>();
+
+  /** How many pages old the oldest waiting gesture was at each paint. */
+  const waited: number[] = [];
   const frames = new Set<() => void>();
 
   /** What the page does 150 ms after a press, as long as it waits. */
@@ -319,6 +322,16 @@ async function page(
   const heldAt = new Map<string, Held>();
   let held: Held = { seq: 0n, positions: { space: 10n, user: 1n } };
 
+  const deliver = (bytes: Bytes) =>
+    // A new session has no values of its own to return.
+    reply(
+      readEnvelope(bytes).kind === endSession ? undefined : { changes: [] },
+    );
+  const tick = (_now: number, behind = 0) => {
+    waited.push(behind);
+    return reply(take());
+  };
+
   const host = new RowClientHost({
     document,
     root,
@@ -352,11 +365,13 @@ async function page(
       close() {},
     },
     core: {
-      deliver: (bytes) =>
-        // A new session has no values of its own to return.
-        reply(
-          readEnvelope(bytes).kind === endSession ? undefined : { changes: [] },
-        ),
+      deliver,
+      deliverAndTick: inWorker
+        ? async (bytes, now, behind) => [
+          await deliver(bytes),
+          await tick(now, behind),
+        ]
+        : undefined,
       submit: (_bytes, createdAtMs) =>
         reply({
           subId: 1,
@@ -373,7 +388,7 @@ async function page(
           },
           changes: [...take().changes, ...predictions.shift() ?? []],
         }),
-      tick: () => reply(take()),
+      tick,
       unsubscribe: () => reply({ changes: [] }),
     },
     codec: {
@@ -493,6 +508,7 @@ async function page(
     taken,
     refusals,
     made,
+    waited,
     predictions,
     confirmations,
     change: (next: Change) => changes.push(next),
@@ -575,10 +591,11 @@ async function page(
      * Presses the button, or a later one of the page, with what happens before
      * the person lets go.
      */
-    async press(meanwhile = () => {}, index = 0) {
+    async press(meanwhile: () => void | Promise<void> = () => {}, index = 0) {
       const target = root.elements("button")[index];
       pointer("pointerdown", target);
-      meanwhile();
+      const done = meanwhile();
+      if (done) await done;
       pointer("click", target);
       await settled();
     },
@@ -709,6 +726,28 @@ describe("a press on a reviewed control", () => {
     f.expectSigned(f.sent[1], { 0: "Hello" });
     expect(f.sent[2].evidence).toBeUndefined();
     expect(f.field.value).toBe("Hello!");
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("tells a core in a worker how old it is at each paint", async () => {
+    await using f = await page([0], "input", { inWorker: true });
+    f.type("Hello");
+    await f.press();
+    // Other changes give the page a new number before the answer arrives. The
+    // core gets and paints each one in a single call while no frame is due.
+    for (const price of ["$11", "$12"]) {
+      f.paint();
+      f.waited.length = 0;
+      f.change({ kind: "Replaced" });
+      f.deliver({ 1: price });
+      await f.settled();
+      expect(f.waited).toEqual([price === "$11" ? 0 : 1]);
+    }
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    await f.settled();
+    await f.settled();
+    expect(f.waited).not.toContain(0);
+    expect(f.sent).toHaveLength(2);
     expect(f.refusals).toEqual([]);
   });
 
@@ -1268,6 +1307,20 @@ describe("a press on a reviewed control", () => {
     await f.press();
     f.expectSigned(f.sent[0], { 1: "$10" });
   });
+
+  for (const [price, sent] of [["$10", 1], ["$12", 0]] as const) {
+    it(`is ${sent ? "sent" : "refused"} when a new connection shows ${price} while the button is down`, async () => {
+      await using f = await page([1]);
+      f.deliver({ 0: "Hello" });
+      await f.press(async () => {
+        f.connected(false);
+        await f.reconnect({ 0: "Hello", 1: price });
+      });
+      expect(f.sent).toHaveLength(sent);
+      expect(f.refusals).toHaveLength(1 - sent);
+      if (sent) f.expectSigned(f.sent[0], { 1: price });
+    });
+  }
 
   it("is refused when the connection breaks before the core takes it", async () => {
     await using f = await page([1], "input", { inWorker: true });

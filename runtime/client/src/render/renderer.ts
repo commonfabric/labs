@@ -344,10 +344,13 @@ export interface RendererOptions {
     plan: string,
   ) => Promise<void>;
 
-  /** Captures the confirmed disclosure while a browser control is pressed. */
+  /**
+   * Captures the confirmed disclosure while a browser control is pressed. The
+   * result says whether it is still the same, if that can be known now.
+   */
   readonly onReviewPress?: (
     target: ReviewTarget,
-  ) => (() => boolean) | undefined;
+  ) => (() => boolean | undefined) | undefined;
 
   readonly onReview?: (
     target: ReviewTarget,
@@ -578,7 +581,7 @@ export class Renderer {
       case "Refused":
         this.#options.onRefused?.(change);
         return;
-      case "Baseline":
+      case "Replaced":
         return;
       case "Unmount":
       case "SetHole":

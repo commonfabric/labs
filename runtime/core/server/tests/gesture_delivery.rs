@@ -1948,6 +1948,67 @@ async fn mapped_click_passes_the_second_row_only() {
     app.shutdown().await;
 }
 
+const APPROVALS: &str = r#"
+import { handler, pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Request { title: Default<string, ""> }
+interface State { requests: Default<Request[], []>; approved: Default<string, ""> }
+const add = handler<{ title: string }, State>(({ title }, s) => { s.requests.push({ title }); });
+const approve = handler<{ item: Request }, State>(({ item }, s) => {
+  s.approved = s.approved + item.title;
+  s.requests.remove(item);
+});
+export const Approvals = pattern((s: PatternState<State>) => {
+  const next = s.requests.at(0);
+  const bound = add(s);
+  const yes = approve(s);
+  return { [UI]: <div>
+    <button type="button" onClick={() => bound({ title: "A" })}>Add A</button>
+    <button type="button" onClick={() => bound({ title: "B" })}>Add B</button>
+    {next === undefined ? null
+      : <button type="button" onClick={() => yes({ item: next })}>Approve {next.title}</button>}
+    <ul>{s.requests.map((item) => <li>{item.title}</li>)}</ul>
+    <span>{s.approved}</span>
+  </div> };
+});
+"#;
+
+/// The first click moves the button to the next request, which nobody has seen
+/// when the second click is made. So the second click names the first request
+/// again, and the server finds that it is gone.
+#[tokio::test]
+async fn a_double_click_on_the_next_request_does_not_approve_the_one_after_it() {
+    for settled in [false, true] {
+        let mut app = Harness::install(compile(APPROVALS), &[1]).await;
+        for name in ["Add A", "Add B"] {
+            app.fire(0, click(name)).await;
+        }
+        let texts = |app: &Harness, tag: &str| {
+            let elements = app.view(0).all(tag);
+            elements.map(|el| el.text.clone()).collect::<Vec<_>>()
+        };
+        let second = app.make(0, click("Approve A"));
+        let first = app.submit(0, click("Approve A"));
+        let (first, second) = if settled {
+            let first = app.settle(first).await;
+            assert_eq!(texts(&app, "li"), ["B"]);
+            (first, app.submit_made(second))
+        } else {
+            let second = app.submit_made(second);
+            (app.settle(first).await, second)
+        };
+        assert!(matches!(first.outcome, Some(Outcome::Committed { .. })));
+        let outcome = app.settle(second).await.outcome;
+        assert_eq!(texts(&app, "li"), ["B"], "{settled} {outcome:?}");
+        assert_eq!(app.view(0).one("span").text, "A", "{settled} {outcome:?}");
+        assert!(
+            !matches!(outcome, Some(Outcome::Committed { .. })),
+            "{settled} {outcome:?}"
+        );
+        assert!(app.view(0).all("button").any(|el| el.text == "Approve B"));
+        app.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn t_data_24_missing_space_export_reaches_its_guard() {
     let sheet = compile(

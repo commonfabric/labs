@@ -129,6 +129,15 @@ pub(crate) struct MountedRoot<'a> {
 }
 
 impl Composition {
+    /// Starts to build a page ([`Renderer::begin`]).
+    pub(crate) fn begin(&mut self, page: u32, oldest: u32) {
+        self.renderer.begin(page, oldest);
+    }
+
+    pub(crate) fn replaced(&self) -> bool {
+        self.renderer.replaced()
+    }
+
     pub fn refresh(
         &mut self,
         evaluator: &Evaluator,
@@ -195,26 +204,21 @@ impl Composition {
         plan: &'a crate::VerifiedPlan,
         gesture: &crate::client::Gesture,
     ) -> Result<(&ChildKey, &'a EventBinding, Option<&OutputRow>), Refusal> {
-        let (key, mount) = 'find: {
-            for child in self.children.values() {
-                if let Some(root) = &child.root
-                    && let Some(mount) = root.find(&gesture.instance)
-                {
-                    break 'find (&child.key, mount);
-                }
-            }
-            return Err(Refusal::Missing);
-        };
+        let (key, mount) = self.mounted(&gesture.instance).ok_or(Refusal::Missing)?;
         if mount.plan != plan.hash() {
             return Err(Refusal::Refused);
         }
-        let def = &plan.executable().templates[&mount.template];
-        let (name, binding) =
-            event_binding(&def.root, &mut (gesture.binding as usize)).ok_or(Refusal::Missing)?;
-        if *name != gesture.event_type {
-            return Err(Refusal::Refused);
-        }
+        let template = &plan.executable().templates[&mount.template];
+        let binding = gesture_binding(template, gesture, true)?.ok_or(Refusal::Missing)?;
         Ok((key, binding, mount.row.as_ref()))
+    }
+
+    /// Finds the element of a child, and which child shows it.
+    pub(crate) fn mounted(&self, instance: &InstanceRef) -> Option<(&ChildKey, &Mounted)> {
+        self.children.values().find_map(|child| {
+            let mount = child.root.as_ref()?.find(instance)?;
+            Some((&child.key, mount))
+        })
     }
 }
 

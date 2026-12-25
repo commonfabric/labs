@@ -146,13 +146,12 @@ canonical envelopes.
   new session.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, a list
-  of named payload fields, and a u32 with the number of Baseline commands that
+  of named payload fields, and a u32 with the number of Replaced commands that
   the page applied after the person made the gesture. The number counts all
-  views. The core finds out which of them concern the view of the gesture. It
-  keeps what the page showed of each view before the last new baseline, so it
-  refuses a gesture that two new baselines of its own view overtook. Each entry
-  of a list is text then a value. Payload values use tags 0, 1, 2, 3, 4, 5, and
-  8 below. Handles use tags 10, 21, and 22. The core resolves each reference
+  views. The core remembers for each element what it stood for on earlier pages,
+  so it finds out whether they concern the element of the gesture. Each entry of
+  a list is text then a value. Payload values use tags 0, 1, 2, 3, 4, 5, and 8
+  below. Handles use tags 10, 21, and 22. The core resolves each reference
   against the mounted row or one of its reference fields. Missing or ill-typed
   arguments refuse only that gesture. The reply is a render batch followed by an
   optional u32 subscription number and a blob containing the complete CRAB
@@ -166,10 +165,14 @@ canonical envelopes.
   field. The session input blob is empty or a list of row target, u32 field, and
   value triples. An expected refusal succeeds with a Refused, a Threw, or an
   Outdated command and no outbound event.
-- `tick` accepts only the binary64 host time and replies with a render batch.
-  When a future stored deadline exists, the earliest one follows the batch as
-  u64 seconds. The host schedules another paint at that deadline, even if the
-  transport is idle.
+- `tick` accepts the binary64 host time and a u32, and replies with a render
+  batch. The number says how many Replaced commands the page applied after the
+  person made the oldest gesture that the host has yet to submit. It is zero if
+  none waits. The core forgets what the elements stood for before that. The core
+  always keeps the page before the new one, on which a person can make a gesture
+  until the host has applied the reply. When a future stored deadline exists,
+  the earliest one follows the batch as u64 seconds. The host schedules another
+  paint at that deadline, even if the transport is idle.
 - `unsubscribe` accepts tag 0 with a u32 subscription or tag 1 with a session
   identifier. It replies with a render batch.
 
@@ -395,26 +398,29 @@ through 4 are column (u32), compute (u32), handle (text), constant (u32), and
 payload (text). Prediction tags are 0 confirmed only, 1 with a list of u32 hole
 numbers, and 2 session local.
 
-| Command    | Tag | Payload                                                                |
-| ---------- | --- | ---------------------------------------------------------------------- |
-| Mount      | 0   | u32 instance, plan hash, u32 template, parent                          |
-| Unmount    | 1   | Instance reference                                                     |
-| SetHole    | 2   | Instance reference, u32 hole, value                                    |
-| SetRegion  | 3   | Instance reference, u32 region, optional u32 arm                       |
-| ListInsert | 4   | List reference, row identity, optional row identity before, u32 item   |
-| ListMove   | 5   | List reference, row identity, optional row identity before             |
-| ListRemove | 6   | List reference, row identity                                           |
-| Rekey      | 7   | List reference, old row identity, new row identity                     |
-| Refused    | 8   | Optional event identifier                                              |
-| Threw      | 11  | Text with the message of a handler that refused in the browser         |
-| Outdated   | 12  | Nothing. See below                                                     |
-| Baseline   | 13  | Nothing. The batch paints a new baseline of a view already on the page |
+| Command    | Tag | Payload                                                              |
+| ---------- | --- | -------------------------------------------------------------------- |
+| Mount      | 0   | u32 instance, plan hash, u32 template, parent                        |
+| Unmount    | 1   | Instance reference                                                   |
+| SetHole    | 2   | Instance reference, u32 hole, value                                  |
+| SetRegion  | 3   | Instance reference, u32 region, optional u32 arm                     |
+| ListInsert | 4   | List reference, row identity, optional row identity before, u32 item |
+| ListMove   | 5   | List reference, row identity, optional row identity before           |
+| ListRemove | 6   | List reference, row identity                                         |
+| Rekey      | 7   | List reference, old row identity, new row identity                   |
+| Refused    | 8   | Optional event identifier                                            |
+| Threw      | 11  | Text with the message of a handler that refused in the browser       |
+| Outdated   | 12  | Nothing. See below                                                   |
+| Replaced   | 13  | Nothing. See below                                                   |
 
 An Outdated command answers a gesture that lacks evidence for what it would act
-on. Its element is gone, or stands for another row, template or view, or two new
-baselines of its view overtook the gesture. A reviewed gesture also gets it if
-one new baseline of its view overtook it, because the evidence names an earlier
-delivery (CLIENT-65).
+on. Its element is gone, or stands for another row, template or view, or the
+core no longer knows what it stood for. A gesture that the element never offered
+is an error instead, because only a host can cause it.
+
+A Replaced command starts a new page. The core adds it to a batch if an element
+that stays now stands for another row or other values, or if a view that the
+page already showed got a new baseline.
 
 A parent is tag 0 for a root or tag 1 followed by a list reference. A Refused
 command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,
@@ -438,15 +444,17 @@ command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,
 | 29        | Event argument with a 32-byte target space and a 32-byte instance ID       |
 
 A row target is a confirmed reference (10) or a provisional reference (20). An
-allocation cause carries an event identifier blob, a 32-byte site and a u64. The
-u64 holds the place of the row (CLIENT-46) in bits 24 to 62 with bit 63 set, and
-the ordinal at that site below them. It is the ordinal alone for a row without a
-place. A provisional owning row uses that cause as the contents of its identity
-blob. A confirmed owning row uses 32 bytes. A committed outcome's allocation
-blob is empty or a list of 32-byte site, u64 ordinal and 32-byte confirmed
-identity triples. The enclosing outcome names the event. Reconciliation matches
-site and ordinal independently of list order. The server finds a named row by
-event, site and place, and does not compare the ordinal beside the place.
+allocation cause carries an event identifier blob, a 32-byte site and a u64. Bit
+63 of the u64 says whether it holds a place. If it is set, bits 24 to 62 hold
+the place of the row (CLIENT-46), and the low 24 bits the ordinal at that site.
+If it is clear, the u64 is the ordinal alone. A row whose ordinal is 2^24 or
+more is written without its place. A provisional owning row uses that cause as
+the contents of its identity blob. A confirmed owning row uses 32 bytes. A
+committed outcome's allocation blob is empty or a list of 32-byte site, u64
+ordinal and 32-byte confirmed identity triples. The enclosing outcome names the
+event. Reconciliation matches site and ordinal independently of list order. The
+server finds a named row by event, site and place, and does not compare the
+ordinal beside the place.
 
 The [TypeScript codec](browser-codec.ts) implements `HostCoreCodec` for these
 bytes.
