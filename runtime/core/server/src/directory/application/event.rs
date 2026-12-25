@@ -3937,6 +3937,7 @@ impl Execution<'_> {
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
+        let wished = super::wish_columns(plan, installed.lock.as_deref());
         let mut tables = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -4031,14 +4032,10 @@ impl Execution<'_> {
                         relation: k.relation,
                         field: **field,
                     };
-                    let mut inputs = policy.inputs.iter();
                     external_fields.contains(&column)
+                        || wished.contains(&column)
                         || !stored.fields.contains_key(&field.0)
                             && stored.field_labels.contains_key(&field.0)
-                        || inputs.any(|(id, input)| {
-                            *input == column
-                                && plan.inputs.get(id).is_some_and(|i| i.wish.is_some())
-                        })
                 })
                 .map(|field| field.0)
                 .collect();

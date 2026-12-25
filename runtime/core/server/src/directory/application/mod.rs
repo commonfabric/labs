@@ -2257,6 +2257,32 @@ pub(crate) fn input_columns(
     Some(columns)
 }
 
+/// The columns of the inputs that a wish supplies. [`input_columns`] leaves
+/// them out.
+fn wish_columns(
+    plan: &ExecutablePlan,
+    lock: Option<&[u8]>,
+) -> std::collections::BTreeSet<FieldUse> {
+    let wishes = |id: &InputId| plan.inputs.get(id).is_some_and(|i| i.wish.is_some());
+    let mut columns = std::collections::BTreeSet::new();
+    let lock = lock
+        .filter(|_| plan.inputs.keys().any(wishes))
+        .and_then(|lock| PlanLock::parse(std::str::from_utf8(lock).ok()?).ok());
+    let Some(lock) = lock else {
+        return columns;
+    };
+    for (root, number, relation, def) in cursor::singletons(plan, &lock) {
+        for (name, &field) in lock.fields.get(&number).iter().flat_map(|f| &f.active) {
+            let field = FieldId(field);
+            let input = cursor::singleton_inputs(plan, &lock, root, name, def, field);
+            if input.is_some_and(|(input, _)| wishes(&input)) {
+                columns.insert(FieldUse { relation, field });
+            }
+        }
+    }
+    columns
+}
+
 fn bind_columns(
     plan: &ExecutablePlan,
     lock: &PlanLock,

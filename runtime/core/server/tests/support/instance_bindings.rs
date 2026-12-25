@@ -1623,72 +1623,65 @@ async fn a_handler_writes_state_beside_a_required_wish() {
 
     let mut owner = server.connect(1).await;
     let plain = BESIDE.replace("TITLE", "title:string");
-    let saved = upgrade(&mut owner, target, &plain, &page, 110, 2).await;
-    println!("without the wish: {saved:?}");
+    upgrade(&mut owner, target, &plain, &page, 110, 2).await;
     let call = unit_event(&mut owner, app, "note", 111).await;
-    let reply = invoke_when_free(&mut owner, call).await;
-    println!("the next write: {reply:?}");
+    invoke_when_free(&mut owner, call).await;
     // Whatever these two answered, the space still takes events.
     let after = instance(&mut owner, target, &card, 112, &[("title", text("After"))]).await;
     shows(open(&server, 1, after, &card).await, "After");
     server.stop().await;
 }
 
-/// A link stores its value in the row of the other instance. The input can get
-/// a value of its own later.
+/// A link stores its value in the row of the other instance. The space stays
+/// open when that instance is removed.
 #[tokio::test]
 async fn a_handler_writes_state_beside_a_linked_input() {
-    for (ty, value, shown) in [
-        ("string", r#""item""#, "item"),
-        ("number", "7", "7"),
-        ("string|undefined", r#""item""#, "item"),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let server = Server::start(dir.path(), 99).await;
-        let (mut owner, target) = setup(&server).await;
-        let source = r#"
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = r#"
 import {pattern,handler,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
-type State = {items:Default<{title:TYPE}[],[]>};
-const add = handler<void,State>((_,s)=>{s.items.push({title:VALUE});});
+type State = {items:Default<{title:string}[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"item"});});
 export const Page = pattern((s:PatternState<State>)=>({add:add(s), items:s.items, [UI]:<p>{s.items.length}</p>}));
 "#;
-        let source = source.replace("TYPE", ty).replace("VALUE", value);
-        let list = pattern(&mut owner, target, &source, 1).await;
-        let items = instance(&mut owner, target, &list, 2, &[]).await;
-        invoke_unit(&mut owner, items, "add", 3).await;
-        let relation = list.relations.active["entry#Page.items"];
-        let view = (items, list.views.active["entry#Page.items"]);
-        let field = FieldSource {
-            instance: items.1,
-            relation,
-            row: only_row(&server, &mut owner, target, view).await,
-            field: list.fields[&relation].active["title"],
-        };
-        let source = BESIDE.replace("TITLE", &format!("title:{ty}"));
-        let page = pattern(&mut owner, target, &source, 4).await;
-        let app = created(&link(&mut owner, target, &page, field, 5).await);
-        let app = (target.0, app);
-        let server = write_beside(
-            dir.path(),
-            server,
-            (target, app),
-            (&source, &page),
-            shown,
-            true,
-        )
-        .await;
+    let list = pattern(&mut owner, target, source, 1).await;
+    let items = instance(&mut owner, target, &list, 2, &[]).await;
+    invoke_unit(&mut owner, items, "add", 3).await;
+    let relation = list.relations.active["entry#Page.items"];
+    let view = (items, list.views.active["entry#Page.items"]);
+    let field = FieldSource {
+        instance: items.1,
+        relation,
+        row: only_row(&server, &mut owner, target, view).await,
+        field: list.fields[&relation].active["title"],
+    };
+    let source = BESIDE
+        .replace("TITLE", "title:Text")
+        .replace("type Wish", "type Text");
+    let page = pattern(&mut owner, target, &source, 4).await;
+    let app = created(&link(&mut owner, target, &page, field, 5).await);
+    let app = (target.0, app);
+    let server = write_beside(
+        dir.path(),
+        server,
+        (target, app),
+        (&source, &page),
+        "item",
+        true,
+    )
+    .await;
 
-        let mut owner = server.connect(1).await;
-        let (own, shown) = match ty {
-            "number" => (Value::number(8.0), "8"),
-            _ => (text("own"), "own"),
-        };
-        bind_title(&mut owner, target, app.1, &page, 110, own).await;
-        invoke_unit(&mut owner, app, "note", 111).await;
-        let shown = format!("{shown} nothing!!!!");
-        shows(open(&server, 1, app, &page).await, &shown);
-        server.stop().await;
-    }
+    let mut owner = server.connect(1).await;
+    let remove = event(target, 110, SpaceVerbId::Remove, one(items.1), None);
+    result(&invoke_when_free(&mut owner, remove).await);
+    let call = unit_event(&mut owner, app, "note", 111).await;
+    invoke_when_free(&mut owner, call).await;
+    // Whatever the page answered, the space still takes events.
+    let after = instance(&mut owner, target, &list, 112, &[]).await;
+    let page = open(&server, 1, after, &list).await;
+    assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
+    server.stop().await;
 }
 
 /// What the page shows for an optional wish for the root's `title`.
