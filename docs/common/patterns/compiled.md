@@ -289,7 +289,10 @@ the earlier version. A new list is no problem, because it gets a table of its
 own.
 
 If you remove the created pattern from the source, its instances stay too. The
-pages that refer to them still show them.
+pages that refer to them still show them. If the server cannot load the version
+of an instance that a page draws, only the place of that instance is unavailable,
+and the rest of the page stays. If the page reads an exported value of such an
+instance, ask `isUnavailable` first.
 
 ```tsx
 // Shown as a compiled pattern.

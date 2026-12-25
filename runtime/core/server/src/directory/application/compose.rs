@@ -2416,6 +2416,8 @@ impl Live {
                         Err(reason) => {
                             let world = &mut members.host.world;
                             unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                            // This comes before `external_arguments`, which also
+                            // withholds the arguments of a withheld instance.
                             self.withhold_busy(world, id, external);
                         }
                     }
