@@ -118,7 +118,7 @@
   },
   "shared-note": {
     "load": {
-      "bytes": 142985,
+      "bytes": 157368,
       "rows": 391,
       "syncs": 0,
       "transactions": 0
@@ -273,7 +273,7 @@
   },
   "long-list": {
     "load": {
-      "bytes": 72268,
+      "bytes": 79694,
       "rows": 387,
       "syncs": 0,
       "transactions": 0
