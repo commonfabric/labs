@@ -701,23 +701,21 @@ impl<'a> Lower<'a, '_> {
                     else {
                         return Err(f.fail("invalid event row"));
                     };
-                    if let Some(sent) = self.sent(f, &prop.value, &fields[&id])? {
-                        if arguments.insert(id, sent).is_some() {
-                            return Err(f.fail("duplicate event field"));
-                        }
-                        continue;
-                    }
-                    let want = self.read_type(&fields[&id].clone());
-                    let value = self.expected(f, &prop.value, want)?;
-                    // LANG-122 admits literals independently of the disclosure set.
-                    // Keep them in the signed template, including inside a region.
-                    let argument = if self.reviewable(handler)
-                        && let Some(Operation::Constant { constant }) = f.definition(value.id)
-                    {
-                        EventArgument::Constant { value: *constant }
+                    let argument = if let Some(sent) = self.sent(f, &prop.value, &fields[&id])? {
+                        sent
                     } else {
-                        EventArgument::Column {
-                            field: p.column(value),
+                        let want = self.read_type(&fields[&id].clone());
+                        let value = self.expected(f, &prop.value, want)?;
+                        // LANG-122 admits literals independently of the disclosure set.
+                        // Keep them in the signed template, including inside a region.
+                        if self.reviewable(handler)
+                            && let Some(Operation::Constant { constant }) = f.definition(value.id)
+                        {
+                            EventArgument::Constant { value: *constant }
+                        } else {
+                            EventArgument::Column {
+                                field: p.column(value),
+                            }
                         }
                     };
                     if arguments.insert(id, argument).is_some() {
