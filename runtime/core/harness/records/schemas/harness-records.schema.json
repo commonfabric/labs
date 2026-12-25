@@ -82,6 +82,25 @@
         {
           "additionalProperties": false,
           "properties": {
+            "space": {
+              "items": {
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 32,
+              "minItems": 32,
+              "type": "array"
+            }
+          },
+          "required": [
+            "space"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "space_reader": {
               "properties": {
                 "principal": {

@@ -188,6 +188,7 @@ kernel_form!(AtomForm, "Atom", |generator| {
             variant("expires", unsigned()),
             variant("ttl", unsigned()),
             variant("module_policy", json!(policy)),
+            variant("space", bytes32()),
             variant(
                 "space_reader",
                 object(

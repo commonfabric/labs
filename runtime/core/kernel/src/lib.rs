@@ -30,7 +30,7 @@ pub mod succession;
 pub mod text;
 pub mod trusted;
 
-pub use clearance::Clearance;
+pub use clearance::{Clearance, Membership};
 pub use command::CommandCapture;
 pub use decisions::{
     atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
@@ -82,6 +82,9 @@ pub enum Atom {
     Expires(u64),
     Ttl(u64),
     ModulePolicy(Box<PolicyRef>),
+    /// Whoever may read the space (§3.6.1). Among the facts of a principal it
+    /// says that this person may (§4.9.3).
+    Space([u8; 32]),
     SpaceReader {
         space: [u8; 32],
         principal: String,

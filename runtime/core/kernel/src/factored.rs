@@ -181,6 +181,25 @@ impl FactoredLabel {
         &self.exchange_units
     }
 
+    /// The spaces that the label names, each once.
+    pub(crate) fn spaces(&self) -> Vec<[u8; 32]> {
+        let units = self
+            .exchange_units
+            .iter()
+            .flat_map(ExchangeUnit::components);
+        let clauses = std::iter::once(self.confidentiality()).chain(units);
+        let mut spaces: Vec<_> = clauses
+            .flatten()
+            .flatten()
+            .filter_map(|atom| match atom {
+                Atom::Space(space) => Some(*space),
+                _ => None,
+            })
+            .collect();
+        crate::sort_unique(&mut spaces);
+        spaces
+    }
+
     pub(crate) fn has_deadlines(&self) -> bool {
         has_deadlines(self.confidentiality())
             || self.exchange_units.iter().any(ExchangeUnit::has_deadlines)
@@ -214,12 +233,17 @@ impl FactoredLabel {
         }
     }
 
-    /// Whether access depends only on the reader, and on no time and no policy
-    /// that is evaluated for each read.
+    /// Whether access depends only on the reader, and on no time, no members of a
+    /// space and no policy that is evaluated for each read.
     pub fn is_static(&self) -> bool {
         self.static_label().is_some_and(|label| {
             let mut atoms = label.confidentiality.iter().flatten();
-            !atoms.any(|a| matches!(a, Atom::ModulePolicy(_) | Atom::SpaceReader { .. }))
+            !atoms.any(|a| {
+                matches!(
+                    a,
+                    Atom::ModulePolicy(_) | Atom::Space(_) | Atom::SpaceReader { .. }
+                )
+            })
         })
     }
 
@@ -434,6 +458,7 @@ mod tests {
         for (atom, expected) in [
             (person, true),
             (Atom::Expires(5), false),
+            (Atom::Space([3; 32]), false),
             (reader, false),
             (policy, false),
         ] {

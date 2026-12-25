@@ -1,5 +1,5 @@
 {
-  "schema": { "name": "Event", "revision": 7 },
+  "schema": { "name": "Event", "revision": 8 },
   "id": "ses_3bc2-e1",
   "session": "ses_3bc2",
   "position": 1,

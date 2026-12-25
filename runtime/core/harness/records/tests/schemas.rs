@@ -236,6 +236,7 @@ fn atoms() -> Vec<kernel::Atom> {
         Atom::Expires(1_800_000_000),
         Atom::Ttl(3_600),
         Atom::ModulePolicy(Box::new(policy)),
+        Atom::Space([4; 32]),
         Atom::SpaceReader {
             space: [4; 32],
             principal: "did:key:bea".into(),
@@ -280,6 +281,7 @@ fn atom_variant(atom: &kernel::Atom) -> &'static str {
         Atom::Expires(_) => "expires",
         Atom::Ttl(_) => "ttl",
         Atom::ModulePolicy(_) => "module_policy",
+        Atom::Space(_) => "space",
         Atom::SpaceReader { .. } => "space_reader",
         Atom::CustodySeal => "custody_seal",
         Atom::Runtime { .. } => "runtime",
@@ -748,9 +750,9 @@ fn t_run_8_a_record_that_names_another_schema_is_refused() {
     );
 
     // A later revision is kept as its writer stated it.
-    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 8 });
+    snapshot["schema"] = json!({ "name": "Snapshot", "revision": 10 });
     let later: Snapshot = serde_json::from_str(&snapshot.to_string()).unwrap();
-    assert_eq!(later.schema.revision, 8);
+    assert_eq!(later.schema.revision, 10);
 }
 
 #[test]

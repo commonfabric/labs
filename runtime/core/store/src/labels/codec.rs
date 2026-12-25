@@ -543,7 +543,7 @@ mod exchange_tests {
             .integrity
             .into_iter()
             .map(StoredAtom::Integrity)
-            .chain([StoredAtom::Confidentiality(policy)])
+            .chain([policy, Atom::Space([4; 32])].map(StoredAtom::Confidentiality))
         {
             let bytes = encode_atom(&atom).unwrap();
             assert_eq!(

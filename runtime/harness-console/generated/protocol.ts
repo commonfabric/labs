@@ -384,6 +384,7 @@ export type Atom =
   | { "expires": number }
   | { "ttl": number }
   | { "module_policy": PolicyRef }
+  | { "space": Array<number> }
   | { "space_reader": { "principal": string; "space": Array<number> } }
   | "custody_seal"
   | { "runtime": { "environment": RuntimeEnvironment } }

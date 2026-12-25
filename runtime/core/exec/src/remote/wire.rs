@@ -491,6 +491,10 @@ impl Wire for Atom {
                 w.put(&[5])?;
                 environment.write(w)
             }
+            Self::Space(x) => {
+                w.put(&[6])?;
+                x.write(w)
+            }
         }
     }
     fn read(r: &mut Reader<'_>) -> Outcome<Self> {
@@ -503,6 +507,7 @@ impl Wire for Atom {
             5 => Self::Runtime {
                 environment: Wire::read(r)?,
             },
+            6 => Self::Space(Wire::read(r)?),
             _ => return Err(Refusal),
         })
     }
@@ -692,6 +697,7 @@ fn every_claim_that_may_travel_arrives_unchanged() {
                 attestation: Some(text()),
             },
         },
+        Atom::Space([4; 32]),
     ];
     let label = Label {
         confidentiality: readers.map(|atom| vec![atom]).into(),

@@ -276,9 +276,13 @@ pub struct DerivedRequests {
 }
 
 // A browser presents both user facts for its subject. Other conditions,
-// such as expiry, can restrict access without naming another reader.
+// such as expiry, can restrict access without naming another reader. A clause that
+// a space satisfies names no single reader.
 fn sole_reader(label: &Label) -> Option<&str> {
     let mut audiences = label.confidentiality.iter().filter_map(|clause| {
+        if clause.iter().any(|atom| matches!(atom, Atom::Space(_))) {
+            return None;
+        }
         let users: BTreeSet<_> = clause
             .iter()
             .filter_map(|atom| match atom {
@@ -304,6 +308,10 @@ fn private_audience_counts_only_users_common_to_every_roster() {
     let alice = Atom::User("Alice".into());
     let bob = Atom::User("Bob".into());
     let mut label = Label::default();
+    assert_eq!(sole_reader(&label), None);
+    label
+        .confidentiality
+        .push(vec![alice.clone(), Atom::Space([1; 32])]);
     assert_eq!(sole_reader(&label), None);
     label.confidentiality.push(vec![alice.clone(), bob.clone()]);
     assert_eq!(sole_reader(&label), None);

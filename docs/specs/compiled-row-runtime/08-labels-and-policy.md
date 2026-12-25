@@ -393,7 +393,10 @@ Checks run in four places:
   of per-principal atoms inside an interned or stored label, so dictionary
   entries stay bounded at any member count and a membership change
   invalidates clearance decisions in proportion to active viewer classes
-  without rewriting row labels.
+  without rewriting row labels. A value whose label names a space, and which a
+  person may read only if that lookup succeeds, is not refused while the answer
+  is missing: the decision names the space to ask about, and nobody reads the
+  value until it is known.
 - **LABEL-111.** Every durable client event in `batch_log` carries an
   asymmetric ML-DSA-65 signature verified against the session's
   authenticated key ([CLIENT-112](09-client-and-rendering.md)), or belongs
