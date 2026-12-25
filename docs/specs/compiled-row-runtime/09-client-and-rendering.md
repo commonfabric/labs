@@ -2049,6 +2049,9 @@ run in a native application in place of a browser.
   first entry exceeds its budget, or when the JavaScript loaded before the
   first screen exceeds either ceiling. It warns when the WebAssembly build
   exceeds its limit in CLIENT-12, or their combined gzip size the total.
+  The check launches the page twice, each time in a new browser process and
+  profile. The time of the second launch has to meet the budget, and that of
+  the first is only reported.
   A component bundled for the client pulls in no package of the Cell
   runtime.
   T-CORE-16 holds the size.
