@@ -241,11 +241,18 @@ async fn a_text_for_somebody_else_leaves_the_rest_of_a_branch() {
 }
 
 /// Sends an event to a branch and returns the answer.
-async fn answered(desk: &mut Desk, event: &EventMessage, branch: u64) -> Outcome {
+async fn answered(desk: &mut Desk, event: &EventMessage, branch: u64) -> FrameMessage {
     let event = ClientMessage::Event(event.clone()).encode_scoped(Some(branch));
     let reply = exchange(&mut desk.owner, event.unwrap()).await;
-    let (mut reply, _) = FrameMessage::decode_batch(&reply).unwrap();
-    reply.outcomes.remove(0).kind
+    FrameMessage::decode_batch(&reply).unwrap().0
+}
+
+/// The class of the reason why an event was refused.
+fn refused(reply: &FrameMessage) -> ReasonClass {
+    let Outcome::Refused { reason } = &reply.outcomes[0].kind else {
+        panic!("{reply:?}")
+    };
+    reason.class()
 }
 
 const OTHER: u8 = 2;
@@ -279,6 +286,44 @@ async fn granted(desk: &mut Desk, to: u8, role: Role) {
     .await;
 }
 
+type Version = ([u8; 32], commonfabric_core_compiler::PlanLock);
+
+/// Saves the second version of a pattern on a branch.
+async fn save_on(desk: &mut Desk, app: &App, source: String, branch: u64) -> Version {
+    let save = SourceMessage::SavePattern {
+        request_id: 4,
+        space: desk.space.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source)].into(),
+            lock: Some(app.lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let mut options = options(desk.next(), Condition::ExpectedRevision(1));
+    options.branch = Some(branch);
+    let (saved, _) = save_message(&mut desk.owner, save, options).await;
+    let SaveResult::Accepted {
+        plan_hash, lock, ..
+    } = saved
+    else {
+        panic!("{saved:?}")
+    };
+    let lock = std::str::from_utf8(&lock).unwrap();
+    let lock = commonfabric_core_compiler::PlanLock::parse(lock).unwrap();
+    (plan_hash, lock)
+}
+
+/// An event for a verb of a version that only a branch has.
+async fn verb_of(desk: &mut Desk, app: &App, (plan, lock): &Version, verb: &str) -> EventMessage {
+    let n = desk.next();
+    let mut event = unit_event(&mut desk.owner, app.address, "add", n).await;
+    event.handler = lock.exports.active[&format!("verb:entry#Page.{verb}")];
+    event.plan = Some(*plan);
+    event
+}
+
 /// A version that is saved on a branch declares a field that no version on the main line
 /// has.
 #[tokio::test]
@@ -297,57 +342,72 @@ async fn a_refused_field_of_a_branch_leaves_the_space_running() {
         )
         .replace("add:add(s),", "add:add(s), raise:raise(s), level:s.level,");
     let branch = desk.branch().await;
-    let save = SourceMessage::SavePattern {
-        request_id: 4,
-        space: desk.space.0.to_vec(),
-        expected_plan_hash: None,
-        lock_mode: LockMode::Update,
-        bundle: SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), source)].into(),
-            lock: Some(root.lock.to_json().unwrap().into_bytes()),
-        },
-    };
-    let mut options = options(desk.next(), Condition::ExpectedRevision(1));
-    options.branch = Some(branch);
-    let (saved, _) = save_message(&mut desk.owner, save, options).await;
-    let SaveResult::Accepted {
-        plan_hash, lock, ..
-    } = saved
-    else {
-        panic!("{saved:?}")
-    };
-    let lock =
-        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
-    let n = desk.next();
-    let mut raise = unit_event(&mut desk.owner, root.address, "add", n).await;
-    raise.handler = lock.exports.active["verb:entry#Page.raise"];
-    raise.plan = Some(plan_hash);
+    let version = save_on(&mut desk, &root, source, branch).await;
+    let raise = verb_of(&mut desk, &root, &version, "raise").await;
     // A client sends an event again after each connection until it has an outcome.
     for _ in 0..2 {
-        let outcome = answered(&mut desk, &raise, branch).await;
-        assert!(
-            matches!(&outcome, Outcome::Rejected { reason }
-                if reason.class() == ReasonClass::Invalid),
-            "{outcome:?}"
-        );
+        let reply = answered(&mut desk, &raise, branch).await;
+        assert_eq!(refused(&reply), ReasonClass::Unavailable);
     }
     // The branch takes the next event, which writes what both versions have.
-    raise.handler = lock.exports.active["verb:entry#Page.add"];
-    raise.client_event_id = vec![desk.next(); 16];
-    let outcome = answered(&mut desk, &raise, branch).await;
-    assert!(
-        matches!(&outcome, Outcome::Receipt(receipt)
-            if matches!(receipt.disposition, Disposition::Committed { .. })),
-        "{outcome:?}"
-    );
+    let add = verb_of(&mut desk, &root, &version, "add").await;
+    let reply = answered(&mut desk, &add, branch).await;
+    assert_eq!(result(&reply), &Value::Unit);
     counted(&mut desk, &root, Some(branch), 1).await;
     let mut desk = goes_on(desk, &root, 1).await;
     counted(&mut desk, &root, Some(branch), 1).await;
     desk.server.stop().await;
 }
 
-/// The person who made the branch may no longer write in the space.
+const GUARDED: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type PerSession,type Confidential} from "@commonfabric/pattern-language";
+type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"READER"}];
+type State = {/*field*/before:Default<number,0>; items:Default<{text:Confidential<string,Reader>}[],[]>; draft:PerSession<Default<string,"">>};
+const add = handler<void,State>((_,s)=>{s.items.push({text:"yes"});});
+/*verbs*/
+export const Page = pattern((s:PatternState<State>)=>({
+    /*exports*/add:add(s), count:s.items.length, before:s.before, [UI]:<p>{s.items.length}{s.draft}</p>
+}));
+"#;
+
+/// CALL-16. Whether the branch refuses the event depends on a text that the sender may
+/// not read.
+#[tokio::test]
+async fn a_refusal_on_a_branch_does_not_tell_what_the_handler_read() {
+    let first = GUARDED.replace("READER", &did(&id(1)));
+    let (mut desk, root) = Desk::rooted(&first).await;
+    desk.add(&root).await;
+    granted(&mut desk, OTHER, Role::Owner).await;
+    desk.owner = desk.server.connect(OTHER).await;
+    let branch = desk.branch().await;
+    let verb = |name: &str, text: &str| {
+        let handler = r#"const NAME = handler<void,State>((_,s)=>{if (s.items[0]?.text === "TEXT") s.level = 7;});"#;
+        handler.replace("NAME", name).replace("TEXT", text)
+    };
+    let verbs = [verb("writes", "yes"), verb("skips", "no")].concat();
+    let source = first
+        .replace(
+            "/*field*/",
+            "level:Confidential<Default<number,0>,Reader>; ",
+        )
+        .replace("/*verbs*/", &verbs)
+        .replace("/*exports*/", "writes:writes(s), skips:skips(s), ");
+    let version = save_on(&mut desk, &root, source, branch).await;
+    for name in ["writes", "skips"] {
+        let event = verb_of(&mut desk, &root, &version, name).await;
+        for _ in 0..2 {
+            let reply = answered(&mut desk, &event, branch).await;
+            assert!(
+                matches!(&reply.replies[0].kind, Outcome::Receipt(receipt)
+                    if receipt.disposition == Disposition::Undisclosed),
+                "{name}: {reply:?}"
+            );
+        }
+    }
+    desk.server.stop().await;
+}
+
+/// The person who made the branch is no longer an owner.
 #[tokio::test]
 async fn an_event_of_a_former_owner_on_a_branch_leaves_the_space_running() {
     let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
@@ -361,12 +421,8 @@ async fn an_event_of_a_former_owner_on_a_branch_leaves_the_space_running() {
         desk.owner = desk.server.connect(3).await;
         let nonce = desk.next();
         let add = unit_event(&mut desk.owner, root.address, "add", nonce).await;
-        let outcome = answered(&mut desk, &add, branch).await;
-        assert!(
-            matches!(&outcome, Outcome::Refused { reason }
-                if reason.class() == ReasonClass::NotFound),
-            "{outcome:?}"
-        );
+        let reply = answered(&mut desk, &add, branch).await;
+        assert_eq!(refused(&reply), ReasonClass::NotFound);
         desk = goes_on(desk, &root, n as u32 + 1).await;
         desk.owner = desk.server.connect(1).await;
     }
@@ -392,15 +448,8 @@ async fn a_branch_refuses_an_event_that_needs_too_many_pages() {
     let n = desk.next();
     let add = unit_event(&mut desk.owner, root.address, "add", n).await;
     for _ in 0..2 {
-        let outcome = answered(&mut desk, &add, branch).await;
-        let Outcome::Receipt(receipt) = &outcome else {
-            panic!("{outcome:?}")
-        };
-        assert!(
-            matches!(&receipt.disposition, Disposition::Refused { reason }
-                if reason.class() == ReasonClass::Budget),
-            "{outcome:?}"
-        );
+        let reply = answered(&mut desk, &add, branch).await;
+        assert_eq!(refused(&reply), ReasonClass::Budget);
     }
     counted(&mut desk, &root, Some(branch), 0).await;
     press_on_branch(&mut desk, root.address, "add", branch).await;
