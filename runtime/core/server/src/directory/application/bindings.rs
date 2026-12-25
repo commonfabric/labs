@@ -5,7 +5,7 @@
 use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
-    exec_core::{demand::passes_collection, install},
+    exec_core::{demand::passes_collection, install, order::Order},
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
@@ -1178,6 +1178,7 @@ pub(super) struct Browser {
     resumed: Mutex<Vec<u8>>,
     detached: bool,
     rows: BTreeMap<[u8; 32], RelationId>,
+    order: Order,
     window: Option<commonfabric_core_exec::subs::ViewWindow>,
 }
 
@@ -1218,6 +1219,7 @@ impl Browser {
             resumed: Mutex::new(request.session_values.clone()),
             detached,
             rows: Default::default(),
+            order: Default::default(),
             window: None,
         }
     }
@@ -1724,7 +1726,7 @@ impl Browser {
         let positions = rendered.positions;
         let window = request.window.clone();
         let sub = request.id;
-        let rows = rendered.rows.clone();
+        let mut rows = rendered.rows.clone();
         let classes = &rendered.classes;
         let image = &rendered.image;
         let current = rows
@@ -1741,21 +1743,18 @@ impl Browser {
             }
         }
         let delivered = extra.iter().map(|e| e.hash.0).collect::<Vec<_>>();
+        let mut order = self.order.clone();
         let bytes = if delta {
             let mut edits = vec![];
             for row in rows {
-                if recipient
-                    .confirmed(sub, &row.row.id)
-                    .is_none_or(|old| old.row != row.row)
-                {
-                    edits.push(RowEdit::Put(Box::new(row)));
-                }
+                edits.push(RowEdit::Put(Box::new(row)));
             }
             for (&id, &relation) in &self.rows {
                 if !current.contains_key(&id) {
                     edits.push(RowEdit::Remove { relation, id });
                 }
             }
+            order.edit(recipient, sub, &mut edits);
             let changed = self.window.as_ref() != Some(&window);
             let session = self.take_results(&release)?;
             let frame = client::Frame {
@@ -1827,6 +1826,7 @@ impl Browser {
                     plans.push(entry);
                 }
             }
+            order = Order::first(rows.iter_mut());
             let first = client::First {
                 sequence: 1,
                 request_id,
@@ -1895,6 +1895,7 @@ impl Browser {
             }
         }
         self.rows = current;
+        self.order = order;
         self.window = Some(window);
         Some(bytes)
     }

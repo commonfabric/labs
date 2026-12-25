@@ -17,6 +17,8 @@ mod socket;
 mod bundle;
 #[path = "support/gesture.rs"]
 mod gesture;
+#[path = "gesture_delivery/hidden_rows.rs"]
+mod hidden_rows;
 #[path = "gesture_delivery/missed_changes.rs"]
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]

@@ -35,6 +35,7 @@ pub use install::{
 mod links;
 pub(crate) mod lookups;
 pub(crate) mod mounts;
+pub(crate) mod order;
 pub(crate) trait DirectoryLinks: Send + Sync {
     fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
     fn busy(&self) -> bool;
@@ -1910,12 +1911,13 @@ impl BrowserBindings {
         }
         mounts::Places::deliver(mounts, &mut policy);
         self.bind_slots(&mut policy, &demand, &applied, &rows)?;
-        let support = demand.support(
+        let mut support = demand.support(
             image.sequenced(),
             plan,
             self.reader(actor.principal, policy.instance),
             &rows,
         )?;
+        demand.order = order::Order::first(rows.iter_mut().chain(&mut support));
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         self.roots
@@ -2104,6 +2106,7 @@ impl BrowserBindings {
             let mut classes = BTreeMap::new();
             let mut new_children = BTreeSet::new();
             let mut applied_updates = Vec::new();
+            let mut orders = Vec::new();
 
             let mut reader = None;
             let mut frame = client::Frame {
@@ -2174,9 +2177,7 @@ impl BrowserBindings {
                                 row
                             });
                         match (current, peer.recipient.confirmed(sub, &id)) {
-                            (Some(row), prior) if prior.is_none_or(|old| old.row != row.row) => {
-                                edits.push(client::RowEdit::Put(Box::new(row)));
-                            }
+                            (Some(row), _) => edits.push(client::RowEdit::Put(Box::new(row))),
                             (None, Some(_)) => edits.push(client::RowEdit::Remove {
                                 relation: k.relation,
                                 id,
@@ -2210,16 +2211,12 @@ impl BrowserBindings {
                             });
                         }
                         for row in support {
-                            if peer
-                                .recipient
-                                .confirmed(sub, &row.row.id)
-                                .is_none_or(|old| old.row != row.row)
-                            {
-                                edits.push(client::RowEdit::PutSupport(Box::new(row)));
-                            }
+                            edits.push(client::RowEdit::PutSupport(Box::new(row)));
                         }
                     }
                 }
+                let mut order = demand.order.clone();
+                order.edit(&peer.recipient, sub, &mut edits);
                 let role_changed = demand.viewer_role != policy.viewer_role
                     || ((plan.reads_membership() || demand.project_children)
                         && demand.role_revision != self.publication.role_revision);
@@ -2265,6 +2262,7 @@ impl BrowserBindings {
                     && (silent || demand.released_relations().next().is_none())
                     && read.unchanged(&verified, demand, peer.recipient.views(sub));
                 if kept && silent {
+                    demand.order = order;
                     continue;
                 }
                 if !demand.remote.is_empty() && !kept {
@@ -2326,6 +2324,7 @@ impl BrowserBindings {
                     }
                     applied_updates.push((sub, applied));
                     if !demand.prediction.is_empty() || !demand.projected_editors.is_empty() {
+                        let mut changes = Vec::new();
                         let mut removed = peer
                             .recipient
                             .confirmed_rows(sub)
@@ -2333,19 +2332,15 @@ impl BrowserBindings {
                             .collect::<BTreeMap<_, _>>();
                         for row in rows {
                             removed.remove(&row.row.id);
-                            if peer
-                                .recipient
-                                .confirmed(sub, &row.row.id)
-                                .is_none_or(|old| old.row != row.row)
-                            {
-                                edits.push(client::RowEdit::Put(Box::new(row)));
-                            }
+                            changes.push(client::RowEdit::Put(Box::new(row)));
                         }
-                        edits.extend(
+                        changes.extend(
                             removed
                                 .into_iter()
                                 .map(|(id, relation)| client::RowEdit::Remove { relation, id }),
                         );
+                        order.edit(&peer.recipient, sub, &mut changes);
+                        edits.append(&mut changes);
                     }
                     presence_dirty |= !demand.projected_editors.is_empty() && !edits.is_empty();
                     let changes = views::diff(
@@ -2404,8 +2399,10 @@ impl BrowserBindings {
                     && !settles
                     && demand.applied == policy.members
                 {
+                    demand.order = order;
                     continue;
                 }
+                orders.push((sub, order));
                 let updates = edits
                     .iter()
                     .filter_map(|edit| match edit {
@@ -2509,6 +2506,9 @@ impl BrowserBindings {
                 demand.role_revision = self.publication.role_revision;
             }
             peer.presence_dirty |= presence_dirty;
+            for (sub, order) in orders {
+                peer.demand.get_mut(&sub).expect("active demand").order = order;
+            }
             for (sub, applied) in applied_updates {
                 peer.demand.get_mut(&sub).expect("active demand").applied = applied;
             }

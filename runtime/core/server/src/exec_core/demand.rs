@@ -45,6 +45,8 @@ pub(super) struct Demand {
     pub leaves: mounts::Leaves,
     /// What the last projection read. `None` if something else can change it.
     pub read: Option<Box<projection::Basis>>,
+    /// Where the store has the rows that the page holds.
+    pub order: order::Order,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
     >,
@@ -713,6 +715,7 @@ impl Demand {
             expiry: Default::default(),
             leaves: Default::default(),
             read: None,
+            order: Default::default(),
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
             subscription,
             request_id: 0,

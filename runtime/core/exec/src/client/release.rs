@@ -175,6 +175,12 @@ impl Recipient {
             .flat_map(|s| s.support.iter().map(|key| &s.rows[key]))
     }
 
+    /// Whether a row of the last checked image only supports the other ones.
+    pub fn supports(&self, id: u32, row: &[u8; 32]) -> bool {
+        let state = self.subscriptions.get(&id);
+        state.is_some_and(|state| state.support.contains(row))
+    }
+
     /// Returns the last checked rows, including projected editor inputs.
     pub fn confirmed_rows(&self, subscription: u32) -> impl Iterator<Item = &ConfirmedRow> {
         self.subscriptions

@@ -242,6 +242,7 @@ struct Viewer {
     held: Vec<[u8; 32]>,
     // The core numbers its deliveries across sessions.
     delivered: u64,
+    received: Vec<ServerMessage>,
 }
 
 fn success(bytes: &[u8]) -> &[u8] {
@@ -279,6 +280,7 @@ impl Viewer {
             positions: first.positions,
             held: vec![],
             delivered: 0,
+            received: vec![],
         };
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
@@ -300,6 +302,7 @@ impl Viewer {
     /// neither a nonce nor a new session. `mode` is the tag's high nibble.
     fn deliver(&mut self, message: &ServerMessage, mode: u8) {
         self.delivered += 1;
+        self.received.push(message.clone());
         let mut bytes = message.encode().unwrap();
         bytes[5] |= mode << 4;
         bytes[10..18].copy_from_slice(&self.delivered.to_le_bytes());
@@ -748,6 +751,12 @@ impl Harness {
         &self.viewers[index].view
     }
 
+    /// Every message that the page got, from all its connections.
+    #[allow(dead_code)]
+    pub fn received(&self, index: usize) -> &[ServerMessage] {
+        &self.viewers[index].received
+    }
+
     /// Waits until an element of the page shows `text`.
     #[allow(dead_code)]
     pub async fn shows(&mut self, index: usize, text: &str) {
@@ -832,7 +841,10 @@ impl Harness {
     pub async fn reload(&mut self, index: usize) {
         let viewer = &mut self.viewers[index];
         viewer.socket.close(None).await.unwrap();
+        let mut received = std::mem::take(&mut viewer.received);
         *viewer = Viewer::open(self.addr, self.hash, self.root, viewer.signer).await;
+        received.append(&mut viewer.received);
+        viewer.received = received;
     }
 
     /// Returns what the page would bring to a new session, or nothing if it

@@ -1549,12 +1549,20 @@ impl ExecSpaceCore {
             &views,
         )?);
         host.bind_slots(&mut policy, &demand, &applied, &rows)?;
-        let support = demand.support(
+        let mut support = demand.support(
             old.sequenced(),
             plan,
             host.reader(actor.principal, policy.instance),
             &rows,
         )?;
+        for entry in rows.iter_mut().chain(&mut support) {
+            // The keys that the browser has for its rows depend on every frame
+            // of its last connection.
+            if entry.row.occurrence.is_some() {
+                return Err("The order of the held rows is not known".into());
+            }
+            entry.row.version = 0;
+        }
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         // Positions carry no record of the old reads-for delegation. Only
@@ -1635,6 +1643,11 @@ impl ExecSpaceCore {
                 next_views,
             )
         })?);
+        for ConfirmedRow { row, .. } in &mut rows {
+            let held = peer.recipient.confirmed(sub, &row.id);
+            row.version = 0;
+            row.occurrence = held.and_then(|held| held.row.occurrence.clone());
+        }
         let mut remaining = baseline
             .rows
             .iter()
