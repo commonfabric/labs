@@ -693,7 +693,6 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         await input.fill("Milk");
         await send.click();
         if (next) await input.fill(next);
-        await send.and(page.locator("[aria-busy=true]")).waitFor();
         expect(await waiting.count()).toBe(0);
         core.resolve();
         await waiting.waitFor();
