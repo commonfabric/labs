@@ -41,7 +41,7 @@ jobs:
         working-directory: runtime/core
         run: |
           cargo test --locked --no-fail-fast -p commonfabric-core-exec --lib collaborative
-          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib -- exec_core::dispatch exec_core::cursor
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib -- exec_core::dispatch exec_core::cursor exec_core::world editor caret
           cargo test --locked --no-fail-fast -p commonfabric-core-server --test space_admin_wire -- --nocapture shared_text_edits
       - name: Test shared texts against full loads
         if: ${{ !cancelled() }}
@@ -49,7 +49,7 @@ jobs:
         env:
           CF_CHECK_LOADS: "1"
         run: |
-          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib -- exec_core::dispatch
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib -- exec_core::dispatch editor caret
           cargo test --locked --no-fail-fast -p commonfabric-core-server --test space_admin_wire -- --nocapture shared_text_edits
       - name: Count the work
         if: ${{ !cancelled() }}
@@ -57,7 +57,7 @@ jobs:
         run: >-
           cargo test --locked --no-fail-fast -p commonfabric-core-server
           --test space_admin_wire -- --nocapture --test-threads=2
-          count_page_work::count_edits
+          count_page_work::count_edits count_page_work::count_caret
 
   # How a press on Home and in FabriChat divides into the write, the load of
   # rows, the evaluation of views and the release to the reader.
