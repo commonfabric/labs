@@ -1273,7 +1273,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             LocalGet { local } => {
-                let locals = frame.locals.borrow();
+                let locals = frame.locals()?.borrow();
                 let source = locals[local.0 as usize]
                     .clone()
                     .ok_or_else(Failure::invalid_plan)?;
@@ -1281,7 +1281,7 @@ impl Machine<'_, '_, '_> {
             }
             LocalSet { local, value } => {
                 let slot = self.transfer(frame.slot(*value)?.clone())?;
-                frame.locals.borrow_mut()[local.0 as usize] = Some(slot);
+                frame.locals()?.borrow_mut()[local.0 as usize] = Some(slot);
                 return Ok(None);
             }
             Issue {
