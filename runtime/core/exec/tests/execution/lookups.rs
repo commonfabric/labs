@@ -737,6 +737,58 @@ fn a_comparison_with_a_list_has_the_labels_of_its_elements() {
     }
 }
 
+/// A value that is too deep fails with the label of what is nested in it. A
+/// private list that is gone again decides nothing, but its depth counts.
+#[test]
+fn a_private_list_decides_whether_a_value_is_too_deep() {
+    let nested = |inner: &str, levels: u32| {
+        let first = format!("const a0 = {inner};");
+        (1..=levels).fold(first, |all, i| format!("{all} const a{i} = [a{}];", i - 1))
+    };
+    // `key.list` is 32 levels deep, and a text in it is one level too deep.
+    let bodies = [
+        format!(
+            "{} const own = [a31]; own.push(a31); return own.length;",
+            nested("key.list", 31)
+        ),
+        format!(
+            "const none: string[] = []; const own = [none, key.list]; own.pop();
+            {} const all = [a30]; all.push(a30); return all.length;",
+            nested("own", 30)
+        ),
+    ];
+    for body in bodies {
+        let handler = format!("({{ key }}, s) => {{ {body} }}");
+        let mut lookup = Lookup::new("{ list: string[] }", &handler, 0);
+        let label = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        };
+        let secret = lookup.labels.intern(label).unwrap();
+        for (texts, fits) in [(vec![], true), (vec![text("t", 0)], false)] {
+            let list = texts.into_iter();
+            let list = list.map(|text| Datum::new(text, secret.clone())).collect();
+            let list = Datum::new(Value::Array(list), secret.clone());
+            let sent = Value::Record([(0, list)].into());
+            let run = lookup.run(sent.clone()).result;
+            let expected = lookup.expected(sent).result;
+            if fits {
+                let count = run.unwrap();
+                assert_eq!(*count.value, Value::Number(Number::new(2.)), "{body}");
+                assert_eq!(count.label, lookup.labels.public(), "{body}");
+                assert_eq!(oracle_value(&count), expected.unwrap(), "{body}");
+            } else {
+                let refused = run.unwrap_err();
+                assert_eq!(refused.fault, RunFault::ResourceLimit, "{body}");
+                assert_eq!(refused.label, secret, "{body}");
+                let expected = expected.unwrap_err();
+                assert_eq!(expected.fault, oracle::RunFault::ResourceLimit, "{body}");
+                assert_eq!(expected.label, secret, "{body}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_lookup_reads_its_value_first_and_fails_when_that_row_is_gone() {
     for test in BY_FIELD {
