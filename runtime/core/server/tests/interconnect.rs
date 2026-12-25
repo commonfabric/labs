@@ -30,12 +30,13 @@ use commonfabric_core_abi::{
     describe::{Describe, Described},
     resolve::{Resolve, Resolved, ResolvedMessage},
     session::{ClientKind, Closing, Control, CoreSupport, Open, Refused},
+    space::arguments,
 };
 use commonfabric_core_exec::{
     Datum, Value as ExecValue,
     client::Event as RowEvent,
     space_instance::{
-        self as core, PrincipalId, ReviewSurface, Role, SpaceVerb, Subject,
+        self as core, PrincipalId, ReviewSurface, Role, SpaceVerb, Subject, requests::RequestVerb,
         space_review_signing_bytes,
     },
 };
@@ -68,7 +69,9 @@ use commonfabric_core_server::{
 use commonfabric_core_store::{
     binding::{self, Store},
     events::{Admission, EventAdmission, EventTarget, reserved_bound},
+    labels::LabelStore,
     log::EventOutcome,
+    outbox::{Binding, Outbox, OutboxResponse},
     schema::{RelationKey, Value as StoreValue},
     sequencer::{BatchOptions, EventOverlay, OverlayView, Sequencer},
 };
@@ -2705,6 +2708,104 @@ async fn framing_refuses_oversized_and_truncated_frames() {
             .unwrap(),
         Some(b"abc".to_vec())
     );
+}
+
+/// Gives a closed space a request of principal 1 that a harness could carry
+/// out, and whose answer the pattern has applied. Returns its key.
+fn add_answered_request(file: &Path, instance: [u8; 32]) -> [u8; 32] {
+    let store = Store::open(file).unwrap();
+    let admission = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
+    let mut store = Outbox::open(admission).unwrap().into_store();
+    let class = LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| tx.intern_class(Default::default()))
+        .unwrap();
+    drop(store);
+    let binding = Binding {
+        grant: [3; 32],
+        idempotent: true,
+        response_label: Default::default(),
+        instance,
+        handler: 1,
+        owning_row: None,
+    };
+    let request = [4; 32];
+    let db = rusqlite::Connection::open(file).unwrap();
+    db.execute(
+        "INSERT INTO outbox(idempotency_key,batch,sink,payload,digest,label,principal,
+            expires_at_ms,state,enqueued_at_ms,repeatable,binding)
+         VALUES(?,1,zeroblob(32),x'007072697661746520776f726473',zeroblob(32),?,?,?,1,1,0,?)",
+        rusqlite::params![
+            request,
+            class,
+            id(1),
+            i64::MAX,
+            rmp_serde::to_vec_named(&binding).unwrap()
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let mut store = Store::open(file).unwrap();
+    assert!(store.write(|w| w.open_lease(request)).unwrap());
+    drop(store);
+    let db = rusqlite::Connection::open(file).unwrap();
+    db.execute("UPDATE outbox SET state=3", []).unwrap();
+    db.execute(
+        "INSERT INTO outbox_responses VALUES(?,900000,?,?)",
+        rusqlite::params![
+            request,
+            rmp_serde::to_vec_named(&OutboxResponse::Ok(b"private answer".to_vec())).unwrap(),
+            class
+        ],
+    )
+    .unwrap();
+    request
+}
+
+/// The person removes a request, and the host may not say so before its write
+/// permit is finished. The same event has its outcome later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_request_is_acknowledged_after_the_write_permit() {
+    let host = Host::start().await;
+    let sp = space(10);
+    host.gate.open(sp.as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut route, 10).await);
+    host.gate.seal(sp.as_str());
+    host.spaces.evict_space(sp.as_str()).await.unwrap();
+    let request = add_answered_request(&host.database(10), target.1);
+    host.gate.open(sp.as_str(), 2);
+
+    let named = [(1, StoreValue::Bytes(request.to_vec()))];
+    let remove = EventMessage {
+        handler: RequestVerb::Remove as u32,
+        arguments: arguments(&named.into()).unwrap(),
+        ..event(target, 7, SpaceVerb::Leave, None)
+    };
+    let refusal = GateRefusal::GateClosed { current: Some(2) };
+    *host.gate.fail_finish.lock().unwrap() = Some(refusal);
+    let mut refused = Route::open(&connection, 1, 10, 2).await;
+    refused
+        .send(ClientMessage::Event(remove.clone()).encode().unwrap())
+        .await;
+    assert_eq!(refused.next().await, Some(HostMsg::Refused(refusal)));
+
+    *host.gate.fail_finish.lock().unwrap() = None;
+    let mut route = Route::open(&connection, 1, 10, 2).await;
+    let frame = invoke(&mut route, &remove).await;
+    assert!(
+        matches!(&frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+    let db = rusqlite::Connection::open(host.database(10)).unwrap();
+    let left = db.query_row(
+        "SELECT (SELECT count(*) FROM outbox_leases WHERE phase<>4),length(payload),
+            instr(response,'private') FROM outbox JOIN outbox_responses USING(request_id)",
+        [],
+        |r| Ok([r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?]),
+    );
+    assert_eq!(left.unwrap(), [0, 0, 0]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
