@@ -245,7 +245,7 @@ import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternSt
 interface Line {text:string;rank:number}
 interface Shown {texts:Line[];[UI]:JSX.Element}
 type Lines = {lines:Line[]};
-type State = {lines:Default<Line[],[]>;cards:Default<{card:InstanceRef<Shown>}[],[]>};
+type State = {lines:Line[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
 const note = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text,rank:0});});
 const Card = pattern((s:PatternState<Lines>)=>({
     note:note(s), texts:TEXTS, all:s.lines.map(l=>({text:l.text})), [UI]:<b>card of {s.lines.length}</b>
