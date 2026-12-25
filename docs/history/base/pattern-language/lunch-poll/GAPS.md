@@ -1,6 +1,13 @@
+---
+status: historical
+created: 2026-12-20
+archived: 2026-12-25
+reason: "Record of an early port; the pattern in patterns/ and its tests replaced it."
+---
+
 # Lunch Poll fidelity on the runtime
 
-[Desktop](desktop.png) and [mobile](mobile.png) show the same host watching two
+[Desktop](https://github.com/commonfabric/labs/blob/e588b854da296abc45cdb14a04e92af3c2687687/base/pattern-language/lunch-poll/desktop.png) and [mobile](https://github.com/commonfabric/labs/blob/e588b854da296abc45cdb14a04e92af3c2687687/base/pattern-language/lunch-poll/mobile.png) show the same host watching two
 people split their votes on Noodles. Chrome captured the poll section at 850 px
 and 390 px viewport widths. The development identity picker sits outside it.
 
@@ -8,13 +15,13 @@ and 390 px viewport widths. The development identity picker sits outside it.
 
 | Feature            | Before Wave 26 (`ed50ec6a0b`)                                                           | After Wave 26                                                                                                                                                                                             |
 | ------------------ | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Entry              | `LunchBallot` kept the root first in view ID order.                                     | [LunchPoll](main.tsx) uses the explicit `[UI]` view. The manifest selects `1102071832` even though list 3 has the lower ID `529618958`.                                                                   |
+| Entry              | `LunchBallot` kept the root first in view ID order.                                     | [LunchPoll](https://github.com/commonfabric/labs/blob/e588b854da296abc45cdb14a04e92af3c2687687/base/pattern-language/lunch-poll/main.tsx) uses the explicit `[UI]` view. The manifest selects `1102071832` even though list 3 has the lower ID `529618958`.                                                                   |
 | Vote distribution  | Twenty text blocks rounded shares to steps of five percentage points.                   | Each option gets a stacked CSS bar with fractional widths and a 240 ms ease-out transition. Only the labels round. Empty options show a neutral track.                                                    |
 | Cards and controls | Chrome used Times and Arial. Selected and unselected buttons had separate JSX branches. | Avenir Next leads the system font stack. Cards use shadows, border shorthands, wrapping and 44 px vote targets with pointer cursors. A single button per color updates its label, pressed state and fill. |
 | Layout and artwork | Fixed rows and emoji accents.                                                           | CSS variables set the paper and ink colors. `calc()` sizes the content between gutters. A static SVG bowl marks the heading.                                                                              |
-| Composition        | The Rust browser build packaged one plan.                                               | Four source modules produce two native plans. Each roster row mounts a linked [IdentityCard](identity-card.tsx) with a viewer-specific highlight.                                                         |
-| Formatting         | Remainder arithmetic, array joins and manual zero padding.                              | [Presentation helpers](presentation.ts) use `Math.round`, `Math.floor`, `toString` and `padStart`. The styled entry compiles within the default D16 budget.                                               |
-| Chrome             | Two viewers exercised the ballot, hosting and history.                                  | [The smoke test](smoke.ts) also checks linked identities, computed styles, SVG, actual width transitions, painted proportions and mobile fit.                                                             |
+| Composition        | The Rust browser build packaged one plan.                                               | Four source modules produce two native plans. Each roster row mounts a linked [IdentityCard](https://github.com/commonfabric/labs/blob/e588b854da296abc45cdb14a04e92af3c2687687/base/pattern-language/lunch-poll/identity-card.tsx) with a viewer-specific highlight.                                                         |
+| Formatting         | Remainder arithmetic, array joins and manual zero padding.                              | [Presentation helpers](https://github.com/commonfabric/labs/blob/e588b854da296abc45cdb14a04e92af3c2687687/base/pattern-language/lunch-poll/presentation.ts) use `Math.round`, `Math.floor`, `toString` and `padStart`. The styled entry compiles within the default D16 budget.                                               |
+| Chrome             | Two viewers exercised the ballot, hosting and history.                                  | [The smoke test](https://github.com/commonfabric/labs/blob/e588b854da296abc45cdb14a04e92af3c2687687/base/pattern-language/lunch-poll/smoke.ts) also checks linked identities, computed styles, SVG, actual width transitions, painted proportions and mobile fit.                                                             |
 
 ## Native build and live checks
 
@@ -48,17 +55,17 @@ through 49,999 and all vote counts through 200.
 ## Remaining gaps
 
 - **Dynamic CSS has a narrower vocabulary than static CSS.** The native
-  [style check](../../../runtime/core/exec/src/cfc/sinks.rs) accepts percentage
+  [style check](https://github.com/commonfabric/labs/blob/e588b854da296abc45cdb14a04e92af3c2687687/runtime/core/exec/src/cfc/sinks.rs) accepts percentage
   widths but rejects a dynamic declaration containing `transition`, `cursor` or
   the `border` shorthand. The bar puts the dynamic percentage on a
   `display:contents` wrapper. Its flex item inherits that width and declares the
   transition in a static style. Chrome fires a real `transitionrun`.
 - **An SVG takes no inline style.** The
-  [browser geometry writer](../../../runtime/client/src/render/svg.ts) rejects
+  [browser geometry writer](https://github.com/commonfabric/labs/blob/e588b854da296abc45cdb14a04e92af3c2687687/runtime/client/src/render/svg.ts) rejects
   `style` on the SVG itself. The icon uses literal geometry and paint, with
   layout on its HTML wrapper.
 - **Identity and artwork depend on the host.** The
-  [linked home demo](../profile/README.md) lets each principal set a display
+  [linked home demo](https://github.com/commonfabric/labs/blob/e588b854da296abc45cdb14a04e92af3c2687687/base/pattern-language/profile/README.md) lets each principal set a display
   name. The standalone demo binds a profile per principal. Avatar resolution is
   absent. Vote chips group initials by color. Initials use a DID suffix or two
   string units. Restaurant art uses keyword emoji or an HTTP(S) thumbnail
