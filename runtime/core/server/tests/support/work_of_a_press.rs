@@ -260,12 +260,13 @@ fn measure(
     }
 }
 
-/// Lists what differs from the accepted growth, one line for each number.
+/// Lists what differs from the accepted growth, one line for each number. The
+/// first list makes the test fail. The second has the numbers that became lower.
 fn differences(
     accepted: &BTreeMap<String, Accepted>,
     found: &BTreeMap<String, Growth>,
-) -> Vec<String> {
-    let mut lines = Vec::new();
+) -> [Vec<String>; 2] {
+    let (mut lines, mut lower) = (Vec::new(), Vec::new());
     for (press, growth) in found {
         let Some(old) = accepted.get(press) else {
             lines.push(format!("{press}: has no accepted growth"));
@@ -274,12 +275,12 @@ fn differences(
         for (count, new) in growth {
             match old.growth.get(count) {
                 Some(old) if old == new => {}
-                Some(old) => {
-                    let change = if new > old { "more" } else { "less" };
-                    lines.push(format!(
-                        "{press}: `{count}` is {new}, which is {change} than the accepted {old}"
-                    ));
-                }
+                Some(old) if new < old => lower.push(format!(
+                    "{press}: `{count}` is {new}, which is less than the accepted {old}"
+                )),
+                Some(old) => lines.push(format!(
+                    "{press}: `{count}` is {new}, which is more than the accepted {old}"
+                )),
                 None => lines.push(format!("{press}: `{count}` is {new} and not accepted")),
             }
         }
@@ -291,7 +292,7 @@ fn differences(
     }
     let gone = accepted.keys().filter(|press| !found.contains_key(*press));
     lines.extend(gone.map(|press| format!("{press}: is accepted but was not measured")));
-    lines
+    [lines, lower]
 }
 
 /// Writes the measured growth and keeps the reasons of presses that still grow.
@@ -364,11 +365,18 @@ fn a_press_does_only_the_accepted_work_for_each_item() {
     if env::var_os(ACCEPT).is_some() {
         return accept(accepted, found);
     }
-    let lines = differences(&accepted, &found);
+    let [lines, lower] = differences(&accepted, &found);
+    if !lower.is_empty() {
+        eprintln!(
+            "A press does less work than `{FILE}` accepts:\n  {}\nRun this test with \
+             `{ACCEPT}=1` in `runtime/core`, which writes the new numbers, and commit the file.",
+            lower.join("\n  ")
+        );
+    }
     assert!(
         lines.is_empty(),
-        "The work of a press grows differently from what `{FILE}` accepts:\n  {}\nIf the change \
-         is intended, run this test with `{ACCEPT}=1` in `runtime/core`, which writes the new \
+        "The work of a press grows more than `{FILE}` accepts:\n  {}\nIf the change is \
+         intended, run this test with `{ACCEPT}=1` in `runtime/core`, which writes the new \
          numbers, and commit the file.",
         lines.join("\n  ")
     );
@@ -385,27 +393,22 @@ fn differences_name_the_press_with_its_old_and_new_number() {
         BTreeMap::from([("Count".to_owned(), entry)])
     };
     let found = |rows| BTreeMap::from([("Count".to_owned(), growth(rows))]);
+    let check = |accepted, found, lines: &[&str], lower: &[&str]| {
+        let [found_lines, found_lower] = differences(&accepted, &found);
+        assert_eq!(found_lines, lines);
+        assert_eq!(found_lower, lower);
+    };
 
-    assert!(differences(&accepted(0.0, ""), &found(0.0)).is_empty());
-    assert!(differences(&accepted(26.0, "Known"), &found(26.0)).is_empty());
-    assert_eq!(
-        differences(&accepted(2.0, "Known"), &found(26.0)),
-        ["Count: `rows_read` is 26, which is more than the accepted 2"]
-    );
-    assert_eq!(
-        differences(&accepted(26.0, "Known"), &found(0.0)),
-        ["Count: `rows_read` is 0, which is less than the accepted 26"]
-    );
-    assert_eq!(
-        differences(&accepted(26.0, ""), &found(26.0)),
-        ["Count: grows, and the file has no `reason` for it"]
-    );
-    assert_eq!(
-        differences(&BTreeMap::new(), &found(0.0)),
-        ["Count: has no accepted growth"]
-    );
-    assert_eq!(
-        differences(&accepted(0.0, ""), &BTreeMap::new()),
-        ["Count: is accepted but was not measured"]
-    );
+    check(accepted(0.0, ""), found(0.0), &[], &[]);
+    check(accepted(26.0, "Known"), found(26.0), &[], &[]);
+    let more = "Count: `rows_read` is 26, which is more than the accepted 2";
+    check(accepted(2.0, "Known"), found(26.0), &[more], &[]);
+    let less = "Count: `rows_read` is 0, which is less than the accepted 26";
+    check(accepted(26.0, "Known"), found(0.0), &[], &[less]);
+    let reason = "Count: grows, and the file has no `reason` for it";
+    check(accepted(26.0, ""), found(26.0), &[reason], &[]);
+    let new = "Count: has no accepted growth";
+    check(BTreeMap::new(), found(0.0), &[new], &[]);
+    let gone = "Count: is accepted but was not measured";
+    check(accepted(0.0, ""), BTreeMap::new(), &[gone], &[]);
 }

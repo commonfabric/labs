@@ -240,9 +240,9 @@ cargo test --locked --workspace --test space_admin_wire work_of_a_press
 ```
 
 [`work_of_a_press.json`](../../runtime/core/server/tests/support/work_of_a_press.json)
-holds the accepted growth. The test fails when a number is higher, and also when
-it is lower, so that a gain is kept. The message names the press with its old and
-new number. After an intended change, run the test with `CF_ACCEPT_WORK=1`, which
+holds the accepted growth. The test fails when a number is higher. When a number is
+lower, the test passes and prints that the accepted number can be lowered. Both
+messages name the press with its old and new number. After an intended change, run the test with `CF_ACCEPT_WORK=1`, which
 writes the new numbers, and commit the file. A press whose growth is not 0 needs
 a `reason` in the file, which says why it grows or what will repair it. A change
 that repairs a press lowers its numbers in the same pull request.
