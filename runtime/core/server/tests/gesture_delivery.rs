@@ -887,9 +887,10 @@ async fn everyone_sees_the_defaults_of_a_page_with_user_state() {
         assert_eq!(app.view(i).one("span").text, expected);
     }
     // Only the person who pressed the button has a row.
-    let owners = app
-        .stored_owners(&plan, &format!("{}/PerUser", plan.root))
+    let rows = app
+        .stored_rows(&plan, &format!("{}/PerUser", plan.root))
         .await;
+    let owners = rows.iter().map(|row| row.owner).collect::<Vec<_>>();
     assert_eq!(owners, [installed::id(4)]);
 }
 
@@ -1750,6 +1751,293 @@ export default pattern((s: PatternState<State>) => {
     );
     for viewer in 0..2 {
         assert_eq!(app.view(viewer).one("span").text, "7");
+    }
+    app.shutdown().await;
+}
+
+/// A photo and an open card name a stop that another window removes.
+#[tokio::test]
+async fn a_page_stays_open_when_another_window_removes_a_row_that_it_refers_to() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+interface Photo { caption: string; stop: Stop; also?: Stop }
+type State = {
+  stops: Default<Stop[], []>;
+  photos: Default<Photo[], []>;
+  kept?: PerUser<Stop>;
+  open?: PerSession<Stop>;
+};
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const photo = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop === undefined) return;
+  s.photos.push({ caption: "Boats", stop, also: stop });
+});
+const keep = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.kept = stop;
+});
+const show = handler<void, State>((_, s) => { s.open = s.stops.at(0); });
+const report = handler<void, State>((_, s) => {
+  const caption = s.open === undefined ? "Nothing is open" : s.open.name;
+  const photo = s.photos.at(0);
+  if (photo !== undefined) photo.caption = caption;
+});
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={photo(s)}>Photo</button>
+  <button onClick={keep(s)}>Keep</button>
+  <button onClick={show(s)}>Show</button>
+  <button onClick={remove(s)}>Remove</button>
+  <button onClick={report(s)}>Report</button>
+  <b>{s.stops.length}</b>
+  {s.photos.map((p) => <p><i>{p.caption}</i><em>{p.stop.name}</em><strong>{p.also?.name ?? "none"}</strong></p>)}
+  <small>{s.kept?.name ?? "none"}</small>
+  <span>{s.open?.name ?? "none"}</span>
+</main> }));"#;
+    let compiled = compile(source);
+    let texts = |app: &Harness, viewer: usize| {
+        let view = app.view(viewer);
+        assert!(!view.refused, "{viewer}");
+        ["b", "i", "em", "strong", "small"].map(|tag| view.one(tag).text.clone())
+    };
+    // Two windows of one person, and a second person.
+    let signers = [1, 1, 2];
+    let mut app = Harness::install(compiled.clone(), &signers).await;
+    for name in ["Add", "Photo", "Keep"] {
+        let done = app.fire(0, click(name)).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+    }
+    for viewer in 0..3 {
+        app.fire(viewer, click("Show")).await;
+        assert_eq!(app.view(viewer).one("span").text, "Harbor");
+    }
+    assert_eq!(texts(&app, 1), ["1", "Boats", "Harbor", "Harbor", "Harbor"]);
+    assert_eq!(texts(&app, 2), ["1", "Boats", "Harbor", "Harbor", "none"]);
+    let report = async |app: &mut Harness, caption: &str| {
+        let outcome = app.fire(1, click("Report")).await.outcome;
+        let committed = matches!(outcome, Some(Outcome::Committed { .. }));
+        assert!(committed, "{caption}: {outcome:?}");
+        for viewer in 0..3 {
+            assert_eq!(app.view(viewer).one("i").text, caption, "{viewer}");
+        }
+    };
+    report(&mut app, "Harbor").await;
+
+    let removed = app.fire(0, click("Remove")).await;
+    assert!(matches!(removed.outcome, Some(Outcome::Committed { .. })));
+    for viewer in 0..3 {
+        assert_eq!(texts(&app, viewer), ["0", "Harbor", "", "none", "none"]);
+        assert_eq!(app.view(viewer).one("span").text, "none");
+    }
+    // The field of the tab is absent for a handler as well.
+    let caption = "Nothing is open";
+    report(&mut app, caption).await;
+    // The page goes on working in each window.
+    for (viewer, stops) in [(0, "1"), (1, "2"), (2, "3")] {
+        app.fire(viewer, click("Add")).await;
+        assert_eq!(texts(&app, viewer), [stops, caption, "", "none", "none"]);
+        app.fire(viewer, click("Show")).await;
+        assert_eq!(app.view(viewer).one("span").text, "Harbor");
+    }
+    app.reload(1).await;
+    assert_eq!(texts(&app, 1), ["3", caption, "", "none", "none"]);
+    let app = app.restart(compiled.clone(), &signers).await;
+    for viewer in 0..3 {
+        assert_eq!(texts(&app, viewer), ["3", caption, "", "none", "none"]);
+    }
+    // The new caption left both references of the photo as they were.
+    let photos = format!("{}.photos", compiled.root);
+    let rows = app.stored_rows(&compiled, &photos).await;
+    let [photo] = rows.as_slice() else {
+        panic!("{rows:?}")
+    };
+    let references = photo.fields.values().filter_map(|value| match value {
+        commonfabric_core_store::schema::Value::Ref(id) => Some(id),
+        _ => None,
+    });
+    let references = references.collect::<Vec<_>>();
+    assert!(
+        matches!(references[..], [stop, also] if stop == also),
+        "{photo:?}"
+    );
+}
+
+/// Photos name a stop and an earlier photo. `READS` is what the page asks.
+const PHOTOS: &str = r#"import { type Default, handler, pattern, type PatternState, type PerSession, searchText, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+interface Photo { caption: string; stop: Stop; also?: Stop; after?: Photo }
+type State = {
+  stops: Default<Stop[], []>;
+  photos: Default<Photo[], []>;
+  open?: PerSession<Stop>;
+};
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const photo = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop === undefined) return;
+  s.photos.push({ caption: `Boats ${s.photos.length}`, stop, also: stop, after: s.photos.at(0) });
+});
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+const drop = handler<void, State>((_, s) => {
+  const first = s.photos.at(0);
+  if (first !== undefined) s.photos.remove(first);
+});
+export default pattern((s: PatternState<State>) => {
+  READS
+  return { [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={photo(s)}>Photo</button>
+    <button onClick={remove(s)}>Remove</button>
+    <button onClick={drop(s)}>Drop</button>
+    <span>{s.photos.map((p) => p.caption).join(", ")}</span>
+    <b>{reads.b}</b><i>{reads.i}</i><em>{reads.em}</em><strong>{reads.strong}</strong>
+  </main> };
+});"#;
+
+/// A removal writes no row that refers to the removed one. A page and a search
+/// index that only ask whether there is a reference follow it all the same.
+#[tokio::test]
+async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
+    let reads = r#"
+  const without = searchText(s.photos.filter((p) => p.also === undefined), "boats", { fields: (p) => [p.caption] });
+  const same = searchText(s.photos.filter((p) => p.also === s.open), "boats", { fields: (p) => [p.caption] });
+  const first = searchText(s.photos, "first", { fields: (p) => [p.after === undefined ? "first" : "later"] });
+  const reads = {
+    b: s.photos.filter((p) => p.also === undefined).length,
+    i: without.length, em: same.length, strong: first.length,
+  };"#;
+    let compiled = compile(&PHOTOS.replace("READS", reads));
+    let texts = |app: &Harness, viewer: usize| {
+        let view = app.view(viewer);
+        assert!(!view.refused, "{viewer}");
+        ["b", "i", "em", "strong", "span"].map(|tag| view.one(tag).text.clone())
+    };
+    let signers = [1, 2];
+    let mut app = Harness::install(compiled.clone(), &signers).await;
+    for name in ["Add", "Photo", "Photo", "Photo"] {
+        let done = app.fire(0, click(name)).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+    }
+    let all = "Boats 0, Boats 1, Boats 2";
+    for (button, shown) in [
+        (None, ["0", "0", "0", "1", all]),
+        (Some("Remove"), ["3", "3", "3", "1", all]),
+        (Some("Drop"), ["2", "2", "2", "2", "Boats 1, Boats 2"]),
+    ] {
+        if let Some(name) = button {
+            let done = app.fire(0, click(name)).await;
+            assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+        }
+        for viewer in 0..2 {
+            assert_eq!(texts(&app, viewer), shown, "{button:?}, {viewer}");
+        }
+    }
+    let app = app.restart(compiled, &signers).await;
+    for viewer in 0..2 {
+        assert_eq!(
+            texts(&app, viewer),
+            ["2", "2", "2", "2", "Boats 1, Boats 2"]
+        );
+    }
+    app.shutdown().await;
+}
+
+/// A required reference has no absent value, so a filter that reads through it
+/// fails like any other filter that fails (VIEW-79). Only its own list ends.
+#[tokio::test]
+async fn a_filter_that_reads_through_a_removed_row_ends_only_its_own_list() {
+    let reads = r#"const reads = {
+    b: s.photos.filter((p) => p.stop.name !== "Market").length, i: s.photos.length, em: "", strong: "",
+  };"#;
+    let compiled = compile(&PHOTOS.replace("READS", reads));
+    let mut app = Harness::install(compiled, &[1, 2]).await;
+    for (button, shown) in [
+        ("Add", ["0", "0", ""]),
+        ("Photo", ["1", "1", "Boats 0"]),
+        ("Remove", ["", "1", "Boats 0"]),
+        ("Add", ["", "1", "Boats 0"]),
+        ("Drop", ["0", "0", ""]),
+    ] {
+        let done = app.fire(0, click(button)).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+        for viewer in 0..2 {
+            let view = app.view(viewer);
+            assert!(!view.refused, "{button}, {viewer}");
+            let texts = ["b", "i", "span"].map(|tag| view.one(tag).text.clone());
+            assert_eq!(texts, shown, "{button}, {viewer}");
+        }
+    }
+    app.shutdown().await;
+}
+
+/// A tab keeps a record with a required reference. The field of the reference
+/// cannot be absent, so the page and a handler test for it.
+#[tokio::test]
+async fn a_handler_tests_whether_a_row_that_its_tab_refers_to_is_gone() {
+    let source = r#"import { type Default, handler, isUnavailable, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+type State = {
+  stops: Default<Stop[], []>;
+  report: Default<string, "">;
+  plan?: PerSession<{ stop: Stop; note: string }>;
+};
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const choose = handler<void, State>((_, s) => {
+  for (const stop of s.stops) s.plan = { stop, note: "Boats" };
+});
+const report = handler<void, State>((_, s) => {
+  if (s.plan === undefined) return;
+  s.report = s.plan.note + ": " + (isUnavailable(s.plan.stop.name) ? "gone" : s.plan.stop.name);
+});
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={choose(s)}>Choose</button>
+  <button onClick={report(s)}>Report</button>
+  <button onClick={remove(s)}>Remove</button>
+  <p>{s.plan ? isUnavailable(s.plan.stop.name) ? "gone" : s.plan.stop.name : "none"}</p>
+  <b>{s.report}</b>
+</main> }));"#;
+    // Two windows of one person, and a second person.
+    let mut app = Harness::install(compile(source), &[1, 1, 2]).await;
+    app.fire(0, click("Add")).await;
+    for viewer in 0..3 {
+        app.fire(viewer, click("Choose")).await;
+        assert_eq!(app.view(viewer).one("p").text, "Harbor");
+    }
+    for (button, name) in [("Report", "Harbor"), ("Remove", "gone")] {
+        let done = app.fire(0, click(button)).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+        for viewer in 0..3 {
+            assert_eq!(app.view(viewer).one("p").text, name);
+            assert_eq!(app.view(viewer).one("b").text, "Boats: Harbor");
+        }
+    }
+    for viewer in 0..3 {
+        let done = app.fire(viewer, click("Report")).await;
+        let outcome = done.outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Committed { .. })),
+            "{viewer}: {outcome:?}"
+        );
+        assert_eq!(app.view(viewer).one("b").text, "Boats: gone");
+        app.fire(viewer, click("Add")).await;
+        app.fire(viewer, click("Choose")).await;
+        app.fire(viewer, click("Report")).await;
+        assert_eq!(app.view(viewer).one("b").text, "Boats: Harbor");
+        app.fire(viewer, click("Remove")).await;
+        assert_eq!(app.view(viewer).one("p").text, "gone");
     }
     app.shutdown().await;
 }

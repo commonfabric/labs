@@ -901,9 +901,11 @@ fn misses_observe_exact_text_sources_and_tombstones() {
     let optional = plan(Form::Optional);
     w.rows.remove(&holder.0);
     w.rows.remove(&key(&identity, 3));
-    assert!(compare(&optional, &w, &mut labels, 99, 10000).0.is_ok());
+    let absent = compare(&optional, &w, &mut labels, 99, 10000).0.unwrap();
+    // This reader may not know of the row, and gets the same as without it.
     w.tombstones.insert(holder.0, hidden);
-    assert!(compare(&optional, &w, &mut labels, 99, 10000).0.is_err());
+    let removed = compare(&optional, &w, &mut labels, 99, 10000).0;
+    assert_eq!(removed.unwrap(), absent);
 }
 
 #[test]

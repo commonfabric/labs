@@ -4212,10 +4212,12 @@ fn checked_frames_require_this_recipients_prior_rows_and_event() {
             relation: RelationId(1),
             id: [3; 32],
         },
-        RowEdit::Put(Box::new(linked(2, 3))),
     ] {
         assert!(CheckedFrame::check(&delta(3, vec![edit]), &[], &state, &releases).is_err());
     }
+    // The row that a reference names can be gone (DATA-15).
+    let dangling = delta(3, vec![RowEdit::Put(Box::new(linked(2, 3)))]);
+    assert!(CheckedFrame::check(&dangling, &[], &state, &releases).is_ok());
     let remove = delta(
         3,
         vec![RowEdit::Remove {
@@ -8390,6 +8392,9 @@ fn json_conversions_match_the_reference_in_value_label_fault_and_fuel() {
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/failures.rs"]
 mod failures;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/removed_targets.rs"]
+mod removed_targets;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/row_events.rs"]
 mod row_events;

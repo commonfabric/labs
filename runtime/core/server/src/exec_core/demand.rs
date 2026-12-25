@@ -10,6 +10,9 @@ pub(super) struct Demand {
     pub parameters: Vec<u8>,
     pub relations: BTreeSet<RelationId>,
     pub targets: BTreeSet<RelationId>,
+    /// The relations whose rows an optional reference in a row of another one
+    /// can name. Removing such a row changes what the reference reads.
+    pub optional_targets: BTreeMap<RelationId, BTreeSet<RelationId>>,
     pub mounted: BTreeSet<ViewId>,
     // Only a selected arm in the renderer's checked walk needs these collections.
     pub deferred: BTreeMap<ViewId, BTreeSet<RelationId>>,
@@ -649,6 +652,12 @@ impl Demand {
         })
         .collect();
         slots.retain(|(id, _)| remote.contains(id));
+        let read = remote.iter().flat_map(|id| plan.views[id].inputs.clone());
+        let optional_targets = collections(plan, read)
+            .into_iter()
+            .map(|relation| (relation, client::optional_targets(plan, relation)))
+            .filter(|(_, targets)| !targets.is_empty())
+            .collect();
         Ok(Self {
             join_responses,
             missing_requests: vec![],
@@ -662,6 +671,7 @@ impl Demand {
             mounted,
             deferred: BTreeMap::new(),
             targets,
+            optional_targets,
             projected_editors,
             display_views,
             session_inputs: policy

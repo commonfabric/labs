@@ -28,14 +28,28 @@ impl From<Refusal> for ReasonClass {
 impl Evaluator<'_> {
     /// Requires a live row and readable existence for every nested row argument.
     pub fn may_name(&self, value: &Datum, labels: &mut LabelDictionary) -> bool {
+        self.finds(value, None, labels)
+    }
+
+    /// Whether each row that the value names is readable or one of the `gone`.
+    fn finds(
+        &self,
+        value: &Datum,
+        gone: Option<&crate::client::Gone>,
+        labels: &mut LabelDictionary,
+    ) -> bool {
         match &*value.value {
             Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) => {
-                self.in_scope(key)
-                    && self.world.rows.get(key).is_some_and(|row| {
-                        labels.can_access_id(self.session.clearance(), &row.existence) == Ok(true)
-                    })
+                gone.is_some_and(|gone| gone.contains_key(key))
+                    || self.in_scope(key)
+                        && self.world.rows.get(key).is_some_and(|row| {
+                            let reader = self.session.clearance();
+                            labels.can_access_id(reader, &row.existence) == Ok(true)
+                        })
             }
-            _ => value.children().all(|value| self.may_name(value, labels)),
+            _ => value
+                .children()
+                .all(|value| self.finds(value, gone, labels)),
         }
     }
 
@@ -65,9 +79,10 @@ impl Evaluator<'_> {
             .get(&handler)
             .ok_or_else(|| refuse(ReasonClass::NotFound))?;
         if args.first().is_some_and(|arg| !self.may_name(arg, labels))
-            || self
-                .session_inputs
-                .is_some_and(|inputs| inputs.values().any(|input| !self.may_name(input, labels)))
+            || self.session_inputs.is_some_and(|inputs| {
+                let mut inputs = inputs.values();
+                inputs.any(|input| !self.finds(input, self.gone, labels))
+            })
         {
             return Err(refuse(ReasonClass::NotFound));
         }

@@ -156,6 +156,8 @@ pub struct Evaluator<'a> {
     pub allocations: Option<&'a EventAllocations>,
     /// Authenticated CLIENT-53 inputs for this event only.
     pub session_inputs: Option<&'a PlanTable<(RowKey, FieldId), Datum>>,
+    /// The rows that `session_inputs` names and that this reader does not find.
+    pub gone: Option<&'a crate::client::Gone>,
     /// Only the originating browser applies the session part of a committed event.
     pub(crate) committed_session: bool,
     /// Optional measurements for trusted execution and replay.
@@ -237,6 +239,7 @@ impl<'a> Evaluator<'a> {
             #[cfg(not(target_arch = "wasm32"))]
             allocations: None,
             session_inputs: None,
+            gone: None,
             committed_session: false,
             writer_authority,
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]

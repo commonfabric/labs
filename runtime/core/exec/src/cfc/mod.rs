@@ -354,7 +354,7 @@ pub(crate) fn row_membership(
 }
 
 /// Reads of present and absent rows use the same authenticated bound.
-fn membership_bound(
+pub(crate) fn membership_bound(
     world: &World,
     relation: ir::RelationId,
     labels: &mut LabelDictionary,

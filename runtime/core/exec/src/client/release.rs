@@ -536,12 +536,13 @@ impl Release<'_> {
                 return Err(Refusal::Refused);
             }
         }
-        let mut world = materialize(
+        let mut world = materialize_with(
             policy,
             plan,
             rows.into_iter().cloned(),
             &mut dictionary,
             &classes,
+            MissingTarget::Unknown,
         )?;
         // Session rows are synthesized from plan literals. Only defaults read
         // by this projection can reach a sink. Every transmitted row, including
@@ -782,12 +783,13 @@ impl Recipient {
                 labels.intern(label.clone()).map_err(|_| Refusal::Refused)?,
             );
         }
-        let world = materialize(
+        let world = materialize_with(
             &sub.policy,
             plan,
             sub.rows.values().cloned(),
             &mut labels,
             &classes,
+            MissingTarget::Unknown,
         )?;
         let (_, display) = sub.policy.session(&self.session, 0, &labels)?;
         let release = Release {

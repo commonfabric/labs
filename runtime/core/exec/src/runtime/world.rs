@@ -542,9 +542,13 @@ pub struct World {
     pub policies: Versioned<PlanTable<PolicyId, TimedLabel>>,
     pub rows: SnapshotTable<Row>,
     pub tombstones: Versioned<RowTable<TimedLabel>>,
+    /// The image has only the rows that a host sent. A view then shows what it
+    /// reads from any other row as unavailable.
+    pub partial: bool,
     /// The rows that the host left out because the reader of this snapshot may
-    /// not see them. A listing omits such a row. A read of the row itself, or of
-    /// the whole collection, is refused.
+    /// not see them. A listing omits such a row. A read of the row through a
+    /// reference finds nothing, as if the row were gone. A lookup of the row,
+    /// and a read of the whole collection, is refused.
     pub omitted: Versioned<RowTable<()>>,
     /// Declared existence labels of the relations.
     pub existence: Versioned<PlanTable<RelationId, TimedLabel>>,

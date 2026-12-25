@@ -1414,7 +1414,7 @@ impl BrowserBindings {
         } else {
             None
         };
-        let Some(values) = commonfabric_core_abi::Core::session_inputs(
+        let Some(mut values) = commonfabric_core_abi::Core::session_inputs(
             &message.session_values,
             &supplied,
             &created,
@@ -1447,6 +1447,15 @@ impl BrowserBindings {
                 return decline(ReasonClass::Invalid);
             }
         }
+        let (loaded, activated) = (&projection.loaded, &projection.activated);
+        let gone = checked(client::settle_session_inputs(
+            world,
+            plan,
+            &mut values,
+            session.clearance(),
+            &|relation| loaded.contains(&relation) || activated.contains(&relation),
+            dictionary,
+        ))?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let allocations = Default::default();
@@ -1466,6 +1475,7 @@ impl BrowserBindings {
         }
         evaluator.allocations = Some(&allocations);
         evaluator.session_inputs = Some(&values);
+        evaluator.gone = Some(&gone);
         let mut fuel = request.fuel();
         let event = if let Some(rule) = rule {
             let mut counters = Default::default();

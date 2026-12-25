@@ -2568,6 +2568,7 @@ impl Execution<'_> {
             origins,
             policy,
             session,
+            complete,
             mut world,
             home_inputs,
             mut external_fields,
@@ -3006,6 +3007,7 @@ impl Execution<'_> {
             evaluator.seek = Some(&seek);
         }
         let mut values = BTreeMap::new();
+        let gone;
         let allocations = Default::default();
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
@@ -3050,7 +3052,16 @@ impl Execution<'_> {
                     return Err(ReasonClass::Invalid);
                 }
             }
+            gone = client::settle_session_inputs(
+                &world,
+                plan,
+                &mut values,
+                caller.clearance(),
+                &|relation| complete.contains(&relation),
+                &mut labels,
+            )?;
             evaluator.session_inputs = Some(&values);
+            evaluator.gone = Some(&gone);
             evaluator.allocations = Some(&allocations);
         }
         let mut fuel = 1_000_000;
@@ -3897,6 +3908,22 @@ impl Execution<'_> {
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
+        let written: std::collections::BTreeSet<_> = run
+            .changes
+            .iter()
+            .filter_map(|entry| match &entry.change {
+                Change::Set(key, field, _) => Some((key, *field)),
+                _ => None,
+            })
+            .collect();
+        let created: std::collections::BTreeSet<_> = run
+            .changes
+            .iter()
+            .filter_map(|entry| match &entry.change {
+                Change::Create(key, _) => Some(key),
+                _ => None,
+            })
+            .collect();
         let mut indexes = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -3979,8 +4006,7 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
-            stored.fields.clear();
-            stored.field_labels.clear();
+            stored.rewrite(def, created.contains(&k));
             stored.labels.existence = class(&row.existence)?;
             for (&field, v) in &row.fields {
                 let column = FieldUse {
@@ -3995,6 +4021,8 @@ impl Execution<'_> {
                     {
                         return Err(ReasonClass::Policy);
                     }
+                    stored.fields.remove(&field.0);
+                    stored.field_labels.remove(&field.0);
                     continue;
                 }
                 if def.scope == Scope::PerSpace
@@ -4060,6 +4088,12 @@ impl Execution<'_> {
                     stored.field_labels.insert(field.0, stored.labels.existence);
                     continue;
                 }
+                // The event may have read less than is stored: it reads a
+                // reference to a removed row as absent (DATA-15).
+                if !written.contains(&(&k, field)) && stored.has_stored(field.0) {
+                    continue;
+                }
+                stored.fields.remove(&field.0);
                 stored.field_labels.insert(
                     field.0,
                     class_for(&v.label, def.fields[&field].write_ceiling)?,
