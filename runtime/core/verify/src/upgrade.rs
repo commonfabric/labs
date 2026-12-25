@@ -1470,9 +1470,10 @@ fn same_query(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: Que
 }
 
 /// Compares what identifies the rows of two queries. A row that comes from a
-/// stored one has its identity, whichever step of the query reads it. A computed
-/// key is compared by its type. The numbers of steps and functions move when the
-/// pattern changes elsewhere.
+/// stored one has its identity, whichever step of the query reads it. If a union
+/// has the row again, that one gets a new identity when the step moves. A
+/// computed key is compared by its type. The numbers of steps and functions move
+/// when the pattern changes elsewhere.
 fn same_identity(old: &PlanSchema<'_>, a: &QueryDef, new: &PlanSchema<'_>, b: &QueryDef) -> bool {
     use ElementIdentity::*;
     let reads = |query: &QueryDef, node: &NodeId| {

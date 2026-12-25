@@ -646,9 +646,11 @@ that an operator computes. An upgrade keeps which of the two it is, and for
 a key also the operator and the type of the key. How the key is computed and
 the order of the rows are not part of the contract. The label of each column
 is. Where it names the stored fields that the column is read from, a list
-that reads other fields does not fit. An element of a computed list is a value, and a consumer that keeps
-one keeps a copy and no reference. If the key is computed in another way, each
-element is a new one, without the state of an earlier element (DATA-41).
+that reads other fields does not fit. An element of a computed list is a
+value, and a consumer that keeps one keeps a copy and no reference. If the key
+is computed in another way, each element is a new one, without the state of an
+earlier element (DATA-41). The same can happen to a row that a union has more
+than once, for each time after the first ([VIEW-87](07-queries-views-and-rules.md)).
 
 - **XSPACE-37.** A binding is checked against the contract when it is made
   and when either plan is upgraded. An export that does not satisfy what the

@@ -865,6 +865,10 @@ export const List = pattern((s:PatternState<{{items:Default<Item[],[]>; more:Def
     let distinct = "[...new Set(s.items.map(i=>i.title))]";
     let ordered = "[...new Set(s.items.map(i=>i.title))].toSorted((a,b)=>a<b?-1:1)";
     let both = "[...s.items,...s.more].map(i=>i.title)";
+    let some = "s.items.filter(i=>i.kind==='x').map(i=>i.title)";
+    // Its columns do not depend on the key.
+    let newest = "[...new Set(s.items.map(i=>i.kind))]
+        .map(k=>s.items.filter(i=>i.kind===k).toSorted((a,b)=>b.at-a.at)[0])";
     let mut wrong = vec![];
     for (old, new, expected) in [
         (titles, titles.to_owned(), true),
@@ -887,6 +891,13 @@ export const List = pattern((s:PatternState<{{items:Default<Item[],[]>; more:Def
         (titles, distinct.to_owned(), false),
         (distinct, titles.to_owned(), false),
         (distinct, distinct.replace("i.title", "i.at"), false),
+        // Only the identity of the rows differs in the rest.
+        (some, both.to_owned(), true),
+        (both, some.to_owned(), true),
+        (both, distinct.to_owned(), false),
+        (distinct, both.to_owned(), false),
+        (newest, newest.replace("i.kind", "i.title"), true),
+        (newest, newest.replace("i.kind", "i.at"), false),
     ] {
         for before in edits {
             if keeps(&source("", old), &source(before, &new)) != expected {
