@@ -11060,8 +11060,9 @@ async fn two_cards_of_a_space_are_read_together_for_the_first_time() {
                 let source = format!("{TITLED}// {editing} {round} {title}\n")
                     .replace("listed", &format!("{title} {round} {editing}"));
                 let card = pattern(&mut owner, middle, &source, n).await;
-                let card = instance(&mut owner, middle, &card, n + 1, &[("title", text(title))]);
-                cards.push(address(&server, card.await));
+                let inputs = [("title", text(title))];
+                let card = instance(&mut owner, middle, &card, n + 1, &inputs).await;
+                cards.push(address(&server, card));
                 n += 2;
             }
             let state = "first:InstanceRef<{title:string}>;second:InstanceRef<{title:string}>";
