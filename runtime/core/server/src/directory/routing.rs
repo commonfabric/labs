@@ -12709,36 +12709,36 @@ export const Notes = pattern((s: PatternState<State>) => ({
         Ok(())
     }
 
-    /// Another person's agent reads a view for long while somebody withdraws a
-    /// delegation, which can be any delegation in any space.
+    /// T-IDENT-6. A person withdraws the delegation of their agent while the
+    /// server evaluates a view for it. The answer to the withdrawal arrives
+    /// before the evaluation ends, and nothing of the view reaches the agent.
     #[tokio::test]
     async fn a_withdrawal_does_not_wait_for_a_read_and_ends_it() -> HostResult<()> {
-        use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        #[derive(Default)]
-        struct Records(AtomicBool);
-        impl crate::lifecycle::chain::Revocations for Records {
-            fn revoked(&self, _: &MlDsa65Did, _: DelegationId, _: &MlDsa65Did) -> Option<bool> {
-                Some(self.0.load(Ordering::Relaxed))
-            }
-            fn record(&self, _: &MlDsa65Did, _: &Target) -> HostResult<()> {
-                unreachable!()
+        for scrolls in [false, true] {
+            for withdraws in [false, true] {
+                withdraw_during_a_read(scrolls, withdraws)?;
             }
         }
-        let records = Arc::new(Records::default());
-        let mut config = crate::lifecycle::SessionConfig::default();
-        config.delegations.as_mut().unwrap().revocations = records.clone();
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), config)?;
-        let (_lease, owner, mut inbox) = connect(&host);
+        Ok(())
+    }
+
+    fn withdraw_during_a_read(scrolls: bool, withdraws: bool) -> HostResult<()> {
+        use commonfabric_core_identity::{Revocation, Target};
+
+        let case = format!("scrolls: {scrolls}, withdraws: {withdraws}");
         let root = tempfile::tempdir()?;
         let directory = super::super::Directory::open(
             root.path(),
             super::super::CreationPolicy {
-                default: Some(1),
+                default: Some(2),
                 ..Default::default()
             },
         )?;
+        let mut host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let policy = host.config.delegations.as_mut().unwrap();
+        directory.install_revocations(policy, &host.sessions)?;
+        let (_lease, owner, mut answers) = connect(&host);
+        let (home, home_instance) = create_seeded(&directory, &owner, 2)?;
         let (id, _) = create_space(&directory, &owner)?;
         let shared = &directory.shared;
         let mut turn = shared.available(id).unwrap();
@@ -12748,79 +12748,144 @@ export const Notes = pattern((s: PatternState<State>) => ({
         // The fixture wrote its rows outside the sequencer.
         turn.slot.live = None;
         turn.slot.wake(shared, id)?;
-        let event = crate::protocol::EventMessage {
+        let save = |n| crate::protocol::EventMessage {
             instance: instance.to_vec(),
             handler,
-            ..setter_message(1, "note")
+            ..setter_message(n, "note")
         };
-        assert!(send_event(shared, &mut turn, &owner, &mut inbox, event)?);
+        assert!(send_event(
+            shared,
+            &mut turn,
+            &owner,
+            &mut answers,
+            save(1)
+        )?);
         drop(turn);
 
-        for (scrolls, withdrawn) in [(false, false), (false, true), (true, false), (true, true)] {
-            records.0.store(false, Ordering::Relaxed);
-            let (_lease, agent, mut inbox) = connect_as(&host, AuthorityCase::DelegateWriter, 2);
-            let window = |count| ViewWindow {
-                cursor: vec![],
-                count,
+        let (_agent_lease, agent, mut inbox) = connect_as(&host, AuthorityCase::DelegateWriter, 2);
+        let window = |count| ViewWindow {
+            cursor: vec![],
+            count,
+        };
+        let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: id.to_vec(),
+            instance: instance.to_vec(),
+            view,
+            parameters: vec![],
+            window: window(2),
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        });
+        let scroll = ClientMessage::Window(crate::protocol::WindowMessage {
+            sub_id: 1,
+            request_id: 2,
+            window: window(4),
+        });
+        let serve = |message, left| -> HostResult<()> {
+            let admission = Admission {
+                left,
+                ..Default::default()
             };
-            let subscribe = ClientMessage::Subscribe(SubscribeMessage {
-                sub_id: 1,
-                request_id: 1,
-                space: id.to_vec(),
-                instance: instance.to_vec(),
-                view,
-                parameters: vec![],
-                window: window(2),
-                held_plan_hashes: vec![],
-                positions: None,
-                include_changes: false,
-                session_values: vec![],
-            });
-            let scroll = ClientMessage::Window(crate::protocol::WindowMessage {
-                sub_id: 1,
-                request_id: 2,
-                window: window(4),
-            });
-            let serve = |message, left| -> HostResult<()> {
-                shared.dispatch(
-                    Some(shared.available(id).unwrap()),
-                    Admission {
-                        left,
-                        ..Default::default()
-                    },
-                    &agent,
-                    Request::View(message, Default::default()),
-                    Default::default(),
-                    Default::default(),
-                )
-            };
-            // The read has to ask the store.
-            shared.available(id).unwrap().slot.live = None;
-            let message = if scrolls {
-                serve(subscribe, None)?;
-                let first = ServerMessage::decode(&inbox.try_recv()?.0)?;
-                assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
-                scroll
-            } else {
-                subscribe
-            };
-            let (read, reading) = std::sync::mpsc::channel();
-            let act = {
-                let (shared, records) = (shared.clone(), records.clone());
-                move || {
-                    let fence = shared.authority.try_write();
-                    assert!(fence.is_ok(), "a withdrawal waits for the read");
-                    records.0.store(withdrawn, Ordering::Relaxed);
-                    read.send(()).unwrap();
+            shared.dispatch(
+                Some(shared.available(id).unwrap()),
+                admission,
+                &agent,
+                Request::View(message, Default::default()),
+                Default::default(),
+                Default::default(),
+            )
+        };
+        let next = |inbox: &mut DeliveryQueue| -> HostResult<ServerMessage> {
+            Ok(ServerMessage::decode(&inbox.try_recv()?.0)?)
+        };
+        // The read has to ask the store.
+        shared.available(id).unwrap().slot.live = None;
+        let message = if scrolls {
+            serve(subscribe.clone(), None)?;
+            let first = next(&mut inbox)?;
+            assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+            scroll
+        } else {
+            subscribe.clone()
+        };
+
+        let key = SigningKey::from_seed(&[2; 32]);
+        let agent_key = SigningKey::from_seed(&[4; 32]);
+        let target = Target::Delegate(agent_key.did().clone());
+        let proof = Revocation::sign(&key, key.did().clone(), target)?.encode()?;
+        let proof = crate::protocol::call::Value::Bytes(proof);
+        let withdrawal = crate::protocol::EventMessage {
+            space: home.to_vec(),
+            instance: home_instance.to_vec(),
+            handler: SpaceVerbId::RevokeDelegation as u32,
+            arguments: commonfabric_core_abi::space::arguments(&[(1, proof)].into()).unwrap(),
+            session_values: vec![],
+            ..setter_message(2, "")
+        };
+        let (during, meanwhile) = std::sync::mpsc::channel();
+        let withdraw = {
+            let (shared, owner) = (shared.clone(), owner.clone());
+            let runtime = tokio::runtime::Handle::current();
+            move || {
+                let _runtime = runtime.enter();
+                let free = shared.authority.try_write().is_ok();
+                let mut outcomes = vec![];
+                if free && withdraws {
+                    shared
+                        .dispatch(
+                            Some(shared.available(home).unwrap()),
+                            Default::default(),
+                            &owner,
+                            Request::View(ClientMessage::Event(withdrawal), Default::default()),
+                            Default::default(),
+                            Default::default(),
+                        )
+                        .unwrap();
+                    while let Ok(packet) = answers.try_recv() {
+                        let (frame, ..) = FrameMessage::decode_batch(&packet.0).unwrap();
+                        outcomes.extend(frame.outcomes);
+                    }
                 }
+                during.send((free, outcomes, answers)).unwrap();
+            }
+        };
+        // Another thread withdraws, as in a server.
+        let act = move || std::thread::spawn(withdraw).join().unwrap();
+        serve(message, Some(Left::meanwhile(act)))?;
+        let (free, outcomes, mut answers) = meanwhile.try_recv().expect("a read of the store");
+        assert!(free, "a withdrawal waits for the read ({case})");
+        if withdraws {
+            let [outcome] = &outcomes[..] else {
+                panic!("expected one outcome: {outcomes:?}");
             };
-            serve(message, Some(Left::meanwhile(act)))?;
-            assert!(reading.try_recv().is_ok(), "the read asked nothing");
-            let reply = ServerMessage::decode(&inbox.try_recv()?.0)?;
-            let refused = matches!(reply, ServerMessage::Refusal(_));
-            assert_eq!(refused, withdrawn, "scrolls: {scrolls}");
-            assert!(inbox.try_recv().is_err());
-            assert_eq!(agent.subs.lock().unwrap().is_empty(), withdrawn);
+            assert!(matches!(outcome.kind, Outcome::Committed { .. }));
+        }
+
+        let reply = next(&mut inbox)?;
+        let refused = matches!(reply, ServerMessage::Refusal(_));
+        assert_eq!(refused, withdraws, "{case}: {reply:?}");
+        assert!(inbox.try_recv().is_err(), "{case}");
+        // A later save makes a difference only for a view that is still open.
+        let mut turn = shared.available(id).unwrap();
+        assert!(send_event(
+            shared,
+            &mut turn,
+            &owner,
+            &mut answers,
+            save(3)
+        )?);
+        drop(turn);
+        assert_eq!(inbox.try_recv().is_err(), withdraws, "{case}");
+        assert_eq!(agent.subs.lock().unwrap().is_empty(), withdraws, "{case}");
+        if withdraws {
+            serve(subscribe, None)?;
+            let reply = next(&mut inbox)?;
+            assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
+            assert!(inbox.try_recv().is_err(), "{case}");
         }
         Ok(())
     }
