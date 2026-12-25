@@ -57,7 +57,7 @@ fn page_with(field: &str, value: &str, own: &str, first: &str) -> String {
         .replace("VALUE", value)
         .replace("OWN}", &format!("{own}}}"))
         .replace("OWNER", &did(&id(1)))
-        .replace("MARK", "rank = line.rank + 1")
+        .replace("MARK", "rank = 1 + line.rank")
 }
 
 /// A card that a page made, and the page that a save changes under it.
@@ -393,7 +393,7 @@ async fn an_older_instance_does_not_tell_that_a_later_private_field_changed() {
     commit(&mut older.owner, older.target, 240, grant).await;
     let secret = r#"; secret:Confidential<Default<string,"hidden">,Owner>"#;
     let saved = page_with(secret, "", "", "s.lines");
-    let mark = "line.rank = line.rank + 1; });\nconst keep";
+    let mark = "line.rank = 1 + line.rank; });\nconst keep";
     assert!(saved.contains(mark));
     let hides = r#"line.secret = "changed"; });
 const keep"#;
