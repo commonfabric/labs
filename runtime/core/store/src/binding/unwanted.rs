@@ -2,7 +2,6 @@
 
 use std::{
     cell::RefCell,
-    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -17,24 +16,51 @@ use super::{Error, Result};
 /// take well under a millisecond, and the question costs far less than they do.
 const STEPS: std::ffi::c_int = 1_000;
 
-type Question = Rc<dyn Fn() -> bool>;
+type Question = Arc<dyn Fn() -> bool + Send + Sync>;
 
 thread_local! {
     static UNWANTED: RefCell<Option<Question>> = const { RefCell::new(None) };
 }
 
 /// Runs `read`, and ends the statements of every [`super::Reader`] that it uses
-/// on this thread with an error once `unwanted` answers true. A
-/// [`super::Store`] never asks, so a write runs to its end.
-pub fn read_unless<T>(unwanted: impl Fn() -> bool + 'static, read: impl FnOnce() -> T) -> T {
+/// on this thread with an error once `unwanted` answers true. That includes the
+/// reads of a [`super::Store`], but not what its writer connection does.
+pub fn read_unless<T>(
+    unwanted: impl Fn() -> bool + Send + Sync + 'static,
+    read: impl FnOnce() -> T,
+) -> T {
+    ask(Some(Arc::new(unwanted)), read)
+}
+
+/// Runs `work` whether or not somebody waits for the read that needs it. For
+/// work that stores what it finds, which would keep the gap of a read that
+/// ended early.
+pub fn work_to_end<T>(work: impl FnOnce() -> T) -> T {
+    ask(None, work)
+}
+
+/// What ends the reads of this thread, for another thread that reads for it.
+pub struct Asked(Option<Question>);
+
+pub fn asked() -> Asked {
+    Asked(UNWANTED.with_borrow(Clone::clone))
+}
+
+impl Asked {
+    pub fn during<T>(self, read: impl FnOnce() -> T) -> T {
+        ask(self.0, read)
+    }
+}
+
+fn ask<T>(question: Option<Question>, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<Question>);
     impl Drop for Restore {
         fn drop(&mut self) {
             UNWANTED.set(self.0.take());
         }
     }
-    let _restore = Restore(UNWANTED.replace(Some(Rc::new(unwanted))));
-    read()
+    let _restore = Restore(UNWANTED.replace(question));
+    run()
 }
 
 /// Runs `read`, and ends it in the same way once a commit has set `ended`. The
@@ -50,18 +76,20 @@ pub(super) fn read_until<T>(ended: &Arc<AtomicBool>, read: impl FnOnce() -> T) -
     Ok(value)
 }
 
-pub(super) fn unwanted() -> bool {
+/// Whether the read of this thread has to end. What it has found can then have
+/// gaps, and nothing may keep it.
+pub fn is_unwanted() -> bool {
     UNWANTED.with_borrow(|question| question.as_ref().is_some_and(|ask| ask()))
 }
 
 /// Makes the statements of a reader's connection ask while they run.
 pub(super) fn watch(db: &Connection) {
-    db.progress_handler(STEPS, Some(unwanted));
+    db.progress_handler(STEPS, Some(is_unwanted));
 }
 
 /// Asks between two statements, which can each be shorter than [`STEPS`].
 pub(super) fn check() -> Result<()> {
-    if unwanted() {
+    if is_unwanted() {
         let interrupted = ffi::Error::new(ffi::SQLITE_INTERRUPT);
         return Err(rusqlite::Error::SqliteFailure(interrupted, None).into());
     }

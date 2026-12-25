@@ -120,6 +120,10 @@ T-STORE-33
 # server/src/directory/remote/tests.rs.
 T-STORE-34
 
+# A long read beside saves (STORE-95). Run by the tests in
+# store/src/binding/mod.rs and by server/src/directory/remote/tests.rs.
+T-STORE-35
+
 # Tool providers: the sources that a run read (TOOL-6). Run by
 # harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,
 # harness/skills/src/lib.rs and harness/cf-harness/tests/fabric.rs.

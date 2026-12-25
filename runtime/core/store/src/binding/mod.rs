@@ -43,7 +43,7 @@ mod source_stage;
 pub(crate) mod steps;
 mod text;
 mod unwanted;
-pub use unwanted::read_unless;
+pub use unwanted::{asked, is_unwanted, read_unless, work_to_end};
 
 #[cfg(test)]
 mod event_crash_tests;
@@ -113,8 +113,8 @@ const HIGH_WATER_PAGES: u32 = 2 * COMMIT_PAGES as u32;
 const END_READS_PAGES: u32 = HIGH_WATER_PAGES + COMMIT_PAGES as u32 / 2;
 
 /// Recovery must accept the largest commit starting just below high water. A
-/// transaction that could pass this empties the WAL first, because the server
-/// before this one does not open a longer WAL either.
+/// transaction that could pass this empties the WAL first. Another version of
+/// the server can open the space next, and refuses a longer WAL too.
 pub const WAL_PAGE_BOUND: u64 = HIGH_WATER_PAGES as u64 + COMMIT_PAGES as u64;
 
 /// A bulk transaction asks for a passive checkpoint when it leaves this many
@@ -3931,6 +3931,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("drain")).unwrap();
         write_position(&mut store, 0).unwrap();
+        store.fill_wal_for_test(NO_ROOM).unwrap();
+        let before = store.wal_bytes().unwrap();
         let (started, ready) = mpsc::channel();
         thread::scope(|scope| {
             for _ in 0..2 {
@@ -3953,8 +3955,6 @@ mod tests {
             for _ in 0..2 {
                 ready.recv_timeout(Duration::from_secs(5)).unwrap();
             }
-            store.fill_wal_for_test(NO_ROOM).unwrap();
-            let before = store.wal_bytes().unwrap();
             write_position(&mut store, 9000).unwrap();
             assert!(store.wal_bytes().unwrap() < before);
         });
@@ -4133,6 +4133,7 @@ mod tests {
         outer.let_commits_end(true);
         let gate = outer.gate.clone();
         let outer = RefCell::new(outer);
+        store.fill_wal_for_test(NO_ROOM).unwrap();
         let (started, ready) = mpsc::channel();
         thread::scope(|scope| {
             let read = scope.spawn(move || {
@@ -4144,7 +4145,6 @@ mod tests {
                 })
             });
             ready.recv().unwrap();
-            store.fill_wal_for_test(NO_ROOM).unwrap();
             write_position(&mut store, 1).unwrap();
             assert!(matches!(read.join().unwrap(), Err(Error::ReadEnded)));
         });

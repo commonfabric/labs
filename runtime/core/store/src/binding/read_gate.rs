@@ -84,7 +84,7 @@ impl ReadGate {
                 {
                     signal();
                 }
-                state.paused && !state.closed && !unwanted::unwanted()
+                state.paused && !state.closed && !unwanted::is_unwanted()
             })
             .expect("read gate");
         if state.closed {
