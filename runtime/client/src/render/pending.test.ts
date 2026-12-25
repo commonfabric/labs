@@ -33,7 +33,7 @@ function setup(wrap: (node: TemplateNode) => TemplateNode = (node) => node) {
     new Map([[0, "entry"]]),
   );
   const change = (
-    value: string,
+    value: string | undefined,
   ) => ({ kind: "SetHole", instance: 1, hole: 0, value } as const);
   expect(renderer.apply([mount(1, 1), change("first")])).toEqual([]);
   const [control] = root.descendants("button");
@@ -48,7 +48,7 @@ function setup(wrap: (node: TemplateNode) => TemplateNode = (node) => node) {
     renderer,
     target,
     capture,
-    edit: (value: string) => renderer.apply([change(value)]),
+    edit: (value: string | undefined) => renderer.apply([change(value)]),
     pending: renderer.pendingDisplays,
   };
 }
@@ -178,6 +178,16 @@ describe("pending", () => {
     pending.start(event, "post");
     expect(pending.shows("post")).toBe(true);
     expect(target.textContent).toBe("later");
+  });
+
+  it("shows nothing for a gesture that had no text at its turn", () => {
+    const { target, pending, capture, edit } = setup();
+    const event = capture();
+    edit(undefined);
+    pending.renew(event);
+    edit("first");
+    pending.start(event, "post");
+    expect(target.textContent).toBe("");
   });
 
   it("waits for all conflicting receipts before accepting another preview", () => {

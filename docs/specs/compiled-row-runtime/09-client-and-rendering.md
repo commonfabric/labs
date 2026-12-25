@@ -715,12 +715,12 @@ The control gets no mark if the core's reply to the gesture contained a change
 of the page, if its template sets `aria-busy`, or if the component already shows
 the change, as a text field and a set of tabs do. The mark ends with a reply of
 the core that changes the page, the outcome of the event, the end of a gesture
-that made no event, a refusal by the page or the core, or the end of the view.
-The control shows no mark while the page shows the gesture's pending display
-value. A busy reply and a lost connection keep the mark of an event, because it
-is still open. A reviewed control gets it only from its own event, after a
-separate confirmation if it needs one. The mark says that a gesture has no
-answer yet and nothing about its result, so CLIENT-51 holds.
+that made no event, a refusal by the page or the core, or the end of the view. A
+gesture gives no mark while the page shows its pending display value. A busy
+reply and a lost connection keep the mark of an event, because it is still open.
+A reviewed control gets it only from its own event, after a separate
+confirmation if it needs one. The mark says that a gesture has no answer yet and
+nothing about its result, so CLIENT-51 holds.
 
 ### Pending display values
 
@@ -737,12 +737,13 @@ moment, after the effects of the person's earlier gestures that the core has
 applied. A gesture that was confirmed separately keeps the values of the moment
 of the gesture, and gets no preview if they have changed since. A gesture whose
 preview has not started has the ordinary sign, also while it waits for the
-core's first frame (CLIENT-59). The sign appears again if the preview is removed
-before the outcome of the event. If the worker returns no event, the host
-removes the preview. A second gesture conflicts with a pending preview only once
-it has an event ID. A busy reply keeps the submission pending. Settlement,
-unmount, or session interruption removes the preview. Ordinary handler
-prediction and dependency tracking still follow CLIENT-42 through CLIENT-51.
+core's first frame (CLIENT-59). The sign appears if the preview is removed
+before the outcome of the event, unless the core's reply has ended it. If the
+worker returns no event, the host removes the preview. A second gesture
+conflicts with a pending preview only once it has an event ID. A busy reply
+keeps the submission pending. Settlement, unmount, or session interruption
+removes the preview. Ordinary handler prediction and dependency tracking still
+follow CLIENT-42 through CLIENT-51.
 
 ### A shared editor
 

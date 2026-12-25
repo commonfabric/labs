@@ -256,7 +256,7 @@ describe("signs", () => {
     const output = element("span", [], [
       ["data-pending-output", { kind: "Constant", value: 0 }],
     ]);
-    const change = (hole: number, value: string) =>
+    const change = (hole: number, value?: string) =>
       renderer.apply([setHole(1, hole, value)]);
     const { gestures, renderer, root, wait } = page(
       element("div", [button(0), button(1), output]),
@@ -291,6 +291,14 @@ describe("signs", () => {
     renderer.pendingSigns.finish("2");
     displays.clear();
     expect(shown()).toEqual(["", null, null]);
+
+    // An update can also take the text away.
+    first.dispatch(new Event("click"));
+    displays.start(gestures[2], "3");
+    wait();
+    expect(shown()).toEqual(["Yes", null, null]);
+    change(0);
+    expect(shown()).toEqual(["", "true", null]);
   });
 
   it("stops waiting when the page closes", () => {

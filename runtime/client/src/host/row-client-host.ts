@@ -2738,6 +2738,7 @@ export class RowClientHost {
 
   #clearInactiveDisplays(): void {
     const waits = (id: string) => this.#pending.hasTransmission(id);
+    // First, so that no sign appears for an event that has its outcome.
     this.#renderer.pendingSigns.clear(waits);
     this.#renderer.pendingDisplays.clear((id) => !waits(id));
   }
