@@ -470,6 +470,8 @@ impl LabelDictionary {
         value: &TimedLabel,
         observation: &TimedLabel,
     ) -> Result<TimedLabel, KernelFault> {
+        self.note(value);
+        self.note(observation);
         let place = self
             .first_pair(value, observation)
             .and_then(|(a, b)| PairTable::ordered_place(a, b));
@@ -535,8 +537,6 @@ impl LabelDictionary {
         observation: &TimedLabel,
         observed: bool,
     ) -> Result<TimedLabel, KernelFault> {
-        self.note(value);
-        self.note(observation);
         let original = self.resolve(value)?;
         if original.integrity().is_empty() {
             return self.join_ids(value, observation);
@@ -583,9 +583,15 @@ impl LabelDictionary {
     /// Whether `join_ids` has computed that `left` joined with `right` is `left`
     /// again. Without a remembered result the answer is `false`. No property of
     /// the two labels can stand in for the result: a join with the same label,
-    /// or with the public one, drops the claims about a single value.
+    /// or with the public one, drops the claims about a single value. While
+    /// [`Self::traced`] records, the answer is `false` too, so that the join records
+    /// both labels.
     #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn absorbs(&self, left: &TimedLabel, right: &TimedLabel) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.trace.is_some() {
+            return false;
+        }
         self.first_pair(left, right).is_some_and(|(a, b)| {
             PairTable::place(a, b).and_then(|place| self.first_joins.get(place)) == Some(a)
         })
@@ -598,6 +604,8 @@ impl LabelDictionary {
         left: &TimedLabel,
         right: &TimedLabel,
     ) -> Result<TimedLabel, KernelFault> {
+        self.note(left);
+        self.note(right);
         let place = self
             .first_pair(left, right)
             .and_then(|(a, b)| PairTable::place(a, b));
@@ -615,8 +623,6 @@ impl LabelDictionary {
         right: &TimedLabel,
         place: Option<usize>,
     ) -> Result<TimedLabel, KernelFault> {
-        self.note(left);
-        self.note(right);
         if left.resolved.is_some() || right.resolved.is_some() {
             return self.intern(self.resolve(left)?.join(self.resolve(right)?));
         }
