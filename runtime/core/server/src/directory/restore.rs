@@ -2171,6 +2171,8 @@ mod tests {
                 fs::write(&journal, b"{")?;
                 assert_eq!(revoked(link), None);
                 assert_eq!(revoked([6; 16]), None);
+                assert!(policy.revocations.has_home(home.did()));
+                assert!(!policy.revocations.has_home(delegate.did()));
                 fs::write(&journal, saved)?;
                 assert_eq!(revoked([6; 16]), Some(false));
                 assert!(AUXILIARY_IO.get() > before);

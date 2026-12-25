@@ -52,6 +52,15 @@ fn delegation(host: &Deployment) -> Delegation {
 
 /// Opens a session of key 3, which represents key 2.
 fn open(host: &Deployment) -> Option<(Lease, Nonce)> {
+    let (lease, welcome) = answer(host).ok()?;
+    let Control::Welcome { renewal_nonce, .. } = welcome else {
+        panic!("expected a welcome")
+    };
+    Some((lease, renewal_nonce))
+}
+
+/// As [`open`], with the server's whole answer.
+fn answer(host: &Deployment) -> Result<(Lease, Control), Box<Control>> {
     let link = delegation(host);
     let challenge = open_bytes(&NONCE, host.key.did().as_str(), AUTHORITY);
     let message = Open {
@@ -66,13 +75,7 @@ fn open(host: &Deployment) -> Option<(Lease, Nonce)> {
         scope: None,
         client: None,
     };
-    let (lease, welcome) = host
-        .open(&NONCE, AUTHORITY, message, None, &mut Default::default())
-        .ok()?;
-    let Control::Welcome { renewal_nonce, .. } = welcome else {
-        panic!("expected a welcome")
-    };
-    Some((lease, renewal_nonce))
+    host.open(&NONCE, AUTHORITY, message, None, &mut Default::default())
 }
 
 /// Admits the same session through a router.
@@ -289,6 +292,50 @@ async fn a_session_keeps_the_first_reason_it_ended_for() {
     assert_eq!(lease.live(), Err(Closing::Authority));
     host.sessions.set_features(features);
     assert_eq!(lease.live(), Err(Closing::Authority));
+}
+
+/// Cannot tell what a Home holds, which is on this server or on none.
+struct Closed {
+    home: bool,
+}
+
+impl chain::Revocations for Closed {
+    fn revoked(&self, _: &MlDsa65Did, _: DelegationId, _: &MlDsa65Did) -> Option<bool> {
+        None
+    }
+
+    fn has_home(&self, _: &MlDsa65Did) -> bool {
+        self.home
+    }
+
+    fn record(&self, _: &MlDsa65Did, _: &Target) -> HostResult<()> {
+        unreachable!()
+    }
+}
+
+/// The client offers to make a Home when the person has none. It waits when
+/// the Home is only closed.
+#[test]
+fn a_closed_home_refuses_a_session_in_another_way_than_a_missing_one() {
+    for (home, expected) in [
+        (true, Refused::Unavailable),
+        (false, Refused::Authentication),
+    ] {
+        let host = deployment(Arc::new(Closed { home }));
+        let Err(refusal) = answer(&host) else {
+            panic!("expected a refusal")
+        };
+        let Control::Refused {
+            reason,
+            retry_after_ms,
+            ..
+        } = *refusal
+        else {
+            panic!("expected a refusal")
+        };
+        assert_eq!(reason, expected);
+        assert_eq!(retry_after_ms.is_some(), home);
+    }
 }
 
 /// Asks a server over the caller's own runtime, as a database client does.
