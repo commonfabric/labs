@@ -4440,14 +4440,18 @@ impl Shared {
                                     DeliveryKind::Session => true,
                                     // A configured root gets its member inputs and
                                     // editor state from the installed descriptor.
+                                    // Roots whose stored relations carry InstanceRefs
+                                    // whose exports or views they read must stay on
+                                    // the live directory path so `compose_handles`
+                                    // projects their external providers.
                                     DeliveryKind::Directory => {
-                                        install::configured(live.core.store(), lineage).is_ok_and(
-                                            |owner| {
-                                                owner.is_some_and(|row| {
-                                                    row.id.as_bytes().as_slice() == m.instance
+                                        !super::application::has_stored_instance_reads(&installed)
+                                            && install::configured(live.core.store(), lineage)
+                                                .is_ok_and(|owner| {
+                                                    owner.is_some_and(|row| {
+                                                        row.id.as_bytes().as_slice() == m.instance
+                                                    })
                                                 })
-                                            },
-                                        )
                                     }
                                     DeliveryKind::Indexed
                                     | DeliveryKind::Rows
