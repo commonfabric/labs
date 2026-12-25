@@ -23,6 +23,9 @@ struct State {
     /// session has left.
     #[cfg(test)]
     running: Option<std::sync::mpsc::Sender<()>>,
+    /// Runs when a test's read asks for the first time.
+    #[cfg(test)]
+    meanwhile: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Left {
@@ -31,6 +34,13 @@ impl Left {
     }
 
     pub(crate) fn is_set(&self) -> bool {
+        #[cfg(test)]
+        {
+            let act = self.0.meanwhile.lock().unwrap().take();
+            if let Some(act) = act {
+                act();
+            }
+        }
         #[cfg(test)]
         if let Some(patience) = &self.0.patience
             && patience
@@ -62,6 +72,15 @@ impl Left {
     pub(crate) fn after(questions: usize) -> Self {
         Self(Arc::new(State {
             patience: Some(questions.into()),
+            ..Default::default()
+        }))
+    }
+
+    /// Runs `act` when the read asks for the first time. The session stays.
+    #[cfg(test)]
+    pub(crate) fn meanwhile(act: impl FnOnce() + Send + 'static) -> Self {
+        Self(Arc::new(State {
+            meanwhile: std::sync::Mutex::new(Some(Box::new(act))),
             ..Default::default()
         }))
     }

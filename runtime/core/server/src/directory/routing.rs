@@ -1729,6 +1729,9 @@ impl Drop for StageGuard {
     }
 }
 
+/// Keeps a delegation from being withdrawn while a session uses it.
+type Fence<'a> = std::sync::RwLockReadGuard<'a, ()>;
+
 fn undo_subscribe(live: &mut Live, peer: &Peer, id: SpaceId, sub_id: u32) {
     peer.subs
         .lock()
@@ -2650,7 +2653,7 @@ impl Shared {
         let revoke = matches!(&request,Request::View(ClientMessage::Event(m),_) if m.handler==SpaceVerbId::RevokeDelegation as u32 && slot.live.as_ref().is_some_and(|l|m.instance==l.instance));
         // Order cross-space uses with the commit and publication of a revocation.
         let _exclusive = revoke.then(|| self.authority.write().expect("revocation turn"));
-        let _use = (!revoke
+        let mut fence = (!revoke
             && (!peer.verified.chain().is_empty() || peer.verified.has_read_grant()))
         .then(|| self.authority.read().expect("authority turn"));
         let instance = match &request {
@@ -2734,6 +2737,7 @@ impl Shared {
             compiled,
             admission,
             &mut write,
+            &mut fence,
         );
         if let Some(live) = slot.live.as_mut() {
             live.application.writer = Weak::new();
@@ -4363,13 +4367,31 @@ impl Shared {
         write: &mut bool,
     ) -> HostResult<()> {
         self.serve_with_permit(
-            slot, &mut None, peer, request, extensions, compiled, admission, write,
+            slot, &mut None, peer, request, extensions, compiled, admission, write, &mut None,
         )
     }
 
+    /// Evaluates a view without the fence that the withdrawal of a delegation
+    /// waits for, because that can take long and a withdrawal in any space would
+    /// wait. Then holds the fence again, so that nothing is sent after one.
+    /// Returns `None` if the session has lost its authority meanwhile.
+    fn unfenced<'a, T>(
+        &'a self,
+        peer: &Peer,
+        fence: &mut Option<Fence<'a>>,
+        read: impl FnOnce() -> T,
+    ) -> Option<T> {
+        if fence.take().is_none() {
+            return Some(read());
+        }
+        let value = read();
+        *fence = Some(self.authority.read().expect("authority turn"));
+        peer.registry.principal(&peer.token).map(|_| value)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn serve_with_permit(
-        &self,
+    fn serve_with_permit<'a>(
+        &'a self,
         slot: &mut SpaceSlot,
         permit: &mut Option<WritePermit>,
         peer: &Arc<Peer>,
@@ -4378,6 +4400,7 @@ impl Shared {
         compiled: super::source::Compilations,
         admission: Admission,
         write: &mut bool,
+        fence: &mut Option<Fence<'a>>,
     ) -> HostResult<()> {
         let presented = admission.presented;
         let Some(live) = slot.live.as_mut() else {
@@ -4948,12 +4971,20 @@ impl Shared {
                 };
                 let mut dictionaries = frame().dictionaries;
                 let left = admission.left.as_ref();
-                let evaluated = Left::during(left.filter(|_| available), || {
+                let evaluate = || {
                     let mut demand = available
                         .then(|| Demand::new(live, peer, m, options, branch, presented))??;
                     let rows = demand.release(live, peer, m.sub_id, &mut dictionaries, false);
                     Some((demand, rows))
+                };
+                let evaluated = self.unfenced(peer, fence, || {
+                    Left::during(left.filter(|_| available), evaluate)
                 });
+                let Some(evaluated) = evaluated else {
+                    live.application.forget_reads();
+                    peer.refuse(&request);
+                    return Ok(());
+                };
                 if left.is_some_and(Left::is_set) {
                     // A statement that ended early can leave a gap in what the
                     // read has gathered, so that all of it is dropped.
@@ -5120,17 +5151,18 @@ impl Shared {
                 let branch = subscriber.demands.get(&m.sub_id).and_then(|d| d.branch);
                 let mut deferred = false;
                 let left = admission.left.as_ref();
-                let mut ended = false;
+                let (mut ended, mut withdrawn) = (false, false);
                 let delta = subscriber.demands.get_mut(&m.sub_id).and_then(|d| {
                     let old = std::mem::replace(&mut d.window, m.window.clone());
                     let was_deferred = d.application.as_ref().is_some_and(|read| read.deferred);
-                    let bytes = Left::during(left, || {
-                        d.release(live, peer, m.sub_id, &mut batch.dictionaries, true)
-                    });
-                    ended = left.is_some_and(Left::is_set);
+                    let release = || d.release(live, peer, m.sub_id, &mut batch.dictionaries, true);
+                    let bytes = self.unfenced(peer, fence, || Left::during(left, release));
+                    withdrawn = bytes.is_none();
+                    ended = withdrawn || left.is_some_and(Left::is_set);
                     if ended {
                         return None;
                     }
+                    let bytes = bytes?;
                     if bytes.is_none() {
                         // The view keeps its earlier window and state.
                         d.window = old;
@@ -5148,6 +5180,9 @@ impl Shared {
                     // session is about to end the subscription.
                     live.subscribers.insert(peer.id, subscriber);
                     undo_subscribe(live, peer, id, m.sub_id);
+                    if withdrawn {
+                        peer.refuse(&request);
+                    }
                     live.application.forget_reads();
                     return Ok(());
                 }
@@ -12671,6 +12706,122 @@ export const Notes = pattern((s: PatternState<State>) => ({
         };
         // Four rows of each event pass the filter.
         assert!(first.rows.len() > 8 * 32);
+        Ok(())
+    }
+
+    /// Another person's agent reads a view for long while somebody withdraws a
+    /// delegation, which can be any delegation in any space.
+    #[tokio::test]
+    async fn a_withdrawal_does_not_wait_for_a_read_and_ends_it() -> HostResult<()> {
+        use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct Records(AtomicBool);
+        impl crate::lifecycle::chain::Revocations for Records {
+            fn revoked(&self, _: &MlDsa65Did, _: DelegationId, _: &MlDsa65Did) -> Option<bool> {
+                Some(self.0.load(Ordering::Relaxed))
+            }
+            fn record(&self, _: &MlDsa65Did, _: &Target) -> HostResult<()> {
+                unreachable!()
+            }
+        }
+        let records = Arc::new(Records::default());
+        let mut config = crate::lifecycle::SessionConfig::default();
+        config.delegations.as_mut().unwrap().revocations = records.clone();
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), config)?;
+        let (_lease, owner, mut inbox) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &owner)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, handler, view, _) = install_setter(live, &owner, NEWEST_NOTES)?;
+        // The fixture wrote its rows outside the sequencer.
+        turn.slot.live = None;
+        turn.slot.wake(shared, id)?;
+        let event = crate::protocol::EventMessage {
+            instance: instance.to_vec(),
+            handler,
+            ..setter_message(1, "note")
+        };
+        assert!(send_event(shared, &mut turn, &owner, &mut inbox, event)?);
+        drop(turn);
+
+        for (scrolls, withdrawn) in [(false, false), (false, true), (true, false), (true, true)] {
+            records.0.store(false, Ordering::Relaxed);
+            let (_lease, agent, mut inbox) = connect_as(&host, AuthorityCase::DelegateWriter, 2);
+            let window = |count| ViewWindow {
+                cursor: vec![],
+                count,
+            };
+            let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: id.to_vec(),
+                instance: instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: window(2),
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            });
+            let scroll = ClientMessage::Window(crate::protocol::WindowMessage {
+                sub_id: 1,
+                request_id: 2,
+                window: window(4),
+            });
+            let serve = |message, left| -> HostResult<()> {
+                shared.dispatch(
+                    Some(shared.available(id).unwrap()),
+                    Admission {
+                        left,
+                        ..Default::default()
+                    },
+                    &agent,
+                    Request::View(message, Default::default()),
+                    Default::default(),
+                    Default::default(),
+                )
+            };
+            // The read has to ask the store.
+            shared.available(id).unwrap().slot.live = None;
+            let message = if scrolls {
+                serve(subscribe, None)?;
+                let first = ServerMessage::decode(&inbox.try_recv()?.0)?;
+                assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+                scroll
+            } else {
+                subscribe
+            };
+            let (read, reading) = std::sync::mpsc::channel();
+            let act = {
+                let (shared, records) = (shared.clone(), records.clone());
+                move || {
+                    let fence = shared.authority.try_write();
+                    assert!(fence.is_ok(), "a withdrawal waits for the read");
+                    records.0.store(withdrawn, Ordering::Relaxed);
+                    read.send(()).unwrap();
+                }
+            };
+            serve(message, Some(Left::meanwhile(act)))?;
+            assert!(reading.try_recv().is_ok(), "the read asked nothing");
+            let reply = ServerMessage::decode(&inbox.try_recv()?.0)?;
+            let refused = matches!(reply, ServerMessage::Refusal(_));
+            assert_eq!(refused, withdrawn, "scrolls: {scrolls}");
+            assert!(inbox.try_recv().is_err());
+            assert_eq!(agent.subs.lock().unwrap().is_empty(), withdrawn);
+        }
         Ok(())
     }
 

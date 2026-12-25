@@ -524,7 +524,9 @@ to enter on a device, and IDENT-10 alone would let them link none.
   again.
 - **IDENT-20.** The server checks a chain when a session opens and at each
   use of what it conveys (SERVER-15): when an event is admitted, when it
-  commits, and when a read or a subscription is evaluated. A use after
+  commits, and when a read or a subscription is evaluated. An evaluation can
+  take long and a revocation does not wait for it, so the server checks the
+  chain again after it and before it sends the result. A use after
   the expiry, or after a revocation the server holds, is refused. A host
   that takes over the files of a home space holds the revocations recorded
   in them from then on, without a restart. A session whose chain no longer
@@ -672,7 +674,9 @@ social space, and a profile exists so that it does not.
   there ends. A new session is refused, also if the first host was stopped
   when the home space returned.
   A delegation that expires while its session is open stops at the first use
-  after the expiry, by the event's time.
+  after the expiry, by the event's time. A revocation takes effect while a
+  session reads a view, and while it scrolls one. It does not wait for the
+  evaluation, and the session gets a refusal and no row.
 - **T-IDENT-7. A profile.** A person opens a session as a profile through
   a device. The profile's rows are written and read, and the person's
   user-scope rows and home space are not readable from that session. In
