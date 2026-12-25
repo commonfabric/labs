@@ -9,6 +9,7 @@ import {
   type DeviceConnection,
   DeviceHandshakeInterrupted,
   didFromDigest,
+  type EarlyStart,
   ensurePersonalRoot,
   invokeSettled,
   lookupSettled,
@@ -148,11 +149,15 @@ export async function storeStatement(
 }
 
 /** Pins a same-origin deployment before sending a device proof. */
-async function deployment(initial?: SignedDescription): Promise<Deployment> {
+async function deployment(
+  initial?: SignedDescription,
+  sockets?: EarlyStart["sockets"],
+): Promise<Deployment> {
   const server = await browserDeployment(
     new URL(location.origin),
     deploymentPin(),
     initial,
+    sockets,
   );
   spaceDigest(server.identity);
   return server;
@@ -910,7 +915,7 @@ function report(error: unknown) {
  * Opens invitations lazily so the fragment is gone before any network
  * request. The page's entry consumes a device link before it calls this. An
  * earlier build that loads this one passes no link, since it consumed the
- * fragment itself.
+ * fragment itself. `sockets` can hold a connection that the page prepared.
  */
 export async function startRowShell(
   initialUrl = location.href,
@@ -919,6 +924,7 @@ export async function startRowShell(
   initialDescription?:
     | SignedDescription
     | Promise<SignedDescription | undefined>,
+  sockets?: EarlyStart["sockets"],
 ) {
   // The HTML bootstrap captures the URL before importing this module.
   if (looksLikeDeviceLink(new URL(initialUrl).hash)) initialUrl = location.href;
@@ -1007,7 +1013,7 @@ export async function startRowShell(
         }));
       },
     }, async () => {
-      const server = await deployment(await initialDescription);
+      const server = await deployment(await initialDescription, sockets);
       const url = new URL(location.href);
       const state = isPersonal(url) ? "personal" : readLocation(url);
       if (state !== "personal" && state.embed) await embeddingBuild(server);
@@ -1016,6 +1022,7 @@ export async function startRowShell(
     }, initialUrl);
   } catch (error) {
     login.discardPending();
+    assets?.startedWorker?.()?.close();
     report(error);
   }
 }

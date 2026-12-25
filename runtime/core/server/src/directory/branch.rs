@@ -146,7 +146,8 @@ impl Image {
                     if event.outcome.applied()
                         && let [_, .., arg] = event.arguments.as_slice()
                     {
-                        if let [_, _, edits, _] = event.arguments.as_slice() {
+                        // Only an event of a page has the values of its session.
+                        if let [_, _, edits, _] | [_, edits, _] = event.arguments.as_slice() {
                             image.edits.extend(
                                 crate::persistence::decode::<Vec<super::application::Edit>>(
                                     &edits.value,

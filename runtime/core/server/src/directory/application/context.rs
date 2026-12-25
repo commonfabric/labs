@@ -86,9 +86,11 @@ pub(super) fn extract(plan: &ExecutablePlan, overlay: &mut EventOverlay) -> Vec<
 
 pub(super) type Rows = BTreeMap<(RelationKey, [u8; 32]), Row>;
 
+/// Returns the rows that only this module can read on a branch. As on the main
+/// line, the projection withholds what the person may not read, and a value
+/// without evidence is withheld only from what asks for the evidence.
 pub(super) fn resolve(
     branch: &Branch,
-    actor: commonfabric_core_store::events::PrincipalId,
     installed: &InstancePlan,
     store: &LabelStore,
     mut base: RebuiltState,
@@ -153,77 +155,12 @@ pub(super) fn resolve(
             );
         }
     }
-    let clearance = crate::describe::clearance(actor, store);
-    let mut result = Rows::new();
-    for (key, rows) in base {
-        if !relations.contains(&key.relation) {
-            continue;
-        }
-        let def = &plan.relations[&key.relation];
-        let p = &def.policies;
-        if p.existence.is_some()
-            || p.declared_floor.is_some()
-            || p.write_ceiling.is_some()
-            || p.authorship.is_some()
-            || p.represented_principal.is_some()
-        {
-            return None;
-        }
-        for row in rows.into_values() {
-            if def.scope == Scope::PerUser
-                && row.owner != actor.0
-                && installed.ui.as_ref()?.configured()
-            {
-                continue;
-            }
-            let l = row.labels;
-            for class in [l.declared, l.derived, l.integrity, l.existence, l.link]
-                .into_iter()
-                .chain(row.field_labels.values().copied())
-                .chain(
-                    row.reference_labels
-                        .values()
-                        .flat_map(|l| [l.link, l.supplier, l.requirement]),
-                )
-                .chain(row.visibility.values().copied())
-            {
-                if !clearance.allows(store.dictionary().resolve(store.label(class)?).ok()?) {
-                    return None;
-                }
-            }
-            for (field, column) in &def.fields {
-                for id in [
-                    column.floor,
-                    column.write_ceiling,
-                    column.ty.requires_integrity,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    let rule = &plan.policies[&id];
-                    if !rule.confidentiality.clauses.is_empty() {
-                        return None;
-                    }
-                    if rule.integrity != IntegrityExpr::None && row.fields.contains_key(&field.0) {
-                        let mut floor = vec![];
-                        bindings::integrity(&rule.integrity, &did(&actor.0), &mut floor)?;
-                        let evidence = store
-                            .class_shape(*row.field_labels.get(&field.0).unwrap_or(&l.derived))?
-                            .integrity();
-                        if !commonfabric_core_kernel::integrity_satisfies_floor(
-                            evidence,
-                            &floor,
-                            &Default::default(),
-                        ) {
-                            return None;
-                        }
-                    }
-                }
-            }
-            result.insert((key, row.id), row);
-        }
-    }
-    Some(result)
+    let rows = base.into_iter();
+    let rows = rows.filter(|(key, _)| relations.contains(&key.relation));
+    Some(
+        rows.flat_map(|(key, rows)| rows.into_iter().map(move |(id, row)| ((key, id), row)))
+            .collect(),
+    )
 }
 
 /// A fresh fork has no shadowed rows. Check the retained declarations once

@@ -1144,20 +1144,16 @@ impl Execution<'_> {
             let branch =
                 commonfabric_core_store::history::Branch::open(core.store(), actor, view.branch_id)
                     .ok()?;
-            if installed.ui.is_some() {
-                context::public_base(&branch, core.store(), plan, &mut base, |k, r| {
-                    collect(k, r.into())
-                })?;
-            }
+            context::public_base(&branch, core.store(), plan, &mut base, |k, r| {
+                collect(k, r.into())
+            })?;
             let mut keys = base
                 .iter()
                 .flat_map(|(&key, rows)| rows.keys().map(move |&id| (key, id)))
                 .collect::<std::collections::BTreeSet<_>>();
-            if installed.ui.is_some() {
-                contextual = context::resolve(&branch, actor, installed, &store, base)?;
-                for (&(key, _), row) in &contextual {
-                    collect(key, row.clone().into());
-                }
+            contextual = context::resolve(&branch, installed, &store, base)?;
+            for (&(key, _), row) in &contextual {
+                collect(key, row.clone().into());
             }
             keys.extend(image.candidates.iter().filter_map(|&(owner, number, id)| {
                 let relation = RelationId(number);
@@ -1170,9 +1166,7 @@ impl Execution<'_> {
                 ))
             }));
             branch_keys = Some(keys.clone());
-            if installed.ui.is_some() {
-                keys.retain(|(key, _)| !context::contextual(plan, key.relation));
-            }
+            keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             let clearance = crate::describe::clearance_at(actor, &store, time);
             let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
             for (key, id) in keys {
