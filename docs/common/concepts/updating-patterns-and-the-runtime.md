@@ -212,6 +212,7 @@ a browser gets the new build when it reloads.
 | Keeping write access and endorsements when a pattern is compiled again | Not built. The rule is that both carry over without a new statement (LABEL-126). Until it is built, an endorsement of the old plan does not cover the new one by itself |
 | Relaxing a label in a runtime update | Not built. The upgrade check refuses every loosened label, whether the source or the compiler caused it |
 | Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference fails the pull request only where the compiler gets no new version, or where it is a looser label, another writer, a retired number, a refusal or a plan that only one compiler makes, and the line of the new version does not name it. A comparison that cannot run fails it too. Generated patterns are not compared |
+| Checking that a server can update its own patterns | Works for Home, Proposals and Profile. `deno task check-system-patterns` fails a pull request where the update from the base commit's version is refused. It names the pattern and the reason |
 | The blind run, notices to publishers, and the setting that forbids relaxations | Not built |
 
 **The missing parts are not a reason to hold back a runtime update.** Until

@@ -321,6 +321,19 @@ function cargoChecks(built: Built): Check[] {
       ".",
     ),
     inCore(
+      "check-system-patterns",
+      "gate",
+      [Deno.execPath(), "task", "check-system-patterns"],
+      [
+        ...systemPatternInputs(built),
+        "tasks/check-row-patterns.ts",
+        "tasks/check-system-patterns.ts",
+        "tasks/compare-row-plans.ts",
+        "tasks/test-topology/cargo.ts", // Names the server's sources.
+      ],
+      ".",
+    ),
+    inCore(
       "native-compiler-agreement",
       "gate",
       denoRun("base/pattern-language/test/harness/agreement.ts"),
@@ -386,6 +399,27 @@ function compilerInputs(built: Built): string[] {
     `${CORE}/rust-toolchain.toml`,
     "base/pattern-language/src/",
   ];
+}
+
+/**
+ * What decides whether the server can update its own patterns at its start:
+ * the patterns, the compiler, and the server, which saves them.
+ */
+function systemPatternInputs(built: Built): string[] {
+  return [
+    ...new Set([
+      ...built("commonfabric-core-server"),
+      ...compilerInputs(built),
+      "patterns/system/home/",
+      "patterns/system/profile/",
+      "patterns/system/proposals/",
+    ]),
+  ];
+}
+
+/** {@link systemPatternInputs} of the repository at `root`. */
+export async function systemPatternSources(root: string): Promise<string[]> {
+  return systemPatternInputs(builtFrom(await cargoCrates(root, CORE)));
 }
 
 /** {@link compilerInputs} of the repository at `root`. */

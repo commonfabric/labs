@@ -178,6 +178,9 @@ pub static REQUESTS: LazyLock<Pattern> =
 
 mod publication;
 pub(crate) use publication::publish;
+#[cfg(feature = "measure")]
+#[doc(hidden)]
+pub use publication::update_from;
 
 /// Whether an installation without a directory runs `plan` as an instance of
 /// its own beside the root.

@@ -31,18 +31,55 @@ use crate::{
 };
 
 pub(crate) fn publish(directory: &Directory, key: &SigningKey) -> HostResult<()> {
-    publish_patterns(directory, key, &[&HOME_ROOT, &PROPOSALS, &PROFILE_ROOT])
+    publish_patterns(directory, key, &[&HOME_ROOT, &PROPOSALS, &PROFILE_ROOT]).map(drop)
+}
+
+/// Installs `earlier` versions of the server's patterns in an empty deployment
+/// at `root`, and updates them as the start of this server does. Returns why
+/// each pattern that keeps its earlier version was not updated, by its name.
+#[cfg(feature = "measure")]
+#[doc(hidden)]
+pub fn update_from(
+    root: &std::path::Path,
+    earlier: Vec<(
+        commonfabric_core_compiler::CompileRequest,
+        commonfabric_core_compiler::CompiledPlan,
+    )>,
+) -> HostResult<BTreeMap<String, String>> {
+    let key = SigningKey::generate()?;
+    let mut versions = Vec::new();
+    for (request, compiled) in earlier {
+        versions.push(Pattern {
+            plan: commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?,
+            request,
+            compiled,
+            lock_edits: BTreeMap::new(),
+        });
+    }
+    let start = |patterns: &[&Pattern]| -> HostResult<_> {
+        let policy = crate::directory::CreationPolicy {
+            creators: [(key.did().to_string(), 1)].into(),
+            ..Default::default()
+        };
+        publish_patterns(&Directory::open(root, policy)?, &key, patterns)
+    };
+    start(&versions.iter().collect::<Vec<_>>())?;
+    let refused = start(&[&HOME_ROOT, &PROPOSALS, &PROFILE_ROOT])?;
+    let reasons = refused
+        .iter()
+        .map(|(name, r)| (name.clone(), r.to_string()));
+    Ok(reasons.collect())
 }
 
 /// Publishes each pattern whose plan differs from its last release. An update
 /// that is refused leaves the installed version in use, and the server starts.
 /// Then the directory recognizes every release of the Proposals pattern. A
-/// second call adds none to them.
+/// second call adds none to them. Returns the refusals by the pattern's name.
 fn publish_patterns(
     directory: &Directory,
     key: &SigningKey,
     patterns: &[&Pattern],
-) -> HostResult<()> {
+) -> HostResult<BTreeMap<String, SystemRefusal>> {
     let id = key.did().digest();
     let session = Session {
         principal: PrincipalId(id),
@@ -95,7 +132,7 @@ fn publish_patterns(
                 let name = pattern.name();
                 let context = format!("{name} was not updated and keeps its installed version");
                 log_error(&context, refusal);
-                refused.insert(name.into(), refusal.rule.to_string());
+                refused.insert(name.to_string(), refusal.clone());
                 // A saved version that nobody published stays unpublished.
                 published.unwrap_or(running)
             }
@@ -152,7 +189,12 @@ fn publish_patterns(
             return Err(format!("System publication failed: {:?}", receipt.disposition).into());
         }
     }
-    dir.policy.supplied.refused.get_or_init(|| refused);
+    dir.policy.supplied.refused.get_or_init(|| {
+        let rules = refused
+            .iter()
+            .map(|(name, r)| (name.clone(), r.rule.into()));
+        rules.collect()
+    });
     let proposals = PROPOSALS.plan.header.lineage;
     if patterns.iter().any(|p| p.plan.header.lineage == proposals) {
         dir.policy.supplied.load(&live.core, session.principal)?;
@@ -160,7 +202,7 @@ fn publish_patterns(
     checkpoint(&dir.space_root(id), id, live.core.store())?;
     drop(turn);
     directory.park_idle(std::time::Duration::ZERO)?;
-    Ok(())
+    Ok(refused)
 }
 
 /// Saves `pattern` unless its plan is one of `present`, and returns the plan.

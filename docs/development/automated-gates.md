@@ -56,6 +56,19 @@ when it writes back a value stored under the old label.
 The task covers pull requests and local branches. On `main` it compares nothing,
 because the base is then the commit itself.
 
+`deno task check-system-patterns` checks that a server can update its own
+patterns: Home, Proposals and Profile. A server saves them at its start. Where
+the save is refused, it keeps the earlier version, and only its log and
+`/health` say so. The task compiles the versions of the base commit with that
+commit's compiler. A test in `runtime/core/server/tests/system_update.rs`
+installs them in an empty deployment, and then updates them with the code that
+the start of the changed server runs. The task fails where an update is refused.
+It prints the pattern, the reason, and the fields and numbers that differ. It
+runs where a change reaches the server, the compiler or one of these patterns,
+and like the comparison it finds nothing to do on `main`. It does not cover an
+earlier version that a deployment kept from before the base commit, or a Home
+whose own data does not fit an accepted update.
+
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:
 
