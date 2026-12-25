@@ -30,6 +30,8 @@ export const Card = pattern<CardInput,Shown>((s:PatternState<CardInput>)=>({
     add:add(s), change:change(s), turns:s.turns, lines:s.lines.map(line=>({text:line.text, rank:line.rank})), whole:s.lines, [UI]: <p>card</p>
 }));
 type State = {lines:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
+const put = handler<void,State>((_,s)=>{ s.lines.push({text:"put", rank:3 VALUE}); });
+const mark = handler<void,State>((_,s)=>{ for (const line of s.lines) line.MARK; });
 const keep = handler<void,State>((_,s)=>{
     const piece:InstanceRef<Bare> = Card({lines:FIRST});
     s.cards.push({piece});
@@ -39,7 +41,7 @@ const lend = handler<void,State>((_,s)=>{
     s.cards.push({piece});
 });
 export const Page = pattern((s:PatternState<State>)=>({
-    keep:keep(s), lend:lend(s), found:s.lines.map(line=>({text:line.text})), [UI]: <main>page</main>
+    put:put(s), mark:mark(s), keep:keep(s), lend:lend(s), found:s.lines.map(line=>({text:line.text})), [UI]: <main>page</main>
 }));
 "#;
 
@@ -55,28 +57,35 @@ fn page_with(field: &str, value: &str, own: &str, first: &str) -> String {
         .replace("VALUE", value)
         .replace("OWN}", &format!("{own}}}"))
         .replace("OWNER", &did(&id(1)))
+        .replace("MARK", "rank = 1 + line.rank")
 }
 
 /// A card that a page made, and the page that a save changes under it.
-struct Older {
+pub(super) struct Older {
     dir: tempfile::TempDir,
-    server: Server,
-    owner: Socket,
-    target: Space,
-    lock: PlanLock,
+    pub server: Server,
+    pub owner: Socket,
+    pub target: Space,
+    pub lock: PlanLock,
     revision: u64,
-    card: Space,
+    pub page: Space,
+    pub card: Space,
 }
 
 impl Older {
-    async fn new(source: &str) -> Self {
+    /// The card has a list of its own.
+    pub async fn new(source: &str) -> Self {
+        Self::made_by("keep", source).await
+    }
+
+    pub async fn made_by(verb: &str, source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let (mut owner, target) = setup(&server).await;
         let lock = pattern(&mut owner, target, source, 30).await;
         let app = instance(&mut owner, target, &lock, 41, &[]).await;
         let before = ids(&super::rows(&mut owner, target, 9, None).await);
-        invoke_unit(&mut owner, app, "keep", 60).await;
+        invoke_unit(&mut owner, app, verb, 60).await;
         let after = ids(&super::rows(&mut owner, target, 9, None).await);
         let mut made = after.into_iter().filter(|id| !before.contains(id));
         let card = (target.0, made.next().unwrap());
@@ -88,11 +97,21 @@ impl Older {
             target,
             lock,
             revision: 1,
+            page: app,
             card,
         }
     }
 
-    async fn save(&mut self, source: String) {
+    pub async fn save(&mut self, source: String) {
+        let saved = self.try_save(source).await;
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        self.lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+        self.revision += 1;
+    }
+
+    async fn try_save(&mut self, source: String) -> SaveResult {
         let (saved, _) = save_message(
             &mut self.owner,
             SourceMessage::SavePattern {
@@ -112,26 +131,34 @@ impl Older {
             ),
         )
         .await;
-        let SaveResult::Accepted { lock, .. } = saved else {
-            panic!("{saved:?}")
-        };
-        self.lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
-        self.revision += 1;
+        saved
     }
 
     /// Fails if the space was closed, because the call then has no outcome.
-    async fn call(&mut self, verb: &str, nonce: u8) {
+    pub async fn call(&mut self, verb: &str, nonce: u8) {
         invoke_unit(&mut self.owner, self.card, verb, nonce).await;
     }
 
-    async fn shows(&mut self, view: &str, value: Value) {
+    pub async fn shows(&mut self, view: &str, value: Value) {
+        self.shows_on(None, view, value).await;
+    }
+
+    pub async fn shows_on(&mut self, branch: Option<u64>, view: &str, value: Value) {
         let view = self.lock.views.active[&format!("entry#Card.{view}")];
-        let rows = super::rows(&mut self.owner, self.card, view, None).await;
+        let rows = super::rows(&mut self.owner, self.card, view, branch).await;
         let shown = contains_value(&rows, value.clone());
         assert!(shown, "no {value:?} in {}", String::from_utf8_lossy(&rows));
     }
 
-    async fn restart(self) -> Self {
+    pub async fn call_on(&mut self, branch: u64, verb: &str, nonce: u8) {
+        let event = unit_event(&mut self.owner, self.card, verb, nonce).await;
+        let event = ClientMessage::Event(event).encode_scoped(Some(branch));
+        let reply = exchange(&mut self.owner, event.unwrap()).await;
+        let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+        assert_eq!(result(&reply), &Value::Unit);
+    }
+
+    pub async fn restart(self) -> Self {
         self.server.stop().await;
         let server = Server::start(self.dir.path(), 99).await;
         let owner = server.connect(1).await;
@@ -143,7 +170,7 @@ impl Older {
     }
 
     /// Stops the server, which holds the store as long as it runs.
-    async fn stop(self) -> Stopped {
+    pub async fn stop(self) -> Stopped {
         self.server.stop().await;
         Stopped {
             space: sharded_path(&self.dir.path().join("directory/data"), self.target.0),
@@ -155,33 +182,37 @@ impl Older {
 }
 
 /// The files of a space without a server.
-struct Stopped {
-    space: std::path::PathBuf,
+pub(super) struct Stopped {
+    pub space: std::path::PathBuf,
     _dir: tempfile::TempDir,
-    lock: PlanLock,
-    card: [u8; 32],
+    pub lock: PlanLock,
+    pub card: [u8; 32],
 }
 
 impl Stopped {
     /// The stored rows that the card has in `relation`, in their order, and
     /// the fields that the installed plan gives them.
-    fn stored(&self, relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
+    pub fn stored(&self, relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
+        self.stored_by(self.card, relation)
+    }
+
+    fn stored_by(&self, owner: [u8; 32], relation: &str) -> (Vec<Row>, BTreeMap<String, u32>) {
         let relation = self.lock.relations.active[relation];
         let store = Store::open(self.space.join("space.sqlite")).unwrap();
-        let card = Id::from_bytes(self.card);
-        let head = store.read(|s| s.instance(card)).unwrap().unwrap();
+        let instance = Id::from_bytes(owner);
+        let head = store.read(|s| s.instance(instance)).unwrap().unwrap();
         let key = RelationKey {
             lineage: head.lineage,
             relation: RelationId(relation),
         };
         let mut rows = store.read(|s| s.scan_relation(key)).unwrap();
-        rows.retain(|row| row.owner == self.card);
+        rows.retain(|row| row.owner == owner);
         rows.sort_by(|a, b| a.occurrence.cmp(&b.occurrence));
         (rows, self.lock.fields[&relation].active.clone())
     }
 }
 
-fn text(value: &str) -> Value {
+pub(super) fn text(value: &str) -> Value {
     Value::text(&value.into())
 }
 
@@ -323,6 +354,90 @@ async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
     assert_eq!(rows[0].fields[&fields["rank"]], Value::number(9.0));
 }
 
+/// A card that shows the list of its page does not stop a save that adds a field
+/// to it. A field that the card reads cannot be taken away.
+#[tokio::test]
+async fn a_list_that_an_older_instance_shares_can_get_a_field() {
+    for (field, added) in [
+        (r#"; color:Default<string,"red">"#, ""),
+        ("; note?:string", r#", note:"new""#),
+    ] {
+        let mut older = Older::made_by("lend", &page("", "")).await;
+        invoke_unit(&mut older.owner, older.page, "put", 61).await;
+        older.shows("lines", text("put")).await;
+        older.save(page(field, added)).await;
+        for nonce in [70, 71] {
+            invoke_unit(&mut older.owner, older.page, "mark", nonce).await;
+            // The line has the rank 3 at first.
+            let rank = Value::number(f64::from(nonce) - 66.0);
+            older.shows("lines", rank).await;
+            older = older.restart().await;
+        }
+        // A new line has a value for the field, which the card leaves out.
+        invoke_unit(&mut older.owner, older.page, "put", 72).await;
+        older.shows("lines", Value::number(3.)).await;
+        let page = older.page.1;
+        let (rows, _) = older.stop().await.stored_by(page, "entry#Page.lines");
+        assert_eq!(rows.len(), 2);
+    }
+    for (field, later) in [("; note:string", ""), ("; note:string", "; note:number")] {
+        let value = |field: &str| match field {
+            "" => "",
+            "; note:string" => r#", note:"n""#,
+            _ => ", note:1",
+        };
+        let mut older = Older::made_by("lend", &page(field, value(field))).await;
+        let refused = older.try_save(page(later, value(later))).await;
+        let SaveResult::Rejected { diagnostics } = refused else {
+            panic!("{later}: {refused:?}")
+        };
+        if later.is_empty() {
+            let reason = &diagnostics[0].message;
+            assert!(reason.starts_with("ConsumerContractBroken"), "{reason}");
+        }
+        older.server.stop().await;
+    }
+}
+
+/// A person who may not read a later field does not learn when it changes.
+#[tokio::test]
+async fn an_older_instance_does_not_tell_that_a_later_private_field_changed() {
+    let mut older = Older::made_by("lend", &page_with("", "", "", "[]")).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut older.owner, older.target, 240, grant).await;
+    let secret = r#"; secret:Confidential<Default<string,"hidden">,Owner>"#;
+    let saved = page_with(secret, "", "", "s.lines");
+    let mark = "line.rank = 1 + line.rank; });\nconst keep";
+    assert!(saved.contains(mark));
+    let hides = r#"line.secret = "changed"; });
+const keep"#;
+    older.save(saved.replace(mark, hides)).await;
+    invoke_unit(&mut older.owner, older.page, "put", 70).await;
+
+    let view = older.lock.views.active["entry#Card.lines"];
+    let reader = older.server.connect(2).await;
+    let (space, card) = (older.card.0.to_vec(), older.card.1.to_vec());
+    let (mut reader, first) = socket::subscription(reader, space, card, false, view).await;
+    assert_value(&first.rows, text("put"));
+    invoke_unit(&mut older.owner, older.page, "mark", 71).await;
+    invoke_unit(&mut older.owner, older.page, "put", 72).await;
+    // The first update that the reader gets is the one with the second line.
+    until(&mut reader, |frame, _| {
+        let mut deltas = frame.deltas.iter();
+        let line = deltas.any(|d| contains_value(&d.delta, text("put")));
+        assert!(line || frame.deltas.is_empty(), "{frame:?}");
+        line
+    })
+    .await;
+    let page = older.page.1;
+    let (rows, fields) = older.stop().await.stored_by(page, "entry#Page.lines");
+    let secrets: Vec<_> = rows
+        .iter()
+        .map(|row| &row.fields[&fields["secret"]])
+        .collect();
+    assert_eq!(secrets, [&text("changed"), &text("hidden")]);
+}
+
 /// The number of the index that the card uses stands for another key after the
 /// save. Each line has the value there that the card looks for, and the line of
 /// another person comes first.
@@ -417,4 +532,53 @@ async fn an_older_instance_keeps_a_later_private_field_from_its_readers() {
     assert_eq!(row.fields[&fields["secret"]], text("hidden"));
     let label = |name: &str| row.field_labels[&fields[name]];
     assert_ne!(label("secret"), label("text"));
+}
+
+/// A card that requires a field keeps working in its own list after a save made
+/// the field optional. A card that borrows the page's list stops such a save,
+/// because the page could then add a line without the value.
+#[tokio::test]
+async fn a_field_that_an_older_instance_requires_can_become_optional() {
+    // The card shows the field.
+    let source = |field: &str, value: &str, shown: &str| {
+        page(field, value)
+            .replace(
+                "lines:{text:string; rank:number}[]",
+                "lines:{text:string; rank:number; note:string}[]",
+            )
+            .replace(
+                "rank:line.rank}))",
+                &format!("rank:line.rank, note:{shown}}}))"),
+            )
+    };
+    let required = source("; note:string", r#", note:"kept""#, "line.note");
+    let optional = source("; note?:string", "", r#"line.note ?? "none""#);
+    assert!(required.contains("note:line.note}"));
+    let mut older = Older::new(&required).await;
+    older.save(optional.clone()).await;
+    for nonce in [70, 80] {
+        older.shows("lines", text("kept")).await;
+        older.call("add", nonce).await;
+        older.shows("lines", text("added")).await;
+        older.call("change", nonce + 1).await;
+        // The first line has the rank 7 before.
+        let rank = Value::number(f64::from(nonce / 10 + 1));
+        older.shows("lines", rank).await;
+        older = older.restart().await;
+    }
+    let (rows, fields) = older.stop().await.stored("entry#Page.lines");
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row.fields[&fields["note"]], text("kept"));
+    }
+
+    let mut older = Older::made_by("lend", &required).await;
+    let SaveResult::Rejected { diagnostics } = older.try_save(optional).await else {
+        panic!("the card would get lines without a value")
+    };
+    let reason = &diagnostics[0].message;
+    assert!(reason.starts_with("ConsumerContractBroken"), "{reason}");
+    older.call("change", 70).await;
+    older.shows("turns", Value::number(1.)).await;
+    older.server.stop().await;
 }
