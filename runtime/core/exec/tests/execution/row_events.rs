@@ -148,15 +148,20 @@ fn the_answer_of_once_has_the_labels_of_the_values_in_its_key() {
         for pending in [true, false] {
             let rows = tasks.view().unwrap().rows;
             assert_eq!(rows.len(), 4, "{key}");
-            for (at, row) in rows.iter().enumerate() {
-                let label = row.record.joined_label(&mut tasks.labels).unwrap();
-                assert_eq!(label != public, at == 1, "{key}");
-                let answer = row.fields().unwrap().values().next().unwrap();
-                assert!(
-                    matches!(*answer.value, Value::Bool(b) if b == pending),
-                    "{key}"
-                );
-            }
+            let seen: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let label = row.record.joined_label(&mut tasks.labels).unwrap();
+                    let answer = row.fields().unwrap().values().next().unwrap();
+                    (label != public, format!("{:?}", answer.value))
+                })
+                .collect();
+            let hidden: Vec<_> = seen.iter().map(|(hidden, _)| *hidden).collect();
+            assert_eq!(hidden, [false, true, false, false], "{key}: {seen:?}");
+            let answers = seen
+                .iter()
+                .filter(|(_, v)| *v == format!("Bool({pending})"));
+            assert_eq!(answers.count(), 4, "{key} {pending}: {seen:?}");
             let mut rules = tasks.plan.rules.iter();
             let sends = |rule: &RuleDef| !matches!(rule.trigger, RuleTrigger::Demand { .. });
             let rule = *rules.find(|(_, rule)| sends(rule)).unwrap().0;
