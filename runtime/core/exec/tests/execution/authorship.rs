@@ -476,6 +476,44 @@ fn only_a_sessions_own_event_adds_its_principals_authorship() {
     );
 }
 
+/// A page can read the row before the store returns it with one label for the
+/// field. The text inside an optional value or a union has the author then too.
+#[test]
+fn a_written_value_has_its_author_inside_an_optional_value_or_a_union() {
+    for union in [false, true] {
+        let mut plan = attested_plan();
+        let text = plan.types.iter().position(|ty| *ty == TypeDef::String);
+        let inner = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::String);
+        plan.types[text.unwrap()] = if union {
+            let cases = [(0, inner), (1, INT)].into();
+            TypeDef::Union { cases }
+        } else {
+            TypeDef::Optional { value: inner }
+        };
+        let wrap = |_, text: Datum, labels: &LabelDictionary| {
+            let value = if union {
+                Value::Union {
+                    tag: 0,
+                    payload: text,
+                }
+            } else {
+                Value::Some(text)
+            };
+            Datum::new(value, labels.public())
+        };
+        let origin = (EventOrigin::Session, None);
+        let (stored, world, labels) = create_and_edit_in(&plan, origin, &[], wrap).unwrap();
+        assert!(stored[1].contains(&author("requester")), "{union}");
+        let value = &world.rows.values().next().unwrap().fields[&KEY];
+        let (Value::Some(inner) | Value::Union { payload: inner, .. }) = &*value.value else {
+            panic!("expected a wrapper, not {:?}", value.value);
+        };
+        let inner = labels.resolve(&inner.label).unwrap();
+        assert_eq!(inner.integrity(), stored[1], "{union}");
+    }
+}
+
 fn written_for(principal: &str) -> IntegrityAtom {
     IntegrityAtom::AuthoredFor {
         principal: principal.into(),

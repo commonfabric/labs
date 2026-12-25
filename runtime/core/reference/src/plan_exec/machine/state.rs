@@ -224,12 +224,8 @@ impl Machine<'_, '_, '_> {
 
     /// Retains evidence only for the exact reference witnessed in this run.
     fn remember_representation(&mut self, value: &Datum) -> Step<()> {
-        let Some(Value::Reference(Reference::Row(key))) =
-            value.layers().last().map(|inner| &*inner.value)
-        else {
-            return Ok(());
-        };
-        for value in value.layers() {
+        let value = value.tested();
+        if let Value::Reference(Reference::Row(key)) = &*value.value {
             for atom in self.labels.resolve(&value.label)?.integrity() {
                 if let IntegrityAtom::RepresentsPrincipal { subject } = atom {
                     let prior = self.represented_rows.insert(key.clone(), subject.clone());
@@ -249,14 +245,13 @@ impl Machine<'_, '_, '_> {
         value: &Datum,
     ) -> Step<()> {
         if let Some(requirement) = requirement {
-            for value in value.layers() {
-                self.operand(&value.label)?;
-                self.branch_on()?;
-                if self.meets_requirement(requirement, &value.label)? {
-                    return Ok(());
-                }
+            self.operand(&value.label)?;
+            let tested = value.tested();
+            self.operand(&tested.label)?;
+            self.branch_on()?;
+            if !self.meets_requirement(requirement, &tested.label)? {
+                return Err(RunFault::ReadRefused.into());
             }
-            return Err(RunFault::ReadRefused.into());
         }
         Ok(())
     }
@@ -737,6 +732,7 @@ impl Machine<'_, '_, '_> {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
                 value.label = label;
+                value.cover();
             } else {
                 self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
@@ -745,6 +741,7 @@ impl Machine<'_, '_, '_> {
                 for (field, value) in &mut row.fields {
                     let label = self.joined(admission.as_ref(), &value.label)?;
                     value.label = self.attest(key, *field, value, label, true)?;
+                    value.cover();
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -847,6 +844,7 @@ impl Machine<'_, '_, '_> {
         }
         let attempted = self.operation_label()?;
         value.label = self.attest(key, field, &value, attempted, false)?;
+        value.cover();
         row.fields.insert(field, value.clone());
         self.stage(
             frame,
@@ -914,6 +912,7 @@ impl Machine<'_, '_, '_> {
             Self::storable(&value)?;
             let attempted = self.labels.join_ids(&existence, &value.label)?;
             value.label = self.attest(&key, *field, &value, attempted, true)?;
+            value.cover();
             values.insert(*field, value);
         }
         if self.row(&key).is_some() {

@@ -375,15 +375,9 @@ impl Machine<'_, '_, '_> {
                 return self.select(payload);
             }
             LabelMeets { requirement, .. } => {
-                let mut met = false;
-                for value in crate::cfc::layers(&value) {
-                    self.operand(&value.label)?;
-                    met = self.meets_requirement(*requirement, &value.label)?;
-                    if met {
-                        break;
-                    }
-                }
-                Value::Bool(met)
+                let tested = crate::cfc::tested(&value);
+                self.operand(&tested.label)?;
+                Value::Bool(self.meets_requirement(*requirement, &tested.label)?)
             }
             BlobType { .. } | BlobSize { .. } => {
                 let Value::Blob(file) = &*value.value else {

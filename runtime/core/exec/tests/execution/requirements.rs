@@ -1,5 +1,5 @@
-//! A requirement for integrity on an optional value and on a union. The value
-//! inside has the evidence. What an expression wraps around it has none.
+//! A requirement for integrity on an optional value and on a union. Only the
+//! evidence of the value inside counts, and not that of what is around it.
 
 use super::*;
 use commonfabric_core_exec::eval::EventOrigin;
@@ -74,16 +74,29 @@ fn certified_world(labels: &LabelDictionary) -> World {
     world
 }
 
-/// The label of a value that only "reader" may read.
-fn private(labels: &LabelDictionary, certified: bool) -> TimedLabel {
-    let receipt = IntegrityAtom::PolicyCertified {
+/// The label of a public value.
+fn public(labels: &LabelDictionary, certified: bool) -> TimedLabel {
+    labels
+        .intern(Label {
+            integrity: certified.then(receipt).into_iter().collect(),
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+fn receipt() -> IntegrityAtom {
+    IntegrityAtom::PolicyCertified {
         policy_id: "settings".into(),
         enforcer: None,
-    };
+    }
+}
+
+/// The label of a value that only "reader" may read.
+fn private(labels: &LabelDictionary, certified: bool) -> TimedLabel {
     labels
         .intern(Label {
             confidentiality: vec![vec![Atom::User("reader".into())]],
-            integrity: certified.then_some(receipt).into_iter().collect(),
+            integrity: certified.then(receipt).into_iter().collect(),
         })
         .unwrap()
 }
@@ -206,10 +219,15 @@ fn a_part_accepts_the_evidence_inside_an_optional_value_or_a_union() {
 }
 
 /// The refusal of a private value is as private as the value, whether or not
-/// a public wrapper is around it.
+/// a public wrapper is around it. Evidence of the wrapper does not change it.
 #[test]
 fn a_wrapper_does_not_make_the_refusal_of_a_private_value_public() {
-    for (certified, name) in [(true, "outsider"), (false, "outsider"), (false, "reader")] {
+    for (certified, name, around) in [
+        (true, "outsider", false),
+        (false, "outsider", false),
+        (false, "reader", false),
+        (false, "reader", true),
+    ] {
         let refusals = WRAPPERS.map(|wrapper| {
             let (plan, query, reader) = part(wrapper);
             let verified = verify_plan(&plan).unwrap();
@@ -218,7 +236,7 @@ fn a_wrapper_does_not_make_the_refusal_of_a_private_value_public() {
             let identity = SpaceIdentity::new(&[44; 32]);
             let mut world = certified_world(&labels);
             let inner = Datum::new(Value::Int(17), private(&labels, certified));
-            let value = wrapper.wrap(inner, labels.public());
+            let value = wrapper.wrap(inner, public(&labels, around));
             let position = (query, ParameterId(1));
             world.query_parameters.insert(position, value);
             let (bindings, writers) = Default::default();
@@ -253,7 +271,7 @@ fn a_wrapper_does_not_make_the_refusal_of_a_private_value_public() {
 #[test]
 fn a_handler_accepts_an_event_with_the_evidence_inside_an_optional_value_or_a_union() {
     for wrapper in WRAPPERS {
-        for certified in [true, false] {
+        for (certified, around) in [(true, false), (false, false), (false, true)] {
             let mut plan = plan();
             let ty = wrapper.ty(&mut plan);
             let required = FieldType {
@@ -296,7 +314,7 @@ fn a_handler_accepts_an_event_with_the_evidence_inside_an_optional_value_or_a_un
             evaluator.origin = EventOrigin::Engine;
             evaluator.trigger = Some(&trigger);
             let inner = Datum::new(Value::Int(17), private(&labels, certified));
-            let value = wrapper.wrap(inner, labels.public());
+            let value = wrapper.wrap(inner, public(&labels, around));
             let event = Datum::new(Value::Record([(KEY.0, value)].into()), labels.public());
             let result = evaluator.handler(id, vec![event], 1, &mut labels, 65536);
             let expected = if certified {

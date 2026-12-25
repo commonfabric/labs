@@ -187,15 +187,31 @@ const _: () = assert!(
 );
 
 impl Datum {
-    /// A value, and then the values inside it if it is optional or a union. It
-    /// meets a requirement for integrity if one of them does (LABEL-92). A wrapper
-    /// that an expression makes has a label of its own, without the evidence of the
-    /// value inside. A stored one has the evidence of its field.
-    pub(super) fn layers(&self) -> impl Iterator<Item = &Self> {
-        std::iter::successors(Some(self), |value| match &*value.value {
-            Value::Some(inner) | Value::Union { payload: inner, .. } => Some(inner),
-            _ => None,
-        })
+    /// The value whose label a requirement for integrity tests (LABEL-92). An
+    /// expression that makes an optional value or a union gives it a label of its
+    /// own. That label is about the choice, and not about the value inside.
+    pub(super) fn tested(&self) -> &Self {
+        let mut value = self;
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*value.value {
+            value = inner;
+        }
+        value
+    }
+
+    /// Gives the values inside an optional value or a union the label of the whole.
+    /// The store has one label for a field, and returns it with each of them.
+    pub(super) fn cover(&mut self) {
+        let label = self.label.clone();
+        let mut value = self;
+        while matches!(*value.value, Value::Some(_) | Value::Union { .. }) {
+            let (Value::Some(inner) | Value::Union { payload: inner, .. }) =
+                Rc::make_mut(&mut value.value)
+            else {
+                return;
+            };
+            inner.label = label.clone();
+            value = inner;
+        }
     }
 
     /// Gives the form that a `Map` key or a `Set` element is kept in.

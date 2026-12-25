@@ -1,5 +1,7 @@
 //! Decides the policies of a part of a page for the viewer of the page.
 
+use std::rc::Rc;
+
 use super::{
     AtomParameter, Clearance, LabelDictionary, Refusal, Session, TimedLabel, World, atom_kind, ir,
 };
@@ -79,15 +81,30 @@ pub fn integrity_floor(
     Ok(floor)
 }
 
-/// A value, and then the values inside it if it is optional or a union. It
-/// meets a requirement for integrity if one of them does (LABEL-92). A wrapper
-/// that an expression makes has a label of its own, without the evidence of the
-/// value inside. A stored one has the evidence of its field.
-pub fn layers(value: &Datum) -> impl Iterator<Item = &Datum> {
-    std::iter::successors(Some(value), |value| match &*value.value {
-        Value::Some(inner) | Value::Union { payload: inner, .. } => Some(inner),
-        _ => None,
-    })
+/// The value whose label a requirement for integrity tests (LABEL-92). An
+/// expression that makes an optional value or a union gives it a label of its
+/// own. That label is about the choice, and not about the value inside.
+pub fn tested(mut value: &Datum) -> &Datum {
+    while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*value.value {
+        value = inner;
+    }
+    value
+}
+
+/// Gives the values inside an optional value or a union the label of the whole.
+/// The store has one label for a field, and returns it with each of them.
+pub(crate) fn cover(value: &mut Datum) {
+    let label = value.label.clone();
+    let mut value = value;
+    while matches!(*value.value, Value::Some(_) | Value::Union { .. }) {
+        let (Value::Some(inner) | Value::Union { payload: inner, .. }) =
+            Rc::make_mut(&mut value.value)
+        else {
+            return;
+        };
+        inner.label = label.clone();
+        value = inner;
+    }
 }
 
 /// Returns true if each value that a page gives to an input of `part` has the
@@ -103,7 +120,7 @@ pub fn meets_requirements(
         let required = part.inputs.get(id).and_then(|i| i.requires_integrity);
         required.is_none_or(|policy| {
             floors.get(&policy).is_some_and(|floor| {
-                layers(value).any(|v| labels.satisfies_integrity_id(floor, &v.label) == Ok(true))
+                labels.satisfies_integrity_id(floor, &tested(value).label) == Ok(true)
             })
         })
     });

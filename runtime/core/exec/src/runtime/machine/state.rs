@@ -535,12 +535,8 @@ impl Machine<'_, '_, '_> {
 
     /// Retains evidence only for the exact reference witnessed in this run.
     fn remember_representation(&mut self, value: &Datum) -> Step<()> {
-        let Some(Value::Reference(Reference::Row(key))) =
-            crate::cfc::layers(value).last().map(|inner| &*inner.value)
-        else {
-            return Ok(());
-        };
-        for value in crate::cfc::layers(value) {
+        let value = crate::cfc::tested(value);
+        if let Value::Reference(Reference::Row(key)) = &*value.value {
             for atom in Self::resolve(self.labels, &value.label)?.integrity() {
                 if let IntegrityAtom::RepresentsPrincipal { subject } = atom {
                     let prior = self.represented_rows.insert(key.clone(), subject.clone());
@@ -560,14 +556,13 @@ impl Machine<'_, '_, '_> {
         value: &Datum,
     ) -> Step<()> {
         if let Some(requirement) = requirement {
-            for value in crate::cfc::layers(value) {
-                self.operand(&value.label)?;
-                self.branch_on()?;
-                if self.meets_requirement(requirement, &value.label)? {
-                    return Ok(());
-                }
+            self.operand(&value.label)?;
+            let tested = crate::cfc::tested(value);
+            self.operand(&tested.label)?;
+            self.branch_on()?;
+            if !self.meets_requirement(requirement, &tested.label)? {
+                return Err(Failure::read_refused());
             }
-            return Err(Failure::read_refused());
         }
         Ok(())
     }
@@ -1182,6 +1177,7 @@ impl Machine<'_, '_, '_> {
                 self.join_write(overwrite.as_ref(), value)?;
                 self.stamp_field(&entry.site, value)?;
                 self.attest(key, *field, value, false, Some(&entry.site))?;
+                crate::cfc::cover(value);
                 self.admit(&entry.destination, &value.label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
@@ -1203,6 +1199,7 @@ impl Machine<'_, '_, '_> {
                     self.join_write(self.branch.clone().as_ref(), value)?;
                     self.stamp_field(&entry.site, value)?;
                     self.attest(key, *field, value, true, None)?;
+                    crate::cfc::cover(value);
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -1501,6 +1498,7 @@ impl Machine<'_, '_, '_> {
         value.label = self.operation_label()?;
         self.add_evidence(&mut value, kept)?;
         self.attest(key, field, &mut value, false, None)?;
+        crate::cfc::cover(&mut value);
         let text = self.text_write(
             (key.clone(), field),
             &value,
@@ -1586,6 +1584,7 @@ impl Machine<'_, '_, '_> {
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
             self.add_evidence(&mut value, kept)?;
             self.attest(&key, *field, &mut value, true, None)?;
+            crate::cfc::cover(&mut value);
             values.insert(*field, value);
         }
         if self.row(&key).is_some() {
