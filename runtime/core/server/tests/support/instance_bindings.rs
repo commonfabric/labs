@@ -9252,6 +9252,8 @@ export const Page = pattern((s:PatternState<State>)=>({
         };
 
         let mut wrong = vec![];
+        // The store does not withhold such a value from the other readers of a public
+        // place, so the whole write is refused.
         for (n, verb) in (20..).zip(public) {
             let answer = send(&mut owner, app, verb, n, named(note.1)).await;
             if answer != protected.then_some(ReasonClass::Policy) {
