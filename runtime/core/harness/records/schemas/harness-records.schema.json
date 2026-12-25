@@ -191,6 +191,7 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "maxItems": 512,
                   "type": "array"
                 },
                 "name": {

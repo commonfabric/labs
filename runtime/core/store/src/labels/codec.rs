@@ -533,10 +533,9 @@ mod exchange_tests {
     };
 
     fn later() -> Atom {
-        Atom::Unknown {
-            name: "group".into(),
-            body: vec![0, 127, 128, 255],
-        }
+        let body = vec![0, 127, 128, 255];
+        let atom = commonfabric_core_kernel::UnknownAtom::new("group".into(), body);
+        Atom::Unknown(Box::new(atom.unwrap()))
     }
 
     #[test]

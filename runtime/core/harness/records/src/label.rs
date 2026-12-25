@@ -214,6 +214,7 @@ kernel_form!(AtomForm, "Atom", |generator| {
                         "body": {
                             "type": "array",
                             "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+                            "maxItems": kernel::UNKNOWN_ATOM_BYTES,
                         },
                     }),
                     &["name", "body"],

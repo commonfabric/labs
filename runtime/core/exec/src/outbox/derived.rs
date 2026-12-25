@@ -282,7 +282,7 @@ fn sole_reader(label: &Label) -> Option<&str> {
     let mut audiences = label.confidentiality.iter().filter_map(|clause| {
         if clause
             .iter()
-            .any(|atom| matches!(atom, Atom::Space(_) | Atom::Unknown { .. }))
+            .any(|atom| matches!(atom, Atom::Space(_) | Atom::Unknown(_)))
         {
             return None;
         }

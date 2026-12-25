@@ -266,10 +266,9 @@ fn atoms() -> Vec<kernel::Atom> {
             },
         },
         Atom::Redacted { digest: [5; 32] },
-        Atom::Unknown {
-            name: "later".into(),
-            body: vec![1, 255],
-        },
+        Atom::Unknown(Box::new(
+            kernel::UnknownAtom::new("later".into(), vec![1, 255]).unwrap(),
+        )),
     ]
 }
 
@@ -290,7 +289,7 @@ fn atom_variant(atom: &kernel::Atom) -> &'static str {
         Atom::CustodySeal => "custody_seal",
         Atom::Runtime { .. } => "runtime",
         Atom::Redacted { .. } => "redacted",
-        Atom::Unknown { .. } => "unknown",
+        Atom::Unknown(_) => "unknown",
     }
 }
 

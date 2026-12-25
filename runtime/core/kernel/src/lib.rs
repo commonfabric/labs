@@ -29,6 +29,7 @@ use ref_writes::Writer;
 pub mod succession;
 pub mod text;
 pub mod trusted;
+mod unknown;
 
 pub use clearance::{Clearance, Membership};
 pub use command::CommandCapture;
@@ -42,6 +43,7 @@ pub use dictionary::{
 };
 pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
+pub use unknown::{UNKNOWN_ATOM_BYTES, UNKNOWN_LABEL_BYTES, UnknownAtom};
 // RULING-PENDING(LABEL-102)
 #[cfg(not(target_arch = "wasm32"))]
 pub use ingest::{IngestOrigin, IngestStamp, external_ingest_label, valid_fetch_url};
@@ -99,10 +101,7 @@ pub enum Atom {
     },
     /// An atom of a later version. It admits nobody here, and is stored and sent
     /// on as it came. A version that adds an atom writes it in this form.
-    Unknown {
-        name: String,
-        body: Vec<u8>,
-    },
+    Unknown(Box<UnknownAtom>),
 }
 
 /// Standard runtime principal environments from §4.1.2.

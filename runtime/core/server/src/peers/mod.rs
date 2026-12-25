@@ -35,6 +35,7 @@ fn invalid<T>(_: T) -> Failure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerError {
     Refusal,
+    Limit(&'static str),
     Unavailable(Missing),
     TopologyError,
 }
@@ -44,6 +45,7 @@ impl From<Failure> for PeerError {
     fn from(error: Failure) -> Self {
         match error {
             Failure::Refusal => Self::Refusal,
+            Failure::Limit(limit) => Self::Limit(limit),
             Failure::Unavailable(m) => Self::Unavailable(m),
         }
     }
@@ -60,6 +62,7 @@ impl From<PeerError> for Failure {
     fn from(error: PeerError) -> Self {
         match error {
             PeerError::Refusal => Self::Refusal,
+            PeerError::Limit(limit) => Self::Limit(limit),
             PeerError::Unavailable(m) => Self::Unavailable(m),
             PeerError::TopologyError => Self::Unavailable(Missing::Binding),
         }

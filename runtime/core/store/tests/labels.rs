@@ -17,7 +17,7 @@ use commonfabric_core_kernel::{
     Atom, Clearance, CommandCapture, DeclaredPolicy, DerivedIntegrity, ExchangeUnit,
     ExternalIngest, FactoredLabel, FlowVerdict, IngestKind, IntegrityAtom, IntegrityDerivation,
     IntegrityPattern, Label, LabelDictionary, LabelExpr, PinnedSource, RuntimeEnvironment,
-    can_write, check_flows, make_principal,
+    UnknownAtom, can_write, check_flows, make_principal,
 };
 use commonfabric_core_store::{
     LabelClassId, LabelClasses,
@@ -1390,6 +1390,66 @@ fn kernel_equivalent_confidentiality_expressions_share_a_claim_scope() {
     let mut store = Store::open(&path).unwrap();
     let mut labels = LabelStore::open(&store).unwrap();
     verify(&mut labels, &mut store);
+}
+
+#[test]
+fn a_store_with_an_unknown_atom_opens_again_and_keeps_its_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("unknown-atom");
+    let atom = UnknownAtom::new("made up by this test".into(), vec![0, 127, 128, 255]).unwrap();
+    let unknown = Atom::Unknown(Box::new(atom));
+    let mut label = Label {
+        confidentiality: vec![vec![user("ada"), unknown.clone()], vec![unknown]],
+        ..Label::default()
+    };
+    label.confidentiality.push(vec![Atom::Expires(55)]);
+    let label = FactoredLabel::try_from(label).unwrap();
+
+    // The second round interns the same class, and adds a row beside the first.
+    let mut stored = Vec::new();
+    for number in [1, 2] {
+        let mut store = Store::open(&path).unwrap();
+        if number == 1 {
+            store.install_plan(&relation_plan()).unwrap();
+        }
+        let mut labels = LabelStore::open(&store).unwrap();
+        labels
+            .write(&mut store, |tx| {
+                let existence = tx.intern_class_shape(&label)?;
+                let labels = RowLabels {
+                    existence,
+                    ..Default::default()
+                };
+                let deadlines = [(LabelPosition::RowExistence, label.clone())];
+                tx.upsert_row_with_deadlines(RELATION, &row(number, labels), &deadlines)
+            })
+            .unwrap();
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                let mut labels = LabelStore::load(snapshot).unwrap();
+                let row = snapshot.get(RELATION, &[1; 32])?.unwrap();
+                let handle = labels
+                    .row_label(snapshot, RELATION, &row, LabelPosition::RowExistence)
+                    .unwrap();
+                assert_eq!(labels.dictionary().resolve(&handle).unwrap(), &label);
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let sqlite = Connection::open(&path).unwrap();
+        let bytes = |sql| -> Vec<Vec<u8>> {
+            let mut rows = sqlite.prepare(sql).unwrap();
+            let rows = rows.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        stored.push([
+            bytes("SELECT atom FROM label_atoms ORDER BY id"),
+            bytes("SELECT class FROM label_dict ORDER BY id"),
+        ]);
+    }
+    assert_eq!(stored[0], stored[1]);
 }
 
 #[test]

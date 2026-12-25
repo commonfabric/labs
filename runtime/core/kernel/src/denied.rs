@@ -263,10 +263,8 @@ mod tests {
 
     #[test]
     fn an_atom_of_a_later_version_admits_nobody() {
-        let unknown = Atom::Unknown {
-            name: "group".into(),
-            body: vec![1, 2, 3],
-        };
+        let unknown = crate::UnknownAtom::new("group".into(), vec![1, 2, 3]).unwrap();
+        let unknown = Atom::Unknown(Box::new(unknown));
         let mut labels = LabelDictionary::new();
         let mut label = |clause: &[Atom]| {
             labels

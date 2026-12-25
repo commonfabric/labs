@@ -392,6 +392,10 @@ pub fn response(result: PeerResult<Vec<u8>>) -> Outcome<Vec<u8>> {
     let code = match result {
         Ok(bytes) => return pack(&[&[0], &bytes]),
         Err(PeerError::Refusal) => 1,
+        Err(PeerError::Limit(limit)) => {
+            eprintln!("Refused a request of another server: {limit}");
+            1
+        }
         Err(PeerError::TopologyError) => 3,
         Err(PeerError::Unavailable(reason)) => match reason {
             Binding => 2,

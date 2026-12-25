@@ -403,6 +403,21 @@ mod alternatives {
     }
 
     #[test]
+    fn a_clause_with_an_unknown_alternative_stays() {
+        let (released, record) = policy("rules", vec![release()]);
+        let unknown = crate::UnknownAtom::new("group".into(), vec![1]).unwrap();
+        let unknown = Atom::Unknown(Box::new(unknown));
+        let evaluate = |label| {
+            let result = evaluate_exchange_rules(label, &[], std::slice::from_ref(&record), 8);
+            result.unwrap().confidentiality
+        };
+        let alone = counted(vec![vec![released.clone()]]);
+        assert!(evaluate(&alone).is_empty());
+        let mixed = counted(vec![vec![released, unknown]]);
+        assert_eq!(evaluate(&mixed), mixed.confidentiality);
+    }
+
+    #[test]
     fn a_release_is_decided_before_other_rules_add_alternatives() {
         let reader = Atom::SpaceReader {
             space: SPACE,

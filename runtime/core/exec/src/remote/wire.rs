@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use commonfabric_core_kernel::{
     Atom, CommandCapture, ExchangeUnit, ExternalIngest, IngestKind, IntegrityAtom, Label,
-    PinnedSource, RuntimeEnvironment,
+    PinnedSource, RuntimeEnvironment, UNKNOWN_LABEL_BYTES, UnknownAtom,
 };
 use commonfabric_core_store::schema::{key::Kind, packed::Layout};
 
@@ -15,6 +15,16 @@ use Failure::Refusal;
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COUNT: usize = 65536;
+const ATOM_LIMIT: Failure = Failure::Limit("an unknown atom of a label has more than 512 bytes");
+const LABEL_LIMIT: Failure =
+    Failure::Limit("the unknown atoms of a label have more than 16,384 bytes");
+
+fn within_limit(label: &FactoredLabel) -> Outcome<()> {
+    if label.unknown_bytes() > UNKNOWN_LABEL_BYTES {
+        return Err(LABEL_LIMIT);
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 struct Writer {
@@ -377,6 +387,7 @@ impl Wire for Evidence {
         if let Some(&slot) = w.labels.get(self) {
             return slot.write(w);
         }
+        within_limit(self)?;
         let slot = w.labels.len();
         w.count(slot)?;
         w.labels.insert(self.clone(), slot as u32);
@@ -401,9 +412,9 @@ impl Wire for Evidence {
                         .map_err(|_| Refusal)?,
                 );
             }
-            r.labels.push(Arc::new(
-                FactoredLabel::new(plain, units).map_err(|_| Refusal)?,
-            ));
+            let label = FactoredLabel::new(plain, units).map_err(|_| Refusal)?;
+            within_limit(&label)?;
+            r.labels.push(Arc::new(label));
         }
         r.labels.get(slot).cloned().ok_or(Refusal)
     }
@@ -495,10 +506,10 @@ impl Wire for Atom {
                 w.put(&[6])?;
                 x.write(w)
             }
-            Self::Unknown { name, body } => {
+            Self::Unknown(atom) => {
                 w.put(&[8])?;
-                name.write(w)?;
-                body.write(w)
+                w.blob(atom.name().as_bytes())?;
+                w.blob(atom.body())
             }
         }
     }
@@ -513,10 +524,10 @@ impl Wire for Atom {
                 environment: Wire::read(r)?,
             },
             6 => Self::Space(Wire::read(r)?),
-            8 => Self::Unknown {
-                name: Wire::read(r)?,
-                body: Wire::read(r)?,
-            },
+            8 => {
+                let atom = UnknownAtom::new(Wire::read(r)?, r.blob()?.to_vec());
+                Self::Unknown(Box::new(atom.ok_or(ATOM_LIMIT)?))
+            }
             _ => return Err(Refusal),
         })
     }
@@ -707,10 +718,7 @@ fn every_claim_that_may_travel_arrives_unchanged() {
             },
         },
         Atom::Space([4; 32]),
-        Atom::Unknown {
-            name: text(),
-            body: vec![0, 255],
-        },
+        Atom::Unknown(Box::new(UnknownAtom::new(text(), vec![0, 255]).unwrap())),
     ];
     let label = Label {
         confidentiality: readers.map(|atom| vec![atom]).into(),
@@ -729,6 +737,51 @@ fn every_claim_that_may_travel_arrives_unchanged() {
     };
     assert_eq!(Evidence::read(&mut reader), Ok(sent));
     assert!(reader.bytes.is_empty());
+}
+
+#[test]
+fn a_label_with_too_many_bytes_of_unknown_atoms_is_refused() {
+    let atom = |n: usize| {
+        let name = format!("{n:02}");
+        Atom::Unknown(Box::new(UnknownAtom::new(name, vec![7; 510]).unwrap()))
+    };
+    let label = |atoms: usize| -> Evidence {
+        let label = Label {
+            confidentiality: (0..atoms).map(|n| vec![atom(n)]).collect(),
+            ..Label::default()
+        };
+        Arc::new(FactoredLabel::try_from(label).unwrap())
+    };
+    let send = |label: &Evidence| {
+        let mut w = Writer::default();
+        label.write(&mut w).map(|()| w.bytes)
+    };
+    fn read<T: Wire>(bytes: &[u8]) -> Outcome<T> {
+        T::read(&mut Reader {
+            bytes,
+            labels: vec![],
+        })
+    }
+
+    let largest = label(32);
+    let bytes = send(&largest).unwrap();
+    assert_eq!(read::<Evidence>(&bytes).unwrap(), largest);
+    assert_eq!(send(&label(33)), Err(LABEL_LIMIT));
+
+    // A server that does not keep the limit sends the same form with one more.
+    let mut w = Writer::default();
+    0u32.write(&mut w).unwrap();
+    label(33).confidentiality().to_vec().write(&mut w).unwrap();
+    for _ in 0..2 {
+        w.count(0).unwrap();
+    }
+    assert_eq!(read::<Evidence>(&w.bytes), Err(LABEL_LIMIT));
+
+    let mut w = Writer::default();
+    w.put(&[8]).unwrap();
+    w.blob(b"name").unwrap();
+    w.blob(&[7; 509]).unwrap();
+    assert_eq!(read::<Atom>(&w.bytes), Err(ATOM_LIMIT));
 }
 
 #[test]
