@@ -9894,3 +9894,30 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "measures and checks nothing"]
+async fn time_signed_presses_on_an_added_page() {
+    let source = r#"
+import { handler, pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface State { presses: Default<number, 0> }
+const other = handler<void, State>((_, s) => { s.presses += 1; });
+export const Page = pattern((s: PatternState<State>) => ({
+  [UI]: <div><p>{s.presses}</p><button onClick={other(s)}>5</button></div>
+}));
+"#;
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, near, source, 1).await;
+    let app = instance(&mut owner, near, &lock, 2, &[]).await;
+    let plan = describe_app(&mut owner, app).await.plan_hash;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let (mut tab, session) = socket::signed_session(server.addr, 1).await;
+    let mut other = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    for tab in [&mut tab, &mut other] {
+        shows(open_view(tab, subscription(app.0, app.1, view)).await, "");
+    }
+    let target = (app.1, lock.handlers.active["entry#other"], plan);
+    socket::time_presses("added", (&mut tab, session, 1), &mut other, 10, target).await;
+    drop((tab, other));
+    server.stop().await;
+}

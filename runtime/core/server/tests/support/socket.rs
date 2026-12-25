@@ -551,3 +551,113 @@ pub async fn save_pattern(
     let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock).unwrap());
     (options.revision.unwrap(), lock.unwrap())
 }
+
+/// Opens a session that signs its events, as a browser does.
+#[allow(dead_code)]
+pub(super) async fn signed_session(
+    addr: SocketAddr,
+    signer: u8,
+) -> (Socket, commonfabric_core_protocol::interaction::Session) {
+    let understands = vec!["base".into(), "d52".into(), "d52-compact".into()];
+    let (socket, _, session) = open_session(
+        format!("ws://{addr}/ws"),
+        signer,
+        browser(),
+        None,
+        understands,
+    )
+    .await;
+    (socket, session.unwrap())
+}
+
+/// Presses a control of a mounted page 60 times with signed events, and prints
+/// the time until the first message and until the outcome, for the tab that
+/// presses and for another tab.
+#[allow(dead_code)]
+pub(super) async fn time_presses(
+    name: &str,
+    (tab, session, signer): (
+        &mut Socket,
+        commonfabric_core_protocol::interaction::Session,
+        u8,
+    ),
+    other: &mut Socket,
+    space: u8,
+    (instance, handler, plan): ([u8; 32], u32, [u8; 32]),
+) {
+    use commonfabric_core_protocol::interaction as wire;
+    let mut times = [vec![], vec![], vec![]];
+    for n in 1..=60_u64 {
+        // The tick has a fixed grid, so the presses must not follow it.
+        tokio::time::sleep(std::time::Duration::from_micros(3_000 + n * 1_370)).await;
+        let mut id = vec![0; 32];
+        id[..8].copy_from_slice(&n.to_le_bytes());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let mut signed = wire::Signed {
+            request_id: n.try_into().unwrap(),
+            session_slot: session.session_slot,
+            space: key(space).public_key().to_vec(),
+            body: wire::Body::Invoke(wire::Invocation {
+                branch: None,
+                client_event_id: id.clone(),
+                event_seq: n,
+                created_at_ms: now.unwrap().as_millis() as u64,
+                action: wire::Action::Event(Box::new(wire::Event {
+                    target: wire::Target {
+                        instance,
+                        handler,
+                        owning_row: None,
+                    },
+                    plan_hash: plan,
+                    arguments: vec![0; 4],
+                    authority: wire::Authority::Ordinary,
+                    session_scope_values: vec![],
+                    dependencies: vec![],
+                    after_burst_id: None,
+                    sealed_burst: None,
+                })),
+            }),
+            signature: vec![],
+        };
+        let payload = signed
+            .payload(
+                session.session_anchor,
+                None,
+                commonfabric_core_identity::sha256,
+            )
+            .unwrap();
+        signed.signature = key(signer).try_sign_cose(&payload).unwrap().to_vec();
+        let bytes = signed.encode().unwrap();
+        let began = std::time::Instant::now();
+        tab.send(Message::Binary(bytes.into())).await.unwrap();
+        let mut first = None;
+        loop {
+            let ServerMessage::Frame(frame) = receive(tab).await else {
+                panic!("Expected a frame")
+            };
+            first.get_or_insert(began.elapsed());
+            if let Some(o) = frame.outcomes.iter().find(|o| o.client_event_id == id) {
+                assert!(matches!(o.kind, Outcome::Committed { .. }), "{:?}", o.kind);
+                break;
+            }
+        }
+        times[1].push(began.elapsed());
+        times[0].push(first.unwrap());
+        receive(other).await;
+        times[2].push(began.elapsed());
+    }
+    for (what, times) in ["first message", "outcome", "other tab"]
+        .iter()
+        .zip(&mut times)
+    {
+        times.sort();
+        let at = |n: usize| times[n].as_secs_f64() * 1000.0;
+        println!(
+            "RESULT signed {name}, {what}: median {:.1} ms, fastest {:.1}, 9 of 10 under {:.1}, slowest {:.1}",
+            at(30),
+            at(0),
+            at(53),
+            at(59)
+        );
+    }
+}

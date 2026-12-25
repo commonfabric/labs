@@ -3078,3 +3078,26 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
     expected.sort_by_key(|vote| format!("{vote:?}"));
     assert_eq!(votes, expected);
 }
+
+#[tokio::test]
+#[ignore = "measures and checks nothing"]
+async fn time_signed_presses_on_a_root_page() {
+    let source = r#"
+import { handler, pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface State { presses: Default<number, 0> }
+const other = handler<void, State>((_, s) => { s.presses += 1; });
+export const Topics = pattern((s: PatternState<State>) => ({
+  [UI]: <div><p>{s.presses}</p><button onClick={other(s)}>5</button></div>
+}));
+"#;
+    let (dir, hash, lock) = seed_pattern(source);
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut tab, session) = socket::signed_view(addr, 7, hash, 1, view).await;
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let target = (tab.instance, lock.handlers.active["entry#other"], hash.0);
+    socket::time_presses("root", (&mut tab, session, 1), &mut other, 7, target).await;
+    drop((tab, other));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
