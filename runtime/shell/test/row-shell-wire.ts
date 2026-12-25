@@ -61,7 +61,7 @@ export async function open(
 ) {
   const challenge = decodeControl(await receive(socket));
   if (challenge.kind !== "challenge") throw new Error("Missing challenge");
-  const proof = device.open(
+  const proof = await device.open(
     new URL(socket.url),
     identity,
     challenge,
