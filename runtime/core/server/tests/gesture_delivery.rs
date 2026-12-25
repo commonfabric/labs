@@ -17,6 +17,8 @@ mod socket;
 mod bundle;
 #[path = "support/gesture.rs"]
 mod gesture;
+#[path = "gesture_delivery/missed_changes.rs"]
+mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
 
@@ -2164,7 +2166,7 @@ async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
 }
 
 /// The page reads nothing of the list whose row is removed, and only tests
-/// whether single values refer to one.
+/// whether single values refer to one. The browser evaluates such views.
 #[tokio::test]
 async fn a_page_follows_whether_a_single_value_still_refers_to_a_row() {
     let source = r#"import { type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
@@ -2174,6 +2176,8 @@ type State = {
   shared?: Stop;
   own?: PerUser<Stop>;
   open?: PerSession<Stop>;
+  kept?: PerSession<Stop>;
+  asked: Default<number, 0>;
 };
 const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
 const choose = handler<void, State>((_, s) => {
@@ -2182,6 +2186,13 @@ const choose = handler<void, State>((_, s) => {
   s.own = stop;
   s.open = stop;
 });
+const open = handler<void, State>((_, s) => { s.open = s.stops.at(0); });
+const keep = handler<void, State>((_, s) => { s.kept = s.open; });
+const next = handler<void, State>((_, s) => {
+  s.shared = s.stops.at(1);
+  s.open = s.stops.at(1);
+});
+const ask = handler<void, State>((_, s) => { s.asked += s.kept === undefined ? 1 : 10; });
 const remove = handler<void, State>((_, s) => {
   const stop = s.stops.at(0);
   if (stop !== undefined) s.stops.remove(stop);
@@ -2189,23 +2200,160 @@ const remove = handler<void, State>((_, s) => {
 export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <button onClick={add(s)}>Add</button>
   <button onClick={choose(s)}>Choose</button>
+  <button onClick={open(s)}>Open</button>
+  <button onClick={keep(s)}>Keep</button>
+  <button onClick={next(s)}>Next</button>
+  <button onClick={ask(s)}>Ask</button>
   <button onClick={remove(s)}>Remove</button>
   <b>{s.shared === undefined ? "none" : "chosen"}</b>
   <i>{s.own === undefined ? "none" : "chosen"}</i>
   <em>{s.open === undefined ? "none" : "chosen"}</em>
+  <strong>{s.kept === undefined ? "none" : "chosen"}</strong>
+  <span>{s.asked}</span>
+</main> }));"#;
+    let (none, chosen) = ("none", "chosen");
+    let texts = |app: &Harness, viewer: usize| {
+        let view = app.view(viewer);
+        assert!(!view.refused, "{viewer}");
+        ["b", "i", "em"].map(|tag| view.one(tag).text.clone())
+    };
+    let compiled = compile(source);
+    let signers = [1, 2];
+    let mut app = Harness::install(compiled.clone(), &signers).await;
+    for (viewer, button, shown) in [
+        (0, "Add", [none; 3]),
+        (0, "Choose", [chosen; 3]),
+        (1, "Choose", [chosen; 3]),
+        (0, "Remove", [none; 3]),
+        (0, "Add", [none; 3]),
+        (0, "Add", [none; 3]),
+        (0, "Choose", [chosen; 3]),
+    ] {
+        let done = app.fire(viewer, click(button)).await;
+        let committed = matches!(done.outcome, Some(Outcome::Committed { .. }));
+        assert!(committed, "{button}, {viewer}");
+        assert_eq!(texts(&app, viewer), shown, "{button}, {viewer}");
+    }
+    // The other page got all of it without an event of its own.
+    assert_eq!(texts(&app, 1), [chosen, none, none]);
+
+    // The page of an earlier build cannot read the names of the removed rows. It
+    // still shows the references to them, and its buttons work.
+    let older = app.join_older(2).await;
+    assert_eq!(texts(&app, older), [chosen, chosen, none]);
+
+    // The tab copies a reference from one of its values to another, and nothing
+    // is sent. The value that it copied then gets another row.
+    app.fire(1, click("Open")).await;
+    let kept = app.fire(1, click("Keep")).await;
+    assert!(kept.submission.event.is_none());
+    app.fire(1, click("Next")).await;
+    // The server does not know of the copy, so the tab goes on showing it. A
+    // handler that reads it finds nothing.
+    app.fire(0, click("Remove")).await;
+    assert_eq!(texts(&app, 0), [chosen, none, none]);
+    assert_eq!(texts(&app, 1), [chosen, none, chosen]);
+    assert_eq!(app.view(1).one("strong").text, chosen);
+    app.fire(1, click("Ask")).await;
+    assert_eq!(app.view(1).one("span").text, "1");
+    assert_eq!(app.view(1).one("strong").text, chosen);
+
+    app.fire(0, click("Remove")).await;
+    assert_eq!(texts(&app, 1), [none; 3]);
+    assert_eq!(texts(&app, older), [chosen, chosen, none]);
+    app.fire(older, click("Ask")).await;
+    assert_eq!(app.view(older).one("span").text, "2");
+
+    // Pages that open after the removal show the same.
+    let app = app.restart(compiled, &signers).await;
+    for viewer in 0..2 {
+        assert_eq!(texts(&app, viewer), [none; 3], "{viewer}");
+    }
+    app.shutdown().await;
+}
+
+/// Only the rows of another list name the removed row, and no value of the tab
+/// changes.
+#[tokio::test]
+async fn a_page_follows_whether_the_rows_of_a_list_still_refer_to_a_row() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, type PerSession, searchText, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+interface Link { stop?: Stop; note: string }
+type State = {
+  stops: Default<Stop[], []>;
+  links: Default<Link[], []>;
+  open?: PerSession<Stop>;
+};
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const link = handler<void, State>((_, s) => { s.links.push({ stop: s.stops.at(0), note: "boat" }); });
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={link(s)}>Link</button>
+  <button onClick={remove(s)}>Remove</button>
+  <b>{s.links.filter((l) => l.stop !== undefined).length}</b>
+  <i>{s.open === undefined ? "none" : "chosen"}</i>
+  <em>{searchText(s.links.filter((l) => l.stop !== undefined), "boat", { fields: (l) => [l.note] }).length}</em>
 </main> }));"#;
     let mut app = Harness::install(compile(source), &[1, 2]).await;
-    app.fire(0, click("Add")).await;
-    for viewer in 0..2 {
-        app.fire(viewer, click("Choose")).await;
-    }
-    for shown in ["chosen", "none"] {
+    for (button, linked) in [("Add", "0"), ("Link", "1"), ("Link", "2"), ("Remove", "0")] {
+        let done = app.fire(0, click(button)).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
         for viewer in 0..2 {
-            let texts = ["b", "i", "em"].map(|tag| app.view(viewer).one(tag).text.clone());
-            assert_eq!(texts, [shown; 3], "{viewer}");
+            let view = app.view(viewer);
+            assert!(!view.refused, "{button}, {viewer}");
+            assert_eq!(view.one("b").text, linked, "{button}, {viewer}");
+            assert_eq!(view.one("i").text, "none", "{button}, {viewer}");
+            assert_eq!(view.one("em").text, linked, "{button}, {viewer}");
         }
-        app.fire(0, click("Remove")).await;
     }
+    app.shutdown().await;
+}
+
+/// The index of the search does not know that the row is gone, so the search
+/// reads the list, which has more rows than an array can hold.
+#[tokio::test]
+async fn a_search_for_rows_with_a_reference_reads_a_long_list() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, searchText, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+interface Link { stop?: Stop; note: string }
+type State = {
+  stops: Default<Stop[], []>;
+  links: Default<Link[], []>;
+  chosen?: Stop;
+};
+const add = handler<void, State>((_, s) => {
+  s.stops.push({ name: "Harbor" });
+  s.chosen = s.stops.at(0);
+});
+const link = handler<void, State>((_, s) => {
+  for (let n = 0; n < 1000; n += 1) s.links.push({ stop: s.stops.at(0), note: "boat" });
+});
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={link(s)}>Link</button>
+  <button onClick={remove(s)}>Remove</button>
+  <ul>{searchText(s.links.filter((l) => FILTER), "boat", { fields: (l) => [l.note] }).slice(0, 2).map((hit) => <li>{hit.row.note}</li>)}</ul>
+</main> }));"#;
+    let source = source.replace("FILTER", "l.stop !== undefined");
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, click("Add")).await;
+    for _ in 0..5 {
+        let done = app.fire(0, click("Link")).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+    }
+    assert!(!app.view(0).refused);
+    assert_eq!(app.view(0).all("li").count(), 2);
+    app.fire(0, click("Remove")).await;
+    assert!(!app.view(0).refused);
+    assert_eq!(app.view(0).all("li").count(), 0);
     app.shutdown().await;
 }
 
@@ -3832,6 +3980,100 @@ async fn t_effect_9_one_commit_requests_an_answer_for_each_of_fifty_rows() {
 #[tokio::test]
 async fn rows_over_the_rate_are_asked_for_when_the_next_interval_starts() {
     assert_eq!(answers_for_a_viewer(100).await, [64, 36, 1]);
+}
+
+/// Both pages are computed before either request is sent. The request that is
+/// sent second counts the first one.
+#[tokio::test]
+async fn the_requests_of_all_viewers_count_toward_the_rate() {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+    use commonfabric_core_server::protocol::ServerMessage;
+    use commonfabric_core_store::{binding::Store, schema::Value};
+    use futures_util::SinkExt;
+    use std::collections::BTreeSet;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let source = r#"
+import {generateText,handler,pattern,UI,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {people: Default<number, 0>; ready: Default<boolean, false>; name: PerUser<Default<string, "">>};
+const step = handler<void, State>((_, s) => {
+  if (s.name === "") {
+    s.people = s.people + 1;
+    s.name = `person ${s.people}`;
+  } else {
+    s.ready = true;
+  }
+});
+export default pattern((s: PatternState<State>) => {
+  const reply = generateText({prompt: s.ready ? s.name : "", maxRequests: 1});
+  return {
+    step: step(s),
+    [UI]: <div>
+      <button onClick={step(s)}>Step</button>
+      <p>{reply.pending ? "pending" : reply.error ?? reply.result ?? "idle"}</p>
+    </div>
+  };
+});
+"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    installed::writer(dir.path(), 7, 2);
+    let models = json!({"model":{"default":"small","allowed":["small"]}});
+    let server = serve_requests(dir.path(), &compiled, "model", models).await;
+    let prompts = Default::default();
+    let service = tokio::spawn(answer_prompts(server.service, prompts, Default::default()));
+    let hash = PlanHash(compiled.plan_hash);
+    let lock = &compiled.updated_lock;
+    let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let mut browsers = vec![];
+    for signer in [1, 2] {
+        let address = server.ready.address;
+        let (browser, _) = socket::connect_view(address, 7, hash, signer, false, ui).await;
+        browsers.push(browser);
+    }
+    // Each person takes a name, and then the first one lets both pages ask.
+    for (click, person) in [(1, 0), (2, 1), (3, 0)] {
+        let browser = &mut browsers[person];
+        let mut event = socket::browser_event(browser, 7, hash, &[click; 32]);
+        event.handler = HandlerId(lock.handlers.active["entry#step"]);
+        event.arguments.clear();
+        let event = Message::Binary(Core::encode_event(&event).unwrap().into());
+        browser.send(event).await.unwrap();
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(browser).await else {
+                panic!("Expected an update")
+            };
+            if !frame.outcomes.is_empty() {
+                break;
+            }
+        }
+    }
+    for (browser, answer) in browsers.iter_mut().zip(["<person 1>", "<person 2>"]) {
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(browser).await else {
+                panic!("Expected an update")
+            };
+            if frame.deltas.iter().any(|d| has_text(&d.delta, answer)) {
+                break;
+            }
+        }
+    }
+    drop(browsers);
+    server.ready.stop.send(()).unwrap();
+    server.task.await.unwrap().unwrap();
+    service.abort();
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let mut rows = store.reader().unwrap();
+    let requests = rows
+        .read(|s| s.scan_relation(server.site.relation))
+        .unwrap();
+    let seconds = requests.iter().map(|row| match row.fields[&6] {
+        Value::Int(start) => start / 1000,
+        _ => panic!("missing start"),
+    });
+    assert_eq!(seconds.collect::<BTreeSet<_>>().len(), 2);
 }
 
 /// Shows an answer for each of `count` rows, then adds one row. Nothing but
@@ -5535,4 +5777,110 @@ export default pattern((s: PatternState<State>) => ({
     app.reload(1).await;
     assert_eq!(texts(app.view(1), "p"), shown);
     app.shutdown().await;
+}
+
+/// A field of the tab names a row that another tab removed, one that only
+/// another person may read, or one that never existed. A press with such a field
+/// goes on, and all three give the same answer (DATA-15).
+#[tokio::test]
+async fn a_press_goes_on_with_a_field_of_the_tab_that_names_no_row() {
+    let source = r#"
+import { type Default, handler, isUnavailable, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
+interface Row { name: string }
+interface State {
+  rows: PerUser<Default<Row[], []>>;
+  report: Default<string, "">;
+  chosen?: PerSession<FIELD>;
+}
+const add = handler<void, State>((_, s) => { s.rows.push({ name: "row" }); });
+const choose = handler<{ row: Row }, State>(({ row }, s) => {
+  s.chosen = VALUE;
+  s.report = s.chosen === undefined ? "none" : "chosen";
+});
+const report = handler<void, State>((_, s) => {
+  s.report = READ;
+});
+const remove = handler<void, State>((_, s) => {
+  const row = s.rows.at(0);
+  if (row !== undefined) s.rows.remove(row);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button><button onClick={remove(s)}>Remove</button>
+  <button onClick={report(s)}>Report</button><p>{s.report}</p>
+  {s.rows.map((row) => <div><button onClick={() => choose(s)({ row })}>Choose</button></div>)}
+</main> }));"#;
+    /// Presses "Report" and returns what the page states of the tab.
+    async fn stated(app: &mut Harness, viewer: usize) -> Vec<u8> {
+        let press = app.submit(viewer, click("Report"));
+        let values = press.event.as_ref().unwrap().session_values.clone();
+        app.settle(press).await;
+        values
+    }
+    let mut seen = vec![];
+    for (kind, field, value, read) in [
+        ("optional", "Row", "row", "s.chosen?.name ?? \"none\""),
+        (
+            "required",
+            "{ row: Row }",
+            "{ row }",
+            "s.chosen === undefined ? \"none\" : isUnavailable(s.chosen.row.name) ? \"gone\" : s.chosen.row.name",
+        ),
+    ] {
+        let source = source
+            .replace("FIELD", field)
+            .replace("VALUE", value)
+            .replace("READ", read);
+        let mut app = Harness::install(compile(&source), &[1, 1, 2]).await;
+        for viewer in [1, 1, 1, 1, 2] {
+            app.fire(viewer, click("Add")).await;
+        }
+        let mut values = vec![];
+        for row in 0..4 {
+            app.fire(0, click("Choose").nth(row)).await;
+            values.push(stated(&mut app, 0).await);
+        }
+        app.fire(2, click("Choose")).await;
+        let theirs = stated(&mut app, 2).await;
+        let removed = values[0].clone();
+        assert_eq!(removed.len(), theirs.len());
+        // The four values differ only in the identifiers of their rows.
+        let with = |id: &dyn Fn(usize) -> u8| -> Vec<u8> {
+            let same = |at: usize| values.iter().all(|value| value[at] == removed[at]);
+            (0..removed.len())
+                .map(|at| if same(at) { removed[at] } else { id(at) })
+                .collect()
+        };
+        let hidden = with(&|at| theirs[at]);
+        let never = with(&|at| removed[at] ^ 0x55);
+        app.fire(1, click("Remove")).await;
+        for (case, stated) in [
+            ("removed", &removed),
+            ("hidden", &hidden),
+            ("never", &never),
+        ] {
+            for name in ["Report", "Choose"] {
+                let mut press = app.submit(0, click(name).nth(0));
+                press.event.as_mut().unwrap().session_values = stated.clone();
+                let outcome = match app.settle(press).await.outcome {
+                    Some(Outcome::Committed { .. }) => "committed".to_string(),
+                    other => format!("{other:?}"),
+                };
+                let shown = app.view(1).one("p").text.clone();
+                seen.push((kind, case, name, outcome, shown));
+            }
+        }
+        app.shutdown().await;
+    }
+    for (kind, _, name, outcome, shown) in &seen {
+        let expected = match (*kind, *name) {
+            (_, "Choose") => "chosen",
+            ("optional", _) => "none",
+            _ => "gone",
+        };
+        assert_eq!(
+            (outcome.as_str(), shown.as_str()),
+            ("committed", expected),
+            "{seen:#?}"
+        );
+    }
 }

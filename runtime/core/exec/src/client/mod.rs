@@ -31,8 +31,6 @@ use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use image::optional_references;
 pub use image::{
     ConfirmedRow, Gone, MissingTarget, Replaced, RowEdit, SessionValue, Targets, decode_field,
     decode_rows, encode_field, encode_result, materialize, materialize_with,
@@ -55,6 +53,9 @@ pub struct BrowserPolicy {
     pub mounts: Option<Vec<views::Mount>>,
     /// Member slots that have no window in `mounts`.
     pub undrawn: Vec<views::Undrawn>,
+    /// Rows that optional references in the values of the page name and that
+    /// this reader does not find (DATA-15), in ascending order.
+    pub removed: Vec<Id>,
     /// The instance owning the subscription's session rows.
     pub instance: [u8; 32],
     /// Durable event targets for independently installed children.
@@ -2258,6 +2259,19 @@ impl BrowserCore {
             request.plan,
             snapshot.policy.partition,
         );
+        if !policy.removed.is_empty() {
+            let browser = self.session.as_ref().ok_or(Refusal::Missing)?;
+            let (session, _) = policy.session(browser, 0, &self.labels)?;
+            let reader = session.clearance();
+            image::settle_removed(
+                &mut world,
+                policy,
+                plan.executable(),
+                Some(&snapshot.decoded.referring),
+                reader,
+                &mut self.labels,
+            )?;
+        }
         for ((sub, field), rows) in &self.presence {
             if *sub == request.id {
                 world.presence.insert(field.clone(), rows.clone());

@@ -1931,6 +1931,14 @@ impl BrowserBindings {
             self.reader(actor.principal, policy.instance),
             &rows,
         )?;
+        if self.names_removed(actor) {
+            policy.removed = demand.removed(
+                image.sequenced(),
+                plan,
+                &self.reader(actor.principal, policy.instance),
+                rows.iter().chain(&support),
+            )?;
+        }
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         self.roots
@@ -2079,6 +2087,13 @@ impl BrowserBindings {
         self.finish_peer(peer, seq, labels, worlds, refusals, replacements, result)
     }
 
+    /// Whether a frame can name removed rows to this session. A page of an
+    /// earlier build cannot read such a frame.
+    fn names_removed(&self, actor: ActingSession) -> bool {
+        let session = self.roots.sessions.get(&actor.id);
+        session.is_some_and(|session| session.removed_rows)
+    }
+
     /// Work on a detached recipient. The sequencer cannot advance while a
     /// worker borrows the committed head and its clearance inputs.
     #[allow(clippy::too_many_arguments)]
@@ -2199,20 +2214,29 @@ impl BrowserBindings {
                             _ => {}
                         }
                     }
-                    if !demand.targets.is_empty()
-                        && changed.iter().any(|(k, _)| {
-                            k.lineage == plan.header.lineage
-                                && (demand.relations.contains(&k.relation)
-                                    || demand.targets.contains(&k.relation))
-                        })
-                    {
+                    let moved = changed.iter().any(|(k, _)| {
+                        k.lineage == plan.header.lineage
+                            && (demand.relations.contains(&k.relation)
+                                || demand.targets.contains(&k.relation))
+                    });
+                    // An event can bring a value of the tab and change no row.
+                    let named = self.names_removed(peer.actor);
+                    let moved = moved || named && demand.chosen != demand.chosen(plan);
+                    if !demand.targets.is_empty() && !moved {
+                        let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
+                        policy.removed.clone_from(&shown.removed);
+                    } else if !demand.targets.is_empty() {
                         let rows = world::rows(
                             root,
                             plan,
                             viewer.clone(),
                             demand.relations.iter().copied(),
                         )?;
-                        let support = demand.support(root, plan, viewer, &rows)?;
+                        let support = demand.support(root, plan, viewer.clone(), &rows)?;
+                        if named {
+                            let rows = rows.iter().chain(&support);
+                            policy.removed = demand.removed(root, plan, &viewer, rows)?;
+                        }
                         let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
                         for old in peer
                             .recipient
@@ -2361,7 +2385,9 @@ impl BrowserBindings {
                 }
                 let policy_changed = role_changed
                     || peer.recipient.policy(sub).is_none_or(|prior| {
-                        prior.mounts != policy.mounts || prior.undrawn != policy.undrawn
+                        prior.mounts != policy.mounts
+                            || prior.undrawn != policy.undrawn
+                            || prior.removed != policy.removed
                     })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;

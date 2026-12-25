@@ -117,6 +117,10 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `removed-rows`, a browser's policy can name the removed rows that
+  optional references of the page lead to (DATA-15). A page without it goes
+  on showing such a reference as present, and so does a page whose session
+  another server routes.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
@@ -160,6 +164,12 @@ and the initial session on a connection deterministically uses
 and signed `event` messages directly after `open` (while `micro` frames
 wait for `welcome`'s `micro_mac_key` and burst limits), and the server
 reads them only after it has sent `welcome`.
+
+A client that learns the server's identity from the description may connect
+before it has verified the description, at the location where it expects the
+socket. It sends no `open` until the description's signature holds. Where the
+signature does not hold, or the description states another location, the client
+closes that connection without an `open`.
 
 | Message | Direction | Carries |
 | --- | --- | --- |

@@ -1,55 +1,31 @@
 //! Two servers of one deployment, joined by streams in memory. A viewer's
 //! routed session on the consumer reads a profile that the source holds.
 
-use super::*;
-use commonfabric_core_abi::{
-    Core,
-    describe::{Describe, Described},
-    resolve::mount_delivery,
-};
+use super::{cluster::*, *};
+use commonfabric_core_abi::{Core, resolve::mount_delivery, source::SourceBundle};
+use commonfabric_core_client::{Condition, Save, parse_lenient};
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{BOOTSTRAP_EXECUTION_PROFILE, ExecutablePlan, TemplateNode, TypeDef, ViewId},
+    plan::{ExecutablePlan, TemplateNode},
 };
-use commonfabric_core_protocol::{
-    argument::{Argument, encode_arguments},
-    interaction::{self, Action, Authority, Body, Event, Invocation, Signed},
-    payload::{Edit, decode_projection},
-    session::{ClientKind, CoreSupport},
-};
+use commonfabric_core_protocol::{argument::Argument, session::ClientKind};
 use commonfabric_core_server::{
+    auth::Auth,
     directory::{
+        CreationPolicy,
         remote::{ImageKey, RemoteLookup},
         sharded_path,
     },
-    interconnect::{HostMsg, MAX_HOST_FRAME, StreamOpenHeader},
-    peer_protocol::{
-        Reader, Writer,
-        consumer::{LEASE, Limits, PeerConnector, RemoteExports, Route},
-    },
-    protocol::{
-        ClientMessage, Disposition, Outcome, ReasonClass, ServerMessage, SubscribeMessage,
-        ViewWindow,
-    },
+    http::serve_directory,
+    lifecycle::SessionConfig,
+    peer_protocol::consumer::{LEASE, Limits, RemoteExports, Route},
+    protocol::{ReasonClass, ServerMessage},
 };
 use commonfabric_core_store::events::PrincipalId;
-use futures_util::{FutureExt, StreamExt, stream::BoxStream};
-use std::{io, sync::Mutex};
-
-/// Paints a delivery for a page with the browser's core.
-fn paint(core: &mut Core, message: &ServerMessage) -> Vec<u8> {
-    let reply = core.deliver(&message.encode().unwrap());
-    assert!(reply.starts_with(b"CRAB\x01\0"), "{}", reply.escape_ascii());
-    let page = core.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
-    assert!(page.starts_with(b"CRAB\x01\0"), "{}", page.escape_ascii());
-    page
-}
+use tokio::net::TcpListener;
 
 /// The texts a view shows before the expected one if it has no glitch.
 const NOTHING: [&str; 0] = [];
-
-/// The authority of every server of the deployment.
-const AUTHORITY: &str = "peers.test";
 
 const HOME: &str = r#"
 import {pattern, handler, isUnavailable, type PatternState, type InstanceRef, type Default, type Wish}
@@ -146,123 +122,6 @@ export const Home = pattern((s: PatternState<State>)=>({
 }));
 "#;
 
-/// Joins the servers. The test says where each space is, and can hold up the
-/// streams.
-#[derive(Default)]
-struct Cluster {
-    servers: Mutex<BTreeMap<String, PeerAcceptor>>,
-    routes: Mutex<BTreeMap<[u8; 32], watch::Sender<Route>>>,
-    /// While set, no byte passes between the servers in either direction.
-    held: watch::Sender<bool>,
-    /// Each stream's first request.
-    opened: Mutex<Vec<Open>>,
-}
-
-impl Cluster {
-    fn join(&self, name: &str, host: &Host) {
-        let mut servers = self.servers.lock().unwrap();
-        servers.insert(name.into(), host.peers.clone());
-    }
-
-    fn route(&self, space: [u8; 32], route: Route) {
-        let mut routes = self.routes.lock().unwrap();
-        let sender = routes
-            .entry(space)
-            .or_insert_with(|| watch::Sender::new(Route::Unknown));
-        sender.send_replace(route);
-    }
-
-    fn serve(&self, space: [u8; 32], server: &str, epoch: u64) {
-        let server = server.into();
-        self.route(space, Route::Serving { server, epoch });
-    }
-
-    fn hold(&self, held: bool) {
-        self.held.send_replace(held);
-    }
-
-    fn opened(&self) -> Vec<Open> {
-        self.opened.lock().unwrap().clone()
-    }
-}
-
-/// Passes frames on while the servers are not held apart.
-async fn relay(
-    mut from: impl tokio::io::AsyncRead + Unpin,
-    mut to: impl tokio::io::AsyncWrite + Unpin,
-    mut held: watch::Receiver<bool>,
-) {
-    while let Ok(Some(frame)) = read_frame(&mut from, interconnect::MAX_FRAME_BYTES).await {
-        if held.wait_for(|held| !held).await.is_err() || write_frame(&mut to, &frame).await.is_err()
-        {
-            return;
-        }
-    }
-}
-
-/// The connector that the consumer holds.
-struct Peers(Arc<Cluster>);
-
-impl PeerConnector for Peers {
-    fn routes(&self, space: [u8; 32]) -> BoxStream<'static, Route> {
-        let route = {
-            let mut routes = self.0.routes.lock().unwrap();
-            let sender = routes
-                .entry(space)
-                .or_insert_with(|| watch::Sender::new(Route::Unknown));
-            sender.subscribe()
-        };
-        futures_util::stream::unfold((route, false), |(mut route, seen)| async move {
-            if seen {
-                route.changed().await.ok()?;
-            }
-            let current = route.borrow_and_update().clone();
-            Some((current, (route, true)))
-        })
-        .boxed()
-    }
-
-    fn connect(&self, server: String) -> BoxFuture<'static, io::Result<(Reader, Writer)>> {
-        let cluster = self.0.clone();
-        async move {
-            let acceptor = cluster.servers.lock().unwrap().get(&server).cloned();
-            let acceptor = acceptor.ok_or(io::ErrorKind::NotFound)?;
-            let (near, wire) = tokio::io::duplex(1 << 20);
-            let (far, source) = tokio::io::duplex(1 << 20);
-            let (reader, writer) = tokio::io::split(source);
-            acceptor.accept(reader, writer).await?;
-            let (mut requests, replies) = tokio::io::split(wire);
-            let (answers, mut asks) = tokio::io::split(far);
-            tokio::spawn(relay(answers, replies, cluster.held.subscribe()));
-            tokio::spawn(async move {
-                let first = read_frame(&mut requests, MAX_REQUEST_BYTES).await;
-                let Ok(Some(frame)) = first else { return };
-                let Ok(Framed {
-                    message: Request::Open(open),
-                    ..
-                }) = Framed::decode(&frame)
-                else {
-                    panic!("A peer stream starts with an open")
-                };
-                cluster.opened.lock().unwrap().push(open);
-                let mut held = cluster.held.subscribe();
-                if held.wait_for(|held| !held).await.is_ok()
-                    && write_frame(&mut asks, &frame).await.is_ok()
-                {
-                    relay(requests, asks, held).await;
-                }
-            });
-            let (reader, writer) = tokio::io::split(near);
-            Ok((Box::new(reader) as Reader, Box::new(writer) as Writer))
-        }
-        .boxed()
-    }
-
-    fn wake(&self, _space: [u8; 32]) -> BoxFuture<'static, io::Result<()>> {
-        async { Err(io::ErrorKind::Unsupported.into()) }.boxed()
-    }
-}
-
 /// A profile that a home on the consumer can refer to.
 struct Pair {
     cluster: Arc<Cluster>,
@@ -273,8 +132,6 @@ struct Pair {
     owner: Client,
     profile: Installed,
     home: Installed,
-    /// The public key of the home's space, which an event names.
-    space_key: Vec<u8>,
     /// The home's plan and its hash.
     plan: (ExecutablePlan, PlanHash),
 }
@@ -322,10 +179,7 @@ impl Pair {
 
         let mut local = consumer.client(OWNER).await;
         let home = consumer.install(&mut local, 10, home).await;
-        grant(&mut local, &home, READER, 13).await;
-        // The client that created the space keeps its key.
-        let kept = format!("journal-{OWNER}/{}.space", hex::encode(home.space()));
-        let space_key = std::fs::read(consumer.dir.path().join(kept)).unwrap();
+        grant(&mut local, &home, READER, Role::Reader, 13).await;
         let plan = plan_of(&consumer, &home).await;
         Self {
             cluster,
@@ -334,7 +188,6 @@ impl Pair {
             view,
             owner,
             profile,
-            space_key,
             home,
             plan,
         }
@@ -347,96 +200,9 @@ impl Pair {
 
     async fn session_of(&self, viewer: u8, kind: &ClientKind) -> Session {
         let evidence = self.consumer.evidence(viewer);
-        let (address, config) = self.consumer.router.clone();
-        let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-        let connecting = endpoint.connect_with(config, address, "host.test").unwrap();
-        let connection = connecting.await.unwrap();
-        let header = StreamOpenHeader {
-            session_id: [viewer; 16],
-            principal: PrincipalId(evidence.principal),
-            space: self.home.name().parse().unwrap(),
-            target_epoch: 1,
-            binding: Some(SessionBinding {
-                slot: evidence.binding.slot,
-                anchor: evidence.binding.anchor,
-                render_validity_ms: evidence.binding.render_validity_ms,
-                public_key: Box::new(evidence.binding.public_key.as_slice().try_into().unwrap()),
-            }),
-            extensions: Default::default(),
-        }
-        .with_binding_proof(evidence.binding_proof.clone())
-        .with_client_kind(kind);
-        let (mut send, recv) = connection.open_bi().await.unwrap();
-        send.write_all(&header.encode()).await.unwrap();
-        let mut session = Session {
-            _endpoint: endpoint,
-            _connection: connection,
-            send,
-            recv,
-            viewer,
-            binding: evidence.binding,
-            sequence: 0,
-        };
-        // A session names only instances that the server has told it of.
-        let describe = Describe {
-            request_id: 3,
-            space: self.home.space(),
-            instance: self.home.row(),
-        };
-        session.send(describe.encode().unwrap()).await;
-        assert!(Described::decode(&session.receive().await).is_some());
-        session
-    }
-
-    /// Calls the home's verb `verb` with one argument, as client event `n`.
-    async fn call(&self, session: &mut Session, verb: &str, argument: Argument, n: u8) {
-        let (plan, hash) = &self.plan;
-        let (id, handler) = plan
-            .handlers
-            .values()
-            .find_map(|handler| {
-                let id = handler.exported_verb?;
-                (plan.interface.verbs[&id].name.current == verb.into()).then_some((id, handler))
-            })
-            .unwrap();
-        let TypeDef::Row { fields } = &plan.types[handler.argument_row_type.0 as usize] else {
-            panic!("A verb takes a row")
-        };
-        let field = fields.first_key_value().unwrap().0.0;
-        session.sequence += 1;
-        let mut signed = Signed {
-            request_id: session.sequence,
-            session_slot: session.binding.slot,
-            space: self.space_key.clone(),
-            body: Body::Invoke(Invocation {
-                branch: None,
-                client_event_id: vec![n; 16],
-                event_seq: session.sequence.into(),
-                created_at_ms: now(),
-                action: Action::Event(Box::new(Event {
-                    target: interaction::Target {
-                        instance: self.home.row(),
-                        handler: id.0,
-                        owning_row: None,
-                    },
-                    plan_hash: hash.0,
-                    after_burst_id: None,
-                    sealed_burst: None,
-                    arguments: encode_arguments(&[(field, argument)].into()).unwrap(),
-                    dependencies: vec![],
-                    session_scope_values: vec![],
-                    authority: Authority::Ordinary,
-                })),
-            }),
-            signature: vec![],
-        };
-        let anchor = session.binding.anchor;
-        let payload = signed
-            .payload(anchor, None, commonfabric_core_identity::sha256)
-            .unwrap();
-        let signature = key(session.viewer).try_sign_cose(&payload).unwrap();
-        signed.signature = signature.to_vec();
-        session.send(signed.encode().unwrap()).await;
+        self.consumer
+            .session(&evidence, viewer, kind, &self.home)
+            .await
     }
 
     fn reference(&self) -> Argument {
@@ -448,7 +214,8 @@ impl Pair {
 
     /// Puts the profile on the owner's home.
     async fn add(&self, session: &mut Session, n: u8) {
-        self.call(session, "add", self.reference(), n).await;
+        let profile = vec![("profile", self.reference())];
+        session.call("add", profile, n).await;
         session.committed().await;
     }
 
@@ -505,34 +272,16 @@ impl Pair {
         }
     }
 
-    /// Opens the view of the names in `session`.
-    async fn follow(&self, session: &mut Session) {
-        self.follow_view(session, "names").await;
-    }
-
-    async fn follow_view(&self, session: &mut Session, name: &str) {
-        let mut outputs = self.plan.0.interface.outputs.iter();
-        let view = outputs
-            .find(|(_, output)| output.name.current == name.into())
-            .unwrap()
-            .0;
-        self.open(session, *view).await;
-    }
-
     /// Opens the home's page as a browser does.
     async fn open_page(&self) -> Session {
-        let browser = ClientKind::Engine(CoreSupport {
-            formats: vec![1],
-            profiles: vec![BOOTSTRAP_EXECUTION_PROFILE.0],
-        });
-        let mut session = self.session_of(OWNER, &browser).await;
+        let mut session = self.session_of(OWNER, &browser()).await;
         let mut templates = self.plan.0.templates.values();
         let page = templates
             .find(|template| {
                 matches!(&template.root, TemplateNode::Element { tag, .. } if *tag == "main".into())
             })
             .unwrap();
-        self.open(&mut session, page.view).await;
+        session.open(page.view.0).await;
         session
     }
 
@@ -565,31 +314,8 @@ impl Pair {
 
     /// Creates an instance of `source` in the home's space.
     async fn neighbor(&self, owner: &mut Client, n: u8, source: &str) -> Address {
-        let base = &self.home.base;
-        let saved = self.consumer.save(owner, base, n, source).await;
-        let args = json!({"lineage": saved["lineage"], "bindings": {}, "root": false});
-        let reply = call(owner, &format!("{base}/instantiate"), args, n + 1).await;
-        parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap()
-    }
-
-    async fn open(&self, session: &mut Session, view: ViewId) {
-        let subscribe = ClientMessage::Subscribe(SubscribeMessage {
-            sub_id: 1,
-            request_id: 9,
-            space: self.home.space().to_vec(),
-            instance: self.home.row().to_vec(),
-            view: view.0,
-            parameters: vec![],
-            window: ViewWindow {
-                cursor: vec![],
-                count: 10,
-            },
-            held_plan_hashes: vec![],
-            positions: None,
-            include_changes: false,
-            session_values: vec![],
-        });
-        session.send(subscribe.encode().unwrap()).await;
+        let made = self.consumer.instance(owner, &self.home.base, n, source);
+        made.await.instance
     }
 
     async fn rename(&mut self, n: u8) {
@@ -604,126 +330,6 @@ impl Pair {
     }
 }
 
-/// One routed session.
-struct Session {
-    _endpoint: quinn::Endpoint,
-    _connection: quinn::Connection,
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
-    viewer: u8,
-    binding: Binding,
-    /// How many events it has signed.
-    sequence: u32,
-}
-
-impl Session {
-    async fn send(&mut self, message: Vec<u8>) {
-        write_frame(&mut self.send, &message).await.unwrap();
-    }
-
-    async fn receive(&mut self) -> Vec<u8> {
-        let frame = timeout(LIMIT, read_frame(&mut self.recv, MAX_HOST_FRAME)).await;
-        let frame = frame.unwrap().unwrap().expect("The session ended");
-        match HostMsg::decode(&frame).unwrap() {
-            HostMsg::Crab(message) => message,
-            other => panic!("{other:?}"),
-        }
-    }
-
-    async fn next(&mut self) -> ServerMessage {
-        let message = self.receive().await;
-        ServerMessage::decode_positioned(&message).unwrap().0
-    }
-
-    /// The outcome of the next event that settles.
-    async fn outcome(&mut self) -> Outcome {
-        loop {
-            if let ServerMessage::Frame(frame) = self.next().await {
-                let mut settled = frame.replies.into_iter().chain(frame.outcomes);
-                if let Some(event) = settled.next() {
-                    return event.kind;
-                }
-            }
-        }
-    }
-
-    async fn committed(&mut self) {
-        match self.outcome().await {
-            Outcome::Committed { .. } => (),
-            Outcome::Receipt(receipt)
-                if matches!(receipt.disposition, Disposition::Committed { .. }) => {}
-            other => panic!("{other:?}"),
-        }
-    }
-
-    async fn rejected(&mut self) -> ReasonClass {
-        match self.outcome().await {
-            Outcome::Rejected { reason } => reason.class(),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    /// Reads updates of the followed view until one shows `name`. Returns the
-    /// other texts that it showed first.
-    async fn shows(&mut self, name: &str) -> Vec<String> {
-        let mut before = vec![];
-        loop {
-            let (rows, delta) = match self.next().await {
-                ServerMessage::First(first) => (first.rows, false),
-                ServerMessage::Frame(mut frame) if !frame.deltas.is_empty() => {
-                    (frame.deltas.remove(0).delta, true)
-                }
-                _ => continue,
-            };
-            for edit in decode_projection(&rows, delta).unwrap().values().flatten() {
-                let Edit::Update { fields, .. } = edit else {
-                    continue;
-                };
-                for field in fields.values().flatten() {
-                    if let Some(Value::Text(bytes)) = &field.value {
-                        let text = String::from_utf8(bytes.clone()).unwrap();
-                        if text == name {
-                            return before;
-                        }
-                        before.push(text);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// A page in the browser's core.
-#[derive(Default)]
-struct Page {
-    core: Core,
-    received: u64,
-}
-
-impl Page {
-    /// Paints updates of the page until one paints `text`.
-    async fn shows(&mut self, session: &mut Session, text: &str) {
-        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        loop {
-            let mut message = session.next().await;
-            self.received += 1;
-            match &mut message {
-                ServerMessage::First(first) => first.seq = self.received,
-                ServerMessage::Frame(frame) => frame.seq = self.received,
-                ServerMessage::Refusal(refusal) => panic!("No page: {:?}", refusal.reason),
-                _ => {
-                    self.received -= 1;
-                    continue;
-                }
-            }
-            let painted = paint(&mut self.core, &message);
-            if painted.windows(text.len()).any(|part| part == text) {
-                return;
-            }
-        }
-    }
-}
-
 /// XSPACE-66, T-XSPACE-19. An event that names a remote instance waits for it
 /// while others commit, and the view then shows the remote value.
 #[tokio::test(flavor = "multi_thread")]
@@ -731,14 +337,16 @@ async fn a_home_reads_a_profile_that_another_server_holds() {
     let pair = Pair::start().await;
     pair.cluster.hold(true);
     let (mut first, mut second) = (pair.session(OWNER).await, pair.session(OWNER).await);
-    pair.call(&mut first, "add", pair.reference(), 1).await;
+    first
+        .call("add", vec![("profile", pair.reference())], 1)
+        .await;
     let text = Argument::Text("written".into());
-    pair.call(&mut second, "write", text, 2).await;
+    second.call("write", vec![("text", text)], 2).await;
     second.committed().await;
     pair.cluster.hold(false);
     first.committed().await;
 
-    pair.follow(&mut second).await;
+    second.follow("names").await;
     second.shows("Ada").await;
     // XSPACE-59. The source learns which space the read came from.
     let opened = pair.cluster.opened();
@@ -747,7 +355,9 @@ async fn a_home_reads_a_profile_that_another_server_holds() {
     assert_eq!(opened[0].visited_path, [pair.home.space()]);
 
     // A handler can store the reference but not read through it.
-    pair.call(&mut first, "copy", pair.reference(), 3).await;
+    first
+        .call("copy", vec![("profile", pair.reference())], 3)
+        .await;
     assert_eq!(first.rejected().await, ReasonClass::Unavailable);
     pair.stop().await;
 }
@@ -757,7 +367,7 @@ async fn a_commit_on_the_source_updates_the_view_on_the_consumer() {
     let mut pair = Pair::start().await;
     let mut session = pair.session(OWNER).await;
     pair.add(&mut session, 1).await;
-    pair.follow(&mut session).await;
+    session.follow("names").await;
     session.shows("Ada").await;
     pair.rename(20).await;
     // The view never goes back to waiting in between.
@@ -770,17 +380,17 @@ async fn a_commit_on_the_source_updates_the_view_on_the_consumer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn viewers_at_different_cuts_of_one_space_do_not_disturb_each_other() {
     let mut pair = Pair::start().await;
-    grant(&mut pair.owner, &pair.profile, READER, 20).await;
+    grant(&mut pair.owner, &pair.profile, READER, Role::Reader, 20).await;
     let mut owner = pair.session(OWNER).await;
     let mut reader = pair.session(READER).await;
     pair.add(&mut owner, 1).await;
-    pair.follow(&mut owner).await;
+    owner.follow("names").await;
     owner.shows("Ada").await;
     // A commit that changes no export leaves the owner's image where it is,
     // and the reader's first image is newer.
     let visit = format!("{}/visit", pair.profile.instance);
     call(&mut pair.owner, &visit, json!({}), 21).await;
-    pair.follow(&mut reader).await;
+    reader.follow("names").await;
     reader.shows("Ada").await;
     pair.rename(22).await;
     assert_eq!(owner.shows("Grace").await, NOTHING);
@@ -795,7 +405,7 @@ async fn a_value_that_is_not_renewed_disappears_when_its_lease_ends() {
     let mut pair = Pair::start().await;
     let mut session = pair.session(OWNER).await;
     pair.add(&mut session, 1).await;
-    pair.follow(&mut session).await;
+    session.follow("names").await;
     session.shows("Ada").await;
     pair.cluster.hold(true);
     let held = std::time::Instant::now();
@@ -819,12 +429,12 @@ async fn a_revocation_on_the_source_empties_the_view_on_the_consumer() {
     let mut reader = pair.session(READER).await;
     pair.add(&mut owner, 1).await;
     // Not a member of the profile's space yet.
-    pair.follow(&mut reader).await;
+    reader.follow("names").await;
     reader.shows("syncing").await;
-    grant(&mut pair.owner, &pair.profile, READER, 20).await;
+    grant(&mut pair.owner, &pair.profile, READER, Role::Reader, 20).await;
     reader.shows("Ada").await;
 
-    pair.follow(&mut owner).await;
+    owner.follow("names").await;
     owner.shows("Ada").await;
     let args = json!({"subject": hex::encode(id(READER))});
     let revoke = format!("{}/revoke", pair.profile.base);
@@ -886,7 +496,7 @@ async fn a_view_follows_its_source_to_another_server() {
     let mut pair = Pair::start().await;
     let mut session = pair.session(OWNER).await;
     pair.add(&mut session, 1).await;
-    pair.follow(&mut session).await;
+    session.follow("names").await;
     session.shows("Ada").await;
 
     let next = Host::start_with(Some(AUTHORITY), None).await;
@@ -911,7 +521,7 @@ async fn a_view_follows_its_source_off_its_own_server() {
     let mut pair = Pair::start_with("consumer", HOME, PROFILE).await;
     pair.add_in_place().await;
     let mut session = pair.session(OWNER).await;
-    pair.follow(&mut session).await;
+    session.follow("names").await;
     session.shows("Ada").await;
     assert!(pair.cluster.opened().is_empty());
 
@@ -934,7 +544,7 @@ async fn a_view_follows_its_source_onto_its_own_server() {
     let mut pair = Pair::start().await;
     let mut session = pair.session(OWNER).await;
     pair.add(&mut session, 1).await;
-    pair.follow(&mut session).await;
+    session.follow("names").await;
     session.shows("Ada").await;
 
     let space = pair.profile.space();
@@ -958,7 +568,7 @@ async fn a_view_opened_during_a_move_shows_its_source_once_it_reopens() {
     let name = pair.profile.name().to_owned();
     pair.consumer.gate.seal(&name);
     pair.consumer.spaces.evict_space(&name).await.unwrap();
-    pair.follow(&mut session).await;
+    session.follow("names").await;
     session.shows("syncing").await;
     pair.consumer.gate.open(&name, 1);
     session.shows("Ada").await;
@@ -975,7 +585,7 @@ async fn a_view_keeps_what_it_wished_from_a_home_that_is_away() {
     let mut owner = pair.consumer.client(OWNER).await;
     let own = pair.install_root(&mut owner, 60, PROFILE, true).await;
     let mut session = pair.session(OWNER).await;
-    pair.follow_view(&mut session, "own").await;
+    session.follow("own").await;
     session.shows("Ada").await;
 
     let name = own.name();
@@ -1163,11 +773,11 @@ async fn a_board_shows_the_source_of_its_card_once_it_reopens() {
     pair.consumer.spaces.evict_space(&name).await.unwrap();
     let mut session = pair.open_page().await;
     let mut page = Page::default();
-    page.shows(&mut session, "syncing").await;
+    page.wait(&mut session, "syncing").await;
     pair.consumer.gate.open(&name, 1);
-    page.shows(&mut session, "Ada").await;
+    page.wait(&mut session, "Ada").await;
     pair.rename(30).await;
-    page.shows(&mut session, "Grace").await;
+    page.wait(&mut session, "Grace").await;
     drop(owner);
     pair.stop().await;
 }
@@ -1188,7 +798,7 @@ async fn a_page_stays_when_a_profile_of_another_server_loses_its_name() {
     pair.add(&mut session, 1).await;
     let mut session = pair.open_page().await;
     let mut page = Page::default();
-    page.shows(&mut session, "Ada").await;
+    page.wait(&mut session, "Ada").await;
     let without = DRAWN.replace("name: s.name, ", "");
     assert_ne!(without, DRAWN);
     let mut lock = saved["lock"].clone();
@@ -1208,7 +818,7 @@ async fn a_page_stays_when_a_profile_of_another_server_loses_its_name() {
         let saved = pair.owner.send_save(&base, save).await.unwrap();
         assert_eq!(saved["status"], "committed", "{saved}");
         lock = saved["lock"].clone();
-        page.shows(&mut session, shown).await;
+        page.wait(&mut session, shown).await;
     }
     pair.stop().await;
 }
