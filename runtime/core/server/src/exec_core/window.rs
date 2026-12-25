@@ -404,6 +404,19 @@ pub(crate) struct Rendered {
     pub providers: BTreeMap<[u8; 32], PlanHash>,
 }
 
+impl Rendered {
+    /// Whether the view must not replace what a page shows (CLIENT-25), because a
+    /// value that can still arrive is missing. `shown` is what the page has, or
+    /// none if only the page knows it.
+    pub fn loses(&self, shown: Option<(&views::Image, &[views::Mount])>) -> bool {
+        let parts = self.policy.mounts.as_deref().unwrap_or_default();
+        views::syncing(&self.image, parts)
+            && shown.is_none_or(|(image, mounts)| {
+                views::loses(image, &self.image) || views::parts_lose(mounts, parts)
+            })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReadFailure {
     pub cause: commonfabric_core_exec::Refusal,

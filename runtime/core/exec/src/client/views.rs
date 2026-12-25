@@ -40,6 +40,77 @@ pub fn has_reason(image: &Image) -> bool {
     image.values().any(|output| output.reason.is_some())
 }
 
+/// The reason of a gap that a value can still fill (VIEW-79).
+const SYNCING: Option<UnavailableReason> = Some(UnavailableReason::Syncing);
+
+/// Whether a value or the rows of a list can still arrive.
+pub fn syncing(image: &Image, mounts: &[Mount]) -> bool {
+    let missing = |row: &Row| row.fields.values().any(|field| field.reason == SYNCING);
+    let mut parts = mounts
+        .iter()
+        .flat_map(|part| part.changes.values().flatten());
+    image.values().any(|output| {
+        let mut rows = output.rows.iter().chain(output.support.values());
+        output.reason == SYNCING || rows.any(missing)
+    }) || parts.any(|edit| match edit {
+        Edit::Reason(reason) => *reason == SYNCING,
+        Edit::Update { fields, .. } => fields.values().flatten().any(|f| f.reason == SYNCING),
+        _ => false,
+    })
+}
+
+/// Whether `next` has a gap that a value can still fill in the place of a value,
+/// or of the rows of a list, that `old` shows.
+pub fn loses(old: &Image, next: &Image) -> bool {
+    let row = |before: &Row, after: &Row| {
+        (after.fields.iter()).any(|(id, field)| {
+            let shown = || before.fields.get(id).is_some_and(|old| old.value.is_some());
+            field.reason == SYNCING && shown()
+        })
+    };
+    next.iter().any(|(slot, after)| {
+        let Some(before) = old.get(slot) else {
+            return false;
+        };
+        let rows: PlanMap<_, _> = before.rows.iter().map(|row| (row.id, row)).collect();
+        after.reason == SYNCING && !before.rows.is_empty()
+            || (after.rows.iter()).any(|after| rows.get(&after.id).is_some_and(|b| row(b, after)))
+            || (after.support.iter())
+                .any(|(key, after)| before.support.get(key).is_some_and(|b| row(b, after)))
+    })
+}
+
+/// [`loses`] for the parts of a page, which are complete in each delivery.
+pub fn parts_lose(old: &[Mount], next: &[Mount]) -> bool {
+    let place = |part: &Mount| (part.template, part.row, part.slot, part.instance);
+    let shown = |part: &Mount, slot: &Slot, row: Option<(Id, u32)>| {
+        let mut before = old.iter().filter(|old| place(old) == place(part));
+        before.any(|old| {
+            let mut edits = old.changes.get(slot).into_iter().flatten();
+            edits.any(|edit| match (edit, row) {
+                (Edit::Update { support, .. }, None) => support.is_none(),
+                (Edit::Update { id, fields, .. }, Some((row, field))) => {
+                    let value = fields.get(&field).and_then(Option::as_ref);
+                    *id == row && value.is_some_and(|value| value.value.is_some())
+                }
+                _ => false,
+            })
+        })
+    };
+    next.iter().any(|part| {
+        let mut edits =
+            (part.changes.iter()).flat_map(|(slot, edits)| edits.iter().map(move |e| (slot, e)));
+        edits.any(|(slot, edit)| match edit {
+            Edit::Reason(reason) => *reason == SYNCING && shown(part, slot, None),
+            Edit::Update { id, fields, .. } => fields.iter().any(|(&column, field)| {
+                let reason = field.as_ref().and_then(|field| field.reason);
+                reason == SYNCING && shown(part, slot, Some((*id, column)))
+            }),
+            _ => false,
+        })
+    })
+}
+
 /// Zero is the subscription window. Positive ordinals identify distinct
 /// list windows in the verified template table, shared by both builds.
 pub type Slot = (ViewId, u32);
@@ -2382,6 +2453,69 @@ mod tests {
         apply(&mut image, &edits).unwrap();
         assert_eq!(image, after);
         assert!(diff(&image, &after).is_empty());
+    }
+
+    /// Only a gap in the place of something that the page shows takes it away.
+    #[test]
+    fn a_page_loses_a_value_or_a_list_that_it_shows() {
+        let slot = (ViewId(1), 0);
+        let page = |rows: &[(u8, Option<Stored>)], reason| {
+            let rows = rows.iter().map(|(id, value)| Row {
+                id: Id::from_bytes([*id; 32]),
+                label: Label::default(),
+                fields: PlanTable::from([(
+                    1,
+                    Field {
+                        reason: value.is_none().then_some(UnavailableReason::Syncing),
+                        value: value.clone(),
+                        ..withheld()
+                    },
+                )]),
+            });
+            let output = Output {
+                rows: rows.collect(),
+                reason,
+                ..Default::default()
+            };
+            Image::from([(slot, output)])
+        };
+        let one = Some(Stored::Int(1));
+        let gap = Some(UnavailableReason::Syncing);
+        for (before, after, lost) in [
+            (
+                page(&[(1, one.clone())], None),
+                page(&[(1, None)], None),
+                true,
+            ),
+            (page(&[(1, None)], None), page(&[(1, None)], None), false),
+            (
+                page(&[(1, one.clone())], None),
+                page(&[(1, one.clone()), (2, None)], None),
+                false,
+            ),
+            (page(&[(1, one.clone())], None), page(&[], None), false),
+            (page(&[(1, one.clone())], None), page(&[], gap), true),
+            (page(&[], None), page(&[], gap), false),
+            (page(&[], gap), page(&[], gap), false),
+        ] {
+            assert_eq!(loses(&before, &after), lost, "{before:?} {after:?}");
+            let part = |image: &Image| Mount {
+                parent: 0,
+                template: TemplateId(1),
+                row: Id::from_bytes([7; 32]),
+                slot: 0,
+                instance: Id::from_bytes([8; 32]),
+                plan: PlanHash([9; 32]),
+                view: slot.0,
+                changes: diff(&Default::default(), image),
+            };
+            let (old, next) = ([part(&before)], [part(&after)]);
+            assert_eq!(parts_lose(&old, &next), lost, "{before:?} {after:?}");
+            // Another instance in the same place is another part.
+            let mut other = old;
+            other[0].instance = Id::from_bytes([10; 32]);
+            assert!(!parts_lose(&other, &next));
+        }
     }
 
     #[test]

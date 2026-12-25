@@ -434,11 +434,16 @@ states what a committed outcome and a refusal carry:
   reads, such as the viewer's home, is in use or cannot be read at the
   moment and the view cannot open without it (VIEW-79). A `subscribe` with
   `once` gets no update later. It is also answered `busy` where the view
-  could open, if a space that it reads is in use. The client keeps what it
-  shows, marks the view as loading, and asks again after the stated time. A
-  `busy` that names the `subscribe` of an open view ends that view, for
-  example because its space moves to another server. The client then
-  subscribes again in the same way.
+  could open, if a space that it reads is in use. A `subscribe` with
+  `positions` is answered `busy` where the view could open with a gap for a
+  value that can still arrive (VIEW-79), because the client can already
+  show that value. The client keeps what it shows, marks the view as
+  loading, and asks again after the stated time. An open view gets no
+  update that would replace a value, or the rows of a list, by such a gap.
+  The next update after the value has arrived carries all changes. A `busy`
+  that names the `subscribe` of an open view ends that view, for example
+  because its space moves to another server. The client then subscribes
+  again in the same way.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not
