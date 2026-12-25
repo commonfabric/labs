@@ -528,6 +528,10 @@ impl Read<'_> {
                     !projection.expired.contains(&relation)
                         && !self.policy.inputs.values().any(|f| f.relation == relation)
                 };
+                // An older instance can declare an index that the table lacks.
+                let has_indexes = |relation| {
+                    snapshot.has_indexes(key(plan, relation), &plan.relations[&relation])
+                };
                 let lineage = plan.header.lineage;
                 let ready = if !restrict_index {
                     self.sites
@@ -644,7 +648,9 @@ impl Read<'_> {
                             && plan.relations[&relation].scope == Scope::PerSpace
                             && !self.host.has_instances(self.policy.instance)
                         {
-                            scoped = if plan.interface.index_reads.contains_key(&view.query) {
+                            scoped = if plan.interface.index_reads.contains_key(&view.query)
+                                && has_indexes(relation)
+                            {
                                 evaluator.with_instance_prefix(
                                     view.query,
                                     snapshot,
@@ -663,7 +669,8 @@ impl Read<'_> {
                                         ((projection.loaded.contains(&r)
                                             || projection.activated.contains(&r)
                                             || missing_inputs.contains(&r))
-                                            && stored_collection(r))
+                                            && stored_collection(r)
+                                            && has_indexes(r))
                                         .then(|| directory.collection_instance(r))
                                     },
                                 )
@@ -706,7 +713,7 @@ impl Read<'_> {
                             reader = &bounded;
                         }
                         let source = source
-                            .filter(|_| !restrict_index)
+                            .filter(|&relation| !restrict_index && has_indexes(relation))
                             .map(|relation| indexed::Source::Sqlite(snapshot, key(plan, relation)));
                         let access = source.map(|s| indexed::Access {
                             source: s,

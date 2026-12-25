@@ -734,7 +734,7 @@ impl Live {
             return None;
         }
         if branch.is_none() || linked {
-            lock = self.core.lineage_lock(row.lineage).ok().flatten();
+            lock = self.core.instance_lock(row.lineage, hash).ok().flatten();
         }
         Some(InstancePlan {
             existence,
@@ -1059,15 +1059,12 @@ pub(super) struct Demand {
     pub window: ViewWindow,
     projection: Option<Vec<u32>>,
     image: Image,
-    /// Whether the last window ended before the last row.
-    more: bool,
-    /// Whether the last change of the space left this directory view as it was.
-    pub(super) unchanged: bool,
     pub branch: Option<u64>,
     presented: Option<commonfabric_core_exec::space_instance::Presentation>,
     row: Option<crate::describe::ReferencedRow>,
-    /// Whether the last release of the view `requests` changed nothing.
+    /// Whether the last release of this directory view changed nothing.
     pub(super) unchanged: bool,
+    /// Whether the last window ended before the last row.
     more: bool,
     pub(super) parameters: Vec<u8>,
     pub(super) application: Option<super::application::Subscription>,
@@ -1112,8 +1109,6 @@ impl Demand {
                 window: request.window,
                 projection: None,
                 image: Image::new(),
-                more: false,
-                unchanged: false,
                 application: Some(read),
             });
         }
@@ -1180,8 +1175,6 @@ impl Demand {
             projection: options.projection.clone(),
             application: None,
             image: Image::new(),
-            more: false,
-            unchanged: false,
         })
     }
 
