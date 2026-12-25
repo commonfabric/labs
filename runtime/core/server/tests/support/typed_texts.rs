@@ -91,6 +91,17 @@ impl<'a> Open<'a> {
         socket::subscription(socket, space, instance, false, self.view).await
     }
 
+    async fn show_on(&self, person: u8, branch: Option<u64>) -> (Socket, FirstMessage) {
+        let mut socket = self.browser(person).await;
+        let bytes = subscription(self.app.0, self.app.1, self.view);
+        let shown = ClientMessage::decode(&bytes).unwrap();
+        Self::submit(&mut socket, shown, branch).await;
+        match socket::receive(&mut socket).await {
+            ServerMessage::First(first) => (socket, first),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// The event of typing `text` into the control that handler `number`
     /// listens to.
     fn typed(&self, page: &Socket, number: u32, text: &str, n: u8) -> ClientMessage {
@@ -140,11 +151,18 @@ impl<'a> Open<'a> {
     /// The page shows the address to `person`, and its link opens as `opens` says.
     async fn check(&self, person: u8, url: &str, opens: bool) {
         let (_page, first) = self.show(person).await;
-        let bytes = ServerMessage::First(first).encode().unwrap();
-        assert!(contains_value(&bytes, Value::text(&url.into())), "{url}");
-        let link = Value::Opaque(url.as_bytes().to_vec());
-        assert_eq!(contains_value(&bytes, link), opens, "{person} {url}");
+        assert_eq!(shows(first, url), (true, opens), "{person} {url}");
     }
+}
+
+/// Whether the page has the address as a text, and whether a link in it opens.
+fn shows(first: FirstMessage, url: &str) -> (bool, bool) {
+    let bytes = ServerMessage::First(first).encode().unwrap();
+    let link = Value::Opaque(url.as_bytes().to_vec());
+    (
+        contains_value(&bytes, Value::text(&url.into())),
+        contains_value(&bytes, link),
+    )
 }
 
 async fn instantiate_page(server: &Server, source: &str) -> (FrameMessage, PlanLock, Space) {
@@ -229,25 +247,15 @@ async fn t_label_42_an_address_typed_on_a_branch_opens_if_the_space_has_its_clas
         };
         let branch = Some(u64::from_le_bytes(branch.as_slice().try_into().unwrap()));
 
-        let mut page = open.browser(1).await;
-        let ClientMessage::Subscribe(shown) =
-            ClientMessage::decode(&subscription(space.0, open.app.1, open.view)).unwrap()
-        else {
-            panic!("Expected a subscription")
-        };
-        Open::submit(&mut page, ClientMessage::Subscribe(shown), branch).await;
-        let first = socket::receive(&mut page).await;
-        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        let (mut page, _) = open.show_on(1, branch).await;
         let url = "https://example.org/on-a-branch";
         let typed = open.typed(&page, open.lock.handlers.active["entry#keep"], url, 1);
         Open::submit(&mut page, typed, branch).await;
         Open::committed(&mut page, 1).await;
-        for (branch, stored) in [(branch, true), (None, false)] {
-            let shown = read_bytes(&mut owner, open.app, open.view, vec![], branch).await;
-            assert_eq!(contains_value(&shown, Value::text(&url.into())), stored);
-            let link = Value::Opaque(url.as_bytes().to_vec());
-            assert_eq!(contains_value(&shown, link), stored && known);
-        }
+        let (_reader, first) = open.show_on(1, branch).await;
+        assert_eq!(shows(first, url), (true, known));
+        let (_reader, first) = open.show(1).await;
+        assert_eq!(shows(first, url), (false, false));
         drop((page, owner));
         server.stop().await;
     }

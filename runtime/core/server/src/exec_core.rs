@@ -433,12 +433,30 @@ pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
     ]
 }
 
+/// The certificates that a field with this policy adds to each of its values.
+pub(crate) fn added_certificates(plan: &ExecutablePlan, policy: Option<PolicyId>) -> Vec<String> {
+    policy
+        .and_then(|id| plan.policies.get(&id)?.condition(atom_kind::ADD_INTEGRITY))
+        .and_then(|add| add.parameters.first()?.certifications())
+        .unwrap_or_default()
+}
+
 /// Whether an event may add the exact label of a value that it stores as a class
-/// of the space, because the label says where the value came from. A certificate
-/// needs a review, also where the label has an author.
-pub(crate) fn adds_class(label: &FactoredLabel, reviewed: bool) -> bool {
-    let has = |evidence: fn(&IntegrityAtom) -> bool| label.integrity().iter().any(evidence);
-    has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
+/// of the space. A certificate of a policy needs a review, also where the label
+/// has an author, and one of an enforcer needs the author. Neither holds for the
+/// certificates in `added`, which the field adds to each of its values, or where
+/// the value also has evidence of its ingestion.
+pub(crate) fn adds_class(label: &FactoredLabel, reviewed: bool, added: &[String]) -> bool {
+    let brought = label.integrity().iter().filter(|atom| {
+        !matches!(
+            atom,
+            IntegrityAtom::PolicyCertified { policy_id, enforcer: None }
+                if added.contains(policy_id)
+        )
+    });
+    let has = |evidence: fn(&IntegrityAtom) -> bool| brought.clone().any(evidence);
+    !has(|atom| matches!(atom, IntegrityAtom::PolicyCertified { .. }))
+        || has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
         || match has(|atom| matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })) {
             true => reviewed,
             false => has(IntegrityAtom::is_of_one_value),

@@ -3977,7 +3977,7 @@ async fn three_spaces() -> (tempfile::TempDir, Server, Socket, [Space; 3]) {
     (dir, server, owner, spaces)
 }
 
-fn address(server: &Server, instance: Space) -> Value {
+pub(super) fn address(server: &Server, instance: Space) -> Value {
     text(&format!(
         "cf://{}/{}/cfrow1:{}",
         server.addr,

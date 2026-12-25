@@ -3625,18 +3625,6 @@ impl Execution<'_> {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            // A reviewed field can combine its new certificate with copied
-            // evidence or a role's confidentiality. A firing can store another
-            // person's text, an agent can be sent one, and a call from another
-            // space brings the evidence of its argument, each under what led to
-            // it. Stage the executor's exact label with the row and the consumed
-            // gesture. A certificate needs the review also where the label has
-            // an author.
-            let reviewed = covered
-                && ceiling
-                    .and_then(|id| plan.policies.get(&id))
-                    .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
-                    .is_some();
             if installed.branch.is_some() {
                 // A branch adds no class. If the space has none for a text with the
                 // mark that a person entered it, the branch stores the text
@@ -3646,8 +3634,17 @@ impl Execution<'_> {
                     .and_then(|shape| classes.find_class(&shape))
                     .ok_or(ReasonClass::Policy);
             }
+            // The space has not stored this label before, for example because the
+            // value comes from another space. Stage the executor's exact label
+            // with the row and the consumed gesture. A firing or a call brings a
+            // certificate as evidence of its argument.
+            let reviewed = covered
+                && ceiling
+                    .and_then(|id| plan.policies.get(&id)?.condition(atom_kind::UI_ACTION))
+                    .is_some();
+            let added = crate::exec_core::added_certificates(plan, ceiling);
             let admitted = matches!(input, Input::Demand(..) | Input::Call(_))
-                || crate::exec_core::adds_class(shape, reviewed);
+                || crate::exec_core::adds_class(shape, reviewed, &added);
             if !admitted {
                 return Err(ReasonClass::Policy);
             }

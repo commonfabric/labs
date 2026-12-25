@@ -271,9 +271,10 @@ impl Edits {
                 admitted.then_some(0)
             })
         };
-        let resolve = |label: &TimedLabel| -> HostResult<u32> {
+        let resolve = |label: &TimedLabel, policy| -> HostResult<u32> {
             let shape = dictionary.resolve(label)?;
-            find(shape, adds_class(shape, false)).ok_or_else(|| "Uninstalled write class".into())
+            let admitted = adds_class(shape, false, &added_certificates(plan, policy));
+            find(shape, admitted).ok_or_else(|| "Uninstalled write class".into())
         };
         let mut initial = BTreeMap::new();
         let mut edits = BTreeSet::new();
@@ -354,7 +355,7 @@ impl Edits {
                 row.issuer = Some(actor.principal.0);
             }
             incomplete.set(false);
-            row.labels.existence = resolve(&data.existence)?;
+            row.labels.existence = resolve(&data.existence, None)?;
             row.occurrence = world
                 .row_order
                 .get(&row_key)
@@ -389,7 +390,10 @@ impl Edits {
                     let written = self.written.contains(&(row_key.clone(), *field));
                     if written || initial.contains_key(&row_key) {
                         let value = commonfabric_core_store::instances::Labeled {
-                            label: resolve(&value.label)?,
+                            label: resolve(
+                                &value.label,
+                                plan.relations[&r].fields[field].write_ceiling,
+                            )?,
                             value: checked(client::encode_field(plan, def.ty.ty, value))?,
                         };
                         // Everyone reads the default, so a new row that has it
@@ -446,7 +450,9 @@ impl Edits {
                 } else {
                     value
                 };
-                row.field_labels.insert(field.0, resolve(&value.label)?);
+                let ceiling = plan.relations[&r].fields[field].write_ceiling;
+                row.field_labels
+                    .insert(field.0, resolve(&value.label, ceiling)?);
                 if !matches!(*value.value, Value::Undefined) {
                     row.fields.insert(
                         field.0,
@@ -484,7 +490,9 @@ impl Edits {
                 result,
                 &entry,
                 |address| Ok(collaborative::field(plan, address)),
-                |label| resolve(label).map_err(|_| binding::Error::Format("Missing text class")),
+                |label| {
+                    resolve(label, None).map_err(|_| binding::Error::Format("Missing text class"))
+                },
             )?;
             projection.history.stage(plan, entry);
         }

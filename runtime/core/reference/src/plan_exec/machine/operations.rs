@@ -189,8 +189,17 @@ impl Machine<'_, '_, '_> {
                 }
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
+                let in_place = self
+                    .environment
+                    .library
+                    .get(op)
+                    .is_some_and(|op| op.reads_in_place());
                 for argument in &arguments {
-                    self.inspect(argument, true)?;
+                    self.inspect(argument, !in_place)?;
+                    if in_place {
+                        self.branch_on()?;
+                        self.charge(1)?;
+                    }
                 }
                 let label = self.operation_label()?;
                 let value = if op.is_json() {
