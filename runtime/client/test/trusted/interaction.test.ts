@@ -253,8 +253,8 @@ describe("Session interactions", () => {
         );
         const delivery = {
           expected: msg.authority,
-          renderedAtMs: 100n,
-          validityMs: 10n,
+          renderedAtMs: 90n,
+          validUntilMs: 110n,
           actsFor: false,
         };
         expect(codec.checkDelivery(delivery, msg.authority, 110n, [b])).toEqual(

@@ -632,6 +632,14 @@ impl Frame {
     }
 }
 
+pub(super) const NEVER_ONE_ROW: &str = "One side is a stored row, and the other is a copy or a row of \
+                                        another list, so they are never the same. If a field \
+                                        should hold the row itself, its type has to be an \
+                                        `interface` that only one list uses. Otherwise compare \
+                                        a field of both, as in `a.name === b.name`";
+pub(super) const TWO_RECORDS: &str = "These two records have different types and cannot be compared or added. \
+                                      Use a field of both, as in `a.name === b.name`";
+
 const RECORD_IS_FIXED: &str = "A record cannot be changed. Assign a new one, such as \
                                `{ ...record, field: value }`, to a `let`.";
 
@@ -2547,7 +2555,7 @@ impl<'a> Lower<'a, '_> {
             _ => None,
         };
         if a.ty != b.ty {
-            return Err(f.fail("mixed numeric operands"));
+            return Err(f.fail(self.unlike(a.ty, b.ty)));
         }
         let number = match self.plan.types[a.ty.0 as usize] {
             TypeDef::Number => true,
@@ -4151,8 +4159,18 @@ impl<'a> Lower<'a, '_> {
         let row_type = self.plan.relations[&relation].row_type;
         let (mut fields, mut trace) = self.creation_fields(f, Columns::Stored(relation), arg)?;
         let rel = &self.plan.relations[&relation];
+        let mut field_checks = false;
         for (&id, def) in &rel.fields {
             if !def.ty.optional && !fields.iter().any(|e| e.field == id.0) {
+                // Nobody writes the default of a protected field, so the plan
+                // leaves the field out and the runtime fills it in (LANG-120).
+                if def.write_ceiling.is_some()
+                    && def.default.is_some()
+                    && rel.owner_column != Some(id)
+                {
+                    field_checks = true;
+                    continue;
+                }
                 if rel.owner_column == Some(id) {
                     let v = f.push(
                         def.ty.ty,
@@ -4181,7 +4199,7 @@ impl<'a> Lower<'a, '_> {
         // Creation admits membership and each initialized field atomically.
         // A field-specific writer, attestation or ceiling needs the commit
         // check even when membership alone would be statically public.
-        let field_checks = fields.iter().any(|e| {
+        field_checks |= fields.iter().any(|e| {
             let col = &rel.fields[&FieldId(e.field)];
             col.floor.is_some()
                 || col.write_ceiling.is_some()
@@ -4193,7 +4211,13 @@ impl<'a> Lower<'a, '_> {
         let path = self
             .sites
             .get(&(f.file.clone(), span.start))
-            .ok_or_else(|| f.fail("allocation requires a named handler"))?;
+            .ok_or_else(|| {
+                f.fail(
+                    "A function outside a handler cannot add a row. Declare the function in the \
+                     handler, or add the row in the handler with the values that the function \
+                     returns",
+                )
+            })?;
         let site = self
             .lock
             .site_id(path)
