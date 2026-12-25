@@ -883,7 +883,7 @@ async fn t_search_5_an_upgrade_keeps_the_indexes_of_unchanged_searches() {
 const LARGE: &str = r#"
 import {pattern,handler,UI,isSyncing,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
 interface Item {title:string;body:string}
-interface State {items:Default<Item[],[]>; found:Default<number[],[]>}
+interface State {items:Default<Item[],[]>; found:Default<{hits:number}[],[]>}
 const add=handler<{},State>((_,s)=>{ s.items.push({title:"alpha result",body:"needle"}); });
 const fill=handler<{},State>((_,s)=>{
     for(let i=0;i<500;i++) s.items.push({title:"row",body:"other"});
@@ -913,7 +913,7 @@ async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
         .replace(
             "look=handler<{},State>((_,s)=>{});",
             r#"look=handler<{},State>((_,s)=>{
-                s.found.push(searchText(s.items,"needle",{fields:r=>[r.body]}).length);
+                s.found.push({hits:searchText(s.items,"needle",{fields:r=>[r.body]}).length});
             });"#,
         )
         .replace(
@@ -945,11 +945,10 @@ async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
     let Outcome::Busy { retry_after_ms } = answer.outcomes[0].kind else {
         panic!("{answer:?}")
     };
-    assert_eq!(
+    assert!(matches!(
         settled(&mut owner, &look).await,
-        SettledState::Unknown,
-        "nothing is stored"
-    );
+        SettledState::NotRecorded { .. } | SettledState::NotRecordedWithRestore { .. }
+    ));
     receipt(&invoke(&mut owner, call(app, &desc, 61, "add")).await);
     let mut wait = retry_after_ms;
     let answer = loop {
