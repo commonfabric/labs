@@ -630,10 +630,10 @@ export const members = test("requires a reviewed score", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
-/// A handler can ask whether a member is available, also through a function,
-/// and read it only then. Only staff can read the note.
+/// A handler that asks whether a member is available needs access to it, also
+/// when a function asks. Only staff can read the note.
 #[test]
-fn a_handler_asks_whether_a_member_is_available_before_it_reads_it() {
+fn a_handler_that_asks_whether_a_member_is_available_needs_access_to_it() {
     let board = r#"import {pattern, type Confidential, type Default, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
 type Staff = readonly [UserRole<"staff">];
 type State = { staff: Principal[]; note: Confidential<Default<string, "open">, Staff>; count: Default<number, 3> };
@@ -645,9 +645,8 @@ function hidden(board: Board): boolean { return isUnavailable(board.note); }
 const ask = handler<void, State>((_, s) => { if (isUnavailable(s.board.note)) s.count = 1; });
 const help = handler<void, State>((_, s) => { if (hidden(s.board)) s.count = 2; });
 const other = handler<void, State>((_, s) => { if (!isUnavailable(s.board.count)) s.count = 3; });
-const size = handler<void, State>((_, s) => { s.count = isUnavailable(s.board.note) ? 4 : s.board.note.length; });
 export const App = pattern((s: PatternState<State>) => ({
-  ask: ask(s), help: help(s), other: other(s), size: size(s), count: s.count,
+  ask: ask(s), help: help(s), other: other(s), count: s.count,
 }));"#;
     let test = r#"import {test} from "@commonfabric/pattern-language/test";
 import {App} from "./app.ts";
@@ -658,10 +657,9 @@ export const members = test("asks about a member", t => {
   const board = Board({ staff: [sam] });
   const app = App({ board });
   return [
-    ada.sends(app.ask, undefined), ada.sees(app.count, 1),
-    ada.sends(app.help, undefined), ada.sees(app.count, 2),
+    ada.sends(app.ask, undefined).refused("not-found"),
+    ada.sends(app.help, undefined).refused("not-found"), ada.sees(app.count, 0),
     ada.sends(app.other, undefined), ada.sees(app.count, 3),
-    ada.sends(app.size, undefined), ada.sees(app.count, 4),
   ];
 });"#;
     let report = app_report(app, board, test);

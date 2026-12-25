@@ -410,11 +410,9 @@ everyone can read the board's space. The handler can pass the value back to a
 verb of the board, as
 [Call an instance in another space](#call-an-instance-in-another-space) says.
 
-A handler can ask `isUnavailable` about a member first. In
-`state.total = isUnavailable(state.board.count) ? 0 : state.board.count`, a
-person without access stores `0`. If only some people may know the answer, for
-example because the reference to the board is private, the handler can store what
-depends on it only in a field for these people.
+A handler that asks `isUnavailable` or `isSyncing` about a member needs access
+to it, so `isUnavailable(state.board.count) ? 0 : state.board.count` does not
+help in a handler yet: without access, the event is refused.
 
 A handler that `once` calls runs as the creator of its instance and can read
 members at any time. Any other handler cannot read members yet when it runs
