@@ -295,6 +295,19 @@ describe("held plans", () => {
     ]);
   });
 
+  it("are not stored when the saved record has no link", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await binaryRecords(browser.storage).write("cf.row.device.v1", {
+      chain: [],
+    });
+
+    const { plans } = await browser.page(device, whole);
+
+    expect(plans).toEqual(whole);
+    expect(await browser.records()).toEqual([]);
+  });
+
   it("are not stored for a page of another space than the session's", async () => {
     const browser = new Browser();
     const device = await browser.link(new SigningKey());
