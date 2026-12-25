@@ -321,7 +321,12 @@ impl Writer<'_> {
                 Coverage::Commit
             });
         };
-        if new && build.phase != Phase::Clear {
+        // Before a build reserves its numbers, a new row is one of those that
+        // it will number.
+        if new
+            && (build.phase != Phase::Clear
+                || self.reserved_text_numbers(build.relation)?.is_some())
+        {
             self.change_text_number(key, true)?;
         }
         let number = self.write_op(|db| {

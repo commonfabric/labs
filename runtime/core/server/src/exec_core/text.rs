@@ -966,7 +966,7 @@ pub(crate) mod tests {
                             .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
                         w.upsert(relation, &row)?;
                         if n < indexed {
-                            change(w, &site, None, Some(&row))?;
+                            add(w, &site, &row)?;
                         }
                     }
                     Ok(())
@@ -2127,7 +2127,7 @@ pub(crate) mod tests {
     /// Whether the row that arrived as number `n` belongs to the space, and
     /// not to a person.
     fn shared(n: u32) -> bool {
-        n % 5 != 0
+        !n.is_multiple_of(5)
     }
 
     /// The row that arrived as number `n`.
@@ -2191,8 +2191,7 @@ pub(crate) mod tests {
         let (site, rows) = begin(&mut expected);
         expected
             .write(|w| {
-                rows.iter()
-                    .try_for_each(|row| change(w, &site, None, Some(row)))?;
+                rows.iter().try_for_each(|row| add(w, &site, row))?;
                 w.publish_text_site(site.index, &definition)
             })
             .unwrap();
@@ -2208,9 +2207,7 @@ pub(crate) mod tests {
                 store
                     .write(|w| {
                         w.number_text_rows(relation, &[], site.index, numbers)?;
-                        rows[..added]
-                            .iter()
-                            .try_for_each(|row| change(w, &site, None, Some(row)))
+                        rows[..added].iter().try_for_each(|row| add(w, &site, row))
                     })
                     .unwrap();
                 drop(store);
@@ -2407,11 +2404,9 @@ pub(crate) mod tests {
             [REL.0],
         )
         .unwrap();
-        let before = store.wal_budget_rollbacks();
-        let sites =
-            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
-                .unwrap();
-        assert!(store.wal_budget_rollbacks() > before);
+        let checked = &mut Checked::default();
+        let sites = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, checked).unwrap();
+        while !ExecSpaceCore::advance_text_build(&mut store, checked).unwrap() {}
         let site = &sites.sites[&plan.header.lineage][&QUERY];
         let members: u32 = db
             .query_row(

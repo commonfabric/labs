@@ -926,7 +926,7 @@ async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
             return {"#)
         .replace(
             "<div>{s.items.length}</div>\n}));",
-            r#"<div>{isSyncing(shown)?"preparing":shown.map(title=><p>{title}</p>)}
+            r#"<div>{isSyncing(shown)&&<b>preparing</b>}{shown.map(title=><p>{title}</p>)}
                 {shown.length===0?"nothing":"some"}</div>
             };});"#,
         );
