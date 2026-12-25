@@ -43,6 +43,7 @@ import {
   SigningKey,
   signRevocation,
 } from "../../client/src/identity/mod.ts";
+import { refusingCore } from "../../client/test/refusing-core.fixture.ts";
 import { rowLocation } from "../src/row/location.ts";
 import {
   installBuild,
@@ -56,7 +57,7 @@ interface HostPage {
   accept(statement: string, principal: string): Promise<string[]>;
   renew(statement: string): Promise<string>;
   restore(): Promise<string[] | undefined>;
-  mount(id: string, address: string): Promise<void>;
+  mount(id: string, address: string, wasm?: string): Promise<void>;
   failure(id: string, address: string): Promise<string>;
   restyle(id: string): void;
   settled(): Promise<void>;
@@ -83,14 +84,13 @@ function hostPage(server: string, identity: string, files: Paths) {
 const { server, identity, main, worker, wasm } = ${settings};
 const row = await import(main);
 const deployment = { base: new URL(server), identity };
-const assets = { worker, wasm };
 const mounts = new Map();
 let request, device;
 const describe = (d) => [d.principal, d.did, String(d.expires)];
 globalThis.host = {
   errors: [],connections:[],titles:[],addresses:[],urls:[],
-  request() {
-    request = row.DeviceIdentity.request(localStorage);
+  async request() {
+    request = await row.DeviceIdentity.request(localStorage);
     return request.did;
   },
   async accept(hex, principal) {
@@ -105,13 +105,13 @@ globalThis.host = {
     device = await row.DeviceIdentity.restore(localStorage, undefined, identity);
     return device && describe(device);
   },
-  async mount(id, address) {
+  async mount(id, address, core = wasm) {
     const element = document.getElementById(id);
     delete element.dataset.ended;
     const mount = await row.mountAddress(
       element,
       address,
-      { deployment, device, assets,
+      { deployment, device, assets: { worker, wasm: core },
         theme: { colorScheme: "dark", density: "compact", tokens: {"--cf-theme-color-text":"#123456"} },
         onTitleChange: title=>host.titles.push(title),
         onOpenAddress: address=>host.addresses.push(address),
@@ -211,7 +211,7 @@ function delegation(
     kind: "represents",
     delegate,
     server,
-    scope: fullScope,
+    scope: { ...fullScope, further: false },
     notBefore,
     expires: notBefore + lifetimeMs,
   })).toHex();
@@ -233,10 +233,7 @@ interface Network {
   /** Sessions that opened with this chain receive nothing more. */
   silent?: string;
 
-  /**
-   * The server is lost as soon as a session that opened with this chain sends
-   * its first request.
-   */
+  /** Each session that opens with this chain is lost at its first request. */
   lost?: string;
 
   /** Called for each socket that closed for that reason. */
@@ -286,7 +283,6 @@ async function routeSessions(page: Page, server: string, network: Network) {
     };
     route.onMessage((message) => {
       if (session.kind && session.chain === network.lost) {
-        network.down = true;
         closed();
         route.close();
         upstream.close();
@@ -589,7 +585,6 @@ async function drive(page: Page) {
           );
         await heard(false);
         network.lost = undefined;
-        network.down = false;
         await heard(true);
         await kept(6);
         expect(await page.evaluate(() => host.errors)).toEqual([]);
@@ -600,6 +595,32 @@ async function drive(page: Page) {
         const restored = await page.evaluate(() => host.restore());
         expect(restored?.slice(0, 2)).toEqual([owner.did, did]);
         await mount("first");
+        await counter("first", 6).waitFor();
+
+        // A core that cannot read the pattern's plan ends its own mount, so
+        // that the host serves the newest build. When that build has the same
+        // core, the host learns that the page cannot be shown.
+        const refusing = refusingCore("invalid_plan");
+        served.set("/old.wasm", refusing);
+        await page.evaluate(
+          ([i, a, w]) => host.mount(i, a, w),
+          ["second", address, "/old.wasm"],
+        );
+        await endedAs("second", "update");
+        const core = build.manifest.files.find((f) =>
+          f.name === "commonfabric_core_wasm.wasm"
+        )!.path;
+        const readable = served.get(core)!;
+        served.set(core, refusing);
+        await mount("third");
+        await page.waitForFunction(() =>
+          host.errors.length === 1
+        );
+        expect(await page.evaluate(() => host.errors.splice(0))).toEqual([
+          expect.stringContaining("needs another version of Common Fabric"),
+        ]);
+        await page.evaluate(() => host.close("third"));
+        served.set(core, readable);
         await counter("first", 6).waitFor();
 
         // A revocation ends the mount, and the host learns why.

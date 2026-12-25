@@ -168,9 +168,36 @@ fn lost(error: &(dyn std::error::Error + 'static)) -> bool {
         )
 }
 
+/// Said where a verb needs a person's approval, which that person's home
+/// records.
+const PRIVATE_HOME: &str = "This verb needs the person's approval, which their home records. Only \
+    they can read it, so the profile's `ceiling` has to name them";
+
 impl Engine {
+    fn outcome(&self, reply: LabeledOutcome, save: bool, ty: Option<&Type>) -> Result<ToolOutcome> {
+        let mut out = outcome(reply, &self.ceiling, save, ty)?;
+        readers::govern(&mut out, &self.governed);
+        Ok(out)
+    }
+
+    /// Selects the session that sends the call `name` makes to a verb of the
+    /// space, or sends the journaled event `id` again. A call that asked a
+    /// person went to that person's home, so its target is in the journal.
+    async fn aim_at(&mut self, call: Call<'_>, name: &str, id: Id) -> Result<()> {
+        let target = match name {
+            "fabric_save" | "fabric_instantiate" => return self.aim_at_space(None).await,
+            "fabric_name" => return self.aim_at_space(Some(instance(call, "entity")?)).await,
+            "fabric_bind" | "fabric_remove" => {
+                return self.aim_at_space(Some(instance(call, "instance")?)).await;
+            }
+            _ => self.client.journaled_target(id)?,
+        };
+        self.aim(call, &target.ok_or("Missing journaled call")?)
+            .await
+    }
+
     pub async fn changed(&mut self, call: Call<'_>) -> Result<ToolOutcome> {
-        let mut out = failed(Class::plan_changed(), false, &self.ceiling);
+        let mut out = failed(Class::plan_changed(), false, &self.governed);
         self.invalidate(call, &mut out).await?;
         Ok(out)
     }
@@ -179,9 +206,16 @@ impl Engine {
         if call.tool.as_str() == "fabric_call" {
             self.others.remove(&instance(call, "instance")?.to_string());
         } else {
+            let governed = self.space_label(&self.target.clone()).await?;
             out.described = self
                 .catalog
-                .refresh(&mut self.client, &self.target, &self.scope, false)
+                .refresh(
+                    &mut self.client,
+                    &self.target,
+                    &self.scope,
+                    &governed,
+                    false,
+                )
                 .await?;
         }
         Ok(())
@@ -199,6 +233,11 @@ impl Engine {
             return Err(client::usage("Unknown tool").into());
         }
         let mut proposal = None;
+        self.client.submit_through(None)?;
+        if entry.is_some() {
+            // The call was sent before. A second time, it goes as it went.
+            self.aim_at(call, name, id).await?;
+        }
         let result = if let Some((_, verb, args)) = entry {
             if verb == "propose" && args["proposalId"] == hex::encode(id) {
                 proposal = Some(args);
@@ -206,6 +245,7 @@ impl Engine {
             None
         } else if name == "fabric_save" {
             let base = space(&self.target)?;
+            self.aim_at(call, name, id).await?;
             Some(
                 self.client
                     .send_save(&base, save(call.input, id)?)
@@ -218,7 +258,11 @@ impl Engine {
         } else if name == "fabric_describe" {
             let address = instance(call, "instance")?;
             let d = self.client.describe_labeled(&address).await?;
-            let mut out = plain(Disposition::Ok, &catalog::description(&d)?);
+            let governed = self.space_label(&address).await?;
+            let mut out = plain(
+                Disposition::Ok,
+                &views::join(&catalog::description(&d)?, &governed),
+            );
             let fields = json!({"exports":catalog::other_tools(&d,&self.scope)});
             out.view = Some(ModelView {
                 fields: Some(fields.clone()),
@@ -264,6 +308,7 @@ impl Engine {
             if matches!(verb, "instantiate" | "bind") {
                 bindings(call, verb, &mut args)?;
             }
+            self.aim_at(call, name, id).await?;
             Some(
                 self.client
                     .call_pinned(&export(&base, verb)?, args, id, self.catalog.space_plan)
@@ -295,7 +340,7 @@ impl Engine {
                 (address, fresh.plan_hash.0, e, origin)
             } else {
                 let Some(e) = self.catalog.exports.get(name).cloned() else {
-                    return Ok(Some(failed(Class::plan_changed(), false, &self.ceiling)));
+                    return Ok(Some(failed(Class::plan_changed(), false, &self.governed)));
                 };
                 let resolved = self.client.resolve(&self.target).await?;
                 if resolved["address"] != self.catalog.address.to_string()
@@ -335,16 +380,23 @@ impl Engine {
                     .map(Some);
             }
             if e.needs_person {
-                let (inbox, plan) = self.inbox().await?;
+                let (inbox, plan) = match self.inbox().await {
+                    Err(error) if self.bound.is_empty() && readers::not_found(&*error) => {
+                        return Err(client::usage(PRIVATE_HOME).into());
+                    }
+                    inbox => inbox?,
+                };
                 let offer = json!({"target":address.to_string(),"verb":e.name,"args":args.to_string(),
                     "delegate":self.signer,"summary":e.description.unwrap_or_else(||e.name.clone()),"proposalId":hex::encode(id)});
                 proposal = Some(offer.clone());
+                self.aim(call, &inbox).await?;
                 Some(
                     self.client
                         .call_pinned(&export(&inbox, "propose")?, offer, id, plan)
                         .await,
                 )
             } else {
+                self.aim(call, &address).await?;
                 Some(
                     self.client
                         .call_pinned(&export(&address, &e.name)?, args, id, plan)
@@ -390,7 +442,7 @@ impl Engine {
             && let Some(offer) = proposal
         {
             if phase == Phase::Invoke {
-                return Ok(Some(pending(PendingOn::Person, &self.ceiling)));
+                return Ok(Some(pending(PendingOn::Person, &self.governed)));
             }
             out = self.decision(&offer, phase == Phase::Settle).await?;
         }
@@ -418,14 +470,14 @@ impl Engine {
             .is_some_and(|t| created < t);
         if let Some(reply) = reply {
             match reply.json["status"].as_str() {
-                Some("admitted") => return Ok(Some(pending(PendingOn::Provider, &self.ceiling))),
+                Some("admitted") => return Ok(Some(pending(PendingOn::Provider, &self.governed))),
                 Some("busy" | "not-recorded") => {}
-                _ => return outcome(reply, &self.ceiling, save, ty).map(Some),
+                _ => return self.outcome(reply, save, ty).map(Some),
             }
         }
         Ok(
             (trimmed || client::now() >= created.saturating_add(self.client.retry_window_ms))
-                .then(|| failed(Class::unknown_effect(), false, &self.ceiling)),
+                .then(|| failed(Class::unknown_effect(), false, &self.governed)),
         )
     }
 
@@ -444,7 +496,7 @@ impl Engine {
                 && let Some((created, _, _)) = self.client.journaled(id)?
                 && client::now() >= created.saturating_add(self.client.retry_window_ms)
             {
-                return Ok(failed(Class::unknown_effect(), false, &self.ceiling));
+                return Ok(failed(Class::unknown_effect(), false, &self.governed));
             }
             let reply = match response.take() {
                 Some(r) => r,
@@ -460,7 +512,7 @@ impl Engine {
                     self.client.reconnect().await?;
                     replay = save;
                     if client::now() >= until {
-                        return Ok(pending(PendingOn::Provider, &self.ceiling));
+                        return Ok(pending(PendingOn::Provider, &self.governed));
                     }
                     continue;
                 }
@@ -483,7 +535,7 @@ impl Engine {
                     replay = true;
                     0
                 }
-                _ => return outcome(reply, &self.ceiling, save, ty),
+                _ => return self.outcome(reply, save, ty),
             };
             let next = client::now().saturating_add(delay);
             if replay {
@@ -493,11 +545,11 @@ impl Engine {
                         .as_u64()
                         .is_some_and(|t| created < t)
                 {
-                    return Ok(failed(Class::unknown_effect(), false, &self.ceiling));
+                    return Ok(failed(Class::unknown_effect(), false, &self.governed));
                 }
             }
             if next >= until {
-                return Ok(pending(PendingOn::Provider, &self.ceiling));
+                return Ok(pending(PendingOn::Provider, &self.governed));
             }
             if delay > 0 {
                 sleep(Duration::from_millis(delay)).await;
@@ -595,5 +647,97 @@ mod tests {
             Some(Label::default())
         );
         assert!(outcome(LabeledOutcome::default(), &ceiling, false, None).is_err());
+    }
+
+    fn answered(json: Value, save: bool) -> Result<ToolOutcome> {
+        let reply = LabeledOutcome {
+            json,
+            ..Default::default()
+        };
+        outcome(reply, &Label::default(), save, None)
+    }
+
+    #[test]
+    fn a_saved_lineage_is_a_resource_that_can_be_forgotten() {
+        let saved = json!({"status":"committed","lineage":"0404","lock":"{}","revision":2,"diagnostics":[]});
+        let out = answered(saved, true).unwrap();
+        assert_eq!(out.disposition, Disposition::Ok);
+        assert_eq!(out.resources[0].kind, "lineage");
+        assert_eq!(out.resources[0].locator, "0404");
+        assert_eq!(out.view.unwrap().fields.unwrap()["revision"], 2);
+        assert!(answered(json!({"status":"committed"}), true).is_err());
+    }
+
+    #[test]
+    fn minted_rows_reach_the_model_as_handles() {
+        let rows = [crate::tests::row(10, 3), crate::tests::row(10, 4)].map(|r| r.to_string());
+        let out = answered(
+            json!({"status":"committed","result":"done","minted":rows}),
+            false,
+        )
+        .unwrap();
+        let minted: Vec<_> = out.referents.iter().map(|r| r.identity.as_str()).collect();
+        assert_eq!(minted, rows.each_ref().map(String::as_str));
+        let view = out.view.unwrap();
+        assert_eq!(view.field_referents[1].pointer, "/minted/1");
+        assert_eq!(
+            view.fields,
+            Some(json!({"result":"done","minted":[null,null]}))
+        );
+    }
+
+    #[test]
+    fn a_rejected_call_says_whether_other_arguments_could_succeed() {
+        let rejected =
+            |class: &str| json!({"status":"rejected","class":class,"detail":"No such bread"});
+        for (class, expected) in [("invalid", true), ("not-found", true), ("policy", false)] {
+            let out = answered(rejected(class), false).unwrap();
+            let Disposition::Failed { correctable, .. } = out.disposition else {
+                panic!("{class}: {:?}", out.disposition)
+            };
+            assert_eq!(correctable, expected, "{class}");
+            let fields = out.view.unwrap().fields;
+            assert_eq!(fields, Some(json!("No such bread")));
+        }
+        let save = answered(rejected("invalid"), true).unwrap();
+        assert!(matches!(save.disposition, Disposition::Refused { .. }));
+        assert!(answered(json!({"status":"rejected"}), false).is_err());
+        for (status, expected) in [
+            ("fault", Class::fault()),
+            ("plan-changed", Class::plan_changed()),
+        ] {
+            let out = answered(json!({"status":status}), false).unwrap();
+            assert!(
+                matches!(out.disposition, Disposition::Failed { class, .. } if class == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_names_both_the_lock_and_the_revision_it_replaces() {
+        let input = |lock: Value, revision: Value| {
+            let modules = json!({"/main.tsx":"export {}"});
+            json!({"entry":"/main.tsx","modules":modules,"lock":lock,"revision":revision})
+        };
+        let first = save(&input(Value::Null, Value::Null), [1; 32]).unwrap();
+        assert!(matches!(first.condition, Condition::First));
+        assert!(!first.update_lock);
+        let update = save(&input(json!("{}"), json!(3)), [1; 32]).unwrap();
+        assert!(matches!(update.condition, Condition::Revision(3)));
+        assert!(update.update_lock);
+        assert_eq!(update.bundle.lock.as_deref(), Some(&b"{}"[..]));
+        assert!(save(&input(json!("{}"), Value::Null), [1; 32]).is_err());
+        assert!(save(&input(Value::Null, json!(3)), [1; 32]).is_err());
+        assert!(save(&json!({"modules":{}}), [1; 32]).is_err());
+    }
+
+    #[test]
+    fn t_tool_18_only_a_lost_connection_leaves_a_call_in_doubt() {
+        let ended = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert!(lost(&ended));
+        assert!(lost(&ClientError::Timeout));
+        assert!(lost(&ClientError::Unreachable("restart".into())));
+        assert!(!lost(&ClientError::Unreachable("expired".into())));
+        assert!(!lost(&ClientError::NotFound("bread".into())));
     }
 }

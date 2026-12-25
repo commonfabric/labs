@@ -56,7 +56,10 @@ function page() {
       url,
       readyState: Number(Socket.OPEN),
       sent: [] as Bytes[],
-      send: (bytes: Bytes) => void socket.sent.push(bytes),
+      send(bytes: Bytes) {
+        socket.sent.push(bytes);
+        socket.dispatchEvent(new Event("sent"));
+      },
       close() {
         if (socket.readyState === Socket.CLOSED) return;
         socket.readyState = Socket.CLOSED;
@@ -265,6 +268,9 @@ describe("startEarly()", () => {
       return open(...args);
     };
 
+    const sent = new Promise((resolve) =>
+      socket.addEventListener("sent", resolve, { once: true })
+    );
     const opening = connectDevice(
       server,
       device,
@@ -272,8 +278,7 @@ describe("startEarly()", () => {
       () => Promise.resolve(),
     );
     const failed = expect(opening).rejects.toThrow("Connection closed");
-    // The held challenge is answered before the next task.
-    await new Promise((resolve) => setTimeout(resolve));
+    await Promise.race([sent, opening]);
     expect(socket.sent.map((bytes) => decodeControl(bytes).kind)).toEqual([
       "open",
     ]);

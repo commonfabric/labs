@@ -305,21 +305,31 @@ fn hidden_region(
                     } else {
                         &[]
                     };
-                    let base = eval.delivered_slot(query, 0, args)?;
-                    let derived;
+                    let base = eval
+                        .delivered_slot(query, 0, args)?
+                        .and_then(|output| output.as_ref().ok());
+                    let mut derived = None;
+                    // Only a failure of this list may leave it out below.
+                    counters.unavailable = None;
                     let output = match eval
-                        .delivered_window(query, window, args, labels, BUDGET, counters)?
+                        .delivered_window(query, window, args, labels, BUDGET, counters)
                     {
-                        Some(output) => output,
-                        None => {
+                        Ok(Some(output)) => Ok(output),
+                        Err(error) => Err(error),
+                        Ok(None) => {
                             let Some(source) = base else {
                                 continue;
                             };
-                            derived = eval.window_from_rows(
+                            eval.window_from_rows(
                                 query, window, args, source, labels, BUDGET, counters,
-                            )?;
-                            &derived
+                            )
+                            .map(|rows| &*derived.insert(rows))
                         }
+                    };
+                    let output = match output {
+                        // A list that could not be computed has no rows.
+                        Err(_) if counters.unavailable.is_some() => continue,
+                        output => output?,
                     };
                     let owns_row = output.rows.iter().any(|r| r.id == target.row);
                     if *item == target.template {
@@ -469,7 +479,8 @@ impl Windows {
         let by_row = || {
             let mut rows = Confirmed::new();
             for ((query, _), output) in confirmed {
-                rows.extend(output.rows.iter().map(|row| ((*query, row.id), row)));
+                let shown = output.iter().flat_map(|o| &o.rows);
+                rows.extend(shown.map(|row| ((*query, row.id), row)));
             }
             rows
         };

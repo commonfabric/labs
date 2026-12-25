@@ -1547,7 +1547,7 @@ impl<'a> Lower<'a, '_> {
         match e {
             Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
                 let t = self.graph.checked(&f.file, s)?.clone();
-                let ty = self.scalar(&t)?;
+                let ty = self.made(&t)?;
                 match self.plan.types[ty.0 as usize] {
                     TypeDef::Record { .. } | TypeDef::Array { .. } => {}
                     TypeDef::Reference {
@@ -3780,8 +3780,7 @@ impl<'a> Lower<'a, '_> {
                 let receiver = self.expr(f, &m.object)?;
                 let (receiver, interface, verb, ty) =
                     self.member_verb(f, receiver, m.property.name.as_str())?;
-                let names = self.event_names[&(interface, verb)].clone();
-                let args = self.event_values(f, &names, ty, &c.arguments)?;
+                let args = self.event_values(f, interface, verb, ty, c)?;
                 let event = self.event_record(f, ty, args);
                 self.send_member(f, c.span, receiver, interface, verb, event)?;
                 Ok(())

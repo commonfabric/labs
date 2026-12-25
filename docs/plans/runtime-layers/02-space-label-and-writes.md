@@ -7,9 +7,9 @@ shown to them. This carries out statements 1 to 4 of the guide.
 
 **Assumes:**
 
-- Somebody who joins a space later may find out that something from another
-  space, which they may not read, was written there ([Target](#target)). Not
-  confirmed by the owner. If not, only a declared limit lets such a write fit.
+- Decided by the owner: somebody who joins a space later may find out that
+  something from another space, which they may not read, was written there, and
+  not what ([Target](#target)).
 - A field that declares no readers stores a private value, and the value keeps
   its limits (statement 3). If not, leave out change 5.
 - What decides _whether_ or _where_ something is written must be readable by the
@@ -91,6 +91,10 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
   learns that something from a space that they may not read was written there,
   and never what. An author who wants to hide this too declares the orders as a
   limit of the list. Then Carl reads "Not shown to you" with and without orders.
+  Of these three declarations an author can write only `AllowListingSkip` today.
+  The compiler accepts a release only to the readers of the space that the
+  policy is in (`compiler/src/types/exchange.rs`), and no space as a limit in
+  `Confidential`. The other two need a form in the language.
 
 ## Changes
 
@@ -276,10 +280,21 @@ query that does not read the price stays on the index
 (`exec/src/eval/indexed.rs`) with 0, 1 and 100 private prices. In a shared field
 whose readers name the acting person, a private note of Ana's decides that
 something is written: refused if the field has Ben's value or none, and stored
-if it has Ana's. With `PerUser` it is stored in each case. An event whose text
+if it has Ana's. With `PerUser` it is stored in each case. A value without a
+name, from before change 1 of plan 13, counts as one that every reader of the
+space could read: refused in a shared space, and stored in a Home, which only
+its owner reads (`toggleTask` of Home on an old row). An event whose text
 only Ana may read replaces Ben's value there: stored, and until this change
 refused. In `live_multi_space.rs`, the rule that follows the orders, before and
-after Carl joins the list. _Person:_ the private price. +500 −250. Depends on 2,
+after Carl joins the list.
+
+_Before building it:_ find out who can read the spaces with private lists that
+are not a Home, such as those of the two inbox patterns of CFS. If somebody
+besides the owner can, a press that changes a row from before change 1 of plan
+13 would be refused there. Tell the owner of the project first, together with a
+way to give those rows the name of whoever they belong to.
+
+_Person:_ the private price. +500 −250. Depends on 2,
 3a, 5a, 5b, change 5 of plan 1 and change 1 of plan 4. Merge on the same day as
 plan 3, change 5: until then a button stores a private value that it passes on
 without its limits. Change 3 of plan 4 follows.
@@ -287,8 +302,10 @@ without its limits. Change 3 of plan 4 follows.
 ## Later
 
 When a real pattern meets the refusal of `x = condition ? next : x` under a
-private `condition`: let a conditional expression whose arms only compute a
-value add the label of the condition to its result, and not to the branch label.
+private `condition`, and at the latest with change 10 of plan 13, whose notice
+names this form: let a conditional expression add the label of the condition to
+its result, and not to the branch label. This holds if each arm only passes on a
+constant or a stored value. Otherwise an amount can depend on the condition.
 
 ## Stored data and running clients
 

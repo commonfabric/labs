@@ -53,12 +53,7 @@ fn contract_shape(t: &Ty) -> String {
     }
 }
 
-/// An input keeps its identity when earlier inputs are bound.
-pub(super) fn contract_input(name: &str) -> ExportFieldId {
-    use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(name.as_bytes());
-    ExportFieldId(u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]))
-}
+pub(super) use crate::lock::contract_input;
 
 /// Quotes as JSON, whose escapes, unlike `Debug`'s, do not depend on the
 /// toolchain's Unicode tables. The two agree for text without control or
@@ -501,19 +496,35 @@ impl<'a> Lower<'a, '_> {
         Ok((v, interface, verb, def.argument_row_type))
     }
 
-    /// Lowers the arguments of a call of a verb. `names` and the row type `ty`
-    /// describe the event of the verb as `verb_row` returns them.
     pub(super) fn event_values(
         &mut self,
         f: &mut Frame,
-        names: &[String],
+        interface: InterfaceId,
+        verb: VerbId,
         ty: TypeId,
-        arguments: &'a [Argument<'a>],
+        c: &'a CallExpression<'a>,
     ) -> Result<Map<FieldId, Value>> {
         let TypeDef::Row { fields } = self.plan.types[ty.0 as usize].clone() else {
             return Err(f.fail("expected an event row"));
         };
         let mut args = Map::new();
+        let names = &self.event_names[&(interface, verb)];
+        for (field, value) in self.event_expressions(f, names, &c.arguments)? {
+            let want = self.read_type(&fields[&field]);
+            args.insert(field, self.expected(f, value, want)?);
+        }
+        Ok(args)
+    }
+
+    /// The expression that a call of a verb writes for each field of its event.
+    /// `names` are those that `verb_row` returns.
+    pub(super) fn event_expressions(
+        &self,
+        f: &Frame,
+        names: &[String],
+        arguments: &'a [Argument<'a>],
+    ) -> Result<Vec<(FieldId, &'a Expression<'a>)>> {
+        let mut args = vec![];
         match arguments {
             [] if names.is_empty() => {}
             [Argument::ObjectExpression(o)] => {
@@ -525,23 +536,18 @@ impl<'a> Lower<'a, '_> {
                         .key
                         .static_name()
                         .ok_or_else(|| f.fail("expected a named event argument"))?;
-                    let field = FieldId(
-                        names
-                            .iter()
-                            .position(|n| n == &key)
-                            .ok_or_else(|| f.fail("unknown event field"))?
-                            as u32,
-                    );
-                    let want = self.read_type(&fields[&field]);
-                    args.insert(field, self.expected(f, &p.value, want)?);
+                    let field = names
+                        .iter()
+                        .position(|n| n == &key)
+                        .ok_or_else(|| f.fail("unknown event field"))?;
+                    args.push((FieldId(field as u32), &p.value));
                 }
             }
             [arg] if names.len() == 1 => {
                 let e = arg
                     .as_expression()
                     .ok_or_else(|| f.fail("expected an event argument"))?;
-                let want = self.read_type(&fields[&FieldId(0)]);
-                args.insert(FieldId(0), self.expected(f, e, want)?);
+                args.push((FieldId(0), e));
             }
             _ => return Err(f.fail("expected a scalar, record, or void event")),
         }
