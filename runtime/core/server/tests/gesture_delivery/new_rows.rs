@@ -147,6 +147,39 @@ async fn a_row_of_a_loop_cannot_be_named_before_the_answer() {
     }
 }
 
+/// The rows are this tab's own, so the page shows them before the answer. The
+/// server's run creates another one before the row that the page shows.
+#[tokio::test]
+async fn text_typed_beside_a_new_row_stays_beside_it() {
+    let add =
+        r#"for (const text of ["other", "mine"]) if (!s.open || text !== "other") put(text);"#;
+    let source = lines("PerSession", add).replace(
+        "<p>{line.text}:{line.struck}</p>",
+        "<p>{line.text}:{line.struck}</p><input />",
+    );
+    for list in [List::Kept, List::Closed] {
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let added = app.submit(1, click("Add"));
+        assert_eq!(texts(&added.predicted, "p"), ["mine:"], "{list:?}");
+        app.type_into(1, "input", 0, "typed");
+        if list == List::Closed {
+            app.fire(0, click("Close")).await;
+        }
+        app.settle(added).await;
+        let shown = texts(app.view(1), "p");
+        let typed: Vec<_> = app.view(1).all("input").map(|e| &*e.value).collect();
+        let beside: Vec<_> = shown.iter().zip(typed).collect();
+        match list {
+            List::Kept => assert_eq!(beside, [(&"mine:".to_owned(), "typed")]),
+            List::Closed => {
+                assert_eq!(shown, ["other:", "mine:"], "{beside:?}");
+                assert_ne!(beside[0].1, "typed", "{beside:?}");
+            }
+        }
+        app.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn each_press_that_waits_for_a_refused_one_is_refused() {
     let add = format!(r#"if (!s.open) throw new Error("closed"); put("mine"); {CHOOSE}"#);

@@ -748,6 +748,18 @@ impl Harness {
         }
     }
 
+    /// Types into the control `tag` at `nth`. The page keeps the text itself,
+    /// and the next paint shows it in [`Element::value`].
+    #[allow(dead_code)]
+    pub fn type_into(&mut self, index: usize, tag: &str, nth: usize, text: &str) {
+        let viewer = &mut self.viewers[index];
+        let elements = viewer.view.elements.iter().enumerate();
+        let mut controls = elements.filter(|(_, element)| element.tag == tag);
+        let (index, _) = controls.nth(nth).expect("no such control");
+        let typed = serde_json::to_vec(&json!({"index":index,"value":text})).unwrap();
+        viewer.renderer.request(b'V', &typed);
+    }
+
     /// Stage a gesture separately to model two users acting on the same baseline.
     pub fn submit(&mut self, actor: usize, gesture: Gesture<'_>) -> Submission {
         let viewer = &mut self.viewers[actor];
