@@ -26,6 +26,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 
 struct Notes {
     owner: Socket,
+    space: Space,
     lock: PlanLock,
     apps: Vec<Space>,
 }
@@ -39,7 +40,12 @@ impl Notes {
             let title = [("title", text(&format!("note {n} ")))];
             apps.push(instance(&mut owner, space, &lock, 10 + n, &title).await);
         }
-        Self { owner, lock, apps }
+        Self {
+            owner,
+            space,
+            lock,
+            apps,
+        }
     }
 
     async fn link(&mut self, from: usize, to: impl IntoIterator<Item = usize>) {
@@ -181,11 +187,15 @@ async fn a_text_that_needs_an_unavailable_note_is_unavailable() {
 /// its values.
 #[tokio::test]
 async fn a_value_can_ask_whether_a_linked_note_can_be_drawn() {
-    let asks = NOTE.replace(
-        "isUnavailable(n.note.shown)?\"-\"",
-        "isUnavailable(n.note[UI])?\"-\"",
-    );
-    assert_ne!(asks, NOTE);
+    let mut asks = NOTE.to_owned();
+    for (from, to) in [
+        (r#"(n.note.shown)?"-""#, r#"(n.note[UI])?"-""#),
+        ("{shown:string}", "{shown:string;[UI]:JSX.Element}"),
+        ("type PatternState,", "type JSX,type PatternState,"),
+    ] {
+        assert_eq!(asks.matches(from).count(), 1, "{from}");
+        asks = asks.replace(from, to);
+    }
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut notes = Notes::new(&server, &asks, 3).await;
@@ -193,6 +203,37 @@ async fn a_value_can_ask_whether_a_linked_note_can_be_drawn() {
     notes.link(0, [1]).await;
     let (rows, _) = notes.open(&server, 0).await;
     assert_value(&rows, text("note 1 +"));
+    server.stop().await;
+}
+
+/// The page of a note lists others and requires evidence for their texts. The
+/// title of the note does not depend on that list.
+#[tokio::test]
+async fn a_list_that_requires_evidence_does_not_hide_the_other_values() {
+    const SIGNED: &str = r#"
+import {handler,listWithSkip,pattern,requireIntegrity,UI,type AllowListingSkip,type CurrentPrincipal,type Default,type InstanceRef,type PatternState,type RequiresOwner} from "@commonfabric/pattern-language";
+type Evidence = readonly [{kind:"authored-by";subject:CurrentPrincipal}];
+type Note = InstanceRef<{shown:string}>;
+type State = {title:string;notes:AllowListingSkip<Default<{note:Note}[],[]>>};
+const link = handler<RequiresOwner<{links:{note:Note}[]}>,State>(({links},s)=>{for(const {note} of links) s.notes.push({note});});
+export const Page = pattern((s:PatternState<State>)=>({
+    link:link(s),
+    shown:s.title,
+    [UI]:<ul>{listWithSkip(s.notes).map(n=><li>{requireIntegrity<Evidence>(n.note.shown)}</li>)}</ul>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut notes = Notes::new(&server, NOTE, 2).await;
+    let space = notes.space;
+    let signed = pattern(&mut notes.owner, space, SIGNED, 2).await;
+    let title = [("title", text("signed note"))];
+    let app = instance(&mut notes.owner, space, &signed, 20, &title).await;
+    notes.apps.push(app);
+    notes.link(2, [1]).await;
+    notes.link(0, [2]).await;
+    let (rows, _) = notes.open(&server, 0).await;
+    assert_value(&rows, text("signed note"));
     server.stop().await;
 }
 

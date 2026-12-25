@@ -6121,6 +6121,41 @@ export const Page=pattern((s:PatternState<{entries:AllowListingSkip<Entry[]>}>)=
     server.stop().await;
 }
 
+// An open page follows each instance that passes its values on, also one in the
+// middle of a chain.
+#[tokio::test]
+async fn a_page_follows_every_instance_that_passes_its_values_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let card = pattern(&mut owner, space, CARD, 1).await;
+    let wrapper = pattern(&mut owner, space, WRAPPER, 2).await;
+    let shown = WRAPPER
+        .replace("type PatternState", "UI,type PatternState")
+        .replace("...page", "[UI]:<p>{page.title}</p>");
+    let list = pattern(&mut owner, space, &shown, 3).await;
+    let mut cards = vec![];
+    for (n, title) in [(4, "first"), (5, "second"), (6, "third")] {
+        cards.push(instance(&mut owner, space, &card, n, &[("title", text(title))]).await);
+    }
+    // The first of these is the one next to the card.
+    let mut chain = vec![cards[0]];
+    for n in 7..10 {
+        let page = [("page", Value::Ref(chain.last().unwrap().1))];
+        chain.push(instance(&mut owner, space, &wrapper, n, &page).await);
+    }
+    let page = [("page", Value::Ref(chain[3].1))];
+    let app = instance(&mut owner, space, &list, 10, &page).await;
+    let mut tab = watch(&server, 1, app, &list, "first").await;
+    let input = wrapper.exports.active["input:entry#Page.page"];
+    for (n, link, next, title) in [(11, 1, 1, "second"), (12, 2, 2, "third")] {
+        let next = Value::Ref(cards[next].1);
+        bind_input(&mut owner, space, chain[link].1, input, n, next).await;
+        updates(&mut tab, title).await;
+    }
+    server.stop().await;
+}
+
 // The provider's declared label covers its list whether or not the list is
 // within the size limit. A reader outside the label sees the same for both.
 #[tokio::test]

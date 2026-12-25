@@ -125,9 +125,11 @@ cross-space queries (D51).
   cycle inside one space is unavailable to its reader in the same way.
   A read can use the result for an instance again on every path that would
   give the same result. A cycle or the number of levels can make results
-  differ. A read computes at most 16,384 results for instances that the
-  page does not refer to directly, and a reference beyond that is
-  unavailable with reason `Error`.
+  differ. A read does not follow the references of an instance if the
+  values that its reader takes do not depend on them. A read computes at
+  most 16,384 results for instances that the page does not refer to
+  directly, and a reference beyond that is unavailable with reason
+  `Error`.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,

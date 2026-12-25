@@ -913,24 +913,33 @@ impl ExecutablePlan {
     /// available.
     pub fn shows_member_exports(&self, views: impl IntoIterator<Item = ViewId>) -> bool {
         (!self.interface.member_inputs.is_empty() || self.reads_member_exports())
-            && self.reaches_member(views, Block::reads_member_export)
+            && self.reaches_member(
+                views,
+                |input| self.interface.member_inputs.contains_key(input),
+                Block::reads_member_export,
+            )
     }
 
     /// Whether one of `views`, or a view that it reads, reads anything that an
     /// instance provides that a row names or an input holds. The viewer's role
-    /// in that instance does not count.
-    pub fn reads_through_references(&self, views: impl IntoIterator<Item = ViewId>) -> bool {
-        self.reaches_member(views, Block::reads_member)
+    /// in that instance does not count. `passed` tells the inputs that hold
+    /// such an export. Only the lock of a plan names all of them.
+    pub fn reads_through_references(
+        &self,
+        views: impl IntoIterator<Item = ViewId>,
+        passed: impl Fn(&InputId) -> bool,
+    ) -> bool {
+        self.reaches_member(views, passed, Block::reads_member)
     }
 
-    /// Whether `views` read an input that holds an export, or reach a function
+    /// Whether `views` read an input that `passed` accepts, or reach a function
     /// that `reads` accepts.
     fn reaches_member(
         &self,
         views: impl IntoIterator<Item = ViewId>,
+        passed: impl Fn(&InputId) -> bool,
         reads: impl Fn(&Block) -> bool,
     ) -> bool {
-        let passed = &self.interface.member_inputs;
         let mut shown = false;
         let mut pending = Vec::from_iter(views);
         let mut seen = PlanKeys::new();
@@ -944,7 +953,7 @@ impl ExecutablePlan {
                     for input in inputs.iter() {
                         match input {
                             ViewInput::View { view } => pending.push(*view),
-                            ViewInput::Binding { input } => shown |= passed.contains_key(input),
+                            ViewInput::Binding { input } => shown |= passed(input),
                             _ => {}
                         }
                     }
