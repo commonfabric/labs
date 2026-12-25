@@ -937,10 +937,10 @@ pub(super) fn declarations<'a>(
                                  `const items = s.items` holds the rows that the list had then",
                             )
                         })?;
-                    // Every `push` of the handler to this list adds to one sequence
-                    // of new rows.
+                    // Each row takes the next number of the site (DATA-17),
+                    // so all places that add to one list can share it.
                     let path = format!("{name}/row-create:{target}");
-                    if fresh && !decl.derived_sites.contains(&path) {
+                    if !decl.derived_sites.contains(&path) {
                         decl.derived_sites.push(path.clone());
                     }
                     counted.insert((key.0.clone(), key.1));

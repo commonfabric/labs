@@ -171,8 +171,6 @@ with it.
   moving another site in the same declaration changes no site's identifier
   (DATA-64). Where two sites of one declaration cannot be told apart, the
   compiler reports them, and the author says which entry each continues.
-  Every `push` of one handler to the same list of its state is one site. Its
-  rows are numbered in the order in which the handler adds them.
   A request, a search, a call of `requireIntegrity`, and a child or an instance
   that is made through a reference are named by the pattern or the handler, by
   every constant, property and attribute whose value contains them, by the lists
@@ -212,6 +210,13 @@ with it.
   expressions and constants stand in each other.
   Such a call has no result for a constant to hold. Two calls with the same name
   need a function each, declared in the handler.
+
+  All calls of `push` that add to one list in a handler are one site, named by
+  the handler and the list. The list can also have a name that the handler takes
+  from its state, as in `({ title }, { items })`. The site numbers the rows that
+  an event adds (DATA-17), so a list can have a `push` in both branches of an
+  `if`. Another `push` changes neither the entry in the lock nor a row that
+  exists.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
