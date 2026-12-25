@@ -899,28 +899,24 @@ fn low_frames(secret: &str) -> Vec<Vec<u8>> {
     let events = client.events("low", |events| events.iter().any(is_end));
     let page = client.raw("page", "events.read", low);
     assert_eq!(page["result"]["events"], json!(events));
-    assert!(events.len() > 3);
+    let place = events.iter().position(|e| e["kind"] == "tool-call-outcome");
+    let place = place.unwrap();
+    // A caller who may read the conversation gets the tool and its input.
+    let high = client.raw(
+        "high",
+        "events.read",
+        json!({"session":id,"from":0,"ceiling":label}),
+    );
+    let record = &high["result"]["events"][place]["body"]["record"];
+    assert_eq!(record["tool"], "list_flavors");
+    assert_eq!(record["input"]["text"], json!({"note":secret}).to_string());
     let mut ids = Vec::new();
     let mut lines = Vec::new();
-    let mut outcomes = 0;
     let frames = client.connection.frames();
     assert_eq!(frames.len(), events.len());
-    for (i, (event, mut line)) in events.iter().zip(frames).enumerate() {
+    for (i, (event, line)) in events.iter().zip(frames).enumerate() {
         assert!(!line.contains(secret));
-        if event["kind"] == "tool-call-outcome" {
-            let record = &event["body"]["record"];
-            assert_eq!(record["outcome"]["view"]["text"], "rye, spelt");
-            assert_eq!(record["input"]["text"], "");
-            assert_eq!(record["input"]["bytes"], 0);
-            for member in ["started", "ended"] {
-                let time = format!(r#""{member}":{}"#, record[member]);
-                line = line.replace(&time, &format!(r#""{member}":0"#));
-            }
-            for member in ["call", "response"] {
-                ids.push(record[member].as_str().unwrap().to_owned());
-            }
-            outcomes += 1;
-        } else if i > 0 {
+        if i > 0 {
             assert_eq!(event["withheld"], true);
             assert!(event.get("body").is_none());
         }
@@ -934,7 +930,6 @@ fn low_frames(secret: &str) -> Vec<Vec<u8>> {
                 .into_bytes(),
         );
     }
-    assert_eq!(outcomes, 1);
     harness_kit::worlds::numbered(lines.iter().map(Vec::as_slice), &ids)
 }
 
