@@ -136,24 +136,21 @@ pub struct LabelDictionary {
 /// The labels that a computation used, in the order of their first use.
 pub struct Trace {
     labels: Vec<TimedLabel>,
-    /// The classes of those that have no deadline.
-    classes: DictionaryMap<LabelId, ()>,
+    /// The same labels, to find one without a search. Each deadline of a class counts.
+    known: DictionaryMap<(LabelId, Option<Arc<FactoredLabel>>), ()>,
 }
 
 impl Trace {
     fn new() -> Self {
         Self {
             labels: vec![],
-            classes: DictionaryMap::new(),
+            known: DictionaryMap::new(),
         }
     }
 
     fn note(&mut self, label: &TimedLabel) {
-        let known = match &label.resolved {
-            None => self.classes.insert(label.class_id, ()).is_some(),
-            Some(_) => self.labels.contains(label),
-        };
-        if !known {
+        let key = (label.class_id, label.resolved.clone());
+        if self.known.insert(key, ()).is_none() {
             self.labels.push(label.clone());
         }
     }
