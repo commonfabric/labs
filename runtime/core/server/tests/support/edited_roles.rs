@@ -81,7 +81,13 @@ pub(super) async fn once(reader: &mut Socket, app: Space, page: &PlanLock, view:
 }
 
 /// Where one person gets a note.
-pub(super) async fn gets(server: &Server, who: u8, app: Space, page: &PlanLock, note: &str) -> [bool; 4] {
+pub(super) async fn gets(
+    server: &Server,
+    who: u8,
+    app: Space,
+    page: &PlanLock,
+    note: &str,
+) -> [bool; 4] {
     let shown = page.views.active["entry#Page.shown"];
     let mut reader = server.connect(who).await;
     let read = once(&mut reader, app, page, "shown").await;
