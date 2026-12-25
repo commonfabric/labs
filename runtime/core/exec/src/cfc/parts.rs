@@ -4,7 +4,7 @@ use super::{
     AtomParameter, Clearance, LabelDictionary, Refusal, Session, TimedLabel, World, atom_kind, ir,
 };
 use crate::{Datum, Value, runtime::Versioned};
-use commonfabric_core_kernel::{IntegrityPattern, KernelFault, Label};
+use commonfabric_core_kernel::{IntegrityPattern, Label};
 
 type Floors = ir::PlanTable<ir::PolicyId, Vec<IntegrityPattern>>;
 
@@ -77,19 +77,6 @@ pub fn integrity_floor(
         });
     }
     Ok(floor)
-}
-
-/// Whether a query may read `value` where `floor` is required. Where there is no
-/// value, there is nothing to prove. The label of `value` still says who may know
-/// that there is none, so the caller observes it in both cases.
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/176
-pub(crate) fn meets(
-    labels: &LabelDictionary,
-    floor: &Clearance,
-    value: &Datum,
-) -> Result<bool, KernelFault> {
-    let absent = matches!(*value.value, Value::Undefined);
-    Ok(absent || labels.satisfies_integrity_id(floor, &value.label)?)
 }
 
 /// Returns true if each value that a page gives to an input of `part` has the

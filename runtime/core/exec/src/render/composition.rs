@@ -473,18 +473,6 @@ impl Frame<'_> {
             self.clear(&address, old);
             return Ok(());
         }
-        // The page's plan names this part, so an input without a binding is one that
-        // the page leaves out.
-        if let Slot::Application(id, bindings) = slot
-            && let sub = &evaluator.plan().sub_plans[id]
-            && matches!(sub.target, SubPlanTarget::Plan { .. })
-        {
-            for id in crate::eval::optional_inputs(plan) {
-                if !sub.bindings.contains_key(&id) && !bindings.contains_key(&id) {
-                    inputs.insert(id, Datum::new(Value::Undefined, self.labels.public()));
-                }
-            }
-        }
         let mut scalar = None;
         let view = match slot {
             Slot::Member(interface, view, _) => {

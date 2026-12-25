@@ -30,7 +30,7 @@ pub use query::postings;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use query::{LookupCache, Slices};
 pub(crate) mod types;
-pub use types::{event as event_fields, optional_inputs, with_presence};
+pub use types::{event as event_fields, with_presence};
 
 pub use query::{OutputRow, QueryOutput};
 
