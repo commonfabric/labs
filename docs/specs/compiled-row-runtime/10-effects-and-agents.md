@@ -689,9 +689,9 @@ and the server treats its events as it treats any session's.
   The requests that wait for an answer come first in the view, the oldest
   first, and then the others, the latest first. A page of the space instance
   ends early where the values of its rows would exceed 4 MiB together, and says
-  that there are more. A page begins after the row that its reader names. If
-  that row has ended or was removed since, the page can leave out rows, and the
-  reader starts again with the first page.
+  that there are more. If a request ends while a reader goes through the pages,
+  its row moves, and the pages after it can leave out rows. A reader that needs
+  all of them starts again with the first page.
 
   What a harness writes has the label that the request declared for its answer.
   A session whose read limits exceed that label writes nothing. A run without a

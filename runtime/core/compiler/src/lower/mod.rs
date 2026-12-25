@@ -41,7 +41,7 @@ mod text;
 mod view;
 use crate::LinkedPlan;
 use crate::types::matches::Group;
-use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
+use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
 use first_rows::{Columns, FirstRows};
 use function::{Binding, Frame, Value};
@@ -118,6 +118,10 @@ struct Lower<'a, 'b> {
     /// The list item that is being lowered.
     item: Option<ListItem>,
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
+    /// By the node of a reviewed control, the error if it sends a value that it
+    /// does not disclose.
+    undisclosed: Map<(TemplateId, u32), Error>,
+
     notices: Vec<Error>,
     /// Queries that only the rules of these requests run, although each can
     /// also hold other requests that these depend on.
@@ -511,6 +515,7 @@ pub(crate) fn build(
             passed: Map::new(),
             item: None,
             private_texts: vec![],
+            undisclosed: Map::new(),
             notices: vec![],
             own_queries: Map::new(),
             active: Set::new(),
@@ -741,13 +746,15 @@ pub(crate) fn build(
         share_work = l.share_work;
         l.notices.sort();
         l.notices.dedup();
-        lowered.push((root, l.plan, l.pending, flows, l.notices, l.private_texts));
+        let controls = (l.private_texts, l.undisclosed);
+        lowered.push((root, l.plan, l.pending, flows, l.notices, controls));
     }
 
     let mut links = vec![];
     let mut installed = Map::<String, InstalledPlan>::new();
     let mut primary = None;
-    for (root, mut plan, pending, flows, diagnostics, private_texts) in lowered.into_iter().rev() {
+    for (root, mut plan, pending, flows, diagnostics, controls) in lowered.into_iter().rev() {
+        let (private_texts, mut undisclosed) = controls;
         let mut targets = Set::new();
         for (id, child) in pending {
             let target = installed[&child.target].verified();
@@ -811,7 +818,14 @@ pub(crate) fn build(
         let (artifact, debug_frame, blank) = emit::with_debug(plan, debug, &imports, |verified| {
             blank_control(private_texts, verified)
         })
-        .map_err(|e| error("PLAN-7", format!("invalid executable: {e:?}")))?;
+        .map_err(|e| match e {
+            emit::EmitError::Invalid(PlanRejection::UndisclosedArgument(template, node))
+                if let Some(error) = undisclosed.remove(&(template, node)) =>
+            {
+                error
+            }
+            _ => error("PLAN-7", format!("invalid executable: {e:?}")),
+        })?;
         if let Some(blank) = blank {
             return Err(blank);
         }
