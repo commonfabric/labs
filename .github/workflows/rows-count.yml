@@ -23,10 +23,20 @@ jobs:
       - name: Clippy
         working-directory: runtime/core
         run: cargo clippy --locked -p commonfabric-core-server --all-targets -- -D warnings
-      - name: Tests of the facts
+      - name: Format, lint and types
+        if: ${{ !cancelled() }}
+        run: |
+          deno fmt --check
+          deno lint
+          deno task check
+          (cd runtime/core && cargo fmt --all --check)
+      - name: The changed test of the tasks
+        if: ${{ !cancelled() }}
+        run: deno test -A --shuffle=1 tasks/check-row-patterns.test.ts
+      - name: Unit tests of the server
         if: ${{ !cancelled() }}
         working-directory: runtime/core
-        run: cargo test --locked -p commonfabric-core-server --lib exec_core::facts
+        run: cargo test --locked -p commonfabric-core-server --lib
       - name: Count
         if: ${{ !cancelled() }}
         run: |
