@@ -870,7 +870,8 @@ fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
         actor.principal,
         installed.unwrap().plan,
     ));
-    let plan = commonfabric_core_verify::verify_plan(&fixture()).unwrap();
+    let source = fixture();
+    let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
     let relation = key(&plan, REL);
     let indexes = store.indexes(relation)?;
     for (id, owner) in [(1, instance), (2, instance), (3, [3; 32])] {
