@@ -389,19 +389,28 @@ pub mod durable {
         resolve: impl FnMut(Field) -> Result<Address>,
         mut label: impl FnMut(u32) -> Result<TimedLabel>,
     ) -> Result<()> {
-        restore_bound(world, snapshot, field, labels, resolve, |_, id, _| {
-            label(id)
-        })
+        let holds = |_: &Address| true;
+        restore_bound(
+            world,
+            snapshot,
+            field,
+            labels,
+            resolve,
+            holds,
+            |_, id, _| label(id),
+        )
     }
 
     /// Restores positions with a class resolver scoped to each stored field.
     /// Expiry bindings can differ between two holders of the same class.
+    /// `holds` tells whether a field can hold a position in this world.
     pub fn restore_bound(
         world: &mut World,
         snapshot: &Snapshot<'_>,
         field: Field,
         labels: &mut LabelDictionary,
         mut resolve: impl FnMut(Field) -> Result<Address>,
+        holds: impl Fn(&Address) -> bool,
         mut label: impl FnMut(Field, u32, &mut LabelDictionary) -> Result<TimedLabel>,
     ) -> Result<()> {
         let source = resolve(field)?;
@@ -415,7 +424,7 @@ pub mod durable {
         };
         for a in text::anchors(snapshot, field)? {
             let holder = resolve(a.holder)?;
-            if !world.rows.contains_key(&holder.0) {
+            if !world.rows.contains_key(&holder.0) || !holds(&holder) {
                 continue;
             }
             let writer = label(a.holder, a.writer_label, labels)?;

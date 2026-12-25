@@ -6,6 +6,7 @@ use super::*;
 use crate::{
     directory::{
         application::Creator,
+        catalog::{PendingRule, RuleCut},
         restore::{self, DeferredScan, Holder},
         routing::{HeldBy, RuleWriter},
     },
@@ -165,7 +166,7 @@ impl Live {
         installed: &InstancePlan,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
-        let plan: (&ExecutablePlan, _) = (&installed.plan, installed.hash);
+        let plan = (&**installed.plan, installed.hash);
         self.stage_issue_scan(source, person, instance, plan, overlay)
     }
 
@@ -283,7 +284,11 @@ impl Live {
             // A retry keeps the limits of the session that caused the scan, also
             // after that session has ended.
             let cause = scan.retained.as_ref().map(|scan| scan.writer.clone());
-            let installed = self.installed_plan(key, hash)?;
+            let installed = match self.installed_plan(key, hash)? {
+                Delayed::Ready(installed) => Some(installed),
+                Delayed::Refused => continue,
+                Delayed::Gone => None,
+            };
             let readable = self.reads_instance(key, actor)?;
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
@@ -382,6 +387,17 @@ impl Live {
     }
 }
 
+/// When a queued rule that did not finish runs again.
+#[derive(Clone, Copy)]
+pub(in crate::directory) enum RuleRetry {
+    At(u64),
+    /// An instance of the space runs a plan that this build refuses (LIFE-98).
+    /// `pinned` says that events of the rule wait in the store of its space.
+    Reopened {
+        pinned: bool,
+    },
+}
+
 /// A change of another space, for which rules run here.
 struct Remote<'a> {
     cause: i64,
@@ -402,12 +418,12 @@ impl Live {
     /// space (VIEW-95).
     pub(in crate::directory) fn fire_space_issues(
         mut self,
-        cause: &crate::directory::catalog::PendingRule,
+        cause: &PendingRule,
         peer: Option<&Peer>,
         current: bool,
         held: &BTreeSet<SpaceId>,
         settings: &CreationPolicy,
-    ) -> HostResult<(Self, Option<u64>, BTreeSet<SpaceId>)> {
+    ) -> HostResult<(Self, Option<RuleRetry>, BTreeSet<SpaceId>)> {
         let writer = &cause.writer;
         let actor = writer.actor;
         // The rows can hold a later change, which is not this person's.
@@ -419,6 +435,7 @@ impl Live {
             });
         let mut retry = None;
         let mut unrun = !current;
+        let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
             let id = instance.instance_id;
@@ -427,14 +444,25 @@ impl Live {
             };
             let installed = self.installed_plan(id, row.plan)?;
             let readable = self.reads_instance(id, actor)?;
-            let Some(installed) = installed else {
-                continue;
-            };
             let person = (admitted && readable).then_some((actor, peer));
-            let personal = runs(&installed.plan, true, |scope| scope == Scope::PerSpace);
-            unrun |= personal && !admitted;
-            let by_person = personal && person.is_some();
-            if !by_person && !runs(&installed.plan, false, |_| true) {
+            let mut fires = |plan: &ExecutablePlan| {
+                let personal = runs(plan, true, |scope| scope == Scope::PerSpace);
+                unrun |= personal && !admitted;
+                personal && person.is_some() || runs(plan, false, |_| true)
+            };
+            let installed = match installed {
+                Delayed::Ready(installed) => installed,
+                Delayed::Refused => {
+                    let plan = self.core.executable_bytes(row.plan)?;
+                    let plan = plan.and_then(|bytes| declared(row.plan, &bytes));
+                    if plan.is_none_or(|plan| fires(&plan)) {
+                        waiting.insert(*id.as_bytes());
+                    }
+                    continue;
+                }
+                Delayed::Gone => continue,
+            };
+            if !fires(&installed.plan) {
                 continue;
             }
             let target = *id.as_bytes();
@@ -460,22 +488,32 @@ impl Live {
                 self.publish_response(target)?;
             }
         }
-        if retry.is_none() && busy.is_empty() {
-            if !self.core.store().queued_issues(cause.id)?.is_empty() {
-                let holder = Holder::Cause(cause.id);
-                restore::release_creator_issues(self.core.store().path(), holder)?;
-            }
-            // A newer projection may have withdrawn a deferred candidate.
-            let mut remaining = self.core.store().queued_issues(cause.id)?;
-            if unrun && remaining.is_empty() {
-                remaining.push(EventTarget {
-                    instance: self.instance,
-                    handler: ISSUE_SCAN,
-                    owning_row: None,
-                });
-            }
-            self = self.refuse_issues(writer, remaining, settings)?;
+        if let Some(at) = retry {
+            return Ok((self, Some(RuleRetry::At(at)), busy));
         }
+        if !busy.is_empty() {
+            return Ok((self, None, busy));
+        }
+        if !self.core.store().queued_issues(cause.id)?.is_empty() {
+            let holder = Holder::Cause(cause.id);
+            restore::release_creator_issues(self.core.store().path(), holder)?;
+        }
+        // A newer projection may have withdrawn a deferred candidate. One of
+        // an instance that did not run stays.
+        let remaining = self.core.store().queued_issues(cause.id)?.into_iter();
+        let (kept, mut withdrawn): (Vec<_>, Vec<_>) =
+            remaining.partition(|target| waiting.contains(&target.instance));
+        if unrun && kept.is_empty() && withdrawn.is_empty() {
+            withdrawn.push(EventTarget {
+                instance: self.instance,
+                handler: ISSUE_SCAN,
+                owning_row: None,
+            });
+        }
+        self = self.refuse_issues(cause, withdrawn, settings)?;
+        let retry = (!waiting.is_empty()).then_some(RuleRetry::Reopened {
+            pinned: !kept.is_empty(),
+        });
         Ok((self, retry, busy))
     }
 
@@ -496,25 +534,43 @@ impl Live {
         waiting
     }
 
+    /// Records refusals for the person who made the change. A rule that waits
+    /// for a plan is evaluated many times, so the refusal of a rule as a whole,
+    /// which has no owning row, has a key that names the change.
     fn refuse_issues(
         mut self,
-        writer: &RuleWriter,
+        cause: &PendingRule,
         targets: Vec<EventTarget>,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
+        let writer = &cause.writer;
         let actor = writer.actor;
+        let RuleCut {
+            source,
+            generation,
+            position,
+        } = cause.cut;
+        let numbers = [generation, position].map(u64::to_le_bytes).concat();
+        let change = commonfabric_core_ir::bundle::content_hash(&[&source[..], &numbers].concat());
         for target in targets {
             self = self.with_ingress()?;
             let time = self.application.sequencing.event_time(self.core.store())?;
-            let Some(Admission::New(entry)) = self.application.reserved()?.admit(
+            let admission = self.application.reserved()?.admit(
                 actor,
                 target,
-                target.owning_row.map(|key| key.to_vec()),
+                Some(target.owning_row.unwrap_or(change).to_vec()),
                 now() as i64,
                 now() as i64,
-            )?
-            else {
-                return Err("Missing refusal ingress".into());
+            )?;
+            let entry = match admission {
+                Some(Admission::New(entry)) => entry,
+                // An earlier evaluation recorded it, in this admission or before.
+                Some(Admission::InFlight { .. } | Admission::Redelivery { .. })
+                    if target.owning_row.is_none() =>
+                {
+                    continue;
+                }
+                _ => return Err("Missing refusal ingress".into()),
             };
             let queued = entry.queue([0; 32], vec![], None, time, [0; 32]);
             let mut store = self.core.into_store()?;
