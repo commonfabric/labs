@@ -942,7 +942,18 @@ impl Read<'_> {
                 }
                 return Err(Box::new(UnavailableProjection));
             }
-            walk.map_err(|e| Failure::new(step, e).at("projection", view_id))?;
+            if let Err(error) = walk {
+                let failure = Failure::new(step, error).at("projection", view_id);
+                let bound = counters.limit.filter(|_| error == Refusal::Limit);
+                // Which limit was reached depends on every row given to the
+                // evaluation, and on those that its query read from an index.
+                let visible = bound.is_some()
+                    && counters.take_failure_or_bound().is_some_and(|read| {
+                        dictionary.can_access_id(&display, &read.label) == Ok(true)
+                    })
+                    && world.visible(&display, dictionary);
+                return Err(Box::new(failure.reached(bound, visible)));
+            }
             let evaluator = Evaluator::new(
                 verified,
                 world,
