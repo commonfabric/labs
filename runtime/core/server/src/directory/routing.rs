@@ -11712,7 +11712,8 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         with_editor_page(&source, |shared, turn, [(owner, inbox), _], page| {
             let root = crate::http::root_view(&page.plan.plan).unwrap().0;
             open_view(shared, turn, owner, inbox, page.instance, root, 1)?;
-            let mut editor = placed_editors(turn.id, &page, 1)[0].clone();
+            // The first editor of the page shows another text.
+            let mut editor = placed_editors(turn.id, &page, 1)[1].clone();
             const EDITORS: u32 = 1000;
             for mount in 0..EDITORS {
                 editor.at.as_mut().unwrap().mount = mount;
