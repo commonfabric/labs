@@ -1284,6 +1284,20 @@ impl RuleWriter {
         }
     }
 
+    /// Records before the commit of `event`, which makes a request, that the
+    /// answer has the limits of this act. Without a record, it has none.
+    pub(super) fn asks(
+        &self,
+        store: &commonfabric_core_store::binding::Store,
+        event: &commonfabric_core_store::events::QueuedEvent,
+    ) -> HostResult<()> {
+        let Some(limits) = &self.limits else {
+            return Ok(());
+        };
+        let request = BTreeSet::from([event.random_seed]);
+        super::restore::record_causes(store, &request, (self.began(), Some(limits)))
+    }
+
     /// The writer of an act whose limits are not known. No limits have this name,
     /// so nothing runs for the person.
     pub(super) fn ended(actor: PrincipalId) -> Self {
@@ -3724,7 +3738,7 @@ impl Shared {
         let peer = turn
             .peer
             .as_ref()
-            .filter(|p| RuleWriter::new(p.session.principal, Some(p)) == *writer)
+            .filter(|p| p.active() && RuleWriter::new(p.session.principal, Some(p)) == *writer)
             .cloned();
         // The session can have ended. Its limits still hold for what it caused.
         let peer = match (peer, &writer.limits) {
@@ -17799,6 +17813,19 @@ export const Relay=pattern((s:PatternState<State>)=>{
             services: &[(u8, &str)],
             asked: &Arc<Mutex<Vec<u8>>>,
         ) -> HostResult<commonfabric_core_store::schema::RelationKey> {
+            let responses = self.connect_sinks(shared, turn, creator, services, asked)?;
+            Ok(responses.expect("a model"))
+        }
+
+        /// As above, also where no service is a model.
+        fn connect_sinks(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            creator: &Peer,
+            services: &[(u8, &str)],
+            asked: &Arc<Mutex<Vec<u8>>>,
+        ) -> HostResult<Option<commonfabric_core_store::schema::RelationKey>> {
             use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
             use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
             use commonfabric_core_ir::{identity::SiteId, plan::RuleId};
@@ -17877,7 +17904,7 @@ export const Relay=pattern((s:PatternState<State>)=>{
                 })?;
                 Ok(())
             })?;
-            Ok(responses.unwrap())
+            Ok(responses)
         }
 
         /// Lets everybody read the space, so that rules can store what they read
@@ -18812,6 +18839,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
             PersonRemoved,
             /// As after a rollback, from a server with another version of the limits.
             LimitsUnknown,
+            /// The person asks the same in a session with all access.
+            PersonAsks,
         }
         use Before::*;
         let code = r#"
@@ -18833,7 +18862,15 @@ export const Tasks=pattern((s:PatternState<State>)=>{
   kept:once<PerUser<boolean>>(store,text?{text}:undefined,task.text).pending};
  })};
 });"#;
-        for case in [Answer, SessionEnds, Restart, PersonRemoved, LimitsUnknown] {
+        let cases = [
+            Answer,
+            SessionEnds,
+            Restart,
+            PersonRemoved,
+            LimitsUnknown,
+            PersonAsks,
+        ];
+        for case in cases {
             let runs = !matches!(case, PersonRemoved | LimitsUnknown);
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (_lease, person, _output) = connect(&host);
@@ -18863,11 +18900,25 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let refusal = space.refusal(shared, &mut turn, (2, &delegate), "copy", None)?;
             assert!(refusal.is_some());
             space.submit(shared, &mut turn, 3, &delegate, "add")?;
+            if case == PersonAsks {
+                space.submit(shared, &mut turn, 4, &person, "add")?;
+            }
+            // The events that name the delegate.
+            let recorded = |store: &Store| -> HostResult<usize> {
+                let mut recorded = 0;
+                for ingress in 1..=commonfabric_core_store::events::reserved_bound(store)? {
+                    let proof = store.event_provenance(ingress)?;
+                    recorded += usize::from(proof == delegate.provenance() && proof.is_some());
+                }
+                Ok(recorded)
+            };
+            let before = recorded(turn.slot.live.as_ref().unwrap().core.store())?;
+            assert!(before > 0);
             if case != Answer {
                 drop(lease);
                 assert!(!delegate.active());
             }
-            if !matches!(case, Answer | SessionEnds) {
+            if matches!(case, Restart | PersonRemoved | LimitsUnknown) {
                 drop(turn);
                 directory.shutdown().await;
                 drop(directory);
@@ -18904,16 +18955,115 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let secret = Value::text(&"private".into());
             let fields = secrets.iter().flat_map(|row| row.fields.values());
             // The person's own row has both fields.
-            assert_eq!(fields.filter(|v| **v == secret).count(), 1, "{case:?}");
-            // The delegate's call, and the event that kept the answer.
-            let events = 1..=commonfabric_core_store::events::reserved_bound(store)?;
-            let mut recorded = 0;
-            for ingress in events {
-                recorded += usize::from(store.event_provenance(ingress)?.is_some());
-            }
-            let least = if runs { 2 } else { 1 };
-            assert!(recorded >= least, "{case:?}: {recorded}");
+            let copies = if case == PersonAsks { 2 } else { 1 };
+            assert_eq!(fields.filter(|v| **v == secret).count(), copies, "{case:?}");
+            // The event that kept the answer names the delegate, except where
+            // the person asked too.
+            let after = recorded(store)?;
+            assert_eq!(after > before, runs && case != PersonAsks, "{case:?}");
         }
+        Ok(())
+    }
+
+    /// A handler that a delegate calls sends a request itself. The answer has the
+    /// delegate's limits. That the delegate could not read the person's text does
+    /// not keep the rule from running after the person's own next act.
+    #[tokio::test]
+    async fn the_answer_to_a_delegates_own_request_keeps_its_limits() -> HostResult<()> {
+        use commonfabric_core_store::schema::Value;
+        let code = r#"
+import {pattern,handler,once,fetch,type PatternState,type Default,type PerUser,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type Mine=PerUser<Confidential<Default<string,"">,Own>>;
+interface State {open:Default<boolean,false>; notes:Default<{n:number}[],[]>; secret:Mine; copied:Mine}
+const write=handler<void,State>((_,s)=>{s.secret="private";});
+const ask=handler<void,State>((_,s)=>{s.open=true;fetch({method:"POST",url:"/ask",body:"ask",sink:"save"});});
+const note=handler<void,State>((_,s)=>{s.notes.push({n:1});});
+const copy=handler<{text:string},State>(({text},s)=>{s.copied=text;});
+export const Work=pattern((s:PatternState<State>)=>{
+ const later=copy(s);
+ return {write:write(s),ask:ask(s),note:note(s),later,
+ copied:once<PerUser<boolean>>(later,s.open&&s.secret!==""?{text:s.secret}:undefined,"one").pending};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let (_delegate_lease, delegate, _replies) =
+            connect_writer(&host, AuthorityCase::DelegateToPublic);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &person, code, |_| {}).await?;
+        space.open_to_all(dir.path())?;
+        let asked = Arc::new(Mutex::new(vec![]));
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.connect_sinks(shared, &mut turn, &person, &[(8, "save")], &asked)?;
+        space.submit(shared, &mut turn, 1, &person, "write")?;
+        space.submit(shared, &mut turn, 2, &delegate, "ask")?;
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let db = rusqlite::Connection::open(store.path())?;
+        let sql = "SELECT person FROM request_causes";
+        let causes = db
+            .prepare(sql)?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<[u8; 32]>, _>>()?;
+        assert_eq!(causes, [delegate.verified.limits().unwrap().name]);
+        drop(db);
+
+        let copies = |turn: &Turn| -> HostResult<usize> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(space.relation("secret")))?;
+            let secret = Value::text(&"private".into());
+            let fields = rows.iter().flat_map(|row| row.fields.values());
+            Ok(fields.filter(|v| **v == secret).count() - 1)
+        };
+        shared.deliver(turn);
+        rules_have_run(shared).await?;
+        assert_eq!(*asked.lock().unwrap(), [8]);
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        assert_eq!(copies(&turn)?, 0);
+        space.submit(shared, &mut turn, 3, &person, "note")?;
+        assert_eq!(copies(&turn)?, 1);
+        Ok(())
+    }
+
+    /// The rule waits for the turn of its space while the session of the delegate
+    /// that changed the board ends. The server can still hold that session.
+    #[tokio::test]
+    async fn a_waiting_rule_runs_with_the_limits_of_a_session_that_has_ended() -> HostResult<()> {
+        let code = WATCHER
+            .replace("type Default,", "type Default,type PerUser,")
+            .replace("once(send", "once<PerUser<boolean>>(send");
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, person, _output) = connect(&host);
+        let (lease, delegate, _replies) = connect_writer(&host, AuthorityCase::DelegateWriter);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let watcher = RuleSpace::install(&directory, &person, &code, |_| {}).await?;
+        let board = RuleSpace::install_seeded(&directory, &person, 9, BOARD, |_| {}).await?;
+        board.open_to_all(dir.path())?;
+        let mut occupied = shared.turn(watcher.id).await.unwrap();
+        watcher.act(shared, &mut occupied, (1, &person), "connect", Some(&board))?;
+        let mut turn = free_turn(shared, &board).await?;
+        board.act(shared, &mut turn, (2, &delegate), "add", None)?;
+        drop(turn);
+        drop(lease);
+        assert!(!delegate.active());
+        drop(occupied);
+        rules_have_run(shared).await?;
+        assert_eq!(watcher.sent_as(dir.path())?, [0, 1]);
+        let turn = shared.turn(watcher.id).await.unwrap();
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        // A refused event would leave no row.
+        let saved = store.read(|s| s.scan_relation(watcher.relation("n")))?;
+        assert_eq!(saved.len(), 1);
+        let mut proofs = vec![];
+        for ingress in 1..=commonfabric_core_store::events::reserved_bound(store)? {
+            proofs.extend(store.event_provenance(ingress)?);
+        }
+        assert_eq!(proofs, Vec::from_iter(delegate.provenance()));
         Ok(())
     }
 

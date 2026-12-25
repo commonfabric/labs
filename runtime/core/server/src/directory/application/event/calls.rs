@@ -1035,9 +1035,7 @@ impl Live {
             generation: self.generation,
             principal: queued.principal,
             session_key: did(&peer.session.session_signing_key),
-            limited: peer.session.acts_for
-                || !peer.verified.unrestricted()
-                || peer.verified.has_read_grant(),
+            limited: peer.verified.has_limits(),
             provenance: peer.provenance(),
             delegate: peer.creator_delegate(),
             caller: target.instance,
@@ -1456,6 +1454,9 @@ impl Live {
             issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
         }
         issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
+        if !requests.is_empty() {
+            RuleWriter::new(actor, person.1).asks(self.core.store(), &queued)?;
+        }
         let report;
         (self, report, _) = self.commit_alone(
             Some(&installed.plan),

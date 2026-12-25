@@ -308,7 +308,8 @@ impl Live {
                     Some(&*kept)
                 }
                 None if target.handler == RESTRICTED_SCAN => None,
-                _ => peer,
+                // Such a scan has no limits, so those of the caller do not apply.
+                _ => peer.filter(|p| p.verified.limits().is_none()),
             };
             let writer = RuleWriter::new(actor, peer);
             // A retry keeps the limits of the session that caused the scan.
@@ -924,13 +925,15 @@ impl Live {
                 };
                 let Runner { actor, peer, .. } = runner;
                 let writer = RuleWriter::new(actor, peer);
+                // A session with limits can read less than its person.
+                let reads_as = writer.began();
                 // Some inputs load only for a session that acts as the person alone.
                 let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
                 // A retry owes the events that it was kept for.
                 let settled = if checking_withdrawal {
                     None
                 } else {
-                    self.rule_settled((instance, installed), id, actor, &mut batches)?
+                    self.rule_settled((instance, installed), id, reads_as, &mut batches)?
                 };
                 let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
                     live.report_trigger(instance, installed, id, (actor, full), cause, false);
@@ -1037,7 +1040,7 @@ impl Live {
                         // The rows that the query reads decide what it costs.
                         if !checking_withdrawal && matches!(failure, Failure::Bound(..)) {
                             let rule = (instance, installed);
-                            self.settle_rule(rule, id, actor, (cut, Err(failure)), &projected)?;
+                            self.settle_rule(rule, id, reads_as, (cut, Err(failure)), &projected)?;
                         }
                         continue;
                     }
@@ -1149,7 +1152,7 @@ impl Live {
                 if unmarked.is_empty() {
                     if settles && !checking_withdrawal {
                         let rule = (instance, installed);
-                        self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
+                        self.settle_rule(rule, id, reads_as, (cut, Ok(())), &projected)?;
                     }
                     continue;
                 }
@@ -1338,9 +1341,9 @@ impl Live {
                             .0
                             .upserts
                             .push((relation, marker.row(store.indexes(relation)?)));
-                        // The host records a refusal itself, because the
-                        // person's session may have ended.
-                        let caller = peer.filter(|p| first && !p.detached);
+                        // The host records a refusal itself. The event also runs
+                        // if the person's session has ended.
+                        let caller = peer.filter(|p| first && !p.detached && p.active());
                         if caller.is_none() {
                             prepared.2.writer = peer.and_then(Peer::provenance);
                             prepared.2.creator_delegate = peer.and_then(Peer::creator_delegate);

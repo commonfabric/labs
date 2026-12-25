@@ -47,7 +47,7 @@ use commonfabric_core_store::{
     },
     signers::SignedBy,
 };
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use super::{
     compose::{Effects, Trail, unavailable_instance},
@@ -1533,6 +1533,9 @@ impl Live {
                             None
                         };
                         let ingress = queued.ingress;
+                        if !overlay.1.is_empty() {
+                            RuleWriter::new(actor, Some(peer)).asks(&store, &queued)?;
+                        }
                         let mut report = match commit_batch(
                             engine.as_deref_mut(),
                             paired.clone(),
@@ -5039,8 +5042,13 @@ impl Live {
                 };
                 role.is_some_and(Role::can_write)
             };
-            let first = people.iter().position(writes).unwrap_or(0);
-            let person = people.into_iter().nth(first);
+            let first = people.iter().find(|p| writes(p)).or(people.first());
+            // The same person can also wait for it in a session with all access.
+            let own = first.and_then(|(person, _)| {
+                let mut own = people.iter().filter(|p| p.0 == *person && writes(p));
+                own.find(|(_, peer)| peer.as_ref().is_none_or(|p| !p.verified.has_limits()))
+            });
+            let person = own.or(first).cloned();
             let nobody = person.is_none() && !reply.causes.is_empty();
             let (person, peer) = person.unwrap_or((reply.request.principal, None));
             let person = (person, peer.as_deref());

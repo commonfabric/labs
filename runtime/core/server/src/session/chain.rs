@@ -187,8 +187,9 @@ struct StoredLimits {
     delegations: Vec<DelegationId>,
     /// The delegate of the last link.
     delegate: Option<PrincipalId>,
-    /// Whether the session could also read as another person. The work cannot.
-    read_grant: bool,
+    /// The grant with which the session could also read as another person. The
+    /// work cannot.
+    read_grant: Option<DelegationId>,
 }
 
 /// Starts the names of limits. The digest of a person's key does not start with
@@ -790,6 +791,12 @@ impl Verified {
         &self.links
     }
 
+    /// Whether the session can do less than its person, or also reads for another.
+    /// A person's own linked device has no such limits.
+    pub(crate) fn has_limits(&self) -> bool {
+        !self.unrestricted() || self.has_read_grant()
+    }
+
     /// The limits of this session, or None if it has all access
     /// of its person and nothing that could end.
     pub(crate) fn limits(&self) -> Option<&Arc<SessionLimits>> {
@@ -807,7 +814,7 @@ impl Verified {
                 stated_reads: self.stated_reads,
                 delegations: self.links.iter().map(|link| link.id).collect(),
                 delegate: self.links.last().map(|link| digest(&link.delegate)),
-                read_grant: self.has_read_grant(),
+                read_grant: self.read.as_ref().map(|(grant, _)| grant.id),
             })))
         };
         self.limits.get_or_init(limits).as_ref()

@@ -1075,6 +1075,14 @@ pub(super) fn space_writer(database: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+/// Stores what the name of `limits` stands for.
+fn store_limits(db: &Connection, limits: &SessionLimits) -> rusqlite::Result<usize> {
+    db.execute(
+        "INSERT OR IGNORE INTO cause_limits VALUES(?,?)",
+        params![limits.name, limits.bytes],
+    )
+}
+
 // One engine write owns the space turn. Record its starting cut before
 // execution so a crash on either side of the commit is distinguishable.
 pub(super) fn stage_engine_intent(
@@ -1083,7 +1091,13 @@ pub(super) fn stage_engine_intent(
     targets: &BTreeSet<super::SpaceId>,
 ) -> HostResult<()> {
     let head = store.read(|s| s.image_positions())?;
-    space_writer(store.path())?.execute(
+    let mut connection = space_writer(store.path())?;
+    let tx = connection.transaction()?;
+    // The intent holds the name of the limits.
+    if let Some(limits) = &writer.limits {
+        store_limits(&tx, limits)?;
+    }
+    tx.execute(
         "INSERT INTO engine_intent VALUES(1,?,?,?,?)",
         params![
             head.generation,
@@ -1092,6 +1106,7 @@ pub(super) fn stage_engine_intent(
             rmp_serde::to_vec(targets)?
         ],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1110,10 +1125,15 @@ pub(super) fn transfer_engine_intent(
     let position = head.space_position;
     let mut cut = None;
     if generation == head.generation && position > before {
+        let mut writer: super::routing::RuleWriter = rmp_serde::from_slice(&intent.writer)?;
+        if let Some(name) = writer.session {
+            let bytes = store.cause_limits(&name)?;
+            writer.limits = bytes.and_then(|bytes| SessionLimits::read(name, bytes));
+        }
         catalog.queue_rules(
             source,
             (generation, position),
-            &rmp_serde::from_slice(&intent.writer)?,
+            &writer,
             &rmp_serde::from_slice(&intent.targets)?,
         )?;
         cut = Some(super::catalog::RuleCut {
@@ -1446,10 +1466,7 @@ fn write_causes(
     let mut connection = space_writer(store.path())?;
     let tx = connection.transaction()?;
     if let Some((_, Some(limits))) = person {
-        tx.execute(
-            "INSERT OR IGNORE INTO cause_limits VALUES(?,?)",
-            params![limits.name, limits.bytes],
-        )?;
+        store_limits(&tx, limits)?;
     }
     for request in requests {
         if replace {
