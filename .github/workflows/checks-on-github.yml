@@ -42,7 +42,8 @@ jobs:
           jobs=$(jq -c '[.[] | . + {
               kind: (.kinds // ["previous deployment", "tests"])[],
               previous: (.previous | join(" ")),
-              extra: ((.extra // []) | join(" "))
+              extra: ((.extra // []) | join(" ")),
+              suites: ((.suites // []) | join(" "))
             }]' .github/checks-on-github/entries.json)
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
 
@@ -66,6 +67,7 @@ jobs:
       NAME: "#${{ matrix.entry.pull }}"
       PREVIOUS: ${{ matrix.entry.previous }}
       EXTRA: ${{ matrix.entry.extra }}
+      SUITES: ${{ matrix.entry.suites }}
       SECONDS_OF_TESTS: ${{ matrix.entry.seconds }}
     steps:
       # The head at this moment, so that no job checks an earlier state. The
@@ -181,7 +183,9 @@ jobs:
       - name: 🧪 Run the complete Rust suites
         if: matrix.entry.kind == 'suites'
         timeout-minutes: *work-timeout
-        run: '"$CHECKS/suites.sh"'
+        run: |
+          # shellcheck disable=SC2086
+          "$CHECKS/suites.sh" "$MAIN" $SUITES
 
       # A test has to fail without the part of the code that it is for.
       - name: 🧪 Run the counter-check

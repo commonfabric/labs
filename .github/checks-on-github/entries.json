@@ -6,6 +6,13 @@
       "suites",
       "tests"
     ],
+    "suites": [
+      "space_admin_wire",
+      "source",
+      "stock_effects",
+      "peer_protocol",
+      "exec/tests"
+    ],
     "previous": [
       "89ba795313"
     ],
@@ -13,6 +20,15 @@
   },
   {
     "pull": 10988,
+    "kinds": [
+      "previous deployment",
+      "suites"
+    ],
+    "suites": [
+      "space_admin_wire",
+      "source",
+      "stock_effects"
+    ],
     "previous": [
       "89ba795313"
     ],
@@ -20,6 +36,16 @@
   },
   {
     "pull": 11205,
+    "kinds": [
+      "previous deployment",
+      "suites"
+    ],
+    "suites": [
+      "space_admin_wire",
+      "source",
+      "stock_effects",
+      "gesture_delivery"
+    ],
     "previous": [
       "89ba795313"
     ],
