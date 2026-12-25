@@ -325,6 +325,13 @@ mod tests {
         let mut space = SpaceLifecycle::new(ParkedSpace::new(&path));
         let work = space.open_space(0, |_| Ok(())).unwrap().take_work();
         assert_eq!(work.wal_validation_bytes, len);
+        drop(space);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let list: String = db
+            .query_row("SELECT group_concat(type||' '||name||' '||rootpage||' '||length(coalesce(sql,'')), '; ') FROM sqlite_schema", [], |r| r.get(0))
+            .unwrap();
+        let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        println!("TRACE source {with_source} pages {pages} read {} schema: {list}", work.pages_read);
         work
     }
 
