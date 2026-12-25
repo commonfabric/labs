@@ -11040,3 +11040,60 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+/// The server loads the rows of a pattern when one of its instances is read for the
+/// first time. A page or a handler that reads two such cards of one space gets both at
+/// once: loading the rows of the second does not make the space look changed since the
+/// first was read. Another turn can hold the space for real, so one round of several
+/// has to succeed without a second try.
+#[tokio::test]
+async fn two_cards_of_a_space_are_read_together_for_the_first_time() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let url = format!("ws://{}/ws", server.addr);
+    let mut n = 3;
+    for editing in [false, true] {
+        let (mut stored, mut shown) = (vec![], vec![]);
+        for round in 0..4 {
+            let mut cards = vec![];
+            for title in ["one", "two"] {
+                // A pattern of its own, so that its rows are not loaded yet.
+                let source = format!("{TITLED}// {editing} {round} {title}\n")
+                    .replace("listed", &format!("{title} {round} {editing}"));
+                let card = pattern(&mut owner, middle, &source, n).await;
+                let card = instance(&mut owner, middle, &card, n + 1, &[("title", text(title))]);
+                cards.push(address(&server, card.await));
+                n += 2;
+            }
+            let state = "first:InstanceRef<{title:string}>;second:InstanceRef<{title:string}>";
+            let content = r#"<p>{s.log}</p><p>{`${s.first.title} with ${s.second.title}`}</p>"#;
+            let page = owned_page(state, content, editing).replace(
+                "s.log=\"none\";",
+                "s.log=`${s.first.title} and ${s.second.title}`;",
+            );
+            let page = pattern(&mut owner, near, &page, n).await;
+            let [first, second] = &cards[..] else {
+                panic!("{cards:?}")
+            };
+            let inputs = [("first", first.clone()), ("second", second.clone())];
+            let app = instance(&mut owner, near, &page, n + 1, &inputs).await;
+            let mut tab = socket::authenticate_url(url.clone(), 1).await;
+            // The page loads the rows in even rounds, and the handler in odd ones.
+            if round % 2 == 0 {
+                let view = page.views.active["entry#Page.[UI]"];
+                let reply = exchange(&mut tab, subscription(app.0, app.1, view)).await;
+                shown.push(gives(
+                    &ServerMessage::decode(&reply).unwrap(),
+                    "one with two",
+                ));
+            } else {
+                let event = unit_event(&mut owner, app, "copy", n + 2).await;
+                let reply = invoke(&mut tab, event).await;
+                stored.push(matches!(reply.outcomes[0].kind, Outcome::Committed { .. }));
+            }
+            n += 3;
+        }
+        assert!(stored.contains(&true), "editor {editing}: {stored:?}");
+        assert!(shown.contains(&true), "editor {editing}: {shown:?}");
+    }
+    server.stop().await;
+}
