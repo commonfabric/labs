@@ -404,7 +404,7 @@ impl Peer {
     pub(super) fn wait_for_tick(&self, frame: &FrameMessage, origin: DeliveryOrigin) -> bool {
         eprintln!(
             "TRACE wait: session {:?} deltas {} outcomes {} gesture {} engine {} acts_for {} unrestricted {}",
-            self.session.id,
+            self.id,
             frame.deltas.len(),
             frame.outcomes.len(),
             origin == DeliveryOrigin::Gesture,
