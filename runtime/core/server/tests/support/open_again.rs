@@ -73,59 +73,44 @@ async fn an_open_view_is_sent_again_on_the_same_identifier() {
     server.stop().await;
 }
 
+/// CLIENT-25. A save ends the views of the instances that it moves. The client
+/// may subscribe again at once, so the page keeps what it shows until then.
 #[tokio::test]
-async fn probe_a_save_and_open_views() {
+async fn a_save_lets_an_open_view_subscribe_again() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
-    let cards = "{s.cards.map(row=><section>{row.card}</section>)}";
-    for (n, shown) in [(1, ""), (40, cards)] {
-        let lock = pattern(&mut owner, space, &page("one", shown), n).await;
-        let mut tabs = vec![];
-        for (n, route) in [(n + 1, "queue"), (n + 10, "directory")] {
-            let app = instance(&mut owner, space, &lock, n, &[]).await;
-            let text = commonfabric_core_protocol::argument::Argument::Text("card".into());
-            call(&mut owner, app, "add", n + 1, vec![("text", text)]).await;
-            for live in [true, false] {
-                let url = format!("ws://{}/ws", server.addr);
-                let features = ["base", "mount-reuse"].map(String::from).to_vec();
-                let kind = socket::browser();
-                let (mut tab, _) = socket::open_with_features(url, 1, kind, None, features).await;
-                let view = lock.views.active["entry#Page.[UI]"];
-                subscribe(&mut tab, app, view).await;
-                if live {
-                    tabs.push((format!("{route} {shown:?}"), tab));
-                }
+    let source = page("one", "{s.cards.map(row=><section>{row.card}</section>)}");
+    let lock = pattern(&mut owner, space, &source, 1).await;
+    // The queue draws this instance. A save closes its connections.
+    instance(&mut owner, space, &lock, 2, &[]).await;
+    let app = instance(&mut owner, space, &lock, 3, &[]).await;
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let first = subscribe(&mut tab, app, view).await;
+
+    let options = options(4, Condition::ExpectedRevision(1));
+    let next = source.replace("one", "two");
+    let (saved, _) = save_next(&mut owner, space, &next, &lock, options).await;
+    assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    let end = timeout(LIMIT, async {
+        loop {
+            if let Message::Binary(bytes) = tab.next().await.unwrap().unwrap() {
+                break ServerMessage::decode(&bytes).unwrap();
             }
         }
-        let options = options(n + 30, Condition::ExpectedRevision(1));
-        let next = page("two", shown);
-        let (saved, _) = save_next(&mut owner, space, &next, &lock, options).await;
-        assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
-        for (title, mut tab) in tabs {
-            let wait = std::time::Duration::from_secs(3);
-            while let Ok(message) = timeout(wait, tab.next()).await {
-                match message {
-                    Some(Ok(Message::Binary(bytes))) => {
-                        if let Ok(control) = Control::decode(&bytes) {
-                            eprintln!("PROBE {title}: {control:?}");
-                            continue;
-                        }
-                        let text = match FrameMessage::decode_batch(&bytes) {
-                            Ok(frame) => format!("{frame:?}"),
-                            Err(_) => format!("{:?}", ServerMessage::decode(&bytes)),
-                        };
-                        eprintln!("PROBE {title}: {}", &text[..text.len().min(700)]);
-                    }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                    other => {
-                        eprintln!("PROBE {title}: {other:?}");
-                        break;
-                    }
-                }
-            }
-            eprintln!("PROBE {title}: end");
-        }
-    }
+    });
+    let ServerMessage::Refusal(end) = end.await.unwrap() else {
+        panic!("the view did not end alone")
+    };
+    assert_eq!((end.sub_id, end.request_id), (view, first.request_id));
+    assert!(matches!(end.reason, Refusal::Busy { .. }), "{end:?}");
+
+    let again = subscribe_again(app, view, 20, Some(&first));
+    let reply = ServerMessage::decode(&exchange(&mut tab, again).await).unwrap();
+    let ServerMessage::First(reply) = reply else {
+        panic!("{reply:?}")
+    };
+    assert_ne!(reply.dictionaries.plans, first.dictionaries.plans);
     server.stop().await;
 }

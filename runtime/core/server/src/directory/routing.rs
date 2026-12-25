@@ -682,6 +682,19 @@ impl Peer {
         self.refuse_with(request, Refusal::Busy { retry_after_ms });
     }
 
+    /// Ends an open view that the client may subscribe to again at once
+    /// (CLIENT-25). It keeps what it shows until the new view arrives.
+    fn end_for_now(&self, space: SpaceId, sub_id: u32, request_id: u32) {
+        self.ids.lock().unwrap().end(space, sub_id);
+        let end = ServerMessage::Refusal(crate::protocol::RefusalMessage {
+            seq: 1,
+            sub_id,
+            request_id,
+            reason: Refusal::Busy { retry_after_ms: 0 },
+        });
+        self.send(end.encode().expect("bounded refusal"));
+    }
+
     /// Answers a request to an instance whose plan the server cannot run.
     pub(super) fn refuse_unavailable(&self, request: &Request) {
         let Request::View(ClientMessage::Event(m), _) = request else {
@@ -5778,6 +5791,7 @@ impl Live {
                 let delivery = deliveries.remove(&peer.id);
                 let mut rows = FrameDelivery::default();
                 let mut ended = departed.remove(&peer.id).unwrap_or_default();
+                let mut replaced = Vec::new();
                 let mut policies = Vec::new();
                 // Preserve atomic multi-demand frames and enqueue each author
                 // before starting the independent recipient checks.
@@ -5861,7 +5875,12 @@ impl Live {
                             if read.current(self, &peer, demand.branch).is_some() {
                                 return true;
                             }
-                            ended.push((sub, demand.request));
+                            let ends = if read.replaced(self, &peer, demand.branch) {
+                                &mut replaced
+                            } else {
+                                &mut ended
+                            };
+                            ends.push((sub, demand.request));
                             return false;
                         }
                         (None, Publication::Application(..) | Publication::Session(..)) => {
@@ -5943,7 +5962,16 @@ impl Live {
                     } else if demand.application.as_ref().is_some_and(|r| r.deferred) {
                         true
                     } else {
-                        ended.push((sub, demand.request));
+                        let ends = if demand
+                            .application
+                            .as_ref()
+                            .is_some_and(|read| read.replaced(self, &peer, demand.branch))
+                        {
+                            &mut replaced
+                        } else {
+                            &mut ended
+                        };
+                        ends.push((sub, demand.request));
                         false
                     }
                 });
@@ -5955,19 +5983,20 @@ impl Live {
                     peer.closed.cancel();
                     return false;
                 }
-                if batch.replies.is_empty() && batch.deltas.is_empty() && ended.is_empty() {
-                    return !subscriber.demands.is_empty();
-                }
                 // Queue the end before another space can reuse the same ID.
                 let mut subs = peer.subs.lock().expect("session subscriptions");
-                for (sub, _) in &ended {
+                for (sub, _) in ended.iter().chain(&replaced) {
                     subs.remove(sub);
                 }
-                if self
-                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber), &release)
-                    .is_err()
+                if !(batch.replies.is_empty() && batch.deltas.is_empty() && ended.is_empty())
+                    && self
+                        .send_batch(&peer, batch, &ended, &policies, Some(subscriber), &release)
+                        .is_err()
                 {
                     peer.closed.cancel();
+                }
+                for (sub, request) in replaced {
+                    peer.end_for_now(self.core.space_id(), sub, request);
                 }
                 !subscriber.demands.is_empty()
             };

@@ -333,6 +333,21 @@ impl Subscription {
             .filter(|p| p.hash == self.hash)
     }
 
+    /// Whether the browser can subscribe again after this view has ended, because
+    /// the instance runs another plan and the viewer still reads it.
+    pub(in crate::directory) fn replaced(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        branch: Option<u64>,
+    ) -> bool {
+        self.is_browser()
+            && peer.read_access(live).is_some_and(|role| role.can_read())
+            && live
+                .instance_plan(peer, self.instance, branch)
+                .is_some_and(|p| p.hash != self.hash)
+    }
+
     // Keep the previous delivery until the directory holds all source turns.
     fn defer(
         &mut self,

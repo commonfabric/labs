@@ -433,9 +433,11 @@ states what a committed outcome and a refusal carry:
   moment. The client keeps what it shows, marks the view as loading, and
   asks again after the stated time. A `busy` that names the `subscribe` of
   an open view ends that view, for example because its space moves to
-  another server. The client then subscribes again in the same way.
-- **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
-  naming the plans it holds, and the `first` message carries the new plan.
+  another server, or because its instance runs another plan after a save.
+  The client then subscribes again in the same way.
+- **CLIENT-26.** After a `plan-changed` outcome the client subscribes again
+  under the same subscription identifier, naming the plans it holds. The
+  `first` message carries the new plan and replaces the open view.
   Views whose template hash changed are mounted again. The client does not
   send the refused event again, because the action the person took was
   drawn by a plan that no longer applies. It tells the person that the
