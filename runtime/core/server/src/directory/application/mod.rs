@@ -1987,7 +1987,7 @@ impl Execution<'_> {
                 // A branch sends no request (LIFE-21), so a view waits for a
                 // response that the branch does not have.
                 if installed.branch.is_some() {
-                    host.wait_over_rate();
+                    host.wait_for_requests();
                 } else {
                     requests = Some(host);
                 }

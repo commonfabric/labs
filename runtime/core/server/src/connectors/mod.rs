@@ -144,42 +144,60 @@ pub struct Registry {
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
     names: BTreeMap<String, (SinkId, Duration)>,
-    unsent: Unsent,
+    unsent: UnsentRequests,
 }
 
-/// The requests of pages that their rule did not make, by the row of the
-/// response. A page that asks for one reads an error. Nothing is stored, and
-/// each new evaluation of the page tries again.
+/// The requests of pages that their rule could not make, by the instance and the
+/// row of the response. A page that asks for one reads an error. Nothing is
+/// stored, and each new evaluation of the page tries again.
 #[derive(Clone, Default)]
-pub(crate) struct Unsent(Arc<Mutex<BTreeMap<[u8; 32], Instant>>>);
+pub(crate) struct UnsentRequests(Arc<Mutex<BTreeMap<[u8; 32], Unsent>>>);
 
-impl Unsent {
-    /// Past this number, a request that is not sent reads as pending unless an
-    /// entry is older than `KEPT`.
-    const LIMIT: usize = 4096;
+/// The unsent requests of one instance, with the time of the first try.
+type Unsent = BTreeMap<[u8; 32], Instant>;
+
+impl UnsentRequests {
+    /// Past this number for one instance, a request that is not sent reads as
+    /// pending unless an entry is older than `KEPT`.
+    const LIMIT: usize = 256;
     const KEPT: Duration = Duration::from_secs(60 * 60);
 
-    pub(crate) fn contains(&self, response: &[u8; 32]) -> bool {
-        self.entries().contains_key(response)
+    pub(crate) fn contains(&self, instance: &[u8; 32], response: &[u8; 32]) -> bool {
+        let instances = self.instances();
+        instances
+            .get(instance)
+            .is_some_and(|unsent| unsent.contains_key(response))
     }
 
-    pub(crate) fn remove(&self, response: &[u8; 32]) {
-        self.entries().remove(response);
+    pub(crate) fn remove(&self, instance: &[u8; 32], response: &[u8; 32]) {
+        if let Some(unsent) = self.instances().get_mut(instance) {
+            unsent.remove(response);
+        }
     }
 
     /// Returns whether the request was not known as unsent.
-    pub(crate) fn insert(&self, response: [u8; 32]) -> bool {
-        let mut entries = self.entries();
-        if entries.contains_key(&response) {
+    pub(crate) fn insert(&self, instance: [u8; 32], response: [u8; 32]) -> bool {
+        fn forget(unsent: &mut Unsent) {
+            unsent.retain(|_, at| at.elapsed() < UnsentRequests::KEPT);
+        }
+        let mut instances = self.instances();
+        if !instances.contains_key(&instance) {
+            instances.retain(|_, unsent| {
+                forget(unsent);
+                !unsent.is_empty()
+            });
+        }
+        let unsent = instances.entry(instance).or_default();
+        if unsent.contains_key(&response) {
             return false;
         }
-        if entries.len() >= Self::LIMIT {
-            entries.retain(|_, at| at.elapsed() < Self::KEPT);
+        if unsent.len() >= Self::LIMIT {
+            forget(unsent);
         }
-        entries.len() < Self::LIMIT && entries.insert(response, Instant::now()).is_none()
+        unsent.len() < Self::LIMIT && unsent.insert(response, Instant::now()).is_none()
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<[u8; 32], Instant>> {
+    fn instances(&self) -> std::sync::MutexGuard<'_, BTreeMap<[u8; 32], Unsent>> {
         self.0.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 }
@@ -268,7 +286,7 @@ impl Registry {
         })
     }
 
-    pub(crate) fn unsent(&self) -> &Unsent {
+    pub(crate) fn unsent(&self) -> &UnsentRequests {
         &self.unsent
     }
 

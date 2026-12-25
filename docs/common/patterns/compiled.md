@@ -985,7 +985,7 @@ none. State `model` only if the pattern needs that model.
 | `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
 | `Canceled` | The server asks for the person who made the instance, or for an owner of the space. This person may not write in the space any more |
 | `Budget` | The call site has used its requests of this second. The request is sent later |
-| `Unsent` | The server could not store the request. Either it is too large, or the person for whom it is sent cannot read what it needs. The page asks again when its values change |
+| `Unsent` | The server could not make the request, for example because it is longer than 1,000,000 bytes. The page asks again when its values change |
 | `Expired` | The server did not send the request in time |
 | `Timeout` | The service did not answer in time |
 | `Closed`, `Connector` | The service could not be reached, or it failed |
