@@ -403,7 +403,11 @@ describe("directory instances", { ignore: unavailable }, () => {
              BEGIN SELECT RAISE(ABORT,'No space left'); END;`,
           );
         }
-        await expect(driver.invoke(revocation)).rejects.toThrow();
+        // This write closes the Home and ends the connection, unless the page
+        // has written to the Home before it.
+        const ended = { kind: "ended" } as const;
+        const first = await driver.invoke(revocation).catch(() => ended);
+        expect(["ended", "busy"]).toContain(first.kind);
         await driver.close();
         driver = await connect();
         expect((await driver.invoke(revocation)).kind).toBe("busy");
