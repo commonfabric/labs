@@ -1660,6 +1660,25 @@ mod tests {
     }
 
     #[test]
+    fn the_next_frame_replaces_a_first_drawing_only_if_the_core_renders_another() {
+        let nothing = [0; 8];
+        let unmount = [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+        let time = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+        let cases: [(&[u8], &[u8]); 3] =
+            [(&nothing, &nothing), (&[0; 9], &unmount), (&[], &unmount)];
+        for (drawn, frame) in cases {
+            // A core without views renders nothing.
+            let mut core = Core::default();
+            core.take_over(drawn, 0.).unwrap();
+            for expected in [frame, &nothing] {
+                let reply = core.tick(&time);
+                let payload = reply.strip_prefix(b"CRAB\x01\x00").unwrap();
+                assert!(payload.starts_with(expected), "{payload:?}");
+            }
+        }
+    }
+
+    #[test]
     fn event_records_round_trip_nested_arrays_and_reject_trailing_data() {
         let label = commonfabric_core_kernel::LabelDictionary::new().public();
         let datum = |v| Datum::new(v, label.clone());
