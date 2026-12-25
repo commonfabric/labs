@@ -6,7 +6,7 @@ use commonfabric_core_exec::{
     cfc::{self, Session, resolve_readers},
     client::views,
     demand::Consumer,
-    eval::{EventOrigin, OutputRow, QueryBindings},
+    eval::{self, EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
         Change, Destination, WritePolicy, apply_rows,
@@ -1472,7 +1472,7 @@ impl Runner<'_> {
         actor: usize,
         index: usize,
         handler: HandlerId,
-        arg: Datum,
+        mut arg: Datum,
         cause: Cause<'_>,
     ) -> Result<Disposition> {
         let (review, firing) = match cause {
@@ -1500,6 +1500,8 @@ impl Runner<'_> {
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
+        let row = plan.handlers[&handler].argument_row_type;
+        eval::event_fields(&plan, row, &mut arg, &mut self.labels).map_err(debug)?;
         // The creator signs nothing that a rule sends for them (VIEW-90).
         if firing.is_some_and(|firing| !firing.personal(&plan)) {
             snap.session.clear_session_key();
