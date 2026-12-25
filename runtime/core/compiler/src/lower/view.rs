@@ -3522,6 +3522,14 @@ pub(super) fn compact_arguments(
     compact_slots(Compaction::Arguments(&unused), block, Set::new()).map(Some)
 }
 
+/// Gives each arm and loop of a pure helper only the values that it uses. The
+/// lowering forwards the whole frame, and each value costs a copy and a join of
+/// its label whenever the arm runs.
+pub(super) fn compact_frames(block: &mut Block) -> Result<()> {
+    let parameters = (0..block.parameters.len() as u32).map(ValueId).collect();
+    compact_slots(Compaction::Frames, block, parameters).map(drop)
+}
+
 // Handler arms and loops forward the frame in slot order. A loop can add
 // slots after it, such as the accumulator of `reduce`. A parameter used
 // anywhere keeps its transfers on every path, including their labels.
@@ -3608,6 +3616,8 @@ enum Compaction<'a> {
         callback: Option<&'a std::cell::Cell<usize>>,
     },
     Arguments(&'a Set<ValueId>),
+    /// Keeps every instruction and every parameter of the function.
+    Frames,
 }
 
 /// Compacts forwarded arguments along with the receiving block. Unchanged
@@ -3664,6 +3674,18 @@ fn compact_slots(
             if let Some(callback) = callback {
                 let before = &kept[..callback.get()];
                 callback.set(before.iter().filter(|kept| **kept).count());
+            }
+        }
+        Compaction::Frames => {
+            let mut next = block.parameters.len() as u32;
+            for ins in &mut block.instructions {
+                block_operands(&mut ins.operation, false, |id| {
+                    live.insert(*id);
+                })?;
+                if ins.result.is_some() {
+                    live.insert(ValueId(next));
+                    next += 1;
+                }
             }
         }
         Compaction::Arguments(unused) => {

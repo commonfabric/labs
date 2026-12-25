@@ -2990,6 +2990,8 @@ impl<'a> Lower<'a, '_> {
         // its actual inputs.
         if inner.pure && !(inner.slots.is_empty() && inner.context.is_empty()) {
             view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
+        } else if inner.pure {
+            view::compact_frames(&mut inner.block)?;
         } else if !inner.pure
             && let Some(ids) = self.compact_state(&mut inner)?
         {

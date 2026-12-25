@@ -17,6 +17,7 @@ import {
   mountPattern,
   type PatternAssets,
   type RecordStatement,
+  RowDisconnected,
   type RowSession,
   spaceDigest,
   verifiedBuild,
@@ -223,12 +224,29 @@ export function openingAddress(
     : `cf://${location.host}/${did}/~root`;
 }
 
-/** Handles terminal messages from every socket through the tab's one journal. */
+/** The notice that stands in place of the page while it has no connection. */
+function interruption() {
+  return document.querySelector("body > .row-interruption");
+}
+
+/** Replaces the page with the notice that it has no connection. */
+function showInterruption() {
+  const notice = element("p", "Connection interrupted. Reconnecting…");
+  notice.className = "row-interruption";
+  document.body.replaceChildren(notice);
+}
+
+/**
+ * Handles terminal messages from every socket through the tab's one journal.
+ * Throws `DeviceHandshakeInterrupted` or `RowDisconnected` when the server
+ * goes away during the sign-in on a page that has a `route`.
+ */
 async function browserRuntime(
   server: Deployment,
   login: ReturnType<typeof deviceLogin>,
   route?: ReturnType<typeof readLocation> | "personal",
   assets?: PatternAssets,
+  backoff = new Backoff(),
 ) {
   const page: typeof globalThis & { commonfabric?: Record<string, unknown> } =
     globalThis;
@@ -265,11 +283,13 @@ async function browserRuntime(
   }
   let stopped = false;
   let ending = false;
-  let restartDelay: number | undefined;
+  // Whether the page has had content since it was last opened from the start.
+  let shown = false;
+  // The number of times that the page has lost its connection.
+  let interruptions = 0;
   // An unavailable server is no end while the page tries again. Attempts can
   // overlap when a new connection closes at once.
   const recovering = new Set<symbol>();
-  const backoff = new Backoff();
   const statementKey = "cf.row.delegation." + server.identity;
   const statements = binaryRecords();
   const legacy = localStorage.getItem(statementKey);
@@ -379,9 +399,22 @@ async function browserRuntime(
   }
   async function end(message: EndSession) {
     if (ending || stopped) return;
-    if (recovering.size && message.reason === "unavailable") {
-      restartDelay = message.retryAfterMs;
+    if (
+      message.reason === "unavailable" &&
+      (recovering.size || route && !primary)
+    ) {
+      backoff.postpone(message.retryAfterMs);
       throw new DeviceHandshakeInterrupted("Server unavailable");
+    }
+    if (
+      route && message.kind === "closing" &&
+      (message.reason === "restart" || message.reason === "expired")
+    ) {
+      // A directory rebind retires the server's engine. Recover as after a
+      // lost connection. The session can end before `primary` is set.
+      backoff.postpone(message.retryAfterMs);
+      primary?.socket.close();
+      throw new DeviceHandshakeInterrupted("Session interrupted");
     }
     if (!session) {
       // Initial enrollment can require an update before a principal or
@@ -396,16 +429,6 @@ async function browserRuntime(
         }, "");
         location.reload();
       }
-      return;
-    }
-    if (
-      current && pattern && message.kind === "closing" &&
-      (message.reason === "restart" || message.reason === "expired")
-    ) {
-      // A directory rebind retires the server's engine. Recover as after a
-      // lost connection.
-      restartDelay = message.retryAfterMs ?? 0;
-      primary.socket.close();
       return;
     }
     ending = true;
@@ -439,17 +462,45 @@ async function browserRuntime(
     }
   }
 
+  /** Says that the page has lost its connection, and opens it on another. */
+  function recover() {
+    const previous = primary;
+    const turn = ++interruptions;
+    const kept = movable();
+    if (kept) kept.interrupted();
+    else {
+      release();
+      showInterruption();
+    }
+    reconnect().catch((error) => {
+      // The new connection was lost as well, and that recovery goes on.
+      if (turn !== interruptions) return;
+      interruption()?.remove();
+      // A newer connection decides what the page shows.
+      if (primary !== previous || stopped || ending) return report(error);
+      release();
+      showEnd("Could not reconnect.");
+      report(error);
+    });
+  }
+
+  /** Records that the page has content, and shows it. */
+  function showContent() {
+    shown = true;
+    interruption()?.remove();
+  }
+
   /** Rechecks the pinned deployment after the requested restart interval. */
   async function reconnect() {
     // A restart can end every session on a connection. Retire the whole
     // group before the remaining close notices can start another recovery.
     const previous = primary;
     const attempt = Symbol();
+    let opened = shown;
     while (!stopped && !ending) {
       retire();
-      const delay = Math.max(backoff.next(), restartDelay ?? 0);
-      restartDelay = undefined;
-      await server.channels?.refresh(delay);
+      await server.channels?.refresh(backoff.next(opened));
+      opened = false;
       if (stopped || ending) return;
       recovering.add(attempt);
       try {
@@ -487,23 +538,7 @@ async function browserRuntime(
     const { socket } = primary;
     socket.addEventListener("close", () => {
       if (ending || stopped || !current || primary.socket !== socket) return;
-      const kept = movable();
-      if (kept) kept.interrupted();
-      else {
-        release();
-        document.body.replaceChildren(
-          element("p", "Connection interrupted. Reconnecting…"),
-        );
-      }
-      reconnect().catch((error) => {
-        // A newer connection decides what the page shows.
-        if (primary.socket !== socket || stopped || ending) {
-          return report(error);
-        }
-        release();
-        showEnd("Could not reconnect.");
-        report(error);
-      });
+      recover();
     }, { once: true });
   }
 
@@ -629,6 +664,12 @@ async function browserRuntime(
         server.channels?.close();
       };
     },
+    recovers(error) {
+      if (!current || stopped || ending) return false;
+      // Without a first connection there is no close event to follow.
+      if (!primary && error instanceof DeviceHandshakeInterrupted) recover();
+      return interruptions > 0;
+    },
     views: () => 1 + inlinePatterns.size,
     peer: {
       async connect() {
@@ -642,6 +683,9 @@ async function browserRuntime(
       async subscribeFresh() {
         if (!current) return;
         release();
+        shown = false;
+        const turn = interruptions;
+        const notice = interruption();
         // Let Home and personas start at the first screen, independently
         // of how long the worker takes to render it.
         const screen = primary.engine.firstScreen;
@@ -681,7 +725,7 @@ async function browserRuntime(
           },
         });
 
-        panels = await displayPanels(
+        const opening = displayPanels(
           current,
           device,
           session,
@@ -734,6 +778,7 @@ async function browserRuntime(
             }
             if (!active) return;
             pattern = active;
+            showContent();
             activeSettled = whenAllSettled;
             page.commonfabric = {
               ...page.commonfabric,
@@ -863,6 +908,16 @@ async function browserRuntime(
           },
           recording,
         );
+        // The page stays hidden behind the notice until it has content, so
+        // that attempts which fail do not make it flash.
+        if (notice) document.body.append(notice);
+        const drawn = await opening;
+        if (turn !== interruptions) {
+          drawn?.close().catch(report);
+          throw new RowDisconnected("Connection interrupted");
+        }
+        panels = drawn;
+        showContent();
       },
       async queryOutcome(event) {
         const connection = await connect(
@@ -1017,8 +1072,29 @@ export async function startRowShell(
       const url = new URL(location.href);
       const state = isPersonal(url) ? "personal" : readLocation(url);
       if (state !== "personal" && state.embed) await embeddingBuild(server);
-      const app = await browserRuntime(server, login, state, assets);
-      return app.runtime;
+      const backoff = new Backoff();
+      while (true) {
+        try {
+          const app = await browserRuntime(
+            server,
+            login,
+            state,
+            assets,
+            backoff,
+          );
+          return app.runtime;
+        } catch (error) {
+          if (
+            !(error instanceof DeviceHandshakeInterrupted ||
+              error instanceof RowDisconnected)
+          ) {
+            interruption()?.remove();
+            throw error;
+          }
+          showInterruption();
+          await server.channels?.refresh(backoff.next(false));
+        }
+      }
     }, initialUrl);
   } catch (error) {
     login.discardPending();

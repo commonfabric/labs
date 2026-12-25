@@ -71,6 +71,8 @@ fn a_function_that_guards_its_argument_receives_a_failed_one() {
     for (value, good, bad) in [
         ("shown(first(t.text))", "f", Some("?")),
         ("nested(first(t.text), t.rank > 0)", "[f]", Some("[?]")),
+        // The arm that runs does not read the failed value.
+        ("nested(first(t.text), t.rank > 5)", "", Some("")),
         ("chosen(kind(t.rank), first(t.text))", "f!", Some("?")),
         (
             r#"repeated(["a", "b"], first(t.text))"#,
