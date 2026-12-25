@@ -164,8 +164,11 @@ canonical envelopes.
   with u32 0xffffffff and one target — tag 0 with u32 handler and captured value
   list, tag 1 with a 32-byte verb handle, or tag 2 with row target and u32
   field. The session input blob is empty or a list of row target, u32 field, and
-  value triples. An expected refusal succeeds with a Refused, a Threw, or an
-  Outdated command and no outbound event.
+  value triples. If the event carries lists of the tab, a list of them follows:
+  each is a u32 relation and a list of its rows in order, which can be empty,
+  and each row is its 32-byte identifier and a list of u32 field numbers and
+  values. An expected refusal succeeds with a Refused, a Threw, or an Outdated
+  command and no outbound event.
 - `submit` with a u64 of `0xfffffffffffffffd` in place of the time, followed by
   a list of instance references, asks where the painted templates belong. The
   reply is a list with one optional entry for each: the u32 subscription, the
