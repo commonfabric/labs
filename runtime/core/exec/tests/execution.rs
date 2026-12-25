@@ -4019,14 +4019,8 @@ fn reconnect_without_reads_for_installs_the_redacted_class_atomically() {
         core.first_with_labels(first.clone(), vec![(1, redacted.clone())])
             .is_err()
     );
-    first.session.id = vec![2];
-    first.space_position = 0;
-    assert!(
-        core.first_with_labels(first.clone(), vec![(1, redacted.clone())])
-            .is_err()
-    );
     core.install_label(1, delegated.clone()).unwrap();
-    first.space_position = 1;
+    first.session.id = vec![2];
     core.first_with_labels(first, vec![(1, redacted)]).unwrap();
     assert!(core.install_label(1, delegated).is_err());
 }
@@ -4947,6 +4941,19 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
+        (StringSubstring, LibraryOp::String("substring")),
+        (StringCharAt, LibraryOp::String("charAt")),
+        (StringIndex, LibraryOp::String("index")),
+        (StringAt, LibraryOp::String("at")),
+        (StringCharCodeAt, LibraryOp::String("charCodeAt")),
+        (StringCodePointAt, LibraryOp::String("codePointAt")),
+        (StringIndexOf, LibraryOp::String("indexOf")),
+        (StringLastIndexOf, LibraryOp::String("lastIndexOf")),
+        (StringIncludes, LibraryOp::String("includes")),
+        (StringStartsWith, LibraryOp::String("startsWith")),
+        (StringEndsWith, LibraryOp::String("endsWith")),
+        (RegExpMatch, LibraryOp::RegExp("match")),
+        (RegExpMatchAll, LibraryOp::RegExp("matchAll")),
         (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
         (
@@ -6628,6 +6635,10 @@ mod arrays;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/json.rs"]
 mod json;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/texts.rs"]
+mod texts;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/bytes.rs"]

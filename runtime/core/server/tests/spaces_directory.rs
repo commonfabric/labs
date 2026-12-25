@@ -1106,6 +1106,8 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
         .copied()
         .chain(core::following::VIEWS.iter().map(|v| v.1))
         .chain(core::following::VERBS.iter().map(|v| v.0))
+        .chain([core::requests::VIEW.1])
+        .chain(core::requests::VERBS.iter().map(|v| v.0))
         .chain(core::SPACE_VERBS.iter().map(|(name, _)| *name))
         .filter(|name| {
             !matches!(

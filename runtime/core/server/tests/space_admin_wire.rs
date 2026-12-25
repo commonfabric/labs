@@ -6292,6 +6292,8 @@ mod cross_space_verbs;
 mod instance_bindings;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
+#[path = "support/part_requirements.rs"]
+mod part_requirements;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
@@ -6830,11 +6832,11 @@ export const Page = pattern((s: PatternState<State>) => ({
         minted(&invoke(&mut owner, verb).await);
     }
     seen.push(("a change of the list", receive(&mut list).await));
-    // The list is open on the connection that sends the event.
+    // The member may not read the value, so the event is refused whatever it is.
     let verb = unit_event(&mut list, hidden, act, 10).await;
     let event = ClientMessage::Event(verb).encode().unwrap();
     seen.push((
-        "the outcome beside an open list",
+        "the refusal of an own event that reads the value",
         exchange(&mut list, event).await,
     ));
     seen.push(("a change of the page", receive(&mut browser).await));

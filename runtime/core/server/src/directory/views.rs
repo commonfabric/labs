@@ -10,7 +10,7 @@ use commonfabric_core_address::{Address, Entity};
 use commonfabric_core_exec::{
     client::views::{self, Image, Output, Row},
     space_instance::{
-        ChangeCause, Role, SPACE_VERBS, SPACE_VIEWS, SpaceVerbId, Subject, following,
+        ChangeCause, Role, SPACE_VERBS, SPACE_VIEWS, SpaceVerbId, Subject, following, requests,
     },
 };
 use commonfabric_core_ir::{
@@ -30,7 +30,7 @@ pub(super) const LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v
 
 pub(super) fn plan() -> PlanHash {
     PlanHash(content_hash(
-        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row,delegations,publications,releases,follows;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname,record-delegation,revoke-delegation,publish,retract,deprecate,hand-over,follow,unfollow,apply",
+        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row,delegations,publications,releases,follows,requests;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname,record-delegation,revoke-delegation,publish,retract,deprecate,hand-over,follow,unfollow,apply,claim-request,renew-request,report-request,settle-request,cancel-request,remove-request",
     ))
 }
 
@@ -144,6 +144,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("events", "int"),
             ("effects", "int"),
         ],
+        18 => requests::VIEW.2,
         _ => following::VIEWS.iter().find(|v| v.0 == view)?.2,
     })
 }
@@ -345,6 +346,23 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         exports.push(e);
     }
     if role.can_read() {
+        // Everybody has their own requests here, and only those.
+        let (id, name, cols) = requests::VIEW;
+        let mut view = export(id, name, ExportKind::View);
+        view.rows = Some(fields(cols));
+        exports.push(view);
+        for &(name, verb, cols) in requests::VERBS {
+            let mut e = export(verb as u32, name, ExportKind::Verb);
+            e.event = Some(fields(cols));
+            // The request, so that a later look at the outcome finds its labels.
+            e.result = Some(Type::Scalar("bytes".into()));
+            e.callable = Some(if peer.verified.permits(LINEAGE.0, name) {
+                Callable::AtCommit
+            } else {
+                Callable::DoesNotMeet
+            });
+            exports.push(e);
+        }
         for &(name, verb, cols) in following::VERBS {
             let mut e = export(verb as u32, name, ExportKind::Verb);
             e.event = Some(fields(cols));
@@ -1048,6 +1066,9 @@ pub(super) struct Demand {
     pub branch: Option<u64>,
     presented: Option<commonfabric_core_exec::space_instance::Presentation>,
     row: Option<crate::describe::ReferencedRow>,
+    /// Whether the last release of the view `requests` changed nothing.
+    pub(super) unchanged: bool,
+    more: bool,
     pub(super) parameters: Vec<u8>,
     pub(super) application: Option<super::application::Subscription>,
 }
@@ -1084,6 +1105,8 @@ impl Demand {
                 parameters: m.parameters.clone(),
                 presented,
                 row: None,
+                unchanged: false,
+                more: false,
                 branch,
                 view: m.view,
                 window: request.window,
@@ -1149,6 +1172,8 @@ impl Demand {
             parameters: m.parameters.clone(),
             presented,
             row,
+            unchanged: false,
+            more: false,
             branch,
             view: m.view,
             window: m.window.clone(),
@@ -1238,15 +1263,18 @@ impl Demand {
             return Some(bytes);
         }
         let mut existence = std::collections::BTreeMap::new();
+        // The labels of the columns of a row, where they differ.
+        let mut columns = std::collections::BTreeMap::<_, Vec<Label>>::new();
         let mut output = Output::default();
         let mut seeking = !self.window.cursor.is_empty();
         let mut more = false;
+        let mut size = 0;
         let mut add = |id: [u8; 32], values: Vec<Option<Value>>| {
             if seeking {
                 seeking = self.window.cursor != id;
                 return;
             }
-            if output.rows.len() >= self.window.count as usize {
+            if more || output.rows.len() >= self.window.count as usize {
                 more = true;
                 return;
             }
@@ -1270,13 +1298,27 @@ impl Demand {
                     ))
                 })
                 .collect();
-            output.rows.push(Row {
+            let row = Row {
                 id: Id::from_bytes(id),
                 label: Default::default(),
                 fields,
-            });
+            };
+            // A page ends early where its texts could exceed a frame.
+            size += row.fields.values().map(length).sum::<usize>();
+            more = !output.rows.is_empty() && size > PAGE_BYTES;
+            if !more {
+                output.rows.push(row);
+            }
         };
         match self.view {
+            18 if branch.is_none() => {
+                for row in super::requests::shown(live, peer).ok()? {
+                    let (values, labels) = row.fields.into_iter().unzip();
+                    add(row.id, values);
+                    existence.insert(row.id, row.existence);
+                    columns.insert(row.id, labels);
+                }
+            }
             15 if branch.is_none() => {
                 for row in live.core.publications(actor).ok()? {
                     add(row.publication.lineage, row.fields());
@@ -1601,8 +1643,10 @@ impl Demand {
         }
         for row in &mut output.rows {
             if let Some(label) = existence.remove(row.id.as_bytes()) {
-                for field in row.fields.values_mut() {
-                    field.labels = vec![label.clone()];
+                let columns = columns.remove(row.id.as_bytes()).unwrap_or_default();
+                for (id, field) in &mut row.fields {
+                    let own = columns.get(*id as usize - 1);
+                    field.labels = vec![own.unwrap_or(&label).clone()];
                 }
                 row.label = label;
             }
@@ -1624,6 +1668,16 @@ impl Demand {
         tables.identifiers.extend(self.view.to_le_bytes());
         tables.identifiers.push(more.into());
         Some(rows)
+    }
+}
+
+/// How many bytes of texts the rows of one page have, if there are two or more.
+const PAGE_BYTES: usize = commonfabric_core_protocol::MAX_FRAME_BYTES / 4;
+
+fn length(field: &views::Field) -> usize {
+    match &field.value {
+        Some(Value::Text(value) | Value::Bytes(value)) => value.len(),
+        _ => 0,
     }
 }
 
