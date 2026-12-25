@@ -11,15 +11,16 @@ use commonfabric_core_protocol::{
 };
 
 const NOTES: &str = r#"
-import {handler, pattern, type Confidential, type Default, type PatternState} from "@commonfabric/pattern-language";
+import {handler, listWithSkip, pattern, UI, type AllowListingSkip, type Confidential, type Default,
+    type PatternState} from "@commonfabric/pattern-language";
 type Person<Name extends string> = {type: "https://commonfabric.org/cfc/atom/User"; subject: Name};
 type Two = readonly [Person<"FIRST">, Person<"SECOND">];
 type Three = readonly [Person<"FIRST">, Person<"SECOND">, Person<"THIRD">];
-type State = {notes: Confidential<Default<{text: string}[], []>, Two>};
+type State = {notes: AllowListingSkip<Confidential<Default<{text: string}[], []>, Two>>};
 type Added = {text: Confidential<string, Three>};
 const add = handler<Added, State>(({text}, s) => { s.notes.push({text}); });
 export const Page = pattern((s: PatternState<State>) => ({
-    add: add(s), shown: s.notes.map(note => note.text).join(" ")
+    add: add(s), [UI]: <ul>{listWithSkip(s.notes).map(note => <li>{note.text}</li>)}</ul>
 }));
 "#;
 
@@ -40,7 +41,7 @@ async fn an_event_on_a_branch_stores_a_value_whose_label_is_new() {
     }
     let page = pattern(&mut owner, space, &source, 1).await;
     let app = instance(&mut owner, space, &page, 2, &[]).await;
-    let shown = page.views.active["entry#Page.shown"];
+    let shown = page.views.active["entry#Page.[UI]/list/0"];
     let branch = fork_now(&mut owner, space, 3).await;
 
     let mut request = unit_event(&mut owner, app, "add", 4).await;
