@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 #[path = "../../../compiler/tests/fixtures/composites.rs"]
 mod composites;
 mod dates;
+mod row_positions;
 mod shared_rows;
 
 #[test]

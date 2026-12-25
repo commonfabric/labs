@@ -446,8 +446,10 @@ that space's queue.
   server's log names the field. A removed field without such a default is
   unavailable. A view then shows the rest of the row (VIEW-79), and an event
   whose handler takes the row whole is refused. Where a table lacks an index
-  that the earlier plan declares, the instance reads the rows without it. It
-  never reads an index with another key.
+  that the earlier plan declares, the instance reads the rows without it. The
+  result, its order and its label are the ones that the index would give. It
+  never reads an index with another key. A row that the instance writes gets an
+  entry in each index of the installed plan.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
@@ -1061,8 +1063,9 @@ an outcome, a retry key, and a place in the batch log
   holds, each handler input, an empty value, and each text-matching rule of
   the original.
 - **T-LIFE-10. Migration cases.** Each case in the migration table passes.
-  After each save that adds or removes a field, an instance that still runs the
-  earlier plan shows its rows, and its handlers change and add some (LIFE-15).
+  After each save that adds or removes a field or an index, an instance that
+  still runs the earlier plan shows its rows, follows their changes in an open
+  view, and its handlers find, change and add some (LIFE-15).
 - **T-LIFE-11. Tools.** A tool's session reads only what its principal may
   read. A write by a tool has an ingress identifier and an outcome. The
   inspector's output for a space equals what the server reads for an
