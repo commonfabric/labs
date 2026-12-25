@@ -2490,8 +2490,8 @@ mod tests {
     }
 
     /// The rows that a filter over the collection keeps, how many rows its index
-    /// read, and how many rows the filter tested, for each of a series of
-    /// images. A page that a press opens again reads them as the server does.
+    /// read, and how many rows the filter tested (one more, for the lookup), for
+    /// each of a series of images. A page that a press opens again reads them as the server does.
     fn filtered(
         cache: &mut Worlds,
         viewer: u8,
@@ -2580,7 +2580,7 @@ mod tests {
         // The second image is that of a press that has nothing to do with the list.
         assert_eq!(
             seen,
-            [(10, 100, 10), (10, 0, 10), (11, 1, 11), (11, 100, 11)]
+            [(10, 100, 11), (10, 0, 11), (11, 1, 12), (11, 100, 12)]
         );
         Ok(())
     }
@@ -2595,7 +2595,7 @@ mod tests {
         let seen = filtered(&mut cache, 1, &[(&rows, None), (&rows, None)])?;
         let entry = cache.entries.values().next().unwrap();
         assert!(entry.retained_bytes > MAX_CACHED_PROJECTION_BYTES);
-        assert_eq!(seen, [(1, 1_600, 1), (1, 0, 1)]);
+        assert_eq!(seen, [(1, 1_600, 2), (1, 0, 2)]);
         Ok(())
     }
 
