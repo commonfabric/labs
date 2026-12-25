@@ -1160,7 +1160,9 @@ impl<'a> Sequencer<'a> {
             // sender's limits or the commit would fail, and with them the
             // space. A replay repeats a commit that succeeded.
             let unfit = match overlay.commit_decision.applied() {
-                true => pending.rows.fit(snapshot, &mut overlay.upserts)?.err(),
+                true => {
+                    overlay::fit(&mut pending.rows.schemas, snapshot, &mut overlay.upserts)?.err()
+                }
                 false => None,
             };
             if overlay.commit_decision.applied()
@@ -1265,10 +1267,12 @@ impl<'a> Sequencer<'a> {
                 changes: &pending.rows.changes,
             })?;
             let handler_rows: BTreeSet<_> = pending.rows.changes.keys().copied().collect();
-            pending
-                .rows
-                .fit(snapshot, &mut derived.rows.upserts)?
-                .map_err(|unfit| Error::Format(unfit.reason))?;
+            overlay::fit(
+                &mut pending.rows.schemas,
+                snapshot,
+                &mut derived.rows.upserts,
+            )?
+            .map_err(|unfit| Error::Format(unfit.reason))?;
             pending
                 .rows
                 .merge(snapshot, &self.state.durable, None, derived.rows)?;
