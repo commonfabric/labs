@@ -334,6 +334,8 @@ async fn a_press_after_an_edit_reaches_no_other_row() {
             app.settle(added.take().unwrap()).await;
         }
         app.edit(&edited, lock, revision).await;
+        // The edit loaded the page again.
+        app.never_waits(1);
         if let Some(added) = added {
             app.settle(added).await;
         }

@@ -1944,7 +1944,7 @@ presence.
 | A view builds an image address from row data, and the browser sends it to that host when the view opens | CLIENT-92 | T-CLIENT-26 | |
 | A pattern opens a popover, drives another element, or picks a window through an attribute nobody listed as harmful | CLIENT-134 | T-CLIENT-39 | |
 | One instance in a list is removed or refused, and the whole page that draws the list stops arriving | CLIENT-41 | T-CLIENT-40 | |
-| A second press before the answer to the first one saves the same text twice, or acts on a choice that the first one has replaced | CLIENT-141 | T-CLIENT-43 | |
+| A second press before the answer to the first one saves the same text twice, or acts on a choice that the first one has replaced | CLIENT-141 | T-CLIENT-42 | |
 | A color or a path computed from row data loads another resource, or shows a value to someone who may not read it | CLIENT-137, CLIENT-62 | T-CLIENT-41 | |
 
 ## Tests
@@ -2417,7 +2417,7 @@ run in a native application in place of a browser.
   value that the viewer may not read is refused in a drawing as it is in a
   style. A region or a list in a drawing that holds an HTML element, a text or a
   child pattern is refused, and so is a shape outside a drawing.
-- **T-CLIENT-43. Two presses before one answer.** A person presses a button that
+- **T-CLIENT-42. Two presses before one answer.** A person presses a button that
   saves the text of a field and empties it, twice, while the answers are held.
   One row is stored, with one message to the server and no notice. With another
   text typed between the presses, both are stored. A press that uses what the
