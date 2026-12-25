@@ -54,6 +54,8 @@ pub(super) struct Demand {
     /// projection are current.
     pub expiry: ProviderExpiry,
     pub leaves: mounts::Leaves,
+    /// What the last projection read. `None` if something else can change it.
+    pub read: Option<Box<projection::Basis>>,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
     >,
@@ -193,6 +195,15 @@ pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
 }
 
 impl Demand {
+    /// The relations of which the browser gets rows beside the finished views.
+    pub fn released_relations(&self) -> impl Iterator<Item = RelationId> {
+        let editors = self.projected_editors.values();
+        self.prediction
+            .iter()
+            .copied()
+            .chain(editors.map(|editor| editor.field.relation))
+    }
+
     /// Hydrate response rows for the server-side join, keeping them out of
     /// the relations released to the browser.
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
@@ -738,6 +749,7 @@ impl Demand {
             targets_read: Default::default(),
             expiry: Default::default(),
             leaves: Default::default(),
+            read: None,
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
             subscription,
             request_id: 0,
