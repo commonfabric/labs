@@ -208,7 +208,8 @@ export function sumWork(lines: string[]): Work {
  * Waits until the page and the server have been quiet for a while. A busy
  * machine makes longer pauses in the middle of the work, so the wait is twice the
  * longest pause so far, within limits. A page that never rests, such as one with a
- * clock, is taken as it is after some time.
+ * clock, is taken as it is after some time. After an input, `answered` also waits
+ * for the server's answer to it, and counts only the pause that follows the input.
  */
 async function quiet(page: Page, answered = false) {
   const from = await page.evaluate(() => performance.now());
@@ -221,7 +222,7 @@ async function quiet(page: Page, answered = false) {
           return false;
         }
       }
-      let last = document.pageBench.click ?? 0;
+      let last = document.pageBench.click ?? (answered ? from : 0);
       let longest = 0;
       const times = [...changes, ...messages].map(({ at }) => at)
         .filter((at) => at > last).sort((a, b) => a - b);
@@ -264,13 +265,15 @@ function control(page: Page, name: string) {
     .or(page.locator("summary", { hasText: exact })).first();
 }
 
-/** Types into the field with an accessible name. */
+/** Types into the field with an accessible name, and waits for the answer. */
 async function fill(page: Page, name: string, text: string) {
   const field = page.getByLabel(name, { exact: true }).first();
   await field.waitFor();
   // The `cf-` fields hold the native one in their shadow root.
   const native = field.locator("input, textarea");
+  await page.evaluate(() => document.pageBench.reset());
   await (await native.count() ? native.first() : field).fill(text);
+  await quiet(page, true);
 }
 
 /** Opens a page and returns when its parts appeared. */
@@ -796,7 +799,6 @@ async function main() {
             for (const step of listed.setup) {
               if ("press" in step) await press(page, step.press);
               else await fill(page, step.fill, step.text);
-              await quiet(page, true);
             }
             const samples: Samples = { first, loads: [], presses: {} };
             for (let i = 0; i < iterations; i++) {
@@ -807,7 +809,6 @@ async function main() {
                 for (const step of listed.presses) {
                   if (typeof step === "object") {
                     await fill(page, step.fill, step.text);
-                    await quiet(page, true);
                     continue;
                   }
                   (samples.presses[step + label] ??= []).push(
