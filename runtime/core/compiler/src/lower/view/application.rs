@@ -659,6 +659,13 @@ impl<'a> Lower<'a, '_> {
                         && self.provider_call(f, e).is_some() =>
                 {
                     let call = self.provider_call(f, e).unwrap();
+                    if let Expression::Identifier(child) = e.get_inner_expression() {
+                        let message = format!(
+                            "A server cannot open this page yet, because `{0}` exists only on the page. Make the instance in a handler and store it, or write `{0}` as an element where it is shown.",
+                            child.name
+                        );
+                        self.notice(&f.file, child.span, "LANG-59", &message);
+                    }
                     let (v, outputs) = self.provider(f, call, ty)?;
                     for (label, value) in outputs {
                         let id = InputId(
