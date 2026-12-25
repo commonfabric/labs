@@ -1626,10 +1626,6 @@ function payloadValue(
   name: string,
 ) {
   if (!element.localName.includes("-")) {
-    if (
-      event.type === "pointermove" && (name === "x" || name === "y") &&
-      typeof PointerEvent !== "undefined" && event instanceof PointerEvent
-    ) return event[name];
     if (name === "fractionX" || name === "fractionY") {
       return eventPlace(element, event)?.[name];
     }

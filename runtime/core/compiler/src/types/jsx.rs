@@ -102,7 +102,12 @@ impl<'a> Checker<'a, '_> {
             let Some(source) = fields.get(name) else {
                 return Err(self.error(span, &format!("the event sends no {name}")));
             };
-            self.event_data(&source.ty, &field.ty.present(), span)?;
+            let sometimes = matches!(source.ty, T::Optional(_));
+            if sometimes && !matches!(field.ty, T::Optional(_)) {
+                let message = format!("the event {}", not_always(name));
+                return Err(self.error(span, &message));
+            }
+            self.event_data(&source.ty.present(), &field.ty.present(), span)?;
         }
         Ok(())
     }
@@ -210,11 +215,7 @@ impl<'a> Checker<'a, '_> {
                 if let Some(name) = sometimes
                     && error.message.contains("Optional")
                 {
-                    error.message += &format!(
-                        ". The event does not always send `{name}`: a press with the keyboard \
-                         has no place. Take it in an optional field of the handler, such as \
-                         `x?: number`."
-                    );
+                    error.message += &format!(". The event {}.", not_always(&name));
                 }
                 error
             })?;
@@ -1090,6 +1091,14 @@ fn sends_principal(tag: &str, attribute: &str) -> bool {
     )
 }
 
+/// What to do with a value that some of the events do not have.
+fn not_always(name: &str) -> String {
+    format!(
+        "does not always send `{name}`: a press with the keyboard has no place. Take it in an \
+         optional field of the handler, such as `x?: number`"
+    )
+}
+
 /// Fields the browser host supplies for this binding (CLIENT-30). A handler
 /// can ignore fields or take no argument. Every unlisted event sends none.
 /// Never add a property that `commonfabric_core_verify::drawn_properties` lists.
@@ -1104,8 +1113,11 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
         ("textarea" | "select", "onInput" | "onChange") => {
             T::record([("value", T::String), ("type", T::String)])
         }
-        (_, "onClick" | "onPointerDown" | "onPointerUp") if !tag.contains('-') => place_data([]),
-        (_, "onPointerMove") if !tag.contains('-') => place_data(["x", "y"]),
+        (_, "onClick" | "onPointerDown" | "onPointerUp" | "onPointerMove")
+            if !tag.contains('-') =>
+        {
+            place_data()
+        }
         ("cf-input" | "cf-textarea", "oncf-input" | "oncf-change" | "oncf-submit")
         | ("cf-select", "oncf-change" | "onChange")
         | ("cf-tabs" | "cf-image-input" | "cf-url-param", "oncf-change") => text_data(),
@@ -1172,13 +1184,9 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
 /// Where the person pointed, inside the element that has the handler. A press
 /// with the keyboard has no place. The element's size is left out, because it
 /// follows from the text that is shown there and would lose that text's label.
-fn place_data<const N: usize>(always: [&str; N]) -> Ty {
-    let sometimes = ["fractionX", "fractionY"].map(|name| (name, T::Number.optional()));
-    let fields = always.map(|name| (name, T::Number)).into_iter();
-    let fields = fields.chain(sometimes);
-    T::Record(Rc::new(
-        fields.map(|(k, t)| (k.into(), Field::new(t))).collect(),
-    ))
+/// So is the place in the window: two of them with their fractions give the size.
+fn place_data() -> Ty {
+    T::record(["fractionX", "fractionY"].map(|name| (name, T::Number.optional())))
 }
 
 /// A compiled detail argument wraps the same scalar as a direct value.

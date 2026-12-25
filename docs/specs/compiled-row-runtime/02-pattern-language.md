@@ -274,7 +274,7 @@ State is declared by TypeScript types, and by nothing else.
   An invented example, in which the element names are invented too:
 
   ```text
-  interface Pointer { x: number; y: number; dragging?: Item }
+  interface Pointer { fractionX?: number; fractionY?: number; dragging?: Item }
 
   interface BoardState {
     items: Item[];
@@ -285,13 +285,13 @@ State is declared by TypeScript types, and by nothing else.
     ({ item, x, y }, state) => {
       item.x = x;
       item.y = y;
-      state.pointer = { x, y };
+      state.pointer = { fractionX: x, fractionY: y };
     },
   );
 
   <cf-board onPointerMove={state.pointer}>
     {present(state.pointer).map((entry) => (
-      <cf-pointer x={entry.value.x} y={entry.value.y} />
+      <cf-pointer x={entry.value.fractionX} y={entry.value.fractionY} />
     ))}
   </cf-board>
   ```

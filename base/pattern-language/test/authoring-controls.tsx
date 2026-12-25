@@ -274,7 +274,9 @@ export const eventArrows = (
   pin: Verb<{ x?: number; y?: number }>,
   put: Verb<{ x: number }>,
 ) => (
-  <div onPointerMove={(e) => put({ x: e.x })}>
+  <div onPointerMove={(e) => pin({ x: e.fractionX, y: e.fractionY })}>
+    {/* @ts-expect-error The place in the window tells the element's size. */}
+    <p onPointerMove={(e) => put({ x: e.x })} />
     <button
       type="button"
       onClick={(e) => pin({ x: e.fractionX, y: e.fractionY })}

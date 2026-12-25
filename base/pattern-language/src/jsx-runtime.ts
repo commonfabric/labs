@@ -65,9 +65,7 @@ type PointerEvents<Tag> = Tag extends `${string}-${string}` ? unknown : {
   onClick?: ControlEvent<SentPlace>;
   onPointerDown?: ControlEvent<SentPlace>;
   onPointerUp?: ControlEvent<SentPlace>;
-  onPointerMove?:
-    | ControlEvent<SentPlace & { x: number; y: number }>
-    | Presence<{ x: number; y: number }>;
+  onPointerMove?: ControlEvent<SentPlace> | Presence<SentPlace>;
 };
 
 /** Replaces the event attributes that send data to the pattern. */
