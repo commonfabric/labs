@@ -1752,6 +1752,12 @@ impl Execution<'_> {
                         && cursor::local_fields(plan, entry.relation)
                 })
                 .cloned()
+                .map(|mut entry| {
+                    // A read through an index has the classes of its indexes.
+                    // No browser gets them, and a read of all rows omits them.
+                    entry.row.visibility.clear();
+                    entry
+                })
                 .collect()
         } else {
             vec![]

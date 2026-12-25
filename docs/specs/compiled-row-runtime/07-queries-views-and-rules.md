@@ -660,7 +660,10 @@ computation never receives an unavailable value as if it were data.
   changes nothing, such as a call that only checks its argument, or if it
   contains a `throw`, since the statements after it may then not run. In a
   function that computes one row of a list, its failure makes each field
-  of that row unavailable, and elsewhere the view. A fault that no value
+  of that row unavailable, and elsewhere the view. A list whose filter, order
+  or number of rows is unavailable has the reason in the place of its rows,
+  and the rest of the view stays. If the viewer may not learn the reason
+  (VIEW-83), the view is unavailable. A fault that no value
   of the view decides alone, such as exhausted fuel, makes the view
   unavailable. A handler, an effect, and a rule fail as a whole.
 - **VIEW-80.** A computation one of whose inputs is unavailable does not
