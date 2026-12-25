@@ -1237,7 +1237,7 @@ impl Live {
                 (wrapper.0, &mut *wrapper.1)
             } else {
                 let labels = &mut LabelDictionary::new();
-                let trail = trail.enter(owner)?;
+                let trail = trail.enter(owner)?.apart();
                 nested = self
                     .execution()
                     .composed(peer, &installed, true, labels, &trail)?;
@@ -1504,7 +1504,7 @@ impl Live {
         } else {
             let labels = &mut LabelDictionary::new();
             live.execution()
-                .composed(peer, &target, true, labels, &trail)?
+                .composed(peer, &target, true, labels, &trail.apart())?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -1708,14 +1708,63 @@ impl Live {
     }
 }
 
-/// The most instances that one read reaches through another instance. Without
-/// it, a few instances that all refer to each other have many paths.
+/// The most instances that one read composes through another instance. An
+/// instance counts once for each result that depends on the path to it, and
+/// instances that all refer to each other can have many of those.
 const MAX_INDIRECT: usize = 16_384;
+
+/// The levels of one page, the page included.
+const MAX_LEVELS: usize = 12;
 
 /// The instances composed so far by this process.
 #[doc(hidden)]
 #[cfg(feature = "measure")]
 pub static COMPOSITIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// An instance as its readers find it: its state with the values that it takes
+/// from the instances it refers to. Its labels are in the dictionary of the
+/// read.
+struct Composed {
+    frame: Frame,
+    expiry: ProviderExpiry,
+    dependencies: std::collections::BTreeSet<Space>,
+}
+
+/// What the result of a composition depends on beyond the instance itself.
+#[derive(Clone, Default)]
+struct Reach {
+    /// The instances that it was led to.
+    met: std::collections::BTreeSet<Space>,
+    /// The instances on the path to it that it refers to, directly or through
+    /// others. Such a reference closes a cycle and has no value (XSPACE-59).
+    cut: std::collections::BTreeSet<Space>,
+    /// The number of levels that it needs below its own.
+    height: usize,
+    /// Whether a reference had no level left.
+    full: bool,
+}
+
+/// A result that another path of the same read can use.
+struct Kept<T> {
+    depth: usize,
+    reach: Reach,
+    /// Empty if the instance could not be composed.
+    composed: Option<T>,
+}
+
+impl<T> Kept<T> {
+    /// Whether a path with `levels` to the instance gives the same result. The
+    /// path has to cut the same references, for a cycle and for its depth.
+    fn holds(&self, levels: &[Space]) -> bool {
+        let depth = levels.len();
+        let Reach { met, cut, .. } = &self.reach;
+        (depth == self.depth || !self.reach.full && depth + self.reach.height <= MAX_LEVELS)
+            && cut.iter().all(|id| levels.contains(id))
+            && !levels.iter().any(|id| met.contains(id))
+    }
+}
+
+type KeptInstances<T> = RefCell<BTreeMap<Space, Vec<Kept<T>>>>;
 
 /// The levels from the root of a page to the instance being read or drawn. An
 /// application is on the level below its page and belongs to the same instance.
@@ -1725,6 +1774,11 @@ pub(crate) struct Trail {
     /// Whether it came here from another space.
     crossed: bool,
     indirect: std::rc::Rc<std::cell::Cell<usize>>,
+    /// Compositions whose labels are in the dictionary of this read.
+    kept: std::rc::Rc<KeptInstances<std::rc::Rc<Composed>>>,
+    /// What each composition that has not ended yet has met so far, with the
+    /// number of levels to its instance.
+    reaches: std::rc::Rc<RefCell<Vec<(usize, Reach)>>>,
 }
 
 impl Trail {
@@ -1735,14 +1789,15 @@ impl Trail {
             levels: vec![],
             crossed: false,
             indirect: Default::default(),
+            kept: Default::default(),
+            reaches: Default::default(),
         }
     }
 
     pub fn new(root: [u8; 32]) -> Self {
         Self {
             levels: vec![root],
-            crossed: false,
-            indirect: Default::default(),
+            ..Self::outside()
         }
     }
 
@@ -1750,8 +1805,8 @@ impl Trail {
     pub fn restart(&self, instance: [u8; 32]) -> Self {
         Self {
             levels: vec![instance],
-            crossed: false,
             indirect: self.indirect.clone(),
+            ..Self::outside()
         }
     }
 
@@ -1762,11 +1817,91 @@ impl Trail {
     /// Goes from an instance to one that it refers to or looks up. Returns `None`
     /// where that closes a cycle, or goes too deep.
     pub fn enter(&self, instance: [u8; 32]) -> Option<Self> {
+        let next = self.follow(instance)?;
+        self.count()?;
+        Some(next)
+    }
+
+    /// Goes to an instance as [`Self::enter`] does, but does not count it.
+    fn follow(&self, instance: Space) -> Option<Self> {
         if self.levels.contains(&instance) {
+            self.record(|_, reach| {
+                reach.cut.insert(instance);
+            });
             return None;
         }
-        self.count()?;
-        self.below(instance)
+        let next = self.below(instance)?;
+        self.record(|_, reach| {
+            reach.met.insert(instance);
+        });
+        Some(next)
+    }
+
+    /// The same path for a composition whose labels are in another dictionary.
+    fn apart(&self) -> Self {
+        Self {
+            kept: Default::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Changes the record of the innermost composition that has not ended yet,
+    /// which also gets the number of levels to its instance.
+    fn record(&self, change: impl FnOnce(usize, &mut Reach)) {
+        if let Some((depth, reach)) = self.reaches.borrow_mut().last_mut() {
+            change(*depth, reach);
+        }
+    }
+
+    /// Adds what the instance at the end of this path has met to the
+    /// composition that asked for it.
+    fn pass_on(&self, reach: &Reach) {
+        self.record(|depth, outer| {
+            outer.met.extend(&reach.met);
+            outer.cut.extend(&reach.cut);
+            outer.height = outer.height.max(self.levels.len() + reach.height - depth);
+            outer.full |= reach.full;
+        });
+    }
+
+    /// Returns the result for the instance at the end of this path, and calls
+    /// `compose` if `kept` has none that holds for this path and is `usable`.
+    fn once<T: Clone>(
+        &self,
+        outer: &Self,
+        kept: &KeptInstances<T>,
+        usable: impl Fn(&T) -> bool,
+        compose: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let id = *self.levels.last()?;
+        let known = kept.borrow().get(&id).and_then(|kept| {
+            let mut same = kept.iter().filter(|kept| kept.holds(&self.levels));
+            let kept = same.find(|kept| kept.composed.as_ref().is_none_or(&usable))?;
+            Some((kept.composed.clone(), kept.reach.clone()))
+        });
+        if let Some((composed, reach)) = known {
+            self.pass_on(&reach);
+            return composed;
+        }
+        outer.count()?;
+        let depth = self.levels.len();
+        self.reaches.borrow_mut().push((depth, Reach::default()));
+        let composed = compose();
+        let (_, mut reach) = self.reaches.borrow_mut().pop()?;
+        // A cycle that lies wholly below this instance, or that ends at it, is
+        // cut in the same way on every path to it.
+        let Reach { met, cut, .. } = &mut reach;
+        cut.retain(|cut| *cut != id && !met.contains(cut));
+        self.pass_on(&reach);
+        // Another path can read what this one had no count left for.
+        if !self.full() {
+            kept.borrow_mut().entry(id).or_default().push(Kept {
+                depth,
+                reach,
+                composed: composed.clone(),
+            });
+        }
+        composed
     }
 
     /// Goes to an instance of another space, where the levels start again.
@@ -1801,16 +1936,45 @@ impl Trail {
     }
 
     fn below(&self, instance: [u8; 32]) -> Option<Self> {
-        if self.depth() + 1 >= 12 {
+        if self.depth() + 1 >= MAX_LEVELS {
+            self.record(|_, reach| reach.full = true);
             return None;
         }
         let mut next = self.clone();
         next.levels.push(instance);
+        self.record(|depth, reach| reach.height = reach.height.max(next.levels.len() - depth));
         Some(next)
     }
 }
 
 impl Execution<'_> {
+    /// Composes an instance that the last one of `trail` refers to, once for all
+    /// paths of the read that give the same result. Returns `None` if it cannot
+    /// be composed, if it closes a cycle, or if it goes too deep.
+    fn referenced(
+        &self,
+        peer: &Peer,
+        id: Space,
+        installed: &InstancePlan,
+        labels: &mut LabelDictionary,
+        trail: &Trail,
+    ) -> Option<std::rc::Rc<Composed>> {
+        let below = trail.follow(id)?;
+        // A frame that has read a withheld member withholds all that is read of
+        // it later.
+        let usable = |c: &std::rc::Rc<Composed>| c.frame.world.withheld.read().is_none();
+        below.once(trail, &below.kept, usable, || {
+            let mut current = self.composed(peer, installed, true, labels, &below)?;
+            let frame = current.frame(installed.hash);
+            *labels = current.labels;
+            Some(std::rc::Rc::new(Composed {
+                frame: frame?,
+                expiry: current.provider_expiry,
+                dependencies: current.dependencies,
+            }))
+        })
+    }
+
     /// Projects the last instance of `trail`. The projection takes `labels`.
     /// They stay with the caller if it fails.
     pub(super) fn composed(
@@ -1864,6 +2028,75 @@ fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
     assert!(next.enter([2; 32]).is_none());
     assert!(next.restart([2; 32]).enter([3; 32]).is_some());
     assert!(trail.enter([2; 32]).is_some());
+}
+
+/// Reads instance 0 of instances that refer to each other as `edges` say. The
+/// text of an instance holds the texts of those it refers to, with `-` for each
+/// that it has no value of. Returns the text and the number of compositions.
+#[cfg(test)]
+fn read_text(edges: &[(u8, u8)], reuse: bool) -> (std::rc::Rc<str>, usize) {
+    type Texts = KeptInstances<std::rc::Rc<str>>;
+    struct Read<'a> {
+        edges: &'a [(u8, u8)],
+        kept: Option<Texts>,
+        count: std::cell::Cell<usize>,
+    }
+    fn text(read: &Read, id: u8, trail: &Trail) -> std::rc::Rc<str> {
+        read.count.set(read.count.get() + 1);
+        let mut out = id.to_string();
+        for &(_, to) in read.edges.iter().filter(|(from, _)| *from == id) {
+            let inner = trail.follow([to; 32]).and_then(|next| {
+                let fresh = Texts::default();
+                let kept = read.kept.as_ref().unwrap_or(&fresh);
+                next.once(trail, kept, |_| true, || Some(text(read, to, &next)))
+            });
+            out += &inner.map_or("-".into(), |inner| format!("({inner})"));
+        }
+        out.into()
+    }
+    let read = Read {
+        edges,
+        kept: reuse.then(Texts::default),
+        count: Default::default(),
+    };
+    (text(&read, 0, &Trail::new([0; 32])), read.count.get())
+}
+
+#[test]
+fn a_kept_composition_is_what_its_path_would_have_read() {
+    // Every way in which four instances can refer to each other.
+    let edges = (0..4).flat_map(|from| (0..4).map(move |to| (from, to)));
+    let edges = edges.filter(|(from, to)| from != to).collect::<Vec<_>>();
+    for graph in 0..1_u32 << edges.len() {
+        let chosen = edges.iter().enumerate();
+        let chosen = chosen.filter(|(n, _)| graph >> n & 1 == 1);
+        let graph = chosen.map(|(_, &edge)| edge).collect::<Vec<_>>();
+        let (kept, fresh) = (read_text(&graph, true), read_text(&graph, false));
+        assert_eq!(kept.0, fresh.0, "{graph:?}");
+        assert!(kept.1 <= fresh.1);
+    }
+
+    // Each instance refers to the next ones, past the last level. A cycle at
+    // the end is cut in a different place for each path that enters it.
+    for (count, skip, cycle) in [(16, 2, false), (14, 3, false), (14, 2, true)] {
+        let mut graph = vec![];
+        for from in 0..count {
+            graph.extend((from + 1..=from + skip).map(|to| (from, to)));
+        }
+        graph.retain(|&(_, to)| to < count);
+        if cycle {
+            graph.extend([(count - 1, count - 4), (5, 3)]);
+        }
+        let (kept, fresh) = (read_text(&graph, true), read_text(&graph, false));
+        assert!(fresh.1 < MAX_INDIRECT, "{}", fresh.1);
+        assert_eq!(kept.0, fresh.0, "{graph:?}");
+        assert!(kept.1 * 2 < fresh.1, "{} of {}", kept.1, fresh.1);
+    }
+
+    // Notes that each read all later ones.
+    let graph = (0..14).flat_map(|from| (from + 1..14).map(move |to| (from, to)));
+    let (_, count) = read_text(&graph.collect::<Vec<_>>(), true);
+    assert!(count <= 14 * MAX_LEVELS, "{count}");
 }
 
 #[test]
@@ -2228,10 +2461,9 @@ impl Live {
             }
             let mut execution = self.execution();
             execution.render_positions = current.historical.as_ref().map(|render| render.positions);
-            let nested = trail.enter(*id.as_bytes()).and_then(|trail| {
-                execution.composed(peer, &target, true, &mut current.labels, &trail)
-            });
-            let Some(mut nested) = nested else {
+            let labels = &mut current.labels;
+            let nested = execution.referenced(peer, *id.as_bytes(), &target, labels, trail);
+            let Some(nested) = nested else {
                 for (_, _, interface) in edges {
                     let reason = UnavailableReason::Error;
                     let known = existence.clone();
@@ -2242,10 +2474,9 @@ impl Live {
                 }
                 continue;
             };
-            let frame = nested.frame(target.hash)?;
-            current.labels = nested.labels;
-            current.provider_expiry.include(nested.provider_expiry);
-            current.dependencies.extend(nested.dependencies);
+            let frame = &nested.frame;
+            current.provider_expiry.include(nested.expiry);
+            current.dependencies.extend(&nested.dependencies);
             'edges: for (row, field, interface) in edges {
                 let contract = d.plan.interface.requires.get(&interface)?;
                 let input = host.world.inputs.iter().find_map(|(i, (k, f))| {
@@ -2331,13 +2562,12 @@ impl Live {
                         let declaration = selected.declaration();
                         let extra;
                         let owner_frame = if owner == *id.as_bytes() {
-                            &frame
+                            frame
                         } else {
-                            let projection = trail.enter(owner).and_then(|trail| {
-                                let labels = &mut current.labels;
-                                execution.composed(peer, &installed, true, labels, &trail)
-                            });
-                            let Some(mut projection) = projection else {
+                            let labels = &mut current.labels;
+                            let projection =
+                                execution.referenced(peer, owner, &installed, labels, trail);
+                            let Some(projection) = projection else {
                                 let reason = UnavailableReason::Error;
                                 let world = &mut host.world;
                                 let known = audience.clone();
@@ -2348,11 +2578,10 @@ impl Live {
                                     .ok()?;
                                 continue 'edges;
                             };
-                            extra = projection.frame(installed.hash)?;
-                            current.labels = projection.labels;
-                            current.provider_expiry.include(projection.provider_expiry);
-                            current.dependencies.extend(projection.dependencies);
-                            &extra
+                            current.provider_expiry.include(projection.expiry);
+                            current.dependencies.extend(&projection.dependencies);
+                            extra = projection;
+                            &extra.frame
                         };
                         if input.is_none() && skip && !d.plan.interface.listing_reads.is_empty() {
                             for &export in &fields.fields {
@@ -2498,7 +2727,7 @@ impl Live {
                                     role: current.policy.viewer_role?,
                                 },
                                 &provider,
-                                &frame,
+                                frame,
                                 &self.application.identity,
                                 &mut current.labels,
                                 None,

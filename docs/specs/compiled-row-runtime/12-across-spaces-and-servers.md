@@ -123,6 +123,10 @@ cross-space queries (D51).
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
   once, without recursion or waiting. A reference or a wish that closes a
   cycle inside one space is unavailable to its reader in the same way.
+  One read computes an instance once for all paths that lead to it, unless
+  a cycle or the number of levels gives the paths different values. It
+  computes at most 16,384 instances that the page does not refer to
+  itself, and a reference beyond that is unavailable with reason `Error`.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,
