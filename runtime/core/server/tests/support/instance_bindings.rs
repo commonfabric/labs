@@ -1130,7 +1130,8 @@ async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
     assert_eq!(refused(&connected.send(5).await), None);
     connected.shows("Ann to Bob").await;
     let hidden = connected.press(12).await;
-    assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
+    let writer = Some(ReasonClass::Role(Role::Writer));
+    assert_eq!(refused(&hidden), writer, "{hidden:?}");
 
     let renamed = TRANSFERS
         .replace("{from:string;to:string}", "{receiver:string;sender:string}")
@@ -1159,7 +1160,8 @@ async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
     connected.shows("Ann to Bob").await;
     // Somebody who may not call the verb does not learn that it changed.
     let hidden = connected.press(13).await;
-    assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
+    let writer = Some(ReasonClass::Role(Role::Writer));
+    assert_eq!(refused(&hidden), writer, "{hidden:?}");
 
     // The caller's contract of the board has another name in the lock now. It keeps
     // its number, which the connection has, without a decision of the author.
@@ -1478,7 +1480,8 @@ async fn a_personal_text_in_a_shared_row_reaches_no_one() {
         let reply = link(&mut owner, target, &reader, source(name), nonce).await;
         let refusal = refused(&reply.replies[0].kind);
         if !linked {
-            assert_eq!(refusal, Some(ReasonClass::NotFound), "{name}");
+            let unsupported = ReasonClass::Unsupported(Unsupported::Linked);
+            assert_eq!(refusal, Some(unsupported), "{name}");
             continue;
         }
         // The old instance does not keep a new one from its row.
@@ -2171,11 +2174,11 @@ export const Page = pattern((s:PatternState<State>)=>{
     assert!(ids(&refused_rows).is_empty());
 
     let branch = fork_now(&mut owner, target, 11).await;
-    let policy = Some(ReasonClass::Policy);
+    let unsupported = |case| Some(ReasonClass::Unsupported(case));
     for (nonce, draft, note, reason) in [
         (12, "empty", "nothing", None),
-        (13, "typed", "nothing", policy),
-        (14, "empty", "merged", policy),
+        (13, "typed", "nothing", unsupported(Unsupported::Branch)),
+        (14, "empty", "merged", unsupported(Unsupported::Branch)),
     ] {
         let mut call = unit_event(&mut owner, app, "add", nonce).await;
         call.arguments = arguments(&[(0, text(draft)), (1, text(note))].into()).unwrap();
@@ -2189,7 +2192,8 @@ export const Page = pattern((s:PatternState<State>)=>{
     let merge = one(branch.to_le_bytes());
     let merge = event(target, 15, SpaceVerbId::Merge, merge, None);
     let merged = invoke(&mut owner, merge).await;
-    assert_merge(result(&merged), &[None, policy, None]);
+    let typed = unsupported(Unsupported::TabValue);
+    assert_merge(result(&merged), &[None, typed, None]);
     let mine = rows(&mut owner, app, items, None).await;
     assert_eq!(ids(&mine).len(), 3);
     assert!(holds(&mine, "added") && !holds(&mine, "typed"));
@@ -5203,7 +5207,7 @@ async fn a_button_calls_an_instance_that_its_page_does_not_show() {
     let mut reader = signer.page(&server, 3).await;
     let refused = signer.press(&mut reader, old, 31).await;
     assert!(
-        matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
+        matches!(&refused, Outcome::Refused { reason } if reason.class() == ReasonClass::Role(Role::Writer)),
         "{refused:?}"
     );
     let unsigned = rows(&mut owner, old, last, None).await;
@@ -9604,9 +9608,10 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title,ro
 "#;
 
 /// A bound on what a session reads limits what the server sends it, and not what its
-/// handler reads, because the result stays in the space (IDENT-17). The handler can also
-/// decide with what it reads whether it calls a verb of another space. A session whose
-/// bound the space does not meet is not told how its event ended.
+/// handler reads, because the result stays in the space (IDENT-17). The handler can call
+/// a verb of another space, and not decide this with the role, which has the label of
+/// the space (LANG-125). A session whose bound the space does not meet is not told how its
+/// event ended.
 #[tokio::test]
 async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
     let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
@@ -9656,8 +9661,9 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
         for (read, runs) in [
             ("title", copies("s.card.title")),
             ("role", copies("s.card.role")),
+            ("call", "s.far.rename({});".into()),
             (
-                "call",
+                "choice",
                 "if(!isUnavailable(s.card.role)) s.far.rename({});".into(),
             ),
         ] {
@@ -9713,6 +9719,7 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
             "call",
             "empty+called | empty+called | empty+called+hidden",
         ),
+        ("near", "choice", "empty | empty | empty+hidden"),
         ("other space", "title", "empty | empty | empty+hidden"),
         ("other space", "role", "empty | empty | empty+hidden"),
         (
@@ -9720,6 +9727,7 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
             "call",
             "empty+called | empty+called | empty+called+hidden",
         ),
+        ("other space", "choice", "empty | empty | empty+hidden"),
     ];
     let expected: Vec<_> = expected
         .into_iter()
