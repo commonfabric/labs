@@ -162,6 +162,8 @@ enum Scenario {
     /// As `Delegated`, where the server records who wrote the text.
     Recorded,
     Canceled,
+    /// The profile admits only what everyone can read.
+    PublicProfile,
     /// The topic decides which profile the request names.
     Profiles,
 }
@@ -210,6 +212,11 @@ async fn another_authors_task_is_quoted() {
 #[tokio::test]
 async fn missing_tool_settles_without_a_model_request() {
     run_stock(Scenario::MissingTool).await;
+}
+
+#[tokio::test]
+async fn a_public_profile_ends_a_request_of_a_private_space() {
+    run_stock(Scenario::PublicProfile).await;
 }
 
 #[tokio::test]
@@ -808,9 +815,13 @@ export const Work=pattern((s:PatternState<State>)=>{
     }
     // The model service accepts private data, but a declared public
     // ceiling must still prevent a private read.
-    let accepts = json!({"ceiling":Label {
-        confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
-    }});
+    let accepts = if scenario == Scenario::PublicProfile {
+        json!({})
+    } else {
+        json!({"ceiling":Label {
+            confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
+        }})
+    };
     let mut world = if composed {
         World::with_changed_bakery(steps, accepts)
     } else {
@@ -869,12 +880,25 @@ export const Work=pattern((s:PatternState<State>)=>{
     let mut stream = owner.follow_handle(&run, Read::default()).await.unwrap();
     let serving = world.serve_command(command);
     use commonfabric_core_client::{TypedEdit, TypedValue as V};
-    if scenario == Scenario::MissingTool {
+    let reason = match scenario {
+        Scenario::MissingTool => {
+            Some("Your agent did not run. Its profile lacks a tool that this asks for.")
+        }
+        Scenario::PublicProfile => Some(
+            "Your agent did not run. Not everyone can read this space, and your agent's settings \
+             admit only what everyone can read. To let it work here, name yourself in the \
+             profile's `ceiling` and in the gateway's `service` label. The command `cf-harness \
+             config person` does both.",
+        ),
+        _ => None,
+    };
+    if let Some(reason) = reason {
+        let reason = V::Text(reason.into());
         timeout(LIMIT,async {
             loop {
                 let delivery=stream.next().await.unwrap();
                 for edit in delivery.changes.into_values().flatten(){
-                    if let TypedEdit::Update(row)=edit && row.fields.iter().any(|f| matches!(&f.value,Some(V::Record(v)) if v.contains_key(&0)&&v.get(&1)==Some(&V::Bool(false)))) {return;}
+                    if let TypedEdit::Update(row)=edit && row.fields.iter().any(|f| matches!(&f.value,Some(V::Record(v)) if v.get(&0)==Some(&reason)&&v.get(&1)==Some(&V::Bool(false)))) {return;}
                 }
             }
         }).await.unwrap();

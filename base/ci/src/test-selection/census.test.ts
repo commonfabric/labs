@@ -297,6 +297,36 @@ describe("what a lane must run whatever the score says", () => {
     expect(mandatory(["core/sums/src/other.rs"])).toEqual([]);
   });
 
+  it("runs every test of a unit its suite maps the change onto, whichever files they are written in", () => {
+    const program = "core/sums/tests/figures.rs";
+    const rust = suite({
+      id: "cargo",
+      units: [program],
+      sourcesOf: () => [program],
+      filesOfTest: () => [program],
+      unitsForChange: (changed) =>
+        changed.has("core/sums/src/lib.rs") ? [program] : [],
+    });
+    const named = (n: string) => ({ k: "unit", s: "bakery", n });
+    const tests = [named(`${program}::adds`), named(`${program}::rounds`)];
+    const mandatory = (changed: string) => [
+      ...census(
+        [rust],
+        manifestOf(
+          tests.map((test) => ({ test, suite: "cargo", unit: program })),
+        ),
+        new Set([changed]),
+        new Set(),
+        TEST_DIALS,
+        NONE,
+      ).mandatory.keys(),
+    ];
+    expect(mandatory("core/sums/src/lib.rs")).toEqual(
+      tests.map(testIdentityKey),
+    );
+    expect(mandatory("core/other/src/lib.rs")).toEqual([]);
+  });
+
   it("runs the cheapest test of a touched unit where a changed file holds tests none of its recorded tests is written in", () => {
     // Running any test of the unit runs the tests no record names, which
     // the new file may hold.

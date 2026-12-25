@@ -452,16 +452,27 @@ pub fn answer(
         return Err(Refusal::InvalidInput);
     };
     let label = LabelDictionary::new().public();
-    let decoded = answer.and_then(|bytes| {
+    let answer = answer.and_then(|bytes| {
         let text = Text::from_index_key(bytes).ok()?;
-        let json = serde_json::from_str(&String::from_utf16(&text.to_utf16()).ok()?).ok()?;
-        let result = native::decode(schema, &json, &label)?;
+        String::from_utf16(&text.to_utf16()).ok()
+    });
+    let json = answer
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    // A result is JSON. A harness that ends a request without one sends the
+    // reason as plain text.
+    let reason = answer
+        .as_deref()
+        .filter(|text| json.is_none() && !text.trim().is_empty())
+        .unwrap_or("Agent request failed");
+    let decoded = json.as_ref().and_then(|json| {
+        let result = native::decode(schema, json, &label)?;
         crate::client::encode_field(plan, ty, &Datum::new(result, label.clone())).ok()
     });
     value.insert(1, Stored::Bool(false));
     match decoded {
         Some(result) => value.insert(3, result),
-        None => value.insert(0, Stored::text(&"Agent request failed".into())),
+        None => value.insert(0, Stored::text(&reason.into())),
     };
     row.fields.insert(8, Stored::Int(1));
     Ok(())

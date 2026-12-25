@@ -435,10 +435,13 @@ and this section is built on its proposal.
   shown. A credential shorter than 16 bytes is a placeholder and is not looked
   for in a response. `config init` writes the first configuration and the first
   profile of a home that has neither. The gateway's address and the model's name
-  are its arguments (AGENT-6). The profile's ceiling is public, its limits are
+  are its arguments (AGENT-6). The profile's ceiling and the gateway's
+  label name the person of the Fabric entry, or are public without one. The
+  profile's limits are
   stated, and it has no mount, no network and no provider other than a Fabric
   entry the caller names. The command writes no secret, changes no file that
-  exists, and prints the commands that lead to a first run.
+  exists, and prints the commands that lead to a first run. `config person`
+  names that person in both labels of files that exist.
 
 ### The console
 

@@ -1005,21 +1005,46 @@ describe("directory instances", { ignore: unavailable }, () => {
       new URL("./covering-view.fixture.tsx", import.meta.url),
       async (page) => {
         await page.getByRole("button", { name: "grant…" }).press("Enter");
-        const message = page.locator("body > p");
+        const messages = page.locator(".row-messages");
+        const message = messages.getByRole("alert").locator("p");
         await message.waitFor();
-        await message.scrollIntoViewIfNeeded();
-        for (const own of [message, page.locator("nav a").first()]) {
-          expect(
-            await own.evaluate((element) => {
-              const { x, y, width, height } = element.getBoundingClientRect();
-              const top = document.elementFromPoint(
-                x + width / 2,
-                y + height / 2,
-              );
-              return element.contains(top);
-            }),
-          ).toBe(true);
-        }
+        const inSight = async () => {
+          for (const own of [message, page.locator("nav a").first()]) {
+            expect(
+              await own.evaluate((element) => {
+                const { x, y, width, height } = element.getBoundingClientRect();
+                const top = document.elementFromPoint(
+                  x + width / 2,
+                  y + height / 2,
+                );
+                return element.contains(top);
+              }),
+            ).toBe(true);
+          }
+        };
+        await inSight();
+        expect(await page.evaluate(() => scrollY)).toBe(0);
+        const scrolled = await page.evaluate(() => {
+          document.querySelector<HTMLElement>(".row-shell > main")!.style
+            .minHeight = "3000px";
+          scrollTo(0, 1000);
+          return scrollY;
+        });
+        expect(scrolled).toBe(1000);
+        await inSight();
+        // While a notice hides the page, a message stands beside it.
+        const hidden = await page.evaluate(() => {
+          const notice = document.createElement("section");
+          notice.className = "row-interruption";
+          document.body.append(notice);
+          const selector = ".row-shell:not(:has(~ .row-interruption)) > nav";
+          const found = document.body.querySelector(selector);
+          notice.remove();
+          return !found && !!document.body.querySelector(selector);
+        });
+        expect(hidden).toBe(true);
+        await messages.getByRole("button", { name: "Dismiss" }).click();
+        await message.waitFor({ state: "detached" });
       },
     );
   });
