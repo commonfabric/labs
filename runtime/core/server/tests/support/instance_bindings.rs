@@ -6123,29 +6123,41 @@ export const Page=pattern((s:PatternState<{entries:AllowListingSkip<Entry[]>}>)=
 
 // An open page follows each instance that passes its values on, also one in the
 // middle of a chain. One page stores the reference to the chain, and the other
-// finds it in the root of the space.
+// finds it in the root of the space. Both have a reference in a list, because the
+// engine follows a page that has references only in its inputs by itself.
 #[tokio::test]
 async fn a_page_follows_every_instance_that_passes_its_values_on() {
     const ROOT: &str = r#"
 import {pattern,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
 export const Page=pattern(({page}:PatternState<{page:InstanceRef<{title:string}>}>)=>({page}));
 "#;
-    const FINDER: &str = r#"
-import {pattern,UI,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
-export const Page=pattern((s:PatternState<{page?:Wish<InstanceRef<{title:string}>,"space","page">}>)=>({
-    [UI]:<p>{s.page===undefined ? "nothing" : s.page.title}</p>
+    const LIST: &str = r#"
+import {pattern,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Titled=InstanceRef<{title:string}>;
+export const Page=pattern((s:PatternState<{entries:{page:Titled}[]}>)=>({
+    [UI]:<div>{s.entries.map(e=><p>{e.page.title}</p>)}</div>
 }));
 "#;
+    const FINDER: &str = r#"
+import {pattern,UI,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type Titled=InstanceRef<{title:string}>;
+export const Page=pattern((s:PatternState<{entries:{page:Titled}[];page?:Wish<Titled,"space","page">}>)=>({
+    [UI]:<div><p>{s.page===undefined ? "nothing" : s.page.title}</p>{s.entries.map(e=><p>{e.page.title}</p>)}</div>
+}));
+"#;
+    let entries = |lock: &PlanLock, to: Space| {
+        let relation = lock.relations.active["entry#Page.entries"];
+        let field = lock.fields[&relation].active["page"];
+        let entry = Value::Record([(field, Value::Ref(to.1))].into());
+        [("entries", Value::Array(vec![Some(entry)]))]
+    };
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
     let space = space_for_root(&mut owner).await;
     let card = pattern(&mut owner, space, CARD, 1).await;
     let wrapper = pattern(&mut owner, space, WRAPPER, 2).await;
-    let shown = WRAPPER
-        .replace("type PatternState", "UI,type PatternState")
-        .replace("...page", "[UI]:<p>{page.title}</p>");
-    let list = pattern(&mut owner, space, &shown, 3).await;
+    let list = pattern(&mut owner, space, LIST, 3).await;
     let mut cards = vec![];
     for (n, title) in [(4, "first"), (5, "second"), (6, "third")] {
         cards.push(instance(&mut owner, space, &card, n, &[("title", text(title))]).await);
@@ -6156,13 +6168,17 @@ export const Page=pattern((s:PatternState<{page?:Wish<InstanceRef<{title:string}
         let page = [("page", Value::Ref(chain.last().unwrap().1))];
         chain.push(instance(&mut owner, space, &wrapper, n, &page).await);
     }
+    let stored = entries(&list, chain[3]);
+    let stores = instance(&mut owner, space, &list, 10, &stored).await;
     let page = [("page", Value::Ref(chain[3].1))];
-    let stores = instance(&mut owner, space, &list, 10, &page).await;
     let root = pattern(&mut owner, space, ROOT, 13).await;
     let root = instance(&mut owner, space, &root, 14, &page).await;
     designate(&mut owner, root).await;
     let finder = pattern(&mut owner, space, FINDER, 15).await;
-    let finds = instance(&mut owner, space, &finder, 16, &[]).await;
+    let other = [("title", text("other"))];
+    let other = instance(&mut owner, space, &card, 17, &other).await;
+    let other = entries(&finder, other);
+    let finds = instance(&mut owner, space, &finder, 16, &other).await;
     let mut tabs = [
         watch(&server, 1, stores, &list, "first").await,
         watch(&server, 1, finds, &finder, "first").await,
