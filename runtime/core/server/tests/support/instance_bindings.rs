@@ -2346,7 +2346,10 @@ async fn a_linked_text_of_the_main_page_is_withheld_by_itself() {
     commit(&mut owner, space, 10, grant).await;
     let items = r#"Default<{title: Confidential<string, Person<"OWNER">>}[], []>"#;
     let first = did(&id(1));
-    let source = ITEMS.replace("ITEMS", items).replace("OWNER", &first);
+    let source = ITEMS
+        .replace("ITEMS", items)
+        .replace("OWNER", &first)
+        .replace("write: write(s),", "write: write(s), items: s.items,");
     let list = pattern(&mut owner, space, &source, 11).await;
     let guest = [("guest", text(&did(&id(2))))];
     let from = instance(&mut owner, space, &list, 12, &guest).await;
@@ -2355,26 +2358,14 @@ async fn a_linked_text_of_the_main_page_is_withheld_by_itself() {
     let page = pattern(&mut owner, space, &source, 14).await;
     let app = instance(&mut owner, space, &page, 15, &[]).await;
     let root = save_as(&mut owner, space, LINKS_A_TEXT, 16, true).await;
-    server.stop().await;
-
     let relation = list.relations.active["entry#Page.items"];
-    let store = Store::open(database(dir.path(), space.0)).unwrap();
-    let key = schema::RelationKey {
-        lineage: lineage(&list),
-        relation: RelationId(relation),
-    };
-    let [row] = &store.read(|s| s.scan_relation(key)).unwrap()[..] else {
-        panic!("one row")
-    };
+    let items = (from, list.views.active["entry#Page.items"]);
     let field = FieldSource {
         instance: from.1,
         relation,
-        row: row.id,
+        row: only_row(&server, &mut owner, space, items).await,
         field: list.fields[&relation].active["title"],
     };
-    drop(store);
-    let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
     let reply = link(&mut owner, space, &root, field, 17).await;
     designate(&mut owner, (space.0, created(&reply))).await;
 
