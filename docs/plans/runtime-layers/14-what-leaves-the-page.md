@@ -27,9 +27,9 @@ Paths are in `runtime/`. "Everyone" means the label for everyone.
 
 | Channel | Who receives something | Today | Rule | If it does not load, the person sees |
 | --- | --- | --- | --- | --- |
-| Link in a template, `http(s)` | The site | `can_release` (`core/kernel/src/links.rs`) admits a constant or a text that a person entered, and only with the label for everyone. A private bookmark and every composed address are withheld. Nothing says so | 2 | The text of the link, and "This link holds something that may not leave" |
-| Link in Markdown | The site | Not checked. `#link` in `ui/src/v2/components/cf-markdown/render.ts` makes an `<a href title>` without `rel`, and `viewer_property` admits private text. A pattern can put a private value into the address behind the word "Help". A click replaces the page | 2 | The same |
-| `mailto`, `tel` | A program on the device | As `http(s)` | None: the person sees the draft or the number before anything is sent | Nothing changes |
+| Link in a template, `http(s)` | The site | `may_follow` (`core/kernel/src/links.rs`) admits a constant of the plan, and a text that a person entered if this person may lift its limits. Every address that code composed is withheld, also in a space that everybody may read. Nothing says so | 2 | The text of the link, and "This link holds something that may not leave" |
+| Link in Markdown | The site | Not checked. `#link` in `ui/src/v2/components/cf-markdown/render.ts` makes an `<a href>`, and `viewer_property` admits private text. A pattern can put a private value into the address behind the word "Help" | 2 | The same |
+| `mailto`, `tel` | A program on the device | `may_follow` admits them for whoever may read the address | None: the person sees the draft or the number before anything is sent | Nothing changes |
 | Link to an instance or row, `open(ref)`, a wish that opens something | The server that stores it | The address is resolved for the reader (`link_address`) | None: that server has the thing. The reference is a value and is withheld as one | "This page does not exist, or you cannot open it" |
 | `img`, `audio`, `video` | Nobody | Stored files only (`BlobSource`, `client/src/render/files.ts`). The page's policy still says `img-src *` and `media-src *` (`core/server/src/page_policy.rs`) | 1 | The `alt` text, and "Picture not available" |
 | Face in `cf-profile-badge` | **Any site that the address names** | `avatarSource` (`client/src/bindings/controls.ts`) loads any `https:` address when the page opens. The site learns who looks, and when | 1 | The initial |
@@ -37,7 +37,7 @@ Paths are in `runtime/`. "Everyone" means the label for everyone.
 | Link preview | Nobody | `cf-link-preview` passes the compiler and the verifier, but no such element exists | Remove | - |
 | Picture in Markdown | Nobody | Drawn as its `alt` text (`webLinksOnly`). `sink_at` (`core/exec/src/cfc/sinks.rs`) still withholds a whole private text that contains `![` | 1 | The `alt` text |
 | Styles, fonts, drawings, `target`, `ping`, `download`, form targets | Nobody | Nothing that loads or opens is admitted: `core/verify/src/css.rs`, `client/src/render/svg.ts`, `attribute_sink` and `element-attributes.txt` in `core/verify/src/plan/` | Stays | The usual font |
-| Referrer | The site, or another server | None for an outside link. The origin of this server when a page on another server opens | None is sent | - |
+| Referrer | The site, or another server | None: the page sends `no-referrer`. A request for a map tile sends the origin of the page, without the path (`map-layer.ts`) | Stays | - |
 | The address of a page, pasted into a messenger or a mail | The robot that fetches a preview, without a session | `navigation` (`core/server/src/http.rs`) answers every address with the same empty shell | The answer holds no title, name or picture, and a `GET` changes nothing | - |
 | Copy, save, file name, page title, print, share menu | The person | `cf-copy-button.text` and `cf-file.name` take public data only. The runtime has no call for print or share | None: whoever may read a value may copy, print or save it | - |
 | `#name=value` in the address bar (`cf-url-param`) | The person; whoever gets a copy from them | Private values are allowed after the `#`, which no request carries (CLIENT-132) | None | - |
@@ -48,12 +48,14 @@ Paths are in `runtime/`. "Everyone" means the label for everyone.
 On the server, `release_links` (`core/exec/src/client/views.rs`) applies the
 kernel's answer. Its callers are `exec_core/links.rs` and, in
 `directory/application/`, `bindings.rs`, `windows.rs` and `subscription.rs`. A
-private space has empty labels, so `LinkAudience` asks who reads it.
+value of a private space has empty labels, so its label cannot say whether a
+composed address may leave. Change 2 of plan 2 supplies that label, and change 3
+of this plan then opens a composed address that everyone may read.
 
 ## Target
 
 ```rust
-// kernel/src/links.rs. Replaces `can_release`.
+// kernel/src/links.rs. Replaces `may_follow`.
 pub enum Follow { Public, Typed, Shown, Denied(Denied) } // reason: plan 1
 /// `address` includes the limits of what chose the address (LABEL-116).
 pub fn follow(address: &Label, by: &Presser) -> Follow;
@@ -97,31 +99,11 @@ from Ana's private address is `Shown`. A link that Ben pasted into the family's
 chat is `Typed`, and so is Ana's private bookmark. One that a model wrote into
 Ana's notes is `Shown`. An agent's web tool asks `may_send` instead (plan 6).
 
-No longer present: `can_release`, `LinkAudience`, `constant_column`,
+No longer present: `may_follow`, `constant_column`,
 `avatarSource`, `safe_preview_url`, and the public-only rule that change 5 of
 plan 3 keeps for two properties.
 
 ## Changes
-
-**1. Typed links open.** `release_links` gets the viewer. A typed address passes
-if each clause of its label names the viewer; plan 2 adds `Space(S)` to that
-test. The labels of the row, the view and the query no longer count. Constants
-pass as today, composed addresses only in a space that everybody may read, and
-`mailto` and `tel` always. Spaces around a stored address do not close its link:
-`release_links` drops them before it checks the address and sends it. `bindLink`
-(`client/src/render/links.ts`) gives the anchor a real `href` with `rel` and
-`target`; a click still goes through the host. The page sends `Referrer-Policy:
-no-referrer` and `X-DNS-Prefetch-Control: off`; `map-layer.ts` sets
-`referrerPolicy: "origin"`, because the map site asks for one. Links in Markdown
-get `rel` and `target`, and lose `title`, which could name another site. Until
-change 3 a private value in one still leaves unseen, as today. _Tests:_
-`t_label_42_link_release` in `bindings.rs`; `editors.rs` in
-`exec/tests/execution/`; "T-CLIENT-31" in `shell/test/row-host-browser.test.ts`:
-in a private space a typed link opens for both people; Ana's private bookmark
-opens for Ana, and Ben's bytes hold no address. _A person notices:_ bookmarks
-open. Composed links in private spaces still do not. +250 −200. Depends on
-nothing. **Must land before change 2 of plan 2,** or `can_release` closes every
-link in a private space.
 
 **2. A page loads from its own server only.** In `page_policy.rs`: `img-src
 'self' data: blob: https://tile.openstreetmap.org` and `media-src 'self' data:
@@ -153,7 +135,7 @@ address is covered, transparent, clipped or 100 ms old; no host is looked up
 before the click; "Show all"; `xn--`, `%E2%80%AE` and `user@host`; a literal
 chosen by a private value is shown; a private value in a Markdown link is
 visible; one test in the guide's four places. _A person notices:_ links with
-private data open. +500 −400. Depends on 1, on the first commit of change 3 of
+private data open. +500 −400. Depends on the first commit of change 3 of
 plan 1, on changes 1 and 2 of plan 2, and on changes 2 and 3 of plan 3.
 
 **4. A private map draws no background.** The map site must not learn a private
