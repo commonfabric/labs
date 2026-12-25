@@ -418,7 +418,10 @@ event settles when its batch is durable. The request leaves afterward
   value is not the default that the instance reads there, and the sender
   may read the value's label and the row. A person with the role `sender`
   may read a row only if its label names them (SHARE-15). A reply that is
-  not `committed` has no such tag, and no other session is told.
+  not `committed` has no such tag, and no other session is told. Where a
+  handler calls a verb of such an instance, the call can lose a value too.
+  Then neither the handler nor the sender is told, and only the log of the
+  server names the field.
 
   The tag names the lost fields for a session that may fetch the source of
   the instance's plan at that moment (LABEL-96), which contains the names.
