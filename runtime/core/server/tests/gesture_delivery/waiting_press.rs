@@ -220,3 +220,54 @@ async fn a_press_without_a_field_of_the_tab_does_not_wait() {
     assert_eq!(texts(app.view(1), "p"), ["2", "0", "0"]);
     app.shutdown().await;
 }
+
+/// The first press can change a field that decides which rows a list shows. A
+/// button in a row waits only if what it sends comes from this field.
+#[tokio::test]
+async fn a_press_in_a_row_waits_only_for_what_it_sends() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Topic { title: string }
+interface State {
+  topics: Default<Topic[], []>;
+  kept: Default<string, "">;
+  chosen: PerSession<Default<string, "">>;
+}
+const add = handler<void, State>((_, s) => { s.topics.push({ title: s.topics.length === 0 ? "a" : "b" }); });
+const choose = handler<void, State>((_, s) => { s.chosen = s.topics.at(0)?.title ?? ""; });
+const keep = handler<{ text: string }, State>(({ text }, s) => { s.kept = text; });
+const mark = handler<{ topic: Topic }, State>(({ topic }, s) => { s.kept = topic.title; });
+export default pattern((s: PatternState<State>) => {
+  const kept = keep(s), marked = mark(s);
+  return { [UI]: <main>
+    <button onClick={add(s)}>Add</button><button onClick={choose(s)}>Choose</button>
+    {s.topics.filter((topic) => topic.title !== s.chosen).map((topic) => <div>
+      <i>{topic.title === s.chosen ? "chosen" : topic.title}</i>
+      <button onClick={() => marked({ topic })}>Row</button>
+      <button onClick={() => kept({ text: topic.title })}>Title</button>
+      <button onClick={() => kept({ text: topic.title.trim() })}>Trimmed</button>
+      <button onClick={() => kept({ text: `${s.chosen} ${topic.title}` })}>Both</button>
+    </div>)}
+    <button onClick={() => kept({ text: `${s.topics.length}` })}>Count</button>
+    <button onClick={() => kept({ text: s.topics.find((topic) => topic.title !== s.chosen)?.title ?? "" })}>First</button>
+    <p>{s.kept}</p>
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    for _ in 0..2 {
+        committed(&app.fire(0, click("Add")).await);
+    }
+    let mut waits = vec![];
+    for name in ["Row", "Title", "Trimmed", "Both", "Count", "First"] {
+        let first = app.submit(0, click("Choose"));
+        let second = app.submit(0, click(name).nth(0));
+        if second.event.is_none() {
+            waits.push(name);
+        }
+        committed(&app.settle(first).await);
+        app.settle(second).await;
+        app.reload(0).await;
+    }
+    assert_eq!(waits, ["Both", "First"]);
+    app.shutdown().await;
+}
