@@ -3,27 +3,29 @@
 import { element } from "./controls.ts";
 
 /**
- * Adds a message to the ones that the page shows. They stay until the person
- * dismisses them or the shell replaces the page. The page's styles keep them at
- * the lower edge of the window, since the page before them can fill it.
+ * Adds a message to the ones that the window shows. On a page they stand below
+ * its navigation, also while it is scrolled, until the person dismisses them or
+ * the shell replaces the page. Without a page they are the text of the window.
  */
 export function showMessage(text: string) {
-  let messages = document.querySelector("body > .row-messages > [role=alert]");
+  const message = element("p", text);
+  const nav = document.body.querySelector(".row-shell > nav");
+  if (!nav) return document.body.append(message);
+  let messages = document.body.querySelector(".row-messages > [role=alert]");
   if (!messages) {
-    const box = element("aside");
-    box.className = "row-messages";
     messages = element("div");
     messages.setAttribute("role", "alert");
+    const box = element("div");
+    box.className = "row-messages";
     const dismiss = element("button", "Dismiss");
     dismiss.onclick = () => box.remove();
     box.append(messages, dismiss);
-    document.body.append(box);
+    nav.after(box);
   }
   // A message that comes again moves to the end.
   for (const shown of messages.children) {
     if (shown.textContent === text) shown.remove();
   }
-  const message = element("p", text);
   messages.append(message);
-  message.scrollIntoView({ block: "nearest" });
+  messages.scrollTop = messages.scrollHeight;
 }

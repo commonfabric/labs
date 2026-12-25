@@ -570,7 +570,7 @@ export async function gotoRow(page: Page, view: AppView, identity: Identity) {
   const state = await page.evaluate(() => ({
     path: location.pathname,
     text: document.querySelector("main")?.innerText.slice(0, 160),
-    error: document.querySelector("body > p")?.textContent,
+    error: document.querySelector("body > p, .row-messages p")?.textContent,
   }));
   if (
     await principal() !== did || state.path !== path || state.error ||

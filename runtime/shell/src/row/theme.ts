@@ -100,24 +100,8 @@ body {
 }
 .row-shell { min-height:100dvh; background:var(--shell-surface) }
 .row-shell > main { isolation:isolate }
-/* The shell's own messages. The page before them can fill the window, and no
-   layer of the view may cover them. */
-.row-shell ~ .row-messages {
-  position:sticky; bottom:0; z-index:5; display:flex; align-items:flex-start; gap:12px;
-  padding:10px clamp(12px, 3vw, 32px); font:14px/1.5 system-ui; overflow-wrap:anywhere;
-  color:var(--shell-danger); background:var(--shell-surface);
-  border-top:1px solid var(--shell-divider);
-  & > [role=alert] { flex:1; min-width:0; max-height:30dvh; overflow:auto }
-  & p { margin:0 }
-  & p + p { margin-top:6px }
-  & > button {
-    display:block; flex:none; padding:2px 10px; cursor:pointer; font:inherit;
-    color:var(--font-color); background:transparent;
-    border:1px solid var(--shell-divider); border-radius:8px;
-  }
-}
-/* Without a page, the messages are all that the window shows. */
-.row-messages > button { display:none }
+/* The shell's own messages, which no layer of the view may cover. */
+body > p { position:relative; z-index:1; background:var(--bg-primary) }
 .row-shell > main > cf-theme {
   color:var(--cf-theme-color-text);
   font-size:var(--cf-theme-font-size);

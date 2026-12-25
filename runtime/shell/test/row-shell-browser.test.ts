@@ -1016,6 +1016,7 @@ describe("directory instances", { ignore: unavailable }, () => {
             }),
           ).toBe(true);
         }
+        expect(await page.evaluate(() => scrollY)).toBe(0);
         await messages.getByRole("button", { name: "Dismiss" }).click();
         await message.waitFor({ state: "detached" });
       },
