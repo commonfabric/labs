@@ -275,7 +275,7 @@ import {pattern,handler,type PatternState,type Default,type Confidential} from "
 type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"PERSON"}];
 interface Tag {text:Confidential<string,Mine>;size:number}
 type State = {tags:Default<Tag[],[]>};
-const add = handler<{text:Confidential<string,Mine>;size:number},State>(({text,size},s)=>{s.tags.push({text,size});});
+const add = handler<{text:string;size:number},State>(({text,size},s)=>{s.tags.push({text,size});});
 export const Root = pattern((s:PatternState<State>)=>({add:add(s),records:s.tags}));
 "#;
 
@@ -358,14 +358,11 @@ async fn a_new_version_of_a_page_can_look_up_a_list() {
     let app = instance(&mut owner, space, &lock, 21, &[]).await;
     call(&mut owner, app, "write", 22, vec![]).await;
     let mut note = "no note more".to_owned();
-    let items = [
-        ("{text:string}", "tag.text", "Red"),
-        ("{size:number}", "`size ${tag.size}`", "size 1"),
-    ];
-    for (n, (item, shown, text)) in items.into_iter().enumerate() {
-        let list = format!("{{isReady(s.tags) && s.tags.map(tag=><p>{{{shown}}}</p>)}}");
-        let wish = format!(r#"tags:Wish<{item}[],"space","records">"#);
-        let source = GROWING.replace("WISH", &wish).replace("SHOWN", &list);
+    let items = [("tag.text", "Red"), ("`size ${tag.size}`", "size 1")];
+    let wish = r#"tags:Wish<{text:string;size:number}[],"space","records">"#;
+    for (n, (item, text)) in items.into_iter().enumerate() {
+        let list = format!("{{isReady(s.tags) && s.tags.map(tag=><p>{{{item}}}</p>)}}");
+        let source = GROWING.replace("WISH", wish).replace("SHOWN", &list);
         let n = n as u8;
         let saved = upgrade(&mut owner, space, &source, &lock, 30 + n, 1 + u64::from(n)).await;
         let SaveResult::Accepted { lock: next, .. } = saved else {

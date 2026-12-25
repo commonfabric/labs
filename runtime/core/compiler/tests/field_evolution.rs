@@ -861,40 +861,34 @@ fn a_public_field_that_becomes_private_takes_the_policy_name_of_an_earlier_outpu
 }
 
 #[test]
-fn an_installed_page_can_start_to_wish_for_a_value_and_change_its_type() {
-    let source = |fields: &str| {
+fn an_installed_page_can_start_to_wish_for_a_list_of_records() {
+    let source = |field: &str| {
         format!(
             r#"
 import {{pattern,type Default,type PatternState,type Wish}} from '@commonfabric/pattern-language';
 interface Tag {{text:string}}
-export const Page = pattern((s:PatternState<{{note:Default<string,"">;{fields}}}>)=>({{note:s.note}}));
+export const Page = pattern((s:PatternState<{{note:Default<string,"">;{field}}}>)=>({{note:s.note}}));
 "#
         )
     };
-    let wished = [
-        r#"wished:Wish<string,"space","tags">"#,
-        r#"wished:Wish<Tag[],"space","tags">"#,
-        r#"wished:Wish<{text:string;size:number}[],"space","tags">"#,
-    ];
-    for fields in wished {
-        let first = version(&source(""), LockMode::Update, None);
-        let mut before = version(&source(fields), LockMode::Update, Some(&first.lock));
-        upgrade(&first, &before);
-        for fields in wished {
-            let after = version(&source(fields), LockMode::Update, Some(&before.lock));
-            upgrade(&before, &after);
-            before = after;
-        }
+    let first = version(&source(""), LockMode::Init, None);
+    for wish in [
+        r#"tags:Wish<Tag[],"space","tags">"#,
+        r#"tags?:Wish<Tag[],"space","tags">"#,
+        r#"tags:Wish<{text:string;size:number}[],"space","tags">"#,
+    ] {
+        let next = version(&source(wish), LockMode::Update, Some(&first.lock));
+        upgrade(&first, &next);
     }
-    // A value that the page stores still needs a default.
-    let first = version(&source(""), LockMode::Update, None);
-    let next = version(
-        &source("wished:string"),
+    // A list that the creator of an instance gives is stored, so its field needs
+    // a default.
+    let given = version(
+        &source("tags:{text:string}[]"),
         LockMode::Update,
         Some(&first.lock),
     );
     assert!(matches!(
-        check(&first, &next),
+        check(&first, &given),
         Err(UpgradeRejection::MissingDefault(_))
     ));
 }

@@ -299,6 +299,17 @@ fn offered_list(f: &Field) -> std::result::Result<Field, String> {
     Ok(field)
 }
 
+/// Whether the input wishes for a list of records.
+fn wishes_records(f: &Field) -> bool {
+    let list = match &f.ty {
+        Ty::Optional(t) => t.as_ref(),
+        t => t,
+    };
+    wish(f).is_some()
+        && matches!(list, Ty::Array(element, _)
+            if !matches!(**element, Ty::Instance(_)) && element.fields().is_some())
+}
+
 fn attribute_present(f: &Field) -> bool {
     f.attributes.iter().any(|(name, _)| name == "Presence")
 }
@@ -1462,7 +1473,10 @@ impl Lower<'_, '_> {
                 // DATA-43 and VIEW-77 keep Members in the interface relation.
                 // A singleton that also holds ordinary fields has no stored
                 // scalar in the member collection's slot.
+                // A wish finds its list elsewhere, so a row that is older than the
+                // input needs no value for it.
                 let optional = matches!(f.ty, Ty::Optional(_))
+                    || row.collection.is_none() && wishes_records(f)
                     || (row.collection.is_none()
                         && matches!(&f.ty, Ty::Array(element, _) if matches!(&**element,Ty::Instance(_))));
                 let storage = if attribute_present(f) {
@@ -1691,6 +1705,11 @@ impl Lower<'_, '_> {
                         TypeDef::Reference {
                             kind: RefKind::Members { .. },
                         } => def.ty.ty,
+                        _ if wishes_records(&row.fields[name])
+                            && !matches!(row.fields[name].ty, Ty::Optional(_)) =>
+                        {
+                            def.ty.ty
+                        }
                         _ => self.read_type(&def.ty),
                     };
                     // The entry reads a stored handle through its owning

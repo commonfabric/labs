@@ -613,10 +613,7 @@ impl UpgradePlan {
                     self.rename(locks, target, LockScope::Fields(id), field.0)?;
                 }
                 self.labels(input, recompiled, target);
-                let stored = !wished(old, locks.current, id, field)
-                    || !wished(new, locks.candidate, id, field);
                 if !mapped
-                    && stored
                     && (base.ty.optional && !slot.ty.optional
                         || base.nested_path != slot.nested_path
                         || !old.accepts_export(base.ty.ty, new, slot.ty.ty))
@@ -628,7 +625,6 @@ impl UpgradePlan {
                     && slot.default.is_none()
                     && !slot.ty.optional
                     && !matches!(new.types[slot.ty.ty.0 as usize], TypeDef::Optional { .. })
-                    && !wished(new, locks.candidate, id, field)
                 {
                     return Err(MissingDefault(target));
                 }
@@ -1393,26 +1389,6 @@ pub fn query_fits(
         };
         accepts_field(old, x, next, y) && same_column_label(old, from, *id, next, to, *id)
     }) && same_query(old, from, next, to)
-}
-
-/// Whether the field is the place of an input that a wish supplies. No row has a
-/// value for it, so an update has none to convert or to add. The lock ties the
-/// input to the field.
-fn wished(
-    plan: &ExecutablePlan,
-    lock: &LockSnapshot<'_>,
-    relation: RelationId,
-    field: FieldId,
-) -> bool {
-    let input = || {
-        let row = lock.name(LockScope::Relation, relation.0).ok()?;
-        let (owner, _) = row.rsplit_once('/')?;
-        let name = lock.name(LockScope::Fields(relation), field.0).ok()?;
-        let path = format!("input:{owner}.{name}");
-        let id = lock.active.get(&(LockScope::Export, path.as_str()))?;
-        plan.inputs.get(&InputId(*id))
-    };
-    input().is_some_and(|input| input.wish.is_some())
 }
 
 fn policy(plan: &ExecutablePlan, id: Option<PolicyId>) -> Option<&PolicyDef> {
