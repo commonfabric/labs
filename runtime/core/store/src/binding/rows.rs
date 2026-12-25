@@ -96,8 +96,36 @@ impl Row {
         resolve: impl Fn(u32) -> Option<&'a commonfabric_core_kernel::FactoredLabel>,
     ) -> Option<commonfabric_core_kernel::FactoredLabel> {
         use commonfabric_core_ir::plan::{IndexDef, OrderColumn, RelationSource, SearchIndexId};
+        let keys = match index {
+            Index::Owner => vec![],
+            Index::Inverse(id) => vec![id],
+            Index::Declared(id) => match relation.indexes.get(&SearchIndexId(id))? {
+                IndexDef::Owner => vec![],
+                IndexDef::Inverse { reference } => vec![reference.0],
+                IndexDef::Ordered { keys } => keys
+                    .iter()
+                    .filter_map(|key| match (&key.column, &relation.source) {
+                        (OrderColumn::Field { field }, _) => Some(field.0),
+                        (OrderColumn::InputOrder, RelationSource::Occurrences { order, .. }) => {
+                            Some(order.0)
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                _ => return None,
+            },
+        };
+        self.key_label(keys, resolve)
+    }
+
+    /// Joins the labels of the columns `keys`, by which an index orders this row.
+    pub(crate) fn key_label<'a>(
+        &self,
+        keys: impl IntoIterator<Item = u32>,
+        resolve: impl Fn(u32) -> Option<&'a commonfabric_core_kernel::FactoredLabel>,
+    ) -> Option<commonfabric_core_kernel::FactoredLabel> {
         let mut label = resolve(self.labels.existence)?.clone();
-        let mut include = |id: u32| {
+        for id in keys {
             let field = self
                 .field_labels
                 .get(&id)
@@ -113,29 +141,6 @@ impl Row {
                     .map_or(self.labels.link, |r| r.link);
                 label = label.join(resolve(link)?);
             }
-            Some(())
-        };
-        match index {
-            Index::Owner => (),
-            Index::Inverse(id) => include(id)?,
-            Index::Declared(id) => match relation.indexes.get(&SearchIndexId(id))? {
-                IndexDef::Owner => (),
-                IndexDef::Inverse { reference } => include(reference.0)?,
-                IndexDef::Ordered { keys } => {
-                    for key in keys {
-                        match key.column {
-                            OrderColumn::Field { field } => include(field.0)?,
-                            OrderColumn::InputOrder => {
-                                if let RelationSource::Occurrences { order, .. } = relation.source {
-                                    include(order.0)?;
-                                }
-                            }
-                            OrderColumn::RowIdentity => (),
-                        }
-                    }
-                }
-                _ => return None,
-            },
         }
         Some(label)
     }
