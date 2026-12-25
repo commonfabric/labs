@@ -4263,7 +4263,7 @@ const RENAMED: &str = r#"
 import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
 type State={name:Default<string,"Before">};
 const rename=handler<void,State>((_,s)=>{s.name="After";});
-export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
+export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name,names:[s.name]}));
 "#;
 
 // The browser uses the values that a press left in the tab only in the frame
@@ -5576,6 +5576,21 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
                 ..
             }
         );
+        // A list of the closed space is missing alone too (VIEW-79).
+        let lists = direct && !matches!(check, Check::Fenced { optional: true, .. });
+        if lists {
+            code = code
+                .replace("{title:string}", "{title:string;names:string[]}")
+                .replace(
+                    "</section>",
+                    "<ul>{s.card.names.map(name=><li>{name}</li>)}</ul></section>",
+                );
+        }
+        let missing: &[_] = if lists {
+            &[UnavailableReason::Syncing]
+        } else {
+            &[]
+        };
         let card = if direct { &note } else { &between };
         let (page, lock) = install_bound(&mut client, 40, &code, card).await?;
         let Some(Entity::Row(instance)) = page.entity() else {
@@ -5640,6 +5655,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
             } else {
                 assert_eq!(reasons(&first.rows), [UnavailableReason::Syncing]);
             }
+            assert_eq!(list_reasons(&first.rows), missing);
             // A single read ends with the same page. It is not told to try again.
             let read = SubscribeMessage {
                 sub_id: 1,
@@ -5667,21 +5683,26 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>; own
             };
             assert!(has_text(&single.rows, false, "Own"));
             assert_eq!(reasons(&single.rows), reasons(&first.rows));
+            assert_eq!(list_reasons(&single.rows), missing);
             // Without a watcher the test would wait for a frame that never comes.
             drop(shared.turn(space(&page)?).await.unwrap());
             assert!(shared.watchers.lock().unwrap().contains_key(&leaf));
             shared.reopen_fenced(shared.turn(leaf).await.unwrap());
             let expected = if direct { "Before" } else { "Before here" };
+            // The list has one row, which shows the title again.
+            let expected = vec![expected; 1 + missing.len()];
             let title = async {
-                loop {
+                let mut shown = vec![];
+                while shown.len() < expected.len() {
                     let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
                         panic!("Expected the title")
                     };
-                    let mut deltas = update.deltas.iter();
-                    if deltas.any(|delta| has_text(&delta.delta, true, expected)) {
-                        break;
+                    for delta in &update.deltas {
+                        shown.extend(texts(&delta.delta, true));
                     }
+                    shown.retain(|text| text == expected[0]);
                 }
+                assert_eq!(shown, expected);
             };
             tokio::time::timeout(std::time::Duration::from_secs(30), title).await?;
             stop.cancel();
@@ -5928,6 +5949,35 @@ export const Book = pattern((s:PatternState<State>)=>({
             })
             .flat_map(|fields| fields.values().flatten())
             .any(|field| field.value.as_ref() == Some(&expected))
+    }
+
+    fn texts(rows: &[u8], delta: bool) -> Vec<String> {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        use commonfabric_core_store::schema::Value;
+        let changes = decode_projection(rows, delta).unwrap();
+        let updates = changes.values().flatten().filter_map(|edit| match edit {
+            Edit::Update { fields, .. } => Some(fields),
+            _ => None,
+        });
+        let fields = updates.flat_map(|fields| fields.values().flatten());
+        let texts = fields.filter_map(|field| match &field.value {
+            Some(Value::Text(bytes)) => String::from_utf8(bytes.clone()).ok(),
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    /// Why each list of the page that is not available is missing.
+    fn list_reasons(rows: &[u8]) -> Vec<UnavailableReason> {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        let changes = decode_projection(rows, false).unwrap();
+        let edits = changes.into_values().flatten();
+        edits
+            .filter_map(|edit| match edit {
+                Edit::Reason(reason) => reason,
+                _ => None,
+            })
+            .collect()
     }
 
     /// Why each value of the page that is not available is missing.
