@@ -15,6 +15,9 @@ use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_protocol::administration::LockEdit;
 use commonfabric_core_store::{binding::Store, labels::LabelStore, schema};
 
+#[path = "shown_measure.rs"]
+mod shown_measure;
+
 const LIST: &str = r#"
 import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{items:{title:string}[]}>)=>({
