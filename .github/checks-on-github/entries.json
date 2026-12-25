@@ -21,6 +21,13 @@
     "seconds": 2400
   },
   {
+    "pull": 11267,
+    "previous": [
+      "89ba795313"
+    ],
+    "seconds": 2400
+  },
+  {
     "pull": 11192,
     "previous": [
       "89ba795313"
