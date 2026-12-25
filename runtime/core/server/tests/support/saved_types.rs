@@ -82,13 +82,29 @@ impl Editor {
         self.revision += 1;
     }
 
+    /// Makes a branch that starts at the last batch.
+    async fn branch(&mut self) -> u64 {
+        let data = self.dir.path().join("directory/data");
+        let file = sharded_path(&data, self.target.0).join("space.sqlite");
+        let read = commonfabric_core_store::binding::ParkedRead::open(file).unwrap();
+        let at = one(read.head().batch.to_le_bytes());
+        let n = self.next();
+        let fork = event(self.target, n, SpaceVerbId::Branch, at, None);
+        let frame = invoke(&mut self.owner, fork).await;
+        let Value::Bytes(branch) = result(&frame) else {
+            panic!("{frame:?}")
+        };
+        u64::from_le_bytes(branch.as_slice().try_into().unwrap())
+    }
+
     /// Checks that a save is refused with the type of `field` as the reason, as
-    /// `cf save --check` says before.
+    /// `cf save --check` says before, and also on a branch.
     async fn refuses(&mut self, source: &str, relation: &str, field: &str) {
         let relation = self.lock.relations.active[relation];
         let field = self.lock.fields[&relation].active[field];
         let target = format!("Field(RelationId({relation}), FieldId({field}))");
-        for (check, branch) in [(true, None), (false, None)] {
+        let branch = self.branch().await;
+        for (check, branch) in [(true, None), (false, None), (false, Some(branch))] {
             let saved = self.submit(source, check, branch).await;
             let SaveResult::Rejected { diagnostics } = &saved else {
                 panic!("{saved:?}")
