@@ -137,13 +137,6 @@ while (Deno.stdin.readSync(op) !== null) {
     case "G":
       dispatch(payload);
       break;
-    case "V": {
-      // What a person types into a control that has no handler.
-      const { index, value } = JSON.parse(new TextDecoder().decode(payload));
-      elements(root)[index].value = value;
-      write(new Uint8Array());
-      break;
-    }
     case "S":
       paint(browserCoreCodec.decodeSubmit(payload));
       break;
