@@ -6,8 +6,8 @@ use super::{
     instance_bindings::{instance, pattern, text},
     refused_plans::{App, Desk, PAGE},
     undone_rows::{
-        OTHER, answered, counted, gets, granted, press_on_branch, save_after, save_on, shows,
-        verb_of,
+        OTHER, answered, counted, gets, granted, press_on_branch, refused, save_after, save_on,
+        shows, verb_of,
     },
     *,
 };
@@ -308,9 +308,24 @@ async fn a_branch_shows_a_reserved_text_only_to_its_reader() {
                 } else if let ServerMessage::First(first) = desk.on_branch(&app, branch).await {
                     assert!(!holds(&first.rows, "for one person"));
                 }
-                if count == 1 {
-                    press_on_branch(&mut desk, at, "add", branch).await;
+                if count == 2 {
+                    break;
                 }
+                if !reads && source.contains(evidence) {
+                    // The new row leaves out a field that only the owner of the
+                    // instance may write.
+                    for line in [None, Some(branch)] {
+                        let n = desk.next();
+                        let event = unit_event(&mut desk.owner, at, "add", n).await;
+                        let reply = match line {
+                            Some(branch) => answered(&mut desk, &event, branch).await,
+                            None => invoke(&mut desk.owner, event).await,
+                        };
+                        assert_eq!(refused(&reply), ReasonClass::Policy, "{line:?}");
+                    }
+                    break;
+                }
+                press_on_branch(&mut desk, at, "add", branch).await;
             }
         }
     }
