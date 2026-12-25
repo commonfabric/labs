@@ -296,7 +296,7 @@ pub(crate) fn projected_member(
 
 /// Records a member that its provider failed to compute. The reader learns
 /// only that the member is unavailable.
-fn report_export(decl: &Declaration, view: ViewId, limit: bool) {
+pub(super) fn report_export(decl: &Declaration, view: ViewId, limit: bool) {
     let variant = if limit {
         commonfabric_core_exec::Refusal::Limit
     } else {

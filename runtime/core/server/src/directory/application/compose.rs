@@ -146,7 +146,7 @@ impl Drop for ViewRead<'_> {
 
 // A nested read can use the remaining reservations. It also learns which
 // spaces its callers hold, because it can never acquire their turns.
-struct SourceLoan<'a> {
+pub(super) struct SourceLoan<'a> {
     consumer: &'a Worker,
     provider: &'a Worker,
     held: Vec<Space>,
@@ -157,7 +157,7 @@ struct SourceLoan<'a> {
 }
 
 impl<'a> SourceLoan<'a> {
-    fn new(consumer: &'a Worker, space: Space, provider: &'a Worker) -> Self {
+    pub(super) fn new(consumer: &'a Worker, space: Space, provider: &'a Worker) -> Self {
         consumer.sources.swap(&provider.sources);
         let touched = std::mem::take(&mut consumer.remote.borrow_mut().touched);
         consumer.remote.swap(&provider.remote);
@@ -175,14 +175,14 @@ impl<'a> SourceLoan<'a> {
     }
 
     /// Takes what the provider has asked for.
-    fn attempt(&self) -> Attempt {
+    pub(super) fn attempt(&self) -> Attempt {
         let mut attempt = Attempt::default();
         attempt.swap(self.provider);
         attempt
     }
 
     /// Returns the remote spaces the provider has referred to.
-    fn touched(&self) -> std::collections::BTreeSet<Space> {
+    pub(super) fn touched(&self) -> std::collections::BTreeSet<Space> {
         self.provider.remote.borrow().touched.clone()
     }
 }
@@ -213,7 +213,7 @@ impl Worker {
     /// XSPACE-59. An edge back into a space on the current path, or one
     /// past the hop limit, is unavailable at once. Its turn is held by a
     /// caller of this read, so waiting for it would never end.
-    fn follows(&self, space: Space) -> bool {
+    pub(super) fn follows(&self, space: Space) -> bool {
         let held = self.held.borrow();
         let follows =
             held.len() < super::super::wave::MAX_DERIVATION_HOPS && !held.contains(&space);
@@ -226,7 +226,7 @@ impl Worker {
     }
 
     /// Counts the edge to a provider that itself read `height` edges deep.
-    fn rise(&self, height: usize) {
+    pub(super) fn rise(&self, height: usize) {
         self.height.set(self.height.get().max(height + 1));
     }
 
@@ -234,7 +234,11 @@ impl Worker {
     /// into `space`, this worker's own, is cut on every path that reads the
     /// provider from here. Returns whether another cut depends on the path,
     /// so that the result cannot answer a different one.
-    fn absorb_cuts(&self, space: Space, mut cuts: std::collections::BTreeSet<Space>) -> bool {
+    pub(super) fn absorb_cuts(
+        &self,
+        space: Space,
+        mut cuts: std::collections::BTreeSet<Space>,
+    ) -> bool {
         cuts.remove(&space);
         let depends = !cuts.is_empty();
         self.cuts.borrow_mut().append(&mut cuts);
@@ -243,7 +247,11 @@ impl Worker {
 
     // A diamond can reach the same space through two different providers.
     // Keep the first cut and retry through the edge the consumer watches.
-    fn record_observation(&self, provider: Space, observation: Observation) -> Option<()> {
+    pub(super) fn record_observation(
+        &self,
+        provider: Space,
+        observation: Observation,
+    ) -> Option<()> {
         use std::collections::btree_map::Entry;
         match self.observed.borrow_mut().entry(observation.basis.space_id) {
             Entry::Vacant(entry) => {
@@ -544,7 +552,7 @@ impl commonfabric_core_exec::eval::member::SourcePlan for QueryPlan {
 }
 
 impl Program {
-    pub(super) fn query_plan(
+    pub(crate) fn query_plan(
         &self,
         identity: Option<&Arc<SpaceIdentity>>,
     ) -> std::rc::Rc<dyn commonfabric_core_exec::eval::member::SourcePlan> {
@@ -811,7 +819,7 @@ impl Live {
 
     /// Marks a provider as busy if a space it asked for could not be read, and
     /// returns whether it did.
-    fn blocked_by(&self, provider: Space, read: &Attempt) -> bool {
+    pub(super) fn blocked_by(&self, provider: Space, read: &Attempt) -> bool {
         let mut attempt = Attempt::default();
         attempt.swap(&self.application);
         let blocked = attempt.add(self.core.space_id(), provider, read);
@@ -1719,6 +1727,8 @@ pub(crate) struct Trail {
     levels: Vec<[u8; 32]>,
     /// Whether it came here from another space.
     crossed: bool,
+    /// Whether it is at the page itself, which nothing refers to.
+    page: bool,
     indirect: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
@@ -1729,6 +1739,7 @@ impl Trail {
         Self {
             levels: vec![],
             crossed: false,
+            page: false,
             indirect: Default::default(),
         }
     }
@@ -1737,7 +1748,28 @@ impl Trail {
         Self {
             levels: vec![root],
             crossed: false,
+            page: false,
             indirect: Default::default(),
+        }
+    }
+
+    /// Starts at the page of `root`.
+    pub fn page(root: [u8; 32]) -> Self {
+        Self {
+            page: true,
+            ..Self::new(root)
+        }
+    }
+
+    /// Where a lookup starts. The lookups of a page start outside every
+    /// instance, because the output that they read can come from the page.
+    pub(super) fn lookup(&self) -> Self {
+        if !self.page {
+            return self.clone();
+        }
+        Self {
+            indirect: self.indirect.clone(),
+            ..Self::outside()
         }
     }
 
@@ -1746,6 +1778,7 @@ impl Trail {
         Self {
             levels: vec![instance],
             crossed: false,
+            page: false,
             indirect: self.indirect.clone(),
         }
     }
@@ -1766,7 +1799,7 @@ impl Trail {
 
     /// Goes to an instance of another space, where the levels start again.
     /// [`Worker::follows`] ends a cycle of spaces.
-    fn leave(&self, instance: [u8; 32]) -> Option<Self> {
+    pub(super) fn leave(&self, instance: [u8; 32]) -> Option<Self> {
         self.count()?;
         Some(Self {
             crossed: true,
@@ -1800,6 +1833,7 @@ impl Trail {
             return None;
         }
         let mut next = self.clone();
+        next.page = false;
         next.levels.push(instance);
         Some(next)
     }
@@ -2028,7 +2062,8 @@ impl Live {
         Some(current)
     }
 
-    /// Reads the values that `current` takes from the instances it refers to.
+    /// Reads the values that `current` takes from the instances it refers to, and
+    /// those that a root passes on to its lookups from other instances.
     /// An instance that has no projection is unavailable to it (VIEW-80). So is
     /// the reference that closes a cycle (XSPACE-59).
     fn compose_handles(
@@ -2039,6 +2074,7 @@ impl Live {
         current: &mut Projection,
         trail: &Trail,
     ) -> Option<()> {
+        self.supply(peer, installed, current, trail)?;
         if installed.branch.is_some()
             || installed.plan.interface.requires.is_empty()
             || installed.ui.as_ref().is_some_and(Ui::configured)
