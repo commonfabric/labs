@@ -49,6 +49,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 43 | A finished view is checked once |  |  | | ☐ | | | ☐ | ☐ | not started; CFC code |
 | 44 | A first opening does not open spaces one after another |  |  | | ☐ | | | ☐ | ☐ | not started |
 | 45 | The shell asks once for what it needs after the content |  |  | | ☐ | | | ☐ | ☐ | not started |
+| 46 | A handler bound directly to `oncf-selection-change` gets the selection, or is refused |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
 
 Items 34 to 45 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
 [latency.md](latency.md).
@@ -726,7 +727,11 @@ for that line the whole page is "Pattern subscription refused" for the person wh
 the same page shows the line. The pattern compiles without a message, because the privacy comes from the notebook's space
 and the source does not declare it. Seen at `0c0cebf9be` in Chrome.
 
+There is a second case, found by the builder: when the page is the root of its space, plain text is enough.
+`<p>{s.mine.line}</p>` refuses the whole page for the person who may read the line. The same page that is not the root works.
+
 **Build.**
+- A person who may read the line sees the page and the text, at the root of a space and elsewhere.
 - The page stays. Only the property that may not hold the value is left empty, as already happens in a nested pattern.
 - The server's log names the component and the property.
 - The same for every other component property that takes public data only.
@@ -738,6 +743,8 @@ and the source does not declare it. Seen at `0c0cebf9be` in Chrome.
 - [ ] A person without a notebook sees the page as before.
 - [ ] The compiler still refuses text that the pattern declares `Confidential`.
 - [ ] The log names `cf-copy-button text`.
+- [ ] A page with the line as plain text opens at the root of its space for the person who may read the line. Somebody else's
+      page does not contain the line.
 
 ### 32. A page that got too large says so, and can be repaired
 
@@ -862,3 +869,16 @@ SHOW-52 is new: the text field of a `cf-message-input` with an `aria-label` has 
 same attribute has one (`e9e0837d5d`, [`retests/typed-link`](cases/retests/typed-link)). Five showcases use the message field.
 
 SHOW-28, 29, 33 and 52 are small and have no item yet. SHOW-35 has an owner, see above. Whoever takes one adds a line to the status table.
+
+### 46. A handler bound directly to `oncf-selection-change` gets the selection, or is refused
+
+**Fault.** An arrow takes single fields of the selection, such as `e.detail.to` (item 6). A handler that is bound without an
+arrow gets nothing, because the browser does not send `detail` as a whole. Found by reading the code on `main`; not yet tried
+in a browser.
+
+**Build.** One of these, whichever is smaller:
+- The handler gets the fields that an arrow can take.
+- The compiler refuses the binding and names the arrow form.
+
+**Confirm.**
+- [ ] A handler bound directly stores the selection, or the source is refused with a message that shows the arrow form.
