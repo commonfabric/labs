@@ -62,7 +62,8 @@ pub(super) async fn scoped(
 ) -> Client {
     let start = commonfabric_core_client::now() - 1000;
     let (chain, scope) = if issuer == signer {
-        (vec![], None)
+        // A person's own session states limits only if the test names some.
+        (vec![], grant.reads.is_some().then_some(grant))
     } else {
         let link = Delegation::issue(
             &key(issuer),
@@ -85,6 +86,7 @@ pub(super) async fn scoped(
         };
         (vec![link], Some(scope))
     };
+    let limited = scope.is_some();
     Client::connect(
         &format!("ws://{addr}"),
         Arc::new(Credentials {
@@ -93,7 +95,7 @@ pub(super) async fn scoped(
             scope,
             deployment: Some(key(99).did().clone()),
         }),
-        Journal(dir.join(format!("journal-{issuer}-{signer}-{readers:?}"))),
+        Journal(dir.join(format!("journal-{issuer}-{signer}-{readers:?}-{limited}"))),
         None,
     )
     .await

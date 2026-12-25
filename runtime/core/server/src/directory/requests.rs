@@ -21,6 +21,7 @@ use commonfabric_core_store::{
     schema::{Value, outcome::Disposition},
 };
 use serde_json::json;
+use std::collections::BTreeMap;
 
 use super::{Peer, create::Live, views};
 use crate::{
@@ -84,8 +85,9 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     };
     let request = &entry.request;
     let time = now() as i64;
-    // Once the time for an answer has passed, the state refuses the step.
-    if command.works() && time < request.expires_at_ms {
+    // Once the time for an answer has passed or the pattern no longer wants
+    // one, the state refuses the step.
+    if command.works() && !request.canceled && time < request.expires_at_ms {
         let effects = live.application.effects.clone();
         let check = OutboxCheck {
             sinks: effects.specs(),
@@ -101,9 +103,9 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     let floor = peer.verified.write_bound();
     let label = if matches!(command, Command::Remove) {
         // Everybody who may read the request sees that it is gone, and knows
-        // then that the pattern had its answer. An agent tells them this only
-        // if it may read the state itself.
-        let knows = !peer.session.acts_for || reader.course(&entry).is_some();
+        // then that the pattern had its answer. So the step needs a session
+        // that may read the state.
+        let knows = reader.course(&entry).is_some();
         let hides = floor.is_some_and(|floor| !can_write(&floor, &asked));
         (knows && !hides).then_some(asked)
     } else {
@@ -157,6 +159,9 @@ pub(super) fn observed(
     let Some(id) = told(outcome) else {
         return Ok(Some(Label::default()));
     };
+    if !peer.access(live).is_some_and(|role| role.can_read()) {
+        return Ok(None);
+    }
     let Some(entry) = live.core.person_request(peer.session.principal, id)? else {
         return Ok(None);
     };
@@ -261,9 +266,16 @@ pub(super) fn shown(live: &Live, peer: &Peer) -> HostResult<Vec<Shown>> {
         let asked = entry.request.enqueued_at_ms;
         (ended, if ended { -asked } else { asked })
     });
+    // An instance can have a label of its own, which hides that it exists.
+    let mut instances = BTreeMap::new();
     let rows = requests.iter().filter_map(|entry| {
         let existence = reader.stored(entry.request.request_label)?;
-        let fields = fields(live, entry, now_ms, &existence, &reader)?.into_iter();
+        let id = entry.request.binding.instance;
+        let instance = instances.entry(id).or_insert_with(|| {
+            let found = live.readable_instance(peer, Id::from_bytes(id), None);
+            found.map(|(_, label)| label)
+        });
+        let fields = fields(entry, now_ms, &existence, instance.as_ref(), &reader)?.into_iter();
         let fields = fields.map(|(value, label)| (value, peer.verified.redact(label)));
         Some(Shown {
             id: entry.request.request_id,
@@ -282,14 +294,16 @@ fn plain(shape: &FactoredLabel) -> Option<Label> {
     })
 }
 
-/// The columns in the order of [`VIEW`]. `asked` is the label of the request.
+/// The columns in the order of [`VIEW`]. `asked` is the label of the request,
+/// and `instance` the one of the instance that asked, if the session may know
+/// that it exists.
 ///
 /// [`VIEW`]: commonfabric_core_exec::space_instance::requests::VIEW
 fn fields(
-    live: &Live,
     entry: &PersonRequest,
     now_ms: i64,
     asked: &Label,
+    instance: Option<&Label>,
     reader: &Reader<'_>,
 ) -> Option<Vec<(Option<Value>, Label)>> {
     let (request, lease) = (&entry.request, &entry.lease);
@@ -307,10 +321,7 @@ fn fields(
         confidentiality: request.binding.response_label.confidentiality.clone(),
         ..Default::default()
     };
-    // The instance can have a label of its own, which hides that it exists.
-    let id = Id::from_bytes(request.binding.instance);
-    let instance = live.readable_instance(reader.peer, id, None);
-    let instance = instance.map(|(_, existence)| Label {
+    let instance = instance.map(|existence| Label {
         confidentiality: join_confidentiality(&asked.confidentiality, &existence.confidentiality),
         integrity: asked.integrity.clone(),
     });
@@ -333,7 +344,7 @@ fn fields(
         asked(bytes(&request.request_id)),
         course(text(entry.state(now_ms))),
         match instance {
-            Some(label) => (bytes(id.as_bytes()), label),
+            Some(label) => (bytes(&request.binding.instance), label),
             None => asked(None),
         },
         asked(int(request.enqueued_at_ms)),

@@ -253,7 +253,7 @@ impl SpaceInstance {
     ) -> binding::Result<Outcome> {
         const REFUSED: &str = "Refused step of a request";
         let actor = event.session.principal;
-        if !self.reads(actor) {
+        if !event.permitted || !self.reads(actor) {
             return Ok(not_found(event.key));
         }
         let Some(instance) = self

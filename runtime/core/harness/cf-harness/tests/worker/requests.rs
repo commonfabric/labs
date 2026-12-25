@@ -245,10 +245,12 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
     assert_eq!(removed, "committed");
     let removed = asked.repeat(&mut second, "remove-request", json!({}));
     assert_eq!(removed.await, "committed");
+    let owner = asked.worker(1, 1, &[]).await;
     assert_eq!(asked.seen(&first).await, None);
+    assert_eq!(asked.seen(&owner).await, None);
     let claimed = asked.send(&mut second, "claim-request", json!({})).await;
     assert_eq!(claimed, "not-found");
-    drop((first, second));
+    drop((owner, first, second));
     stop(asked.serving).await;
 }
 
@@ -316,6 +318,19 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     hides_the_run(asked.seen(&public).await.unwrap());
     let removed = asked.send(&mut public, "remove-request", json!({})).await;
     assert_eq!(removed, "policy");
+
+    // The same holds for a session of Ada herself that reads only public
+    // values.
+    let only_public = Scope {
+        reads: Some(vec![]),
+        ..Scope::ALL
+    };
+    let (dir, addr) = (asked.dir.path(), asked.serving.addr);
+    let mut herself = scoped(dir, addr, 1, 1, &[], only_public).await;
+    hides_the_run(asked.seen(&herself).await.unwrap());
+    let removed = asked.send(&mut herself, "remove-request", json!({})).await;
+    assert_eq!(removed, "policy");
+    drop(herself);
     drop((owner, run, public, reader));
 
     // This also holds after another harness has taken the request over, which

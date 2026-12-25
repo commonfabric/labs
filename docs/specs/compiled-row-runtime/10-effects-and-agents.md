@@ -638,10 +638,10 @@ and the server treats its events as it treats any session's.
   `leaseUntilMs` and `expiresAtMs` with its clock.
 
   `remove-request` deletes the text of the request, the milestone, the result
-  and the answer. The outbox keeps the request's key, so the same request is
-  never sent again. The lease keeps its label (EFFECT-85), and is never opened
-  again. The files that the space keeps for a restore and its history hold the
-  deleted texts until their own retention ends.
+  and the answer. The outbox keeps the request's key and the digest of its text,
+  so the same request is never sent again. The lease keeps its label
+  (EFFECT-85), and is never opened again. The files that the space keeps for a
+  restore and its history hold the deleted texts until their own retention ends.
 
   The history of the space records each step of a lease, but not that a lease
   was opened. A store that replays the history has every lease that had a step
@@ -665,9 +665,10 @@ and the server treats its events as it treats any session's.
   claims, the times, the milestone and the result, because the course of a run
   can depend on what the run read. It is at first the label that the pattern
   declared for the answer. If the request declares no ceiling, each milestone
-  and the result add the read limits of the session that wrote them. Nothing
-  takes them away again, also not a claim by another harness, which is admitted
-  only because the run before it did not settle.
+  and the result add the read limits that the session which wrote them stated
+  when it opened (IDENT-26). Nothing takes them away again, also not a claim by
+  another harness, which is admitted only because the run before it did not
+  settle.
 
   A value that the session may not read is absent, and the rest of the row
   stays. A session that may not read the request sees no row. If the first
@@ -686,9 +687,9 @@ and the server treats its events as it treats any session's.
   A session whose read limits exceed that label writes nothing. A run without a
   declared ceiling can still report and settle, and its limits are added to the
   label of the lease (IDENT-26). Everybody who may read a request sees that it
-  was removed, and knows then that the pattern had its answer. So a session
-  that acts for the person can remove a request only if it may read the state,
-  and if its read limits do not exceed the label of the request.
+  was removed, and knows then that the pattern had its answer. So a session can
+  remove a request only if it may read the state, and one that acts for the
+  person only if its read limits do not exceed the label of the request.
 
   A verb that is not admitted gets one of these replies (CALL-14):
 
@@ -696,6 +697,7 @@ and the server treats its events as it treats any session's.
   | --- | --- |
   | `not-found` | The request does not exist, was removed, is somebody else's, or is one that the session may not read, or the delegation does not admit the verb |
   | `policy` | The session's read limits exceed the label of what it would write, the session would tell a state that it may not read, or the request no longer meets the rules of its sink |
+  | `invalid` | The arguments do not have the declared form, or a lease is longer than 300,000 milliseconds |
   | `budget` | The result is larger than the sink's responses may be |
   | `guard` | The state of the request does not admit the step, or the time for an answer has passed |
 
@@ -1019,11 +1021,12 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   state and claims nothing. A harness that may read only public values claims
   the request. Its run, which may read Ada's values, reports. The harness then
   sees the prompt, and neither the state nor a milestone, also not one that it
-  reports itself. It cannot remove the request. A second harness that may read
-  only public values takes the request over after the lease has ended, and sees
-  no more. The outcomes of the verbs of both are undisclosed, those that commit
-  and those that are refused, also to another session that sends the same
-  event. Ada reads the milestones and the result.
+  reports itself. It cannot remove the request. A session of Ada herself that
+  reads only public values also sees no state and cannot remove it. A second
+  harness that may read only public values takes the request over after the
+  lease has ended, and sees no more. The outcomes of the verbs of both are
+  undisclosed, those that commit and those that are refused, also to another
+  session that sends the same event. Ada reads the milestones and the result.
 - **T-EFFECT-27. A canceled request takes no result.** An agent that acts for
   Ada cancels a request that a harness holds. The harness can neither settle
   nor claim it, and the view shows it as canceled. It also does so if the

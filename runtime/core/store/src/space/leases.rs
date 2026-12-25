@@ -86,8 +86,9 @@ pub struct Lease {
     pub label: Option<LabelClassId>,
 }
 
-/// One step of a harness or of the person who asked. The label of a text joins
-/// the one that the lease already has.
+/// One step of a harness or of the person who asked. A step with a text brings
+/// the new label of the lease, which the host has joined from the one before and
+/// the label of the text.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Step {
     Claim {
