@@ -670,14 +670,15 @@ async fn linked_patterns_can_be_saved_again() {
     room.open("one").await;
     assert_eq!(room.export("titles", &["The Reds"]).await, [1]);
     room.offer(installer, "two", true).await;
+    // The page has the text of the banner once, for all entries.
     let texts = ["one.", "two.", "Team ", "Reds", "Blues"];
-    assert_eq!(room.page(&texts).await, [1, 1, 2, 1, 1]);
+    assert_eq!(room.page(&texts).await, [1; 5]);
     // The chat can ask for all that the other source gives. That source then has
     // to give it until the chat asks for less again.
     let asks = changed(&chat, &more[..1]);
     assert!(room.save(&asks, &mut chat_lock).await);
     assert!(!room.save(&first, &mut offers_lock).await);
-    assert_eq!(room.page(&texts).await, [1, 1, 2, 1, 1]);
+    assert_eq!(room.page(&texts).await, [1; 5]);
     assert!(room.save(&chat, &mut chat_lock).await);
     assert!(room.save(&first, &mut offers_lock).await);
     assert_eq!(room.page(&texts).await, [1, 1, 0, 1, 1]);
@@ -712,8 +713,18 @@ async fn a_save_with_another_contract_for_an_offer_is_refused() {
     room.remove(installer).await;
     assert!(room.save(&needs, &mut lock).await);
     assert_eq!(room.page(&["one", "Reds"]).await, [1, 1]);
-    // Its source can leave out the input that the chat was bound to.
+}
+
+/// The source can also leave out the input that the chat was bound to, and its
+/// patterns.
+#[tokio::test]
+async fn an_offer_stays_when_its_source_has_no_patterns() {
+    let mut room = Room::new().await;
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    room.remove(installer).await;
     let without = format!("{TYPES}{NO_CHAT}");
+    let mut lock = (room.installer.clone(), 1);
     assert!(room.save(&without, &mut lock).await);
     assert_eq!(room.page(&["one", "Reds"]).await, [1, 0]);
 }
