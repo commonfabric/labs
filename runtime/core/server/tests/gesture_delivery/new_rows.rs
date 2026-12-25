@@ -192,11 +192,13 @@ async fn a_choice_becomes_no_other_row_when_the_stored_answer_comes() {
 const CHOICES: &str = r#"
 import { type Default, handler, pattern, type PatternState, type PerSession, type PerSpace, UI, type Verb } from "@commonfabric/pattern-language";
 interface Line { text: string; at?: number }
+interface Mark { line: Line }
 interface State {
   open: Default<boolean, true>;
   lines: PerSpace<Default<Line[], []>>;
   chosen?: PerSession<Line>;
   picked: PerSession<Default<Line | null, null>>;
+  marks: PerSession<Default<Mark[], []>>;
   draft: PerSession<Default<string, "typed">>;
   mode?: PerSession<string>;
 }
@@ -208,6 +210,8 @@ const strike = handler<void, State>((_, s) => {
   const { chosen, picked } = s;
   if (chosen !== undefined) chosen.text = chosen.text + " chosen";
   if (picked !== null) picked.text = picked.text + " picked";
+  const mark = s.marks.at(0);
+  if (mark !== undefined) mark.line.text = mark.line.text + " marked";
 });
 const Bar = pattern((s: PatternState<{ press: Verb<{}> }>) => ({
   [UI]: <nav><button onClick={() => s.press({})}>Child</button></nav>,
@@ -226,10 +230,10 @@ fn choices(add: &str) -> CompiledPlan {
     compile(&CHOICES.replace("ADD", add))
 }
 
-/// Chooses the last row in an optional field and in one that can be null.
+/// Chooses the last row in each way in which a tab can hold one.
 const HOLD: &str = r#"
   const line = s.lines.at(-1);
-  if (line !== undefined) { s.chosen = line; s.picked = line; }
+  if (line !== undefined) { s.chosen = line; s.picked = line; s.marks.push({ line }); }
   s.mode = "edit"; s.draft = "";"#;
 
 /// Loses the answer to a press on `button` that creates rows, lets another
@@ -280,7 +284,7 @@ async fn a_tab_forgets_a_new_row_that_it_cannot_find_again() {
             ("Child", close, true),
         ] {
             let after = held_after(choices(&add), button, earlier, other).await;
-            let marks = if held { " chosen picked" } else { "" };
+            let marks = if held { " chosen picked marked" } else { "" };
             if after != format!("edit \"\": {before}other, mine{marks}") {
                 wrong.push(format!("{earlier} {button} {other:?}: {after}"));
             }
@@ -294,7 +298,7 @@ async fn a_tab_forgets_a_new_row_that_it_cannot_find_again() {
 async fn a_tab_keeps_a_new_row_that_somebody_changed_before_the_answer() {
     let add = format!(r#"s.lines.push({{ text: "mine" }}); {HOLD}"#);
     let after = held_after(choices(&add), "Add", false, Some(("Rename", "mine!"))).await;
-    assert_eq!(after, r#"edit "": mine! chosen picked"#);
+    assert_eq!(after, r#"edit "": mine! chosen picked marked"#);
 }
 
 /// Every run of the page has the time of the press.
@@ -303,7 +307,7 @@ async fn a_tab_keeps_a_new_row_that_holds_the_time() {
     let add = format!(r#"s.lines.push({{ text: "mine", at: time }}); {HOLD}"#);
     for other in [None, Some(("Close", "closed"))] {
         let after = held_after(choices(&add), "Add", false, other).await;
-        assert_eq!(after, r#"edit "": mine chosen picked"#, "{other:?}");
+        assert_eq!(after, r#"edit "": mine chosen picked marked"#, "{other:?}");
     }
 }
 
@@ -333,6 +337,38 @@ async fn a_tab_holds_no_new_row_after_two_different_runs() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A field that needs a row keeps the one from before the press.
+#[tokio::test]
+async fn a_field_that_needs_a_row_keeps_the_one_from_before() {
+    let add = r#"const mark = s.marks.at(0);
+  if (mark === undefined) {
+    s.lines.push({ text: "first" });
+    const line = s.lines.at(-1);
+    if (line !== undefined) s.marks.push({ line });
+  } else {
+    for (const text of ["other", "mine"]) if (s.open || text !== "other") s.lines.push({ text });
+    const line = s.lines.at(-1);
+    if (line !== undefined) mark.line = line;
+  }"#;
+    for (close, lines) in [
+        (false, ["first", "other", "mine marked"]),
+        (true, ["first marked", "other", "mine"]),
+    ] {
+        let mut app = Harness::install(choices(add), &[1, 2]).await;
+        app.fire(1, click("Add")).await;
+        let added = app.submit(1, click("Add"));
+        app.lose_reply(&added).await;
+        if close {
+            app.fire(0, click("Close")).await;
+            app.shows(1, "closed").await;
+        }
+        app.settle(added).await;
+        app.fire(1, click("Strike")).await;
+        assert_eq!(texts(app.view(0), "p"), lines);
+        app.shutdown().await;
+    }
+}
+
 /// An ordinary press, from the page itself and from a pattern within it.
 #[tokio::test]
 async fn a_tab_keeps_the_new_row_that_an_ordinary_press_chose() {
@@ -342,7 +378,7 @@ async fn a_tab_keeps_the_new_row_that_an_ordinary_press_chose() {
         app.fire(1, click(button)).await;
         app.fire(1, click("Strike")).await;
         let lines = texts(app.view(0), "p");
-        assert_eq!(lines, ["mine chosen picked"], "{button}");
+        assert_eq!(lines, ["mine chosen picked marked"], "{button}");
         app.shutdown().await;
     }
 }
