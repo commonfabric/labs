@@ -1000,6 +1000,25 @@ mod tests {
         assert_eq!(met(&[], &["b"]), (vec![], vec![unit("b")]));
     }
 
+    /// Two labels that differ only in their deadline have one class. Each counts for a
+    /// reader who comes before its own deadline.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_trace_keeps_each_deadline_of_a_class() {
+        let mut labels = LabelDictionary::new();
+        let early = labels.intern(expires_at(20)).unwrap();
+        let late = labels.intern(expires_at(30)).unwrap();
+        let (_, trace) = labels.traced(|labels| {
+            labels.join_ids(&late, &late).unwrap();
+            labels.join_ids(&late, &early).unwrap();
+        });
+        let public = labels.public();
+        for (now, expected) in [(20, early), (21, late), (31, public)] {
+            let reader = Clearance::new(&make_principal(now, &[]), &[], MemoPosition::default());
+            assert_eq!(labels.met(&trace, &reader).unwrap(), expected, "at {now}");
+        }
+    }
+
     #[test]
     fn label_assignment_order_changes_no_decision() {
         let reader = Atom::User("did:key:alice".into());
