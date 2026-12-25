@@ -1163,7 +1163,13 @@ impl Execution<'_> {
             {
                 let lock = PlanLock::parse(std::str::from_utf8(lock).ok()?).ok()?;
                 let id = Id::from_bytes(instance);
-                let inputs = install::branch_columns(core.store(), plan, &lock, id, &bindings);
+                let inputs = crate::exec_core::install::branch_columns(
+                    core.store(),
+                    plan,
+                    &lock,
+                    id,
+                    &bindings,
+                );
                 branch_ui = Some(Ui::with_inputs(inputs.ok()?));
             }
             let position = view.event_count as u64;
