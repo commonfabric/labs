@@ -6384,3 +6384,119 @@ export default pattern((s: PatternState<Root>) => ({
     assert_eq!(app.view(0).one("span").text, "closed");
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn projected_only_root_passes_local_child_session_input_to_server_child_handler() {
+    let source = r#"
+import {
+  handler,
+  pattern,
+  TITLE,
+  UI,
+  type Default,
+  type PatternState,
+  type PerSession,
+  type PerSpace,
+  type PerUser,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+interface Row {
+  text: string;
+}
+
+interface ChildInput {
+  add: Verb<{ text: string }>;
+  items: Row[];
+  open: PerSession<Default<boolean, false>>;
+}
+const toggle = handler<void, Pick<ChildInput, "open" | "items">>((_, s) => {
+  s.open = s.items.length > 0 && !s.open;
+});
+const invert = handler<void, Pick<ChildInput, "open">>((_, s) => {
+  s.open = !s.open;
+});
+const Controls = pattern((s: PatternState<ChildInput>) => ({
+  [UI]: (
+    <div>
+      <span>{s.open ? "open" : "closed"}</span>
+      <button type="button" onClick={toggle(s)}>Toggle</button>
+      <button type="button" onClick={invert(s)}>Invert</button>
+      <button type="button" onClick={() => s.add({ text: "hello" })}>Add</button>
+    </div>
+  ),
+}));
+
+interface Root {
+  title: PerSpace<Default<string, "Board">>;
+  note: PerUser<Default<string, "private">>;
+  items: PerSpace<Default<Row[], []>>;
+}
+const seed = handler<{ text: string }, Pick<Root, "items">>(({ text }, s) => {
+  s.items.push({ text });
+});
+
+export default pattern((s: PatternState<Root>) => ({
+  [TITLE]: s.title,
+  note: s.note,
+  [UI]: (
+    <main>
+      <Controls add={seed(s)} items={s.items} />
+    </main>
+  ),
+}));
+"#;
+
+    // Sequence A: Add -> local Invert -> server Toggle -> consecutive server Toggles.
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+
+    let inverted = app.fire(0, click("Invert")).await;
+    assert!(inverted.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "open");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    // Server Toggle receives viewer 0's local `open = true` and closes the panel.
+    let closed = app.fire(0, click("Toggle")).await;
+    assert!(matches!(closed.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "closed");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    // Consecutive server Toggles alternate open -> closed while viewer 1 stays closed.
+    let reopened = app.fire(0, click("Toggle")).await;
+    assert!(matches!(reopened.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "open");
+    assert_eq!(app.view(1).one("span").text, "closed");
+    let reclosed = app.fire(0, click("Toggle")).await;
+    assert!(matches!(reclosed.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "closed");
+    assert_eq!(app.view(1).one("span").text, "closed");
+    app.shutdown().await;
+
+    // Sequence B: Add -> local Invert -> socket reconnect -> server Toggle.
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+
+    let inverted = app.fire(0, click("Invert")).await;
+    assert!(inverted.submission.event.is_none());
+    assert_eq!(app.view(0).one("span").text, "open");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    app.reconnect(0).await;
+    assert_eq!(app.view(0).one("span").text, "open");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    let closed = app.fire(0, click("Toggle")).await;
+    assert!(matches!(closed.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "closed");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    let reopened = app.fire(0, click("Toggle")).await;
+    assert!(matches!(reopened.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "open");
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("span").text, "closed");
+    app.shutdown().await;
+}

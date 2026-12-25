@@ -1761,6 +1761,29 @@ impl BrowserCore {
                 {
                     confirmed_mixed = Some(id);
                 }
+            } else if child_host_instance.is_some()
+                && let Some(def) = verified.handlers.get(&id)
+            {
+                session_fields.extend(session_reads(&verified, def, &policy));
+                for (param, input) in &def.state {
+                    if let Some((row, field)) = world.inputs.get(input)
+                        && verified
+                            .relations
+                            .get(&row.relation)
+                            .is_some_and(|r| r.scope == Scope::PerSession && !r.presence())
+                        && def
+                            .effects
+                            .reads
+                            .through_parameters
+                            .get(param)
+                            .is_some_and(|columns| columns.contains(field))
+                    {
+                        session_fields.insert(FieldUse {
+                            relation: row.relation,
+                            field: *field,
+                        });
+                    }
+                }
             }
             for (row, field) in world.inputs.values() {
                 if session_fields.contains(&FieldUse {

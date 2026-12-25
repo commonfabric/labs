@@ -1299,6 +1299,59 @@ impl BrowserBindings {
         .filter(crate::resolve::valid_principals) else {
             return decline(ReasonClass::Invalid);
         };
+        let Some(values) = commonfabric_core_abi::Core::session_inputs(
+            &request.message.session_values,
+            &supplied,
+            &Default::default(),
+        ) else {
+            return decline(ReasonClass::Invalid);
+        };
+        let mut declared = definition.effects.reads.fields.clone();
+        for (param, input) in &definition.state {
+            if let Some((row, field)) = child_world.inputs.get(input)
+                && definition
+                    .effects
+                    .reads
+                    .through_parameters
+                    .get(param)
+                    .is_some_and(|columns| columns.contains(field))
+            {
+                declared.insert(FieldUse {
+                    relation: row.relation,
+                    field: *field,
+                });
+            }
+        }
+        declared.retain(|field| {
+            child_plan
+                .relations
+                .get(&field.relation)
+                .is_some_and(|r| r.scope == Scope::PerSession && !r.presence())
+        });
+        for ((row, field), value) in &values {
+            let use_field = FieldUse {
+                relation: row.relation,
+                field: *field,
+            };
+            if !declared.contains(&use_field)
+                || !child_plan
+                    .relations
+                    .get(&row.relation)
+                    .is_some_and(|r| r.scope == Scope::PerSession && !r.presence())
+                || !child_world
+                    .inputs
+                    .values()
+                    .any(|pair| pair == &(row.clone(), *field))
+                || !crate::resolve::valid_principals(value)
+                || !client::valid_input(
+                    child_plan,
+                    &child_plan.relations[&row.relation].fields[field].ty,
+                    value,
+                )
+            {
+                return decline(ReasonClass::Invalid);
+            }
+        }
         let mut child_eval = Evaluator::new(
             &verified,
             &child_world,
@@ -1308,6 +1361,7 @@ impl BrowserBindings {
             &authority,
         );
         child_eval.origin = EventOrigin::Session;
+        child_eval.session_inputs = Some(&values);
         let mut args = vec![event];
         for &input in definition.state.values() {
             match child_eval.input(input, dictionary) {
@@ -1338,6 +1392,15 @@ impl BrowserBindings {
                 return Ok(result);
             }
         };
+        if run.observations.fields.keys().any(|key| {
+            child_plan
+                .relations
+                .get(&key.0.relation)
+                .is_some_and(|r| r.scope == Scope::PerSession)
+                && !values.contains_key(key)
+        }) {
+            return decline(ReasonClass::Invalid);
+        }
         let mut child_edits = BTreeMap::new();
         for entry in &run.changes {
             let Change::Set(key, field, value) = &entry.change else {

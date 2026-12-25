@@ -583,7 +583,11 @@ impl Windows {
             id,
             plan: entry.plan,
             instance: entry.instance.as_bytes().to_vec(),
-            world: Default::default(),
+            world: if !verb_routed {
+                entry.session_world.clone().unwrap_or_default()
+            } else {
+                Default::default()
+            },
             row: node.row.clone(),
             binding,
             projected: Some(target),
@@ -1503,30 +1507,34 @@ fn refresh_session_views(
         .keys()
         .filter_map(|&(query_id, window)| (window == 0).then_some(query_id))
         .collect();
-    let overlay_touches = |o: &SessionOverlay, fields: &PlanSet<FieldUse>| {
-        o.edits.iter().any(|edit| {
-            matches!(
-                &edit.change,
-                RowChange::Set(key, field, _)
-                    if fields.contains(&FieldUse {
-                        relation: key.relation,
-                        field: *field,
-                    })
-            )
-        })
-    };
+    let overlay_touches =
+        |o: &SessionOverlay, fields: &PlanSet<FieldUse>, relations: &PlanSet<RelationId>| {
+            o.edits.iter().any(|edit| match &edit.change {
+                RowChange::Set(key, field, _) => fields.contains(&FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                }),
+                RowChange::Create(key, _)
+                | RowChange::Remove(key)
+                | RowChange::MoveAfter(key, _) => relations.contains(&key.relation),
+                _ => false,
+            })
+        };
+    let captured_root_relations: PlanSet<RelationId> =
+        captured_root_fields.iter().map(|f| f.relation).collect();
     let root_touched = !captured_root_fields.is_empty()
         && overlays.iter().any(|o| {
             o.space == root.space
                 && o.instance == root.instance
                 && o.plan == root.plan
-                && overlay_touches(o, captured_root_fields)
+                && overlay_touches(o, captured_root_fields, &captured_root_relations)
         });
     for query_id in keys {
         let Some(query) = executable.queries.get(&query_id) else {
             continue;
         };
         let mut session_used = PlanSet::new();
+        let mut session_relations = PlanSet::new();
         for p in &query.parameters {
             if let ParameterSource::Input { input } = p.source
                 && let Some((row, field)) = world.inputs.get(&input)
@@ -1535,6 +1543,7 @@ fn refresh_session_views(
                     .get(&row.relation)
                     .is_some_and(|r| r.scope == Scope::PerSession)
             {
+                session_relations.insert(row.relation);
                 session_used.insert(FieldUse {
                     relation: row.relation,
                     field: *field,
@@ -1549,6 +1558,7 @@ fn refresh_session_views(
                         .get(&relation)
                         .is_some_and(|r| r.scope == Scope::PerSession) =>
                 {
+                    session_relations.insert(relation);
                     if let Some(fields) = executable.relations.get(&relation).map(|r| &r.fields) {
                         for &field in fields.keys() {
                             session_used.insert(FieldUse { relation, field });
@@ -1562,6 +1572,7 @@ fn refresh_session_views(
                             .get(&row.relation)
                             .is_some_and(|r| r.scope == Scope::PerSession)
                     {
+                        session_relations.insert(row.relation);
                         session_used.insert(FieldUse {
                             relation: row.relation,
                             field: *field,
@@ -1571,7 +1582,7 @@ fn refresh_session_views(
                 _ => {}
             }
         }
-        if session_used.is_empty() {
+        if session_used.is_empty() && session_relations.is_empty() {
             continue;
         }
         let params_ready = query.parameters.iter().all(|p| match p.source {
@@ -1603,7 +1614,7 @@ fn refresh_session_views(
                 o.space == root.space
                     && o.instance == host_instance.as_bytes()
                     && o.plan == plan
-                    && overlay_touches(o, &session_used)
+                    && overlay_touches(o, &session_used, &session_relations)
             });
             if !child_touched && !root_touched {
                 continue;
