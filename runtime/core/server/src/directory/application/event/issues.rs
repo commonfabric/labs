@@ -553,7 +553,7 @@ impl Live {
                 owning_row: None,
             });
         }
-        self = self.refuse_issues(writer, withdrawn, settings)?;
+        self = self.refuse_issues(cause, withdrawn, settings)?;
         let retry = (!waiting.is_empty()).then_some(RuleRetry::Reopened);
         Ok((self, retry, busy))
     }
@@ -602,34 +602,50 @@ impl Live {
             let holder = Holder::Cause(cause.id);
             restore::release_creator_issues(self.core.store().path(), holder)?;
             let remaining = self.core.store().queued_issues(cause.id)?;
-            self = self.refuse_issues(&cause.writer, remaining, settings)?;
+            self = self.refuse_issues(cause, remaining, settings)?;
         }
         Ok(self)
     }
 
-    /// Refuses `targets`, each for the person whose act it waited for. That is
-    /// `writer` for those without a record.
+    /// Records refusals, each for the person whose act the target waited for.
+    /// That is the writer of the change for those without a record. A rule that
+    /// waits for a plan is evaluated many times, so the refusal of a rule as a
+    /// whole, which has no owning row, has a key that names the change.
     fn refuse_issues(
         mut self,
-        writer: &RuleWriter,
+        cause: &PendingRule,
         targets: Vec<EventTarget>,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
+        let RuleCut {
+            source,
+            generation,
+            position,
+        } = cause.cut;
+        let numbers = [generation, position].map(u64::to_le_bytes).concat();
+        let change = commonfabric_core_ir::bundle::content_hash(&[&source[..], &numbers].concat());
         for target in targets {
             let pinned = restore::pinned_writer(self.core.store().path(), target)?;
-            let writer = pinned.as_ref().unwrap_or(writer);
+            let writer = pinned.as_ref().unwrap_or(&cause.writer);
             let actor = writer.actor;
             self = self.with_ingress()?;
             let time = self.application.sequencing.event_time(self.core.store())?;
-            let Some(Admission::New(entry)) = self.application.reserved()?.admit(
+            let admission = self.application.reserved()?.admit(
                 actor,
                 target,
-                target.owning_row.map(|key| key.to_vec()),
+                Some(target.owning_row.unwrap_or(change).to_vec()),
                 now() as i64,
                 now() as i64,
-            )?
-            else {
-                return Err("Missing refusal ingress".into());
+            )?;
+            let entry = match admission {
+                Some(Admission::New(entry)) => entry,
+                // An earlier evaluation recorded it, in this admission or before.
+                Some(Admission::InFlight { .. } | Admission::Redelivery { .. })
+                    if target.owning_row.is_none() =>
+                {
+                    continue;
+                }
+                _ => return Err("Missing refusal ingress".into()),
             };
             let queued = entry.queue([0; 32], vec![], None, time, [0; 32]);
             let mut store = self.core.into_store()?;
