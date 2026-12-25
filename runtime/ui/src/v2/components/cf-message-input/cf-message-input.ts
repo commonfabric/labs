@@ -1,5 +1,6 @@
 import { forwardActivation } from "@commonfabric/ui-handles";
 import { css, html } from "lit";
+import { ifDefined } from "lit/directives/if-defined.js";
 import { BaseElement } from "../../core/base-element.ts";
 
 /**
@@ -8,6 +9,7 @@ import { BaseElement } from "../../core/base-element.ts";
  * @element cf-message-input
  *
  * @attr {string} placeholder - Placeholder text for the input
+ * @attr {string} aria-label - Name of the input for a screen reader (default: the placeholder)
  * @attr {string} buttonText - Text for the send button (default: "Send")
  * @attr {boolean} disabled - Whether the input and button are disabled
  * @attr {string} value - Current input value
@@ -50,6 +52,7 @@ export class CFMessageInput extends BaseElement {
 
   static override properties = {
     placeholder: { type: String },
+    label: { type: String, attribute: "aria-label" },
     buttonText: { type: String, attribute: "button-text" },
     disabled: { type: Boolean, reflect: true },
     value: { type: String },
@@ -57,6 +60,7 @@ export class CFMessageInput extends BaseElement {
   };
 
   declare placeholder: string;
+  declare label: string | null;
   declare buttonText: string;
   declare disabled: boolean;
   declare value: string;
@@ -67,6 +71,7 @@ export class CFMessageInput extends BaseElement {
   constructor() {
     super();
     this.placeholder = "";
+    this.label = null;
     this.buttonText = "Send";
     this.disabled = false;
     this.value = "";
@@ -122,6 +127,9 @@ export class CFMessageInput extends BaseElement {
           type="text"
           size="${this.size}"
           .placeholder="${this.placeholder}"
+          aria-label="${ifDefined(
+            this.label || this.placeholder || undefined,
+          )}"
           .value="${this.value}"
           ?disabled="${this.disabled}"
           @cf-change="${this._handleInput}"
