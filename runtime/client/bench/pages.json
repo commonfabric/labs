@@ -1,0 +1,85 @@
+{
+  "root": "../../../patterns",
+  "pages": [
+    {
+      "name": "counter",
+      "entry": "examples/counter/main.tsx",
+      "presses": [
+        "+ Increment",
+        "- Decrement"
+      ]
+    },
+    {
+      "name": "habit-tracker",
+      "entry": "apps/habit-tracker/main.tsx",
+      "setup": [
+        {
+          "fill": "New habit name...",
+          "text": "Read"
+        },
+        {
+          "press": "Add Habit"
+        },
+        {
+          "fill": "New habit name...",
+          "text": "Walk"
+        },
+        {
+          "press": "Add Habit"
+        },
+        {
+          "fill": "New habit name...",
+          "text": "Water the plants"
+        },
+        {
+          "press": "Add Habit"
+        }
+      ],
+      "presses": [
+        "Toggle Read",
+        "Toggle Read"
+      ]
+    },
+    {
+      "name": "topics",
+      "entry": "apps/topics/ui.tsx",
+      "setup": [
+        {
+          "fill": "Display name",
+          "text": "Ann"
+        },
+        {
+          "press": "New Topic"
+        },
+        {
+          "fill": "Title",
+          "text": "First topic"
+        },
+        {
+          "fill": "Body",
+          "text": "The text of the first topic."
+        },
+        {
+          "press": "File Topic"
+        },
+        {
+          "fill": "Title",
+          "text": "Second topic"
+        },
+        {
+          "fill": "Body",
+          "text": "The text of the second topic."
+        },
+        {
+          "press": "File Topic"
+        }
+      ],
+      "presses": [
+        "#1 First topic*",
+        "#2 Second topic*",
+        "Words",
+        "Activity"
+      ]
+    }
+  ]
+}

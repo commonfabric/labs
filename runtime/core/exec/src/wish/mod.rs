@@ -6,7 +6,10 @@ use crate::{
     eval::{Evaluator, QueryOutput, types},
 };
 pub use commonfabric_core_ir::identity::home_space;
-use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
+use commonfabric_core_ir::{
+    identity::{Id, SpaceIdentity},
+    plan::*,
+};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason};
 use std::{
@@ -29,6 +32,12 @@ pub trait Root {
     /// The rows as this reader finds them, at the time of the session.
     fn materialize(&self, reader: &Session, labels: &mut LabelDictionary)
     -> Result<World, Refusal>;
+
+    /// The handle by which the space `reader` names the instance that this root
+    /// names `id` (DATA-95).
+    fn handle(&self, _reader: [u8; 32], id: Id) -> Id {
+        id
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,6 +269,15 @@ impl Evaluator<'_> {
             &mut Default::default(),
         )
         .map_err(|_| Unavailable::Refused)?;
+        // A browser reads what its server resolved and attaches no root.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(reader) = self.world.wishes.local
+            && provider.holds_instance(provider.interface.outputs[&shape.view].row_type, None)
+        {
+            for row in &mut output.rows {
+                crate::instances::rename_handles(&mut row.record, &|id| root.handle(reader, id));
+            }
+        }
         let declared = match provider.interface.outputs[&shape.view].label {
             LabelExpr::Declared { policy } => world
                 .policies
