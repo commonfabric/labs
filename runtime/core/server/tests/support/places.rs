@@ -170,7 +170,8 @@ pub fn look(person: Person, text: &str) -> Step {
 /// `person` calls the verb `verb` on the pattern's own page, and `output` becomes
 /// `value`. A rule of the instance that uses the pattern then stores the value,
 /// although nobody has the page of that instance open. The answer is
-/// `Shown(null)` if the rule runs only at an event in its own instance. [`Alone`]
+/// `Shown(null)` if the rule runs only at an event in its own instance, or not
+/// at all, and `Refused` if its handler was refused at such an event. [`Alone`]
 /// has no such instance, so there the step reads the output.
 pub fn wakes(
     person: Person,
@@ -552,10 +553,41 @@ impl Stage {
                 _ => notice(NUDGES, self.nudges),
             };
             if self.has_stored(&control, Duration::from_secs(1)).await {
-                return Ok(Shown(Json::Null));
+                return Ok(match self.rule_error(output).await.as_deref() {
+                    None => Shown(Json::Null),
+                    Some("policy") => Refused(ReasonClass::Policy),
+                    Some(other) => return Err(format!("the rule failed with {other}")),
+                });
             }
         }
         Err("no rule runs at an event in its own instance either".into())
+    }
+
+    /// The `error` of the rule that watches `output`, as its owner reads it.
+    async fn rule_error(&self, output: &str) -> Option<String> {
+        let mut session = self.session(Owner, true, &ClientKind::Row).await;
+        session.follow(&format!("{output}_error")).await;
+        let mut rows = Rows::default();
+        let error = async {
+            loop {
+                match session.next().await {
+                    ServerMessage::First(first) => {
+                        rows = Rows::default();
+                        rows.apply(&first.rows, false);
+                    }
+                    ServerMessage::Frame(frame) => {
+                        for delta in &frame.deltas {
+                            rows.apply(&delta.delta, true);
+                        }
+                    }
+                    _ => continue,
+                }
+                if let Some(Json::String(error)) = rows.value() {
+                    return error.clone();
+                }
+            }
+        };
+        timeout(NOTHING, error).await.ok()
     }
 
     /// Whether the space of the page stores `text` before `limit` is over.
@@ -884,14 +916,15 @@ fn outer(shape: &Described, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) 
         rules += &format!(
             "  const notice_{name}_ = notice_{name}(s);
   const {name} = {source};
-  const {name}_pending = once(
+  const {name}_rule = once(
     notice_{name}_,
     {name} === undefined ? undefined : {{ value: {name} }},
     {name} ?? 0,
-  ).pending;
+  );
 "
         );
-        exports.push(format!("notice_{name}: notice_{name}_, {name}_pending"));
+        exports.push(format!("notice_{name}: notice_{name}_"));
+        exports.push(format!("{name}_error: {name}_rule.error"));
         exports.push(format!("noticed_{name}: s.noticed_{name}"));
     };
     if !watched.is_empty() {
