@@ -71,6 +71,15 @@ describe("cf", () => {
         /^cf serve: exit code 1\n{"message":"Address already in use"/,
       );
     });
+
+    it("ends a cf that does not come to listen", async () => {
+      const cf = await program(`echo $$ > "${folder}/pid"; exec sleep 600`);
+      await expect(Server.start(cf, folder, folder, 1000)).rejects.toThrow(
+        "cf serve: did not listen within 1 s",
+      );
+      const pid = Number(await Deno.readTextFile(`${folder}/pid`));
+      expect(() => Deno.kill(pid, "SIGTERM")).toThrow(Deno.errors.NotFound);
+    });
   });
 
   describe("Session", () => {

@@ -339,11 +339,15 @@ export class Server implements AsyncDisposable {
     await this.#ended;
   }
 
-  /** Starts `binary` on the deployment in `folder` and waits until it listens. */
+  /**
+   * Starts `binary` on the deployment in `folder` and waits until it listens,
+   * for at most `patience` ms.
+   */
   static async start(
     binary: Binary,
     folder: string,
     home: string,
+    patience: number = REPLY_MS,
   ): Promise<Server> {
     const child = new Deno.Command(binary.path, {
       ...isolated({ folder: home }),
@@ -370,6 +374,20 @@ export class Server implements AsyncDisposable {
         new CfError("cf serve", `exit code ${code}\n${written}`),
       );
     })();
-    return new Server(binary, await listening.promise, child, log, ended);
+    const late = setTimeout(() => {
+      const seconds = patience / 1000;
+      listening.reject(
+        new CfError("cf serve", `did not listen within ${seconds} s`),
+      );
+      child.kill("SIGKILL");
+    }, patience);
+    try {
+      return new Server(binary, await listening.promise, child, log, ended);
+    } catch (error) {
+      await child.status;
+      throw error;
+    } finally {
+      clearTimeout(late);
+    }
   }
 }

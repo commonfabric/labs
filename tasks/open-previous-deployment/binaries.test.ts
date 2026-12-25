@@ -56,5 +56,17 @@ describe("binaries", () => {
       expect(found.commit).toBe("c0ffee");
       expect(found.path).toBe(await Deno.realPath(`${folder}/cf`));
     });
+
+    it("takes a name without a slash as a file, if there is one", async () => {
+      await publish("cake");
+      const here = Deno.cwd();
+      Deno.chdir(folder);
+      try {
+        const found = await binary("cf", "unused", folder);
+        expect(found.path).toBe(await Deno.realPath("cf"));
+      } finally {
+        Deno.chdir(here);
+      }
+    });
   });
 });

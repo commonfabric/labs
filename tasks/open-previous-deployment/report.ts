@@ -70,7 +70,8 @@ export function compare(control: Outcome, checked: Outcome): Verdict {
     const before = control.items.get(name);
     const after = checked.items.get(name);
     if (!after) {
-      failures.push(`${name}: the checked server did not come to this`);
+      const list = before && !works(before) ? notices : failures;
+      list.push(`${name}: the checked server did not come to this`);
     } else if (!works(after)) {
       const { value, expected } = after;
       const text = `${name}: expected ${short(expected)}, got ${short(value)}`;

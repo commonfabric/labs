@@ -129,10 +129,10 @@ async function write(
   missing: Missing[],
   log: Line[],
 ): Promise<Part[]> {
-  let complete = parts;
-  const each = async (act: (part: Part) => Promise<void>) => {
+  /** Runs `act` for each of `some` and returns those for which it worked. */
+  const each = async (some: Part[], act: (part: Part) => Promise<void>) => {
     const done: Part[] = [];
-    for (const part of complete) {
+    for (const part of some) {
       console.log(`  ${clock(Date.now())} ${part.name}`);
       try {
         await act(part);
@@ -143,26 +143,26 @@ async function write(
         missing.push({ part, value, expected: "written", state });
       }
     }
-    complete = done;
+    return done;
   };
-  await serve(previous, folder, "write", log, (run) =>
-    each(async (part) => {
+  let written: Part[] = [];
+  await serve(previous, folder, "write", log, async (run) => {
+    written = await each(parts, async (part) => {
       await part.write(run);
       for (const page of part.pages) {
         if (page.unfinished) continue;
         page.before = await run.page(page.person, page.instance);
       }
-    }));
-  await each((part) => part.stopped(folder));
-  await serve(
-    previous,
-    folder,
-    "resume",
-    log,
-    (run) => each((part) => part.resume(run)),
-  );
-  await each((part) => part.finish(folder));
-  return complete;
+    });
+  });
+  const stopped = await each(written, (part) => part.stopped(folder));
+  let resumed: Part[] = [];
+  await serve(previous, folder, "resume", log, async (run) => {
+    resumed = await each(stopped, (part) => part.resume(run));
+  });
+  // Also a part that did not resume puts back what it took from the folder.
+  const finished = await each(stopped, (part) => part.finish(folder));
+  return finished.filter((part) => resumed.includes(part));
 }
 
 /**
@@ -420,6 +420,7 @@ async function main(args: string[]): Promise<number> {
               ["The previous server, writing", unwritten],
               ["The previous server, as the control", before.items],
               ["The new server", after.items],
+              ["The previous server, on what the new one left", again.items],
             ]),
             logs,
           ),

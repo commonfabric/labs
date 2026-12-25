@@ -247,6 +247,9 @@ export function upload(
   });
 }
 
+/** How many rows `download()` can read. The check stores fewer files. */
+const FILES = 50;
+
 /** Fetches every file that the list `name` of an instance shows, as text. */
 export async function download(
   owner: Owner,
@@ -281,11 +284,12 @@ export async function download(
       instance,
       view: view.id,
       parameters: new Uint8Array(),
-      window: { cursor: new Uint8Array(), count: 50 },
+      window: { cursor: new Uint8Array(), count: FILES },
       heldPlanHashes: [],
       includeChanges: false,
     }));
     const { edits } = decodeRows(await first.promise, 1, description);
+    if (edits.length >= FILES) throw new Error("The list is too long to read");
     return Promise.all(edits.flatMap((edit) => {
       if (edit.kind !== "update") return [];
       return [...edit.fields].map(async ([column]) => {

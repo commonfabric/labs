@@ -65,7 +65,10 @@ export async function binary(
   folder: string,
   repository: string,
 ): Promise<Binary> {
-  if (name.includes("/")) {
+  const local = await Deno.stat(name).catch((error) => {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  });
+  if (local?.isFile) {
     const path = await Deno.realPath(name);
     const beside = path.slice(0, path.lastIndexOf("/"));
     const commit = await contents(`${beside}/SOURCE_COMMIT`);

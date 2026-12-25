@@ -20,8 +20,10 @@ that commit. With `--keep` the deployments stay in the temporary folder that the
 check prints.
 
 The exit code is 0 when everything works and 1 when something fails. It is 2
-when the check could not run, when it ran without a part of its content, or when
-the control broke off. A missing earlier artifact is such a case.
+when nothing fails but the check ran without a part of its content or the
+control broke off, and when the check could not run. A missing earlier artifact
+is such a case. After a run without a part, the heading of the report begins
+with "Checked only in part", also when the exit code is 1.
 
 ## Where it runs
 

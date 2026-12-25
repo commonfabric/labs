@@ -61,6 +61,11 @@ describe("report", () => {
         outcome(),
       );
       expect(result.failures).toHaveLength(1);
+      const lost = outcome({ value: "a", expected: "b" });
+      expect(compare(lost, outcome())).toEqual({
+        ...nothing,
+        notices: ["cake: the checked server did not come to this"],
+      });
     });
 
     it("fails once for each new kind of log line", () => {
