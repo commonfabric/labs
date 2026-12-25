@@ -3,6 +3,7 @@ import { takeActivation } from "@commonfabric/ui-handles";
 
 import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
+import { PendingSigns } from "./signs.ts";
 import { PendingEdits, reportsEntry } from "./editing.ts";
 import { bindLink } from "./links.ts";
 import {
@@ -394,6 +395,7 @@ export class Renderer {
 
   readonly #pendingDisplays: PendingDisplays;
   readonly #pendingEdits: PendingEdits;
+  readonly #pendingSigns: PendingSigns;
   readonly #document: DomHost;
   readonly #root: DomContainer;
   readonly #observeTransitions: ReturnType<typeof observeTransitions>;
@@ -417,6 +419,7 @@ export class Renderer {
     if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
     this.#pendingDisplays = new PendingDisplays(document, root);
+    this.#pendingSigns = new PendingSigns(document, root);
     this.#pendingEdits = new PendingEdits(() => this.#writeDeferred());
     this.#observeTransitions = observeTransitions(document);
     this.#root = root;
@@ -448,6 +451,11 @@ export class Renderer {
   /** Presentation of submitted gestures until their outcomes arrive. */
   get pendingDisplays() {
     return this.#pendingDisplays;
+  }
+
+  /** Pressed controls that the host marks until their events are answered. */
+  get pendingSigns() {
+    return this.#pendingSigns;
   }
 
   /** Text controls whose gestures the host reports as sent and answered. */
@@ -513,6 +521,7 @@ export class Renderer {
       throw new Error("Cannot dispose the renderer during a batch");
     }
     this.#disposed = true;
+    this.#pendingSigns.clear();
     this.#presses?.dispose();
     this.#composing = null;
     this.#deferredWrites.clear();
@@ -924,13 +933,15 @@ export class Renderer {
       ) {
         cleanups.push(bindPicker(element, this.#options.files, (files) => {
           if (this.#disposed || !this.#root.contains(element)) return;
-          this.#options.onEvent?.({
+          const gesture: RenderEvent = {
             instance,
             bindingIndex,
             eventType,
             handles: {},
             payload: { files },
-          });
+          };
+          this.#pendingSigns.capture(gesture, element, { type: eventType });
+          this.#options.onEvent?.(gesture);
         }));
         continue;
       }
@@ -1035,6 +1046,9 @@ export class Renderer {
       };
       element.addEventListener(eventType, listener);
       cleanups.push(() => element.removeEventListener(eventType, listener));
+    }
+    for (const path of blueprint.busy) {
+      this.#pendingSigns.exclude(atPath(fragment, path) as DomElement);
     }
     for (const path of blueprint.forms) {
       const form = atPath(fragment, path) as DomElement;
@@ -1569,9 +1583,9 @@ export class Renderer {
         );
       }
     }
-    if (event.type === "click" || event.type === "cf-submit") {
+    const displayed = (event.type === "click" || event.type === "cf-submit") &&
       this.#pendingDisplays.capture(gesture, element);
-    }
+    if (!displayed) this.#pendingSigns.capture(gesture, element, event);
     send?.(gesture);
   }
 }
