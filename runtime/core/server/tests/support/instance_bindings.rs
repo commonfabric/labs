@@ -654,16 +654,18 @@ async fn a_root_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
         let title = lock.exports.active["input:entry#Page.title"];
         [(title, text("bound"))].into()
     };
-    let (frame, card, space) = set_up_home(&server, &[("main.tsx", &source)], bindings).await;
+    let modules = [("main.tsx", source.as_str())];
+    let (frame, card, space) =
+        install_instance(&server, 10, "main.tsx", &modules, bindings, true).await;
     let Value::Bytes(root) = result(&frame) else {
         panic!("{frame:?}")
     };
-    let home: Space = (space.0, root.as_slice().try_into().unwrap());
-    let page = shows(open(&server, 1, home, &card).await, "bound");
+    let app: Space = (space.0, root.as_slice().try_into().unwrap());
+    let page = shows(open(&server, 2, app, &card).await, "bound");
     let mut owner = server.connect(1).await;
-    bind_title(&mut owner, space, home.1, &card, 42, text("updated")).await;
-    shows(open(&server, 1, home, &card).await, "updated");
-    let reply = resumed(&server, 1, home, &card, page.positions).await;
+    bind_title(&mut owner, space, app.1, &card, 42, text("updated")).await;
+    shows(open(&server, 2, app, &card).await, "updated");
+    let reply = resumed(&server, 2, app, &card, page.positions).await;
     assert_value(&delivered(reply), text("updated"));
     server.stop().await;
 }
