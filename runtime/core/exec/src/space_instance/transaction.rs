@@ -270,14 +270,17 @@ impl SpaceInstance {
         time: i64,
         change: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<()>,
     ) -> binding::Result<Outcome> {
-        if session.acts_for
-            || session.principal.0 != self.space_id()
+        if session.acts_for {
+            let scope = ReasonClass::SCOPE;
+            return self.refuse(session.principal, verb, scope, time);
+        }
+        if session.principal.0 != self.space_id()
             || !matches!(
                 verb,
                 SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
             )
         {
-            return self.refuse(session.principal, verb, ReasonClass::Policy, time);
+            return self.refuse(session.principal, verb, ReasonClass::Invalid, time);
         }
         self.invocation(session.principal, verb, None, [0; 32], time)?
             .submit(&mut self.store, None, None, |tx| {
