@@ -321,11 +321,7 @@ async fn a_page_shows_no_field_of_a_list_that_its_viewer_may_not_read() {
             let sent = open_view(&mut socket, subscription(app.0, app.1, view)).await;
             let sent = sent.encode().unwrap();
             let own = signer == 1 && item.contains("text");
-            assert_eq!(
-                sent.windows(3).any(|w| w == b"Red"),
-                own,
-                "{item}, {signer}"
-            );
+            assert_eq!(times(&sent, "Red") > 0, own, "{item}, {signer}");
 
             let socket = socket::authenticate_url(url, signer).await;
             let (_, render) = Tab::show(socket, item, app, &lock).await;
