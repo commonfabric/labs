@@ -16975,8 +16975,8 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         space.submit(shared, &mut turn, 1, &limited, "one")?;
         space.copies(shared, &mut turn, space.relation("text"), 0..total - 2, true)?;
         if old > 0 {
-            for from in (0..old).step_by(500) {
-                let ids = 1_000_000 + from..1_000_000 + (from + 500).min(old);
+            for from in (0..old).step_by(100) {
+                let ids = 1_000_000 + from..1_000_000 + (from + 100).min(old);
                 space.copies(shared, &mut turn, runs, ids, true)?;
             }
             // The older events do not use the allowance of what follows.
