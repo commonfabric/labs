@@ -2137,7 +2137,8 @@ fn the_server_installs_what_it_compiled_from_the_running_bundle() {
     let mut space = space;
     let mut save_from_first = |id: u8, p: &ExecutablePlan| {
         let condition = SaveCondition::Revision(first.revision);
-        let request = request(&[id; 16], condition);
+        let key = [id; 16];
+        let request = request(&key, condition);
         let result = save(&mut space, session(OWNER), request, p, "main");
         result.map_err(|error| format!("{error:?}"))
     };
