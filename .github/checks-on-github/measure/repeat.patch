@@ -1,9 +1,86 @@
---- a/runtime/core/server/src/directory/routing.rs
-+++ b/runtime/core/server/src/directory/routing.rs
-@@ -16059,6 +16059,189 @@
-         created: u64,
-     }
+--- a/runtime/core/server/src/directory/routing/runs.rs	2026-12-25 01:40:21
++++ b/runtime/core/server/src/directory/routing/runs.rs	2026-12-25 01:40:21
+@@ -7,7 +7,7 @@
  
+ #[derive(Default)]
+ pub(super) struct Runs {
+-    waiting: BTreeMap<Key, Run>,
++    pub(super) waiting: BTreeMap<Key, Run>,
+     /// Admits one run at a time to the writer queue of each space, so that the
+     /// next writer there waits for at most one evaluation.
+     lines: BTreeMap<SpaceId, Weak<Line>>,
+@@ -51,9 +51,9 @@
+ 
+ /// The changes of one space that wait for the rules of another. However many
+ /// there are, one task evaluates the rules for the last of them (VIEW-95).
+-struct Run {
++pub(super) struct Run {
+     /// The last change, and the session of its writer while it is known.
+-    cut: (u64, u64),
++    pub(super) cut: (u64, u64),
+     peer: Option<Arc<Peer>>,
+     changed: Arc<tokio::sync::Notify>,
+ }
+--- a/runtime/core/server/src/directory/routing.rs	2026-12-25 01:40:21
++++ b/runtime/core/server/src/directory/routing.rs	2026-12-25 01:40:21
+@@ -3822,6 +3822,7 @@
+                 return Ok(failed(&turn));
+             }
+             if rules.is_some() && turn.slot.live.is_none() {
++                eprintln!("STUCK refresh_once: a space with rules is not live: {:02x?}", &turn.id[..3]);
+                 return Ok(Failed);
+             }
+             #[cfg(test)]
+@@ -16057,6 +16058,214 @@
+         pub(in crate::directory) hash: [u8; 32],
+         lock: commonfabric_core_compiler::PlanLock,
+         created: u64,
++    }
++
++    /// Prints what the server knows about each rule that waits.
++    fn describe_pending(shared: &Arc<Shared>, board: SpaceId) -> HostResult<()> {
++        let failed = shared.failed_effects.lock().unwrap().clone();
++        let failed: Vec<_> = failed.iter().map(|id| id[..3].to_vec()).collect();
++        println!(
++            "STUCK free permits: rule_runs {}, deliveries {}; failed effects of {failed:02x?}; turn of the board free: {}",
++            shared.rule_runs.available_permits(),
++            shared.deliveries.available_permits(),
++            shared.free_turn(board).is_some(),
++        );
++        for rule in shared.catalog.pending_rules(None)? {
++            let state = {
++                let waves = shared.waves.lock().unwrap();
++                let run = waves.runs.waiting.get(&(rule.consumer, rule.cut.source));
++                format!(
++                    "owned {}, stalled {}, reserved {}, run waits for {:?}",
++                    waves.owned.contains(&rule.id),
++                    waves.stalled.contains_key(&rule.id),
++                    waves.reserved.contains_key(&rule.consumer),
++                    run.map(|run| run.cut),
++                )
++            };
++            let turn = shared.free_turn(rule.consumer).map(|turn| {
++                let live = turn.slot.live.as_ref();
++                format!(
++                    "live {}, fenced {}, issue deadlines {:?}",
++                    live.is_some(),
++                    turn.slot.fenced(),
++                    live.map(|live| live.application.issue_deadlines.clone()),
++                )
++            });
++            println!(
++                "STUCK rule {} of space {:02x?} for {:?}, depth {}, last cut {:?}: {state}; its turn: {}",
++                rule.id,
++                &rule.consumer[..3],
++                (rule.cut.generation, rule.cut.position),
++                rule.depth,
++                shared.last_cut(rule.cut.source).ok(),
++                turn.unwrap_or_else(|| "not free".into()),
++            );
++        }
++        Ok(())
++    }
++
 +    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 +    async fn probe_waiting_time() -> HostResult<()> {
 +        use std::time::{Duration, Instant};
@@ -121,32 +198,13 @@
 +                    next.push(a);
 +                    other.push(b);
 +                    let mut most = a;
-+                    let mut said = false;
++                    let mut said = 0;
 +                    while !shared.catalog.pending_rules(None)?.is_empty() {
 +                        most = most.max(writer(board.id).await);
-+                        if !said && start.elapsed() > Duration::from_secs(30) {
-+                            said = true;
-+                            let waves = shared.waves.lock().unwrap();
-+                            println!(
-+                                "STUCK {case} {count} act {n}: epoch {}, {} reserved spaces, {} owned, {} stalled",
-+                                waves.epoch,
-+                                waves.reserved.len(),
-+                                waves.owned.len(),
-+                                waves.stalled.len(),
-+                            );
-+                            for item in shared.catalog.pending_rules(None)? {
-+                                println!(
-+                                    "STUCK rule {} of space {:02x?} for position {}, depth {}, owned {}, stalled {}, space reserved {}, generation {}",
-+                                    item.id,
-+                                    &item.consumer[..3],
-+                                    item.cut.position,
-+                                    item.depth,
-+                                    waves.owned.contains(&item.id),
-+                                    waves.stalled.contains_key(&item.id),
-+                                    waves.reserved.contains_key(&item.consumer),
-+                                    item.cut.generation,
-+                                );
-+                            }
++                        if said < 2 && start.elapsed() > Duration::from_secs(20 + 5 * said) {
++                            said += 1;
++                            println!("STUCK {case} {count}, act {n}, after {:?}", start.elapsed());
++                            describe_pending(shared, board.id)?;
 +                        }
 +                        tokio::time::sleep(Duration::from_millis(1)).await;
 +                    }
@@ -185,8 +243,6 @@
 +            }
 +        }
 +        Ok(())
-+    }
-+
+     }
+ 
      type CompiledRules = (
-         commonfabric_core_compiler::CompileRequest,
-         Box<commonfabric_core_compiler::CompiledPlan>,

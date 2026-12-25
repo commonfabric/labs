@@ -19,7 +19,7 @@ jobs:
       matrix:
         # The first job ends at the first round that does not end, so that its
         # log can be read. The second one goes on for the whole time.
-        stop: [first, never]
+        stop: [first]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -42,9 +42,11 @@ jobs:
           { echo "PROBE_CASE=$CASE"; echo "LIMIT=$LIMIT"; echo "MINUTES=$MINUTES"; } >> "$GITHUB_ENV"
 
       - name: 🔧 Install the toolchain
-        timeout-minutes: 10
+        timeout-minutes: 15
         working-directory: runtime/core
-        run: rustup show
+        run: |
+          rustup show
+          sudo apt-get update -q && sudo apt-get install -q -y gdb
 
       - name: ⏱️ Repeat the measurement
         env:
