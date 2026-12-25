@@ -13,8 +13,8 @@ use commonfabric_core_protocol::argument::Argument;
 const PAGE: &str = r#"
 import {handler,pattern,UI,type Default,type PatternState,type Confidential} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
-type Note = {text:Confidential<string,Owner>};
-type State = {size:Default<number,3>; notes:Default<Note[],[]>};
+type Note = {text:string};
+type State = {size:Default<number,3>; notes:Confidential<Default<Note[],[]>,Owner>};
 const resize = handler<{size:number},Pick<State,"size">>(({size},s)=>{s.size=size;});
 const keep = handler<{text:Confidential<string,Owner>},Pick<State,"notes">>(({text},s)=>{s.notes.push({text});});
 export const Page = pattern((s:PatternState<State>)=>({
