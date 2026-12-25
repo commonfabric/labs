@@ -7865,12 +7865,8 @@ export const Page = pattern((s:PatternState<State>)=>({
                 if n == 8 {
                     assert_value(&first.rows, text("none"));
                     call_connect(&server, dir.path(), near, app, shown).await;
-                    let update = timeout(LIMIT, socket::receive(&mut tab)).await.unwrap();
-                    let ServerMessage::Frame(frame) = &update else {
-                        panic!("{update:?}")
-                    };
-                    let mut deltas = frame.deltas.iter();
-                    seen = deltas.any(|d| contains_value(&d.delta, text("first")));
+                    follows(&mut tab, "first").await;
+                    seen = true;
                 }
                 let again = open(&server, 1, app, &page).await;
                 let again = matches!(&again, ServerMessage::First(first)
@@ -7886,6 +7882,46 @@ export const Page = pattern((s:PatternState<State>)=>({
         wrong.is_empty(),
         "(editor, wrapped, connected, first, again): {wrong:#?}"
     );
+}
+
+// Nothing in the space is bound to an instance of the second card's pattern before.
+#[tokio::test]
+async fn a_page_with_a_text_editor_shows_a_card_of_another_pattern_instead_of_its_first() {
+    let page = r#"
+import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{title:string}>;
+type State = {card:Card;body:Default<Text,"">};
+const connect = handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+export const Page = pattern((s:PatternState<State>)=>({
+    connect:connect(s),
+    [UI]:<div><cf-code-editor $value={s.body}/><p>{isUnavailable(s.card.title)?"gone":s.card.title}</p></div>
+}));
+"#;
+    for wrapped in [false, true] {
+        let (dir, server, mut owner, [near, ..]) = three_spaces().await;
+        let notes = pattern(&mut owner, near, NOTE, 1).await;
+        let first = instance(&mut owner, near, &notes, 2, &[("title", text("first"))]).await;
+        let mut second = instance(&mut owner, near, &notes, 3, &[("title", text("second"))]).await;
+        let other = if wrapped {
+            wrapping("{title:string}", false)
+        } else {
+            NOTE.replace("title:s.title,", "title:s.title, second:true,")
+        };
+        let others = pattern(&mut owner, near, &other, 4).await;
+        let input = if wrapped {
+            ("card", Value::Ref(second.1))
+        } else {
+            ("title", text("second"))
+        };
+        second = instance(&mut owner, near, &others, 5, &[input]).await;
+        let page = pattern(&mut owner, near, page, 6).await;
+        let card = [("card", Value::Ref(first.1))];
+        let app = instance(&mut owner, near, &page, 7, &card).await;
+        shows(open(&server, 1, app, &page).await, "first");
+        call_connect(&server, dir.path(), near, app, second).await;
+        shows(open(&server, 1, app, &page).await, "second");
+        server.stop().await;
+    }
 }
 
 // The wrapper is the only instance of the page's space that the page leads to.

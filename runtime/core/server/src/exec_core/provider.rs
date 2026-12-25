@@ -1788,9 +1788,6 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             return Err("Instance reference depth exceeded".into());
         }
         let contract = &reader.interface.requires[&interface];
-        if contract.outputs.is_empty() && !contract.has_member_queries() {
-            return Ok(true);
-        }
         if *depth > 0 {
             demand.nested += 1;
             if demand.nested > Self::NESTED {
@@ -1816,7 +1813,10 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         let program = host.programs.get(hash).ok_or("Missing provider")?;
         let plan = program.declaration().plan;
         let mut missing = Vec::new();
-        let owners = if plan.interface.delegate.is_some() {
+        let owners = if contract.outputs.is_empty() && !contract.has_member_queries() {
+            // The reader can still ask for the view.
+            Vec::new()
+        } else if plan.interface.delegate.is_some() {
             let owners = host.member_owners(&edge, contract, reader, &reach)?;
             missing = owners.missing;
             owners.found.into_values().collect()
