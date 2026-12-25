@@ -6693,6 +6693,7 @@ pub(super) mod tests {
             case,
             AuthorityCase::Delegate
                 | AuthorityCase::DelegateWriter
+                | AuthorityCase::DelegateToPublic
                 | AuthorityCase::DelegateVerbs(_)
                 | AuthorityCase::Revoked
         );
@@ -6706,9 +6707,12 @@ pub(super) mod tests {
         let (chain, scope) = if delegated {
             let start = crate::lifecycle::now() / 1000 * 1000;
             let scope = Scope {
-                reads: Some(vec![owner.did().clone()]),
+                reads: Some(match case {
+                    AuthorityCase::DelegateToPublic => vec![],
+                    _ => vec![owner.did().clone()],
+                }),
                 verbs: match case {
-                    AuthorityCase::DelegateWriter => Covered::All,
+                    AuthorityCase::DelegateWriter | AuthorityCase::DelegateToPublic => Covered::All,
                     AuthorityCase::DelegateVerbs(verbs) => {
                         let verbs = verbs.iter().map(|&(lineage, verb)| (lineage, verb.into()));
                         Covered::Only(verbs.collect())
@@ -18735,6 +18739,84 @@ export const Reader=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// The answer to a request makes events due for the person who began the
+    /// chain. If a delegate began it, they have the delegate's limits (VIEW-90),
+    /// also if its session has ended in the meantime.
+    #[tokio::test]
+    async fn what_follows_an_answer_keeps_the_limits_of_the_session_that_asked() -> HostResult<()> {
+        use commonfabric_core_store::schema::Value;
+        let code = r#"
+import {pattern,handler,once,generateText,type PatternState,type Default,type PerUser,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type Mine=PerUser<Confidential<Default<string,"">,Own>>;
+interface State {tasks:Default<{text:string}[],[]>; kept:Default<{answer:string}[],[]>; secret:Mine; copied:Mine}
+const write=handler<void,State>((_,s)=>{s.secret="private";});
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"fig"});});
+const copy=handler<void,State>((_,s)=>{s.copied=s.secret;});
+const copyLater=handler<{text:string},State>((_,s)=>{s.copied=s.secret;});
+const keep=handler<{text:string},State>(({text},s)=>{s.kept.push({answer:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const later=copyLater(s),store=keep(s);
+ return {write:write(s),add:add(s),copy:copy(s),later,store,
+ runs:s.tasks.map(task=>{
+  const text=generateText({prompt:task.text}).result;
+  return {copied:once<PerUser<boolean>>(later,text?{text}:undefined,task.text).pending,
+  kept:once<PerUser<boolean>>(store,text?{text}:undefined,task.text).pending};
+ })};
+});"#;
+        for ended in [false, true] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, person, _output) = connect(&host);
+            let (lease, delegate, _replies) =
+                connect_writer(&host, AuthorityCase::DelegateToPublic);
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            let shared = &directory.shared;
+            let space = RuleSpace::install(&directory, &person, code, |_| {}).await?;
+            space.open_to_all(dir.path())?;
+            let asked = Arc::new(Mutex::new(vec![]));
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            space.connect_services(shared, &mut turn, &person, &[(7, "model")], &asked)?;
+            space.submit(shared, &mut turn, 1, &person, "write")?;
+            // The delegate itself may not do this.
+            let refusal = space.refusal(shared, &mut turn, (2, &delegate), "copy", None)?;
+            assert!(refusal.is_some());
+            space.submit(shared, &mut turn, 3, &delegate, "add")?;
+            if ended {
+                drop(lease);
+                assert!(!delegate.active());
+            }
+
+            shared.deliver(turn);
+            rules_have_run(shared).await?;
+            assert_eq!(*asked.lock().unwrap(), [7]);
+            let turn = shared.turn(space.id).await.unwrap();
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let holds = |field: &str, text: &str| -> HostResult<bool> {
+                let rows = store.read(|s| s.scan_relation(space.relation(field)))?;
+                let text = Value::text(&text.into());
+                Ok(rows
+                    .iter()
+                    .any(|row| row.fields.values().any(|v| *v == text)))
+            };
+            assert!(holds("answer", "fruit")?, "ended {ended}");
+            let secrets = store.read(|s| s.scan_relation(space.relation("secret")))?;
+            let secret = Value::text(&"private".into());
+            let fields = secrets.iter().flat_map(|row| row.fields.values());
+            // The person's own row has both fields.
+            assert_eq!(fields.filter(|v| **v == secret).count(), 1, "ended {ended}");
+            // The delegate's call, and the event that kept the answer.
+            let events = 1..=commonfabric_core_store::events::reserved_bound(store)?;
+            let mut recorded = 0;
+            for ingress in events {
+                recorded += usize::from(store.event_provenance(ingress)?.is_some());
+            }
+            assert!(recorded >= 2, "ended {ended}: {recorded}");
+        }
+        Ok(())
+    }
+
     /// Sends the answer of a model that is asked about the number of a board.
     const MODEL_READER: &str = r#"
 import {pattern,handler,once,generateText,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
@@ -21003,6 +21085,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         ReadsFor(u8, SpaceId),
         Delegate,
         DelegateWriter,
+        /// A delegate that may write and reads only what everybody may read.
+        DelegateToPublic,
         /// A session that covers one verb.
         Verb([u8; 32], &'static str),
         /// A delegate that covers these verbs.
