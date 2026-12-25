@@ -8926,6 +8926,64 @@ export const Page = pattern((s:PatternState<State>)=>({
     .await;
 }
 
+// Each instance has its own pattern, and most of them compute what they show.
+#[tokio::test]
+async fn a_root_shows_what_the_instances_in_its_list_compute() {
+    each_front(|rooted, elsewhere| async move {
+        let source = r#"
+import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type RequiresOwner,UI} from "@commonfabric/pattern-language";
+type Note = InstanceRef<{shown:string}>;
+type State = {notes:Default<{note:Note}[],[]>};
+const show = handler<RequiresOwner<{shown:Note}>,State>(({shown},s)=>{s.notes.push({note:shown});});
+export const Page = pattern((s:PatternState<State>)=>({
+    show:show(s),
+    [UI]: <ul>{s.notes.map(n=><li>{isUnavailable(n.note.shown)?"gone":n.note.shown}</li>)}</ul>
+}));
+"#;
+        let titled = "title:string";
+        let count = "count:Default<number,0>";
+        let lines = "lines:Default<{text:string}[],[]>";
+        let both = format!("{titled};{lines}");
+        let notes = [
+            (titled, "s.title", "first"),
+            (titled, "s.title+\"!\"", "first!"),
+            (count, "`count ${s.count}`", "count 0"),
+            (lines, "`lines ${s.lines.length}`", "lines 0"),
+            (both.as_str(), "`${s.title} ${s.lines.length}`", "first 0"),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let mut front = Front::new(dir.path(), source, NOTE, rooted, elsewhere).await;
+        let mut owner = front.server.connect(1).await;
+        let mut early = [front.read(1).await.0, front.read(2).await.0];
+        for (n, (state, shown, _)) in (0..).zip(notes) {
+            let note = format!(
+                r#"
+import {{pattern,type Default,type PatternState}} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{{{state}}}>)=>({{shown:{shown}}}));
+"#
+            );
+            let place = front.spaces[1];
+            let card = pattern(&mut owner, place, &note, 40 + n).await;
+            let title = [("title", text("first"))];
+            let title = if state.contains(titled) { &title[..] } else { &[] };
+            let note = instance(&mut owner, place, &card, 50 + n, title).await;
+            front.show(front.app, note, 60 + n).await;
+            let expected = notes[..=usize::from(n)].iter().map(|note| note.2);
+            for (reader, viewer) in early.iter_mut().zip([1, 2]) {
+                page_shows(reader, notes[usize::from(n)].2).await;
+                let ServerMessage::First(page) = front.open(viewer).await else {
+                    panic!("the page did not open")
+                };
+                for expected in expected.clone() {
+                    assert_value(&page.rows, text(expected));
+                }
+                assert!(!contains_value(&page.rows, text("gone")));
+            }
+        }
+    })
+    .await;
+}
+
 // A front page can show the titles of the front pages of other spaces.
 #[tokio::test]
 async fn a_root_reads_the_root_of_another_space() {
