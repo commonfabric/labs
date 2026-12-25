@@ -629,13 +629,17 @@ impl<'a> Lower<'a, '_> {
         if name == "hasIntegrity" {
             let hint = "test integrity in the body of a pattern or a handler";
             let requirement = self.required(f, c, hint)?;
-            let (mut value, names) = self.fields_of(f, args[0])?;
-            let fields = names.into_iter().rev().map(|name| (value.clone(), name));
-            let mut rest: Vec<_> = fields.collect();
-            if let Some((source, name)) = rest.pop() {
-                value = self.member(f, source, &name, c.span)?;
+            let (value, mut names) = self.fields_of(f, args[0])?;
+            if names.is_empty() {
+                names = self.record_fields(value.ty);
             }
-            return self.each_meets(f, value, rest, requirement, c.span);
+            if names.is_empty() {
+                return self.meets(f, &value, requirement, c.span);
+            }
+            let fields = names.into_iter().rev().map(|name| (value.clone(), name));
+            let fields = fields.collect();
+            let found = self.literal(f, TypeDef::Bool, Literal::Bool { value: false });
+            return self.each_meets(f, fields, Some(found), requirement, c.span);
         }
         // RULING-PENDING(LABEL-92) Check evidence before the listing takes a value.
         if name == "requireIntegrity" {
@@ -763,25 +767,22 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("expected an integrity policy"))
     }
 
-    /// Whether `value` meets the requirement, and then each of the fields in
-    /// `rest`, from the last to the first. A record meets it if each of its
-    /// fields does. No field is read after one that does not.
-    fn each_meets(
+    /// The names of the fields of a record type.
+    fn record_fields(&self, ty: TypeId) -> Vec<String> {
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Record { .. } => self.names.get(&ty).cloned().unwrap_or_default(),
+            _ => vec![],
+        }
+    }
+
+    /// Whether the label of `value` meets the requirement.
+    fn meets(
         &mut self,
         f: &mut Frame,
-        mut value: Value,
-        mut rest: Vec<(Value, String)>,
+        value: &Value,
         requirement: PolicyId,
         span: Span,
     ) -> Result<Value> {
-        while matches!(self.plan.types[value.ty.0 as usize], TypeDef::Record { .. })
-            && let Some(names) = self.names.get(&value.ty).filter(|names| !names.is_empty())
-        {
-            let fields = names.iter().rev().map(|name| (value.clone(), name.clone()));
-            rest.extend(fields);
-            let (source, name) = rest.pop().unwrap();
-            value = self.member(f, source, &name, span)?;
-        }
         if self.leads_to_a_row(value.ty) {
             // The label of a reference says who chose the row.
             return Err(self.plan_error(
@@ -793,19 +794,83 @@ impl<'a> Lower<'a, '_> {
                  `row !== undefined && hasIntegrity<Claim>(row)` for a row that can be missing",
             ));
         }
-        let boolean = self.ty(TypeDef::Bool);
         let meets = Operation::LabelMeets {
             value: value.id,
             requirement,
         };
-        let meets = f.push(boolean, meets, value.trace);
-        let Some((source, name)) = rest.pop() else {
-            return Ok(meets);
+        Ok(f.push(self.ty(TypeDef::Bool), meets, value.trace.clone()))
+    }
+
+    /// Whether each of the fields in `rest`, from the last to the first, meets
+    /// the requirement. A record in a field meets it if each of its own fields
+    /// does. No field is read after one that does not.
+    ///
+    /// An optional field without a value needs no evidence. If no field has a
+    /// value, the answer is no, because nothing says who wrote the record.
+    /// `found` tells whether an earlier field had one, and is `None` once that is
+    /// certain.
+    fn each_meets(
+        &mut self,
+        f: &mut Frame,
+        mut rest: Vec<(Value, String)>,
+        mut found: Option<Value>,
+        requirement: PolicyId,
+        span: Span,
+    ) -> Result<Value> {
+        let boolean = self.ty(TypeDef::Bool);
+        let value = loop {
+            let Some((source, name)) = rest.pop() else {
+                return Ok(match found {
+                    Some(found) => found,
+                    None => self.literal(f, TypeDef::Bool, Literal::Bool { value: true }),
+                });
+            };
+            let value = self.member(f, source, &name, span)?;
+            let names = self.record_fields(value.ty);
+            if names.is_empty() {
+                break value;
+            }
+            rest.extend(names.into_iter().rev().map(|name| (value.clone(), name)));
         };
+        let meets = if matches!(
+            self.plan.types[value.ty.0 as usize],
+            TypeDef::Optional { .. }
+        ) {
+            let some = Operation::OptionalIsSome { value: value.id };
+            let some = f.push(boolean, some, value.trace.clone());
+            found = match found {
+                Some(found) => {
+                    let mut trace = some.trace.clone();
+                    trace.extend(found.trace.iter().cloned());
+                    let [yes, no] = [some.id, found.id].map(|id| Exit::Yield { value: Some(id) });
+                    let yes = self.forwarding_arm(f, Some(boolean), yes)?;
+                    let no = self.forwarding_arm(f, Some(boolean), no)?;
+                    let condition = some.id;
+                    Some(f.push(boolean, Operation::If { condition, yes, no }, trace))
+                }
+                None => None,
+            };
+            let mut present = self.branch_frame(f, 0)?;
+            present.branch.extend(some.trace.iter().cloned());
+            let meets = self.meets(&mut present, &value, requirement, span)?;
+            let mut absent = self.branch_frame(f, 1)?;
+            let yes = self.literal(&mut absent, TypeDef::Bool, Literal::Bool { value: true });
+            let test = Operation::If {
+                condition: some.id,
+                yes: Box::new(present.arm(boolean, Some(meets.id))),
+                no: Box::new(absent.arm(boolean, Some(yes.id))),
+            };
+            f.push(boolean, test, meets.trace)
+        } else {
+            found = None;
+            self.meets(f, &value, requirement, span)?
+        };
+        if rest.is_empty() && found.is_none() {
+            return Ok(meets);
+        }
         let mut other = self.branch_frame(f, 0)?;
         other.branch.extend(meets.trace.iter().cloned());
-        let next = self.member(&mut other, source, &name, span)?;
-        let others = self.each_meets(&mut other, next, rest, requirement, span)?;
+        let others = self.each_meets(&mut other, rest, found, requirement, span)?;
         let mut trace = meets.trace.clone();
         trace.extend(others.trace.iter().cloned());
         let exit = Exit::Yield {

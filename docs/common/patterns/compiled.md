@@ -1998,10 +1998,10 @@ pattern can treat other values differently instead of losing them. With
 page shows who wrote a text:
 `{hasIntegrity<Author>(note.text) ? "You wrote this" : "From somebody else"}`.
 Call it in the body of a pattern or a handler. A row or a record has the claim
-if each of its fields does. An optional field without a value has no claim, so a
-row with one is not found by
-`s.notes.filter((note) => hasIntegrity<Author>(note))`. Test the fields that
-matter instead: `s.notes.filter((note) => hasIntegrity<Author>(note.text))`.
+if each of its fields does. An optional field without a value does not count, so
+`s.notes.filter((note) => hasIntegrity<Author>(note))` finds a note with an empty
+field too. If somebody else may edit a note and empties such a field, the note
+still counts as yours. A row without any value has no claim.
 
 `hasIntegrity` does not support a list of rows or a record with a row in a field
 yet. Their references tell who chose the row and not who wrote it. Test the row

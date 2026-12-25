@@ -27,7 +27,8 @@ fn source(event: &str, handler: &str, shown: &str) -> CompileRequest {
 type Author = readonly [{{ kind: "authored-by"; subject: CurrentPrincipal }}];
 interface Note {{ text: string; tag: string }}
 interface Pin {{ note: Note }}
-type State = {{ mine: Default<string, "">; signed: Default<boolean, false>; count: Default<number, 0>; notes: Default<Note[], []>; pins: Default<Pin[], []>; last?: Note }};
+interface Draft {{ title?: string; note?: string }}
+type State = {{ mine: Default<string, "">; signed: Default<boolean, false>; count: Default<number, 0>; notes: Default<Note[], []>; pins: Default<Pin[], []>; drafts: Default<Draft[], []>; last?: Note }};
 const keep = handler<{{ note: Note }}, State>(({{ note }}, s) => {{ {event} }});
 const judge = handler<void, State>((_, s) => {{ {handler} }});
 export default pattern((s: PatternState<State>) => ({{ judge: judge(s), keep: keep(s), [UI]: <main>{shown}</main> }}));"#
@@ -56,6 +57,12 @@ fn a_view_and_a_handler_compare_the_label_of_a_value() {
             "s.signed = hasIntegrity<Author>({ a: { b: s.mine, c: s.mine }, d: s.mine });",
             "",
             3,
+        ),
+        // An optional field is compared if it has a value.
+        (
+            "s.signed = false;",
+            "{s.drafts.map((draft) => <p>{hasIntegrity<Author>(draft) ? 'whole' : 'part'}</p>)}",
+            2,
         ),
     ] {
         let (_, plan) = accepted(&page(handler, shown));

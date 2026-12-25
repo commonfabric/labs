@@ -1131,9 +1131,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
   wants both cases: it is true when the value carries `R`, and where it is
   true the value's type is `Integrity<T, R>`. A row or a record carries `R`
-  when each of its fields does, also with different witnesses. The compiler
-  refuses a value that refers to rows, because the label of a reference is not
-  the label of the row. A view and a handler can call it, and the answer has
+  when each of its fields does, also with different witnesses. An optional
+  field without a value is left out of the test, and a record without any
+  value does not carry `R`. The compiler refuses a value that refers to rows,
+  because the label of a reference is not the label of the row. A view and a handler can call it, and the answer has
   the confidentiality of the value (LABEL-92). The spelling of `hasIntegrity`
   is a placeholder. This requirement is proposed with LABEL-92.
 - **LANG-92.** A value that is not available (VIEW-79) is read only through

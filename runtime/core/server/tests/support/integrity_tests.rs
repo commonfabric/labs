@@ -145,11 +145,10 @@ async fn each_viewer_finds_the_rows_that_they_wrote() {
     }
 }
 
-/// An optional field without a value has no author. That makes the answer for the
-/// whole row false, and does not change the answer for another field.
+/// An optional field without a value needs no author. A row counts by the values
+/// that it has.
 #[tokio::test]
-async fn an_empty_optional_field_has_no_claim() {
-    const EMPTY: bool = false;
+async fn an_empty_optional_field_needs_no_claim() {
     let line = "interface Line {text:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof add>>}";
     let two = r#"
 type Writers = readonly [typeof add,typeof full];
@@ -175,9 +174,42 @@ export const Page"#;
     for (text, shows) in [
         ("mine long", true),
         ("yes long", true),
-        ("mine short", EMPTY),
+        ("mine short", true),
         ("yes short", true),
     ] {
         assert_eq!(paints(&shown, text), shows, "{text}");
+    }
+}
+
+/// A row in which nobody wrote anything belongs to no viewer.
+#[tokio::test]
+async fn a_row_without_any_value_has_no_claim() {
+    const LINES: &str = r#"
+import {pattern,handler,hasIntegrity,UI,type PatternState,type AuthoredByCurrentUser,type WriteAuthorizedBy,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Author = readonly [{kind:"authored-by";subject:CurrentPrincipal}];
+type Written = AuthoredByCurrentUser<WriteAuthorizedBy<string,readonly [typeof first,typeof second,typeof blank]>>;
+interface Line {text?:Written;note?:Written}
+type State = {lines:Line[]};
+const first = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
+const second = handler<{text:string},State>(({text},s)=>{s.lines.push({note:text});});
+const blank = handler<void,State>((_,s)=>{s.lines.push({});});
+export const Page = pattern((s:PatternState<State>)=>({
+    first:first(s),second:second(s),blank:blank(s),
+    [UI]:<main>{s.lines.map(line=><p>{`${hasIntegrity<Author>(line) ? "mine" : "other"} ${line.text ?? line.note ?? "blank"}`}</p>)}</main>
+}));
+export default Page;
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = PlanLock::new(hex::encode([100; 32])).unwrap();
+    let lock = save_with(&mut owner, space, LINES, 1, lock).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    call(&mut owner, app, "first", 3, texts(&[("text", "one")])).await;
+    call(&mut owner, app, "second", 4, texts(&[("text", "two")])).await;
+    call(&mut owner, app, "blank", 5, vec![]).await;
+    let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
+    for text in ["mine one", "mine two", "other blank"] {
+        assert!(paints(&shown, text), "{text}");
     }
 }
