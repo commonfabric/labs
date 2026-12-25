@@ -2,12 +2,45 @@
 //! and the final projection of item holes and event arguments.
 use super::*;
 use crate::lower::search::Ranker;
+use commonfabric_core_verify::{Lookup, Operand};
 mod indexed;
 
 pub(super) struct CollectionRows {
     owned: bool,
     search: bool,
     equality: bool,
+}
+
+/// Whether the plan's interface names the index of `read`, or `None` if no
+/// index serves the query.
+pub(super) fn declares_read(plan: &ExecutablePlan, query: QueryId, read: &Lookup) -> Option<bool> {
+    let relation = &plan.relations[&read.relation];
+    let nodes = &plan.queries[&query].nodes;
+    let projects = matches!(
+        nodes.last().map(|n| &n.operator),
+        Some(Operator::Project { filter: false, .. })
+    );
+    let one_test = match read.filter.tests.as_slice() {
+        [] => true,
+        [test] => {
+            !relation.fields[&test.field].ty.optional
+                && matches!(test.value, Operand::Argument { .. })
+                && (!projects || read.window.is_some())
+        }
+        _ => false,
+    };
+    if !one_test || read.filter.conditional {
+        // An older verifier refuses a declared read of these forms. The server
+        // finds the index without the entry, but only for such a list.
+        let served = relation.scope == Scope::PerSpace
+            && commonfabric_core_verify::plain_columns(plan, relation);
+        return served.then_some(false);
+    }
+    // The same holds for a window whose rows are mapped before the view draws
+    // them.
+    let mapped = matches!(nodes.as_slice(), [.., before, _]
+        if matches!(before.operator, Operator::Map { .. }));
+    Some(!(mapped && projects))
 }
 
 #[derive(Clone, Default)]
@@ -1092,6 +1125,9 @@ impl<'a> Lower<'a, '_> {
         for (id, read) in reads {
             let relation = read.relation;
             let def = &self.plan.relations[&relation];
+            let Some(declared) = declares_read(&self.plan, id, &read) else {
+                continue;
+            };
             let existing = def.indexes.iter().find_map(|(&id, index)| {
                 matches!(index,IndexDef::Ordered{keys} if read.accepts(def,keys)).then_some(id)
             });
@@ -1107,9 +1143,9 @@ impl<'a> Lower<'a, '_> {
                             0
                         }
                 });
-                if let Some(eq) = &read.equality {
+                for test in &read.filter.tests {
                     number = number.rotate_left(13)
-                        ^ eq.field.0.wrapping_mul(0x9e3779b1)
+                        ^ test.field.0.wrapping_mul(0x9e3779b1)
                         ^ keys.len() as u32;
                 }
                 while indexes.contains_key(&SearchIndexId(number)) {
@@ -1119,14 +1155,7 @@ impl<'a> Lower<'a, '_> {
                 indexes.insert(index, IndexDef::Ordered { keys });
                 index
             });
-            // An older verifier refuses a declared read of a window whose
-            // rows are mapped before the view draws them. The server finds
-            // the index without it.
-            let nodes = &self.plan.queries[&id].nodes;
-            if let [.., before, last] = nodes.as_slice()
-                && matches!(before.operator, Operator::Map { .. })
-                && matches!(last.operator, Operator::Project { .. })
-            {
+            if !declared {
                 continue;
             }
             self.plan

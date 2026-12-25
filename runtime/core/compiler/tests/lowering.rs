@@ -10909,8 +10909,64 @@ fn t_plan_25_mail_thread_uses_the_conversation_and_sent_time() {
             plan.queries[&id]
         );
         let read = commonfabric_core_verify::row_lookup(&plan, id).unwrap();
-        assert_eq!(read.equality.is_some(), name == "thread");
+        assert_eq!(read.filter.tests.len(), usize::from(name == "thread"));
         assert!(read.sort.is_some());
+    }
+}
+
+/// The key of an index has a column for each test of a filter. A verifier that
+/// knows filters of one test only refuses a declared read of the others.
+#[test]
+fn t_plan_101_a_filter_of_several_tests_has_one_key() {
+    use commonfabric_core_ir::plan::IndexDef;
+    let source = |filter: &str| {
+        format!(
+            r#"import {{pattern,UI,type PatternState,type Default}} from "@commonfabric/pattern-language";
+            type Item={{room:string,rank:number,open:boolean,tag?:string,kind:"a"|"b"}};
+            export default pattern((s:PatternState<{{items:Default<Item[],[]>,room:Default<string,"">,on:Default<boolean,true>}}>)=>({{
+                [UI]:<div>{{s.items.{filter}.map((r)=><i>{{r.rank}}</i>)}}</div>
+            }}));"#
+        )
+    };
+    let keys = |filter: &str| {
+        let (_, plan) = accepted(&request(&source(filter)));
+        assert!(plan.interface.index_reads.is_empty(), "{filter}");
+        let (relation, _) = plan
+            .relations
+            .iter()
+            .find(|(_, r)| r.fields.len() == 5)
+            .unwrap();
+        let ordered = plan.relations[relation].indexes.values();
+        let mut keys = ordered.filter_map(|index| match index {
+            IndexDef::Ordered { keys } => Some(keys.len()),
+            _ => None,
+        });
+        let first = keys.next();
+        assert_eq!(keys.next(), None, "{filter}");
+        first
+    };
+    // Each has the tested fields and the row's identity.
+    for (filter, columns) in [
+        ("filter((r)=>r.room===s.room)", 2),
+        ("filter((r)=>r.open)", 2),
+        ("filter((r)=>r.tag===undefined)", 2),
+        ("filter((r)=>r.tag===s.room)", 2),
+        ("filter((r)=>s.on&&r.room===s.room)", 2),
+        ("filter((r)=>r.room===s.room&&!r.open)", 3),
+        ("filter((r)=>r.room===s.room).filter((r)=>r.open)", 3),
+        ("filter((r)=>r.room===s.room&&r.open&&r.kind==='a')", 4),
+    ] {
+        assert_eq!(keys(filter), Some(columns), "{filter}");
+    }
+    for filter in [
+        "filter((r)=>r.room===s.room||r.open)",
+        "filter((r)=>r.room!==s.room)",
+        "filter((r)=>r.rank>1&&r.open)",
+        "filter((r)=>r.tag!==undefined)",
+        "filter((r)=>r.room===s.room&&r.room==='x')",
+        "filter(()=>s.on)",
+    ] {
+        assert_eq!(keys(filter), None, "{filter}");
     }
 }
 

@@ -2601,6 +2601,195 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
         }
     }
 
+    /// Each view selects with several tests. The rows that the index finds have
+    /// to draw the same page, with the same labels, as all rows do. The labels
+    /// of a list say something about rows that the page does not show.
+    #[test]
+    fn a_page_of_several_tests_is_the_page_of_all_rows() {
+        use commonfabric_core_store::schema::{Index, RelationKey};
+        let (plan, lock) = compile_links(
+            r#"
+import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+type Item={room:string,rank:number,open:boolean,tag?:string,kind:"a"|"b"};
+export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,room:Default<string,"x">,on:Default<boolean,true>}>)=>({
+    open:s.items.filter(r=>r.room===s.room&&r.open).map(r=>r.rank),
+    closed:s.items.filter(r=>!r.open&&r.kind==="a"&&r.room===s.room).map(r=>r.rank),
+    untagged:s.items.filter(r=>r.tag===undefined&&r.room===s.room).map(r=>r.rank),
+    tagged:s.items.filter(r=>r.tag===s.room).map(r=>r.rank),
+    before:s.items.filter(r=>s.on&&r.room===s.room).map(r=>r.rank),
+    after:s.items.filter(r=>r.room===s.room&&s.on&&r.open).map(r=>r.rank),
+    twice:s.items.filter(r=>r.room===s.room).filter(r=>r.open).map(r=>r.rank),
+    top:s.items.filter(r=>r.room===s.room&&r.open).toSorted((a,b)=>b.rank-a.rank).slice(0,3).map(r=>r.rank),
+    topBefore:s.items.filter(r=>s.on&&r.room===s.room).toSorted((a,b)=>b.rank-a.rank).slice(0,3).map(r=>r.rank),
+}));
+"#,
+        );
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let relation = RelationId(lock.relations.active["entry#Feed.items"]);
+        let definition = &plan.relations[&relation];
+        let fields = &lock.fields[&relation.0].active;
+        let key = RelationKey {
+            lineage: plan.header.lineage,
+            relation,
+        };
+        let instance = [2; 32];
+        let member = link_member(1);
+        let secret = Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
+                member.principal.clone(),
+            )]],
+            ..Default::default()
+        };
+        let mut seed = 7u64;
+        let mut next = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % below
+        };
+        let mut narrowed = BTreeMap::new();
+        for round in 0..24 {
+            let mut store = Store::open_in_memory().unwrap();
+            store.install_plan(&plan).unwrap();
+            let mut classes = LabelStore::open(&store).unwrap();
+            let private = classes
+                .write(&mut store, |tx| tx.intern_class(secret.clone()))
+                .unwrap()
+                .0;
+            let indexes = store.indexes(key).unwrap();
+            store
+                .write(|w| {
+                    for n in 0..12u64 {
+                        let mut id = [0; 32];
+                        id[..8].copy_from_slice(&n.to_be_bytes());
+                        let mut row = crate::exec_core::empty(id, instance, 0, &indexes);
+                        row.occurrence = Some(n.to_be_bytes().to_vec());
+                        let mut text = |of: [&str; 2]| Value::text(&of[next(2) as usize].into());
+                        row.fields.insert(fields["room"], text(["x", "y"]));
+                        let tag = text(["x", "y"]);
+                        row.fields.insert(fields["open"], Value::Bool(next(2) == 0));
+                        row.fields
+                            .insert(fields["kind"], Value::Enum(next(2) as u32));
+                        row.fields
+                            .insert(fields["rank"], Value::number(next(5) as f64));
+                        if next(2) == 0 {
+                            row.fields.insert(fields["tag"], tag);
+                        }
+                        // Some rounds have only public rows.
+                        let mut class = || {
+                            if round % 4 != 0 && next(4) == 0 {
+                                private
+                            } else {
+                                0
+                            }
+                        };
+                        row.labels.existence = class();
+                        for &field in fields.values() {
+                            row.field_labels.insert(field, class());
+                        }
+                        for (index, visibility) in &mut row.visibility {
+                            let columns = match index {
+                                Index::Declared(id) => {
+                                    match &definition.indexes[&SearchIndexId(*id)] {
+                                        IndexDef::Ordered { keys } => keys.as_slice(),
+                                        _ => &[],
+                                    }
+                                }
+                                _ => &[],
+                            };
+                            let read = columns.iter().filter_map(|key| match key.column {
+                                OrderColumn::Field { field } => Some(row.field_labels[&field.0]),
+                                _ => None,
+                            });
+                            *visibility = read.fold(row.labels.existence, u32::max);
+                        }
+                        w.upsert(key, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let mut labels = LabelDictionary::new();
+            let resolved = [
+                (0, labels.public()),
+                (private, labels.intern(secret.clone()).unwrap()),
+            ];
+            let resolved = resolved.into();
+            let mut policy = BrowserPolicy {
+                instance,
+                ..Default::default()
+            };
+            let mut inputs = vec![];
+            bind_locked_inputs(
+                &plan,
+                &lock,
+                &mut policy,
+                &Default::default(),
+                &mut inputs,
+                &labels.public(),
+            )
+            .unwrap();
+            let on = &policy.inputs[&InputId(lock.exports.active["input:entry#Feed.on"])];
+            let row = inputs.iter_mut().find(|r| r.relation == on.relation);
+            let row = &mut row.unwrap().row;
+            row.fields.insert(on.field.0, Value::Bool(round % 3 != 0));
+            let (session, display) = policy.session(&member, 0, &labels).unwrap();
+            let viewer = cursor::Viewer {
+                store: &classes,
+                clearance: &display,
+                has_read_grant: false,
+                grant: None,
+                admits: &|_| true,
+                delegated: &|_| false,
+            };
+            for (name, &view) in &lock.views.active {
+                let root = ViewId(view);
+                let projected = cursor::projected_windows(&plan);
+                let named = cursor::view(&plan, root, &[], None, &projected).unwrap();
+                let lock = lock.to_json().unwrap();
+                let load = cursor::loaded(&plan, Some(lock.as_bytes()), named, None).unwrap();
+                let window = load.windows.get(&relation).expect(name);
+                let prefix = cursor::prefix(&plan, window, &policy, &inputs, &viewer).expect(name);
+                let page = store
+                    .read(|s| cursor::window_rows(s, &viewer, key, window, 0, &instance, &prefix))
+                    .unwrap();
+                let shared = store
+                    .read(|s| cursor::configured_window(s, key, window, 0, &prefix))
+                    .unwrap();
+                let request = BrowserSubscription {
+                    id: 1,
+                    space: vec![1; 32],
+                    instance: instance.to_vec(),
+                    plan: verified.hash(),
+                    view: root,
+                    params: vec![],
+                    window: Default::default(),
+                };
+                let mut evaluate = |rows: Vec<commonfabric_core_store::binding::Row>| {
+                    let rows = rows.into_iter().map(|row| ConfirmedRow {
+                        relation,
+                        row: row.into(),
+                    });
+                    let rows = inputs.clone().into_iter().chain(rows);
+                    let world =
+                        client::materialize(&policy, &plan, rows, &mut labels, &resolved).unwrap();
+                    let identity = SpaceIdentity::new(&[7; 32]);
+                    let bindings = Default::default();
+                    let authority = Default::default();
+                    let eval = Evaluator::new(
+                        &verified, &world, &session, &identity, &bindings, &authority,
+                    );
+                    view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap()
+                };
+                let full = evaluate(store.read(|s| s.scan_relation(key)).unwrap());
+                for rows in [page, shared].into_iter().flatten() {
+                    let loaded = narrowed.entry(name.clone()).or_insert(usize::MAX);
+                    *loaded = rows.len().min(*loaded);
+                    assert_eq!(evaluate(rows), full, "{name} in round {round}");
+                }
+            }
+        }
+        assert_eq!(narrowed.len(), lock.views.active.len(), "{narrowed:?}");
+        assert!(narrowed.values().all(|&rows| rows < 6), "{narrowed:?}");
+    }
+
     #[test]
     fn an_empty_configured_page_observes_the_confidential_filter() {
         check_page(Page::Empty);
@@ -2648,8 +2837,9 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
         match case {
             Page::Empty => {}
             Page::Scan => {
-                // The other query still owns the same physical index.
-                plan.interface.index_reads.remove(&query);
+                plan.interface.index_reads.clear();
+                let indexes = &mut plan.relations.get_mut(&relation).unwrap().indexes;
+                indexes.clear();
             }
             Page::Nested => {
                 let mut window = plan.queries[&plan.views[&page].query]

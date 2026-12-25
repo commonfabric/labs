@@ -351,7 +351,9 @@ fn window() -> SortedWindow {
         relation: REL,
         index: Index::Declared(1),
         rows: Some(1),
-        equality: None,
+        tests: vec![],
+        unconditional: 0,
+        conditional: false,
         sorted: true,
     }
 }
@@ -685,7 +687,8 @@ fn reader_page(
 ) -> Option<Vec<Row>> {
     let window = SortedWindow {
         rows: Some(count),
-        equality: Some((KEY, Bound::Value(Value::number(1.)))),
+        tests: vec![(KEY, Bound::Value(Value::number(1.)))],
+        unconditional: 1,
         ..window()
     };
     reader

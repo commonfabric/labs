@@ -523,6 +523,13 @@ an `Apply`.
   the bytes it adds for each row (STORE-33). A filter that compares no
   field for equality, and an order over a computed value, declare no index
   here. They are the cases of VIEW-17 and VIEW-19.
+
+  A filter compares a field for equality when it tests a boolean field or its
+  negation, and when it compares an optional field with `undefined`, because
+  the rows without a value have a range of their own (CORE-91). Tests joined
+  with `&&`, and filters that follow each other, give one key with up to four
+  fields. A condition in the filter that reads no row does not change the key:
+  the core runs the whole filter on the rows of the range.
 - **PLAN-29.** A derived value that reads the viewer is a query with the
   viewer as a bound parameter and is marked `viewer_dependent`. The part of
   it that does not read the viewer is a separate query, so the core can

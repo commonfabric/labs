@@ -10,7 +10,7 @@ use commonfabric_core_abi::describe::{
 use commonfabric_core_exec::roles::Role;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::events::PrincipalId;
-use commonfabric_core_verify::upgrade::Arguments;
+use commonfabric_core_verify::{Operand, upgrade::Arguments};
 pub(crate) use delivery::Delivery;
 pub use space::{ROW, ReferencedRow};
 pub(crate) use space::{clearance, clearance_at, visible, visible_in};
@@ -621,17 +621,25 @@ pub(crate) fn describe_plan(
             .collect();
         let expr = commonfabric_core_verify::row_lookup(plan, query)?;
         let mut expression = export.name.clone();
-        if let Some(eq) = expr.equality {
-            let source = match eq.argument {
-                QueryArgument::Constant { id } => format!("constant({})", id.0),
-                QueryArgument::Parameter { id } => format!("parameter({})", id.0),
-                _ => return None,
+        let mut tests = Vec::new();
+        for test in &expr.filter.tests {
+            let value = match &test.value {
+                Operand::Argument { argument, member } => {
+                    let source = match argument {
+                        QueryArgument::Constant { id } => format!("constant({})", id.0),
+                        QueryArgument::Parameter { id } => format!("parameter({})", id.0),
+                        _ => return None,
+                    };
+                    let member = member.map_or_else(String::new, |n| format!(".{n}"));
+                    format!("{source}{member}")
+                }
+                Operand::Flag(value) => value.to_string(),
+                Operand::Absent => "undefined".into(),
             };
-            let member = eq.member.map_or_else(String::new, |n| format!(".{n}"));
-            expression.push_str(&format!(
-                " filter(field({}) === {source}{member})",
-                eq.field.0
-            ));
+            tests.push(format!("field({}) === {value}", test.field.0));
+        }
+        if !tests.is_empty() {
+            expression.push_str(&format!(" filter({})", tests.join(" && ")));
         }
         if let Some((field, direction)) = expr.sort {
             let order = if direction == Direction::Ascending {
