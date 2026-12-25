@@ -389,4 +389,39 @@ describe("Browsing on private pipes", () => {
     expect(JSON.stringify((await next()).result)).toContain("owner has taken");
     channel.close();
   });
+
+  for (
+    const [status, readable] of [
+      ["failed", false],
+      ["session-ended", false],
+      ["invalid", true],
+    ] as const
+  ) {
+    it(`${readable ? "reads" : "does not read"} the page after a hand-off that ended as "${status}"`, async () => {
+      const { channel, next } = pipes();
+      const browse = (id: string, input: Record<string, unknown>) =>
+        channel.receive({
+          id,
+          method: "browser",
+          params: { ...verified, input },
+        });
+      channel.receive({ id: "one", method: "openConsole", params: { person } });
+      await next();
+      browse("handoff", { action: "handoff", reason: "challenge" });
+      channel.receive({
+        id: (await next()).id,
+        result: { status, message: "ended" },
+      });
+      expect(JSON.stringify((await next()).result)).toContain(status);
+
+      browse("snapshot", { action: "snapshot" });
+
+      const reply = await next();
+      expect(reply.method === "browser").toBe(readable);
+      if (!readable) {
+        expect(JSON.stringify(reply.result)).toContain("owner has taken");
+      }
+      channel.close();
+    });
+  }
 });
