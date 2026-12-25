@@ -628,7 +628,7 @@ fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
     policy_parameters(plan.policies.values())
 }
 
-fn policy_parameters<'a>(
+pub(super) fn policy_parameters<'a>(
     policies: impl Iterator<Item = &'a PolicyDef>,
 ) -> impl Iterator<Item = &'a AtomParameter> {
     policies
@@ -685,7 +685,7 @@ fn reader_rules(plan: &ExecutablePlan, column: &FieldUse) -> Option<Vec<PolicyDe
         .collect()
 }
 
-fn resolve_roles<'a>(
+pub(super) fn resolve_roles<'a>(
     parameters: impl Iterator<Item = &'a AtomParameter>,
     bindings: &BTreeMap<InputId, Binding>,
     references: &References,
@@ -973,112 +973,6 @@ pub(crate) fn bind_roster(
         }
     }
     Some(())
-}
-
-/// The readers that the plan of a relation's owner declares, where the plan that
-/// reads the relation does not. That plan can be an earlier version: an instance
-/// keeps its version and can have a list of another one, and a branch keeps the
-/// versions that it was made with.
-#[derive(Default)]
-pub(crate) struct OwnerReaders {
-    rows: Option<Label>,
-    fields: BTreeMap<FieldId, Label>,
-}
-
-impl OwnerReaders {
-    /// Resolves the rules of `plan`, which the owner runs, for one reader. Leaves
-    /// out those that the plan `reads` has as well. Gives nothing if a rule cannot
-    /// be resolved.
-    pub fn resolve(
-        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
-        owner: &Instance,
-        relation: RelationId,
-        reader: &str,
-        labels: &LabelStore,
-        plan: &ExecutablePlan,
-        reads: &ExecutablePlan,
-    ) -> commonfabric_core_store::binding::Result<Option<Self>> {
-        // The owner's plan no longer has the relation, so it declares nothing.
-        let (Some(_), Some(def)) = (
-            plan.relations.get(&relation),
-            reads.relations.get(&relation),
-        ) else {
-            return Ok(Some(Self::default()));
-        };
-        let bindings = snapshot.bindings(owner.id)?;
-        // The rules for the presence of a row, or for one field. A field that a
-        // plan no longer has still has those of its relation.
-        let rules = |plan: &ExecutablePlan, field: Option<FieldId>| {
-            let def = plan.relations.get(&relation)?;
-            let row = &def.policies;
-            let floor = field.and_then(|id| def.fields.get(&id)?.floor);
-            let relation = field.and(row.declared_floor);
-            [row.existence, row.write_ceiling, relation, floor]
-                .into_iter()
-                .flatten()
-                .map(|id| plan.policies.get(&id).cloned())
-                .collect::<Option<Vec<_>>>()
-        };
-        let resolve = |field| {
-            let own = rules(reads, field);
-            let rules = rules(plan, field)?;
-            let mut label = Label::default();
-            if own.as_ref() == Some(&rules) {
-                return Some(label);
-            }
-            let parameters = policy_parameters(rules.iter());
-            let roles = resolve_roles(parameters, &bindings, &References::new(), Some(labels))?;
-            for rule in &rules {
-                let readers = exec_core::audience(rule, reader, &roles).ok()?;
-                label.confidentiality.extend(readers.confidentiality);
-            }
-            Some(label)
-        };
-        let restricts = |label: &Label| !label.confidentiality.is_empty();
-        Ok((|| {
-            let mut fields = BTreeMap::new();
-            for &field in def.fields.keys() {
-                let label = resolve(Some(field))?;
-                if restricts(&label) {
-                    fields.insert(field, label);
-                }
-            }
-            Some(Self {
-                rows: Some(resolve(None)?).filter(restricts),
-                fields,
-            })
-        })())
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_none() && self.fields.is_empty()
-    }
-
-    pub fn labels(&self) -> impl Iterator<Item = &Label> {
-        self.rows.iter().chain(self.fields.values())
-    }
-
-    /// Adds the readers to what the plan of `world` declares for `relation`.
-    pub fn restrict(
-        &self,
-        relation: RelationId,
-        world: &mut World,
-        labels: &mut LabelDictionary,
-    ) -> Option<()> {
-        if let Some(readers) = &self.rows {
-            let readers = labels.intern(readers.clone()).ok()?;
-            let declared = world.existence.get(&relation)?;
-            let joined = labels.join_ids(declared, &readers).ok()?;
-            world.existence.insert(relation, joined);
-        }
-        for (&field, readers) in &self.fields {
-            let declared = world.field_labels.get(&(relation, field))?;
-            let readers = labels.intern(readers.clone()).ok()?;
-            let joined = labels.join_ids(declared, &readers).ok()?;
-            world.field_labels.insert((relation, field), joined);
-        }
-        Some(())
-    }
 }
 
 /// Checks the source and role assignments before lending a collection.

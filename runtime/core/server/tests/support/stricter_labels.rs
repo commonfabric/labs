@@ -49,13 +49,16 @@ import {
 type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
 type Words<T> = T;
 interface Bare {}
-interface Line { text: Words<string> }
+interface Line { rank: number; text: Words<string> }
 type LentState = { lines: Line[] };
 export const Lent = pattern((s: PatternState<LentState>) => ({
-    [UI]: <p>{s.lines.map(line => line.text).join("; ")}</p>,
+    [UI]: <div>
+        <p>{s.lines.map(line => line.text).join("; ")}</p>
+        <p>{s.lines.map(line => "rank " + line.rank).join("; ")}</p>
+    </div>,
 }));
 type State = { lines: Line[]; lent: Default<{ piece: InstanceRef<Bare> }[], []> };
-const add = handler<void, State>((_, s) => { s.lines.push({ text: "alpha" }); });
+const add = handler<void, State>((_, s) => { s.lines.push({ rank: 1, text: "alpha" }); });
 const lend = handler<void, State>((_, s) => {
     const piece: InstanceRef<Bare> = Lent({ lines: s.lines });
     s.lent.push({ piece });
@@ -131,8 +134,9 @@ struct Shelf {
     shelf: Space,
     space: Space,
     lock: commonfabric_core_compiler::PlanLock,
+    revision: u64,
     source: String,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 /// Whether a message holds `text`, in either of its two encodings.
@@ -183,8 +187,21 @@ impl Shelf {
             shelf,
             space,
             lock,
+            revision: 1,
             source,
-            _dir: dir,
+            dir,
+        }
+    }
+
+    async fn restart(self) -> Self {
+        drop((self.owner, self.other));
+        self.server.stop().await;
+        let server = Server::start(self.dir.path(), 99).await;
+        Self {
+            owner: server.connect(OWNER).await,
+            other: server.connect(OTHER).await,
+            server,
+            ..self
         }
     }
 
@@ -241,6 +258,15 @@ impl Shelf {
         commit(&mut self.owner, self.space, 19, promote).await;
     }
 
+    /// Creates the instance of `LENDER` that gets the list.
+    async fn lend(&mut self) -> Space {
+        let before = ids(&rows(&mut self.owner, self.space, 9, None).await);
+        invoke_unit(&mut self.owner, self.shelf, "lend", 6).await;
+        let after = ids(&rows(&mut self.owner, self.space, 9, None).await);
+        let created = after.into_iter().find(|id| !before.contains(id)).unwrap();
+        (self.space.0, created)
+    }
+
     /// Forks a branch. Only this person can open its pages.
     async fn fork(&self, person: u8, n: u8) -> u64 {
         let mut socket = self.server.connect(person).await;
@@ -270,6 +296,11 @@ impl Shelf {
             assert_eq!(source.matches(&*from).count(), 1, "{from}");
             source = source.replace(&*from, &to);
         }
+        self.save(&source).await
+    }
+
+    /// Saves the next version. Returns the notices about stored rows.
+    async fn save(&mut self, source: &str) -> Vec<String> {
         let message = SourceMessage::SavePattern {
             request_id: 4,
             space: self.space.0.to_vec(),
@@ -281,11 +312,18 @@ impl Shelf {
                 lock: Some(self.lock.to_json().unwrap().into_bytes()),
             },
         };
-        let options = options(30, Condition::ExpectedRevision(1));
+        let event = 29 + u8::try_from(self.revision).unwrap();
+        let options = options(event, Condition::ExpectedRevision(self.revision));
         let (saved, _) = save_message(&mut self.owner, message, options).await;
-        let SaveResult::Accepted { diagnostics, .. } = saved else {
+        let SaveResult::Accepted {
+            diagnostics, lock, ..
+        } = saved
+        else {
             panic!("{saved:?}")
         };
+        self.lock =
+            commonfabric_core_compiler::PlanLock::parse(str::from_utf8(&lock).unwrap()).unwrap();
+        self.revision += 1;
         let notices = diagnostics.into_iter().filter(|d| d.rule == "stored-rows");
         notices.map(|d| d.message).collect()
     }
@@ -476,11 +514,7 @@ async fn a_stricter_label_withdraws_the_value_from_open_pages() {
 #[tokio::test]
 async fn a_stricter_label_closes_the_rows_that_a_page_gave_to_an_instance() {
     let mut shelf = Shelf::open(LENDER.into(), false).await;
-    let before = ids(&rows(&mut shelf.owner, shelf.space, 9, None).await);
-    invoke_unit(&mut shelf.owner, shelf.shelf, "lend", 6).await;
-    let after = ids(&rows(&mut shelf.owner, shelf.space, 9, None).await);
-    let created = after.into_iter().find(|id| !before.contains(id)).unwrap();
-    let lent = (shelf.space.0, created);
+    let lent = shelf.lend().await;
     let view = shelf.lock.views.active["entry#Lent.[UI]"];
     let places = [(shelf.shelf, shelf.view("[UI]")), (lent, view)];
     for (target, view) in places {
@@ -498,6 +532,99 @@ async fn a_stricter_label_closes_the_rows_that_a_page_gave_to_an_instance() {
             assert!(!open, "view {view} after the save, branch {branch:?}");
         }
     }
+    shelf.server.stop().await;
+}
+
+/// The rows of a deleted field or list stay stored, and an instance or a branch of an
+/// earlier version still shows them. They keep the rule of the last version that had
+/// the field or the list, and an instance shows the rest of the row.
+#[tokio::test]
+async fn a_private_field_stays_private_after_a_save_deletes_it() {
+    let field = [
+        ("rank: number; text: Words<string>", "rank: number"),
+        (r#"rank: 1, text: "alpha""#, "rank: 1"),
+        (
+            "s.lines.map(line => line.text)",
+            "s.lines.map(line => line.rank)",
+        ),
+        ("<b>{line.text}</b>", "<b>{line.rank}</b>"),
+    ];
+    let list = [
+        (
+            "type State = { lines: Line[]; ",
+            "type State = { count: Default<number, 0>; ",
+        ),
+        (
+            r#"s.lines.push({ rank: 1, text: "alpha" });"#,
+            "s.count = 1;",
+        ),
+        ("Lent({ lines: s.lines })", "Lent({ lines: [] })"),
+        ("{s.lines.map(line => <b>{line.text}</b>)}", "{s.count}"),
+    ];
+    for (deleted, edits) in [("field", field), ("list", list)] {
+        let mut shelf = Shelf::open(LENDER.into(), false).await;
+        let lent = shelf.lend().await;
+        let view = shelf.lock.views.active["entry#Lent.[UI]"];
+        shelf.promote().await;
+        let old = shelf.fork(OTHER, 21).await;
+        let own = shelf.fork(OWNER, 22).await;
+        shelf.restrict(&["Words"], &[]).await;
+        let mut source = shelf.source.clone();
+        for (from, to) in edits {
+            assert_eq!(source.matches(from).count(), 1, "{from}");
+            source = source.replace(from, to);
+        }
+        // The version that deletes the text declares no rule at all.
+        shelf.save(&source).await;
+        for (reader, branch) in [
+            (OWNER, None),
+            (OWNER, Some(own)),
+            (OTHER, None),
+            (OTHER, Some(old)),
+        ] {
+            let case = format!("{deleted} deleted, person {reader}, branch {branch:?}");
+            let page = shelf.page(reader, branch, lent, view).await;
+            let page = page.unwrap_or_else(|| panic!("{case}"));
+            assert_eq!(holds(&page, "alpha"), reader == OWNER, "{case}");
+            assert!(holds(&page, "rank 1"), "{case}");
+            if branch.is_some() {
+                let open = shelf.shows(reader, branch, "[UI]", "alpha").await;
+                assert_eq!(open, reader == OWNER, "the page, {case}");
+            }
+        }
+        shelf.server.stop().await;
+    }
+}
+
+/// A server that cannot read the version of the page does not know the rules for
+/// the list that the page gave away. It withholds the list, and the rest of the
+/// instance's page opens.
+#[tokio::test]
+async fn a_list_is_withheld_if_the_version_of_its_owner_cannot_be_read() {
+    use commonfabric_core_ir::plan::{PlanHash, UNREADABLE};
+    let source = LENDER.replace("<div>", "<div>lent list");
+    let mut shelf = Shelf::open(source, false).await;
+    let lent = shelf.lend().await;
+    let view = shelf.lock.views.active["entry#Lent.[UI]"];
+    shelf.restrict(&["Words"], &[]).await;
+    let describe = Describe {
+        request_id: 1,
+        space: shelf.shelf.0,
+        instance: shelf.shelf.1,
+    };
+    let bytes = exchange(&mut shelf.owner, describe.encode().unwrap()).await;
+    let version = PlanHash(Described::decode(&bytes).unwrap().plan_hash.0);
+    for readable in [true, false] {
+        if !readable {
+            UNREADABLE.lock().unwrap().insert(version);
+            shelf = shelf.restart().await;
+        }
+        let page = shelf.page(OWNER, None, lent, view).await.unwrap();
+        assert!(holds(&page, "lent list"), "readable: {readable}");
+        assert_eq!(holds(&page, "alpha"), readable);
+        assert_eq!(holds(&page, "rank 1"), readable);
+    }
+    UNREADABLE.lock().unwrap().remove(&version);
     shelf.server.stop().await;
 }
 

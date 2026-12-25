@@ -16,6 +16,7 @@ mod event;
 pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
 mod member;
+pub(crate) mod owner_readers;
 pub(super) use member::Members;
 mod root;
 mod subscription;
@@ -1064,27 +1065,23 @@ impl Execution<'_> {
                 bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)),
             )
         };
-        // The readers that the plan of a relation's owner declares and the plan
-        // that this projection evaluates does not.
+        // The readers that the owner of a relation declares and the plan that this
+        // projection evaluates does not.
         let owner_readers = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
                              owner: &commonfabric_core_store::instances::Instance,
                              relation| {
-            if owner.plan == installed.hash {
-                return commonfabric_core_store::binding::Result::Ok(None);
-            }
-            let readers = declared(snapshot, owner.plan)?
-                .map(|current| {
-                    let reader = did(&actor.0);
-                    inputs::OwnerReaders::resolve(
-                        snapshot, owner, relation, &reader, &store, &current, plan,
-                    )
-                })
-                .transpose()?
-                .flatten()
-                .ok_or(commonfabric_core_store::binding::Error::Format(
-                    "Unavailable declarations",
-                ))?;
-            Ok(Some(readers).filter(|readers| !readers.is_empty()))
+            let readers = owner_readers::OwnerReaders::resolve(
+                snapshot,
+                &self.application.plans,
+                owner,
+                relation,
+                (installed.hash, plan),
+                &did(&actor.0),
+                &store,
+            )?;
+            commonfabric_core_store::binding::Result::Ok(
+                Some(readers).filter(|readers| !readers.is_empty()),
+            )
         };
         let mut dependencies = std::collections::BTreeSet::new();
         let mut borrowed = std::collections::BTreeSet::new();
@@ -2148,7 +2145,7 @@ impl Execution<'_> {
                 for reference in references.values() {
                     admitted(&reference.label(&did(&actor.0))?)?;
                 }
-                for label in restricted.values().flat_map(inputs::OwnerReaders::labels) {
+                for label in restricted.values().flat_map(|readers| readers.labels()) {
                     admitted(&label.clone().try_into().ok()?)?;
                 }
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
