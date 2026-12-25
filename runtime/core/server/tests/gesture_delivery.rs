@@ -453,8 +453,8 @@ async fn a_button_in_a_part_sends_the_name_that_the_part_looks_up() {
     app.shutdown().await;
 }
 
-/// Only `rename` writes the title. The child's handlers read it, and change it
-/// through the verb that the page passes.
+/// Only `rename` writes the title. A child's handler reads it, and a child's view
+/// changes it through the verb that the page passes.
 #[tokio::test]
 async fn a_child_uses_a_field_that_only_its_page_writes() {
     let source = r#"
@@ -464,37 +464,39 @@ import {
 } from "@commonfabric/pattern-language";
 interface State { title: WriteAuthorizedBy<Default<string, "">, typeof rename> }
 const rename = handler<{ text: string }, State>(({ text }, s) => { s.title = text; });
-interface Part {
-  text: string;
-  rename: Verb<{ text: string }>;
-  uses: PerSession<Default<number, 0>>;
-}
-const use = handler<void, Part>((_, s) => { if (s.text === "Pear") s.uses += 1; });
-const Memo = pattern((s: PatternState<Part>) => ({
+interface CountState { text: string; uses: PerSession<Default<number, 0>> }
+const use = handler<void, CountState>((_, s) => { if (s.text === "Pear") s.uses += 1; });
+const Count = pattern((s: PatternState<CountState>) => ({
   [UI]: <div>
     <button onClick={use(s)}>Use</button>
-    <button onClick={() => s.rename({ text: "Core" })}>Eat</button>
     <h4>{`${s.text || "nothing"} ${s.uses}`}</h4>
   </div>,
+}));
+const Eat = pattern((s: PatternState<{ text: string; rename: Verb<{ text: string }> }>) => ({
+  [UI]: <button onClick={() => s.rename({ text: `${s.text} core` })}>Eat</button>,
 }));
 export default pattern((s: PatternState<State>) => ({
   [UI]: <main>
     <button onClick={() => rename(s)({ text: "Pear" })}>Pear</button>
-    <Memo text={s.title} rename={rename(s)} />
+    <h2>{s.title}</h2>
+    CHILD
   </main>,
 }));"#;
-    let mut app = Harness::install(compile(source), &[1]).await;
-    let steps = [
-        ("Use", "nothing 0"),
-        ("Pear", "Pear 0"),
-        ("Use", "Pear 1"),
-        ("Eat", "Core 1"),
-    ];
-    for (press, shown) in steps {
-        app.fire(0, click(press)).await;
-        assert_eq!(app.view(0).one("h4").text, shown, "{press}");
+    // A page opens only if no part that the server draws shows a session field,
+    // and the server draws the parts of a page that passes a verb.
+    let count = [("Use", "nothing 0"), ("Pear", "Pear 0"), ("Use", "Pear 1")];
+    let eat = [("Pear", "Pear"), ("Eat", "Pear core")];
+    let count = ("<Count text={s.title} />", "h4", &count[..]);
+    let eat = ("<Eat text={s.title} rename={rename(s)} />", "h2", &eat[..]);
+    for (child, place, steps) in [count, eat] {
+        let page = compile(&source.replace("CHILD", child));
+        let mut app = Harness::install(page, &[1]).await;
+        for &(press, shown) in steps {
+            app.fire(0, click(press)).await;
+            assert_eq!(app.view(0).one(place).text, shown, "{press}");
+        }
+        app.shutdown().await;
     }
-    app.shutdown().await;
 }
 
 #[tokio::test]
