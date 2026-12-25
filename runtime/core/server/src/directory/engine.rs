@@ -226,7 +226,15 @@ pub(super) type BrowserFrames = BTreeMap<SpaceId, FrameDelivery>;
 
 // A reader can reach different sources through the same wrapper. Retain
 // only edges of handles still used by that reader's subscriptions.
-type Upstream = BTreeMap<(SpaceId, SpaceId), std::collections::BTreeSet<SpaceId>>;
+type Upstream = BTreeMap<(SpaceId, SpaceId), Sources>;
+
+/// The spaces that a handle's instance reads.
+#[derive(Default)]
+struct Sources {
+    spaces: std::collections::BTreeSet<SpaceId>,
+    /// The homes in which it looks up a wish.
+    wished: std::collections::BTreeSet<SpaceId>,
+}
 
 pub(super) struct Engine {
     upstream: Upstream,
@@ -448,22 +456,27 @@ impl Engine {
     ) {
         let core = self.core.borrow();
         for (&peer, client) in &self.clients {
-            let session = client.session.acting.id;
-            for target in core.session_targets(session) {
-                let mut watch = |&source: &SpaceId| {
-                    let mut targets = core.session_targets(session);
-                    let follows = !targets.any(|target| target.wishes(source));
-                    let entries = watchers.entry(source).or_default();
-                    Watcher::add(entries, (id, peer), client.peer.clone(), follows);
-                };
-                if let Some(source) = leases.get(target) {
-                    watch(source);
+            let mut read = std::collections::BTreeSet::new();
+            let mut wished = std::collections::BTreeSet::new();
+            for target in core.session_targets(client.session.acting.id) {
+                read.extend(leases.get(target));
+                match target {
+                    crate::exec_core::Target::Handle(handle) => {
+                        if let Some(sources) = self.upstream.get(&(peer, *handle)) {
+                            read.extend(&sources.spaces);
+                            read.extend(&sources.wished);
+                            wished.extend(&sources.wished);
+                        }
+                    }
+                    crate::exec_core::Target::Wish { space, .. } => {
+                        wished.insert(*space);
+                    }
                 }
-                if let crate::exec_core::Target::Handle(handle) = target
-                    && let Some(sources) = self.upstream.get(&(peer, *handle))
-                {
-                    sources.iter().for_each(watch);
-                }
+            }
+            for source in read {
+                let follows = !wished.contains(&source);
+                let entries = watchers.entry(source).or_default();
+                Watcher::add(entries, (id, peer), client.peer.clone(), follows);
             }
         }
     }
@@ -829,6 +842,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .upstream
             .entry((peer.id, *handle.as_bytes()))
             .or_default()
+            .spaces
             .insert(target.space);
         reads.remote.begin(&peer, display);
         if directory.elsewhere(target.space) {
@@ -886,6 +900,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         // another space. Return their exact observations to the reader.
         let worker = &remote.application;
         let previous = worker.observed.take();
+        worker.wished.take();
         let mut attempt = super::application::Attempt::default();
         attempt.swap(worker);
         let reserved = worker.sources.replace(std::mem::take(&mut reads.reserved));
@@ -913,10 +928,12 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         if held {
             reads.reserved.insert(target.space, turn);
         }
-        let sources = reads
-            .upstream
-            .entry((peer.id, *handle.as_bytes()))
-            .or_default();
+        let entry = reads.upstream.entry((peer.id, *handle.as_bytes()));
+        let Sources {
+            spaces: sources,
+            wished,
+        } = entry.or_default();
+        wished.extend(worker.wished.take());
         sources.extend(observed.keys().copied());
         sources.extend(attempt.all());
         sources.extend(&attempt.busy);
@@ -1794,7 +1811,9 @@ impl Live {
                         crate::exec_core::Target::Handle(handle) => {
                             inputs.extend(direct.copied());
                             if let Some(upstream) = engine.upstream.get(&(id, *handle)) {
-                                inputs.extend(upstream);
+                                inputs.extend(&upstream.spaces);
+                                inputs.extend(&upstream.wished);
+                                wished.extend(&upstream.wished);
                             }
                         }
                         crate::exec_core::Target::Wish { space, .. } => {

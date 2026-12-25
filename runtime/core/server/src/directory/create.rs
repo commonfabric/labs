@@ -2947,6 +2947,10 @@ impl Shared {
                 Store::open(&file)?.park()?;
             }
         }
+        // An idle home has left the registry, and the new slot does not know it.
+        if matches!(slot.record, Registration::Unknown) {
+            slot.record = read_registration(&self.space_root(id), id)?;
+        }
         if slot.home(id) {
             self.homes.away(id);
         } else {

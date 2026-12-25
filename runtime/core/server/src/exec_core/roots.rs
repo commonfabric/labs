@@ -19,7 +19,7 @@ enum Home {
 enum Offers {
     From(Arc<Snapshot>),
     Nothing,
-    /// The home is on another server.
+    /// The home is closed for a move or on another server.
     Away,
     Unknown,
 }
@@ -261,8 +261,8 @@ impl Homes {
                 ..Default::default()
             };
         }
-        // Nothing is known of a home that is away. A rule that wishes for it
-        // waits.
+        // Nothing is known of a home that is away. A rule that wishes for it does
+        // not run.
         if nothing {
             world.wishes.no_root(address);
         } else if !away {

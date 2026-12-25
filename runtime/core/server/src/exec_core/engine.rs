@@ -26,13 +26,6 @@ pub enum Target {
     },
 }
 
-impl Target {
-    /// Whether this is a wish for something in `source`.
-    pub fn wishes(&self, source: [u8; 32]) -> bool {
-        matches!(self, Self::Wish { space, .. } if *space == source)
-    }
-}
-
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
 pub(super) enum Owner {
     Row(RowKey),

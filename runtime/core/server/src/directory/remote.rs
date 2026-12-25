@@ -335,7 +335,9 @@ impl Arrivals {
             .unwrap()
             .get(&space)
             .into_iter()
-            .flat_map(|watchers| watchers.values().filter_map(|w| w.peer.upgrade()))
+            .flat_map(|watchers| watchers.values())
+            .filter(|watcher| watcher.follows)
+            .filter_map(|watcher| watcher.peer.upgrade())
             .collect();
         peers.iter().any(|peer| {
             peer.session.principal == viewer

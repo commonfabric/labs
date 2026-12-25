@@ -132,6 +132,17 @@ type State = {own?: Wish<string, "home", "name">};
 export const Card = pattern((s: PatternState<State>)=>({name: s.own ?? "no home"}));
 "#;
 
+/// A card that has the name of the profile that it refers to.
+const NAMING_CARD: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type State = {profile?: InstanceRef<{name: string}>};
+const add = handler<Entry,State>(({profile},s)=>{s.profile=profile;});
+export const Card = pattern((s: PatternState<State>)=>({
+    add: add(s), name: s.profile?.name ?? "nobody"
+}));
+"#;
+
 /// A profile that a home on the consumer can refer to.
 struct Pair {
     cluster: Arc<Cluster>,
@@ -634,6 +645,89 @@ async fn a_view_follows_an_instance_of_its_viewers_home_to_another_server() {
     assert_eq!(session.shows("Grace").await, NOTHING);
     tokio::join!(wishes.stays(KEPT), both.stays(KEPT), browser.stays(KEPT));
     drop(owner);
+    pair.stop().await;
+}
+
+/// A card wishes for the home, which is idle when it moves. The view that lists
+/// the card keeps the name. A view that lists an instance of the home follows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_keeps_what_a_card_of_its_own_space_wished() {
+    let pair = Pair::start().await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let mut own = pair.install_root(&mut owner, 60, PROFILE, true).await;
+    let card = pair.neighbor(&mut owner, 70, WISHING_CARD).await;
+    show(&mut owner, &pair.home.instance, &card, 50).await;
+    let base = &pair.home.base;
+    let other = pair.consumer.instance(&mut owner, base, 80, HOME).await;
+    show(&mut owner, &other.instance, &own.instance, 51).await;
+    let mut wishes = pair.session(OWNER).await;
+    wishes.follow("names").await;
+    wishes.shows("Ada").await;
+    let evidence = pair.consumer.evidence(OWNER);
+    let reader = (pair.consumer).session(&evidence, OWNER, &ClientKind::Row, &other);
+    let mut follows = reader.await;
+    follows.follow("names").await;
+    follows.shows("Ada").await;
+    drop(owner);
+
+    pair.cluster.route(own.space(), Route::Parked);
+    pair.consumer.spaces.park_idle(Duration::ZERO).unwrap();
+    carry(&own, &pair.consumer, &pair.source).await;
+    assert_eq!(follows.shows("syncing").await, NOTHING);
+    open_on(&mut own, &pair.consumer, &pair.source, 2).await;
+    pair.cluster.serve(own.space(), "source", 2);
+    follows.shows("Ada").await;
+    wishes.stays(KEPT).await;
+    pair.stop().await;
+}
+
+/// A card of another space shows an instance of the home by its address. Nothing
+/// on the page is a wish, so the page follows the home.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_follows_a_home_that_a_card_reads_by_an_address() {
+    let pair = Pair::start().await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let mut own = pair.install_root(&mut owner, 60, PROFILE, true).await;
+    let card = pair.install_root(&mut owner, 70, NAMING_CARD, false).await;
+    show(&mut owner, &card.instance, &own.instance, 50).await;
+    show(&mut owner, &pair.home.instance, &card.instance, 51).await;
+    let mut session = pair.session(OWNER).await;
+    session.follow("names").await;
+    session.shows("Ada").await;
+    drop(owner);
+
+    pair.cluster.route(own.space(), Route::Parked);
+    carry(&own, &pair.consumer, &pair.source).await;
+    let mut owner = open_on(&mut own, &pair.consumer, &pair.source, 2).await;
+    pair.cluster.serve(own.space(), "source", 2);
+    let rename = format!("{}/rename", own.instance);
+    call(&mut owner, &rename, json!({}), 30).await;
+    session.shows("Grace").await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// Another engine prepares a page with a text editor. The page lists a card of
+/// another space that wishes for the home, and an instance of the home.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_with_editors_keeps_what_a_card_wished() {
+    let drawn = "<section>{row.profile}</section>";
+    let named = r#"<i>{isUnavailable(row.profile.name) ? "syncing" : row.profile.name}</i>"#;
+    let page = WRITING.replace(drawn, named);
+    let page = page.replace("handler, UI,", "handler, isUnavailable, UI,");
+    let pair = Pair::start_with("source", &page, PROFILE).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let own = pair.install_root(&mut owner, 60, PROFILE, true).await;
+    let card = pair.install_root(&mut owner, 70, WISHING_CARD, false).await;
+    show(&mut owner, &pair.home.instance, &card.instance, 50).await;
+    show(&mut owner, &pair.home.instance, &own.instance, 51).await;
+    let mut browser = pair.open_page().await;
+    Page::default().wait(&mut browser, "Ada").await;
+    drop(owner);
+
+    pair.cluster.route(own.space(), Route::Parked);
+    carry(&own, &pair.consumer, &pair.source).await;
+    browser.stays(KEPT).await;
     pair.stop().await;
 }
 

@@ -62,7 +62,7 @@ pub(crate) struct Subscription {
     pub(in crate::directory) unchanged: bool,
     pub(in crate::directory) deferred: bool,
     pub(in crate::directory) upstream: BTreeSet<[u8; 32]>,
-    /// The homes in which the view, or a provider that it reads, looks up a wish.
+    /// The homes in which the view, or an instance that it shows, looks up a wish.
     pub(in crate::directory) homes: BTreeSet<[u8; 32]>,
     pub(in crate::directory) mounted_membership: bool,
     /// The end of the period that the last release's inputs hold for.
@@ -599,6 +599,7 @@ impl Subscription {
                 Some(compare())
             }
         };
+        live.application.wished.take();
         let (rendered, failure, dependencies) = if let Some(cache) = fanout
             && !check_loads()
             && let Some(key) = Group::new(
@@ -609,7 +610,8 @@ impl Subscription {
                 self.browser.is_some(),
                 self.window.session_independent,
             ) {
-            if let Some((image, deps)) = cache.images.get(&key) {
+            if let Some((image, deps, homes)) = cache.images.get(&key) {
+                live.application.wished.replace(homes.clone());
                 (Some(image.clone()), None, deps.clone())
             } else {
                 let result = evaluate()?;
@@ -620,7 +622,9 @@ impl Subscription {
                 if let Some(image) = &result.0
                     && live.application.busy_sources.borrow().is_empty()
                 {
-                    cache.images.insert(key, (image.clone(), result.2.clone()));
+                    let homes = live.application.wished.borrow().clone();
+                    let shared = (image.clone(), result.2.clone(), homes);
+                    cache.images.insert(key, shared);
                 }
                 result
             }
@@ -669,7 +673,7 @@ impl Subscription {
         // A provider may have no subscribers of its own. Keep its upstream
         // cuts on this demand so a leaf commit reaches the final reader.
         self.upstream.clear();
-        self.homes.clear();
+        self.homes = live.application.wished.take();
         for (&(recipient, space, instance, ..), provider) in
             live.application.foreign.borrow().iter()
         {
@@ -677,7 +681,6 @@ impl Subscription {
                 commonfabric_core_store::instances::ExternalInstance { space, instance }.handle();
             if recipient == peer.id && dependencies.contains(handle.as_bytes()) {
                 self.upstream.extend(provider.upstream());
-                self.homes.extend(provider.homes());
             }
         }
         use crate::exec_core::Target;
@@ -1268,9 +1271,13 @@ impl Projection {
 /// catalog and input bindings are fixed for a direct principal in this turn.
 pub(in crate::directory) struct Fanout {
     time: u64,
-    images: BTreeMap<Group, (Rendered, BTreeSet<[u8; 32]>)>,
+    images: BTreeMap<Group, SharedView>,
     plans: BTreeMap<PlanHash, PublicationPlan>,
 }
+
+/// A view with its dependencies and the homes in which its instances look up a
+/// wish.
+type SharedView = (Rendered, BTreeSet<[u8; 32]>, BTreeSet<[u8; 32]>);
 
 type PublicationPlan = (std::sync::Arc<PlanAsset>, Option<Vec<u8>>);
 
