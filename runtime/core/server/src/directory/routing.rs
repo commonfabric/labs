@@ -6681,7 +6681,7 @@ pub(super) mod tests {
         connect_as(host, case, 2)
     }
 
-    fn connect_as(
+    pub(in crate::directory) fn connect_as(
         host: &Deployment,
         case: AuthorityCase,
         seed: u8,

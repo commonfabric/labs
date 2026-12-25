@@ -348,6 +348,8 @@ pub mod system;
 pub use gesture::{Surface, SurfaceKind};
 mod routing;
 mod views;
+#[cfg(test)]
+mod waking;
 mod work;
 
 /// Optional observation points for isolated end-to-end work measurements.
