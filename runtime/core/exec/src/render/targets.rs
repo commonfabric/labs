@@ -11,9 +11,11 @@ pub(crate) fn bound_text(
 ) -> bool {
     let world = evaluator.world;
     let Some((key, field)) = world.inputs.get(&editor.input) else {
+        eprintln!("PROBE bound_text stops at 1: {datum:?}");
         return false;
     };
     let Some(relation) = evaluator.plan().relations.get(&key.relation) else {
+        eprintln!("PROBE bound_text stops at 2: {datum:?}");
         return false;
     };
     if editor.field != *field
@@ -21,25 +23,31 @@ pub(crate) fn bound_text(
         || !matches!(relation.scope, Scope::PerSession | Scope::PerUser)
         || !evaluator.in_scope(key)
     {
+        eprintln!("PROBE bound_text stops at 3: {datum:?}");
         return false;
     }
     let Some(column) = relation.fields.get(field) else {
+        eprintln!("PROBE bound_text stops at 4: {datum:?}");
         return false;
     };
     let slot = (key.relation, *field);
     let Some(declared) = world.field_labels.get(&slot) else {
+        eprintln!("PROBE bound_text stops at 5: {datum:?}");
         return false;
     };
     let value = text(datum);
     if !fits_field(&value.label, declared, labels) {
+        eprintln!("PROBE bound_text stops at 6: {datum:?}");
         return false;
     }
     let Some(stored) = world.rows.get(key).and_then(|row| row.fields.get(field)) else {
+        eprintln!("PROBE bound_text stops at 7: {datum:?}");
         return false;
     };
     if relation.scope == Scope::PerUser {
         let destination = crate::runtime::Destination::Field(key.relation, *field);
         let Some(policy) = world.destinations.get(&destination) else {
+            eprintln!("PROBE bound_text stops at 8: {datum:?}");
             return false;
         };
         if labels.can_write_ids(declared, &policy.ceiling) != Ok(true)
@@ -48,6 +56,7 @@ pub(crate) fn bound_text(
                 .as_ref()
                 .is_some_and(|floor| labels.satisfies_integrity_id(floor, declared) != Ok(true))
         {
+            eprintln!("PROBE bound_text stops at 9: {datum:?}");
             return false;
         }
     }
@@ -55,8 +64,12 @@ pub(crate) fn bound_text(
     // field floor. Compare the value as observed through that same floor.
     let Ok(projected) = crate::cfc::project_field(world, slot, &column.ty, Some(stored), labels)
     else {
+        eprintln!("PROBE bound_text stops at 10: {datum:?}");
         return false;
     };
+    eprintln!(
+        "PROBE bound_text end: value {value:?} projected {projected:?} declared {declared:?}"
+    );
     matches!(*value.value, Value::Text(_))
         && text(&projected).value == value.value
         && fits_field(&text(&projected).label, declared, labels)
