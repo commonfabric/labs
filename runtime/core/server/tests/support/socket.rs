@@ -198,11 +198,7 @@ pub(super) async fn open_with_reader(
     kind: ClientKind,
     reads_for: Option<&[u8]>,
 ) -> (Socket, [u8; 32]) {
-    let mut understands = vec!["base".into()];
-    if matches!(kind, ClientKind::Engine(_)) {
-        understands.push("list-reason".into());
-    }
-    open_with_features(url, signer, kind, reads_for, understands).await
+    open_with_features(url, signer, kind, reads_for, vec!["base".into()]).await
 }
 
 pub(super) async fn open_with_features(
@@ -212,7 +208,8 @@ pub(super) async fn open_with_features(
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
 ) -> (Socket, [u8; 32]) {
-    let (socket, token, _) = open_session(url, signer, kind, &[], reads_for, understands).await;
+    let (socket, token, _) =
+        open_session(url, signer, kind, &[], reads_for, understands, None).await;
     (socket, token)
 }
 
@@ -225,8 +222,22 @@ pub(super) async fn open_with_chain(
     chain: &[Vec<u8>],
 ) -> (Socket, [u8; 32]) {
     let understands = vec!["base".into()];
-    let (socket, token, _) = open_session(url, signer, kind, chain, None, understands).await;
+    let (socket, token, _) = open_session(url, signer, kind, chain, None, understands, None).await;
     (socket, token)
+}
+
+/// Opens a session of a program with a scope of its own (IDENT-17), which can also
+/// read for another person.
+#[allow(dead_code)]
+pub(super) async fn open_with_scope(
+    url: String,
+    signer: u8,
+    reads_for: Option<&[u8]>,
+    scope: Option<Vec<u8>>,
+) -> Socket {
+    let base = vec!["base".into()];
+    let open = open_session(url, signer, ClientKind::Row, &[], reads_for, base, scope);
+    open.await.0
 }
 
 async fn open_session(
@@ -236,6 +247,7 @@ async fn open_session(
     chain: &[Vec<u8>],
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
+    scope: Option<Vec<u8>>,
 ) -> (
     Socket,
     [u8; 32],
@@ -270,7 +282,7 @@ async fn open_session(
         signing_key: key(signer).public_key().to_vec(),
         signature: open_proof(&key(signer), &nonce, &identity, &authority).unwrap(),
         chain,
-        scope: None,
+        scope,
         client: None,
     });
     let mut bytes = open.encode().unwrap();
@@ -312,6 +324,7 @@ pub(super) async fn signed_view(
         &[],
         None,
         vec!["base".into(), "d52".into(), "d52-compact".into()],
+        None,
     )
     .await;
     let instance = lookup(
