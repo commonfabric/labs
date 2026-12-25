@@ -816,6 +816,23 @@ impl Host {
         Ok(found.remove(0))
     }
 
+    /// Returns the texts of a row in the store of the space.
+    async fn stored(&self, row: &RowKey) -> HostResult<Vec<String>> {
+        let turn = self.directory.shared.turn(self.home).await?;
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let mut found = vec![];
+        for relation in store.read(|s| Ok(s.relations()))? {
+            let rows = store.read(|s| s.scan_relation(relation))?;
+            found.extend(rows.into_iter().filter(|r| r.id == *row.id.as_bytes()));
+        }
+        assert_eq!(found.len(), 1, "{found:?}");
+        let texts = found[0].fields.values().filter_map(|value| match value {
+            Stored::Text(bytes) => Some(String::from_utf8(bytes.clone()).unwrap()),
+            _ => None,
+        });
+        Ok(texts.collect())
+    }
+
     async fn request(&self, client: &Client, view: ViewId) -> HostResult<()> {
         let request = SubscribeMessage {
             sub_id: 1,
@@ -1805,6 +1822,7 @@ async fn name_a_row_of_the_page(page: &str, card: &str, export: &str) -> HostRes
         host.event("mark", line, id)
     };
     let outcome = host.settle(&mut viewer, mark(&given, 3)).await?;
+    assert_eq!(host.stored(&own).await?, ["first"], "{outcome:?}");
     let texts = host.subscribe(&mut host.connect(), "own").await?;
     assert_eq!(texts, ["first"], "{outcome:?}");
     assert_ne!(given, own);
@@ -1816,6 +1834,7 @@ async fn name_a_row_of_the_page(page: &str, card: &str, export: &str) -> HostRes
 
     // The same handler changes the line when the page sends its own.
     committed(host.settle(&mut client, mark(&own, 5)).await?);
+    assert_eq!(host.stored(&own).await?, ["marked"]);
     let texts = host.subscribe(&mut host.connect(), "own").await?;
     assert_eq!(texts, ["marked"]);
     Ok(())
