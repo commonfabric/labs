@@ -765,7 +765,8 @@ fn summarized(
     id
 }
 
-/// A count reads every row, so one hidden row hides it.
+/// A count reads how many rows there are and none of their values. A hidden
+/// number hides it only if a filter has read the number.
 #[test]
 fn a_query_counts_its_rows() {
     let mut fixture = Fixture::new();
@@ -785,40 +786,42 @@ fn a_query_counts_its_rows() {
         EffectSummary::default(),
         BTreeSet::new(),
     );
-    let sources = vec![edge(0, ROW)];
-    let operators = [
-        Operator::Apply {
+    // The rows of the first scan, and those that the filter keeps.
+    let mut queries = vec![];
+    for (node, expected) in [(0, 4), (2, 3)] {
+        let sources = vec![edge(node, ROW)];
+        let apply = Operator::Apply {
             sources: sources.clone(),
             function,
-        },
-        Operator::ApplyWithArguments {
+        };
+        let with_arguments = Operator::ApplyWithArguments {
             sources,
             arguments: vec![],
             function,
             site: SiteId([7; 32]),
-        },
-    ];
-    let queries = operators.map(|operator| {
-        let id = QueryId(plan.queries.len() as u32);
-        let mut query = plan.queries[&QueryId(2)].clone();
-        query.nodes.truncate(1);
-        query.nodes.push(QueryNode {
-            row_type: ROW,
-            operator,
-        });
-        query.output = edge(1, ROW);
-        plan.queries.insert(id, query);
-        id
-    });
+        };
+        for operator in [apply, with_arguments] {
+            let id = QueryId(plan.queries.len() as u32);
+            let mut query = plan.queries[&QueryId(2)].clone();
+            query.nodes.truncate(node as usize + 1);
+            query.nodes.push(QueryNode {
+                row_type: ROW,
+                operator,
+            });
+            query.output = edge(node + 1, ROW);
+            plan.queries.insert(id, query);
+            queries.push((id, node == 2, expected));
+        }
+    }
     for hidden in [false, true] {
         if hidden {
             hide_first(&mut fixture, 5);
         }
-        for query in queries {
+        for &(query, filtered, expected) in &queries {
             let run = evaluate(&mut fixture, &plan, query, 4096);
-            assert_eq!(integers(&run, FIELD), [4]);
+            assert_eq!(integers(&run, FIELD), [expected]);
             let label = run.result.unwrap().label;
-            assert_eq!(label == fixture.secret, hidden);
+            assert_eq!(label == fixture.secret, hidden && filtered, "{query:?}");
         }
     }
 }
