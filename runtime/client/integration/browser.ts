@@ -6,7 +6,7 @@ import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isol
 import { localSessions } from "../demo/session.ts";
 import { testBinDir } from "../scripts/native-fixture.ts";
 
-export type { Page, WebSocketRoute } from "playwright-core";
+export type { ConsoleMessage, Page, WebSocketRoute } from "playwright-core";
 
 /** The member's unit tests run without subprocesses. The full
  * integration command uses deno test -A and must have a working browser. */

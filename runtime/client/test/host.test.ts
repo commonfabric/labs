@@ -174,9 +174,10 @@ const rootTemplate = template({
     listNode,
   ],
 }, [{ kind: "Text" }]);
-const itemTemplate = template(element("li", [{ kind: "Hole", hole: 0 }]), [
-  { kind: "Text" },
-]);
+const itemTemplate = template(
+  element("li", [{ kind: "Hole", hole: 0 }], [], [["click", binding()]]),
+  [{ kind: "Text" }],
+);
 const initialTemplates = [
   { key: key(1, oldHash), definition: rootTemplate, constants: new Map() },
   { key: key(2, oldHash), definition: itemTemplate, constants: new Map() },
@@ -301,6 +302,7 @@ function fixture(
   const gestures: SubmitResult[] = [];
   const submissions: string[] = [];
   const overtaken: unknown[] = [];
+  const named: unknown[] = [];
   const committedReply = Promise.withResolvers<void>();
   let nextBatch = 0;
   let deadlineMs: number | undefined;
@@ -376,6 +378,7 @@ function fixture(
       constants: new Map([[0, "Orders"], [1, "PlaceOrder"]]),
     };
   }
+  const screenTemplates = [...templates];
   let heldPlanHashes = [oldHash];
   let releases = 0;
   let redrawn = 0;
@@ -403,6 +406,7 @@ function fixture(
   const codec: HostCoreCodec = {
     encodeGesture(gesture, behind = 0) {
       overtaken.push(behind);
+      named.push(gesture.instance);
       const writer = new FrameWriter();
       writer.text(gesture.eventType);
       writer.u32(behind);
@@ -569,13 +573,14 @@ function fixture(
   function submit(
     result: RenderBatch & { readonly event?: EventMessage },
     subId = 1,
+    control = root.elements("button")[0]!,
   ): void {
     if (result.event) gestures.push({ ...result, event: result.event, subId });
     else {gestures.push({
         changes: result.changes,
         templates: result.templates,
       });}
-    root.elements("button")[0]!.dispatch(new Event("click"));
+    control.dispatch(new Event("click"));
   }
 
   return {
@@ -587,6 +592,8 @@ function fixture(
     submissions,
     /** How many new baselines overtook each gesture. */
     overtaken,
+    /** The instance that each gesture named to the core. */
+    named,
     committedReply,
     deliveries,
     resumed,
@@ -646,6 +653,11 @@ function fixture(
         changes: readCoreReply(reply({ templates, changes })),
       });
       templates = [];
+    },
+    /** Lets the next paint replace the changes of the first view. */
+    redraw(screen: Change[]) {
+      templates = [...screenTemplates];
+      changes = [{ kind: "Unmount", instance: 0 }, ...screen];
     },
     text: () => root.elements("span")[0]?.textContent,
   };
@@ -1527,6 +1539,81 @@ describe("host", () => {
       expect(f.issues).toEqual([]);
       expect(f.errors).toEqual([]);
       await f.host.close();
+    });
+
+    describe("a gesture on the server's first view that the worker replaces", () => {
+      function drawn(options?: Parameters<typeof fixture>[1]) {
+        const f = fixture(undefined, options);
+        f.open();
+        f.paint([
+          mountScreen,
+          setHole(1, 0, "sent"),
+          ...(options?.editor
+            ? []
+            : [...item("a", 2, "A"), ...item("b", 3, "B")]),
+        ]);
+        return f;
+      }
+      const changed = {
+        kind: "Refused",
+        event: undefined,
+        reason: { class: "evidence" },
+      };
+
+      it("reaches its own row after a new one took its number", async () => {
+        const f = drawn();
+        f.redraw([
+          mountScreen,
+          setHole(1, 0, "rendered"),
+          ...item("new", 2, "New"),
+          ...item("a", 3, "A"),
+          ...item("b", 4, "B"),
+        ]);
+        f.submit(
+          { event: event("press"), changes: [] },
+          1,
+          f.root.elements("li")[0],
+        );
+        expect(f.text()).toBe("rendered");
+        expect(f.named).toEqual([3]);
+        expect(f.transport.events()).toHaveLength(1);
+        expect(f.notices).toEqual([]);
+        expect(f.errors).toEqual([]);
+        await f.host.close();
+      });
+
+      it("is refused if its row is gone", async () => {
+        const f = drawn();
+        f.redraw([
+          mountScreen,
+          setHole(1, 0, "rendered"),
+          ...item("b", 2, "B"),
+        ]);
+        f.submit(
+          { event: event("press"), changes: [] },
+          1,
+          f.root.elements("li")[0],
+        );
+        expect(f.named).toEqual([]);
+        expect(f.submissions).toEqual([]);
+        expect(f.notices).toEqual([changed]);
+        expect(f.errors).toEqual([]);
+        await f.host.close();
+      });
+
+      it("puts the text that a person typed into the same field", async () => {
+        const f = drawn({ editor: true });
+        f.redraw([{ ...mountScreen, instance: 2 }, setHole(2, 0, "sent")]);
+        f.type("Milk", {
+          event: event("letters"),
+          changes: [setHole(2, 0, "Milk")],
+        });
+        expect(f.named).toEqual([2]);
+        expect(f.typed()).toBe("Milk");
+        expect(f.notices).toEqual([]);
+        expect(f.errors).toEqual([]);
+        await f.host.close();
+      });
     });
 
     it("keeps the server's first view if a later delivery removes a part of it", async () => {
