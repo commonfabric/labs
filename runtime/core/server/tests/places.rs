@@ -107,6 +107,8 @@ async fn an_output_reads_alike_in_every_place() {
             json!({ "notes": [{ "text": "one" }] }),
         )),
         far_call(call(Agent, "write", more)).except(OneSpace, Refused(ReasonClass::Policy), "5.4a"),
+        // This exception does not report by itself that 9.8 has landed, because a
+        // list that is still loading is refused too. Change 9.8 removes it by hand.
         read(Reader, "notes", json!(["one", "**two**", "three"])).except(
             TwoServers,
             Refused(ReasonClass::NotFound),

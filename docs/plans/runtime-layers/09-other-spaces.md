@@ -237,7 +237,10 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 8. Remove `Pass::display` and the withheld instances. Rows go with a label each,
    a record states each failed field, and `Watch` accepts arguments. An image
    that cannot be renewed stays on the page for one day; one whose renewal is
-   refused goes at once. `load_home` delays only what needs Home.
+   refused goes at once. `load_home` delays only what needs Home. Remove the
+   exception for 9.8 at `notes` in `server/tests/places.rs` by hand. It does not
+   report by itself that this change has landed, because a list that is still
+   loading is refused too (1.6).
 9. `rule_sources` keeps sources on other servers, and `remote_changed`
    (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
    When that ends, the creator sees "Sign in to continue". A rule on one server
