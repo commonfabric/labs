@@ -725,3 +725,41 @@ async fn measure_a_changed_role() {
         }
     }
 }
+
+/// Prints how many commits 100 messages take that an open page sends at once, in a
+/// space where a pattern has a role.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn measure_commits_of_messages() {
+    for round in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut ana, space) = setup(&server).await;
+        admit(&mut ana, space).await;
+        let page = pattern(&mut ana, space, BAKERY, 20).await;
+        let given = [("bakers", people(&[ANA, BEN]))];
+        let app = instance(&mut ana, space, &page, 21, &given).await;
+        let mut tab = stay(&server, ANA, app, &page).await;
+        let mut message = unit_event(&mut ana, app, "second", 22).await;
+        let before = ids(&rows(&mut ana, space, 10, None).await).len();
+        let start = std::time::Instant::now();
+        for n in 100..200u8 {
+            message.client_event_id = vec![n; 32];
+            let bytes = ClientMessage::Event(message.clone()).encode().unwrap();
+            tab.send(Message::Binary(bytes.into())).await.unwrap();
+        }
+        let mut answers = 0;
+        while answers < 100 {
+            let next = timeout(LIMIT, tab.next()).await.unwrap();
+            if let Message::Binary(bytes) = next.unwrap().unwrap()
+                && let Ok((frame, _)) = FrameMessage::decode_batch(&bytes)
+            {
+                answers += frame.outcomes.len();
+            }
+        }
+        let time = start.elapsed().as_millis();
+        let commits = ids(&rows(&mut ana, space, 10, None).await).len() - before;
+        println!("COMMITS round={round} messages=100 commits={commits} ms={time}");
+        server.stop().await;
+    }
+}
