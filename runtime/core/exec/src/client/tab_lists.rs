@@ -60,12 +60,12 @@ pub(super) fn show(
 ) {
     let plan = evaluator.plan().executable();
     let mut worlds: Option<[World; 2]> = None;
-    for ((id, slot), output) in outputs.iter_mut() {
+    for ((id, window), output) in outputs.iter_mut() {
         let query = &plan.queries[id];
         let [shown] = &mut output.rows[..] else {
             continue;
         };
-        if *slot != 0 || !reads_list(plan, policy, query) {
+        if *window != 0 || !reads_list(plan, policy, query) {
             continue;
         }
         // What fails in the second world, and not in the first, needs a list.

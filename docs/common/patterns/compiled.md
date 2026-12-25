@@ -1040,8 +1040,9 @@ value.
 
 A view shows such a list with `map`, `filter` and `length`, as it shows a stored
 one. The rows are only in the browser, and the server computes what reads stored
-rows. An expression that needs both, such as
-`s.lines.length + s.topics.length` or
+values. An expression that needs both, such as
+`s.lines.length + s.topics.length`, `s.count + s.lines.length` for a stored
+`count`, or
 `s.lines.map((line) => s.topics.find((topic) => topic.title === line.text))`,
 therefore finds the list of the tab empty. Write two expressions, as in
 `{s.lines.length} lines and {s.topics.length} topics`, or copy the stored texts

@@ -114,25 +114,16 @@ async fn a_page_joins_its_own_counts_with_those_of_the_server() {
     let view = r#"
       <p>{s.topics.length} topics and {s.guests.length} guests</p>
       <p>{s.topics.map((topic) => topic.title).join(", ")}</p>
-      <p>{s.count + s.guests.length}</p>
       {s.topics.map((topic) => <i>{topic.title}</i>)}"#;
     for mut app in pages(view).await {
         app.fire(0, click("Add Ana")).await;
-        assert_eq!(texts(app.view(0), "p"), ["0 topics and 1 guests", "", "1"]);
+        assert_eq!(texts(app.view(0), "p"), ["0 topics and 1 guests", ""]);
         app.fire(0, click("File")).await;
         app.fire(0, click("Add Ben")).await;
-        assert_eq!(
-            texts(app.view(0), "p"),
-            ["1 topics and 2 guests", "Lunch", "2"]
-        );
+        assert_eq!(texts(app.view(0), "p"), ["1 topics and 2 guests", "Lunch"]);
         assert_eq!(texts(app.view(0), "i"), ["Lunch"]);
-        app.fire(0, click("Raise")).await;
-        assert_eq!(texts(app.view(0), "p")[2], "7");
         app.shows(1, "1 topics and 0 guests").await;
-        assert_eq!(
-            texts(app.view(1), "p"),
-            ["1 topics and 0 guests", "Lunch", "5"]
-        );
+        assert_eq!(texts(app.view(1), "p"), ["1 topics and 0 guests", "Lunch"]);
         app.shutdown().await;
     }
 }
@@ -155,14 +146,18 @@ async fn a_page_does_not_say_that_a_value_of_the_server_is_unavailable() {
     }
 }
 
-/// One expression that needs both lists has nobody who holds them.
+/// Nobody holds all that such an expression needs, so it shows the server's
+/// result, which counts no row of the tab.
 #[tokio::test]
-async fn an_expression_over_both_lists_shows_the_rows_of_the_space_only() {
-    let view = "<p>{s.topics.length + s.guests.length}</p><p>{s.guests.length}</p>";
-    for mut app in pages(view).await {
+async fn an_expression_over_the_tab_and_the_space_shows_the_values_of_the_space_only() {
+    let view = "<p>{s.topics.length + s.guests.length}</p><p>{s.guests.length}</p>
+      <p>{s.count + s.guests.length}</p>";
+    // Only the engine delivers the stored field `count` to the browser.
+    for (mut app, sum) in pages(view).await.into_iter().zip(["6", "5"]) {
         app.fire(0, click("Add Ana")).await;
         app.fire(0, click("File")).await;
-        assert_eq!(texts(app.view(0), "p"), ["1", "1"]);
+        app.fire(0, click("Raise")).await;
+        assert_eq!(texts(app.view(0), "p"), ["1", "1", sum]);
         app.shutdown().await;
     }
 }
