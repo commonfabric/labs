@@ -1304,7 +1304,7 @@ export class Renderer {
         continue;
       }
       this.#deferredWrites.delete(writer);
-      if (!this.#write(writer, value)) {
+      if (!this.#write(writer, value, writers)) {
         accepted = false;
         declaration ??= refused?.(value, false);
       }
@@ -1376,9 +1376,8 @@ export class Renderer {
       ? replacedAt
       : Math.max(replacedAt, changedAt);
     const text = String(this.#displayed(mounted, hole, pressed) ?? "").trim();
-    return this.#presses!.typedAt(text) > shownAt
-      ? -Infinity
-      : Math.max(replacedAt, changedAt);
+    const typedAt = this.#presses!.typedAt(text, writers.map((w) => w.node));
+    return typedAt > shownAt ? -Infinity : Math.max(replacedAt, changedAt);
   }
 
   /** Returns the text that a control shows, which a person can have entered. */
@@ -1387,15 +1386,22 @@ export class Renderer {
       Reflect.get(node, "value");
   }
 
-  /** Writes a value, and notes when it replaces another text in a control. */
-  #write(writer: HoleWriter, value: unknown): boolean {
+  /**
+   * Writes a value, and notes when it replaces another text in a control. The
+   * person knows a text that they typed last into one of `sources`, which show
+   * the same value. From any other field it is news here.
+   */
+  #write(
+    writer: HoleWriter,
+    value: unknown,
+    sources: readonly HoleWriter[] = [writer],
+  ): boolean {
     const text = String(value ?? "").trim();
     // A component draws the value only later, so its text is of no use here.
-    // The person knows their own last text, also in another field.
     if (
       this.#presses && writer.editingValue &&
       String(this.#text(writer) ?? "").trim() !== text &&
-      this.#presses.typedAt(text) === -Infinity
+      this.#presses.typedAt(text, sources.map((w) => w.node)) === -Infinity
     ) writer.replacedAt = performance.now();
     return writer.write(value);
   }

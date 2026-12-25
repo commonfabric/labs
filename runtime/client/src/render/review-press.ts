@@ -1,6 +1,6 @@
 /** Binds a direct browser activation to the reviewed control at press time. */
 
-import type { DomContainer, DomElement } from "./dom.ts";
+import type { DomContainer, DomElement, DomNode } from "./dom.ts";
 import { drawnAncestors, holds, type Unseen, unseen } from "./visible.ts";
 
 const spaceRoles =
@@ -135,7 +135,7 @@ export class ReviewPresses {
    * The text that a person entered last into each field. A text that they have
    * replaced or removed since is not what they mean.
    */
-  readonly #typed = new Map<EventTarget, { text: string; time: number }>();
+  readonly #typed = new Map<Node, { text: string; time: number }>();
   #past: Past[] = [];
   #movedAt = -Infinity;
   #pressed?: { time: number; at?: { x: number; y: number } };
@@ -187,14 +187,20 @@ export class ReviewPresses {
   /**
    * Returns when a person typed this text, if that was just now and the text
    * is the last one of its field, so that they know it already. Otherwise
-   * returns `-Infinity`.
+   * returns `-Infinity`. Without `controls`, the field can be anywhere.
    */
-  typedAt(value: string): number {
+  typedAt(value: string, controls?: readonly DomNode[]): number {
     if (!value) return -Infinity;
     const since = performance.now() - TYPED_KNOWN;
     let last = -Infinity;
-    for (const { text, time } of this.#typed.values()) {
-      if (text === value && time > since) last = Math.max(last, time);
+    for (const [field, { text, time }] of this.#typed) {
+      if (
+        text === value && time > since &&
+        (!controls ||
+          controls.some((control) =>
+            holds(control as unknown as Element, field)
+          ))
+      ) last = Math.max(last, time);
     }
     return last;
   }

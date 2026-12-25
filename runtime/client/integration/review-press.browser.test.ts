@@ -647,6 +647,16 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.apply([setHole(9, 0, "60 euros")]);
     await pay.press("Enter");
     await press.expect({ pressed: ["60 euros Ben"] });
+    // A text that the person entered in another field comes into this one.
+    await page.locator("main").evaluate((main) =>
+      main.append(document.createElement("input"))
+    );
+    await press.wait(SETTLED);
+    await page.locator("form > input").fill("70 euros");
+    await page.locator("main > input").fill("80 euros");
+    await press.apply([setHole(9, 0, "80 euros")]);
+    await press.click("form > button");
+    await press.expect(changed);
     // The page keeps a text that is being composed, and changes the other
     // field that shows the amount.
     await press.wait(SETTLED);
