@@ -1984,8 +1984,6 @@ impl Read<'_, '_> {
         ))
     }
 
-    /// Passes large relation inputs as ordered keys. The parameter's array
-    /// shape and each reference are checked before entering the machine.
     /// Whether `node` needs rows that a partial world does not have. A function
     /// over whole arrays runs all the same, because it can use the others.
     fn lacks(&self, node: &QueryNode, lacking: &std::collections::BTreeSet<usize>) -> bool {
@@ -2010,6 +2008,8 @@ impl Read<'_, '_> {
         }
     }
 
+    /// Passes large relation inputs as ordered keys. The parameter's array
+    /// shape and each reference are checked before entering the machine.
     fn query_arrays(
         &mut self,
         function: FunctionId,

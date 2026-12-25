@@ -62,6 +62,8 @@ pub(super) fn show(
     let mut worlds: Option<[World; 2]> = None;
     for ((id, window), output) in outputs.iter_mut() {
         let query = &plan.queries[id];
+        // A result that failed on the server stays as it is.
+        let Ok(output) = output else { continue };
         let [shown] = &mut output.rows[..] else {
             continue;
         };

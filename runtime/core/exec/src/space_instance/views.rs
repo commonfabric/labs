@@ -112,17 +112,12 @@ impl SpaceInstance {
 
     /// Returns the fixed lineage and creation metadata to readers.
     pub fn space(&self, actor: PrincipalId) -> Result<Space, ReasonClass> {
-        if !self.require_role(actor)?.can_read() {
-            return Err(ReasonClass::Policy);
-        }
+        self.require(actor, Role::Reader)?;
         Ok(self.metadata)
     }
 
     pub(super) fn owner(&self, actor: PrincipalId) -> Result<(), ReasonClass> {
-        if !self.require_role(actor)?.is_owner() {
-            return Err(ReasonClass::Policy);
-        }
-        Ok(())
+        self.require(actor, Role::Owner).map(|_| ())
     }
 
     /// Returns all live entries ordered by their most recent change.
