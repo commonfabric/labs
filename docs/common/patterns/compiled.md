@@ -2402,6 +2402,6 @@ for revision guards and examples.
 
 You can change what the source asks of the instances that its rows refer to, as
 the `Shown` in `InstanceRef<Shown>`. If a stored instance does not give one of
-these fields, an export that reads that field is refused, and a handler that
-reads it refuses its event. The other exports stay. An instance that is bound to
-an input still has to give all fields, or the save is refused.
+these fields, the field is unavailable to the source, as described in
+[Read another instance's rows](#read-another-instances-rows). An instance that is
+bound to an input still has to give all fields, or the save is refused.
