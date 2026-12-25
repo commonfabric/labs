@@ -2447,9 +2447,10 @@ fn a_part_calls_a_verb_with_no_data_or_with_one_value() {
         format!(
             r#"import {{UI,pattern,handler,type Default,type PatternState,type Verb}} from '@commonfabric/pattern-language';
 type State = {{ n:Default<number,0>; label:Default<string,""> }};
-type Props = {{ next:Verb<void>; name:Verb<string>; note:Verb<{{text:string}}> }};
+type Props = {{ next:Verb<void>; name:Verb<string>; note:Verb<{{text:string}}>; typed:Verb<{{detail:{{value:string}}}}> }};
 const next = handler<void,State>((_,s)=>{{s.n=s.n+1;}});
 const name = handler<string,State>((text,s)=>{{s.label=text;}});
+const typed = handler<{{detail:{{value:string}}}},State>(({{detail}},s)=>{{s.label=detail.value;}});
 const note = handler<{{text:string}},State>(({{text}},s)=>{{s.label=text;}});
 export const Part = pattern((s:PatternState<Props>)=>({{[UI]:
   {body}
@@ -2457,7 +2458,7 @@ export const Part = pattern((s:PatternState<Props>)=>({{[UI]:
 export const App = pattern((s:PatternState<State>)=>({{[UI]:<Part {props}/>}}));"#
         )
     };
-    let props = "next={next(s)} name={name(s)} note={note(s)}";
+    let props = "next={next(s)} name={name(s)} note={note(s)} typed={typed(s)}";
     let button = |event: &str| source(props, &format!("<button onClick={{{event}}}>Go</button>"));
     for event in [
         "s.next",
@@ -2469,17 +2470,20 @@ export const App = pattern((s:PatternState<State>)=>({{[UI]:<Part {props}/>}}));
     }
     // Each refusal names the event of the button, or a place in it.
     for (event, rule) in [
-        ("s.name", "PLAN-61"),
-        ("s.note", "PLAN-61"),
+        ("s.name", "Type error"),
+        ("s.note", "Type error"),
         ("()=>{s.next();}", "PLAN-61"),
         ("(at)=>s.next()", "PLAN-61"),
         ("()=>s.name(1)", "Type error"),
         ("()=>s.next(1)", "Type error"),
     ] {
         let error = refused(&request(&button(event)), rule);
-        assert_eq!(error.line, 8, "{event}: {error:?}");
+        assert_eq!(error.line, 9, "{event}: {error:?}");
         assert!(error.column >= 19, "{event}: {error:?}");
     }
+    let input = "<cf-input oncf-input={s.typed}/>";
+    let error = refused(&request(&source(props, input)), "PLAN-61");
+    assert!(error.message.contains("in an arrow function"), "{error:?}");
 }
 
 #[test]
