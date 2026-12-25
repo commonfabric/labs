@@ -275,7 +275,8 @@ impl Room {
             edits,
             ..options(self.next(), Condition::ExpectedRevision(*revision))
         };
-        match save_next(&mut self.owner, self.space, source, lock, options).await {
+        let saved = save_next(&mut self.owner, self.space, source, lock, options).await;
+        match saved.0 {
             SaveResult::Accepted { lock: next, .. } => {
                 *lock = PlanLock::parse(std::str::from_utf8(&next).unwrap()).unwrap();
                 *revision += 1;
