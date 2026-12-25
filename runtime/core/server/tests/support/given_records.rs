@@ -45,10 +45,11 @@ async fn a_part_shows_the_record_that_its_page_gives() {
 
 /// Offers a record with a field that only the first person may read.
 const ROOT: &str = r#"
-import {pattern,type PatternState,type Default,type Confidential} from "@commonfabric/pattern-language";
+import {pattern,handler,type PatternState,type Default,type Confidential} from "@commonfabric/pattern-language";
 type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"PERSON"}];
 type State = {text:Default<string,"open">;hidden:Confidential<Default<string,"private">,Mine>};
-export const Root = pattern((s:PatternState<State>)=>({item:{text:s.text,hidden:s.hidden}}));
+const change = handler<void,Pick<State,"text">>((_,s)=>{s.text="changed";});
+export const Root = pattern((s:PatternState<State>)=>({change:change(s),item:{text:s.text,hidden:s.hidden}}));
 "#;
 
 /// Gives a part the record that the root of the space offers.
@@ -64,19 +65,24 @@ export const Page = pattern((s:PatternState<{item:Wish<Item,"space","item">}>)=>
 "#;
 
 #[tokio::test]
-async fn a_part_shows_no_field_of_a_wished_record_that_its_viewer_may_not_read() {
+async fn a_part_follows_a_wished_record_without_what_its_viewer_may_not_read() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
     let root = ROOT.replace("PERSON", &did(&id(1)));
     let modules = [("main.tsx", root.as_str())];
-    let (_, _, space) =
+    let (frame, _, space) =
         install_instance(&server, 12, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let root = (space.0, root.as_slice().try_into().unwrap());
     let reader = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut owner, space, 9, reader).await;
     let lock = pattern(&mut owner, space, WISHING, 20).await;
     let app = instance(&mut owner, space, &lock, 21, &[]).await;
+    let mut tabs = vec![];
     for (signer, reads) in [(1, true), (2, false)] {
         let url = format!("ws://{}/ws", server.addr);
         let mut socket = socket::authenticate_url(url.clone(), signer).await;
@@ -87,12 +93,17 @@ async fn a_part_shows_no_field_of_a_wished_record_that_its_viewer_may_not_read()
         assert_eq!(sends, reads, "{signer}");
 
         let socket = socket::authenticate_url(url, signer).await;
-        let (_, shown) = Tab::show(socket, "Page", app, &lock).await;
+        let (tab, shown) = Tab::show(socket, "Page", app, &lock).await;
         let texts = ["Page", "text open", "hidden private"];
         assert_eq!(
             texts.map(|text| paints(&shown, text)),
             [true, true, reads],
             "{signer}"
         );
+        tabs.push(tab);
+    }
+    call(&mut owner, root, "change", 30, vec![]).await;
+    for tab in &mut tabs {
+        tab.follow("Page", vec!["text changed"]).await;
     }
 }
