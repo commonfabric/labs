@@ -6039,7 +6039,16 @@ impl Live {
         if message.evidence.is_some() || message.owning_row.is_some() {
             return None;
         }
-        let projection = self.projection(peer, instance, installed, false)?;
+        // The check needs the plan's inputs and no row of a list.
+        let projection = self.execution().project_with(
+            peer.session.principal,
+            Some(peer),
+            instance,
+            installed,
+            false,
+            &mut commonfabric_core_kernel::LabelDictionary::new(),
+            Some(super::cursor::Named::rows(Default::default())),
+        )?;
         let plan = &installed.plan;
         let controllers = self
             .subscribers

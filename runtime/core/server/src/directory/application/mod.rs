@@ -790,22 +790,6 @@ impl Live {
         }
     }
 
-    fn projection(
-        &self,
-        peer: &Peer,
-        instance: [u8; 32],
-        installed: &InstancePlan,
-        skip: bool,
-    ) -> Option<Projection> {
-        self.execution().composed(
-            peer,
-            installed,
-            skip,
-            &mut LabelDictionary::new(),
-            &Trail::new(instance),
-        )
-    }
-
     /// Limits the consumer before resolving the handles selected by its view.
     #[allow(clippy::too_many_arguments)]
     fn projection_of(
