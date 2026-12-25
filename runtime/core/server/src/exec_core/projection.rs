@@ -699,8 +699,9 @@ impl Read<'_> {
                 demand.cache.park();
                 commonfabric_core_store::measure::add(&commonfabric_core_store::measure::PARKS, 1);
             }
+            let edits = mode == ProjectionMode::Reference;
             self.store
-                .read_accounted(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
+                .read_accounted(|s| projection.restore_text(plan, self.labels, s, edits))?;
         }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
@@ -1710,7 +1711,7 @@ impl ExecSpaceCore {
             policy: &policy,
         };
         let first = checked(with_release_reader(reader.clone(), || {
-            release.first_views(&baseline, &support, &classes, false, views)
+            release.first_views(&baseline, &support, &classes, None, views)
         }))?;
         let mut prior = Recipient::new(peer.session.clone());
         checked(prior.admit(&first))?;

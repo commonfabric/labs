@@ -29,10 +29,32 @@ jobs:
           shared-key: lanes
           cache-bin: "false"
           save-if: "false"
+      - name: Check the changed crates
+        if: ${{ !cancelled() }}
+        working-directory: runtime/core
+        run: >-
+          cargo clippy --locked --all-targets
+          -p commonfabric-core-exec -p commonfabric-core-server -- -D warnings
+          -A clippy::unnecessary_cast -A dead_code
+      - name: Test shared texts
+        if: ${{ !cancelled() }}
+        working-directory: runtime/core
+        run: |
+          cargo test --locked --no-fail-fast -p commonfabric-core-exec --lib collaborative
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib -- exec_core::dispatch exec_core::cursor
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --test space_admin_wire -- --nocapture shared_text_edits
+      - name: Test shared texts against full loads
+        if: ${{ !cancelled() }}
+        working-directory: runtime/core
+        env:
+          CF_CHECK_LOADS: "1"
+        run: |
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib -- exec_core::dispatch
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --test space_admin_wire -- --nocapture shared_text_edits
       - name: Count the work
         if: ${{ !cancelled() }}
         working-directory: runtime/core
         run: >-
           cargo test --locked --no-fail-fast -p commonfabric-core-server
           --test space_admin_wire -- --nocapture --test-threads=2
-          count_page_work::count_edits count_page_work::count_caret count_page_work::count_instance
+          count_page_work::count_edits

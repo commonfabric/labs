@@ -81,7 +81,7 @@ impl Batch {
             return Ok(());
         }
         projection.history = self.history.clone();
-        projection.restore_text(plan, labels, snapshot)?;
+        projection.restore_text(plan, labels, snapshot, true)?;
         for (lineage, entry) in self.history.0.borrow().iter().take(self.accepted) {
             if *lineage == plan.header.lineage {
                 durable::replay(&mut projection.world, entry);
@@ -132,11 +132,15 @@ impl world::Projection {
     /// Restores the current positions even when no holding row was rewritten. A
     /// field of one person or one session holds none: a stored one is from a
     /// time when the field was shared.
+    ///
+    /// Without `edits`, each text has only the number of its edits. That is
+    /// enough for a view: only a handler can map an earlier position.
     pub(super) fn restore_text(
         &mut self,
         plan: &ExecutablePlan,
         labels: &LabelStore,
         snapshot: &Snapshot<'_>,
+        edits: bool,
     ) -> binding::Result<()> {
         let head = snapshot.image_positions()?;
         if self.head != (head.generation, head.batch) {
@@ -200,6 +204,7 @@ impl world::Projection {
                         |field, class, dict| {
                             resolve_class(labels, snapshot, &mut timed, field, class, dict)
                         },
+                        edits,
                     )?;
                 }
             }

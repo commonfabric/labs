@@ -2,6 +2,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+#[path = "support/first_drawing.rs"]
+mod first_drawing;
 #[path = "support/first_view.rs"]
 mod first_view;
 #[allow(dead_code)]
@@ -6652,6 +6655,8 @@ mod removed_patterns;
 mod root_upgrades;
 #[path = "support/saved_types.rs"]
 mod saved_types;
+#[path = "support/shared_text_edits.rs"]
+mod shared_text_edits;
 #[path = "support/undone_rows.rs"]
 mod undone_rows;
 #[path = "support/wished_instances.rs"]

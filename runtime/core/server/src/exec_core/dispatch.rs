@@ -75,10 +75,10 @@ pub(super) fn edit_text(
         .text
         .get(address)
         .ok_or("Missing text state")?;
-    if version != state.version() + 1 || base < state.floor {
+    if version != state.version() + 1 {
         return Err("Text version mismatch".into());
     }
-    let prior = &state.edits[(base - state.floor) as usize..];
+    let prior = state.since(base).map_err(|_| "Text version mismatch")?;
     let Value::Text(previous) = &*evaluator.world.rows[&address.0].fields[&address.1].value else {
         return Err("Expected text field".into());
     };
@@ -1027,7 +1027,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
         store
             .reader()
             .unwrap()
-            .read(|s| projection.restore_text(plan, &labels, s))
+            .read(|s| projection.restore_text(plan, &labels, s, true))
             .unwrap();
         let text = &projection.world.text[&projection.world.inputs[&input]];
         assert_eq!(text.version(), 3);
@@ -1038,6 +1038,18 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                 .collect::<Vec<_>>(),
             [4, 5]
         );
+
+        // A page gets the same version and positions without the edits.
+        let whole = text.clone();
+        store
+            .reader()
+            .unwrap()
+            .read(|s| projection.restore_text(plan, &labels, s, false))
+            .unwrap();
+        let text = &projection.world.text[&projection.world.inputs[&input]];
+        assert_eq!((whole.edits.len(), text.edits.len()), (3, 0));
+        assert_eq!(text.version(), whole.version());
+        assert_eq!(text.anchors, whole.anchors);
 
         drop(projection);
         let query = projection::Read {

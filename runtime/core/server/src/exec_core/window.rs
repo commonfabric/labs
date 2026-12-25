@@ -292,7 +292,7 @@ impl Window {
                 plans: vec![],
             };
             let checked = release
-                .first_views(&first, &[], &classes, false, image)
+                .first_views(&first, &[], &classes, None, image)
                 .ok()?;
             let ServerMessage::First(f) = ServerMessage::decode(
                 &commonfabric_core_abi::encode_first_for(&checked, &|label| {
