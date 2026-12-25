@@ -1665,7 +1665,7 @@ async fn a_called_verb_gets_the_index_of_its_search() {
         .restart(|spaces| {
             let sites: Vec<u32> = {
                 let db = spaces.database(spaces.board);
-                let mut sites = db.prepare("SELECT idx FROM text_sites").unwrap();
+                let mut sites = db.prepare("SELECT idx FROM directory_text_sites").unwrap();
                 let sites = sites.query_map([], |r| r.get(0)).unwrap();
                 sites.collect::<Result<_, _>>().unwrap()
             };

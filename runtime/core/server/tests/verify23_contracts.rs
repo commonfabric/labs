@@ -888,7 +888,8 @@ interface Item {title:string;body:string}
 interface State {items:Default<Item[],[]>; found:Default<{hits:number}[],[]>}
 const add=handler<{},State>((_,s)=>{ s.items.push({title:"alpha result",body:"needle"}); });
 const fill=handler<{},State>((_,s)=>{
-    for(let i=0;i<500;i++) s.items.push({title:"row",body:"other ".repeat(700)});
+    const body="other ".repeat(40);
+    for(let i=0;i<500;i++) s.items.push({title:"row",body});
 });
 const look=handler<{},State>((_,s)=>{});
 export const List=pattern((s:PatternState<State>)=>({

@@ -32,21 +32,25 @@ pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 /// A commit can come from an event, a response, a merge or a rule, so the
 /// index loads a plan that it does not hold.
 #[derive(Default)]
-pub(crate) struct Checked(BTreeMap<PlanHash, Arc<InstalledPlan>>);
+pub(crate) struct Checked {
+    plans: BTreeMap<PlanHash, Arc<InstalledPlan>>,
+    /// Versions of a pattern that stopped each other's index builds.
+    contested: BTreeSet<PlanHash>,
+}
 
 impl Checked {
     /// Plans whose events alternate keep their place.
     const HELD: usize = 8;
 
     fn plan(&mut self, store: &mut Store, hash: PlanHash) -> binding::Result<Arc<InstalledPlan>> {
-        if let Some(plan) = self.0.get(&hash) {
+        if let Some(plan) = self.plans.get(&hash) {
             return Ok(plan.clone());
         }
         let plan = Arc::new(store.read(|s| checked_plan(s, hash))?);
-        if self.0.len() == Self::HELD {
-            self.0.clear();
+        if self.plans.len() == Self::HELD {
+            self.plans.clear();
         }
-        self.0.insert(hash, plan.clone());
+        self.plans.insert(hash, plan.clone());
         Ok(plan)
     }
 }
@@ -221,11 +225,19 @@ impl ExecSpaceCore {
     ) -> binding::Result<DirectoryText> {
         let lineage = plan.header.lineage;
         // Only one version of a pattern has its indexes, so two versions that
-        // are both in use could stop each other's builds for ever. The second
-        // one finishes its own at once.
-        let contested = store
+        // are both in use could stop each other's builds for ever. Once that
+        // has happened, each of the two finishes its own at once.
+        let others: Vec<_> = store
             .text_builds()
-            .any(|build| build.relation.lineage == lineage && !build.serves(hash));
+            .filter(|build| build.relation.lineage == lineage && !build.serves(hash))
+            .filter_map(|build| build.definition.get(32..)?.first_chunk())
+            .map(|&plan| PlanHash(plan))
+            .collect();
+        if !others.is_empty() {
+            checked.contested.insert(hash);
+            checked.contested.extend(others);
+        }
+        let contested = checked.contested.contains(&hash);
         let mut batch = DirectoryText::default();
         let sites = plan
             .queries
@@ -2443,7 +2455,7 @@ pub(crate) mod tests {
         let checked = &mut Checked::default();
         let installed = checked.plan(&mut store, first).unwrap();
         let second = PlanHash([7; 32]);
-        checked.0.insert(second, installed);
+        checked.plans.insert(second, installed);
         let mut ensure = |store: &mut Store, hash| {
             ExecSpaceCore::ensure_directory_text(store, &plan, hash, checked).unwrap()
         };
@@ -2451,7 +2463,7 @@ pub(crate) mod tests {
         let waits = ExecSpaceCore::searches_in_build(&store, &plan, first);
         assert_eq!(waits, [(REL, vec![QUERY])].into());
 
-        for hash in [second, first] {
+        for hash in [second, first, second] {
             let sites = ensure(&mut store, hash);
             assert!(store.text_builds().next().is_none());
             let site = &sites.sites[&plan.header.lineage][&QUERY];
@@ -2462,11 +2474,6 @@ pub(crate) mod tests {
                 ready.map(|s| (s.index.id, s.scan_only)),
                 Some((site.index.id, false))
             );
-            // The other version's commit starts its build again.
-            let other = if hash == second { first } else { second };
-            ensure(&mut store, other);
-            assert!(ExecSpaceCore::searches_in_build(&store, &plan, hash).is_empty());
-            assert!(store.text_builds().all(|build| build.serves(other)));
         }
     }
 
