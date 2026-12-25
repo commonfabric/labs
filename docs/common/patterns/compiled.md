@@ -115,6 +115,11 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+A handler can take a list from its state by name, as in
+`({ flavor }, { rows }) => { rows.push({ flavor }); }`, or with
+`const { rows } = s`. After `const rows = s.rows`, the constant holds the rows
+that the list had then, and `push` on it is refused.
+
 ## Write a loop
 
 A handler or a function at module scope can use `for (const item of items)`,
@@ -288,6 +293,12 @@ collection can change them. The server refuses a change from the new instance
 with `policy`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
+
+You can add a field to that `interface` later if the field is optional or has a
+default, unless the `interface` refers to itself. An instance that exists does
+not see the new field. For each other field, the version of the pattern that the
+instance runs decides. While the instance shares the list, a save is refused if
+it removes a field that this version has, or changes the field's type or scope.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
