@@ -139,12 +139,12 @@ async fn check(lookup: &str, filter: &str) {
     let leads = store.image_indexes(key).unwrap();
     let by_note = |keys: &Vec<commonfabric_core_store::image::OrderKey>| matches!(keys.first(), Some(k) if k.column == OrderColumn::Field(note));
     assert_eq!(leads.values().any(by_note), lookup.contains("line.note"));
-    assert!(declared > 0);
+    assert_eq!(declared == 0, filter.is_empty());
 }
 
 #[tokio::test]
 async fn an_older_instance_writes_to_an_index_that_a_save_added() {
-    let lookup = "line.text === text || line.note === text";
+    let lookup = "line.text === text) || s.lines.some(line=>line.note === text";
     check(lookup, r#".filter(line=>line.text === "own")"#).await;
 }
 
@@ -239,7 +239,21 @@ fn listed((select, lookup): (&str, &str)) -> String {
 
 /// What a tab shows of the lists of a view.
 #[derive(Default)]
-struct Lists(BTreeMap<(ViewId, u32), (Vec<Id>, BTreeMap<Id, String>)>);
+struct Lists(BTreeMap<(ViewId, u32), Shown>);
+
+/// The rows of a list in their order, and the texts of each.
+type Shown = (Vec<Id>, BTreeMap<Id, Vec<String>>);
+
+/// Each text in a value, which can be a record or a list.
+fn texts_in(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::Text(text) => found.push(String::from_utf8(text.clone()).unwrap()),
+        Value::Record(fields) => fields.values().for_each(|v| texts_in(v, found)),
+        Value::Array(items) => items.iter().flatten().for_each(|v| texts_in(v, found)),
+        Value::Union(_, Some(value)) => texts_in(value, found),
+        _ => {}
+    }
+}
 
 impl Lists {
     fn apply(&mut self, bytes: &[u8], delta: bool) {
@@ -258,9 +272,11 @@ impl Lists {
                         fields,
                         ..
                     } => {
-                        let mut values = fields.values().flatten();
-                        if let Some(Value::Text(text)) = values.find_map(|f| f.value.as_ref()) {
-                            texts.insert(*id, String::from_utf8(text.to_vec()).unwrap());
+                        let mut found = vec![];
+                        let values = fields.values().flatten();
+                        values.for_each(|f| f.value.iter().for_each(|v| texts_in(v, &mut found)));
+                        if !found.is_empty() {
+                            texts.insert(*id, found);
                         }
                     }
                     Edit::Update { .. } | Edit::Existence(_) => {}
@@ -273,6 +289,7 @@ impl Lists {
         let lists = self.0.values();
         lists
             .flat_map(|(order, texts)| order.iter().filter_map(|id| texts.get(id)))
+            .flatten()
             .map(String::as_str)
             .collect()
     }
@@ -350,7 +367,12 @@ async fn an_older_instance_reads_the_same_windows_after_its_index_is_gone() {
                 let first = window(&older, "all", cursor).await;
                 let mut lists = Lists::default();
                 lists.apply(&first.rows, false);
-                assert_eq!(lists.texts(), texts);
+                assert_eq!(
+                    lists.texts(),
+                    texts,
+                    "{:?}",
+                    decode_projection(&first.rows, false)
+                );
                 cursor = lists.last();
                 match before.get(n) {
                     Some(old) => {

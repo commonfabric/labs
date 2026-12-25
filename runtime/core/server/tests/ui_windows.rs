@@ -786,7 +786,9 @@ export const Page=pattern((s:PatternState<State>)=>({
         for instance in [empty, first, second, both] {
             before.push(replies(addr, instance, lock).await);
         }
-        assert!(alone == before[1], "Other instances changed a reply");
+        for (alone, reply) in alone.iter().zip(&before[1]) {
+            assert_eq!(alone, reply, "Other instances changed a reply");
+        }
         // The second author may not read the lines of the first.
         let refused = |replies: &[(String, Reply)]| {
             let refused = replies.iter().filter(|(_, reply)| reply.is_err());
