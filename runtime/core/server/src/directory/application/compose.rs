@@ -3435,7 +3435,8 @@ async fn spaces_opened_together_stay_reserved_until_their_last_read() {
     let shared = &directory.shared;
     directory.park_idle(Duration::ZERO).unwrap();
     let held = shared.available(busy).unwrap();
-    let turn = shared.turn(target).await.unwrap();
+    let mut turn = shared.turn(target).await.unwrap();
+    turn.slot.wake(shared, target).unwrap();
     let live = turn.slot.live.as_ref().unwrap();
     let mut opened = live.open_together([(twice, 2), (once, 1), (busy, 1)].into());
     // The space that was in use is left for the read to report.
