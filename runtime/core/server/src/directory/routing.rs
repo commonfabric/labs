@@ -13066,7 +13066,11 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         let (_first, owner, _output) = connect(&host);
         let (_second, other, _output) = connect_as(&host, AuthorityCase::Direct, 4);
         let root = tempfile::tempdir()?;
-        let directory = super::super::Directory::open(root.path(), Default::default())?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(root.path(), policy)?;
         let (id, _) = create_space(&directory, &owner)?;
         let shared = &directory.shared;
         let trims = shared.observe_trims();
@@ -13083,9 +13087,9 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         }
         let (floor, head) = positions(live)?;
         assert!(head >= floor + 4);
-        assert!(!live.application.has_old_history(&live.core));
+        assert!(!live.application.has_old_history());
         live.application.trim_time = Some(crate::lifecycle::now() as i64 + 2 * DAY_MS);
-        assert!(live.application.has_old_history(&live.core));
+        assert!(live.application.has_old_history());
         grant_role(live, &owner, 2, &other, Role::Reader)?;
         assert_eq!(positions(live)?, (floor, head + 1));
         drop(turn);
@@ -13094,7 +13098,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         let turn = shared.turn(id).await.unwrap();
         let live = turn.slot.live.as_ref().unwrap();
         assert_eq!(positions(live)?, (head + 1, head + 1));
-        assert!(!live.application.has_old_history(&live.core));
+        assert!(!live.application.has_old_history());
         Ok(())
     }
 

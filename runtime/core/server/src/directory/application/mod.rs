@@ -61,7 +61,7 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::VerifiedPlan;
 pub(super) use event::{RuleRetry, Setter};
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
@@ -93,9 +93,8 @@ pub(super) struct Worker {
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
-    /// After this server time the oldest history is old enough to remove. Nothing
-    /// if that is not known.
-    trim_after: Cell<Option<i64>>,
+    /// After this server time the oldest history can be old enough to remove.
+    trim_after: i64,
     #[cfg(test)]
     pub(super) trim_time: Option<i64>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
@@ -340,21 +339,23 @@ impl Worker {
         now() as i64
     }
 
-    /// Whether the space holds history that no retry can need any more. The end of
-    /// each turn asks, so the answer comes from memory once it is known.
-    pub(super) fn has_old_history(&self, core: &SpaceInstance) -> bool {
-        if self.trim_after.get().is_none()
-            && let Ok(Some(oldest)) = core.oldest_history_ms()
-        {
-            let window = AdmissionConfig::default()
-                .retry_window_ms
-                .saturating_add(self.receipts.clock_lead_ms);
-            self.trim_after
-                .set(Some(oldest.saturating_add_unsigned(window)));
-        }
-        self.trim_after
-            .get()
-            .is_some_and(|after| self.trim_time() > after)
+    /// Whether the space can hold history that no retry needs any more. The end of
+    /// each turn asks, so this does not read the store, which can be busy.
+    pub(super) fn has_old_history(&self) -> bool {
+        self.trim_time() > self.trim_after
+    }
+
+    /// Finds out when the next history is old enough. A space that keeps only its
+    /// newest batch has none before a later one is as old as that.
+    pub(super) fn schedule_trim(&mut self, core: &SpaceInstance) -> HostResult<()> {
+        let window = AdmissionConfig::default()
+            .retry_window_ms
+            .saturating_add(self.receipts.clock_lead_ms);
+        let oldest = core.oldest_history_ms()?;
+        self.trim_after = oldest
+            .unwrap_or_else(|| self.trim_time())
+            .saturating_add_unsigned(window);
+        Ok(())
     }
 
     /// Removes old history (STORE-64), for a short time because the turn makes
@@ -372,8 +373,10 @@ impl Worker {
                 break;
             }
         }
-        self.trim_after
-            .set((!trimmed).then(|| time.saturating_add(HELD_MS)));
+        if trimmed {
+            return self.schedule_trim(core);
+        }
+        self.trim_after = time.saturating_add(HELD_MS);
         Ok(())
     }
 
@@ -448,7 +451,7 @@ impl Worker {
             settled_rules: Default::default(),
             #[cfg(test)]
             issue_time: None,
-            trim_after: Default::default(),
+            trim_after: i64::MAX,
             #[cfg(test)]
             trim_time: None,
             changed: None,

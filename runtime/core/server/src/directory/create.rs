@@ -594,7 +594,7 @@ impl Drop for Turn {
                 .slot
                 .live
                 .as_ref()
-                .is_some_and(|live| live.application.has_old_history(&live.core));
+                .is_some_and(|live| live.application.has_old_history());
         let mut registry = self.lease.registry.lock().expect("directory registry");
         let resident = registry.slots.get_mut(&self.id).unwrap();
         let changed = resident.open != self.slot.live.is_some()
@@ -1843,6 +1843,7 @@ impl SpaceSlot {
         if core.deleted() {
             return Ok(None);
         }
+        application.schedule_trim(&core)?;
         let mut live = Live::new(core, application, reader, instance, generation);
         live.journal_gap_gen = journal_gap_gen;
         live.position = live
@@ -2241,7 +2242,7 @@ impl Shared {
         let mut left = false;
         if let Some(live) = turn.slot.live.as_mut() {
             match live.application.trim_history(&mut live.core) {
-                Ok(()) => left = live.application.has_old_history(&live.core),
+                Ok(()) => left = live.application.has_old_history(),
                 Err(error) if checkpoint_busy(&*error) => left = true,
                 Err(error) => turn.slot.fence(&*error),
             }
@@ -2692,6 +2693,7 @@ impl Shared {
             core.reviews().register_creation_grant(review, now)?;
         }
         self.policy.configure(&mut core);
+        application.schedule_trim(&core)?;
         checkpoint(&root, id, core.store())?;
         let generation = core
             .space(actor)
