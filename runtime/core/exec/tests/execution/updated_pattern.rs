@@ -295,6 +295,43 @@ fn a_person_learns_that_the_text_of_a_removed_field_is_gone() {
     }
 }
 
+/// The next version takes no text in the field, but it takes the empty field.
+#[test]
+fn text_that_the_person_removed_is_not_called_lost() {
+    let source = with(
+        &with(
+            &with(
+                NOTES,
+                r#"draft: PerSession<Default<string, "">>"#,
+                "draft?: PerSession<string>",
+            ),
+            r#"s.saved = s.draft; s.draft = "";"#,
+            r#"s.saved = `${s.draft ?? ""}`; s.draft = undefined;"#,
+        ),
+        "s.draft = detail.value;",
+        r#"s.draft = detail.value === "" ? undefined : detail.value;"#,
+    );
+    let number = with(
+        &with(
+            &with(&source, "PerSession<string>", "PerSession<number>"),
+            r#""" ? undefined : detail.value"#,
+            r#""" ? undefined : detail.value.length"#,
+        ),
+        "value={s.draft}",
+        r#"value={`${s.draft ?? ""}`}"#,
+    );
+    let first = compile_pattern(&source);
+    let next = next_version(&first, &number);
+    for (texts, lost) in [(&["Milk"][..], 1), (&["Milk", ""], 0)] {
+        let mut page = Page::open(page(&first, |_| {}));
+        for text in texts {
+            assert!(page.submit(typed(page.instance, text)).is_none());
+        }
+        page.deliver(replacement(&next));
+        assert_eq!(page.lost, lost, "{texts:?}");
+    }
+}
+
 /// The answer to the press tells whether the text was saved.
 #[test]
 fn text_that_a_press_has_sent_is_not_called_lost() {
