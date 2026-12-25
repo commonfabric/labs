@@ -26,9 +26,6 @@ pub enum Known {
     /// The executor pays for storing the event's own bytes outside the budget,
     /// so it can use more fuel than the budget holds.
     EventBytes,
-    /// The executor charges a text write for the instructions it searches for
-    /// the source of the text.
-    WriteFuel,
     /// Labels are checked in a different order, so a refusal can carry a
     /// different one.
     RefusalLabel,
@@ -245,10 +242,8 @@ fn known(case: &Case, reference: &Trace, executor: &Trace) -> Option<Known> {
             None
         } else if blobs {
             Some(Known::BlobFuel)
-        } else if refused && uses(&["RowScan"]) {
-            Some(Known::ScanFuel)
         } else {
-            uses(&["RowCreate", "RowSet", "FieldSet"]).then_some(Known::WriteFuel)
+            (refused && uses(&["RowScan"])).then_some(Known::ScanFuel)
         }
     };
     let exchange = case.exchange != Exchange::None;
