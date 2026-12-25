@@ -2917,7 +2917,7 @@ async fn a_button_calls_an_instance_and_changes_what_its_page_holds() {
 }
 
 /// A board whose buttons read the shelf that the tab keeps, or only look whether
-/// it keeps one.
+/// it keeps one. The directory serves the page because it shows an answer.
 fn labeled_shelves() -> String {
     let mut source = SHELVES.to_owned();
     for (from, to) in [
@@ -2925,6 +2925,11 @@ fn labeled_shelves() -> String {
         (
             "  note: note(s),\n",
             "  note: note(s),\n  label: s.notes.length === 0 ? \"Empty\" : \"Used\",\n",
+        ),
+        ("  handler, pattern,", "  generateText, handler, pattern,"),
+        (
+            "<i>{s.presses}</i>",
+            "<i>{s.presses}</i><b>{generateText({ prompt: \"\" }).result ?? \"idle\"}</b>",
         ),
         (r#"Pick<Board, "open">"#, r#"Pick<Board, "open" | "marks">"#),
         (
@@ -2938,7 +2943,7 @@ fn labeled_shelves() -> String {
 });
 const forget = handler<void, Pick<Board, "shelf" | "shelves">>((_, s) => {
   s.shelf = undefined;
-  s.shelves = [];
+  for (const row of s.shelves) s.shelves.remove(row);
 });
 const tellFirst ="#,
         ),
