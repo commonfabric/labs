@@ -87,8 +87,10 @@ report names it. The exit code is then 2, except for Topics and the lunch poll.
   the stop, and the bakery's space is parked. The calls have to run although
   nobody opens the bakery. Later the new server saves the bakery's pattern with
   three new indexes, one of them over private rows.
-- Pages that ask a local web service, one with an answer and one that still
-  waits for it.
+- Pages that ask a local web service, three with an answer and one that still
+  waits for it. The check counts how often each server sends an answered request
+  again. `server.json` names the service in `sinks` and in `services`, so that a
+  server finds it in the field that it reads.
 - A publisher with two releases, a follower on the first, an updated instance
   and a removed one.
 - A space that is restored to an earlier position.

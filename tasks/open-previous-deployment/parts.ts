@@ -78,6 +78,11 @@ export abstract class Part {
     return false;
   }
 
+  /** Whether `use()` has to be the first on a server to open the space. */
+  get unopened(): boolean {
+    return false;
+  }
+
   /** Changes the files of the deployment after the first stop. */
   stopped(_folder: Folder): Promise<void> {
     return Promise.resolve();
@@ -332,8 +337,13 @@ export class Quiet extends Part {
     this.pages.push({ name: "quiet bakery", person: "ada", instance });
   }
 
+  override get unopened() {
+    return true;
+  }
+
   async use(run: Run, check: Check) {
     const { instance } = this.#app;
+    const [{ before }] = this.pages;
     await check("a space that nobody opened takes a write", async () => {
       await run.call("ada", `${instance}/order`, {
         cakes: ["Quince"],
@@ -341,15 +351,28 @@ export class Quiet extends Part {
         ready: true,
       });
       await run.reaches("ada", instance, "noticeCount", 3);
-      return (await run.rows("ada", instance, "orders")).length;
-    }, 4);
+      const orders = await run.rows("ada", instance, "orders");
+      const shown = new Set(orders.map((order) => JSON.stringify(order)));
+      const earlier: unknown[] = JSON.parse(before?.get("orders") ?? "[]");
+      return {
+        orders: orders.length,
+        earlier: earlier.filter((o) => shown.has(JSON.stringify(o))).length,
+      };
+    }, { orders: 4, earlier: 3 });
   }
 }
 
-/** Two pages that ask a web service. One of them has no answer at the stop. */
+/** The paths of the requests that have an answer at the stop. */
+const ANSWERED = ["/answered", "/second", "/third"];
+
+/** Pages that ask a web service. One of them has no answer at the stop. */
 export class Requests extends Part {
   readonly #service: Service;
+  /** How often the service was asked for each answered path before. */
+  #asked: number[] = [];
   #app!: App;
+  /** The instances for the paths in `ANSWERED`. */
+  #answered!: string[];
   #held!: string;
 
   constructor(service: Service) {
@@ -359,6 +382,11 @@ export class Requests extends Part {
 
   async write(run: Run) {
     this.#app = await run.install("ada", "requests", own("requests"));
+    this.#answered = [this.#app.instance];
+    for (const path of ANSWERED.slice(1)) {
+      const instance = await run.instantiate("ada", this.#app, { path });
+      this.#answered.push(instance);
+    }
     this.#held = await run.instantiate("ada", this.#app, { path: "/held" });
   }
 
@@ -374,6 +402,16 @@ export class Requests extends Part {
       origin,
       "service.json",
     );
+    // A release that finds services by name reads this and not `sinks`.
+    config.services = {
+      http: {
+        kind: "http",
+        address: origin,
+        credential_file: "service.json",
+        recipient: "deployment",
+        idempotent: true,
+      },
+    };
     await Deno.writeTextFile(path, JSON.stringify(config));
     await Deno.writeTextFile(
       `${folder.deployment}/service.json`,
@@ -383,7 +421,10 @@ export class Requests extends Part {
 
   override async resume(run: Run) {
     const { instance } = this.#app;
-    await run.reaches("ada", instance, "result", Service.answer);
+    for (const answered of this.#answered) {
+      await run.reaches("ada", answered, "result", Service.answer);
+    }
+    this.#asked = this.#counts();
     await run.reaches("ada", this.#held, "pending", true);
     await this.#service.arrival("/held");
     this.pages.push(
@@ -412,6 +453,18 @@ export class Requests extends Part {
       await run.call("ada", `${instance}/press`);
       return run.value("ada", instance, "clicks");
     }, 1);
+    await check("answered requests are not sent again", async () => {
+      for (const answered of this.#answered) {
+        await run.reaches("ada", answered, "result", Service.answer);
+      }
+      const before = this.#asked;
+      this.#asked = this.#counts();
+      return this.#asked.map((count, i) => count - before[i]!);
+    }, ANSWERED.map(() => 0));
+  }
+
+  #counts(): number[] {
+    return ANSWERED.map((path) => this.#service.asked(path));
   }
 }
 
