@@ -345,7 +345,9 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
 - **CLIENT-18.** A client names a row only by an identifier the server sent
   to that session. The server keeps, per session, the set of identifiers it
   has sent. An event that names any other identifier is refused before a
-  handler runs, with the refusal a missing identifier gets.
+  handler runs, with the refusal a missing identifier gets. The exception is
+  the event's target instance, which the server tests against the session's
+  role and bound (IDENT-17).
 - **CLIENT-19.** A message carries the identifiers its own rows need and no
   others.
 - **CLIENT-20.** A row sent to a client carries label identifiers in a

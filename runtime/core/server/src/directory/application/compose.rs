@@ -1294,7 +1294,7 @@ impl Live {
         labels: &mut LabelDictionary,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, known) = edge;
-        let role = peer.access(self)?;
+        let role = peer.direct_read(self)?;
         if !role.can_read() {
             if peer.verified.live(now()).is_ok() {
                 world
@@ -1402,7 +1402,7 @@ impl Live {
             Some((live, address)) => (live, address.instance, Some(address)),
             None => (self, handle, None),
         };
-        let role = peer.access(live)?;
+        let role = peer.direct_read(live)?;
         if !role.can_read() {
             if external.is_some() && peer.verified.live(now()).is_ok() {
                 host.world
@@ -2440,7 +2440,7 @@ impl Live {
                                 interface,
                                 audience: existence.clone(),
                                 path,
-                                role: peer.access(self)?,
+                                role: peer.direct_read(self)?,
                             },
                             &declaration,
                             || selected.query_plan(None),
@@ -2504,7 +2504,7 @@ impl Live {
                         interface,
                         audience: existence.clone(),
                         path: Label::default(),
-                        role: peer.access(self)?,
+                        role: peer.direct_read(self)?,
                     };
                     frame
                         .project_reference(
