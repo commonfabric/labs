@@ -165,7 +165,7 @@ impl Live {
         installed: &InstancePlan,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
-        let plan: (&ExecutablePlan, _) = (&installed.plan, installed.hash);
+        let plan = (&**installed.plan, installed.hash);
         self.stage_issue_scan(source, person, instance, plan, overlay)
     }
 
@@ -312,7 +312,11 @@ impl Live {
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
-            let installed = self.installed_plan(key, hash)?;
+            let installed = match self.installed_plan(key, hash)? {
+                Delayed::Ready(installed) => Some(installed),
+                Delayed::Refused => continue,
+                Delayed::Gone => None,
+            };
             let readable = self.reads_instance(key, actor)?;
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
@@ -410,6 +414,15 @@ impl Live {
     }
 }
 
+/// When a queued rule that did not finish runs again.
+#[derive(Clone, Copy)]
+pub(in crate::directory) enum RuleRetry {
+    At(u64),
+    /// When an instance of the space, whose plan this build refuses, may have
+    /// another one (LIFE-98).
+    Reopened,
+}
+
 /// A change of another space, for which rules run here.
 struct Remote<'a> {
     cause: i64,
@@ -439,7 +452,7 @@ impl Live {
         current: bool,
         held: &BTreeSet<SpaceId>,
         settings: &CreationPolicy,
-    ) -> HostResult<(Self, Option<u64>, BTreeSet<SpaceId>)> {
+    ) -> HostResult<(Self, Option<RuleRetry>, BTreeSet<SpaceId>)> {
         let writer = &cause.writer;
         let actor = writer.actor;
         let may_write = self.core.role(actor).is_some_and(Role::can_write)
@@ -451,6 +464,7 @@ impl Live {
         let admitted = current && may_write;
         let mut retry = None;
         let mut unrun = !current;
+        let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
         let mut watching = BTreeSet::new();
         let mut unknown = BTreeSet::new();
@@ -461,22 +475,34 @@ impl Live {
             };
             let installed = self.installed_plan(id, row.plan)?;
             let readable = self.reads_instance(id, actor)?;
-            let Some(installed) = installed else {
-                // Another version of the server can accept the plan.
-                unknown.insert(*id.as_bytes());
-                continue;
+            let person = (admitted && readable).then_some((actor, peer));
+            let mut fires = |plan: &ExecutablePlan| {
+                let personal = runs(plan, true, |scope| scope == Scope::PerSpace);
+                unrun |= personal && !admitted;
+                // A writer can be between its commit and the queue. This is
+                // certain with the turn of the source.
+                if personal && may_write && !current && !held.contains(&cause.cut.source) {
+                    busy.insert(cause.cut.source);
+                }
+                personal && person.is_some() || runs(plan, false, |_| true)
+            };
+            let installed = match installed {
+                Delayed::Ready(installed) => installed,
+                other => {
+                    // What the rules read stays recorded for the plan's return.
+                    unknown.insert(*id.as_bytes());
+                    if matches!(other, Delayed::Refused) {
+                        let plan = self.core.executable_bytes(row.plan)?;
+                        let plan = plan.and_then(|bytes| declared(row.plan, &bytes));
+                        if plan.is_none_or(|plan| fires(&plan)) {
+                            waiting.insert(*id.as_bytes());
+                        }
+                    }
+                    continue;
+                }
             };
             watching.extend(sources::watching(id, &installed.plan));
-            let person = (admitted && readable).then_some((actor, peer));
-            let personal = runs(&installed.plan, true, |scope| scope == Scope::PerSpace);
-            unrun |= personal && !admitted;
-            // A writer can be between its commit and the queue. This is certain
-            // with the turn of the source.
-            if personal && may_write && !current && !held.contains(&cause.cut.source) {
-                busy.insert(cause.cut.source);
-            }
-            let by_person = personal && person.is_some();
-            if !by_person && !runs(&installed.plan, false, |_| true) {
+            if !fires(&installed.plan) {
                 continue;
             }
             let target = *id.as_bytes();
@@ -505,22 +531,30 @@ impl Live {
             }
         }
         self.forget_sources(&watching, &unknown)?;
-        if retry.is_none() && busy.is_empty() {
-            if !self.core.store().queued_issues(cause.id)?.is_empty() {
-                let holder = Holder::Cause(cause.id);
-                restore::release_creator_issues(self.core.store().path(), holder)?;
-            }
-            // A newer projection may have withdrawn a deferred candidate.
-            let mut remaining = self.core.store().queued_issues(cause.id)?;
-            if unrun && remaining.is_empty() {
-                remaining.push(EventTarget {
-                    instance: self.instance,
-                    handler: ISSUE_SCAN,
-                    owning_row: None,
-                });
-            }
-            self = self.refuse_issues(writer, remaining, settings)?;
+        if let Some(at) = retry {
+            return Ok((self, Some(RuleRetry::At(at)), busy));
         }
+        if !busy.is_empty() {
+            return Ok((self, None, busy));
+        }
+        if !self.core.store().queued_issues(cause.id)?.is_empty() {
+            let holder = Holder::Cause(cause.id);
+            restore::release_creator_issues(self.core.store().path(), holder)?;
+        }
+        // A newer projection may have withdrawn a deferred candidate. One of
+        // an instance that did not run stays.
+        let mut withdrawn = self.core.store().queued_issues(cause.id)?;
+        let count = withdrawn.len();
+        withdrawn.retain(|target| !waiting.contains(&target.instance));
+        if unrun && count == 0 {
+            withdrawn.push(EventTarget {
+                instance: self.instance,
+                handler: ISSUE_SCAN,
+                owning_row: None,
+            });
+        }
+        self = self.refuse_issues(cause, withdrawn, settings)?;
+        let retry = (!waiting.is_empty()).then_some(RuleRetry::Reopened);
         Ok((self, retry, busy))
     }
 
@@ -568,34 +602,50 @@ impl Live {
             let holder = Holder::Cause(cause.id);
             restore::release_creator_issues(self.core.store().path(), holder)?;
             let remaining = self.core.store().queued_issues(cause.id)?;
-            self = self.refuse_issues(&cause.writer, remaining, settings)?;
+            self = self.refuse_issues(cause, remaining, settings)?;
         }
         Ok(self)
     }
 
-    /// Refuses `targets`, each for the person whose act it waited for. That is
-    /// `writer` for those without a record.
+    /// Records refusals, each for the person whose act the target waited for.
+    /// That is the writer of the change for those without a record. A rule that
+    /// waits for a plan is evaluated many times, so the refusal of a rule as a
+    /// whole, which has no owning row, has a key that names the change.
     fn refuse_issues(
         mut self,
-        writer: &RuleWriter,
+        cause: &PendingRule,
         targets: Vec<EventTarget>,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
+        let RuleCut {
+            source,
+            generation,
+            position,
+        } = cause.cut;
+        let numbers = [generation, position].map(u64::to_le_bytes).concat();
+        let change = commonfabric_core_ir::bundle::content_hash(&[&source[..], &numbers].concat());
         for target in targets {
             let pinned = restore::pinned_writer(self.core.store().path(), target)?;
-            let writer = pinned.as_ref().unwrap_or(writer);
+            let writer = pinned.as_ref().unwrap_or(&cause.writer);
             let actor = writer.actor;
             self = self.with_ingress()?;
             let time = self.application.sequencing.event_time(self.core.store())?;
-            let Some(Admission::New(entry)) = self.application.reserved()?.admit(
+            let admission = self.application.reserved()?.admit(
                 actor,
                 target,
-                target.owning_row.map(|key| key.to_vec()),
+                Some(target.owning_row.unwrap_or(change).to_vec()),
                 now() as i64,
                 now() as i64,
-            )?
-            else {
-                return Err("Missing refusal ingress".into());
+            )?;
+            let entry = match admission {
+                Some(Admission::New(entry)) => entry,
+                // An earlier evaluation recorded it, in this admission or before.
+                Some(Admission::InFlight { .. } | Admission::Redelivery { .. })
+                    if target.owning_row.is_none() =>
+                {
+                    continue;
+                }
+                _ => return Err("Missing refusal ingress".into()),
             };
             let queued = entry.queue([0; 32], vec![], None, time, [0; 32]);
             let mut store = self.core.into_store()?;

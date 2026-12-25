@@ -9,11 +9,7 @@ use commonfabric_core_server::protocol::{
 use commonfabric_core_server::protocol::{Disposition, Shown, call};
 
 fn hex(bytes: &str) -> Vec<u8> {
-    bytes
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-        .collect()
+    hex::decode(bytes).unwrap()
 }
 
 fn vectors() -> Vec<RowMessage> {
