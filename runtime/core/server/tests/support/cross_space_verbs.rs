@@ -1643,7 +1643,9 @@ async fn a_called_verb_gets_the_index_of_its_search() {
         )
         .replace(
             "s.n=s.n+by;",
-            r#"s.n=s.n+searchText(s.items,"needle",{fields:r=>[r.body]}).length;"#,
+            r#"for (const hit of searchText(s.items,"needle",{fields:r=>[r.body]}).slice(0,10)) {
+                s.n=s.n+hit.row.body.length/6;
+            }"#,
         )
         .replace(
             "const reset =",

@@ -888,7 +888,7 @@ interface Item {title:string;body:string}
 interface State {items:Default<Item[],[]>; found:Default<{hits:number}[],[]>}
 const add=handler<{},State>((_,s)=>{ s.items.push({title:"alpha result",body:"needle"}); });
 const fill=handler<{},State>((_,s)=>{
-    const body="other ".repeat(40);
+    const body="other ".repeat(700);
     for(let i=0;i<500;i++) s.items.push({title:"row",body});
 });
 const look=handler<{},State>((_,s)=>{});
@@ -919,7 +919,9 @@ async fn t_search_5_a_rule_that_searches_gets_its_index() {
             "const look=",
             &format!(
                 "const tell=handler<{{hits:number}},State>((_,s)=>{{
-                    s.found.push({{hits:{HITS}.length}});
+                    let hits=0;
+                    for (const hit of {HITS}.slice(0,10)) hits+=hit.row.title.length>0?1:0;
+                    s.found.push({{hits}});
                 }});
                 const look="
             ),
@@ -938,7 +940,7 @@ async fn t_search_5_a_rule_that_searches_gets_its_index() {
         )
         .replace("\n}));", "\n};});");
     let condition = handler
-        .replace(&format!("hits:{HITS}.length"), "hits:1")
+        .replace(&format!("of {HITS}.slice(0,10)"), "of s.items.slice(0,1)")
         .replace(
             "count:s.items.length",
             &format!(
@@ -996,7 +998,11 @@ async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
         .replace(
             "look=handler<{},State>((_,s)=>{});",
             r#"look=handler<{},State>((_,s)=>{
-                s.found.push({hits:searchText(s.items,"needle",{fields:r=>[r.body]}).length});
+                let hits=0;
+                for (const hit of searchText(s.items,"needle",{fields:r=>[r.body]}).slice(0,10)) {
+                    hits+=hit.row.title.length>0?1:0;
+                }
+                s.found.push({hits});
             });"#,
         )
         .replace(
