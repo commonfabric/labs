@@ -451,6 +451,7 @@ impl Worker {
             issue_step: 0,
             next_instance: None,
             served_causes: Default::default(),
+            #[cfg(test)]
             after_rule_read: None,
             changed: None,
 
