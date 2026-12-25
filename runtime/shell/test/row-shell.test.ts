@@ -19,8 +19,10 @@ import {
   coseToBeSigned,
   decodeResolution,
   type Described,
+  encodeControl,
   encodeMessage,
   encodeResolution,
+  type EndSession,
   invitationKey,
   joseToBeSigned,
   jws,
@@ -82,6 +84,7 @@ const fragment = secret.toBase64({ alphabet: "base64url", omitPadding: true });
 /** A browser control with independent trusted and synthetic click paths. */
 class Control {
   textContent = "";
+  className = "";
   open = false;
   style = {};
   children: Control[] = [];
@@ -110,6 +113,8 @@ class Control {
   }
 
   remove() {
+    const parent = this.parentNode;
+    if (parent) parent.children = parent.children.filter((c) => c !== this);
     this.parentNode = undefined;
   }
 
@@ -202,6 +207,156 @@ function browser(
     activation,
     shown: shown.promise,
     [Symbol.dispose]: restore,
+  };
+}
+
+/** An IndexedDB factory for `binaryRecords`, over the entries of `data`. */
+function recordStore(data: Map<string, unknown>) {
+  const store = {
+    get(key: string) {
+      const request: { result: unknown; onsuccess?: () => void } = {
+        result: structuredClone(data.get(key)),
+      };
+      queueMicrotask(() => request.onsuccess?.());
+      return request;
+    },
+    put: (value: unknown, key: string) => data.set(key, structuredClone(value)),
+    delete: (key: string) => data.delete(key),
+  };
+  return {
+    open() {
+      const open: { result: object; onsuccess?: () => void } = {
+        result: {
+          transaction() {
+            const tx: { objectStore(): typeof store; oncomplete?: () => void } =
+              { objectStore: () => store };
+            queueMicrotask(() => queueMicrotask(() => tx.oncomplete?.()));
+            return tx;
+          },
+          close() {},
+        },
+      };
+      queueMicrotask(() => open.onsuccess?.());
+      return open;
+    },
+  };
+}
+
+/**
+ * Opens a page for a signed-in device on a server that ends the page's
+ * connections one after the other, without a message for `"cut"`.
+ * `opening` resolves when the page has started, and `step()` runs the next
+ * timer. `opened` holds the time at which each connection opened, from the
+ * start of the page, `ended` counts the ones that have closed, and
+ * `discoveries` counts the requests for the server's description.
+ */
+async function endedPage(
+  ends: readonly (Extract<EndSession, { kind: "refused" }> | "cut")[],
+) {
+  const time = new FakeTime();
+  const key = new SigningKey();
+  const root = new SigningKey();
+  const storage = { getItem: () => null, removeItem() {}, setItem() {} };
+  await DeviceIdentity.link(
+    storage,
+    () => Promise.resolve(root),
+    key.did,
+    BigInt(Date.now() + 30 * 86_400_000),
+    () => Promise.resolve(),
+  );
+  const device = await savedDevice(storage);
+  const url = "https://shell.invalid/" + new SigningKey().did;
+  const page = browser(url);
+  const description = {
+    identity: key.did,
+    requires: ["base"],
+    socket: "/socket",
+  };
+  const signature = key.sign(
+    joseToBeSigned(descriptionStatement("shell.invalid", description)),
+  );
+  const body = JSON.stringify({
+    ...description,
+    ...jws(signature, key.publicKey),
+  });
+  const start = Date.now();
+  const opened: number[] = [];
+  let discoveries = 0;
+  let ended = 0;
+  class Socket extends EventTarget {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+    readyState = Socket.OPEN;
+    bufferedAmount = 0;
+    readonly #end = ends[opened.length];
+    constructor(readonly url: string) {
+      super();
+      opened.push(Date.now() - start);
+      setTimeout(() => {
+        if (this.#end === "cut") return this.close();
+        this.dispatchEvent(
+          new MessageEvent("message", {
+            data: encodeControl(this.#end).slice().buffer,
+          }),
+        );
+      });
+    }
+    close() {
+      if (this.readyState === Socket.CLOSED) return;
+      this.readyState = Socket.CLOSED;
+      ended++;
+      this.dispatchEvent(new CloseEvent("close"));
+    }
+  }
+  const restore = installGlobals({
+    // A page in a frame adds no listener for its fragment, which would outlive
+    // the test.
+    self: {},
+    document: {
+      ...document,
+      querySelector: (selector: string) =>
+        selector === "body > .row-interruption" &&
+          page.body.children.find((c) => c.className === "row-interruption") ||
+        null,
+    },
+    indexedDB: recordStore(new Map([["cf.row.device.v1", device]])),
+    localStorage: storage,
+    fetch: () => {
+      discoveries++;
+      return Promise.resolve(new Response(body));
+    },
+    WebSocket: Socket,
+  });
+  const opening = startRowShell(
+    url,
+    { worker: "/worker.js", wasm: "/core.wasm" },
+    { kind: "absent" },
+    {
+      body,
+      origin: page.location.origin,
+      date: Date.now(),
+      received: performance.now(),
+    },
+  );
+  return {
+    opening,
+    opened,
+    get ended() {
+      return ended;
+    },
+    get discoveries() {
+      return discoveries;
+    },
+    text: () => page.body.children.map((node) => node.textContent),
+    step: () => time.nextAsync(),
+    [Symbol.dispose]() {
+      globalThis.dispatchEvent(new Event("pagehide"));
+      restore();
+      page[Symbol.dispose]();
+      time.restore();
+    },
   };
 }
 
@@ -857,6 +1012,37 @@ describe("startSession()", () => {
     });
   }
 
+  it("keeps a page whose runtime recovers from the failed start", async () => {
+    const { device } = await linked();
+    using page = browser(link);
+    let stops = 0;
+    const errors: unknown[] = [];
+    const lost = new Error("Connection lost");
+    const session = await startSession({
+      device,
+      deployment: { base: page.location, identity: space },
+      listen: () => () => {
+        stops++;
+      },
+      recovers(error) {
+        errors.push(error);
+        return true;
+      },
+      peer: {
+        connect: () => Promise.reject(lost),
+        subscribeFresh: () => Promise.resolve(),
+        discard() {},
+        replace() {},
+        send: () => false,
+      },
+      display() {},
+    });
+    expect(errors).toEqual([lost]);
+    expect([stops, session.paused]).toEqual([0, false]);
+    globalThis.dispatchEvent(new Event("pagehide"));
+    expect([stops, session.paused]).toEqual([1, true]);
+  });
+
   it("writes the tab's ID and the short address once the page is drawn", async () => {
     const { device } = await linked();
     const address = `cf://server.invalid/${space}/~space`;
@@ -1020,6 +1206,54 @@ describe("identityConnections()", () => {
 });
 
 describe("Row shell browser", () => {
+  it("waits longer before each attempt to open a page that has shown nothing, until the server refuses it", async () => {
+    using run = await endedPage([
+      "cut",
+      { kind: "refused", reason: "unavailable", features: [] },
+      {
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 3000,
+      },
+      "cut",
+      { kind: "refused", reason: "authentication", features: [] },
+    ]);
+    const shown = new Set<string>();
+    while (run.ended < 5) {
+      shown.add(run.text().join(" "));
+      await run.step();
+    }
+    shown.delete("");
+    expect([...shown]).toEqual(["Connection interrupted. Reconnecting…"]);
+    expect(run.text().slice(0, 2)).toEqual([
+      "Session ended (authentication).",
+      "Reconnect",
+    ]);
+    const waits = run.opened.slice(1).map((time, i) => time - run.opened[i]);
+    expect(waits).toEqual([0, 250, 3000, 1000]);
+    expect(run.discoveries).toBe(5);
+    expect(await run.step()).toBe(false);
+  });
+
+  it("stops opening a page that goes away between two attempts", async () => {
+    using run = await endedPage([
+      "cut",
+      {
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 60_000,
+      },
+    ]);
+    while (run.ended < 2) await run.step();
+    await run.opening;
+    expect(run.text()).toEqual(["Connection interrupted. Reconnecting…"]);
+    globalThis.dispatchEvent(new Event("pagehide"));
+    expect(await run.step()).toBe(false);
+    expect([run.opened.length, run.discoveries]).toEqual([2, 2]);
+  });
+
   it("scrubs a device link while the initial description is in flight", async () => {
     const url = "https://shell.invalid/app?panel=unknown";
     using page = browser(url);
