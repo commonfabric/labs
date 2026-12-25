@@ -3,7 +3,7 @@
 
 use super::{
     instance_bindings::{database, instance, pattern, upgrade},
-    part_lookups::{Tab, call, times},
+    part_lookups::{Tab, call, send, times},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -236,34 +236,38 @@ async fn an_optional_field_of_another_type_is_not_absent() {
     }
 }
 
-/// The page stores the rows that its cards give, so it asks for references to them.
-/// A card gives such references only for a whole list that is the page's own.
-#[tokio::test]
-async fn a_card_can_give_a_list_that_its_page_cannot_read() {
-    const LINES: &str = r#"
+/// A page that stores lines, and cards that give some of these or of their own. The
+/// page asks for references to stored lines, because it stores `Line` itself.
+const LINES: &str = r#"
 import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
-interface Line {text:string;rank:number}
+interface Line {text:string;other:string;rank:number}
 interface Shown {texts:Line[];[UI]:JSX.Element}
 type Lines = {lines:Line[]};
 type State = {lines:Line[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
-const note = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text,rank:0});});
+const note = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text,other:"",rank:3});});
 const Card = pattern((s:PatternState<Lines>)=>({
     note:note(s), texts:TEXTS, all:s.lines.map(l=>({text:l.text})), [UI]:<b>card of {s.lines.length}</b>
 }));
-const fill = handler<{text:string},State>(({text},s)=>{s.lines.push({text,rank:1});});
+const fill = handler<{text:string},State>(({text},s)=>{s.lines.push({text,other:"",rank:1});});
 const make = handler<{text:string},State>(({text},s)=>{
     const card:InstanceRef<Shown> = Card({lines:GIVEN});
     s.cards.push({card});
 });
+const mark = handler<{text:string},State>(({text},s)=>{
+    for (const c of s.cards) for (const line of c.card.texts) line.text = line.text + text;
+});
 export const Page = pattern((s:PatternState<State>)=>({
-    fill:fill(s), make:make(s), mine:s.lines.map(l=>({text:l.text})),
+    fill:fill(s), make:make(s), mark:mark(s), mine:s.lines.map(l=>({text:l.text})),
     texts:s.cards.map(c=>({texts:c.card.texts.map(l=>({text:l.text}))})),
+    first:s.cards.map(c=>({texts:c.card.texts.slice(0,1).map(l=>({text:l.text}))})),
     [UI]:<ul>{s.lines.map(l=><i>{l.text}</i>)}{s.cards.map(c=><li>{c.card}</li>)}</ul>
 }));
 "#;
-    let top = "s.lines.toSorted((a,b)=>b.rank-a.rank).slice(0,3)";
-    let own = "[{text,rank:2}]";
-    for (given, texts) in [(own, "s.lines"), ("s.lines", top), (own, top)] {
+const OWN: &str = "[{text,other:\"\",rank:2}]";
+
+impl Room {
+    /// Installs [`LINES`], adds a line to the page and makes a card.
+    async fn lines(given: &str, texts: &str) -> Self {
         let source = LINES.replace("GIVEN", given).replace("TEXTS", texts);
         let mut room = Room::new(PEER).await;
         room.lock = pattern(&mut room.owner, room.space, &source, 90).await;
@@ -273,27 +277,76 @@ export const Page = pattern((s:PatternState<State>)=>({
         }
         assert_eq!(room.read("mine", ["first"]).await, [1], "{given} {texts}");
         assert_eq!(room.page(["first", "card of "]).await, [1, 1]);
-        let view = room.lock.views.active["entry#Page.texts"];
-        assert_hidden(&mut room.owner, room.app, view).await;
+        room
+    }
 
-        // The card works too, by itself.
-        let path = database(room.dir.path(), room.app.0);
+    /// The one card of the page.
+    fn card(&self) -> Space {
+        let path = database(self.dir.path(), self.app.0);
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
         let db = rusqlite::Connection::open_with_flags(path, flags).unwrap();
         let card = "SELECT id FROM linked_instances";
-        let card = (
-            room.app.0,
-            db.query_row(card, [], |row| row.get(0)).unwrap(),
-        );
-        let mut shown = "first";
-        if given == own {
-            shown = "noted";
+        let card = db.query_row(card, [], |row| row.get(0)).unwrap();
+        (self.app.0, card)
+    }
+}
+
+/// The page reads the fields, whether the card gives its list whole or in part. It
+/// can change a line that is its own, and no other.
+#[tokio::test]
+async fn a_page_reads_the_lines_that_its_cards_give() {
+    let by_rank = "s.lines.toSorted((a,b)=>b.rank-a.rank)";
+    let top = format!("{by_rank}.slice(0,3)");
+    let long = "s.lines.filter(l=>l.text.length>2)";
+    let same = "s.lines.map(l=>({text:l.text,other:l.other,rank:l.rank}))";
+    for given in [OWN, "s.lines"] {
+        for texts in ["s.lines", by_rank, &top, long, same] {
+            let case = format!("{given} {texts}");
+            let mut room = Room::lines(given, texts).await;
+            let shown = if given == OWN { "own" } else { "first" };
+            for view in ["texts", "first"] {
+                assert_eq!(room.read(view, [shown]).await, [1], "{case} {view}");
+            }
+
+            let text = vec![("text", Argument::Text(" marked".into()))];
             let n = room.next();
-            let text = vec![("text", Argument::Text(shown.into()))];
+            let refusal = send(&mut room.owner, room.app, "mark", n, text).await;
+            assert_eq!(refusal.is_none(), given != OWN, "{case} {refusal:?}");
+            let marked = usize::from(given != OWN);
+            for view in ["mine", "texts"] {
+                let found = room.read(view, [" marked"]).await;
+                assert_eq!(found, [marked], "{case} {view}");
+            }
+
+            // A line that the card adds comes to the page.
+            let (n, card) = (room.next(), room.card());
+            let text = vec![("text", Argument::Text("noted".into()))];
             call(&mut room.owner, card, "note", n, text).await;
+            assert_eq!(room.read("texts", ["noted"]).await, [1], "{case}");
         }
-        let all = room.lock.views.active["entry#Card.all"];
-        let all = rows(&mut room.owner, card, all, None).await;
-        assert_eq!(times(&all, shown), 1, "{given} {texts}");
+    }
+}
+
+/// A plan does not say which field a column was, so only the lock can tell that a
+/// card gave one field the name of another. A line with a changed field is no
+/// stored line. The page has no value then, and not a wrong one.
+#[tokio::test]
+async fn a_page_does_not_read_a_changed_line_as_a_stored_one() {
+    for texts in [
+        "s.lines.map(l=>({text:l.other,other:l.text,rank:l.rank}))",
+        "s.lines.map(l=>({text:l.text+\"!\",other:l.other,rank:l.rank}))",
+    ] {
+        for given in [OWN, "s.lines"] {
+            let mut room = Room::lines(given, texts).await;
+            let view = room.lock.views.active["entry#Page.texts"];
+            assert_hidden(&mut room.owner, room.app, view).await;
+
+            // The card works too, by itself.
+            let card = room.card();
+            let all = room.lock.views.active["entry#Card.all"];
+            let all = rows(&mut room.owner, card, all, None).await;
+            let shown = if given == OWN { "own" } else { "first" };
+            assert_eq!(times(&all, shown), 1, "{given} {texts}");
+        }
     }
 }

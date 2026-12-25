@@ -132,6 +132,15 @@ impl Session {
         matches!(&*self.principal.value, Value::Principal(actor) if actor == reader)
     }
 
+    /// The principal that a read by this session is for.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn reader(&self) -> Option<Text> {
+        match &*self.principal.value {
+            Value::Principal(actor) => Some(actor.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn owns(&self, required: &Text) -> bool {
         !required.index_key().is_empty()
             && self.owner.as_ref() == Some(required)

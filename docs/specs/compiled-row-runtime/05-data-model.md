@@ -363,7 +363,17 @@ that holds its plan's hash and its owner.
   check does not find a source that renames a tag, or that reorders cases
   whose fields have the same types. Where only one case of a union
   holds records, as in a record or `null`, their fields are matched by
-  name. No registry of field identifiers is shared between patterns. The
+  name. A type that the reader stores as rows is a reference to a row, also
+  in the interface that the reader states. A source of the same lineage
+  fits it with references to rows of that relation, and with records that a
+  view made from such rows without a change to a field (PLAN-102). The
+  reader gets a reference to each row, with the label of the record or
+  reference that the source gave. If the reader holds the row itself, as in
+  a list that it lent to the source, the reference is one to that row, and a
+  write through it is decided as any other write. Otherwise the reader gets
+  the row's fields with it, each with its own label, and a write through the
+  reference is refused. A record with a computed field, or with a field under
+  the name of another, does not fit. No registry of field identifiers is shared between patterns. The
   binding stores the map from each of the reader's field identifiers to
   the source's, and from then on the two agree by identifier, so a rename
   that either lock records keeps the binding. A binding that fails the

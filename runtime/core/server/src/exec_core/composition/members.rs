@@ -3,15 +3,17 @@
 use super::*;
 use crate::{directory::application::passed_on, exec_core::diagnostics};
 use commonfabric_core_exec::availability::Reason;
-use commonfabric_core_exec::eval::member::FailedRead;
+use commonfabric_core_exec::eval::member::{self, FailedRead, Rows};
 use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
 use commonfabric_core_kernel::{Label, TimedLabel};
-use commonfabric_core_verify::MemberResult;
+use commonfabric_core_verify::{MemberResult, StoredRow, Translation};
 
 /// An export resolved at the same policy position as its reader.
 pub struct Projection {
     pub(super) view: ViewId,
     pub datum: Datum,
+    /// The rows that `datum` names and that its reader can lack.
+    pub rows: Rows,
     pub(super) provider: PlanHash,
     pub(crate) instance: Id,
     // A delegated listing is indexed by its wrapper. Integrity and setter
@@ -37,6 +39,8 @@ pub enum Unreadable {
 /// A member's value for one reader.
 pub(crate) struct Exported {
     pub value: Datum,
+    /// The rows that the value names and that the reader can lack.
+    pub rows: Rows,
     /// Whether another space holds the value, and only the readers of that
     /// space limit who can read it.
     pub plain: bool,
@@ -57,12 +61,37 @@ pub(crate) fn transfer_export(
     Ok(match export {
         Ok(export) => Ok(Exported {
             value: checked(transfer_observing(&export.datum, source, labels, audience))?,
+            rows: transfer_rows(export.rows, source, labels, audience)?,
             plain: unrestricted(&export.datum, source),
         }),
         Err(Unreadable::Refused(reason)) => Err(Unreadable::Refused(transfer(reason)?)),
         Err(Unreadable::Syncing(reason)) => Err(Unreadable::Syncing(transfer(reason)?)),
         Err(Unreadable::Withheld(source)) => Err(Unreadable::Withheld(source)),
     })
+}
+
+/// Moves the rows of an export into the reader's dictionary, as its value.
+fn transfer_rows(
+    rows: Rows,
+    source: &LabelDictionary,
+    labels: &mut LabelDictionary,
+    audience: &TimedLabel,
+) -> HostResult<Rows> {
+    let mut transfer = |datum: &Datum| {
+        checked(commonfabric_core_exec::across::transfer_observing(
+            datum, source, labels, audience,
+        ))
+    };
+    rows.into_iter()
+        .map(|(key, row)| {
+            let existence = transfer(&Datum::new(Value::Undefined, row.existence))?.label;
+            let fields = row.fields.iter();
+            let fields = fields
+                .map(|(&field, value)| Ok((field, transfer(value)?)))
+                .collect::<HostResult<_>>()?;
+            Ok((key, LiveRow { existence, fields }))
+        })
+        .collect()
 }
 
 /// A spread can expose fields and methods from different providers.
@@ -163,6 +192,23 @@ impl Declaration<'_> {
             return Ok(None);
         }
         Err("Missing required export".into())
+    }
+
+    /// Whether each column of a view has the name of the field that it holds. A
+    /// `map` can give one field the name of another.
+    fn names_columns(&self, view: ViewId, row: &StoredRow) -> bool {
+        let Some(names) = self.lock.fields.get(&row.relation.0) else {
+            return false;
+        };
+        let output = &self.plan.interface.outputs[&view];
+        row.columns.iter().all(|column| {
+            let field = output.fields.values().find(|f| f.field.0 == column.source);
+            field.is_some_and(|field| {
+                names.active.iter().any(|(name, &id)| {
+                    id == column.target && Text::from(name.as_str()) == field.name.current
+                })
+            })
+        })
     }
 
     /// Supply the query parameters of a direct instance input from its checked projections.
@@ -319,13 +365,18 @@ impl Frame {
             }
         }
         for (id, field) in site.windows(reader) {
-            if reader.array_result(field, &provider.plan).is_some() {
+            // A source cannot give the reader rows, so a list of them is read whole.
+            if reader
+                .array_result(field, &provider.plan)
+                .is_some_and(|shape| !shape.reads_rows())
+            {
                 queries.push(Member::Window(id));
             }
         }
         let direct = site.path == Label::default();
         let audience = passed_on(labels, &site.audience, site.path.clone())?;
         let mut counters = EvalCounters::default();
+        let handle = site.handle;
         Self::project_exports(
             reader,
             site,
@@ -335,18 +386,21 @@ impl Frame {
             labels,
             world,
             session,
-            |name, _, shape, labels| {
+            |name, _, shape, world, labels| {
                 if let Some(source) = source_labels.as_mut() {
                     let export =
                         self.export_member(provider, identity, source, name, shape, &mut counters)?;
+                    let export = self.with_rows(provider, export, identity, Err(handle), source)?;
                     transfer_export(export, source, labels, &audience)
                 } else {
-                    Ok(self
-                        .export_member(provider, identity, labels, name, shape, &mut counters)?
-                        .map(|p| Exported {
-                            value: p.datum,
-                            plain: false,
-                        }))
+                    let export =
+                        self.export_member(provider, identity, labels, name, shape, &mut counters)?;
+                    let export = self.with_rows(provider, export, identity, Ok(world), labels)?;
+                    Ok(export.map(|p| Exported {
+                        value: p.datum,
+                        rows: p.rows,
+                        plain: false,
+                    }))
                 }
             },
         )?;
@@ -393,6 +447,7 @@ impl Frame {
             &str,
             &FieldType,
             Option<&MemberResult>,
+            &World,
             &mut LabelDictionary,
         ) -> HostResult<MemberOutcome<Exported>>,
     ) -> HostResult<()> {
@@ -410,6 +465,7 @@ impl Frame {
             return Err("Unavailable instance".into());
         }
         let mut projected = Vec::new();
+        let mut received = Vec::new();
         let mut windows = Vec::new();
         for (&field, required) in &reader.interface.requires[&interface].outputs {
             if selected
@@ -420,7 +476,13 @@ impl Frame {
             }
             let slot = (handle, interface, Some(field));
             let fits = reader.gives_field(required, provider);
-            if fits && sourced && reader.window_only(interface, field) {
+            if fits
+                && sourced
+                && reader.window_only(interface, field)
+                && reader
+                    .array_result(required, provider)
+                    .is_none_or(|shape| !shape.reads_rows())
+            {
                 windows.push(slot);
                 continue;
             }
@@ -435,8 +497,9 @@ impl Frame {
                               shape: Option<&MemberResult>,
                               labels: &mut LabelDictionary|
              -> HostResult<MemberOutcome<Datum>> {
-                Ok(lookup(name, ty, shape, labels)?.map(|export| {
+                Ok(lookup(name, ty, shape, &*world, labels)?.map(|export| {
                     plain = export.plain && direct;
+                    received.push(export.rows);
                     export.value
                 }))
             };
@@ -546,6 +609,9 @@ impl Frame {
                 Some(crate::http::web_view(provider).is_some()),
             );
         }
+        for rows in received {
+            checked(member::receive(world, session, rows, labels))?;
+        }
         for slot in windows {
             world.member_values.remove(&slot);
             world.member_unavailable.remove(&slot);
@@ -642,6 +708,45 @@ impl Frame {
         }
     }
 
+    /// Adds the rows that an export names. `reader` is the world of a reader in
+    /// this space, which can hold some of them, or else the handle by which a
+    /// reader in another space knows this instance.
+    pub(crate) fn with_rows(
+        &self,
+        decl: &Declaration,
+        export: MemberOutcome<Projection>,
+        identity: &SpaceIdentity,
+        reader: Result<&World, Id>,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<MemberOutcome<Projection>> {
+        let mut export = match export {
+            Ok(export) => export,
+            withheld => return Ok(withheld),
+        };
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator = Evaluator::new(
+            &decl.plan,
+            &self.world,
+            &self.session,
+            identity,
+            &bindings,
+            &authority,
+        );
+        let held = |key: &RowKey| reader.is_ok_and(|world| world.rows.contains_key(key));
+        checked(member::carry(
+            &evaluator,
+            &export.datum,
+            &mut export.rows,
+            held,
+            labels,
+        ))?;
+        if let Err(handle) = reader {
+            member::rename(&mut export.datum, &mut export.rows, identity, handle);
+        }
+        Ok(Ok(export))
+    }
+
     /// Resolve both representations of an array in the provider's dictionary,
     /// and select the fields of a record that the reader names.
     /// A provider that cannot compute the member withholds only that member.
@@ -662,6 +767,12 @@ impl Frame {
         };
         if self.hash != decl.plan.hash() {
             return Err("Plan changed".into());
+        }
+        if let Some(shape) = shape
+            && let Translation::Row(row) = &shape.value
+            && !decl.names_columns(view, row)
+        {
+            return Ok(Err(Unreadable::Refused(labels.public())));
         }
         counters.take_failure_or_bound();
         let output = match Evaluator::new(
@@ -708,13 +819,8 @@ impl Frame {
         if let Some(shape) = shape
             && (shape.sequence || shape.wrap || !shape.value.direct())
         {
-            let datum = match commonfabric_core_exec::eval::member::result(
-                shape,
-                &output,
-                floor,
-                labels,
-                &mut 16_777_216,
-            ) {
+            let (datum, rows) = match member::result(shape, &output, floor, labels, &mut 16_777_216)
+            {
                 // A reason stands for an export with too many values. What was
                 // counted decided that, so the reason has its label.
                 Err(FailedRead {
@@ -723,11 +829,13 @@ impl Frame {
                 }) => {
                     report_export(decl, view, true);
                     let label = checked(label)?.ok_or("Unlabeled export failure")?;
-                    Datum::new(Value::Reason(UnavailableReason::Error), label)
+                    let reason = Datum::new(Value::Reason(UnavailableReason::Error), label);
+                    (reason, Rows::new())
                 }
                 value => checked(value.map_err(|failed| failed.refusal))?,
             };
-            return self.projection(view, datum, labels);
+            let export = self.projection(view, datum, labels)?;
+            return Ok(export.map(|export| Projection { rows, ..export }));
         }
         let [row] = output.rows.as_slice() else {
             return Err("Expected singleton export".into());
@@ -796,6 +904,7 @@ impl Frame {
         Ok(Ok(Projection {
             view,
             datum,
+            rows: Rows::new(),
             provider: self.hash,
             instance: self.instance,
             occurrence: self.instance,
@@ -1280,6 +1389,7 @@ impl Frame {
         Ok(Projection {
             view,
             datum: Datum::new(Value::Record(record), labels.public()),
+            rows: Rows::new(),
             provider: self.hash,
             instance: self.instance,
             occurrence: self.instance,

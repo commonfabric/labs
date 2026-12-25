@@ -3797,3 +3797,56 @@ export const pages = test("converts each page once", t => {
     let report = list_test(source, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
+
+/// A page stores lines, and its cards give lines of the page or of their own. Each
+/// field is there in both cases. Only a line of the page can change through the page.
+#[test]
+fn a_page_reads_and_changes_the_lines_that_a_card_returns() {
+    let source = r#"import {handler, pattern, UI, type Default, type InstanceRef, type JSX, type PatternState} from "@commonfabric/pattern-language";
+interface Line { text: string; rank: number }
+interface Named { name: string }
+interface Shown { texts: Line[] }
+type CardInput = { lines: Line[] };
+export const Card = pattern<CardInput, { texts: Line[]; named: Named[]; [UI]: JSX.Element }>((s: PatternState<CardInput>) => ({
+  texts: TEXTS, named: s.lines.map(l => ({ name: l.text })), [UI]: <p>card</p>,
+}));
+type Page = { lines: Line[]; cards: Default<{ piece: InstanceRef<Shown> }[], []> };
+const fill = handler<{}, Page>((_, s) => { for (const text of ["a", "b"]) s.lines.push({ text, rank: 2 }); });
+const make = handler<{}, Page>((_, s) => { const piece: InstanceRef<Shown> = Card({ lines: GIVEN }); s.cards.push({ piece }); });
+const up = handler<{}, Page>((_, s) => { for (const c of s.cards) for (const line of c.piece.texts) line.rank = line.rank + 10; });
+export default pattern((s: PatternState<Page>) => ({
+  fill: fill(s), make: make(s), up: up(s),
+  ranks: s.lines.map(l => ({ text: l.text, rank: l.rank })),
+  shown: s.cards.map(c => ({ rows: c.piece.texts.map(t => ({ text: t.text, rank: t.rank })) })),
+  [UI]: <main>page</main>,
+}));"#;
+    let tests = |steps: &str| {
+        format!(
+            r#"import {{test}} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const returned = test("reads the lines of a card", t => {{
+  const ada = t.owner("Ada");
+  const page = Page({{ lines: [] }});
+  return [ada.sends(page.fill, {{}}), ada.sends(page.make, {{}}), {steps}];
+}});"#
+        )
+    };
+    let shared = r#"
+        ada.sees(page.shown, [{ rows: [{ text: "a", rank: 2 }, { text: "b", rank: 2 }] }]),
+        ada.sends(page.up, {}),
+        ada.sees(page.ranks, [{ text: "a", rank: 12 }, { text: "b", rank: 12 }]),
+        ada.sees(page.shown, [{ rows: [{ text: "a", rank: 12 }, { text: "b", rank: 12 }] }])"#;
+    let own = r#"ada.sees(page.shown, [{ rows: [{ text: "own", rank: 5 }] }])"#;
+    for texts in [
+        "s.lines",
+        "s.lines.toSorted((a, b) => b.rank - a.rank)",
+        "s.lines.filter(l => l.rank > 1)",
+        "s.lines.toSorted((a, b) => b.rank - a.rank).slice(0, 3)",
+    ] {
+        for (given, steps) in [("s.lines", shared), ("[{ text: \"own\", rank: 5 }]", own)] {
+            let source = source.replace("TEXTS", texts).replace("GIVEN", given);
+            let report = list_test(&source, &tests(steps));
+            assert_eq!(report.kind, ResultKind::Passed, "{given} {texts}: {report}");
+        }
+    }
+}

@@ -779,7 +779,10 @@ pub(super) fn support_row(
             return Err(Refusal::Refused);
         }
     }
-    let target = evaluator.world.rows.get(key).ok_or(Refusal::Refused)?;
+    let target = evaluator
+        .world
+        .referenced(evaluator.session, key)
+        .ok_or(Refusal::Refused)?;
     let existence = labels
         .join_ids(&base, &target.existence)
         .map_err(|_| Refusal::Refused)?;

@@ -341,6 +341,15 @@ impl Row {
 }
 
 impl World {
+    /// Finds a row that a reference names. It can be one that another instance
+    /// gave this reader.
+    pub(crate) fn referenced(&self, session: &crate::cfc::Session, key: &RowKey) -> Option<&Row> {
+        match self.references.get(key) {
+            Some(read) => read.get(session).ok(),
+            None => self.rows.get(key),
+        }
+    }
+
     /// Returns whether a display may show the existence and all contents of each row.
     pub fn visible(&self, display: &Clearance, labels: &mut LabelDictionary) -> bool {
         self.rows.values().all(|row| {

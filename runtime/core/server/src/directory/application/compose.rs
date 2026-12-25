@@ -911,7 +911,7 @@ impl Live {
                         labels,
                         &mut host.world,
                         &host.session,
-                        |name, ty, shape, labels| {
+                        |name, ty, shape, _, labels| {
                             let schema = if shape.is_some() { reader } else { &pd.plan };
                             let (field, plain) =
                                 exports.fields.get(name).ok_or("Uncached member")?;
@@ -920,6 +920,7 @@ impl Live {
                                 .map_err(|error| format!("Invalid cached projection: {error:?}"))?;
                             Ok(Ok(Exported {
                                 value,
+                                rows: Default::default(),
                                 plain: *plain,
                             }))
                         },
@@ -1577,7 +1578,7 @@ impl Live {
                 labels,
                 &mut host.world,
                 &host.session,
-                |name, ty, shape, labels| {
+                |name, ty, shape, _, labels| {
                     let export = frame.export_member(
                         &pd,
                         &identity,
@@ -1586,6 +1587,8 @@ impl Live {
                         shape,
                         &mut counters,
                     )?;
+                    let export =
+                        frame.with_rows(&pd, export, &identity, Err(handle), &mut nested.labels)?;
                     let export = match transfer_export(export, &nested.labels, labels, &audience)? {
                         Ok(export) => export,
                         // The cache holds values. It has no reason labels.
@@ -1595,8 +1598,8 @@ impl Live {
                         }
                     };
                     let schema = if shape.is_some() { reader } else { &pd.plan };
-                    // The scalar field cache does not encode occurrence IDs.
-                    if shape.is_some_and(|s| s.sequence) {
+                    // The scalar field cache does not encode occurrence IDs or rows.
+                    if shape.is_some_and(|s| s.sequence) || !export.rows.is_empty() {
                         cacheable = false;
                         return Ok(Ok(export));
                     }
@@ -2499,6 +2502,15 @@ impl Live {
                             &mut counters,
                         )
                         .ok()?;
+                    let export_value = frame
+                        .with_rows(
+                            &pd,
+                            export_value,
+                            &self.application.identity,
+                            Ok(&host.world),
+                            &mut current.labels,
+                        )
+                        .ok()?;
                     let mut value = match export_value {
                         Ok(value) => value,
                         Err(Unreadable::Refused(reason)) => {
@@ -2527,6 +2539,14 @@ impl Live {
                     };
                     let label = &mut value.datum.label;
                     *label = current.labels.observe(label, &existence).ok()?;
+                    let rows = std::mem::take(&mut value.rows);
+                    commonfabric_core_exec::eval::member::receive(
+                        &mut host.world,
+                        &host.session,
+                        rows,
+                        &mut current.labels,
+                    )
+                    .ok()?;
                     match host.project(&d, &row, field, &pd, &value, &mut current.labels) {
                         Ok(true) => {
                             exports.insert((id, interface, export), value);

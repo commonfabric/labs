@@ -201,13 +201,14 @@ impl ExportImage {
             labels,
             world,
             session,
-            |name, ty, shape, labels| {
+            |name, ty, shape, _, labels| {
                 if self.pending.contains(name) {
                     return Ok(Err(Unreadable::Syncing(labels.public())));
                 }
                 let value = self.export(&plan, name, ty, shape, labels);
                 let export = value.map(|value| Exported {
                     value,
+                    rows: Default::default(),
                     plain: false,
                 });
                 Ok(export.ok_or(Unreadable::Refused(labels.public())))
