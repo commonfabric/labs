@@ -37,7 +37,7 @@ type NativeIntrinsic = {
   >;
 };
 
-/** Presentation attributes shared by the supported SVG shapes. */
+/** Presentation attributes shared by the elements of a drawing. */
 type ShapeProps = NativeProps<{
   class?: string;
   role?: "img" | "none" | "presentation";
@@ -49,6 +49,10 @@ type ShapeProps = NativeProps<{
   strokeLinecap?: "butt" | "round" | "square";
   strokeLinejoin?: "miter" | "round" | "bevel";
   opacity?: string | number;
+  fillOpacity?: string | number;
+  "fill-opacity"?: string | number;
+  strokeOpacity?: string | number;
+  "stroke-opacity"?: string | number;
   transform?: string;
 }>;
 
@@ -100,8 +104,10 @@ type MapMarker = { position: MapPosition; title?: string };
 /** Coordinates accept either unitless values or lengths with explicit units. */
 type Dimensions<Key extends string> = Partial<Record<Key, string | number>>;
 
-/** Groups may nest other shapes. */
-type GroupProps = ShapeProps & { children?: ViewChild<JSXElement> };
+/** Groups may nest other shapes, also under a condition. */
+type GroupProps = ShapeProps & {
+  children?: ViewChild<JSXElement | false | null | undefined>;
+};
 
 export declare namespace JSX {
   type Element = JSXElement;
@@ -118,6 +124,7 @@ export declare namespace JSX {
       | "cf-heading"
       | "cf-keybind"
       | "cf-list-item"
+      | "cf-profile-badge"
       | "cf-map"
       | "cf-resizable-handle"
       | "cf-resizable-panel"
@@ -153,7 +160,7 @@ export declare namespace JSX {
         event: { files: { file: BlobRef; name: string }[] },
       ) => void;
     };
-    img: Omit<NativeIntrinsic["img"], "src"> & { src: string | BlobRef };
+    img: Omit<NativeIntrinsic["img"], "src"> & { src: BlobRef };
     audio: Omit<NativeIntrinsic["audio"], "src"> & { src: BlobRef };
     video: Omit<NativeIntrinsic["video"], "src"> & { src: BlobRef };
     "cf-space-act": {
@@ -167,6 +174,11 @@ export declare namespace JSX {
       subjects?: readonly { role: string; subject: Principal | "everyone" }[];
     };
     "cf-principal": { value: Principal };
+    // A face of a person the pattern names and does not hold. The viewer's
+    // host says who that is, and the answer stays inside the face.
+    "cf-profile-badge": NativeIntrinsic["cf-profile-badge"] & {
+      person?: { principal: Principal } | { address: string };
+    };
     "cf-principal-input": {
       "oncf-change"?: (event: { value: Principal }) => void;
     };
@@ -179,6 +191,25 @@ export declare namespace JSX {
       name: string;
       value: string;
       "oncf-change": (event: { detail: { value: string } }) => void;
+    };
+    // A finder for one person among the viewer's people. The pattern hears
+    // only a pick, as one reference: an address, or a principal. The typed
+    // text and the candidates stay with the viewer's host.
+    "cf-person-input": {
+      placeholder?: string;
+      allowAddress?: boolean;
+      includeSelf?: boolean;
+      excludeAddresses?: readonly { address: string }[];
+      excludePrincipals?: readonly { principal: Principal }[];
+      "oncf-pick-address"?: (event: { address: string }) => void;
+      "oncf-pick-principal"?: (event: { value: Principal }) => void;
+    };
+    // A group of people, drawn as a row of faces by the viewer's host. Its
+    // people are references, in one list of each kind.
+    "cf-people": {
+      addresses?: readonly { address: string }[];
+      principals?: readonly { principal: Principal }[];
+      max?: number;
     };
     // The display controls below take plain values. A view binding already
     // follows its source, so none of them accepts a cell.
@@ -389,6 +420,9 @@ export declare namespace JSX {
     circle: ShapeProps & Dimensions<"cx" | "cy" | "r">;
     rect: ShapeProps & Dimensions<"x" | "y" | "width" | "height" | "rx" | "ry">;
     line: ShapeProps & Dimensions<"x1" | "y1" | "x2" | "y2">;
+    ellipse: ShapeProps & Dimensions<"cx" | "cy" | "rx" | "ry">;
+    polyline: ShapeProps & { points?: string };
+    polygon: ShapeProps & { points?: string };
     "cf-submit-input": NativeIntrinsic["cf-submit-input"] & {
       onSubmit?: (event: {
         text: string;

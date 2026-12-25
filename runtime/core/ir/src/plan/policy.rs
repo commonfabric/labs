@@ -23,6 +23,8 @@ pub mod atom_kind {
     pub const MODULE_POLICY: u32 = 11;
     /// One writer alternative binds a handler to its complete UI contract.
     pub const REVIEWED_HANDLER: u32 = 12;
+    /// A principal wrote it, or a delegate did for them.
+    pub const AUTHORED_FOR: u32 = 13;
     pub const POLICY_CERTIFIED: u32 = 0x8000_0000;
 }
 
@@ -42,6 +44,17 @@ pub struct UiContract {
     pub action: String,
     pub trusted_pattern: String,
     pub required_event_integrity: Vec<String>,
+}
+
+record! {
+    /// A control whose press leaves evidence, with the handler that it sends to.
+    #[derive(Ord, PartialOrd)]
+    CommandControl {
+        handler: HandlerId,
+        action: Text,
+        surface: Text,
+        integrity: Vec<Text>,
+    }
 }
 
 impl PolicyDef {
@@ -103,6 +116,18 @@ impl PolicyDef {
 }
 
 impl PolicyAtom {
+    /// Whether evidence that meets this requirement also meets `required`.
+    /// Requiring that a principal wrote a value is
+    /// stricter than also accepting what a delegate wrote for them.
+    pub fn implies(&self, required: &Self) -> bool {
+        self == required
+            || self.kind == atom_kind::AUTHORED_BY
+                && required.kind == atom_kind::AUTHORED_FOR
+                && self.parameters == required.parameters
+                && self.guards == required.guards
+                && self.evidence == required.evidence
+    }
+
     /// Decodes the exact UiAction parameter schema, including tuple order.
     pub fn ui_contract(&self) -> Option<UiContract> {
         if self.kind != atom_kind::UI_ACTION || !self.guards.is_empty() || !self.evidence.is_empty()

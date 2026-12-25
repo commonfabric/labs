@@ -1,5 +1,7 @@
 //! Typed value slots are local to a block. Branches receive explicit
 //! arguments and calls receive captured values before authored arguments.
+use super::arrays::is_logical;
+use super::iteration::Repeat;
 use super::removal::{RowPlace, RowUses};
 use super::*;
 pub(super) use crate::places::{Allocations, Projection};
@@ -16,6 +18,16 @@ pub(super) struct Value {
 }
 
 impl Value {
+    /// The result of a function whose end is never reached.
+    fn unreachable(ty: TypeId) -> Self {
+        Self {
+            id: ValueId(0),
+            ty,
+            trace: Trace::new(),
+            allocations: Allocations::empty(),
+        }
+    }
+
     /// Each influence reference and allocation ID costs one 64-bit entry
     /// on every target, including when copying a shared value for a write.
     pub(super) fn fact_work(&self) -> usize {
@@ -90,12 +102,18 @@ pub(super) struct Frame {
     pub path: Vec<u32>,
     pub calls: Vec<(String, Rc<crate::explanation::SourceRange>)>,
     pub branch: Trace,
+    /// What the earlier passes of the loops around this block added to `branch`.
+    pub(super) earlier: Rc<Trace>,
     pub pure: bool,
+    /// The frame belongs to a function that runs each of its statements in
+    /// turn. A view computes an output from the instructions that it needs.
+    pub(super) in_turn: bool,
     pub returns: Option<TypeId>,
     pub(super) return_trace: Trace,
     pub(super) return_allocations: Allocations,
     pub inline_callback: bool,
     pub in_loop: bool,
+    pub(super) exits: Exits,
     // Helpers and branches advance the caller's write order. A helper's
     // declaration can appear on either side of the call that writes.
     write_count: usize,
@@ -112,12 +130,24 @@ pub(super) struct Frame {
     pub ready: Set<InputId>,
 }
 
+pub(super) const UNREACHABLE: &str =
+    "unreachable statement after `return`, `throw`, `break` or `continue`";
+
+/// The blocks that `break` and `continue` leave, each named by the length of
+/// its path. A block without the target refuses the statement.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Exits {
+    pub on_break: Option<usize>,
+    pub on_continue: Option<usize>,
+}
+
 pub(super) fn allocates_collection(op: &Operation) -> bool {
     matches!(
         op,
         Operation::ArrayNew { .. }
             | Operation::ArrayConcat { .. }
             | Operation::ArraySlice { .. }
+            | Operation::ArraySplice { .. }
             | Operation::SetValues { .. }
             | Operation::MapEntries { .. }
             | Operation::SetNew { .. }
@@ -138,11 +168,13 @@ impl Frame {
             id,
             block,
             pure,
+            in_turn: !pure,
             returns: None,
             return_trace: Trace::new(),
             return_allocations: Allocations::empty(),
             inline_callback: false,
             in_loop: false,
+            exits: Exits::default(),
             write_count: 0,
             last_unknown_write: 0,
             initializer_writes: Map::new(),
@@ -161,6 +193,7 @@ impl Frame {
             path: vec![],
             calls: vec![],
             branch: Trace::new(),
+            earlier: Rc::default(),
         }
     }
 
@@ -306,6 +339,27 @@ impl Frame {
             && !graph.captures(key, source)?.iter().any(changed))
     }
 
+    /// Notes that the write just made took elements out of `array`.
+    pub(super) fn array_removal(&mut self, array: &Value) {
+        self.heap.mark_removal(&array.allocations, self.write_count);
+    }
+
+    /// Whether `array` lost elements since the write number `before`.
+    pub(super) fn removed_since(&self, array: &Value, before: usize) -> bool {
+        let mut ids = array.allocations.ids.iter();
+        ids.any(|&id| self.heap.removed(id, before))
+    }
+
+    /// Whether `array` changed since the write number `before`.
+    pub(super) fn array_changed(&self, array: &Value, before: usize) -> bool {
+        let mut ids = array.allocations.ids.iter();
+        ids.any(|&id| self.heap.changed(id, before))
+    }
+
+    pub(super) fn writes_so_far(&self) -> usize {
+        self.write_count
+    }
+
     /// Marks the boundary between captured allocations and callback locals.
     pub(super) fn callback_start(&self) -> (usize, usize) {
         (self.next_allocation.get(), self.write_count)
@@ -432,11 +486,12 @@ impl Frame {
                 * (inner.return_trace.len() + inner.return_allocations.ids.len()),
         )?;
         budget.charge(&self.file, inner.rows.work())?;
-        let leaves = matches!(
-            inner.block.exit,
-            Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
+        self.rows.merge(
+            &inner.rows,
+            self.types.len(),
+            inner.path.len(),
+            inner.left(),
         );
-        self.rows.merge(&inner.rows, self.types.len(), leaves);
         self.write_count = self.write_count.max(inner.write_count);
         self.last_unknown_write = self.last_unknown_write.max(inner.last_unknown_write);
         self.return_trace.extend(inner.return_trace.iter().cloned());
@@ -461,6 +516,35 @@ impl Frame {
             }
         }
         Ok(changed)
+    }
+
+    /// Leaves the enclosing block whose path has `target` entries.
+    pub(super) fn leave(&self, target: usize) -> Exit {
+        Exit::Branch {
+            target: Branch {
+                kind: BranchKind::Leave,
+                depth: ((self.path.len() - target) / 2) as u32,
+                arguments: vec![],
+            },
+        }
+    }
+
+    /// The length of the path of the outermost block that the exit leaves.
+    /// The function itself has the length zero.
+    fn left(&self) -> usize {
+        match &self.block.exit {
+            Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue => 0,
+            Exit::Branch { target } if target.kind == BranchKind::Leave => {
+                self.path.len() - 2 * target.depth as usize
+            }
+            _ => self.path.len(),
+        }
+    }
+
+    /// Reports whether a nested block has already ended in `return`, `throw`,
+    /// `break` or `continue`. The code after such a statement never runs.
+    pub(super) fn ended(&self) -> bool {
+        !self.path.is_empty() && !matches!(self.block.exit, Exit::Yield { .. })
     }
 
     /// Effect-only instructions do not consume SSA IDs.
@@ -541,6 +625,9 @@ impl Frame {
     }
 }
 
+const RECORD_IS_FIXED: &str = "A record cannot be changed. Assign a new one, such as \
+                               `{ ...record, field: value }`, to a `let`.";
+
 impl<'a> Lower<'a, '_> {
     fn instance_input(&self, slot: &Slot) -> bool {
         self.plan.inputs.get(&slot.input).is_some_and(|input| {
@@ -588,6 +675,12 @@ impl<'a> Lower<'a, '_> {
         result: TypeId,
         handler: bool,
     ) -> Result<FunctionId> {
+        let count = frame.block.parameters.len();
+        if count > MAX_PARAMETERS {
+            return Err(frame.fail(&format!(
+                "this code receives {count} separate values, and it can receive at most {MAX_PARAMETERS}. Put some of them in one object, or use fewer"
+            )));
+        }
         let signature = self.ty(TypeDef::Signature {
             parameters: frame.block.parameters.clone(),
             result,
@@ -598,6 +691,7 @@ impl<'a> Lower<'a, '_> {
             || !effects.removes.is_empty()
             || !effects.writes_through_parameters.is_empty()
             || !effects.creates.is_empty()
+            || !effects.creates_instances.is_empty()
             || !effects.sends.is_empty()
             || !effects.context.is_empty();
         if frame.pure && writes {
@@ -620,31 +714,34 @@ impl<'a> Lower<'a, '_> {
         Ok(id)
     }
 
-    /// Keeps the event, authored arguments and explicit bindings. Only an
-    /// implicit reference to an initialized state column can be omitted.
+    /// Omits each state argument that no instruction uses, as if the author
+    /// had left the field out of the handler's state type. A browser holds
+    /// only some of an instance's inputs and refuses a handler that asks for
+    /// another. An input or a member of an instance that requires integrity
+    /// (LABEL-93) keeps its argument, and so does a captured row.
     fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
-        let mut candidates = Set::new();
-        for (name, value) in &f.slots {
-            let Some(slot) = self.state.get(name) else {
-                continue;
-            };
-            let Some(field) = slot.field else { continue };
-            let input = &self.plan.inputs[&slot.input];
-            let column = &self.plan.relations[&slot.relation].fields[&field];
-            if !slot.explicit_ref
-                && slot
-                    .writable
-                    .is_some_and(|id| !self.providers.is_forwarded(id))
-                && !self.policy_inputs.contains_key(name)
-                && input.kind == InputKind::Value
-                && input.wish.is_none()
-                && input.requires_integrity.is_none()
-                && column.storage == StorageClass::Column
-                && (column.default.is_some() || column.ty.optional)
-            {
-                candidates.insert(value.id);
-            }
-        }
+        let requires_integrity =
+            |input: &InputId| self.plan.inputs[input].requires_integrity.is_some();
+        let required = |name: &str| {
+            self.state
+                .get(name)
+                .is_some_and(|slot| requires_integrity(&slot.input))
+                || self.projections.iter().any(|((source, label), input)| {
+                    requires_integrity(input)
+                        && name
+                            .strip_prefix(source.as_str())
+                            .and_then(|rest| rest.strip_prefix('.'))
+                            == Some(label.as_str())
+                })
+        };
+        let candidates = f
+            .slots
+            .iter()
+            .filter(|(name, value)| {
+                (value.id.0 as usize) < f.block.parameters.len() && !required(name)
+            })
+            .map(|(_, value)| value.id)
+            .collect();
         view::compact_arguments(&mut f.block, candidates)
     }
 
@@ -891,7 +988,7 @@ impl<'a> Lower<'a, '_> {
             }
         }
         if let Some(Expression::CallExpression(call)) =
-            body.returned().map(Expression::get_inner_expression)
+            body.last_returned().map(Expression::get_inner_expression)
             && matches!(self.graph.operation(file,call)?, Ty::Author(name) if name=="open")
         {
             self.plan.interface.opened_handlers.insert(id);
@@ -900,7 +997,7 @@ impl<'a> Lower<'a, '_> {
             Some(value) => value.ty,
             None => self.ty(TypeDef::Unit),
         };
-        let returned = if let Some(expr) = body.returned()
+        let returned = if let Some(expr) = body.last_returned()
             && self.plan.types[result.0 as usize] != TypeDef::Unit
         {
             self.graph.checked(file, expr.span())?.clone()
@@ -920,18 +1017,25 @@ impl<'a> Lower<'a, '_> {
         let observations = std::mem::take(&mut f.branch);
         let function = self.finish(f, result, true)?;
         let effects = self.plan.functions[function.0 as usize].effects.clone();
-        self.plan.handlers.insert(
-            id,
-            HandlerDef {
-                function,
-                argument_row_type,
-                state,
-                result,
-                exported_verb: None,
-                bound: false,
-                effects,
-            },
-        );
+        let handler = HandlerDef {
+            function,
+            argument_row_type,
+            state,
+            result,
+            exported_verb: None,
+            bound: false,
+            effects,
+        };
+        if self.server_only(function) && self.changes_session(&handler) {
+            return Err(self.plan_error(
+                file,
+                body.params.span,
+                "This handler calls htmlToMarkdown, so only the server runs it, and the server \
+                 does not keep changes to `PerSession` state. Store the text in a `PerUser` or \
+                 `PerSpace` field, and change `PerSession` state in another handler.",
+            ));
+        }
+        self.plan.handlers.insert(id, handler);
         Ok(observations)
     }
 
@@ -1100,7 +1204,7 @@ impl<'a> Lower<'a, '_> {
 
     // A writable binding identifies a field, but the label of an event,
     // an indirect destination, or a path-dependent read needs the runtime.
-    fn read_label(&self, trace: &Trace) -> LabelExpr {
+    pub(super) fn read_label(&self, trace: &Trace) -> LabelExpr {
         if trace.is_empty() || trace.iter().any(|i| i.dynamic) {
             return LabelExpr::Dynamic;
         }
@@ -1149,6 +1253,7 @@ impl<'a> Lower<'a, '_> {
             name: format!("write to {name}"),
             value,
             branch: f.branch.clone(),
+            earlier: f.earlier.clone(),
             ceiling,
             dynamic: policies.authorized_writers.is_some(),
         }
@@ -1162,23 +1267,27 @@ impl<'a> Lower<'a, '_> {
         value: Trace,
         policies: &RelationPolicies,
         def: Option<&FieldDef>,
-    ) -> &mut Sink {
-        let site = f.site();
-        self.plan.labels.insert(
-            LabelTarget::SinkValue { site: site.clone() },
-            self.read_label(&value),
-        );
-        self.plan.labels.insert(
-            LabelTarget::SinkBranch { site: site.clone() },
-            self.read_label(&f.branch),
-        );
-        self.plan.labels.insert(
-            LabelTarget::SinkDestination { site: site.clone() },
-            LabelExpr::Dynamic,
-        );
-        self.sinks
-            .push(self.write_flow(f, span, name, value, policies, def));
-        self.sinks.last_mut().unwrap()
+    ) -> Result<&mut Sink> {
+        let sink = self.write_flow(f, span, name, value, policies, def);
+        let control = flow::control(&sink.branch, &sink.earlier, &f.file, self.graph.budget)?;
+        let site = &sink.site;
+        let labels = [
+            (
+                LabelTarget::SinkValue { site: site.clone() },
+                self.read_label(&sink.value),
+            ),
+            (
+                LabelTarget::SinkBranch { site: site.clone() },
+                self.read_label(&control),
+            ),
+            (
+                LabelTarget::SinkDestination { site: site.clone() },
+                LabelExpr::Dynamic,
+            ),
+        ];
+        self.plan.labels.extend(labels);
+        self.sinks.push(sink);
+        Ok(self.sinks.last_mut().unwrap())
     }
 
     fn write_value(
@@ -1224,7 +1333,7 @@ impl<'a> Lower<'a, '_> {
         let ty = self.read_type(&def.ty);
         let value = self.cast_value(f, value, ty, span)?;
         self.graph.budget.charge(&f.file, 8 * f.calls.len())?;
-        let sink = self.sink(f, span, name, value.trace, &policies, Some(&def));
+        let sink = self.sink(f, span, name, value.trace, &policies, Some(&def))?;
         sink.direct = Some(flow::Assignment {
             span,
             field: name.into(),
@@ -1245,7 +1354,7 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn expr(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
         self.expression(f, e)
-            .and_then(|value| self.narrow_null(f, e, value))
+            .and_then(|value| self.narrow(f, e, value))
             .map_err(|error| self.locate(&f.file, e.span(), error))
     }
 
@@ -1261,6 +1370,29 @@ impl<'a> Lower<'a, '_> {
             Operation::RowGet { row, field },
             [self.influence(f, name, span, None, true)].into(),
         ))
+    }
+
+    /// The event as a record, for a use that is not a read of one field.
+    fn whole_event(&mut self, f: &mut Frame, span: Span) -> Result<Value> {
+        let checked = self.graph.checked(&f.file, span)?.clone();
+        let ty = self.scalar(&checked)?;
+        let (TypeDef::Record { fields: declared }, Some(given)) =
+            (self.plan.types[ty.0 as usize].clone(), checked.fields())
+        else {
+            return Err(f.fail("read a field of the event"));
+        };
+        let names = self.names[&ty].clone();
+        self.graph.budget.charge(&f.file, 64 * names.len())?;
+        let mut fields = vec![];
+        for (index, name) in (0..).zip(names.iter()) {
+            let value = self.event_field(f, name, span)?;
+            let want = self.read_type(&declared[&index]);
+            let value = self
+                .convert_checked_value(f, value, want, given.get(name).map(|field| &field.ty))
+                .map_err(|error| self.locate(&f.file, span, error))?;
+            fields.push((index, value));
+        }
+        self.record_of(f, ty, fields)
     }
 
     fn expression(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
@@ -1307,6 +1439,12 @@ impl<'a> Lower<'a, '_> {
                         trace,
                     ))
                 }
+                Binding::ContextField(name) if f.pure && name == "time" => Err(self.graph.error(
+                    &f.file,
+                    s,
+                    "LANG-47",
+                    TIME,
+                )),
                 Binding::ContextField(name) if f.pure => {
                     let mut value = f
                         .context
@@ -1385,6 +1523,7 @@ impl<'a> Lower<'a, '_> {
                         days.trace,
                     ))
                 }
+                Binding::Event => self.whole_event(f, s),
                 Binding::EventField(name) => self.event_field(f, &name, s),
                 Binding::ProtectedComparatorCapture => Err(f.fail(
                     "A comparator in an `Array.from` mapper cannot capture the source `Map` or `Set`.",
@@ -1396,20 +1535,48 @@ impl<'a> Lower<'a, '_> {
             Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
                 let t = self.graph.checked(&f.file, s)?.clone();
                 let ty = self.scalar(&t)?;
-                if !matches!(
-                    self.plan.types[ty.0 as usize],
-                    TypeDef::Record { .. } | TypeDef::Array { .. }
-                ) {
-                    return Err(f.fail("expected a record or array"));
+                match self.plan.types[ty.0 as usize] {
+                    TypeDef::Record { .. } | TypeDef::Array { .. } => {}
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. },
+                    } => {
+                        return Err(f.fail(
+                            "this type names a stored row, which only a collection creates. Leave the type out to build a plain record",
+                        ));
+                    }
+                    _ => return Err(f.fail("expected a record or array")),
                 }
+                let ty = match e.get_inner_expression() {
+                    Expression::ObjectExpression(literal) => self.row_fields(f, literal, ty),
+                    _ => ty,
+                };
                 self.expected(f, e, ty)
             }
             Expression::ChainExpression(c) => {
+                if let ChainElement::CallExpression(call) = &c.expression
+                    && let Some(member) = call.callee.as_member_expression()
+                    && let Some(name) = self.header_name(f, call)
+                {
+                    return self.chain(f, member, Some(&name));
+                }
+                if let ChainElement::CallExpression(call) = &c.expression
+                    && let Some(member) = call.callee.as_member_expression()
+                    && matches!(self.graph.operation(&f.file, call)?,
+                        Ty::Method(owner, _) if matches!(**owner, Ty::Match(_)))
+                {
+                    let index = call
+                        .arguments
+                        .first()
+                        .and_then(Argument::as_expression)
+                        .and_then(|e| self.group_number(f, e))
+                        .ok_or_else(|| f.fail("read a group of a match by a constant number"))?;
+                    return self.chain(f, member, Some(&index.to_string()));
+                }
                 let member = c
                     .expression
                     .as_member_expression()
                     .ok_or_else(|| f.fail("unsupported optional call"))?;
-                self.chain(f, member)
+                self.chain(f, member, None)
             }
             Expression::NewExpression(n) => self.construct(f, n),
             Expression::Identifier(id)
@@ -1494,43 +1661,29 @@ impl<'a> Lower<'a, '_> {
                     "-" if self.plan.types[v.ty.0 as usize] == TypeDef::Number => {
                         Operation::NumberNegate { value: v.id }
                     }
+                    "-" if self.plan.types[v.ty.0 as usize] == TypeDef::Int => {
+                        Operation::IntNegate { value: v.id }
+                    }
                     _ => return Err(f.fail("unsupported unary operation")),
                 };
                 Ok(f.push(v.ty, operation, v.trace))
             }
             Expression::BinaryExpression(b)
                 if matches!(b.operator.as_str(), "===" | "!==")
-                    && matches!(b.right.get_inner_expression(),Expression::Identifier(id) if id.name=="undefined" && self.graph.symbol(&f.file,id).is_none()) =>
+                    && (self.undefined(f, &b.right) || self.undefined(f, &b.left)) =>
             {
-                let v = self.expr(f, &b.left)?;
-                let ty = self.ty(TypeDef::Bool);
-                // A helper is compiled for the types of its arguments, so a
-                // parameter that may be absent can hold a type that never is.
-                if !matches!(self.plan.types[v.ty.0 as usize], TypeDef::Optional { .. }) {
-                    let value = b.operator.as_str() == "!==";
-                    return Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value }));
-                }
-                let some = f.push(ty, Operation::OptionalIsSome { value: v.id }, v.trace);
-                if b.operator.as_str() == "===" {
-                    Ok(f.push(ty, Operation::Not { value: some.id }, some.trace))
+                let tested = if self.undefined(f, &b.right) {
+                    &b.left
                 } else {
-                    Ok(some)
-                }
+                    &b.right
+                };
+                let v = self.expr(f, tested)?;
+                Ok(self.is_undefined(f, v, b.operator.as_str() == "==="))
             }
             Expression::BinaryExpression(b) => {
                 let left = self.expr(f, &b.left)?;
-                let right = if matches!(b.operator.as_str(), "===" | "!==")
-                    && let TypeDef::Enum { cases } = &self.plan.types[left.ty.0 as usize]
-                    && let Expression::StringLiteral(l) = b.right.get_inner_expression()
-                {
-                    let name = crate::frontend::literal(l);
-                    let tag = cases
-                        .iter()
-                        .find(|(_, text)| **text == name)
-                        .map(|(&tag, _)| tag)
-                        .ok_or_else(|| f.fail("unknown enum literal"))?;
-                    let constant = self.constant(left.ty, Literal::Enum { tag });
-                    f.push(left.ty, Operation::Constant { constant }, Trace::new())
+                let right = if matches!(b.operator.as_str(), "===" | "!==") {
+                    self.compared(f, &left, &b.right)?
                 } else {
                     self.expr(f, &b.right)?
                 };
@@ -1602,42 +1755,55 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::ComputedMemberExpression(m)
                 if matches!(
-                    m.expression.get_inner_expression(),
-                    Expression::NumericLiteral(_)
+                    self.graph
+                        .checked(&f.file, m.object.get_inner_expression().span())?,
+                    Ty::Match(_)
                 ) =>
             {
-                let Expression::NumericLiteral(index) = m.expression.get_inner_expression() else {
-                    unreachable!()
-                };
-                let v = self.expr(f, &m.object)?;
-                let TypeDef::Array { element } = self.plan.types[v.ty.0 as usize] else {
+                let index = self
+                    .group_number(f, &m.expression)
+                    .ok_or_else(|| f.fail("read a group of a match by a constant number"))?;
+                let found = self.expr(f, &m.object)?;
+                self.match_text(f, &found, index)
+            }
+            Expression::ComputedMemberExpression(m)
+                if matches!(
+                    self.graph
+                        .checked(&f.file, m.object.get_inner_expression().span())?,
+                    Ty::String | Ty::Text | Ty::Literal(_)
+                ) =>
+            {
+                let text = self.method_operand(f, &m.object)?;
+                let index = self.method_operand(f, &m.expression)?;
+                let string = self.ty(TypeDef::String);
+                let character = TypeDef::Optional { value: string };
+                Ok(self.library(f, Op::StringIndex, character, vec![text, index]))
+            }
+            // The first segment of a text is always there. So is the first row
+            // of a group, unless it is the group of `NaN`: then this read stops
+            // as `throw` does.
+            Expression::ComputedMemberExpression(m)
+                if !matches!(self.graph.checked(&f.file, s)?, Ty::Optional(_)) =>
+            {
+                let list = self.read_list(f, &m.object, false, s)?;
+                let TypeDef::Array { element } = self.plan.types[list.ty.0 as usize] else {
                     return Err(f.fail("expected an indexed array"));
                 };
-                // A nonempty separator always produces a first segment when
-                // the limit is one, even for an empty source string.
-                if index.value != 0.
-                    || !matches!(m.object.get_inner_expression(),Expression::CallExpression(call)
-                    if matches!(self.graph.operation(&f.file,call)?,Ty::Method(_,method) if method=="split")
-                    && matches!(call.arguments.as_slice(),[Argument::StringLiteral(sep),Argument::NumericLiteral(limit)] if !sep.value.is_empty() && limit.value==1.))
-                {
-                    return Err(f.fail("use at() for a possibly absent array element"));
-                }
-                let i = self.literal(
-                    f,
-                    TypeDef::Int,
-                    Literal::Int {
-                        value: index.value as i64,
-                    },
-                );
-                Ok(f.push(
-                    element,
-                    Operation::ArrayGet {
-                        array: v.id,
-                        index: i.id,
-                        out_of_range: OutOfRange::Fault,
-                    },
-                    v.trace,
-                ))
+                let allocations = f.project(&list.allocations, Projection::Element);
+                let first = self.literal(f, TypeDef::Int, Literal::Int { value: 0 });
+                let get = Operation::ArrayGet {
+                    array: list.id,
+                    index: first.id,
+                    out_of_range: OutOfRange::Fault,
+                };
+                Ok(f.push(element, get, list.trace)
+                    .with_allocations(allocations))
+            }
+            Expression::ComputedMemberExpression(m) => {
+                let mut array = self.read_list(f, &m.object, false, s)?;
+                let index = self.method_operand(f, &m.expression)?;
+                f.refresh(&mut array);
+                self.element_at(f, array, index)
             }
             Expression::StaticMemberExpression(m)
                 if m.property.name == "version"
@@ -1649,7 +1815,9 @@ impl<'a> Lower<'a, '_> {
             {
                 self.text_operation(f, &m.object, LibraryOpId::TEXT_VERSION, &[], s)
             }
-            Expression::StaticMemberExpression(m) if m.property.name == "length" => {
+            Expression::StaticMemberExpression(m)
+                if m.property.name == "length" && self.is_measured(f, &m.object)? =>
+            {
                 let v = self.method_operand(f, &m.object)?;
                 if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
                     && let Ty::Tuple(items) = self
@@ -1760,91 +1928,8 @@ impl<'a> Lower<'a, '_> {
                     && matches!(&**receiver, Ty::String | Ty::Text | Ty::Literal(_))
                     && let Some(m) = c.callee.as_member_expression()
                 {
-                    let (op, ty) = match method.as_str() {
-                        "split" => (
-                            Op::StringSplit,
-                            TypeDef::Array {
-                                element: self.ty(TypeDef::String),
-                            },
-                        ),
-                        "normalize" => (Op::StringNormalize, TypeDef::String),
-                        "codePointAt" => (
-                            Op::StringCodePointAt,
-                            TypeDef::Optional {
-                                value: self.ty(TypeDef::Number),
-                            },
-                        ),
-                        "repeat" => (Op::StringRepeat, TypeDef::String),
-                        "padStart" => (Op::StringPadStart, TypeDef::String),
-                        "padEnd" => (Op::StringPadEnd, TypeDef::String),
-                        "indexOf" => (Op::StringIndexOf, TypeDef::Number),
-                        "lastIndexOf" => (Op::StringLastIndexOf, TypeDef::Number),
-                        "replace" => (Op::StringReplace, TypeDef::String),
-                        "trim" => (Op::StringTrim, TypeDef::String),
-                        "trimStart" => (Op::StringTrimStart, TypeDef::String),
-                        "trimEnd" => (Op::StringTrimEnd, TypeDef::String),
-                        "toLowerCase" => (Op::StringLowerCase, TypeDef::String),
-                        "toUpperCase" => (Op::StringUpperCase, TypeDef::String),
-                        "includes" => (Op::StringIncludes, TypeDef::Bool),
-                        "startsWith" => (Op::StringStartsWith, TypeDef::Bool),
-                        "endsWith" => (Op::StringEndsWith, TypeDef::Bool),
-                        "slice" => (Op::StringSlice, TypeDef::String),
-                        _ => {
-                            return Err(self.graph.error(
-                                &f.file,
-                                s,
-                                "PLAN-61",
-                                format!("unsupported string method {method}"),
-                            ));
-                        }
-                    };
-                    let mut args = vec![self.method_operand(f, m.object())?];
-                    if op == Op::StringNormalize && c.arguments.is_empty() {
-                        args.push(self.literal(
-                            f,
-                            TypeDef::String,
-                            Literal::String {
-                                value: "NFC".into(),
-                            },
-                        ));
-                    }
-                    if op == Op::StringSplit
-                        && let Some(arg) = c.arguments.first().and_then(Argument::as_expression)
-                        && matches!(
-                            self.graph
-                                .checked(&f.file, arg.get_inner_expression().span())?,
-                            Ty::Regex
-                        )
-                    {
-                        return Err(self.graph.error(
-                            &f.file,
-                            s,
-                            "PLAN-61",
-                            "use a string separator for split",
-                        ));
-                    }
-                    if op == Op::StringReplace
-                        && let [search, repl] = c.arguments.as_slice()
-                        && let Some(search) = search.as_expression()
-                        && matches!(search.get_inner_expression(), Expression::RegExpLiteral(_))
-                    {
-                        let regex = self.regex(f, search)?;
-                        args.push(
-                            self.method_operand(
-                                f,
-                                repl.as_expression()
-                                    .ok_or_else(|| f.fail("expected replacement"))?,
-                            )?,
-                        );
-                        return Ok(self.library_regex(f, Op::RegExpReplace, ty, args, Some(regex)));
-                    }
-                    for arg in &c.arguments {
-                        let expr = arg
-                            .as_expression()
-                            .ok_or_else(|| f.fail("use positional arguments"))?;
-                        args.push(self.method_operand(f, expr)?);
-                    }
-                    return Ok(self.library(f, op, ty, args));
+                    let method = method.clone();
+                    return self.text_method(f, c, m, &method);
                 }
                 if !matches!(
                     self.graph.operation(&f.file, c)?,
@@ -1893,6 +1978,12 @@ impl<'a> Lower<'a, '_> {
                 )
             }
             Expression::LogicalExpression(l) => {
+                if self.is_condition(f, s) && self.undefined(f, &l.left) {
+                    return match l.operator.as_str() {
+                        "&&" => self.condition(f, &l.left),
+                        _ => self.condition(f, &l.right),
+                    };
+                }
                 if l.operator.as_str() == "&&" && self.undefined(f, &l.left) {
                     let ty = self.scalar(&self.graph.checked(&f.file, s)?.clone())?;
                     return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
@@ -1910,6 +2001,14 @@ impl<'a> Lower<'a, '_> {
                 }
                 self.member(f, v, m.property.name.as_str(), s)
             }
+            Expression::AssignmentExpression(_) | Expression::UpdateExpression(_) => {
+                Err(self.graph.error(
+                    &f.file,
+                    s,
+                    "PLAN-61",
+                    "an assignment is a statement and not a value, write it on a line of its own",
+                ))
+            }
             _ => Err(self.graph.error(
                 &f.file,
                 s,
@@ -1917,6 +2016,14 @@ impl<'a> Lower<'a, '_> {
                 "unsupported expression, use a scalar or a resolved helper",
             )),
         }
+    }
+
+    /// Whether `e.length` counts something. A record can have a field with this
+    /// name, and a match has it as one of its parts.
+    fn is_measured(&self, f: &Frame, e: &Expression) -> Result<bool> {
+        let span = e.get_inner_expression().span();
+        let of = self.graph.checked(&f.file, span)?.present();
+        Ok(of.string_enum() || !matches!(of, Ty::Match(_) | Ty::Union(_)) && of.fields().is_none())
     }
 
     /// An arm with no instructions only needs the forwarded slots.
@@ -1968,12 +2075,15 @@ impl<'a> Lower<'a, '_> {
             path: f.path.clone(),
             calls: f.calls.clone(),
             branch: f.branch.clone(),
+            earlier: f.earlier.clone(),
             pure: f.pure,
+            in_turn: f.in_turn,
             returns: f.returns,
             return_trace: Trace::new(),
             return_allocations: Allocations::empty(),
             inline_callback: f.inline_callback,
             in_loop: f.in_loop,
+            exits: f.exits,
             write_count: f.write_count,
             last_unknown_write: f.last_unknown_write,
             initializer_writes: Map::new(),
@@ -2246,6 +2356,7 @@ impl<'a> Lower<'a, '_> {
                     value.trace,
                 )
             }
+            TypeDef::Opaque => return Err(f.fail(UNKNOWN)),
             _ => return Err(f.fail("expected a printable scalar")),
         })
     }
@@ -2261,16 +2372,26 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Marks an array that an operation of the library returned. Nothing else
-    /// refers to it, so the function can change it.
-    pub(super) fn fresh_array(&self, f: &Frame, value: Value) -> Value {
-        if matches!(self.plan.types[value.ty.0 as usize], TypeDef::Array { .. }) {
-            value.with_allocations(f.fresh_allocation())
-        } else {
-            value
+    /// refers to it, so the function can change it. An array inside it stays as
+    /// the library made it.
+    pub(super) fn fresh_array(&self, f: &mut Frame, value: Value) -> Value {
+        let TypeDef::Array { element } = self.plan.types[value.ty.0 as usize] else {
+            return value;
+        };
+        let array = f.fresh_allocation();
+        if matches!(
+            self.plan.types[element.0 as usize],
+            TypeDef::Array { .. }
+                | TypeDef::Record { .. }
+                | TypeDef::Union { .. }
+                | TypeDef::Optional { .. }
+        ) {
+            f.store(&array, Projection::Element, &Allocations::default());
         }
+        value.with_allocations(array)
     }
 
-    fn library_regex(
+    pub(super) fn library_regex(
         &mut self,
         f: &mut Frame,
         op: Op,
@@ -2291,6 +2412,68 @@ impl<'a> Lower<'a, '_> {
             trace,
         );
         self.fresh_array(f, result)
+    }
+
+    /// The value of `e`, which is compared for equality with `left`.
+    fn compared(&mut self, f: &mut Frame, left: &Value, e: &'a Expression<'a>) -> Result<Value> {
+        if let TypeDef::Enum { cases } = &self.plan.types[left.ty.0 as usize]
+            && let Expression::StringLiteral(l) = e.get_inner_expression()
+        {
+            let name = crate::frontend::literal(l);
+            // An argument of a helper can have fewer cases than its parameter.
+            // It then differs from the text of any other case.
+            if let Some((&tag, _)) = cases.iter().find(|(_, text)| **text == name) {
+                let constant = self.constant(left.ty, Literal::Enum { tag });
+                return Ok(f.push(left.ty, Operation::Constant { constant }, Trace::new()));
+            }
+        }
+        self.expr(f, e)
+    }
+
+    /// Whether `value` is `undefined`, or is not where not `equal`.
+    fn is_undefined(&mut self, f: &mut Frame, value: Value, equal: bool) -> Value {
+        // A helper is compiled for the types of its arguments, so a parameter
+        // that may be absent can hold a type that never is.
+        if !matches!(
+            self.plan.types[value.ty.0 as usize],
+            TypeDef::Optional { .. }
+        ) {
+            return self.literal(f, TypeDef::Bool, Literal::Bool { value: !equal });
+        }
+        let ty = self.ty(TypeDef::Bool);
+        let some = f.push(
+            ty,
+            Operation::OptionalIsSome { value: value.id },
+            value.trace,
+        );
+        if equal {
+            f.push(ty, Operation::Not { value: some.id }, some.trace)
+        } else {
+            some
+        }
+    }
+
+    /// Whether `left` equals the value of `e`.
+    pub(super) fn equal(
+        &mut self,
+        f: &mut Frame,
+        left: Value,
+        e: &'a Expression<'a>,
+    ) -> Result<Value> {
+        if self.undefined(f, e) {
+            return Ok(self.is_undefined(f, left, true));
+        }
+        let right = self.compared(f, &left, e)?;
+        self.binary(f, left, "===", right)
+    }
+
+    /// The value that `++` and `--` add to or take from a value of type `ty`.
+    fn one(&mut self, f: &mut Frame, ty: TypeId) -> Value {
+        if self.plan.types[ty.0 as usize] == TypeDef::Int {
+            return self.literal(f, TypeDef::Int, Literal::Int { value: 1 });
+        }
+        let value = Number::new(1.);
+        self.literal(f, TypeDef::Number, Literal::Number { value })
     }
 
     pub(super) fn binary(&mut self, f: &mut Frame, a: Value, op: &str, b: Value) -> Result<Value> {
@@ -2354,11 +2537,36 @@ impl<'a> Lower<'a, '_> {
         if a.ty != b.ty {
             return Err(f.fail("mixed numeric operands"));
         }
-        if let Some(op) = arithmetic {
-            if self.plan.types[a.ty.0 as usize] != TypeDef::Number {
+        let number = match self.plan.types[a.ty.0 as usize] {
+            TypeDef::Number => true,
+            TypeDef::Int => false,
+            _ if arithmetic.is_some() || matches!(op, "**" | "<<" | ">>") => {
                 return Err(f.fail("use number arithmetic"));
             }
-            return Ok(f.push(a.ty, Operation::NumberArithmetic { op, left, right }, trace));
+            _ => false,
+        };
+        if let Some(op) = arithmetic {
+            let operation = if number {
+                Operation::NumberArithmetic { op, left, right }
+            } else {
+                Operation::IntArithmetic { op, left, right }
+            };
+            return Ok(f.push(a.ty, operation, trace));
+        }
+        let library = match op {
+            "**" if number => Some(Op::MathPower),
+            "**" => Some(Op::IntPower),
+            "<<" if !number => Some(Op::IntShiftLeft),
+            ">>" if !number => Some(Op::IntShiftRight),
+            _ => None,
+        };
+        if let Some(op) = library {
+            let operation = Operation::Library {
+                op: LibraryOpId(op as u32),
+                arguments: vec![left, right],
+                regex: None,
+            };
+            return Ok(f.push(a.ty, operation, trace));
         }
         let op = match op {
             "===" => Comparison::Equal,
@@ -2406,6 +2614,11 @@ impl<'a> Lower<'a, '_> {
             }
             TypeDef::Int => Ok(f.push(ty, Operation::IntCompare { op, left, right }, trace)),
             TypeDef::Number => Ok(f.push(ty, Operation::NumberCompare { op, left, right }, trace)),
+            TypeDef::Bytes => Err(f.fail(
+                "bytes cannot be compared directly. Compare their text, as in \
+                 a.toHex() === b.toHex()",
+            )),
+            TypeDef::Opaque => Err(f.fail(UNKNOWN)),
             _ => Err(f.fail("use a numeric or boolean comparison")),
         }
     }
@@ -2527,14 +2740,15 @@ impl<'a> Lower<'a, '_> {
             Ty::Function(parameters, ..) => parameters.get(index),
             _ => None,
         };
-        let mut inner = self.helper_frame(f, &key, c.span)?;
+        // The arguments come first, since one can call the same helper.
+        let mut places = vec![];
         let mut values = vec![];
         for arg in &c.arguments {
             let arg = arg
                 .as_expression()
                 .ok_or_else(|| f.fail("use positional arguments"))?;
             if !f.pure {
-                inner.rows.arguments.push(self.row_place(f, arg));
+                places.push(self.row_place(f, arg));
             }
             match self.binding(f, arg) {
                 Some(Binding::State) => values.push(Binding::State),
@@ -2554,14 +2768,16 @@ impl<'a> Lower<'a, '_> {
                     if let Some(param) = body.params.items.get(values.len()) {
                         self.copies_rows(f, arg, &key.0, &param.pattern);
                     }
-                    let nullable = parameter(values.len()).filter(|ty| {
-                        ty.admits_null()
-                            && self
-                                .graph
-                                .checked(&f.file, arg.get_inner_expression().span())
-                                .is_ok_and(Ty::admits_null)
+                    // `undefined` and `null` have no type of their own here.
+                    let declared = parameter(values.len()).filter(|ty| {
+                        self.undefined(f, arg)
+                            || ty.admits_null()
+                                && self
+                                    .graph
+                                    .checked(&f.file, arg.get_inner_expression().span())
+                                    .is_ok_and(Ty::admits_null)
                     });
-                    let v = match nullable {
+                    let v = match declared {
                         Some(ty) => {
                             let ty = self.scalar(ty)?;
                             self.expected(f, arg, ty)?
@@ -2572,6 +2788,8 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
+        let mut inner = self.helper_frame(f, &key, c.span, &signature)?;
+        inner.rows.arguments = places;
         self.invoke_helper(f, inner, key, body, values, &signature)
     }
 
@@ -2588,7 +2806,13 @@ impl<'a> Lower<'a, '_> {
         Ok(Binding::Local(v.into()))
     }
 
-    pub(super) fn helper_frame(&mut self, f: &Frame, key: &Key, span: Span) -> Result<Frame> {
+    pub(super) fn helper_frame(
+        &mut self,
+        f: &Frame,
+        key: &Key,
+        span: Span,
+        signature: &Ty,
+    ) -> Result<Frame> {
         if self.active.len() >= 48 || !self.active.insert(key.clone()) {
             return Err(self.graph.error(
                 &f.file,
@@ -2597,9 +2821,14 @@ impl<'a> Lower<'a, '_> {
                 "use a bounded, acyclic helper graph",
             ));
         }
+        if let Ty::Function(parameters, ..) = signature {
+            self.graph.enter(key, parameters, &f.file, span)?;
+        }
         let loc = flow::location(&self.graph.error(&f.file, span, "PLAN-35", "call"));
         let mut inner = self.frame(&key.0, f.pure);
+        inner.in_turn = true;
         inner.branch = f.branch.clone();
+        inner.earlier = f.earlier.clone();
         inner.calls = f.calls.clone();
         self.graph
             .budget
@@ -2756,21 +2985,37 @@ impl<'a> Lower<'a, '_> {
             value.trace.append(&mut inner.return_trace);
         }
         inner.restore_call_heap(f, self.graph.budget)?;
-        // A state capture supplies every slot. Keep only the slots used
-        // by the helper so callers inherit its actual input scopes.
-        if inner.pure && !inner.slots.is_empty() {
+        // A capture supplies every slot of the state, or every value of the
+        // context. Keep only what the helper uses, so that a caller depends on
+        // its actual inputs.
+        if inner.pure && !(inner.slots.is_empty() && inner.context.is_empty()) {
             view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
         } else if !inner.pure
             && let Some(ids) = self.compact_state(&mut inner)?
         {
             view::prune(&mut arguments, &ids);
         }
-        f.branch.extend(inner.branch.clone());
+        // The result exists only where the jumps in the helper let it return.
+        let decided: Trace = inner.branch.difference(&f.branch).cloned().collect();
+        if inner.pure
+            && !decided.is_empty()
+            && let Some(value) = &mut result
+        {
+            value.trace =
+                flow::control(&value.trace, &decided, &f.file, self.graph.budget)?.into_owned();
+        }
+        // Statements that run after the call depend on its return as well.
+        if f.in_turn || result.is_none() {
+            f.branch.extend(decided);
+        }
         let ty = result
             .as_ref()
             .map(|v| v.ty)
             .unwrap_or_else(|| self.ty(TypeDef::Unit));
-        let function = self.finish(inner, ty, false)?;
+        let file = inner.file.clone();
+        let function = self
+            .finish(inner, ty, false)
+            .map_err(|error| self.locate(&file, body.params.span, error))?;
         if let Some([name]) = self.graph.sources[key.0.as_str()]
             .value_exports
             .get(&key.1)
@@ -2795,12 +3040,45 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn body(&mut self, f: &mut Frame, body: Body<'a>) -> Result<Option<Value>> {
-        for (index, st) in body.body.statements.iter().enumerate() {
-            if let Statement::ReturnStatement(r) = st {
-                if index + 1 != body.body.statements.len() {
-                    return Err(f.fail("unreachable statement"));
-                }
-                if let Some(e) = &r.argument {
+        if body.expression
+            && let [Statement::ExpressionStatement(st)] = body.body.statements.as_slice()
+        {
+            if let Expression::CallExpression(c) = st.expression.get_inner_expression()
+                && self.graph.writes(&f.file, c)
+            {
+                self.action(f, &st.expression)?;
+                return Ok(None);
+            }
+            let v = if let Some(ty) = f.returns
+                && self.returns_null(ty, &st.expression)
+            {
+                self.expected(f, &st.expression, ty)?
+            } else {
+                self.expr(f, &st.expression)?
+            };
+            f.block.exit = Exit::Return { value: Some(v.id) };
+            return Ok(Some(v));
+        }
+        match self.last_statements(f, &body.body.statements, true)? {
+            Some(result) => Ok(result),
+            None => self.end(f),
+        }
+    }
+
+    /// Lowers statements of a function outside its branches. Gives the result
+    /// of the function if one of them ends it. `last` says that no statement
+    /// of the function comes after them.
+    fn last_statements(
+        &mut self,
+        f: &mut Frame,
+        statements: &'a [Statement<'a>],
+        last: bool,
+    ) -> Result<Option<Option<Value>>> {
+        for (index, st) in statements.iter().enumerate() {
+            let last = last && index + 1 == statements.len();
+            let result = match st {
+                Statement::BlockStatement(b) => self.last_statements(f, &b.body, last)?,
+                Statement::ReturnStatement(r) => Some(if let Some(e) = &r.argument {
                     let mut v = if let Some(ty) = f.returns {
                         self.expected(f, e, ty)?
                     } else {
@@ -2808,40 +3086,54 @@ impl<'a> Lower<'a, '_> {
                     };
                     v.allocations.merge(&f.return_allocations);
                     f.block.exit = Exit::Return { value: Some(v.id) };
-                    return Ok(Some(v));
-                }
-            } else if let Statement::SwitchStatement(sw) = st
-                && f.returns.is_some()
-                && index + 1 == body.body.statements.len()
-            {
-                let v = self
-                    .dispatch(f, sw, f.returns)?
-                    .ok_or_else(|| f.fail("expected switch result"))?;
-                f.block.exit = Exit::Return { value: Some(v.id) };
-                return Ok(Some(v));
-            } else if body.expression
-                && let Statement::ExpressionStatement(st) = st
-            {
-                if let Expression::CallExpression(c) = st.expression.get_inner_expression()
-                    && self.graph.writes(&f.file, c)
-                {
-                    self.action(f, &st.expression)?;
+                    Some(v)
                 } else {
-                    let v = if let Some(ty) = f.returns
-                        && self.returns_null(ty, &st.expression)
-                    {
-                        self.expected(f, &st.expression, ty)?
-                    } else {
-                        self.expr(f, &st.expression)?
-                    };
-                    f.block.exit = Exit::Return { value: Some(v.id) };
-                    return Ok(Some(v));
+                    self.end(f)?
+                }),
+                Statement::ThrowStatement(t) => {
+                    self.throw(f, t)
+                        .map_err(|error| self.locate(&f.file, t.span, error))?;
+                    Some(f.returns.map(|ty| {
+                        Value::unreachable(ty).with_allocations(f.return_allocations.clone())
+                    }))
                 }
-            } else {
-                self.statement(f, st)?
+                Statement::SwitchStatement(sw) if last => self
+                    .returned_switch(f, sw)
+                    .map_err(|error| self.locate(&f.file, sw.span, error))?
+                    .map(Some),
+                _ => {
+                    self.statement(f, st)?;
+                    None
+                }
+            };
+            if result.is_some() {
+                if let Some(next) = statements.get(index + 1) {
+                    return Err(self.plan_error(&f.file, next.span(), UNREACHABLE));
+                }
+                return Ok(result);
             }
         }
         Ok(None)
+    }
+
+    /// Ends a function where it returns no value. The type checker has found
+    /// that a function with a declared result reaches this place only where the
+    /// result can be `undefined`.
+    fn end(&mut self, f: &mut Frame) -> Result<Option<Value>> {
+        let Some(ty) = f.returns else {
+            return Ok(None);
+        };
+        let mut value = Value::unreachable(ty);
+        if let TypeDef::Optional { .. } = self.plan.types[ty.0 as usize] {
+            value = f.push(ty, Operation::OptionalNone, Trace::new());
+            f.block.exit = Exit::Return {
+                value: Some(value.id),
+            };
+        } else {
+            f.block.exit = Exit::InvalidValue;
+        }
+        value.allocations.merge(&f.return_allocations);
+        Ok(Some(value))
     }
 
     pub(super) fn statement(&mut self, f: &mut Frame, st: &'a Statement<'a>) -> Result<()> {
@@ -2852,251 +3144,347 @@ impl<'a> Lower<'a, '_> {
     fn lower_statement(&mut self, f: &mut Frame, st: &'a Statement<'a>) -> Result<()> {
         match st {
             Statement::FunctionDeclaration(_) => Ok(()),
-            Statement::SwitchStatement(sw) => self.dispatch(f, sw, None).map(|_| ()),
+            Statement::SwitchStatement(sw) => self.switch(f, sw),
             Statement::ForOfStatement(st) => self.for_of(f, st),
+            Statement::ForStatement(_)
+            | Statement::WhileStatement(_)
+            | Statement::DoWhileStatement(_)
+                if !f.in_turn =>
+            {
+                Err(self.graph.error(
+                    &f.file,
+                    st.span(),
+                    "LANG-116",
+                    "The body of a pattern cannot have this loop. Move the loop to a function at \
+                     module scope that returns the result.",
+                ))
+            }
+            Statement::ForStatement(st) => self.for_loop(f, st),
+            Statement::WhileStatement(st) => self.repeat(
+                f,
+                Repeat {
+                    test: Some(&st.test),
+                    body: &st.body,
+                    update: None,
+                    body_first: false,
+                },
+            ),
+            Statement::DoWhileStatement(st) => self.repeat(
+                f,
+                Repeat {
+                    test: Some(&st.test),
+                    body: &st.body,
+                    update: None,
+                    body_first: true,
+                },
+            ),
+            Statement::BreakStatement(_) => {
+                let target = f.exits.on_break.ok_or_else(|| {
+                    f.fail("`break` leaves a loop or a `switch` of the same function")
+                })?;
+                f.block.exit = f.leave(target);
+                Ok(())
+            }
+            Statement::ContinueStatement(_) => {
+                let target = f
+                    .exits
+                    .on_continue
+                    .ok_or_else(|| f.fail("`continue` belongs to a loop of the same function"))?;
+                f.block.exit = f.leave(target);
+                Ok(())
+            }
             Statement::ReturnStatement(_) if f.inline_callback => {
                 Err(f.fail("use a conditional expression or a final callback return"))
             }
-            Statement::ReturnStatement(r) if r.argument.is_some() && f.returns.is_some() => {
-                let v = self.expected(f, r.argument.as_ref().unwrap(), f.returns.unwrap())?;
+            Statement::ReturnStatement(r) if f.returns.is_some() => {
+                let ty = f.returns.unwrap();
+                let v = if let Some(value) = &r.argument {
+                    self.expected(f, value, ty)?
+                } else {
+                    f.push(ty, Operation::OptionalNone, Trace::new())
+                };
                 f.return_allocations.merge(&v.allocations);
                 if f.pure {
-                    f.return_trace
-                        .extend(f.branch.iter().chain(&v.trace).cloned());
+                    self.early_returns.push(f.id);
+                    let reads = f.branch.iter().chain(f.earlier.iter()).chain(&v.trace);
+                    f.return_trace.extend(reads.cloned());
                 }
                 f.branch.extend(v.trace);
                 f.block.exit = Exit::Return { value: Some(v.id) };
                 Ok(())
             }
-            Statement::VariableDeclaration(v) if v.kind != VariableDeclarationKind::Var => {
-                for decl in &v.declarations {
-                    let e = decl
-                        .init
-                        .as_ref()
-                        .ok_or_else(|| f.fail("initialize the binding"))?
-                        .get_inner_expression();
-                    if matches!(e, Expression::ArrowFunctionExpression(_))
-                        || f.pure
-                            && v.kind == VariableDeclarationKind::Const
-                            && matches!(self.graph.checked(&f.file, e.span()), Ok(Ty::View))
-                    {
-                        continue;
-                    }
-                    if f.pure
-                        && v.kind == VariableDeclarationKind::Const
-                        && let Expression::CallExpression(c) = e
-                        && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
-                        && (self.sites.contains_key(&(f.file.clone(), c.span.start))
-                            || output.fields().is_some_and(|fields| {
-                                fields.contains_key("[UI]")
-                                    || fields.contains_key(UiTarget::WEB)
-                                    || fields.contains_key("[TITLE]")
-                            }) && self
-                                .applications
-                                .contains_key(&(f.file.clone(), c.span.start)))
-                    {
-                        continue;
-                    }
-                    if let Expression::CallExpression(c) = e.get_inner_expression()
-                        && let Ty::Author(n) = self.graph.operation(&f.file, c)?
-                        && matches!(
-                            n.as_str(),
-                            "llmDialog"
-                                | "generateText"
-                                | "generateObject"
-                                | "fetchText"
-                                | "fetchJson"
-                                | "fetch"
-                        )
-                    {
-                        if n == "llmDialog" {
-                            let dialog = self.dialog(f, c)?;
-                            f.bind(&decl.id, dialog)?;
-                        } else {
-                            let value = self.expr(f, e)?;
-                            self.bind_value(f, &decl.id, value)?;
-                        }
-                        continue;
-                    }
-                    if f.pure && f.path.is_empty() && f.has_writes() {
-                        f.initializer_writes.insert(e.span().start, f.write_count);
-                    }
-                    let binding = if v.kind == VariableDeclarationKind::Let {
-                        let k = decl
-                            .id
-                            .get_binding_identifier()
-                            .and_then(|i| i.symbol_id.get())
-                            .ok_or_else(|| f.fail("expected a mutable name"))?;
-                        let ty =
-                            self.scalar(&self.graph.facts.bindings[&(f.file.clone(), k)].clone())?;
-                        let value = self.expected(f, e, ty)?;
-                        let locals = &mut self.plan.functions[f.id.0 as usize].locals;
-                        let local = LocalId(locals.len() as u32);
-                        locals.push(ty);
-                        f.effect(Operation::LocalSet {
-                            local,
-                            value: value.id,
-                        });
-                        f.rows.assign(local);
-                        Binding::Mutable(local, value.into(), f.fresh_site())
-                    } else if let Some(id) = self.verb(f, e)? {
-                        Binding::Verb(id)
-                    } else if matches!(self.binding(f, e), Some(Binding::State)) {
-                        Binding::State
-                    } else if let Some(Binding::Field(name)) = self.binding(f, e)
-                        && self.state.get(&name).is_some_and(|s| {
-                            s.explicit_ref
-                                || ((f.pure || !self.entry)
-                                    && decl.id.get_binding_identifier().is_some()
-                                    && self.instance_input(s))
-                        })
-                    {
-                        Binding::Field(name)
-                    } else if decl.type_annotation.is_some()
-                        && matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
-                        && let Some(id) = decl
-                            .id
-                            .get_binding_identifier()
-                            .and_then(|i| i.symbol_id.get())
-                        && let Some(Ty::Record(fields)) =
-                            self.graph.facts.bindings.get(&(f.file.clone(), id))
-                        && fields.values().all(|field| field.attributes.is_empty())
-                    {
-                        // The annotation supplies the enum and union tags that
-                        // a literal alone cannot encode in the record slots.
-                        let ty = self.scalar(&Ty::Record(fields.clone()))?;
-                        Binding::Local(self.expected(f, e, ty)?.into())
-                    } else {
-                        let file = f.file.clone();
-                        self.copies_rows(f, e, &file, &decl.id);
-                        let mut value = self.expr(f, e)?;
-                        if decl.type_annotation.is_some()
-                            && self.variants.contains_key(&value.ty)
-                            && let Some(id) = decl.id.get_binding_identifier()
-                            && let Some(id) = id.symbol_id.get()
-                            && let Some(declared) = self
-                                .graph
-                                .facts
-                                .bindings
-                                .get(&(f.file.clone(), id))
-                                .cloned()
-                        {
-                            let ty = self.scalar(&declared)?;
-                            let checked = self.graph.checked(&f.file, e.span())?.clone();
-                            if let Some(narrowed) = self.narrowed_union(f, &value, ty, &checked)? {
-                                value = narrowed;
-                            }
-                        }
-                        Binding::Local(value.into())
-                    };
-                    if let Binding::Local(value) = binding {
-                        if matches!(decl.id, BindingPattern::ObjectPattern(_))
-                            && self.is_row(&value)
-                        {
-                            self.use_row(f, e, decl.span)?;
-                        }
-                        self.bind_value(f, &decl.id, Rc::unwrap_or_clone(value))?;
-                        continue;
-                    }
-                    f.bind(&decl.id, binding)?;
-                    if matches!(decl.id, BindingPattern::ObjectPattern(_)) {
-                        self.snapshot(f, decl.span)?
-                    }
-                }
-                Ok(())
-            }
+            Statement::EmptyStatement(_) => Ok(()),
+            Statement::VariableDeclaration(v) => self.variables(f, v),
             Statement::ExpressionStatement(st) => self.action(f, &st.expression),
-            Statement::BlockStatement(b) => {
-                for st in &b.body {
-                    if matches!(
-                        f.block.exit,
-                        Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
-                    ) && !f.path.is_empty()
-                    {
-                        return Err(f.fail("unreachable statement after return"));
-                    }
-                    self.statement(f, st)?
-                }
-                Ok(())
-            }
+            Statement::BlockStatement(b) => self.statements(f, &b.body),
             Statement::ReturnStatement(r) if r.argument.is_none() && !f.path.is_empty() => {
                 f.block.exit = Exit::Return { value: None };
                 Ok(())
             }
-            Statement::ThrowStatement(t) if !f.path.is_empty() => {
-                if let Expression::NewExpression(new) = t.argument.get_inner_expression()
-                    && let Expression::Identifier(id) = &new.callee
-                    && id.name == "Error"
-                    && self.graph.symbol(&f.file, id).is_none()
-                    && let [Argument::StringLiteral(message)] = new.arguments.as_slice()
-                {
-                    let reason = self.literal(
-                        f,
-                        TypeDef::String,
-                        Literal::String {
-                            value: crate::frontend::literal(message),
-                        },
-                    );
-                    f.block.exit = Exit::Fault { reason: reason.id };
-                    return Ok(());
-                }
-                Err(self.graph.error(
-                    &f.file,
-                    t.span,
-                    "PLAN-61",
-                    "throw an Error with a literal message",
-                ))
-            }
+            Statement::ThrowStatement(t) if !f.path.is_empty() => self.throw(f, t),
             Statement::IfStatement(i) => {
                 let cond = self.expr(f, &i.test)?;
                 let cond = self.truthy(f, cond)?;
-                f.branch.extend(cond.trace);
-                let mut arms = vec![];
-                let mut after = f.branch.clone();
-                let rows = f.rows.clone();
-                for (index, st) in [Some(&i.consequent), i.alternate.as_ref()]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let mut inner = self.branch_frame(f, index as u32)?;
-                    inner.rows = rows.clone();
-                    self.narrow_wish(&mut inner, &i.test, index == 0)?;
-                    if let Some(st) = st {
-                        self.statement(&mut inner, st)?
+                self.arms(f, cond, |this, inner, arm| {
+                    this.narrow_wish(inner, &i.test, arm == 0)?;
+                    match [Some(&i.consequent), i.alternate.as_ref()][arm] {
+                        Some(st) => this.statement(inner, st),
+                        None => Ok(()),
                     }
-                    if inner.branch != f.branch {
-                        for mut read in inner.branch.difference(&f.branch).cloned() {
-                            Rc::make_mut(&mut read).dynamic = true;
-                            after.insert(read);
-                        }
-                    }
-                    f.merge_bindings(&inner, self.graph.budget)?;
-                    arms.push(Box::new(Arm {
-                        arguments: (0..f.types.len() as u32).map(ValueId).collect(),
-                        body: inner.block,
-                    }));
-                }
-                f.branch = after;
-                f.effect(Operation::If {
-                    condition: cond.id,
-                    no: arms.pop().unwrap(),
-                    yes: arms.pop().unwrap(),
-                });
-                Ok(())
+                })
             }
             _ => Err(self.graph.error(
                 &f.file,
                 st.span(),
                 "PLAN-61",
-                match st {
-                    Statement::SwitchStatement(_) => "switch statements require branch lowering",
-                    Statement::VariableDeclaration(_) => {
-                        "mutable bindings require local variable lowering"
-                    }
-                    _ => "unsupported statement, use const, if, a call or a state assignment",
-                },
+                "unsupported statement, use const, if, a call or a state assignment",
             )),
         }
+    }
+
+    /// Lowers both sides of a decision. `lower` writes arm 0, which runs if
+    /// `condition` is true, and arm 1.
+    pub(super) fn arms(
+        &mut self,
+        f: &mut Frame,
+        condition: Value,
+        mut lower: impl FnMut(&mut Self, &mut Frame, usize) -> Result<()>,
+    ) -> Result<()> {
+        f.branch.extend(condition.trace);
+        let mut arms = vec![];
+        let mut after = f.branch.clone();
+        let rows = f.rows.clone();
+        for index in 0..2 {
+            let mut inner = self.branch_frame(f, index as u32)?;
+            inner.rows = rows.clone();
+            lower(self, &mut inner, index)?;
+            if inner.branch != f.branch {
+                for mut read in inner.branch.difference(&f.branch).cloned() {
+                    Rc::make_mut(&mut read).dynamic = true;
+                    after.insert(read);
+                }
+            }
+            f.merge_bindings(&inner, self.graph.budget)?;
+            arms.push(Box::new(Arm {
+                arguments: (0..f.types.len() as u32).map(ValueId).collect(),
+                body: inner.block,
+            }));
+        }
+        f.branch = after;
+        f.effect(Operation::If {
+            condition: condition.id,
+            no: arms.pop().unwrap(),
+            yes: arms.pop().unwrap(),
+        });
+        Ok(())
+    }
+
+    /// Lowers `??=`, `||=` and `&&=`. They evaluate and assign the right side
+    /// only if the present value `old` calls for it.
+    pub(super) fn assign_if(
+        &mut self,
+        f: &mut Frame,
+        old: Value,
+        op: &str,
+        assign: impl FnOnce(&mut Self, &mut Frame) -> Result<()>,
+    ) -> Result<()> {
+        let condition = match (op, &self.plan.types[old.ty.0 as usize]) {
+            ("??=", TypeDef::Optional { .. }) => f.push(
+                self.ty(TypeDef::Bool),
+                Operation::OptionalIsSome { value: old.id },
+                old.trace,
+            ),
+            // The present value is always there.
+            ("??=", _) => return Ok(()),
+            _ => self.truthy(f, old)?,
+        };
+        let assigns = usize::from(op != "&&=");
+        let mut assign = Some(assign);
+        self.arms(f, condition, |this, inner, arm| {
+            match assign.take_if(|_| arm == assigns) {
+                Some(assign) => assign(this, inner),
+                None => Ok(()),
+            }
+        })
+    }
+
+    /// Refuses the event with the message of the error.
+    fn throw(&mut self, f: &mut Frame, t: &'a ThrowStatement<'a>) -> Result<()> {
+        if let Expression::NewExpression(new) = t.argument.get_inner_expression()
+            && let Expression::Identifier(id) = &new.callee
+            && id.name == "Error"
+            && self.graph.symbol(&f.file, id).is_none()
+            && let [Argument::StringLiteral(message)] = new.arguments.as_slice()
+        {
+            let reason = self.literal(
+                f,
+                TypeDef::String,
+                Literal::String {
+                    value: crate::frontend::literal(message),
+                },
+            );
+            f.block.exit = Exit::Fault { reason: reason.id };
+            return Ok(());
+        }
+        Err(self.graph.error(
+            &f.file,
+            t.span,
+            "PLAN-61",
+            "throw an Error with a literal message",
+        ))
+    }
+
+    pub(super) fn variables(
+        &mut self,
+        f: &mut Frame,
+        v: &'a VariableDeclaration<'a>,
+    ) -> Result<()> {
+        for decl in &v.declarations {
+            let e = decl
+                .init
+                .as_ref()
+                .ok_or_else(|| f.fail("initialize the binding"))?
+                .get_inner_expression();
+            // A regular expression is a constant of the calls that use it.
+            if matches!(e, Expression::ArrowFunctionExpression(_))
+                || v.kind == VariableDeclarationKind::Const
+                    && matches!(self.graph.checked(&f.file, e.span()), Ok(Ty::Regex(_)))
+                || f.pure
+                    && v.kind == VariableDeclarationKind::Const
+                    && matches!(self.graph.checked(&f.file, e.span()), Ok(Ty::View))
+            {
+                continue;
+            }
+            if f.pure
+                && v.kind == VariableDeclarationKind::Const
+                && let Expression::CallExpression(c) = e
+                && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
+                && (self.sites.contains_key(&(f.file.clone(), c.span.start))
+                    || output.fields().is_some_and(|fields| {
+                        fields.contains_key("[UI]")
+                            || fields.contains_key(UiTarget::WEB)
+                            || fields.contains_key("[TITLE]")
+                    }) && self
+                        .applications
+                        .contains_key(&(f.file.clone(), c.span.start)))
+            {
+                continue;
+            }
+            if let Expression::CallExpression(c) = e.get_inner_expression()
+                && let Ty::Author(n) = self.graph.operation(&f.file, c)?
+                && matches!(
+                    n.as_str(),
+                    "llmDialog"
+                        | "generateText"
+                        | "generateObject"
+                        | "fetchText"
+                        | "fetchJson"
+                        | "fetch"
+                )
+            {
+                if n == "llmDialog" {
+                    let dialog = self.dialog(f, c)?;
+                    f.bind(&decl.id, dialog)?;
+                } else {
+                    let value = self.expr(f, e)?;
+                    self.bind_value(f, &decl.id, value)?;
+                }
+                continue;
+            }
+            if f.pure && f.path.is_empty() && f.has_writes() {
+                f.initializer_writes.insert(e.span().start, f.write_count);
+            }
+            let binding = if v.kind == VariableDeclarationKind::Let {
+                let name = decl
+                    .id
+                    .get_binding_identifier()
+                    .ok_or_else(|| f.fail("expected a mutable name"))?;
+                let place = (f.file.clone(), name.span.start);
+                let ty = self.scalar(&self.graph.facts.bindings[&place].clone())?;
+                let value = self.expected(f, e, ty)?;
+                let locals = &mut self.plan.functions[f.id.0 as usize].locals;
+                let local = LocalId(locals.len() as u32);
+                locals.push(ty);
+                f.effect(Operation::LocalSet {
+                    local,
+                    value: value.id,
+                });
+                f.rows.assign(local);
+                Binding::Mutable(local, value.into(), f.fresh_site())
+            } else if let Some(id) = self.verb(f, e)? {
+                Binding::Verb(id)
+            } else if matches!(self.binding(f, e), Some(Binding::State)) {
+                Binding::State
+            } else if let Some(Binding::Field(name)) = self.binding(f, e)
+                && self.state.get(&name).is_some_and(|s| {
+                    s.explicit_ref
+                        || ((f.pure || !self.entry)
+                            && decl.id.get_binding_identifier().is_some()
+                            && self.instance_input(s))
+                })
+            {
+                Binding::Field(name)
+            } else if decl.type_annotation.is_some()
+                && let Some(id) = decl.id.get_binding_identifier()
+                && let Some(declared) = self
+                    .graph
+                    .facts
+                    .bindings
+                    .get(&(f.file.clone(), id.span.start))
+                && match declared {
+                    Ty::Record(fields) => {
+                        matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
+                            && fields.values().all(|field| field.attributes.is_empty())
+                    }
+                    // The checker keeps the declared type here.
+                    _ => {
+                        declared.admits_null()
+                            && !matches!(declared.present(), Ty::Row(..) | Ty::Ref(_) | Ty::View)
+                    }
+                }
+            {
+                // The annotation supplies the enum and union tags that
+                // a literal alone cannot encode in the record slots.
+                let declared = declared.clone();
+                let file = f.file.clone();
+                self.copies_rows(f, e, &file, &decl.id);
+                let ty = self.scalar(&declared)?;
+                Binding::Local(self.expected(f, e, ty)?.into())
+            } else {
+                let file = f.file.clone();
+                self.copies_rows(f, e, &file, &decl.id);
+                let mut value = self.expr(f, e)?;
+                if decl.type_annotation.is_some()
+                    && self.variants.contains_key(&value.ty)
+                    && let Some(id) = decl.id.get_binding_identifier()
+                    && let Some(declared) = self
+                        .graph
+                        .facts
+                        .bindings
+                        .get(&(f.file.clone(), id.span.start))
+                        .cloned()
+                {
+                    let ty = self.scalar(&declared)?;
+                    let checked = self.graph.checked(&f.file, e.span())?.clone();
+                    if let Some(narrowed) = self.narrowed_union(f, &value, ty, &checked)? {
+                        value = narrowed;
+                    }
+                }
+                Binding::Local(value.into())
+            };
+            if let Binding::Local(value) = binding {
+                if matches!(decl.id, BindingPattern::ObjectPattern(_)) && self.is_row(&value) {
+                    self.use_row(f, e, decl.span)?;
+                }
+                self.bind_value(f, &decl.id, Rc::unwrap_or_clone(value))?;
+                continue;
+            }
+            f.bind(&decl.id, binding)?;
+            if matches!(decl.id, BindingPattern::ObjectPattern(_)) {
+                self.snapshot(f, decl.span)?
+            }
+        }
+        Ok(())
     }
 
     /// Resolves the owner once so assignments and writable setters check
@@ -3115,13 +3503,7 @@ impl<'a> Lower<'a, '_> {
                 self.binding(f, owner),
                 Some(Binding::Local(_) | Binding::Mutable(..))
             ) {
-                return Err(self.graph.error(
-                    &f.file,
-                    span,
-                    "PLAN-34",
-                    "A record cannot be changed. Assign a new one, such as \
-                     `{ ...record, field: value }`, to a `let`.",
-                ));
+                return Err(self.graph.error(&f.file, span, "PLAN-34", RECORD_IS_FIXED));
             }
             return Err(self
                 .graph
@@ -3130,31 +3512,34 @@ impl<'a> Lower<'a, '_> {
         self.use_row(f, owner, span)?;
         let row = self.expr(f, owner)?;
         let row = self.present(f, row)?;
+        if matches!(self.plan.types[row.ty.0 as usize], TypeDef::Record { .. }) {
+            return Err(self.graph.error(&f.file, span, "PLAN-34", RECORD_IS_FIXED));
+        }
         let (relation, row) = self.resolve_row(f, row)?;
-        let field = FieldId(
-            *self.lock.fields[&relation.0]
-                .active
-                .get(name)
-                .ok_or_else(|| f.fail("unknown row field"))?,
-        );
-        let def = self.plan.relations[&relation].fields[&field].clone();
+        let (field, ty, _) = self.row_field(f, Columns::Stored(relation), name, span)?;
         let value = if operator == "=" {
-            let ty = self.read_type(&def.ty);
             self.expected(f, rhs, ty)?
         } else {
             let old = self.member(f, row.clone(), name, span)?;
             let rhs = self.expr(f, rhs)?;
             self.binary(f, old, operator.trim_end_matches('='), rhs)?
         };
-        self.sink(
-            f,
-            span,
-            name,
-            value.trace,
-            &self.plan.relations[&relation].policies.clone(),
-            Some(&def),
-        )
-        .destination = row.trace;
+        self.set_column(f, (relation, &row), FieldId(field), (name, span), value)
+    }
+
+    /// Writes a value that has the type of the field.
+    pub(super) fn set_column(
+        &mut self,
+        f: &mut Frame,
+        (relation, row): (RelationId, &Value),
+        field: FieldId,
+        (name, span): (&str, Span),
+        value: Value,
+    ) -> Result<()> {
+        let relation = &self.plan.relations[&relation];
+        let (def, policies) = (relation.fields[&field].clone(), relation.policies.clone());
+        self.sink(f, span, name, value.trace, &policies, Some(&def))?
+            .destination = row.trace.clone();
         f.effect(Operation::RowSet {
             row: row.id,
             field,
@@ -3188,15 +3573,14 @@ impl<'a> Lower<'a, '_> {
             self.expected(f, e, old.ty)?
         } else {
             let lhs = f.push(old.ty, Operation::LocalGet { local }, old.trace.clone());
+            if is_logical(op) {
+                return self.assign_if(f, lhs, op, |this, inner| {
+                    this.local_assignment(inner, id, "=", rhs)
+                });
+            }
             let rhs = match rhs {
                 Some(e) => self.expr(f, e)?,
-                None => self.literal(
-                    f,
-                    TypeDef::Number,
-                    Literal::Number {
-                        value: Number::new(1.),
-                    },
-                ),
+                None => self.one(f, lhs.ty),
             };
             let op = match op {
                 "++" => "+",
@@ -3214,8 +3598,15 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
-    fn action(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<()> {
+    pub(super) fn action(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<()> {
         match e.get_inner_expression() {
+            Expression::SequenceExpression(steps) => {
+                for step in &steps.expressions {
+                    self.action(f, step)
+                        .map_err(|error| self.locate(&f.file, step.span(), error))?;
+                }
+                Ok(())
+            }
             Expression::AssignmentExpression(a) => {
                 if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left {
                     return self.local_assignment(f, id, a.operator.as_str(), Some(&a.right));
@@ -3224,9 +3615,27 @@ impl<'a> Lower<'a, '_> {
                     .left
                     .as_member_expression()
                     .ok_or_else(|| f.fail("write a named state field"))?;
+                let op = a.operator.as_str();
+                if let MemberExpression::ComputedMemberExpression(m) = m
+                    && let Ty::Array(..) = self
+                        .graph
+                        .checked(&f.file, m.object.get_inner_expression().span())?
+                {
+                    return self.element_assignment(f, m, op, &a.right);
+                }
                 let (_, name) = m
                     .static_property_info()
                     .ok_or_else(|| f.fail("dynamic assignment"))?;
+                if is_logical(op) {
+                    return Err(self.plan_error(
+                        &f.file,
+                        a.span,
+                        format!(
+                            "`{op}` assigns a `let` or an element of a local array. Write an `if` \
+                             statement for a field"
+                        ),
+                    ));
+                }
                 if !matches!(self.binding(f, m.object()), Some(Binding::State)) {
                     return self.write_column(
                         f,
@@ -3262,13 +3671,7 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("update a bound state field"));
                 }
                 let old = self.read(f, name, u.span)?;
-                let one = self.literal(
-                    f,
-                    TypeDef::Number,
-                    Literal::Number {
-                        value: Number::new(1.),
-                    },
-                );
+                let one = self.one(f, old.ty);
                 let v = self.binary(
                     f,
                     old,
@@ -3309,7 +3712,7 @@ impl<'a> Lower<'a, '_> {
                         event.trace,
                         &RelationPolicies::default(),
                         None,
-                    );
+                    )?;
                     sink.dynamic = true;
                     sink.destination = target.trace;
                     f.effect(Operation::SendVerb {
@@ -3319,14 +3722,22 @@ impl<'a> Lower<'a, '_> {
                     return Ok(());
                 }
                 let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression() else {
-                    return Err(f.fail("call an instance verb"));
+                    return Err(self.graph.error(
+                        &f.file,
+                        c.span,
+                        "LANG-41",
+                        "write the instance and its verb, as in `board.add({ text })`. A \
+                         handler cannot send an event to a handler of its own pattern yet. \
+                         Move the work that both do to a function. If one event cannot do all \
+                         the work, store how far it is and let `once` send the next event",
+                    ));
                 };
                 let receiver = self.expr(f, &m.object)?;
                 let (receiver, interface, verb, ty) =
                     self.member_verb(f, receiver, m.property.name.as_str())?;
                 let args = self.event_values(f, interface, verb, ty, c)?;
                 let event = self.event_record(f, ty, args);
-                self.send_member(f, c.span, receiver, interface, verb, event);
+                self.send_member(f, c.span, receiver, interface, verb, event)?;
                 Ok(())
             }
             Expression::CallExpression(c) if matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="fetch") => {
@@ -3334,12 +3745,24 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Method(t, n)
-                    if matches!((t.as_ref(), n.as_str()),
-                        (Ty::Map(..), "set" | "delete") | (Ty::Set(_), "add" | "delete") | (Ty::Array(..), "forEach")
-                        | (Ty::Array(_, crate::types::Mode::Mutable), "push"))) =>
+                if match (t.as_ref(), n.as_str()) {
+                    (Ty::Map(..), "set" | "delete") | (Ty::Set(_), "add" | "delete") => true,
+                    (Ty::Array(..), "forEach") => true,
+                    (Ty::Array(_, crate::types::Mode::Mutable), n) => arrays::changes_array(n),
+                    _ => false,
+                }) =>
             {
                 self.intrinsic(f, c)?;
                 Ok(())
+            }
+            Expression::CallExpression(c)
+                if matches!(
+                    self.graph.operation(&f.file, c)?,
+                    Ty::Method(of, name)
+                        if name == "assign" && matches!(&**of, Ty::Builtin(owner) if owner == "Object")
+                ) =>
+            {
+                self.assign_fields(f, c)
             }
             Expression::CallExpression(c) if self.graph.writes(&f.file, c) => {
                 let Some(m) = c.callee.as_member_expression() else {
@@ -3404,7 +3827,7 @@ impl<'a> Lower<'a, '_> {
                             {
                                 return Err(f.fail("ambiguous writable export"));
                             }
-                            self.send_member(f, c.span, member, interface, verb, event);
+                            self.send_member(f, c.span, member, interface, verb, event)?;
                             return Ok(());
                         }
                         return self.write_column(
@@ -3455,7 +3878,7 @@ impl<'a> Lower<'a, '_> {
                             .policies
                             .clone(),
                         None,
-                    )
+                    )?
                     .destination = destination;
                     f.effect(op);
                     if !move_after && let Some(row) = c.arguments[0].as_expression() {
@@ -3496,28 +3919,39 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Resolves a source name to the stable column and its initializer type.
-    fn row_field(
+    pub(super) fn row_field(
         &mut self,
         f: &Frame,
-        relation: RelationId,
+        columns: Columns,
         name: &str,
         span: Span,
     ) -> Result<(u32, TypeId, Option<ConstantId>)> {
-        let field = *self.lock.fields[&relation.0]
-            .active
-            .get(name)
+        let column = match columns {
+            Columns::Stored(relation) => {
+                self.lock.fields[&relation.0].active.get(name).map(|&id| {
+                    let column = &self.plan.relations[&relation].fields[&FieldId(id)];
+                    (id, column.ty.clone(), column.default)
+                })
+            }
+            Columns::First(ty) => {
+                let column = self.first_rows[&ty].columns.get(name).cloned();
+                column.map(|(id, column, default)| {
+                    let default = default.map(|default| self.constant(column.ty, default));
+                    (id, column, default)
+                })
+            }
+        };
+        let (field, ty, default) = column
             .ok_or_else(|| self.plan_error(&f.file, span, format!("unknown row field `{name}`")))?;
-        let column = &self.plan.relations[&relation].fields[&FieldId(field)];
-        let default = column.default;
-        Ok((field, self.read_type(&column.ty.clone()), default))
+        Ok((field, self.read_type(&ty), default))
     }
 
     /// Evaluates the argument once and translates local record slots to
     /// durable field IDs. The caller fills omitted columns and checks the write.
-    fn creation_fields(
+    pub(super) fn creation_fields(
         &mut self,
         f: &mut Frame,
-        relation: RelationId,
+        columns: Columns,
         arg: &'a Expression<'a>,
     ) -> Result<(Vec<RecordEntry>, Trace)> {
         let span = arg.span();
@@ -3545,7 +3979,7 @@ impl<'a> Lower<'a, '_> {
                     }
                     continue;
                 }
-                let (field, ty, default) = self.row_field(f, relation, &key, p.span)?;
+                let (field, ty, default) = self.row_field(f, columns, &key, p.span)?;
                 let value = if default.is_some()
                     && matches!(
                         self.graph
@@ -3569,17 +4003,34 @@ impl<'a> Lower<'a, '_> {
             return Ok((fields, trace));
         }
 
-        let (record, names) = if matches!(self.binding(f, arg), Some(Binding::Event)) {
-            (None, f.events.keys().cloned().collect())
+        let record = if matches!(self.binding(f, arg), Some(Binding::Event)) {
+            None
         } else {
-            let value = self.expr(f, arg)?;
-            let names = self
-                .names
+            Some(self.expr(f, arg)?)
+        };
+        self.copied_fields(f, columns, record, permitted, span)
+    }
+
+    /// Reads the columns of a new row from a record that already exists, or
+    /// from the event when there is no `record`.
+    pub(super) fn copied_fields(
+        &mut self,
+        f: &mut Frame,
+        columns: Columns,
+        record: Option<Value>,
+        permitted: &Fields,
+        span: Span,
+    ) -> Result<(Vec<RecordEntry>, Trace)> {
+        let mut fields = vec![];
+        let mut trace = Trace::new();
+        let names = if let Some(value) = &record {
+            trace.extend(value.trace.iter().cloned());
+            self.names
                 .get(&value.ty)
                 .cloned()
-                .ok_or_else(|| self.plan_error(&f.file, span, "append a record value"))?;
-            trace.extend(value.trace.iter().cloned());
-            (Some(value), names)
+                .ok_or_else(|| self.plan_error(&f.file, span, "append a record value"))?
+        } else {
+            f.events.keys().cloned().collect()
         };
         self.graph.budget.charge(&f.file, 64 * names.len())?;
         // Preserve the original producers of direct event copies for the
@@ -3599,7 +4050,7 @@ impl<'a> Lower<'a, '_> {
             let Some(source) = permitted.get(key) else {
                 continue;
             };
-            let (field, ty, default) = self.row_field(f, relation, key, span)?;
+            let (field, ty, default) = self.row_field(f, columns, key, span)?;
             let value = match (&record, &entries) {
                 (_, Some(entries)) => {
                     let Some(&id) = entries.get(&(index as u32)) else {
@@ -3653,7 +4104,7 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("append to a row collection"))?;
         let relation = slot.relation;
         let row_type = self.plan.relations[&relation].row_type;
-        let (mut fields, mut trace) = self.creation_fields(f, relation, arg)?;
+        let (mut fields, mut trace) = self.creation_fields(f, Columns::Stored(relation), arg)?;
         let rel = &self.plan.relations[&relation];
         for (&id, def) in &rel.fields {
             if !def.ty.optional && !fields.iter().any(|e| e.field == id.0) {
@@ -3702,7 +4153,7 @@ impl<'a> Lower<'a, '_> {
             .lock
             .site_id(path)
             .map_err(|_| f.fail("missing allocation site"))?;
-        self.sink(f, span, name, trace, &rel.policies.clone(), None)
+        self.sink(f, span, name, trace, &rel.policies.clone(), None)?
             .dynamic |= field_checks;
         let ty = self.ty(TypeDef::Reference {
             kind: RefKind::RowRef { row_type },

@@ -54,9 +54,12 @@ import {
   deviceChannel,
   DeviceHandshakeInterrupted,
   DeviceIdentity,
+  DirectoryBusy,
   exchangeGenesis,
   guestChannel,
+  hostChannel,
   interfaceView,
+  mountAddress,
   type RecoveryPeer,
   RowSession,
   signGenesis,
@@ -337,9 +340,9 @@ function first(generation: bigint, subId = 1): FirstMessage {
 }
 
 describe("Compiled-row shell", () => {
-  it("explains a changed review and keeps server guard details private", () => {
+  it("explains a changed page and keeps server guard details private", () => {
     expect(refusalMessage(changedReview)).toBe(
-      "The action changed. Review it and try again.",
+      "The page changed before this action arrived. Check the page and try again.",
     );
     expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
       "The action could not be completed (guard).",
@@ -640,6 +643,40 @@ describe("Compiled-row shell", () => {
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
   });
 
+  it("rejects a mount that cannot open, and does not call that a lost connection", async () => {
+    const { server, device, socket, listening } = await handshake();
+    const connections: boolean[] = [];
+    const drawn = ["Loading"];
+    const element = (isConnected: boolean) =>
+      ({
+        isConnected,
+        replaceChildren: () => drawn.splice(0),
+      }) as unknown as HTMLElement;
+    const options = {
+      deployment: server,
+      device,
+      assets: { worker: "/worker.js", wasm: "/core.wasm" },
+      onConnectionChange: (connected: boolean) => connections.push(connected),
+    };
+    const address = "cf://" + origin.host + "/" + device.principal;
+    await expect(
+      mountAddress(
+        element(true),
+        "cf://other.invalid/" + device.principal,
+        options,
+      ),
+    ).rejects.toThrow("The address is not on this deployment");
+    await expect(mountAddress(element(false), address, options)).rejects
+      .toThrow("The element is not in a page");
+    expect(drawn).toEqual(["Loading"]);
+    const opening = mountAddress(element(true), address, options);
+    await listening;
+    socket.close();
+    await expect(opening).rejects.toThrow(DeviceHandshakeInterrupted);
+    expect(drawn).toEqual([]);
+    expect(connections).toEqual([]);
+  });
+
   it("rejects a device welcome that arrives before the challenge", async () => {
     const { server, device, socket, listening, deliver } = await handshake();
     const pending = connectDevice(
@@ -682,6 +719,45 @@ describe("Compiled-row shell", () => {
     welcome();
     await expect(pending).rejects.toThrow("Session expired");
     expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("refuses a host port's message that is no canonical navigation or proof", async () => {
+    const device = await DeviceIdentity.link(
+      disk(),
+      () => Promise.resolve(new SigningKey()),
+      new SigningKey().did,
+      BigInt(Date.now() + 60_000),
+      () => Promise.resolve(),
+    );
+    const went: string[] = [];
+    const bindings = {
+      navigate: (address: string) => void went.push(address),
+      device,
+      prompt: () => Promise.reject(new Error("no prompt")),
+      record: () => Promise.resolve(),
+      lifetimeMs: 1000n,
+    };
+    // An origin is exact: a path or a trailing slash names something else.
+    expect(() => hostChannel("https://host.invalid/embed", bindings)).toThrow(
+      "Invalid embedding origin",
+    );
+    const port = hostChannel("https://host.invalid", bindings);
+    expect(port.challenge).not.toBe(
+      hostChannel("https://host.invalid", bindings).challenge,
+    );
+    for (
+      const message of [
+        undefined,
+        "navigate",
+        { kind: "open" },
+        { kind: "navigate" },
+        { kind: "navigate", address: 7 },
+        { kind: "navigate", address: "not an address" },
+        { kind: "navigate", address: "not an address", extra: true },
+        { kind: "delegate", space: "did:key:z6MkSpace" },
+      ]
+    ) expect(await port.receive(message)).toEqual({ kind: "refused" });
+    expect(went).toEqual([]);
   });
 
   it("locates a guest holder on the page's origin only where one is named", () => {
@@ -810,6 +886,88 @@ describe("Compiled-row shell", () => {
     original.close();
   });
 
+  it("T-CLIENT-38: works off a long burst in order across a reconnection", async () => {
+    const { original, peer, events } = run(disk());
+    const burst = Array.from({ length: 45 }, (_, i) => ({
+      ...events[0],
+      clientEventId: i.toString(16).padStart(2, "0"),
+    }));
+    const ids = burst.map((event) => event.clientEventId);
+    let mailbox: string[] = [];
+    const ran: string[] = [];
+    peer.queryOutcome = (event) =>
+      Promise.resolve({
+        kind: "not-recorded",
+        generation: 1n,
+        trimmedBeforeMs: BigInt(event.createdAtMs) - 1n,
+      });
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind !== "event") throw new Error("Expected event");
+      mailbox.push(event.clientEventId);
+      expect(mailbox.length).toBeLessThanOrEqual(16);
+      return true;
+    };
+    const answer = async () => {
+      const clientEventId = mailbox.shift()!;
+      ran.push(clientEventId);
+      await original.settle({
+        kind: "committed",
+        clientEventId,
+        generation: 1n,
+        positions: { space: BigInt(ran.length) },
+        result: { kind: "withheld" },
+        minted: [],
+      });
+    };
+    try {
+      await original.boot();
+      for (const event of burst) original.submit(event, "Step");
+      expect(original.pending).toHaveLength(45);
+      for (let i = 0; i < 5; i++) await answer();
+      mailbox = [];
+      await original.reconnected();
+      while (mailbox.length) await answer();
+      expect(ran).toEqual(ids);
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  it("sends waiting events before the tab closes its connection", async () => {
+    const { original, events, sent } = run(disk());
+    await original.boot();
+    const burst = Array.from({ length: 20 }, (_, i) => ({
+      ...events[0],
+      clientEventId: i.toString(16).padStart(2, "0"),
+    }));
+    for (const event of burst) original.submit(event, "Step");
+    expect(sent).toHaveLength(16);
+    original.close();
+    expect(sent).toEqual(burst.map(encodeMessage));
+  });
+
+  it("reports a failure to send the waiting events of a closing tab", async () => {
+    const { original, peer, events } = run(disk());
+    const reported: unknown[] = [];
+    peer.report = (error) => reported.push(error);
+    const closed = new Error("The socket is closed");
+    let sent = 0;
+    peer.send = () => {
+      if (++sent > 16) throw closed;
+      return true;
+    };
+    await original.boot();
+    for (let i = 0; i < 20; i++) {
+      const clientEventId = i.toString(16).padStart(2, "0");
+      original.submit({ ...events[0], clientEventId }, "Step");
+    }
+    expect(reported).toEqual([]);
+    original.close();
+    expect(reported).toEqual([closed]);
+  });
+
   it("requires a fresh gesture for a review queued behind a busy write", async () => {
     const { original, peer, events, sent } = run(disk());
     const queries: string[] = [];
@@ -839,6 +997,35 @@ describe("Compiled-row shell", () => {
       expect(queries).toEqual(["e1"]);
       expect(sent).toHaveLength(1);
       expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  it("gives a recovered result to every view that moved at the same time", async () => {
+    const { original, peer, events } = run(disk());
+    peer.queryOutcome = ({ clientEventId }) =>
+      Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    try {
+      await original.boot();
+      const recovered: string[] = [];
+      const view = (name: string) => (outcome: { clientEventId: string }) =>
+        void recovered.push(name + " " + outcome.clientEventId);
+      const [first, second] = [view("first"), view("second")];
+      original.submit(events[0], "Edit");
+      await Promise.all([
+        original.reconnected(first),
+        original.reconnected(second),
+      ]);
+      expect(recovered).toEqual(["first e1", "second e1"]);
+
+      original.releaseRecovered(first);
+      original.submit(events[1], "Edit");
+      await original.reconnected(second);
+      expect(recovered.slice(2)).toEqual(["second e2"]);
     } finally {
       original.close();
     }
@@ -1476,7 +1663,7 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 35 },
         ),
-      ).rejects.toThrow("Space operation refused");
+      ).rejects.toThrow(DirectoryBusy);
       expect(attempts).toBeGreaterThanOrEqual(2);
     }
   });

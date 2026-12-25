@@ -9,7 +9,7 @@ use super::{
 use harness_loop::{BoxFuture, Call, Canceled, Fault, Files, Opening, Progress, Provider};
 use harness_records::{
     CallContext, Digest, EffectClass, FileRef, IngestSource, Label, ParentRef, SessionId,
-    SnapshotProfile, StatedOrigin, Timestamp, ToolName,
+    SnapshotProfile, Source, SourceRead, StatedOrigin, Timestamp, ToolName,
 };
 use harness_web::Reach;
 use serde_json::{Value, json};
@@ -815,6 +815,14 @@ async fn an_acquired_skill_is_read_beside_a_local_one_and_never_runs_on_the_host
     let text = read(&id, "SKILL.md", 8).await;
     assert_eq!(text["view"]["text"], json!([{"text":&NOTE[..8]}]));
     assert_eq!(text["view"]["fields"]["truncated"], true);
+    let whole = read(&id, "SKILL.md", 1000).await;
+    for (outcome, whole) in [(&text, false), (&whole, true)] {
+        assert_eq!(
+            outcome["sources"],
+            json!([{"kind":"file","path":"baker/skills/bread/SKILL.md",
+                "digest":Digest::of(NOTE.as_bytes()),"whole":whole}])
+        );
+    }
     let ingested = &text["label"]["integrity"][0]["external_ingest"];
     assert!(
         ingested["url"]
@@ -994,5 +1002,32 @@ fn an_unusable_skills_entry_is_refused() {
         let mut wrong = entry.clone();
         *wrong.pointer_mut(pointer).unwrap() = value;
         assert!(place.provider(&wrong).is_err(), "{wrong}");
+    }
+}
+
+#[tokio::test]
+async fn t_tool_18_a_resource_names_its_file_and_whether_all_of_it_is_shown() {
+    let place = Place::new();
+    let skill = place.local.join("starter");
+    let text = fs::read_to_string(skill.join("SKILL.md")).unwrap();
+    fs::write(skill.join("photo.png"), [0xff, 0, 1]).unwrap();
+    let reader = place.open(&place.reader(), "one", None).await;
+    for (path, max, whole) in [
+        ("SKILL.md", text.len(), true),
+        ("SKILL.md", text.len() - 1, false),
+        // The model is told that the file is binary, and is not shown it.
+        ("photo.png", 64, false),
+    ] {
+        let input = json!({"skill":"starter","path":path,"maxBytes":max});
+        let made = Made::new("read_skill_resource", input);
+        let outcome = reader.invoke(made.call()).await.unwrap();
+        let read = SourceRead {
+            source: Source::File {
+                path: format!("starter/{path}"),
+                digest: Digest::of(&fs::read(skill.join(path)).unwrap()),
+            },
+            whole,
+        };
+        assert_eq!(outcome.sources, [read], "{path} at {max} bytes");
     }
 }

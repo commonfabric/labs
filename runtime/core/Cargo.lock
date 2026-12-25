@@ -392,6 +392,8 @@ dependencies = [
  "hyper-util",
  "libc",
  "notify",
+ "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -420,6 +422,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -471,6 +474,7 @@ dependencies = [
  "commonfabric-core-reference",
  "commonfabric-core-store",
  "commonfabric-core-verify",
+ "rusqlite",
  "serde_json",
 ]
 
@@ -535,8 +539,10 @@ dependencies = [
 name = "commonfabric-core-oplib"
 version = "0.0.0"
 dependencies = [
+ "html5gum",
  "libm",
  "serde_json",
+ "sha2",
  "unicode-normalization",
  "zmij",
 ]
@@ -571,6 +577,7 @@ dependencies = [
 name = "commonfabric-core-server"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "base64",
  "commonfabric-core-abi",
@@ -598,11 +605,11 @@ dependencies = [
  "quinn",
  "rayon-core",
  "rcgen",
- "ring",
  "rmp-serde",
  "rusqlite",
  "rustls",
  "serde",
+ "serde_bytes",
  "serde_json",
  "sha2",
  "tempfile",
@@ -610,7 +617,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
- "tower-http",
  "webpki-roots 1.0.12",
 ]
 
@@ -680,6 +686,7 @@ dependencies = [
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
+ "commonfabric-core-oplib",
  "commonfabric-core-protocol",
  "commonfabric-core-reference",
  "commonfabric-core-server",
@@ -1151,6 +1158,7 @@ dependencies = [
  "commonfabric-core-kernel",
  "harness-records",
  "harness-store",
+ "regex-lite",
  "serde",
  "serde_json",
  "tempfile",
@@ -1336,6 +1344,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "html5gum"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab2ccf7fd3df0a813616f38ff8f557cdae34f06664ceb81a67241cc54bc2626"
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1367,12 +1381,6 @@ dependencies = [
  "http-body",
  "pin-project-lite",
 ]
-
-[[package]]
-name = "http-range-header"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9171a2ea8a68358193d15dd5d70c1c10a2afc3e7e4c5bc92bc9f025cebd7359c"
 
 [[package]]
 name = "httparse"
@@ -1710,16 +1718,6 @@ name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
-
-[[package]]
-name = "mime_guess"
-version = "2.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
-dependencies = [
- "mime",
- "unicase",
-]
 
 [[package]]
 name = "minimal-lexical"
@@ -2662,6 +2660,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3255,31 +3259,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tower-http"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
-dependencies = [
- "bitflags",
- "bytes",
- "futures-core",
- "futures-util",
- "http",
- "http-body",
- "http-body-util",
- "http-range-header",
- "httpdate",
- "mime",
- "mime_guess",
- "percent-encoding",
- "pin-project-lite",
- "tokio",
- "tokio-util",
- "tower-layer",
- "tower-service",
-]
-
-[[package]]
 name = "tower-layer"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3338,12 +3317,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
-name = "unicase"
-version = "2.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
-
-[[package]]
 name = "unicode-id-start"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3357,9 +3330,9 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unicode-normalization"
-version = "0.1.25"
+version = "0.1.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
 dependencies = [
  "tinyvec",
 ]

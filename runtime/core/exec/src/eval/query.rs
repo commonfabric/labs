@@ -97,8 +97,9 @@ impl QueryOutput {
         Self::array_rows(identity, collection, input, &array, false)
     }
 
-    // Only a direct projection carries provider occurrence identities.
-    // Ordinary arrays can repeat a copied element at several positions.
+    // A row that an instance reads from another one keeps its identity there.
+    // A list that the other instance puts together can hold a row twice. The
+    // second time it is known by its position.
     pub(super) fn array_rows(
         identity: &SpaceIdentity,
         collection: Id,
@@ -109,11 +110,14 @@ impl QueryOutput {
         let Value::Array(items) = &*array.value else {
             return None;
         };
+        let mut seen = std::collections::BTreeSet::new();
         let rows = items
             .iter()
             .enumerate()
             .map(|(index, record)| {
-                let occurrence = record.query_cursor().filter(|_| member);
+                let occurrence = record
+                    .query_cursor()
+                    .filter(|cursor| member && seen.insert(cursor.id));
                 OutputRow {
                     id: mint(
                         identity,
@@ -511,9 +515,19 @@ impl Read<'_, '_> {
             let value = self
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
-            // Each expression that uses a failed value fails by itself. A
+            // Each expression that uses a failed value fails by itself, and so
+            // does one that uses a wish whose offer is unavailable. Another
             // value that is refused or not there yet stops the query, and so
-            // does a wish that nothing answers.
+            // does a required wish that nothing answers.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(input) = self.isolated_wish(query, parameter, &value) {
+                // If the view cannot be computed after all, this is why.
+                self.counts.refused_wish = Some(input);
+                let reason = Value::Reason(UnavailableReason::Error);
+                let value = Datum::new(reason, value.label);
+                params.push((parameter.id, (parameter, value)));
+                continue;
+            }
             let failed = self.evaluator.isolated && value.failed();
             if matches!(*value.value, Value::Reason(_))
                 && !failed
@@ -610,6 +624,28 @@ impl Read<'_, '_> {
             return Err(Refusal::Refused);
         }
         Ok((params, mask))
+    }
+
+    /// The wish in `parameter` if the view goes on without it. A query that
+    /// guards the wish receives its reason instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn isolated_wish(
+        &self,
+        query: &QueryDef,
+        parameter: &Parameter,
+        value: &Datum,
+    ) -> Option<InputId> {
+        let ParameterSource::Input { input } = parameter.source else {
+            return None;
+        };
+        let evaluator = self.evaluator;
+        let isolated = evaluator.isolated
+            && matches!(*value.value, Value::Reason(_))
+            && evaluator.plan.inputs[&input].wish.is_some()
+            && !evaluator.world.inputs.contains_key(&input)
+            && !query.guards.iter().any(|g| g.parameter == parameter.id)
+            && (evaluator.optional_wish(input) || !evaluator.unmatched(input));
+        isolated.then_some(input)
     }
 
     /// The complete world bounds every per-space scan. Each merge has
@@ -1434,6 +1470,7 @@ impl Read<'_, '_> {
                     .space_members(
                         self.evaluator.session,
                         target.as_ref().map(|d| d.value.as_ref()),
+                        self.labels,
                     )
                     .map_err(|_| Refusal::Refused)?;
                 self.observe(&list.label)?;
@@ -1473,16 +1510,23 @@ impl Read<'_, '_> {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(source) = self.evaluator.world.member_arrays.get(input) {
                     use crate::runtime::ArraySource;
+                    let named;
                     let (handle, array, member) = match source {
-                        ArraySource::Member(handle, interface, field) => (
-                            *handle,
-                            self.evaluator
+                        ArraySource::Member(handle, interface, field, mark) => {
+                            let array = self
+                                .evaluator
                                 .world
                                 .member_values
                                 .get(&(*handle, *interface, Some(*field)))
-                                .ok_or(Refusal::Refused)?,
-                            true,
-                        ),
+                                .ok_or(Refusal::Refused)?;
+                            let mut value = array.clone();
+                            value.label = self
+                                .labels
+                                .observe(&array.label, mark)
+                                .map_err(|_| Refusal::Refused)?;
+                            named = value;
+                            (*handle, &named, true)
+                        }
                         ArraySource::Passed(handle, value) => (*handle, value, true),
                         ArraySource::Capture(parent, value) => (*parent, value, false),
                     };
@@ -3240,13 +3284,6 @@ fn tuple(keys: Vec<Rc<QueryOrder>>, direction: Direction) -> Rc<QueryOrder> {
     Rc::new(QueryOrder::Tuple { keys, direction })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
-    let mut edges = Vec::new();
-    visit_inputs(operator, |edge| edges.push(edge));
-    edges
-}
-
 /// How the nodes up to the output use each other. The output counts as one use.
 fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
     let end = query.output.node.0 as usize;
@@ -3267,7 +3304,7 @@ fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
             let windowed = demand[index].windowed
                 || matches!(op, Operator::Window { .. })
                 || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
-            visit_inputs(op, |edge| {
+            op.visit_inputs(|edge| {
                 let source = &mut demand[edge.node.0 as usize];
                 source.uses += 1;
                 source.windowed &= windowed;
@@ -3275,43 +3312,6 @@ fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
         }
     }
     demand
-}
-
-/// Visits dependencies in declaration order without a per-node allocation.
-fn visit_inputs<'a>(operator: &'a Operator, mut visit: impl FnMut(&'a QueryEdge)) {
-    match operator {
-        Operator::Project { from, sources, .. } => {
-            visit(from);
-            sources.iter().for_each(visit);
-        }
-        Operator::FirstRows { from, .. }
-        | Operator::Sort { from, .. }
-        | Operator::Lookup { from, .. }
-        | Operator::Filter { from, .. }
-        | Operator::Map { from, .. }
-        | Operator::Group { from, .. }
-        | Operator::Window { from, .. }
-        | Operator::Distinct { from, .. }
-        | Operator::PerRow { from, .. }
-        | Operator::PerRowRef { from, .. }
-        | Operator::Members { from, .. }
-        | Operator::TextSearch { from, .. }
-        | Operator::Nearest { from, .. }
-        | Operator::RecomputedSearch { from, .. } => visit(from),
-        Operator::Join { left, right, .. } => {
-            visit(left);
-            visit(right);
-        }
-        Operator::Union { sources }
-        | Operator::Apply { sources, .. }
-        | Operator::ApplyWithArguments { sources, .. } => sources.iter().for_each(visit),
-        Operator::IndexedSearch { sources, .. } => {
-            for source in sources {
-                visit(&source.from);
-            }
-        }
-        _ => {}
-    }
 }
 
 impl Evaluator<'_> {
@@ -3341,6 +3341,10 @@ impl Evaluator<'_> {
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+            ParameterSource::Input { input } if self.goes_without(input) => {
+                Some(Datum::new(Value::Undefined, labels.public()))
+            }
+            #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             ParameterSource::Input { input }
                 if !self.world.inputs.contains_key(&input)
                     && !self
@@ -3349,34 +3353,34 @@ impl Evaluator<'_> {
                         .contains_key(&(id, parameter.id))
                     && self.plan.inputs[&input].wish.is_some() =>
             {
-                let value = match self.wish(input, labels) {
-                    Ok(value) => value,
-                    Err(crate::wish::Unavailable::Integrity)
-                        if matches!(
-                            self.plan.types[parameter.ty.0 as usize],
-                            TypeDef::Optional { .. }
-                        ) =>
-                    {
-                        Datum::new(Value::Undefined, labels.public())
-                    }
-                    Err(_) => {
-                        Datum::new(Value::Reason(UnavailableReason::Refused), labels.public())
-                    }
-                };
-                Some(value)
+                let optional = matches!(
+                    self.plan.types[parameter.ty.0 as usize],
+                    TypeDef::Optional { .. }
+                );
+                Some(self.looked_up(input, optional, labels))
             }
             ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
                 Some(self.input(input, labels)?)
             }
-            _ => self
-                .session
-                .parameter(&parameter.source, labels)
-                .or_else(|| {
-                    self.world
-                        .query_parameters
-                        .get(&(id, parameter.id))
-                        .cloned()
-                }),
+            _ => {
+                let value = self
+                    .session
+                    .parameter(&parameter.source, labels)
+                    .or_else(|| {
+                        self.world
+                            .query_parameters
+                            .get(&(id, parameter.id))
+                            .cloned()
+                    });
+                #[cfg(not(target_arch = "wasm32"))]
+                if value.is_none()
+                    && let ParameterSource::Input { input } = parameter.source
+                    && crate::outbox::native::is_response_input(self.plan, input)
+                {
+                    return self.input(input, labels).map(Some);
+                }
+                value
+            }
         })
     }
 
@@ -3608,6 +3612,35 @@ mod tests {
             assert_eq!(index.probe(i, total), Some((pairs.as_slice(), cost)));
             assert!(index.probe(i, total - 1).is_none());
         }
+    }
+
+    // A browser gives no row an identity of its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_row_that_a_list_holds_twice_keeps_its_identity_once() {
+        let id = |n: u8| Id::from_bytes([n; 32]);
+        let row = |n: u8| {
+            let mut row = Datum::new(Value::Int(n.into()), LabelDictionary::new().public());
+            row.set_occurrence(id(n), 0);
+            row
+        };
+        let list = |rows: &[u8]| {
+            let rows = rows.iter().map(|&n| row(n)).collect();
+            let list = Datum::new(Value::Array(rows), LabelDictionary::new().public());
+            let space = SpaceIdentity::new(&[1; 32]);
+            let output = QueryOutput::array_rows(&space, id(9), InputId(0), &list, true).unwrap();
+            output
+                .rows
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        let [first, second] = list(&[1, 2])[..] else {
+            panic!("Expected two rows")
+        };
+        let again = list(&[2, 1, 2]);
+        assert_eq!(again[..2], [second, first]);
+        assert!(!again[..2].contains(&again[2]));
     }
 
     #[test]

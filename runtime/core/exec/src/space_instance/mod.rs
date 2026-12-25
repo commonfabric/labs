@@ -10,6 +10,7 @@ mod invitations;
 mod projection;
 mod published;
 pub use published::PublishedRoles;
+pub mod requests;
 mod sender;
 mod transaction;
 mod verbs;
@@ -172,6 +173,26 @@ impl SpaceInstance {
     /// Tells the directory to retain a tombstone before serving requests.
     pub fn deleted(&self) -> bool {
         self.metadata.deleted
+    }
+
+    /// Adds label classes that the host needs to read an installed plan. It
+    /// writes nothing if the store holds them all.
+    pub fn reserve_classes(
+        &mut self,
+        labels: &[commonfabric_core_kernel::Label],
+    ) -> commonfabric_core_store::labels::Result<()> {
+        if self.fenced {
+            return Err(Error::CommitOutcomeIndeterminate.into());
+        }
+        let stored = commonfabric_core_store::labels::LabelStore::open(&self.store)?
+            .intern_labels(&mut self.store, labels);
+        self.fenced = matches!(
+            stored,
+            Err(commonfabric_core_store::labels::Error::Binding(
+                Error::CommitOutcomeIndeterminate
+            ))
+        );
+        stored.map(|_| ())
     }
 
     /// Lends the writer for row work that leaves membership, administration

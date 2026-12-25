@@ -81,6 +81,25 @@ pub enum State {
     Suspended,
 }
 
+impl State {
+    /// The state of `follow`, given what the host last observed at its
+    /// source.
+    pub fn of(follow: &Follow, stage: Option<&Stage>) -> Self {
+        match stage {
+            _ if follow.status != Status::Active => Self::Suspended,
+            None => Self::Unavailable,
+            Some(s) if !follow.holds(s.publisher) => Self::Suspended,
+            Some(s) if follow.conflicts(s.observed_digest) => Self::Conflict,
+            Some(s) => s.state,
+        }
+    }
+
+    /// The name that FOLLOW-51 gives this state.
+    pub fn name(self) -> String {
+        format!("{self:?}").to_lowercase()
+    }
+}
+
 /// The latest verified observation for this follow, supplied by the
 /// staging worker. Keeping it outside SQLite avoids stale observations
 /// surviving a restart.
@@ -142,9 +161,7 @@ impl FollowView {
                     .map(|r| Some(Value::Bytes(r.clone())))
                     .collect(),
             )),
-            Some(Value::text(
-                &format!("{:?}", self.state).to_lowercase().as_str().into(),
-            )),
+            Some(Value::text(&self.state.name().as_str().into())),
             Some(Value::Bool(self.active && self.state != State::Suspended)),
             stage.and_then(|s| s.difference.clone()).map(Value::Bytes),
             stage.and_then(|s| s.deprecation.clone()).map(Value::Bytes),
@@ -227,13 +244,7 @@ impl SpaceInstance {
                 .collect::<binding::Result<_>>()?;
             let active = f.status == Status::Active;
             let stage = if active { observe(&f) } else { None };
-            let state = match stage.as_ref() {
-                _ if !active => State::Suspended,
-                None => State::Unavailable,
-                Some(s) if !f.holds(s.publisher) => State::Suspended,
-                Some(s) if f.conflicts(s.observed_digest) => State::Conflict,
-                Some(s) => s.state,
-            };
+            let state = State::of(&f, stage.as_ref());
             rows.push(FollowView {
                 origin: f.origin,
                 issuer_role: self.role(f.origin.owner),

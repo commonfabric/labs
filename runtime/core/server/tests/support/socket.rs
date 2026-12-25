@@ -174,19 +174,19 @@ pub(super) async fn authenticate(addr: SocketAddr, _n: u8, signer: u8) -> Socket
     authenticate_url(format!("ws://{addr}/ws"), signer).await
 }
 
+/// What a browser says of itself when it opens a session.
+pub(super) fn browser() -> ClientKind {
+    ClientKind::Engine(CoreSupport {
+        formats: vec![1],
+        profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+    })
+}
+
 pub(super) async fn authenticate_url(url: String, signer: u8) -> Socket {
     open_engine(url, signer).await.0
 }
 pub(super) async fn open_engine(url: String, signer: u8) -> (Socket, [u8; 32]) {
-    open_kind(
-        url,
-        signer,
-        ClientKind::Engine(CoreSupport {
-            formats: vec![1],
-            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
-        }),
-    )
-    .await
+    open_kind(url, signer, browser()).await
 }
 
 pub(super) async fn open_kind(url: String, signer: u8, kind: ClientKind) -> (Socket, [u8; 32]) {
@@ -290,10 +290,7 @@ pub(super) async fn signed_view(
     let (socket, token, session) = open_session(
         format!("ws://{addr}/ws"),
         signer,
-        ClientKind::Engine(CoreSupport {
-            formats: vec![1],
-            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
-        }),
+        browser(),
         None,
         vec!["base".into(), "d52".into(), "d52-compact".into()],
     )
@@ -389,14 +386,26 @@ pub(super) async fn subscription(
         held_plan_hashes: vec![],
         positions: None,
         include_changes: paint,
+        session_values: vec![],
     });
-    socket
-        .send(Message::Binary(request.encode().unwrap().into()))
-        .await
-        .unwrap();
-    let reply = receive(&mut socket).await;
-    let ServerMessage::First(first) = reply else {
-        panic!("Expected first, got {reply:?}")
+    let mut attempts = 0..100;
+    let first = loop {
+        socket
+            .send(Message::Binary(request.encode().unwrap().into()))
+            .await
+            .unwrap();
+        match receive(&mut socket).await {
+            ServerMessage::First(first) => break first,
+            // A space that the view reads is in use. The server asks for the
+            // same request after this time.
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::Busy { retry_after_ms },
+                ..
+            }) if attempts.next().is_some() => {
+                tokio::time::sleep(Duration::from_millis(retry_after_ms.into())).await;
+            }
+            reply => panic!("Expected first, got {reply:?}"),
+        }
     };
     assert_eq!(first.request_id, 42);
     assert!(!first.dictionaries.plans.is_empty());
@@ -492,4 +501,53 @@ pub(super) fn open_files(root: &Path) -> Vec<String> {
     files.sort();
     files.dedup();
     files
+}
+
+/// Saves an installed pattern's source as principal 1, and returns the new
+/// revision of the source. A handler can create instances of a pattern only
+/// from saved source.
+#[allow(dead_code)]
+pub async fn save_pattern(
+    addr: std::net::SocketAddr,
+    space: [u8; 32],
+    lock: &commonfabric_core_compiler::PlanLock,
+    revision: u64,
+    source: &str,
+) -> (u64, commonfabric_core_compiler::PlanLock) {
+    use commonfabric_core_abi::{
+        administration::{Condition, Options},
+        session::ClientKind,
+        source::{LockMode, SaveResult, SourceBundle, SourceMessage},
+    };
+    use futures_util::StreamExt;
+    let (mut owner, _) = open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
+    let save = SourceMessage::SavePattern {
+        request_id: 1,
+        space: space.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
+        },
+    }
+    .encode_with(&Options {
+        condition: Some(Condition::ExpectedRevision(revision)),
+        client_event_id: Some(vec![revision as u8; 32]),
+        ..Default::default()
+    })
+    .unwrap();
+    owner.send(Message::Binary(save.into())).await.unwrap();
+    let reply = owner.next().await.unwrap().unwrap().into_data();
+    let (message, options) = SourceMessage::decode_with(&reply).unwrap();
+    let SourceMessage::SavePatternResult {
+        result: SaveResult::Accepted { lock, .. },
+        ..
+    } = &message
+    else {
+        panic!("{message:?}")
+    };
+    let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(lock).unwrap());
+    (options.revision.unwrap(), lock.unwrap())
 }

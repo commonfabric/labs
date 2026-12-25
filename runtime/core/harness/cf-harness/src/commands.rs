@@ -400,9 +400,12 @@ fn run(mut arguments: Arguments) -> Result<u8, End> {
     let home = Home::open(arguments.home)?;
     let configuration = home.configuration()?;
     match runtime()?.block_on(run::run(&home, &configuration, options)) {
-        Ok(report) => {
+        Ok(run::Ended { report, problem }) => {
             run::print(&report, json);
-            Ok(run::status(&report.outcome))
+            match problem {
+                Some(problem) => Err(End::Failed(problem)),
+                None => Ok(run::status(&report.outcome)),
+            }
         }
         // No run was started: the command stated something the harness
         // could not use (RUN-23).
@@ -458,11 +461,12 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
             crate::worker::serve(&service, &configuration)?;
         }
         // The runs of the last process are resumed while connections are
-        // served. A request that names one of their sessions waits for it.
+        // served. A request that acts on one of their sessions waits for that
+        // attempt, and is refused where the session cannot be restored.
         service.spawn({
             let service = service.clone();
             async move {
-                if let Err(problem) = service.resume(None).await {
+                if let Err(problem) = service.resume().await {
                     eprintln!("cf-harness: {problem}");
                 }
             }

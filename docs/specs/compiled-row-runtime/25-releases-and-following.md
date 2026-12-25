@@ -8,6 +8,8 @@ brings with it, and what carries from a plan to its successor or to a
 pattern that replaces it. Review it with knowledge of pattern updates, of
 capability delegation, and of the Contextual Flow Control specification's
 rules on the acting principal and on trust in code.
+[Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
+says how this differs from an update of the runtime.
 
 ## Scope
 
@@ -81,6 +83,11 @@ following space has none in the publisher's.
   plan with source to everyone. The receiving space checks these statements
   like any other. It builds and signs no evidence it then verifies
   ([LABEL-25](08-labels-and-policy.md#the-acting-principal-and-evidence)).
+  A system pattern that does not compile over its installed lock, or whose
+  save is refused, keeps its installed version, and the deployment serves. It
+  logs the reason, and `/health` names the pattern and the rule that refused
+  it. The start fails if a pattern without an installed version cannot be
+  installed, if a release cannot be published, or if the storage fails.
 - **FOLLOW-4.** The verb `publish` of the source's space instance takes a
   release statement and, the first time, the audience. It is admitted from
   an owner of the source whose session's principal is the publisher and
@@ -185,9 +192,11 @@ following space has none in the publisher's.
   owner's `follow` replaces it. A hand-over suspends every follow of the
   publication, so no space follows a principal its owner did not name.
 - **FOLLOW-13.** While a lineage has a follow that is not withdrawn, a
-  `save` to it and a recompilation of it (LIFE-61) are refused with class
-  `guard`, naming the follow. A `save` with `check` (LIFE-67) is not. The
-  plan of a followed lineage therefore changes only by a release. An owner
+  `save` to it and a recompilation that an owner asks for (LIFE-61) are
+  refused with class `guard`, naming the follow. A `save` with `check`
+  (LIFE-67) is not. The source of a followed lineage therefore changes only
+  by a release. A recompilation of that same source for a runtime update
+  (LIFE-90) is not refused and needs no release. An owner
   who wants to change the source withdraws the follow, or saves a copy
   (LIFE-57), which starts a lineage that follows nothing.
 - **FOLLOW-14.** A follow may be recorded for a lineage the space does not
@@ -233,7 +242,13 @@ following space has none in the publisher's.
   One server process holds one such consumer for each source lineage and
   issuer, shared by its following spaces. A parked space holds none, and
   no release by itself wakes a space. The operator's command of FOLLOW-54
-  does.
+  does. A space does not park between an occasion and the end of the look
+  that it asks for, nor while a migration of FOLLOW-23 runs or a further
+  release can be installed at once. A release that waits for its hold or
+  for an owner does not keep a space loaded, and neither does a source
+  that cannot be read. A migration that a crash ends starts again at the
+  next occasion, and until its event commits every instance runs the plan
+  it ran.
 - **FOLLOW-54.** Parking writes to the directory, beside the space's
   `next_due` ([SERVER-31](11-server-host.md#the-directory)), the source
   and the lineage of each follow of the space that holds. An operator's
@@ -246,7 +261,11 @@ following space has none in the publisher's.
   to install parks again. The owner ruled that an operator may do this.
   The command reaches the spaces of one server. The operator of a
   source's server learns no follower on another server (FOLLOW-43), so
-  each server's operator runs it for its own spaces.
+  each server's operator runs it for its own spaces. The reply counts the
+  followers on this server in each state of FOLLOW-51 and names no space.
+  It reports success only if every one of them is `current`, and it counts
+  apart those whose upgrades had not ended and those the server could not
+  open. A space that moved to another host is not counted.
 - **FOLLOW-18.** When a space wakes, the reads for all its follows are
   issued together
   ([XSPACE-8](12-across-spaces-and-servers.md#reads-across-spaces)), one
@@ -316,6 +335,8 @@ following space has none in the publisher's.
   ([LIFE-62](13-lifecycle-and-migration.md#saving-a-pattern)), and writes
   the upgrade record of FOLLOW-29. Where the follow keeps source and the
   statement names a bundle, the bundle is stored with its source record.
+  The server compares the two afterwards
+  ([LIFE-97](13-lifecycle-and-migration.md#saving-a-pattern)).
   Otherwise the plan is installed with no bundle (LIFE-58), and its source
   is requested from the source space.
 
@@ -323,12 +344,12 @@ following space has none in the publisher's.
 
 - **FOLLOW-27.** The acting principal of an upgrade event that a follow
   admits is the follow's issuer. The owner ruled this. The decision of
-  LIFE-59 admits an upgrade in two cases and no other: its acting
-  principal is an owner, or it is the event of FOLLOW-21 and FOLLOW-22
-  holds. Both cases are decided in the one place LIFE-60 names. The issuer
-  is the acting principal also after it has left the space or holds a
-  lesser role there (FOLLOW-12). The follow admits the event, and the
-  acting principal says whose decision the follow was.
+  LIFE-59 admits an upgrade that brings new source in two cases and no
+  other: its acting principal is an owner, or it is the event of FOLLOW-21
+  and FOLLOW-22 holds. Both cases are decided in the one place LIFE-60
+  names. The issuer is the acting principal also after it has left the
+  space or holds a lesser role there (FOLLOW-12). The follow admits the
+  event, and the acting principal says whose decision the follow was.
 - **FOLLOW-28.** A follow conveys the admission of that event and nothing
   else. The event runs no handler. It writes rows only through migration
   functions and defaults, which carry no principal's integrity (LIFE-6,
@@ -351,11 +372,13 @@ following space has none in the publisher's.
   log is, and a server's signature admits nothing by itself.
 - **FOLLOW-30.** The inspector checks each link of a succession that a
   follow admitted: the server's signature, the release statement against
-  the follow's publisher, the plan's hash against the statement, and that
-  the space's log holds the follow, holding, before the link. It reports a
-  link that fails any of these. The session whose message was the occasion
-  is not recorded with the event, is sent no outcome for it, and is sent
-  what every subscriber is sent when a plan changes (LIFE-14).
+  the follow's publisher, the plan's hash against the statement, unless
+  the link records that the server compiled the release's bundle itself
+  (LIFE-90), and that the space's log holds the follow, holding, before
+  the link. It reports a link that fails any of these. The session whose
+  message was the occasion is not recorded with the event, is sent no
+  outcome for it, and is sent what every subscriber is sent when a plan
+  changes (LIFE-14).
 
 The table compares an upgrade under a follow with a session that acts for
 a principal
@@ -425,15 +448,18 @@ rows is computed, recorded, and shown, and none of it is held back.
   installer of each rule that the follow's releases installed. The owner
   ruled this.
 - **FOLLOW-35.** A `save` with `check`, and `publish`, report the
-  difference in reach between the release before and the plan offered. A
-  loosened label, an incompatible type, and a broken consumer are refused
-  for every upgrade (LIFE-12), an owner's included, and are not reach.
+  difference in reach between the release before and the plan offered. An
+  incompatible type and a broken consumer are refused for every upgrade
+  (LIFE-12), an owner's included, and so is a loosened label where the
+  upgrade brings new source. For an owner's save, a label counts as
+  loosened only where the source did it (LIFE-96). None of them is reach.
 
 ### What carries to a successor
 
 Whatever names a pattern names it by one of three things: a permanent
 identifier of the lineage, the space's own record, or the hash of a plan.
-The first two carry through every upgrade. The third carries only by a
+The first two carry through every upgrade. The third carries through a
+recompilation of the same bundle (LABEL-126), and otherwise only by a
 statement.
 
 - **FOLLOW-36.** What is kept by identifier or in the space's record
@@ -454,8 +480,9 @@ statement.
 - **FOLLOW-37.** A statement that names a plan by its hash, such as an
   endorsement ([CLIENT-70](09-client-and-rendering.md#trusted-actions))
   and a trust statement
-  ([PLAN-59](03-compiler-and-plan.md#plan-identity)), carries to a
-  successor only as
+  ([PLAN-59](03-compiler-and-plan.md#plan-identity)), carries through a
+  recompilation as [LABEL-126](08-labels-and-policy.md#observations) says,
+  and to any other successor only as
   [LABEL-97](08-labels-and-policy.md#observations) says. A release
   statement is a succession statement from the plan of the release before
   to its own, signed by the publisher. It links for a statement whose
@@ -463,15 +490,16 @@ statement.
   statement that an owner of the following space issued in that space,
   from the time a follow of the lineage names the publisher, for the
   releases installed while that follow holds. It never links for a
-  statement of any other principal: a follow speaks for the space's
-  owners and for nobody else.
+  statement of any other principal: a follow speaks for the space's owners
+  and for nobody else.
 - **FOLLOW-38.** Three things do not carry. Evidence of a gesture made
   against the plan replaced is refused after the cutover
   ([CLIENT-66](09-client-and-rendering.md#trusted-actions)), because the
   person reviewed the earlier surface. A statement by hash whose issuer
-  named nobody for successions holds for its plan alone, until its issuer
-  signs another. And no statement carries across two lineages except by a
-  replacement map (FOLLOW-58).
+  named nobody for successions holds for its plan and those that a
+  recompilation of the same bundle put in its place (LABEL-126), until its
+  issuer signs another. And no statement carries across two lineages
+  except by a replacement map (FOLLOW-58).
 
 ### Across spaces and servers
 
@@ -710,7 +738,8 @@ claim that a follower is safe from a publisher it chose to follow.
   and changes the issuer.
   `unfollow` from a second owner commits with no evidence, and the same
   follow does not hold after a recovery to a position before it. A `save`
-  and a recompilation of a followed lineage are refused with class `guard`
+  and an owner's recompilation of a followed lineage are refused with
+  class `guard`
   and a `check` is not. A follow of a lineage the space lacks installs it
   with the first release. A source that shows another statement for the
   installed number, or none, gives `conflict` and installs nothing, also
@@ -736,7 +765,9 @@ claim that a follower is safe from a publisher it chose to follow.
   with a record that names no operator, and a space with nothing to
   install parks again. While the space is in memory, a release published
   at the source is staged with no client message (FOLLOW-15 to FOLLOW-19,
-  FOLLOW-23, FOLLOW-54).
+  FOLLOW-23, FOLLOW-54). With an idle limit shorter than one migration,
+  one wake still brings the space to the newest release, and the space
+  then parks.
 - **T-FOLLOW-6. One event, no sender.** Ten sessions of ten principals,
   among them a `reader` and a `sender`, wake a space together. One upgrade
   event commits. Its record names none of them, none is sent an outcome
@@ -818,12 +849,13 @@ claim that a follower is safe from a publisher it chose to follow.
   FOLLOW-43).
 - **T-FOLLOW-12. A source that is gone.** With the source unreachable,
   deleted, and refusing the issuer in turn, the following space opens,
-  runs its plan, and commits events, the state is `unavailable`, and a
-  request for the source of a plan with no bundle is unavailable. A follow
-  that keeps source returns the bundle. A follow recorded again with a
-  second space that holds copies of the same statements and material
-  installs the next release, and one whose statements another principal
-  signed installs nothing (FOLLOW-44, FOLLOW-26).
+  runs its plan, and commits events, the state is `unavailable`, the space
+  parks when idle, and a request for the source of a plan with no bundle
+  is unavailable. A follow that keeps source returns the bundle. A follow
+  recorded again with a second space that holds copies of the same
+  statements and material installs the next release, and one whose
+  statements another principal signed installs nothing (FOLLOW-44,
+  FOLLOW-26).
 - **T-FOLLOW-13. Crashes and restores.** A kill at each step of staging,
   at each migration batch, and at the cutover recovers to one plan or the
   other, and the next occasion completes the upgrade once. After a restore
@@ -937,11 +969,13 @@ LABEL-97 is ruled, so that no deployment decides it a second time.
   whether the reviewed actions of
   [SPACE-18](21-spaces-and-membership.md#the-space-instance) then take
   it in place of a gesture, is not designed.
-- **Releases for more than one execution profile.** A statement names one
-  set of plans. A publisher that serves followers on two formats or
-  profiles (PLAN-13) publishes two releases in turn, and a follower that
-  cannot run one is refused (LIFE-12) until the next. Whether a statement
-  should name a set of plans for each profile is not decided.
+- **A release whose plans the follower cannot run.** A statement names one
+  set of plans, compiled for one format and profile (PLAN-13), and it also
+  names the bundle and the lock they came from. A follower on another
+  profile could compile that bundle itself under LIFE-90. A publication
+  that offers no source leaves the follower waiting for another release
+  (LIFE-12), and whether it should have to offer source to servers is not
+  decided.
 - **Waking followers on another server.** FOLLOW-54 reaches the spaces of
   one server. A publisher whose fix has to reach spaces on other servers
   has no way to ask for it, since no source knows its followers

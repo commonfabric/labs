@@ -12,6 +12,12 @@ the client cannot populate from a template.
 - For inputs, check both the value the viewer sees and the event the control
   sends. [The form example](../../../patterns/examples/form-demo/main.tsx)
   demonstrates editable fields.
+- A property that a component only draws, such as the `name` of a `cf-avatar`
+  or the `label` of a `cf-chip`, takes what the viewer may read. A property
+  that loads, opens or sends its value, such as the `url` of a
+  `cf-link-preview` or the `text` of a `cf-copy-button`, takes public data
+  only, and the compiler refuses a `Confidential` value for it.
+  [`viewer_property`](../../../runtime/core/verify/src/plan/viewer.rs) decides.
 - Use [theme tokens](../patterns/style.md) to inherit host settings.
 - For a separate document, declare a [guest contract](../../../patterns/examples/guest-counter/contract.ts)
   and bind its events in the [entry](../../../patterns/examples/guest-counter/main.tsx).

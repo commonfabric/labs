@@ -13,7 +13,11 @@ import {
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome, type Page } from "../../client/integration/browser.ts";
+import {
+  chrome,
+  type Page,
+  type WebSocketRoute,
+} from "../../client/integration/browser.ts";
 import {
   createSpace,
   instantiate,
@@ -358,6 +362,99 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("keeps the tab's draft and the page when the connection drops", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        // The page has stored the identity once it shows the pattern.
+        await draft.waitFor();
+        const sockets: WebSocketRoute[] = [];
+        let online = Promise.resolve();
+        await page.routeWebSocket(/\/ws$/, async (route) => {
+          await online;
+          route.connectToServer();
+          sockets.push(route);
+        });
+        await page.reload();
+        await draft.pressSequentially("Milk");
+        const shown = page.locator('span:text-is("Milk")');
+        await shown.waitFor();
+        await shown.evaluate((span) => span.dataset.drawn = "once");
+        const kept = page.locator("span[data-drawn=once]");
+        const save = page.getByRole("button", { name: "Save draft" });
+        const interruption = page.getByText("Connection interrupted.");
+        const drop = async () => {
+          const before = sockets.length;
+          await Promise.all(sockets.splice(0, before).map((s) => s.close()));
+          return before;
+        };
+
+        // A press waits for the connection, and the server gets the draft.
+        const back = Promise.withResolvers<void>();
+        online = back.promise;
+        expect(await drop()).toBe(1);
+        await interruption.waitFor();
+        expect(await kept.textContent()).toBe("Milk");
+        expect(await draft.inputValue()).toBe("Milk");
+        await save.click();
+        back.resolve();
+        await page.locator('p:text-is("Milk")').waitFor();
+        await interruption.waitFor({ state: "detached" });
+        await kept.and(page.locator('span:text-is("")')).waitFor({
+          state: "attached",
+        });
+
+        // The same view follows the next connection too, and the panels
+        // around it read from the new connection.
+        await draft.pressSequentially("Bread");
+        await page.locator('span:text-is("Bread")').waitFor();
+        const again = Promise.withResolvers<void>();
+        online = again.promise;
+        expect(await drop()).toBe(1);
+        await interruption.waitFor();
+        again.resolve();
+        await interruption.waitFor({ state: "detached" });
+        await page.evaluate(() =>
+          (globalThis as typeof globalThis & {
+            commonfabric: { viewSettled(): Promise<void> };
+          }).commonfabric.viewSettled()
+        );
+        expect(await kept.textContent()).toBe("Bread");
+        expect(await draft.inputValue()).toBe("Bread");
+        await save.click();
+        await page.locator('p:text-is("Bread")').waitFor();
+        await page.getByRole("link", { name: "History" }).click();
+        await page.getByLabel("History position").waitFor();
+        expect(await kept.count()).toBe(1);
+        await page.reload();
+        await page.locator('p:text-is("Bread")').waitFor();
+      },
+    );
+  });
+  it("keeps every letter that a person types before the server answers", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        // Each answer arrives several letters after the one it belongs to.
+        await page.routeWebSocket(/./, (socket) => {
+          const server = socket.connectToServer();
+          server.onMessage((message) => {
+            setTimeout(() => socket.send(message), 300);
+          });
+        });
+        await page.reload();
+        const text = "Milk and honey";
+        await draft.pressSequentially(text, { delay: 60 });
+        expect(await draft.inputValue()).toBe(text);
+        await page.getByRole("button", { name: "Save draft" }).click();
+        await page.locator(`p:text-is("${text}")`).waitFor();
+        expect(await draft.inputValue()).toBe("");
+      },
+    );
+  });
   it("keeps a separate session count for repeated static tabs", async () => {
     await exerciseInstance(
       new URL("./static-tabs.fixture.tsx", import.meta.url),
@@ -390,6 +487,48 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await page.locator("cf-input input").inputValue()).toBe("");
         await page.reload();
         await item.waitFor();
+      },
+    );
+  });
+  it("keeps the row that a handler chose from a stored list", async () => {
+    await exerciseInstance(
+      new URL("./chosen-row.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByRole("button", { name: "Plant" }).click();
+        await page.getByRole("button", { name: "Choose" }).click();
+        await page.getByRole("button", { name: "Choose", pressed: true })
+          .waitFor();
+        await page.getByRole("button", { name: "Water" }).click();
+        await page.locator('p:text-is("Tulip, watered")').waitFor();
+      },
+    );
+  });
+  it("opens and reloads a link without the deployment, and shortens one that names it (ADDR-21)", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const add = page.getByRole("button", { name: "Add item" });
+        await add.waitFor();
+        const { href, origin, host, pathname } = new URL(page.url());
+        expect(pathname).toMatch(/^\/did:peer:[^/]+\/cfrow1:[0-9a-f]{64}$/);
+        const response = await page.reload();
+        expect(response?.status()).toBe(200);
+        await add.waitFor();
+        expect(page.url()).toBe(href);
+
+        const full = encodeURIComponent("cf://" + host + pathname);
+        const more = "?panel=history#topic=1";
+        const entries = await page.evaluate(() => history.length);
+        await page.goto(origin + "/" + full + more);
+        await add.waitFor();
+        expect(page.url()).toBe(href + more);
+        expect(await page.evaluate(() => history.length)).toBe(entries + 1);
+
+        await page.goto(origin + "/.embed/" + full);
+        await add.waitFor();
+        expect(page.url()).toBe(origin + "/.embed" + pathname);
+        await page.reload();
+        await add.waitFor();
       },
     );
   });

@@ -277,10 +277,7 @@ impl<'a> Lower<'a, '_> {
             };
             let input =
                 InputId(self.lock.exports.active[&format!("input:{}.{}", provider.target, name)]);
-            self.arguments
-                .entry(input)
-                .or_default()
-                .extend(value.trace.iter().chain(&f.branch).cloned());
+            self.pass(f, input, &value)?;
             trace.extend(value.trace.clone());
             bindings.insert(input, binding);
             values.insert(name, value);
@@ -320,6 +317,7 @@ impl<'a> Lower<'a, '_> {
                     query: QueryId(sub_plan.0),
                 },
                 bindings,
+                element: None,
             },
         );
         // A defaulted Text has a string projection even when its provider
@@ -347,6 +345,7 @@ impl<'a> Lower<'a, '_> {
             .map(|(i, v)| (i as u32, field_type(v.ty)))
             .collect();
         let input = self.record_type(values.keys().cloned().collect(), fields);
+        self.separate(&f.file, values.values().map(|value| &value.trace))?;
         let value = self.value_record(f, input, &values.into_values().collect::<Vec<_>>());
         let old_file = std::mem::replace(&mut f.file, file);
         let env = std::mem::take(&mut f.env);
@@ -599,6 +598,14 @@ impl<'a> Lower<'a, '_> {
                 bindings.insert(input, Capture::Verb { handler, state });
                 continue;
             }
+            if matches!(field.ty, Ty::Optional(_) | Ty::Nullable(_))
+                && let ArgumentValue::Expression(e) = arg
+                && let Some(Binding::Field(source)) = self.binding(f, e)
+                && self.state[&source].field.is_none()
+                && let Some(problem) = self.separate_rows(&app.target, &name, &field.ty, &source)
+            {
+                return Err(self.plan_error(&f.file, e.span(), format!("{problem}.")));
+            }
             if let Ty::Array(element, _) = &field.ty
                 && element.fields().is_some()
             {
@@ -606,10 +613,16 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("pass a collection reference"));
                 };
                 let Some(Binding::Field(source)) = self.binding(f, e) else {
-                    return Err(f.fail("pass a stored collection"));
+                    return Err(self.plan_error(
+                        &f.file,
+                        e.span(),
+                        "a view passes a stored collection here. To give an instance rows of its own, create it in a handler.",
+                    ));
                 };
-                let slot = &self.state[&source];
-                let relation = slot.relation;
+                if let Some(problem) = self.separate_rows(&app.target, &name, &field.ty, &source) {
+                    return Err(self.plan_error(&f.file, e.span(), format!("{problem}.")));
+                }
+                let relation = self.state[&source].relation;
                 let row_type = self.plan.relations[&relation].row_type;
                 self.ty(TypeDef::Reference {
                     kind: RefKind::Collection { row_type },
@@ -652,10 +665,7 @@ impl<'a> Lower<'a, '_> {
                             self.lock.exports.active
                                 [&format!("member:{}.{}.{}", app.target, name, label)],
                         );
-                        self.arguments
-                            .entry(id)
-                            .or_default()
-                            .extend(value.trace.iter().chain(&f.branch).cloned());
+                        self.pass(f, id, &value)?;
                         bindings.insert(
                             id,
                             Capture::Column {
@@ -685,10 +695,7 @@ impl<'a> Lower<'a, '_> {
                 }
             };
             let value = self.cast_value(f, value, ty, span)?;
-            self.arguments
-                .entry(input)
-                .or_default()
-                .extend(value.trace.iter().chain(&f.branch).cloned());
+            self.pass(f, input, &value)?;
             let capture = Capture::Column {
                 field: p.column(value),
             };
@@ -717,6 +724,7 @@ impl<'a> Lower<'a, '_> {
                 target: app.target,
                 bindings: defaults,
                 mode,
+                element: Some((f.file.clone(), span)),
             },
         );
         p.nodes += 1;

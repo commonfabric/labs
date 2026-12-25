@@ -54,13 +54,28 @@ pub fn encode_field(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<
     stored(plan, ty, datum)?.ok_or(Refusal::InvalidInput)
 }
 
+/// Encodes what a handler returned. A result that is absent has the form of the
+/// result of a handler that returns nothing. A present one can lack the wrapper
+/// that `encode_field` expects.
+pub fn encode_result(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Stored, Refusal> {
+    let optional = matches!(
+        plan.types.get(ty.0 as usize),
+        Some(TypeDef::Optional { .. })
+    );
+    if optional && matches!(*datum.value, Value::Undefined) {
+        return Ok(Stored::Unit);
+    }
+    let wrapped = crate::eval::types::wrapped(plan, ty, datum, 0);
+    encode_field(plan, ty, wrapped.as_ref().unwrap_or(datum))
+}
+
 // An absent optional has no storage tag. Its parent carries the absence as
 // a missing record member, array slot or union payload.
 fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Stored>, Refusal> {
     let child = |ty, value| stored(plan, ty, value);
     let ty = &plan.types[ty.0 as usize];
     Ok(Some(match (ty, &*datum.value) {
-        (TypeDef::Unit, Value::Undefined) => Stored::Unit,
+        (TypeDef::Unit, Value::Undefined) | (TypeDef::Null, Value::Null) => Stored::Unit,
         (TypeDef::Optional { .. }, Value::Undefined) => return Ok(None),
         (TypeDef::Optional { value }, Value::Some(inner)) => return child(*value, inner),
         (TypeDef::Bool, Value::Bool(v)) => Stored::Bool(*v),
@@ -294,7 +309,7 @@ fn pack_principals(
 fn column(plan: &ExecutablePlan, ty: TypeId) -> image::FieldKind {
     use schema::key::Kind as K;
     image::FieldKind::Value(match &plan.types[ty.0 as usize] {
-        TypeDef::Unit => K::Unit,
+        TypeDef::Unit | TypeDef::Null => K::Unit,
         TypeDef::Bool => K::Bool,
         TypeDef::Number => K::Number,
         TypeDef::Int | TypeDef::Time | TypeDef::Date => K::Int,
@@ -927,6 +942,7 @@ pub(super) fn decode(
     let child = |ty, value| decode(plan, ty, value, label, references, depth + 1);
     let value = match (ty, value) {
         (TypeDef::Unit, S::Unit) => Value::Undefined,
+        (TypeDef::Null, S::Unit) => Value::Null,
         (TypeDef::Bool, S::Bool(value)) => Value::Bool(value),
         (TypeDef::Int, S::Int(value)) => Value::Int(value),
         (TypeDef::Number, S::Number(value)) => Value::Number(Number::new(f64::from_bits(value))),

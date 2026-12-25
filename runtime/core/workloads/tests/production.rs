@@ -4,13 +4,13 @@
 #[path = "production/harness.rs"]
 mod harness;
 mod support;
-use commonfabric_core_exec::client::AllocationCause;
+use commonfabric_core_exec::client::{AllocationCause, Creation};
 use commonfabric_core_ir::{
     identity::Id,
     plan::{FieldId, SiteId},
 };
 use commonfabric_core_server::protocol::*;
-use commonfabric_core_store::schema::Value as Stored;
+use commonfabric_core_store::schema::{Value as Stored, outcome::Minted};
 use harness::*;
 
 #[tokio::test]
@@ -302,6 +302,30 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
     assert_eq!(module.rows("votes").len(), 2);
 }
 
+/// The rows that the stored outcome of an event lists.
+fn minted(m: &Module, event: u64) -> Vec<Minted> {
+    use commonfabric_core_store::{log::EventOutcome, schema::outcome::Disposition};
+    let db = rusqlite::Connection::open(m.database()).unwrap();
+    let bytes: Vec<u8> = db
+        .query_row(
+            "SELECT outcome FROM events WHERE retry_key=?",
+            [event.to_le_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let EventOutcome::Invocation {
+        receipt,
+        applied: true,
+    } = EventOutcome::decode(&bytes).unwrap()
+    else {
+        panic!("Missing creation receipt");
+    };
+    let Disposition::Committed { minted, .. } = receipt.disposition else {
+        panic!("Missing committed creation");
+    };
+    minted
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations() {
     let m = Module::compile("lunch-poll/main.tsx");
@@ -309,15 +333,19 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     let mut actor = service.socket(1).await;
     actor.subscribe_view(1, 1, m.output("joined")).await;
     actor.commit(m.event(1, "join", [])).await;
-    let Outcome::Committed { allocations } = actor.commit(m.add(2, "First")).await else {
-        unreachable!()
+    actor.commit(m.add(2, "First")).await;
+    // A page predicts that the next option is created in the same place.
+    let [first] = minted(&m, 2).try_into().unwrap();
+    let creation = Creation {
+        site: SiteId(first.site),
+        ordinal: first.ordinal,
+        place: first.place,
     };
     let provisional = [44; 32];
     let follow = |mut event: commonfabric_core_exec::client::Event| {
         let cause = AllocationCause {
             event: 4u64.to_le_bytes().to_vec(),
-            site: SiteId(allocations[4..36].try_into().unwrap()),
-            ordinal: u64::from_le_bytes(allocations[36..44].try_into().unwrap()),
+            creation,
         };
         event.dependencies.push(cause.event.clone());
         event.causes.insert(Id::from_bytes(provisional), cause);
@@ -335,9 +363,18 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
         ))
     };
     let remove = || follow(m.event(6, "removeOption", [m.reference("options", provisional)]));
+    // A page of an older build names the row by its ordinal alone.
+    let mut unplaced = edit();
+    unplaced.id = 12u64.to_le_bytes().to_vec();
+    let mut cause = unplaced.causes[&Id::from_bytes(provisional)].clone();
+    cause.creation.place = None;
+    unplaced.causes.insert(Id::from_bytes(provisional), cause);
     let create = || m.add(4, "Transient");
     actor.commit(m.event(3, "join", [])).await;
-    let outcomes = actor.pipeline(vec![create(), edit(), remove()]).await;
+    let presses = vec![create(), edit(), unplaced, remove()];
+    let mut outcomes = actor.pipeline(presses).await;
+    let reason = Reason::new(ReasonClass::Evidence);
+    assert_eq!(outcomes.remove(2).kind, Outcome::Refused { reason });
     let transient = created(&outcomes[0].kind);
     // The retry record keeps the allocation for dependency resolution.
     // Delivery checks live visibility again after deletion.
@@ -376,29 +413,8 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     drop(actor);
     service.stop().await;
     assert_eq!(m.rows("options").len(), 1);
-    {
-        use commonfabric_core_store::{log::EventOutcome, schema::outcome::Disposition};
-        let db = rusqlite::Connection::open(m.database()).unwrap();
-        let bytes: Vec<u8> = db
-            .query_row(
-                "SELECT outcome FROM events WHERE retry_key=?",
-                [4u64.to_le_bytes()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let EventOutcome::Invocation {
-            receipt,
-            applied: true,
-        } = EventOutcome::decode(&bytes).unwrap()
-        else {
-            panic!("Missing creation receipt");
-        };
-        let Disposition::Committed { minted, .. } = receipt.disposition else {
-            panic!("Missing committed creation");
-        };
-        assert_eq!(minted.len(), 1);
-        assert_eq!(minted[0].id, transient);
-    }
+    let [stored] = minted(&m, 4).try_into().unwrap();
+    assert_eq!(stored.id, transient);
     let service = m.start().await;
     let mut actor = service.socket(1).await;
     actor.subscribe_view(1, 1, m.output("joined")).await;
@@ -551,6 +567,69 @@ async fn mixed_scope_uses_only_the_authenticated_sessions_supplied_field() {
         Stored::text(&"from draft".into())
     );
     assert!(m.rows("/PerSession").is_empty());
+}
+
+#[tokio::test]
+async fn groups_keep_absent_null_and_a_value_apart_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.tsx");
+    let source = r#"import { type Default, handler, pattern, type PatternState } from "@commonfabric/pattern-language";
+interface Issue { closed_at?: string | null }
+type State = { issues: Issue[]; seen: Default<string, ""> };
+const receive = handler<{ text: string }, State>(({ text }, s) => {
+  const issues: { closed_at?: string | null }[] = JSON.parse(text);
+  for (const issue of issues) s.issues.push(issue);
+});
+const count = handler<void, State>((_, s) => {
+  const dates = [...new Set(s.issues.map((i) => i.closed_at))];
+  const groups = new Map<string, number>();
+  for (const date of dates) {
+    const name = date === undefined ? "(absent)" : date === null ? "(null)" : date;
+    groups.set(name, s.issues.filter((i) => i.closed_at === date).length);
+  }
+  const absent = s.issues.filter((i) => i.closed_at === undefined).length;
+  const empty = s.issues.filter((i) => i.closed_at === null).length;
+  const word = s.issues.filter((i) => i.closed_at === "null").length;
+  const named = [...groups].map(([name, n]) => `${name}=${n}`).toSorted().join(" ");
+  s.seen = `${named}; ${dates.length} ${absent} ${empty} ${word}`;
+});
+export default pattern((s: PatternState<State>) => ({
+  receive: receive(s),
+  count: count(s),
+  filedCount: s.issues.length,
+}));
+"#;
+    std::fs::write(&path, source).unwrap();
+    let module = Module::compile(path.to_str().unwrap());
+    let service = module.start().await;
+    let mut socket = service.socket(1).await;
+    let day = r#"{"closed_at":"2026-01-02"}"#;
+    let issues = format!(r#"[{{}},{{"closed_at":null}},{day},{{"closed_at":null}},{day},{day}]"#);
+    socket
+        .commit(module.event(1, "receive", [text(&issues)]))
+        .await;
+    socket.commit(module.event(2, "count", [])).await;
+    drop(socket);
+    service.stop().await;
+    let seen = || {
+        let field = module.field("/PerSpace", "seen");
+        let rows = module.rows("/PerSpace");
+        rows[0].fields[&field].clone()
+    };
+    let expected = "(absent)=1 (null)=2 2026-01-02=3; 3 1 2 0";
+    assert_eq!(seen(), Stored::text(&expected.into()));
+
+    let service = module.start().await;
+    let mut socket = service.socket(1).await;
+    let more = r#"[{"closed_at":null},{"closed_at":"null"},{}]"#;
+    socket
+        .commit(module.event(3, "receive", [text(more)]))
+        .await;
+    socket.commit(module.event(4, "count", [])).await;
+    drop(socket);
+    service.stop().await;
+    let expected = "(absent)=2 (null)=3 2026-01-02=3 null=1; 4 2 3 1";
+    assert_eq!(seen(), Stored::text(&expected.into()));
 }
 
 #[tokio::test]

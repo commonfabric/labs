@@ -19,12 +19,14 @@ fn only_bob() -> Label {
     }
 }
 
-/// Runs the pattern's only rule for the writer `alice`.
-fn send(tasks: &mut Tasks) -> Result<Sent, Failure> {
+/// Evaluates the pattern's rule that sends events, as `alice`.
+pub(super) fn send(tasks: &mut Tasks) -> Result<Sent, Failure> {
     let verified = verify_plan(&tasks.plan).unwrap();
     let alice = session(&tasks.labels, "alice", 1);
     let identity = SpaceIdentity::new(&[8; 32]);
-    let rule = *tasks.plan.rules.keys().next().unwrap();
+    let mut rules = tasks.plan.rules.iter();
+    let sends = |rule: &RuleDef| !matches!(rule.trigger, RuleTrigger::Demand { .. });
+    let rule = *rules.find(|(_, rule)| sends(rule)).unwrap().0;
     let world = &mut tasks.world;
     trigger(&verified, world, &alice, &identity, rule, &mut tasks.labels)
 }
@@ -132,7 +134,7 @@ fn each_row_has_the_fuel_of_the_whole_rule() {
         for id in 1..last {
             tasks.insert(id, PUBLIC, "a", None);
         }
-        tasks.insert(last, private(), &"long ".repeat(200), None);
+        tasks.insert(last, private(), &"long ".repeat(12_000), None);
         let rule = tasks.plan.rules.values_mut().next().unwrap();
         rule.budget.fuel = 400;
         let sent = send(&mut tasks).unwrap();
@@ -159,7 +161,7 @@ fn other_labels_do_not_change_what_a_row_may_use() {
     for id in 1..=100 {
         tasks.insert(id, PUBLIC, "a", None);
     }
-    let long = "a".repeat(40);
+    let long = "a".repeat(8_960);
     tasks.insert(101, PUBLIC, &long, None);
     let budget = &mut tasks.plan.rules.values_mut().next().unwrap().budget;
     budget.fuel = 2400;
@@ -212,7 +214,7 @@ fn restricted_rows_come_last(list: Label) {
     }
     // Each restricted row has readers of its own and could use the whole fuel.
     for id in 1..=20 {
-        tasks.insert(id, PUBLIC, &"long ".repeat(200), None);
+        tasks.insert(id, PUBLIC, &"long ".repeat(12_000), None);
         let readers = vec![Atom::User("alice".into()), Atom::User(id.to_string())];
         let label = Label {
             confidentiality: vec![readers],
@@ -238,7 +240,7 @@ fn restricted_rows_come_last(list: Label) {
         });
     let spent = Vec::from_iter(spent);
     assert_eq!((spent.len(), spent[0]), (20, 400));
-    let common: u64 = 5 * 29;
+    let common: u64 = 5 * 24;
     assert_eq!(spent.iter().sum::<u64>(), 8 * 400 - common);
 }
 

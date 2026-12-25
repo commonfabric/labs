@@ -5,6 +5,7 @@
 
 use std::{collections::BTreeMap, num::NonZeroU64, path::Path};
 
+use commonfabric_core_ir::identity::Id;
 use commonfabric_core_ir::plan::{
     self, AtomParameter, ElementIdentity, Evaluation, ExecutablePlan, FieldDef, FieldId, FieldType,
     Header, IntegrityExpr, LineageId, NodeId, Operator, PlanHash, PolicyAtom, PolicyDef, PolicyId,
@@ -13,21 +14,23 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 use commonfabric_core_store::{
-    binding::{Row, RowLabels, SenderLimits, Store},
+    binding::{self, Row, RowLabels, SenderLimits, Store, Writer},
     events::{AdmissionConfig, EventAdmission, IngressReservations, PrincipalId},
     history::{
         Branch, Error, HOST, Input, Location, RewindReport, SkipReason, UndoReport, merge_branch,
         recover, rewind_to_timestamp_ms, undo,
     },
+    instances::Instance,
     labels::{ConsumedClaim, Grant, LabelStore, PolicyKey},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     members::{Role, Subject},
     outbox::{self, Egress, Outbox, OutboxResponse},
-    schema::{Index, RelationKey, Value, outcome::ReasonClass},
+    schema::{BlobRef, Index, RelationKey, Value, outcome::ReasonClass},
     search,
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
     },
+    space::Genesis,
 };
 
 const OWNER: PrincipalId = PrincipalId([1; 32]);
@@ -43,6 +46,10 @@ const CLAIM: ConsumedClaim = ConsumedClaim {
 };
 
 fn declaration(readers: &[&str], author: Option<&str>) -> PolicyDef {
+    claim(readers, atom_kind::AUTHORED_BY, author)
+}
+
+fn claim(readers: &[&str], kind: u32, author: Option<&str>) -> PolicyDef {
     let atom = |kind, name: &str| PolicyAtom {
         kind,
         parameters: vec![AtomParameter::Principal {
@@ -61,7 +68,7 @@ fn declaration(readers: &[&str], author: Option<&str>) -> PolicyDef {
                 .collect(),
         },
         integrity: author.map_or(IntegrityExpr::None, |name| IntegrityExpr::Atom {
-            atom: atom(atom_kind::AUTHORED_BY, name),
+            atom: atom(kind, name),
         }),
         authorship: None,
         represented_principal: None,
@@ -240,6 +247,471 @@ fn location(id: u8, field: Option<u32>) -> Location {
         relation: R,
         id: [id; 32],
         field,
+    }
+}
+
+/// LIFE-98. The rows are those of a pattern that is not installed on its own, so
+/// it has no running plan. Another version of it can declare them differently.
+#[test]
+fn an_undo_needs_only_the_plans_of_the_lineage_that_it_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = setup(&path);
+    submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+    submit(&mut store, 2, writes(vec![row(2, 2)], &[]));
+    drop(store);
+    let database = || rusqlite::Connection::open(&path).unwrap();
+    let running = "DELETE FROM meta WHERE k GLOB 'active/*'";
+    assert_eq!(database().execute(running, []).unwrap(), 1);
+    let undecodable = |lineage| {
+        let mut other = plan();
+        other.header.lineage = lineage;
+        let mut bytes = plan::encode_executable(&other).unwrap();
+        bytes.push(0);
+        let hash = commonfabric_core_ir::bundle::content_hash(&bytes);
+        let insert = "INSERT INTO plans (hash, executable) VALUES (?, ?)";
+        database().execute(insert, (hash, bytes)).unwrap();
+        Store::open(&path).unwrap()
+    };
+
+    let mut store = undecodable(LineageId([9; 32]));
+    undo(&mut store, 2, input(3)).unwrap();
+    assert_eq!(get(&store, 2), None);
+    drop(store);
+
+    let mut store = undecodable(R.lineage);
+    let refused = undo(&mut store, 1, input(4));
+    assert!(
+        matches!(refused, Err(Error::Undecoded(lineage)) if lineage == R.lineage),
+        "{refused:?}"
+    );
+    assert!(get(&store, 1).is_some());
+}
+
+/// Two versions of a pattern without an installation of its own. The second
+/// one lets only the owner write the fields.
+fn versions() -> [ExecutablePlan; 2] {
+    let mut later = plan();
+    let relation = later.relations.get_mut(&R.relation).unwrap();
+    relation.fields.get_mut(&FieldId(2)).unwrap().floor = Some(P.1);
+    later.policies.insert(P.1, declaration(&[], Some("owner")));
+    [plan(), later]
+}
+
+const PERSON: [u8; 32] = [6; 32];
+
+/// Creates an instance of each version. Its ID is its place in the list.
+fn created(path: &Path, versions: &[ExecutablePlan]) -> Store {
+    let mut store = Store::open(path).unwrap();
+    store.prepare_instances().unwrap();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    store
+        .write(|writer| {
+            writer.install_child(&versions[0])?;
+            for (id, version) in versions.iter().enumerate() {
+                let instance = Instance {
+                    id: Id::from_bytes([id as u8; 32]),
+                    plan: writer.retain_executable(version)?,
+                    owner: Some(Id::from_bytes([90; 32])),
+                    lineage: version.header.lineage,
+                };
+                writer.create_linked(instance, &BTreeMap::new())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    store
+}
+
+/// A shared row, a row of one person and a private request of that person, all
+/// of the instance with this ID.
+fn owned(instance: u8) -> [Row; 3] {
+    let mut shared = row(instance + 10, 1);
+    shared.owner = [instance; 32];
+    let mut personal = row(instance + 20, 1);
+    personal.owner = commonfabric_core_ir::bundle::content_hash(&[[instance; 32], PERSON].concat());
+    personal.partition = 7;
+    let mut request = row(instance + 30, 1);
+    request.owner = [instance; 32];
+    request.partition = 7;
+    [shared, personal, request]
+}
+
+fn submit_owned(store: &mut Store, ingress: u64, rows: Vec<Row>) {
+    let mut overlay = Some(writes(rows, &[]));
+    Sequencer::open(store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(ingress)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+            BatchOptions {
+                partition_principals: BTreeMap::from([(7, PERSON)]),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .require_accepted()
+        .unwrap();
+}
+
+/// LIFE-100. The versions declare the relation differently, and neither of
+/// them is installed.
+#[test]
+fn an_undo_uses_the_version_that_owns_each_row() {
+    for place in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = created(&dir.path().join("space"), &versions());
+        let edit = |mut row: Row| {
+            row.fields.insert(1, Value::Int(2));
+            row
+        };
+        submit_owned(&mut store, 1, [owned(0), owned(1)].concat());
+        for (ingress, version) in [(2, 0), (4, 1)] {
+            let row = owned(version)[place].clone();
+            submit_owned(&mut store, ingress, vec![edit(row.clone())]);
+            let undone = undo(&mut store, ingress, input(ingress + 1));
+            if version == 0 {
+                undone.unwrap();
+                assert_eq!(get(&store, row.id[0]).unwrap().fields, row.fields);
+            } else {
+                // Without an author, the undo does not meet the later version.
+                let Err(Error::Floors(floors)) = undone else {
+                    panic!("{undone:?}")
+                };
+                assert_eq!(floors[0].location.id, row.id);
+            }
+        }
+        // One event wrote rows of both versions.
+        let both = [owned(0), owned(1)].map(|rows| edit(rows[place].clone()));
+        submit_owned(&mut store, 6, both.to_vec());
+        let author = Input {
+            author: Some(|_| "owner".into()),
+            ..input(7)
+        };
+        let report = undo(&mut store, 5, author).unwrap();
+        assert_eq!(report.skipped, []);
+    }
+}
+
+/// A version that this build cannot decode counts only for its own rows. A
+/// removed instance keeps the version that it ran.
+#[test]
+fn an_undo_needs_the_version_of_its_row_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let [first, later] = versions();
+    let mut store = created(&path, &[first.clone(), later, first]);
+    for version in 0..3 {
+        submit_owned(&mut store, u64::from(version) + 1, owned(version).to_vec());
+    }
+    store
+        .write(|writer| writer.remove_owned(Id::from_bytes([90; 32])))
+        .unwrap();
+    drop(store);
+    let mut bytes = plan::encode_executable(&plan()).unwrap();
+    bytes.push(0);
+    let hash = commonfabric_core_ir::bundle::content_hash(&bytes);
+    let database = rusqlite::Connection::open(&path).unwrap();
+    database
+        .execute(
+            "INSERT INTO plans (hash, executable) VALUES (?, ?)",
+            (hash, bytes),
+        )
+        .unwrap();
+    let moved = "UPDATE retired_instances SET plan=? WHERE id=?";
+    assert_eq!(database.execute(moved, (hash, [2_u8; 32])).unwrap(), 1);
+    drop(database);
+
+    let mut store = Store::open(&path).unwrap();
+    undo(&mut store, 1, input(4)).unwrap();
+    assert_eq!(get(&store, 10), None);
+    let refused = undo(&mut store, 3, input(5));
+    assert!(
+        matches!(refused, Err(Error::Undecoded(lineage)) if lineage == R.lineage),
+        "{refused:?}"
+    );
+    assert!(get(&store, 12).is_some());
+}
+
+/// The installed version has a column and an index that the version of a created
+/// instance lacks. A row of that instance has both.
+#[test]
+fn an_undo_accepts_the_column_of_another_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut later = plan();
+    let relation = later.relations.get_mut(&R.relation).unwrap();
+    let column = relation.fields[&FieldId(2)].clone();
+    relation.fields.insert(FieldId(4), column.clone());
+    let keys = vec![plan::OrderKey {
+        column: plan::OrderColumn::Field { field: FieldId(4) },
+        direction: plan::Direction::Ascending,
+    }];
+    let index = plan::IndexDef::Ordered { keys };
+    relation.indexes.insert(plan::SearchIndexId(1), index);
+    let TypeDef::Row { fields } = &mut later.types[2] else {
+        panic!()
+    };
+    fields.insert(FieldId(4), column.ty);
+    let mut store = created(&dir.path().join("space"), &[later.clone(), plan()]);
+    store.install_plan(&later).unwrap();
+    for (ingress, version) in [(1, 0), (4, 1)] {
+        let mut row = owned(version)[0].clone();
+        row.fields.insert(4, Value::Int(5));
+        row.visibility.insert(Index::Declared(1), 0);
+        submit_owned(&mut store, ingress, vec![row.clone()]);
+        let mut edited = row.clone();
+        edited.fields.insert(1, Value::Int(2));
+        submit_owned(&mut store, ingress + 1, vec![edited]);
+        undo(&mut store, ingress + 1, input(ingress + 2)).unwrap();
+        assert_eq!(get(&store, row.id[0]).unwrap().fields, row.fields);
+    }
+    recover(&mut store, 1, input(7)).unwrap();
+}
+
+/// The plan with an ordered index over one of its fields.
+fn indexed(field: u32) -> ExecutablePlan {
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&R.relation).unwrap();
+    let keys = vec![plan::OrderKey {
+        column: plan::OrderColumn::Field {
+            field: FieldId(field),
+        },
+        direction: plan::Direction::Ascending,
+    }];
+    let index = plan::IndexDef::Ordered { keys };
+    relation.indexes.insert(plan::SearchIndexId(1), index);
+    plan
+}
+
+/// Stores a label that only one person may read.
+fn private(store: &mut Store) -> u32 {
+    let label = Label {
+        confidentiality: vec![vec![Atom::User("writer".into())]],
+        integrity: vec![],
+    };
+    LabelStore::open(store)
+        .unwrap()
+        .write(store, |tx| tx.intern_class(label))
+        .unwrap()
+}
+
+/// Whether only one person may read the entry of a row in the ordered index.
+fn entry_is_private(store: &Store, row: &Row) -> bool {
+    let labels = LabelStore::open(store).unwrap();
+    let label = labels.class_shape(row.visibility[&Index::Declared(1)]);
+    label.unwrap().confidentiality() == [vec![Atom::User("writer".into())]]
+}
+
+/// A later version can remove an index or add one. The entry of a restored row
+/// for an added index has the label of the column that the index orders by,
+/// also if the row has no value there.
+#[test]
+fn a_restored_row_has_the_indexes_of_the_installed_version() {
+    for (added, recovery) in [(true, true), (true, false), (false, true), (false, false)] {
+        for field in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = setup(&dir.path().join("space"));
+            let class = private(&mut store);
+            let mut written = row(1, 1);
+            written.field_labels.insert(field, class);
+            if !added {
+                store.install_plan(&indexed(field)).unwrap();
+                written.visibility.insert(Index::Declared(1), class);
+            }
+            submit(&mut store, 1, writes(vec![written.clone()], &[]));
+            submit(&mut store, 2, writes(vec![], &[1]));
+            let later = if added { indexed(field) } else { plan() };
+            store.install_plan(&later).unwrap();
+
+            if recovery {
+                recover(&mut store, 1, input(3)).unwrap();
+            } else {
+                undo(&mut store, 2, input(3)).unwrap();
+            }
+            let restored = get(&store, 1).unwrap();
+            assert_eq!(restored.fields, written.fields);
+            assert_eq!(restored.field_labels, written.field_labels);
+            assert_eq!(restored.visibility.len(), if added { 2 } else { 1 });
+            assert!(!added || entry_is_private(&store, &restored));
+        }
+    }
+}
+
+/// The version of a created instance orders the index by another column than
+/// the installed version, whose layout the table has.
+#[test]
+fn a_restored_index_entry_has_the_label_of_the_column_that_the_table_orders_by() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = created(&dir.path().join("space"), &[indexed(2)]);
+    let class = private(&mut store);
+    let mut written = owned(0)[0].clone();
+    written.field_labels.insert(1, class);
+    written.visibility.insert(Index::Declared(1), 0);
+    submit_owned(&mut store, 1, vec![written.clone()]);
+    submit(&mut store, 2, writes(vec![], &[written.id[0]]));
+    store.install_plan(&indexed(1)).unwrap();
+    undo(&mut store, 2, input(3)).unwrap();
+    let restored = get(&store, written.id[0]).unwrap();
+    assert_eq!(restored.fields, written.fields);
+    assert!(entry_is_private(&store, &restored));
+}
+
+/// The first own row of a person can be on a branch. The main line then has no
+/// partition for this person.
+#[test]
+fn a_branch_takes_the_first_row_of_a_person() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = created(&dir.path().join("space"), &versions());
+    store
+        .set_member(Subject::Principal(WRITER), Some(Role::Writer))
+        .unwrap();
+    let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
+    let mut first = row(40, 1);
+    first.owner = commonfabric_core_ir::bundle::content_hash(&[[0; 32], WRITER.0].concat());
+    first.partition = 8;
+    let written = writes(vec![first.clone()], &[]);
+    branch.record(&mut store, event(1), written).unwrap();
+    assert!(branch.events()[0].outcome.applied());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let read = branch.get(&store, WRITER, &public, R, &first.id).unwrap();
+    assert_eq!(read, Some(&first));
+}
+
+/// Without the version that a created instance runs, its rows have the
+/// declarations of the installed version.
+#[test]
+fn an_undo_falls_back_to_the_installed_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = created(&path, &[plan()]);
+    store.install_plan(&plan()).unwrap();
+    submit_owned(&mut store, 1, owned(0).to_vec());
+    drop(store);
+    let mut bytes = plan::encode_executable(&plan()).unwrap();
+    bytes.push(0);
+    let hash = commonfabric_core_ir::bundle::content_hash(&bytes);
+    let database = rusqlite::Connection::open(&path).unwrap();
+    let insert = "INSERT INTO plans (hash, executable) VALUES (?, ?)";
+    database.execute(insert, (hash, bytes)).unwrap();
+    let moved = "UPDATE instances SET plan=? WHERE id=?";
+    assert_eq!(database.execute(moved, (hash, [0_u8; 32])).unwrap(), 1);
+    drop(database);
+
+    let mut store = Store::open(&path).unwrap();
+    undo(&mut store, 1, input(2)).unwrap();
+    assert_eq!(get(&store, 10), None);
+}
+
+/// The stored label names the person who wrote a value that is private to its
+/// writer. An undo and a branch keep it.
+#[test]
+fn a_value_for_the_current_person_keeps_the_label_that_it_has() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let mut version = plan();
+    let mut private = declaration(&[], None);
+    let writer = PolicyAtom {
+        kind: atom_kind::USER,
+        parameters: vec![AtomParameter::Context {
+            value: plan::ContextValue::Principal,
+        }],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    private.confidentiality.clauses.insert(plan::PolicyClause {
+        alternatives: [writer].into(),
+    });
+    version.policies.insert(P.1, private);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&version).unwrap();
+    for actor in [OWNER, WRITER] {
+        store
+            .set_member(Subject::Principal(actor), Some(Role::Owner))
+            .unwrap();
+    }
+    let class = LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User("writer".into())]],
+                integrity: vec![],
+            })
+        })
+        .unwrap();
+    let mut written = row(1, 1);
+    written.field_labels.insert(1, class);
+    submit(&mut store, 1, writes(vec![written.clone()], &[]));
+    written.fields.insert(1, Value::Int(2));
+    submit(&mut store, 2, writes(vec![written], &[]));
+
+    undo(&mut store, 2, input(3)).unwrap();
+    let restored = get(&store, 1).unwrap();
+    assert_eq!(restored.fields[&1], Value::Int(1));
+    assert_eq!(restored.field_labels[&1], class);
+
+    submit(&mut store, 4, writes(vec![row(2, 1)], &[]));
+    let branch = Branch::fork(&mut store, OWNER, 9, 4).unwrap();
+    // The label of the value withholds it from everybody else.
+    let read = |person: &str, id: u8| {
+        let user = Atom::User(person.into());
+        let clearance = Clearance::new(&make_principal(10, &[user]), &[], Default::default());
+        branch.get(&store, OWNER, &clearance, R, &[id; 32])
+    };
+    for person in ["writer", "other"] {
+        assert_eq!(read(person, 1).unwrap(), Some(&restored));
+    }
+    // Nobody is added to a value whose label names no person.
+    let public = get(&store, 2).unwrap();
+    assert_eq!(read("other", 2).unwrap(), Some(&public));
+    submit(&mut store, 5, writes(vec![], &[2]));
+    undo(&mut store, 5, input(6)).unwrap();
+    assert_eq!(get(&store, 2).unwrap().field_labels, public.field_labels);
+
+    // A proposal cannot be compared with a declaration that names no one yet.
+    let open = declaration(&[], None);
+    let mut branch = branch;
+    assert!(matches!(
+        branch.tighten(&mut store, OWNER, P, open),
+        Err(Error::PolicyUnavailable(P))
+    ));
+}
+
+/// A projection of the branch withholds the value, as one of the main line.
+#[test]
+fn a_branch_reads_a_row_with_a_value_declared_for_somebody_else() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    let mut version = plan();
+    version.policies.insert(P.1, declaration(&["member"], None));
+    store.install_plan(&version).unwrap();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    submit(&mut store, 1, writes(vec![row(1, 1)], &[]));
+    let mut branch = Branch::fork(&mut store, OWNER, 9, 1).unwrap();
+    let clearance = |names: &[&str]| {
+        let users = names.iter().map(|&name| Atom::User(name.into()));
+        let users = users.collect::<Vec<_>>();
+        Clearance::new(&make_principal(10, &users), &[], Default::default())
+    };
+    let other = clearance(&["other"]);
+    let read = branch.get(&store, OWNER, &other, R, &[1; 32]).unwrap();
+    assert_eq!(read, get(&store, 1).as_ref());
+
+    // No projection knows a policy that the branch only proposes.
+    let proposed = declaration(&["member", "second"], None);
+    branch.tighten(&mut store, OWNER, P, proposed).unwrap();
+    for (names, refused) in [
+        (&["member"][..], true),
+        (&["other"], true),
+        (&["member", "second"], false),
+    ] {
+        let read = branch.get(&store, OWNER, &clearance(names), R, &[1; 32]);
+        assert_eq!(read.is_err(), refused, "{names:?} {read:?}");
     }
 }
 
@@ -594,6 +1066,24 @@ fn effect() -> OutboxEntry {
 }
 
 #[test]
+fn a_branch_names_a_failed_floor_only_to_a_reader() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 10)], &[]));
+    let mut b = Branch::fork(&mut s, WRITER, 7, 1).unwrap();
+    let proposed = declaration(&["member"], Some("author"));
+    b.tighten(&mut s, OWNER, P, proposed).unwrap();
+    let read = |people: &[Atom]| {
+        let clearance = Clearance::new(&make_principal(10, people), &[], Default::default());
+        b.get(&s, WRITER, &clearance, R, &[1; 32]).map(|_| ())
+    };
+    assert!(matches!(read(&[]), Err(Error::Unauthorized(WRITER))));
+    let member = [Atom::User("member".into())];
+    assert!(matches!(read(&member), Err(Error::Floors(_))));
+}
+
+#[test]
 fn branch_snapshot_and_live_authority() {
     use commonfabric_core_kernel::{Clearance, make_principal};
     let dir = tempfile::tempdir().unwrap();
@@ -769,6 +1259,41 @@ fn merge_replays_past_refusal() {
     assert_eq!(get(&s, 1).unwrap().fields, row(1, 7).fields);
 }
 
+/// Makes a changed row write more than a commit may (STORE-83).
+fn limit_commits(path: &Path) {
+    let size = i64::from(binding::COMMIT_PAGES) * 4096;
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE padding(data BLOB);
+             CREATE TRIGGER large AFTER INSERT ON change_index BEGIN
+                 INSERT INTO padding VALUES(zeroblob({size}));
+             END;"
+        ))
+        .unwrap();
+}
+
+#[test]
+fn a_merge_whose_policy_changes_too_many_rows_replays_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test");
+    let mut s = setup(&path);
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let before = LabelStore::open(&s).unwrap().policies()[&P].clone();
+    let mut b = Branch::fork(&mut s, OWNER, 3, 1).unwrap();
+    b.record(&mut s, event(2), writes(vec![row(1, 999)], &[]))
+        .unwrap();
+    b.tighten(&mut s, OWNER, P, declaration(&["member"], None))
+        .unwrap();
+    limit_commits(&path);
+    assert!(matches!(
+        merge_branch(&mut s, &b, input(3), |_, _| panic!()),
+        Err(Error::Store(binding::Error::WalBudgetExceeded))
+    ));
+    assert_eq!(LabelStore::open(&s).unwrap().policies()[&P], before);
+    assert_eq!(get(&s, 1).unwrap().fields, row(1, 1).fields);
+}
+
 #[test]
 fn merge_rechecks_both_floors() {
     let dir = tempfile::tempdir().unwrap();
@@ -795,6 +1320,26 @@ fn merge_rechecks_both_floors() {
     ));
     assert_eq!(LabelStore::open(&s).unwrap().policies()[&P], stronger);
     assert!(batch(&s, 2).is_none());
+}
+
+#[test]
+fn a_branch_can_raise_writing_for_a_principal_to_direct_authorship() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let mut b = Branch::fork(&mut s, OWNER, 3, 1).unwrap();
+    let written_for = |name| claim(&["a"], atom_kind::AUTHORED_FOR, Some(name));
+    b.tighten(&mut s, OWNER, P, written_for("owner")).unwrap();
+    assert!(matches!(
+        b.tighten(&mut s, OWNER, P, declaration(&["a"], Some("member"))),
+        Err(Error::PolicyLoosening(P))
+    ));
+    b.tighten(&mut s, OWNER, P, declaration(&["a"], Some("owner")))
+        .unwrap();
+    assert!(matches!(
+        b.tighten(&mut s, OWNER, P, written_for("owner")),
+        Err(Error::PolicyLoosening(P))
+    ));
 }
 
 #[test]
@@ -911,8 +1456,9 @@ fn owner_and_retention_bounds() {
     assert_eq!(undo(&mut s, 2, input(5)).unwrap().skipped.len(), 1);
 }
 
+/// Numbers new events after those that a test numbers by hand.
 fn outbox(s: Store) -> Outbox {
-    Outbox::open(EventAdmission::open(s, AdmissionConfig::default(), 0, |_| Ok(())).unwrap())
+    Outbox::open(EventAdmission::open(s, AdmissionConfig::default(), 100, |_| Ok(())).unwrap())
         .unwrap()
 }
 
@@ -939,7 +1485,8 @@ fn bind_effect(s: &mut Store) {
     .unwrap();
 }
 
-/// The restore journal copies each attempt and compares how many there are.
+/// The restore journal copies each attempt and compares how many there are. It
+/// leaves out a request that has ended and whose time is over.
 #[test]
 fn a_space_names_and_counts_its_attempts_and_those_with_an_end() {
     let dir = tempfile::tempdir().unwrap();
@@ -949,13 +1496,14 @@ fn a_space_names_and_counts_its_attempts_and_those_with_an_end() {
     effects.outbox.push(effect());
     submit(&mut s, 2, effects);
     // No dispatcher has installed its tables yet.
-    assert!(outbox::attempts(&s).unwrap().is_empty());
-    assert_eq!(outbox::count_attempts(&s).unwrap(), [0, 0]);
+    assert!(outbox::attempts(&s, 0).unwrap().is_empty());
+    assert_eq!(outbox::count_attempts(&s, 0).unwrap(), [0, 0]);
 
     let key = effect().idempotency_key;
     bind_effect(&mut s);
     let mut queue = outbox(s);
-    assert_eq!(outbox::count_attempts(queue.store()).unwrap(), [0, 0]);
+    let count = |queue: &Outbox, over| outbox::count_attempts(queue.store(), over).unwrap();
+    assert_eq!(count(&queue, 0), [0, 0]);
     let sent = |response, retry| Egress {
         response,
         recorded_at_ms: 12,
@@ -970,7 +1518,7 @@ fn a_space_names_and_counts_its_attempts_and_those_with_an_end() {
             .unwrap();
         let started = queue.attempt(key, number).unwrap().unwrap();
         assert_eq!((started.number, started.egress), (number, None));
-        let counts = outbox::count_attempts(queue.store()).unwrap();
+        let counts = count(&queue, 0);
         assert_eq!(counts, [u64::from(number), ended]);
 
         queue
@@ -978,12 +1526,73 @@ fn a_space_names_and_counts_its_attempts_and_those_with_an_end() {
             .unwrap();
         let attempt = queue.attempt(key, number).unwrap().unwrap();
         assert_eq!(attempt.egress, Some(end));
-        let counts = outbox::count_attempts(queue.store()).unwrap();
+        let counts = count(&queue, 0);
         assert_eq!(counts, [u64::from(number), ended + 1]);
     }
-    let named = outbox::attempts(queue.store()).unwrap();
-    assert_eq!(named, [(key, 1), (key, 2)]);
+    let named = |queue: &Outbox, over| outbox::attempts(queue.store(), over).unwrap();
+    assert_eq!(named(&queue, 0), [(key, 1), (key, 2)]);
     assert_eq!(queue.attempt(key, 3).unwrap(), None);
+
+    // The space has not yet passed the answer on, so the request goes on.
+    let expires = effect().expires_at_ms;
+    assert_eq!(outbox::ended(queue.store(), key).unwrap(), None);
+    assert_eq!(count(&queue, expires), [2, 2]);
+    let request = queue.request(key).unwrap().unwrap();
+    queue
+        .settle(&request, OutboxResponse::Ok(vec![22]))
+        .unwrap();
+    let ended = outbox::ended(queue.store(), key).unwrap();
+    assert_eq!(ended, Some([10, expires]));
+    assert_eq!(count(&queue, expires - 1), [2, 2]);
+    assert_eq!(count(&queue, expires), [0, 0]);
+    assert!(named(&queue, expires).is_empty());
+}
+
+/// A dispatcher chooses among the ready requests by their sinks.
+#[test]
+fn a_request_is_ready_from_its_binding_until_its_answer_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    let mut effects = writes(vec![row(1, 10)], &[]);
+    effects.outbox.push(effect());
+    submit(&mut s, 2, effects);
+    let queue = outbox(s);
+    assert!(queue.ready_sinks().unwrap().is_empty());
+
+    let mut s = queue.into_store();
+    bind_effect(&mut s);
+    let mut queue = outbox(s);
+    let OutboxEntry {
+        idempotency_key: key,
+        sink,
+        ..
+    } = effect();
+    let ready = [(key, sink.try_into().unwrap())];
+    assert_eq!(queue.ready_sinks().unwrap(), ready);
+    let answer = Egress {
+        response: OutboxResponse::Ok(vec![22]),
+        recorded_at_ms: 12,
+        retry: false,
+    };
+    queue
+        .reserve(&queue.request(key).unwrap().unwrap(), 11)
+        .unwrap();
+    queue
+        .record(&queue.request(key).unwrap().unwrap(), answer.clone())
+        .unwrap();
+    // The answer waits until the space stores it.
+    assert_eq!(queue.ready_sinks().unwrap(), ready);
+    assert_eq!(queue.ready().unwrap(), [key]);
+    let request = queue.request(key).unwrap().unwrap();
+    queue.settle(&request, answer.response).unwrap();
+    assert!(queue.ready().unwrap().is_empty());
+
+    let ingress = queue.response(key).unwrap().unwrap().ingress;
+    let stored = queue.response_for_ingress(ingress).unwrap().unwrap();
+    assert_eq!(stored.request_id, key);
+    assert_eq!(stored.response, OutboxResponse::Ok(vec![22]));
+    assert!(queue.response_for_ingress(ingress + 1).unwrap().is_none());
 }
 
 #[test]
@@ -1108,6 +1717,58 @@ fn branch_denial_discards_writes_and_effects() {
     let result = merge_branch(&mut s, &branch, input(3), |_, _| panic!()).unwrap();
     assert!(!result.outcomes[0].1.applied());
     assert!(get(&s, 1).is_none());
+}
+
+#[test]
+fn a_branch_refuses_a_file_of_another_space() {
+    const SPACE: [u8; 32] = [7; 32];
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path().join("test")).unwrap();
+    s.initialize_space(Genesis {
+        space_id: SPACE,
+        first_owner: OWNER,
+        root_lineage: None,
+        created_at_ms: 0,
+    })
+    .unwrap();
+    s.set_member(Subject::Principal(WRITER), Some(Role::Writer))
+        .unwrap();
+    let mut plan = plan();
+    plan.types.push(TypeDef::Blob);
+    let ty = TypeId(plan.types.len() as u32 - 1);
+    let fields = &mut plan.relations.get_mut(&R.relation).unwrap().fields;
+    let mut field = fields[&FieldId(3)].clone();
+    field.ty.ty = ty;
+    fields.insert(FieldId(4), field.clone());
+    let TypeDef::Row { fields } = &mut plan.types[2] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(4), field.ty);
+    s.install_plan(&plan).unwrap();
+    declare(&mut s, declaration(&[], None));
+    let mut branch = Branch::fork(&mut s, OWNER, 9, 0).unwrap();
+    for (n, space) in [(1, SPACE), (2, [8; 32])] {
+        let mut held = row(n, 9);
+        held.fields.insert(
+            4,
+            Value::Blob(Box::new(BlobRef {
+                space,
+                hash: [6; 32],
+                size: 3,
+                media_type: "image/png".into(),
+                upload: None,
+            })),
+        );
+        branch
+            .record(&mut s, event(n.into()), writes(vec![held], &[]))
+            .unwrap();
+    }
+    let branch = Branch::open(&s, OWNER, 9).unwrap();
+    assert!(branch.events()[0].outcome.applied());
+    assert_eq!(
+        branch.events()[1].outcome,
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+    );
 }
 
 #[test]
@@ -1479,6 +2140,34 @@ fn undo_recovery_and_rewind_unpublish_the_text_indexes_of_changed_collections() 
     }
 }
 
+/// SEARCH-17. The creation of an instance writes its starting rows this way.
+#[test]
+fn an_administrative_row_write_unpublishes_the_text_indexes_of_its_collection() {
+    let changes: [fn(&Writer) -> binding::Result<()>; 2] = [
+        |w| w.upsert(R, &row(3, 3)),
+        |w| w.delete(R, &[1; 32]).map(|_| ()),
+    ];
+    for change in changes {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = searched(&dir.path().join("history"));
+        let options = BatchOptions {
+            write_plane: Some(Box::new(move |w, _| change(w))),
+            ..Default::default()
+        };
+        let mut overlay = Some(writes(vec![], &[]));
+        Sequencer::open(&mut s, BatchLimits::default())
+            .unwrap()
+            .submit(
+                vec![event(3)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+                options,
+            )
+            .unwrap();
+        assert_eq!(published_text(&s, R.lineage), [OTHER_TEXT]);
+        assert_eq!(published_text(&s, FOREIGN), [FOREIGN_TEXT]);
+    }
+}
+
 #[test]
 fn an_index_of_an_unknown_plan_stays_published_until_a_row_changes() {
     let dir = tempfile::tempdir().unwrap();
@@ -1630,6 +2319,20 @@ fn rewind_before_retained_history_stops_at_the_floor() {
         (0, false, 5)
     );
     assert!(ids(&s).is_empty());
+}
+
+#[test]
+fn a_rewind_that_needs_too_many_pages_reports_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    let mut s = timeline(&path);
+    limit_commits(&path);
+    assert!(matches!(
+        rewind_to_timestamp_ms(&mut s, 2500, 9000),
+        Err(Error::Store(binding::Error::WalBudgetExceeded))
+    ));
+    assert_eq!(ids(&s), [1, 2, 3, 4, 9]);
+    assert_eq!(get(&s, 9).unwrap().fields, row(9, 4).fields);
 }
 
 #[test]

@@ -44,6 +44,33 @@ fn an_executable_payload_is_one_frame_with_the_supported_magic() {
     );
 }
 
+#[cfg(feature = "measure")]
+#[test]
+fn a_test_can_make_one_plan_unreadable() {
+    let plan = text_plan("unreadable").executable;
+    let bytes = encode_executable(&plan).unwrap();
+    let hash = executable_hash(&plan).unwrap();
+    UNREADABLE.lock().unwrap().insert(hash);
+    assert_eq!(
+        decode_executable_located(&bytes),
+        located(CodecError::UnsupportedFormat, 5)
+    );
+    assert_eq!(executable_lineage(&bytes), Ok(plan.header.lineage));
+    UNREADABLE.lock().unwrap().remove(&hash);
+    assert_eq!(decode_executable(&bytes), Ok(plan));
+}
+
+#[test]
+fn a_plan_names_its_lineage_before_a_part_that_does_not_decode() {
+    let plan = text_plan("lineage").executable;
+    let mut bytes = encode_executable(&plan).unwrap();
+    bytes.push(0);
+    assert!(decode_executable(&bytes).is_err());
+    assert_eq!(executable_lineage(&bytes), Ok(plan.header.lineage));
+    bytes[0] ^= 1;
+    assert_eq!(executable_lineage(&bytes), Err(CodecError::InvalidMagic));
+}
+
 #[test]
 fn a_truncated_integer_reports_the_first_missing_byte() {
     for length in 0..5 {
@@ -181,26 +208,6 @@ fn vector_components_preserve_signed_zero() {
     );
     let decoded = decode_plan(&bytes).unwrap();
     assert_eq!(encode_plan(&decoded).unwrap(), bytes);
-}
-
-#[test]
-fn rejects_function_local_null_on_a_map_input() {
-    let mut plan = generated_plan(1);
-    let leaf = TypeId(1);
-    let optional = TypeId(plan.executable.types.len() as u32);
-    plan.executable
-        .types
-        .push(TypeDef::Optional { value: leaf });
-    let query = plan.executable.queries.get_mut(&QUERY).unwrap();
-    query.nodes[2].operator = Operator::Map {
-        from: QueryEdge {
-            row_type: optional,
-            ..edge(1)
-        },
-        function: FunctionId(0),
-        sub_key: None,
-    };
-    assert_rejects_stored_null(plan, leaf, "map input");
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use super::{fixture, fixture::*, *};
 use crate::protocol::ViewWindow as WireWindow;
 use commonfabric_core_identity::SigningKey;
-use commonfabric_core_ir::plan::Window;
+use commonfabric_core_ir::plan::{Window, WishSpec};
 
 fn write(dir: &std::path::Path, plan: &ExecutablePlan) -> PlanHash {
     let hash = executable_hash(plan).unwrap();
@@ -155,177 +155,135 @@ fn opens_metadata_and_keeps_indexed_windows_out_of_the_relation_image() {
     unloaded(&core);
 }
 
-#[test]
-fn catalog_follows_mounted_hashes_and_child_interfaces_without_extra_roots() {
-    let dir = tempfile::tempdir().unwrap();
-    let interface = InterfaceId(13);
-    let contract = MinimumInterface {
-        inputs: Default::default(),
-        outputs: Default::default(),
-        queries: Default::default(),
-        verbs: Default::default(),
-        allow_skip: false,
-    };
-    let mut provider = fixture();
-    provider
-        .interface
-        .provides
-        .insert(interface, contract.clone());
-    let grandchild = write(dir.path(), &provider);
-    let mut child = fixture();
-    child.interface.requires.insert(interface, contract);
-    let site = SubPlanUseId(4);
-    child.sub_plans.insert(
-        site,
-        SubPlanUse {
-            site: SiteId([13; 32]),
-            target: SubPlanTarget::Reference { interface },
-            mode: SubPlanMode::Once,
-            bindings: Default::default(),
-        },
-    );
-    let library = write(dir.path(), &child);
-    let mut root = fixture();
-    root.sub_plans.insert(
-        site,
-        SubPlanUse {
-            site: SiteId([17; 32]),
-            target: SubPlanTarget::Plan { hash: library },
-            mode: SubPlanMode::Once,
-            bindings: Default::default(),
-        },
-    );
-    let template = root.templates.get_mut(&TemplateId(0)).unwrap();
-    template.root = TemplateNode::Fragment {
-        children: vec![
-            template.root.clone(),
-            TemplateNode::Application {
-                sub_plan: site,
+/// A root whose part applies the provider of a contract.
+struct NestedProvider {
+    root: ExecutablePlan,
+    hash: PlanHash,
+    library: PlanHash,
+    grandchild: PlanHash,
+}
+
+impl NestedProvider {
+    fn write(dir: &std::path::Path, mut provider: ExecutablePlan) -> Self {
+        let interface = InterfaceId(13);
+        let contract = MinimumInterface {
+            inputs: Default::default(),
+            outputs: Default::default(),
+            queries: Default::default(),
+            verbs: Default::default(),
+            allow_skip: false,
+        };
+        provider
+            .interface
+            .provides
+            .insert(interface, contract.clone());
+        let grandchild = write(dir, &provider);
+        let mut child = fixture();
+        child.interface.requires.insert(interface, contract);
+        let site = SubPlanUseId(4);
+        child.sub_plans.insert(
+            site,
+            SubPlanUse {
+                site: SiteId([13; 32]),
+                target: SubPlanTarget::Reference { interface },
+                mode: SubPlanMode::Once,
                 bindings: Default::default(),
             },
-        ],
-    };
-    let hash = write(dir.path(), &root);
-    let assets = PlanAssets::catalog(dir.path(), hash, &[grandchild]).unwrap();
-    assert_eq!(
-        assets.roots().map(|(&id, _)| id).collect::<Vec<_>>(),
-        vec![hash]
-    );
-    let demand = Demand::new(
-        &assets,
-        &root,
-        BrowserSubscription {
+        );
+        let library = write(dir, &child);
+        let mut root = fixture();
+        root.sub_plans.insert(
+            site,
+            SubPlanUse {
+                site: SiteId([17; 32]),
+                target: SubPlanTarget::Plan { hash: library },
+                mode: SubPlanMode::Once,
+                bindings: Default::default(),
+            },
+        );
+        let template = root.templates.get_mut(&TemplateId(0)).unwrap();
+        template.root = TemplateNode::Fragment {
+            children: vec![
+                template.root.clone(),
+                TemplateNode::Application {
+                    sub_plan: site,
+                    bindings: Default::default(),
+                },
+            ],
+        };
+        let hash = write(dir, &root);
+        Self {
+            root,
+            hash,
+            library,
+            grandchild,
+        }
+    }
+
+    fn catalog(&self, dir: &std::path::Path) -> HostResult<PlanAssets> {
+        PlanAssets::catalog(dir, self.hash, &[self.grandchild])
+    }
+
+    fn demand(&self, assets: &PlanAssets) -> Demand {
+        let subscription = BrowserSubscription {
             id: 1,
             space: vec![1; 32],
             instance: vec![2; 32],
-            plan: hash,
+            plan: self.hash,
             view: VIEW,
             params: vec![],
             window: Default::default(),
-        },
-        &BrowserPolicy::default(),
-        false,
-    )
-    .unwrap();
-    assert_eq!(demand.children, BTreeSet::from([library, grandchild]));
+        };
+        let policy = BrowserPolicy::default();
+        Demand::new(assets, &self.root, subscription, &policy, false).unwrap()
+    }
+}
+
+#[test]
+fn catalog_follows_mounted_hashes_and_child_interfaces_without_extra_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = NestedProvider::write(dir.path(), fixture());
+    let assets = nested.catalog(dir.path()).unwrap();
+    assert_eq!(
+        assets.roots().map(|(&id, _)| id).collect::<Vec<_>>(),
+        vec![nested.hash]
+    );
+    assert_eq!(
+        nested.demand(&assets).children,
+        BTreeSet::from([nested.library, nested.grandchild])
+    );
     let path = dir
         .path()
-        .join(format!("{}.plan", crate::auth::hex(&grandchild.0)));
-    std::fs::write(path, encode_executable(&root).unwrap()).unwrap();
-    assert!(PlanAssets::catalog(dir.path(), hash, &[grandchild]).is_err());
+        .join(format!("{}.plan", crate::auth::hex(&nested.grandchild.0)));
+    std::fs::write(path, encode_executable(&nested.root).unwrap()).unwrap();
+    assert!(nested.catalog(dir.path()).is_err());
 }
 
 #[test]
-fn integrity_floors_preserve_each_required_atom() {
-    let term = |kind| IntegrityExpr::Atom {
-        atom: PolicyAtom {
-            kind,
-            parameters: vec![AtomParameter::Context {
-                value: ContextValue::Principal,
-            }],
-            guards: Default::default(),
-            evidence: Default::default(),
-        },
-    };
-    let terms = vec![
-        term(atom_kind::AUTHORED_BY),
-        term(atom_kind::REPRESENTS_PRINCIPAL),
-    ];
-    assert_eq!(
-        integrity_floor(
-            &IntegrityExpr::All {
-                terms: terms.clone()
-            },
-            "viewer"
-        )
-        .unwrap(),
-        vec![
-            IntegrityPattern::AuthoredBy {
-                sender: Some("viewer".into()),
-                message_id: None
-            },
-            IntegrityPattern::RepresentsPrincipal {
-                subject: "viewer".into()
-            }
-        ]
-    );
-    let wrapped = |term| IntegrityExpr::Any {
-        terms: vec![IntegrityExpr::All { terms: vec![term] }],
-    };
-    for term in &terms {
-        assert_eq!(
-            integrity_floor(&wrapped(term.clone()), "viewer").unwrap(),
-            integrity_floor(term, "viewer").unwrap()
-        );
-    }
-    let conjunction = IntegrityExpr::All {
-        terms: terms.iter().cloned().map(wrapped).collect(),
-    };
-    assert_eq!(
-        integrity_floor(&wrapped(conjunction), "viewer").unwrap(),
-        integrity_floor(
-            &IntegrityExpr::All {
-                terms: terms.clone()
-            },
-            "viewer"
-        )
-        .unwrap()
-    );
-    assert!(integrity_floor(&wrapped(IntegrityExpr::None), "viewer").is_err());
-    assert!(integrity_floor(&wrapped(IntegrityExpr::Any { terms }), "viewer").is_err());
-    assert!(integrity_floor(&IntegrityExpr::All { terms: vec![] }, "viewer").is_err());
-    assert!(integrity_floor(&IntegrityExpr::Any { terms: vec![] }, "viewer").is_err());
-}
-
-#[test]
-fn certification_floors_require_one_named_policy() {
-    let certified = |parameters| IntegrityExpr::Atom {
-        atom: PolicyAtom {
-            kind: commonfabric_core_compiler::POLICY_CERTIFIED,
-            parameters,
-            guards: Default::default(),
-            evidence: Default::default(),
-        },
-    };
-    let policy = AtomParameter::Text {
-        value: "review".into(),
-    };
-    assert_eq!(
-        integrity_floor(&certified(vec![policy.clone()]), "viewer").unwrap(),
-        vec![IntegrityPattern::PolicyCertified {
-            policy_id: Some("review".into()),
-            enforcer: None,
-        }]
-    );
-    for invalid in [
-        vec![],
-        vec![AtomParameter::Text { value: "".into() }],
-        vec![AtomParameter::Principal {
-            value: "review".into(),
-        }],
-        vec![policy.clone(), policy],
-    ] {
-        assert!(integrity_floor(&certified(invalid), "viewer").is_err());
+fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
+    for looks_up in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = fixture();
+        if looks_up {
+            let wish = WishSpec {
+                source: WishSource::Home,
+                name: "count".into(),
+            };
+            provider.inputs.insert(
+                InputId(40),
+                InputDef {
+                    ty: INT,
+                    kind: InputKind::Value,
+                    default: None,
+                    requires_integrity: None,
+                    wish: Some(wish),
+                    scope: None,
+                },
+            );
+        }
+        let nested = NestedProvider::write(dir.path(), provider);
+        let assets = nested.catalog(dir.path()).unwrap();
+        assert_eq!(nested.demand(&assets).project_children, looks_up);
     }
 }
 
@@ -344,6 +302,7 @@ pub(super) fn scan_request(instance: Id) -> SubscribeMessage {
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     }
 }
 
@@ -412,7 +371,7 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
         store.set_member(Subject::Principal(actor.principal), Some(Role::Owner))?;
         let queue = config.queue(true)?;
         let running = Running::from_store(store, &config, &mut core, &queue, None)?;
-        let (mut store, _paused) = running.pause()?;
+        let (mut store, _paused) = running.pause();
         let instance = store.configured_instance(plan.header.lineage)?;
         let labels = LabelStore::open(&store)?;
         let batch = if bound {
@@ -815,7 +774,7 @@ fn projection_reset_registers_only_surviving_browser_demand() -> HostResult<()> 
     worlds.reset(&core);
     assert_eq!(worlds.active, initial);
 
-    // An effect can withdraw the view using a different worker-local cache.
+    // A view can be withdrawn through a different worker-local cache.
     let sub = first.sub_id;
     let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
     peer.demand.get_mut(&sub).unwrap().withdrawn = Some(Box::new(first));
@@ -978,16 +937,56 @@ fn retained_plans_require_the_current_root_and_all_stored_imports() {
     let root = executable_hash(&parent).unwrap();
     store.install_plan(&child).unwrap();
     store.install_plan(&parent).unwrap();
-    let mut cache = None;
-    let initial = PlanAssets::load_retained(&store, root, &mut cache).unwrap();
-    let again = PlanAssets::load_retained(&store, root, &mut cache).unwrap();
-    assert!(Arc::ptr_eq(&initial, &again));
-    let mut missing = Store::open(dir.path().join("missing-child")).unwrap();
-    missing.install_plan(&parent).unwrap();
-    assert!(PlanAssets::load_retained(&missing, root, &mut cache).is_err());
-    let other = PlanAssets::load_retained(&store, child_hash, &mut cache).unwrap();
+    let plans = SpacePlans::default();
+    let initial = plans.imports(&store, root).unwrap();
+    let same = |again: &PlanAssets| {
+        assert_eq!(again.entries.len(), 2);
+        for (hash, plan) in &initial.entries {
+            assert!(Arc::ptr_eq(plan, &again.entries[hash]));
+        }
+        assert!(again.root(root).is_some() && again.root(child_hash).is_none());
+    };
+    same(&plans.imports(&store, root).unwrap());
+    let other = plans.imports(&store, child_hash).unwrap();
     assert!(other.root(child_hash).is_some());
     assert!(!other.entries.contains_key(&root));
+    same(&plans.imports(&store, root).unwrap());
+    plans.forget_roots();
+    same(&plans.imports(&store, root).unwrap());
+
+    // A verified child does not stand in for one that the store lost.
+    let mut missing = Store::open(dir.path().join("missing-child")).unwrap();
+    missing.install_plan(&parent).unwrap();
+    plans.forget_roots();
+    assert!(plans.imports(&missing, root).is_err());
+    let bytes = encode_executable(&parent).unwrap();
+    assert!(SpacePlans::default().plan(&missing, root, &bytes).is_err());
+
+    // A branch brings the plans that the store does not have.
+    let empty = Store::open(dir.path().join("empty")).unwrap();
+    for (import, found) in [(&parent, false), (&child, true)] {
+        let plans = SpacePlans::default();
+        let imports = [LoggedArgument {
+            value: encode_executable(import).unwrap(),
+            label: 0,
+        }];
+        let private = commonfabric_core_exec::space_instance::PrivatePlan {
+            root: &bytes,
+            imports: &imports,
+        };
+        let plan = plans.private(&empty, root, private);
+        assert_eq!(plan.is_ok(), found);
+        assert_eq!(plans.imports(&empty, root).is_ok(), found);
+    }
+
+    // The next use notices a change through another connection.
+    let path = dir.path().join("with-child");
+    assert!(plans.imports(&store, root).is_ok());
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("DELETE FROM plans WHERE hash = ?", [child_hash.0])
+        .unwrap();
+    assert!(plans.imports(&store, root).is_err());
 }
 
 #[test]
@@ -1042,9 +1041,6 @@ fn a_change_without_a_writer_declines_its_event_and_keeps_the_rest_of_the_batch(
         protocol::ClientMessage,
         queue::{Running, SpaceConfig},
     };
-    use commonfabric_core_compiler::{
-        CompileRequest, CompileResponse, LockMode, compile_in_process,
-    };
     use commonfabric_core_store::members::Subject;
     // Only the directory writer creates instances. The per-session column
     // lets the machine stage one here, after its other checks.
@@ -1069,21 +1065,7 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
  {s.marks.map(m=><p>{m.name}{m.open?"open":"shut"}</p>)}
 </div>}));
 "#;
-    let response = compile_in_process(&CompileRequest {
-        entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.into())].into(),
-        lock: None,
-        edits: Default::default(),
-        lock_mode: LockMode::Init,
-        limits: Default::default(),
-    });
-    let CompileResponse::Analyzed {
-        executable: Some(compiled),
-        ..
-    } = response
-    else {
-        panic!("{response:?}")
-    };
+    let compiled = compile(source);
     let dir = tempfile::tempdir()?;
     let plan = decode_executable(&compiled.plan_bytes)?;
     let hash = write(dir.path(), &plan);
@@ -1120,7 +1102,7 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
     store.set_member(Subject::Principal(members[1]), Some(Role::Writer))?;
     let queue = config.queue(true)?;
     let running = Running::from_store(store, &config, &mut core, &queue, None)?;
-    let (mut store, _paused) = running.pause()?;
+    let (mut store, _paused) = running.pause();
     let instance = store.configured_instance(plan.header.lineage)?;
     let mut sessions = vec![];
     for (n, (member, handler)) in [
@@ -1197,5 +1179,186 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
     assert!(read("piece")?.is_empty());
     // The refused handler wrote a title that no later event may read.
     assert_eq!(read("text")?, vec![Stored::Text(b"!".to_vec()); 2]);
+    Ok(())
+}
+
+/// Compiles a module that needs no import of another module.
+pub(super) fn compile(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    match response {
+        CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } => compiled,
+        response => panic!("{response:?}"),
+    }
+}
+
+/// Opens a page with `content` in a space whose root offers a profile, and
+/// returns whether the page follows that profile.
+fn follows_profile(content: &str) -> HostResult<bool> {
+    const PROFILE: [u8; 32] = [7; 32];
+    let root = compile(
+        r#"
+import {pattern,UI,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type ProfileView = {displayName:string};
+type State = {profiles:Default<{target:InstanceRef<ProfileView>}[],[]>};
+export const Root = pattern((s:PatternState<State>)=>({
+    profile:s.profiles.at(0)?.target, [UI]:<p>Root</p>
+}));
+"#,
+    );
+    let page = compile(&format!(
+        r#"
+import {{pattern,UI,type PatternState,type Wish,type InstanceRef}} from "@commonfabric/pattern-language";
+type ProfileView = {{displayName:string}};
+type State = {{profile?:Wish<InstanceRef<ProfileView>,"space","profile">}};
+export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main>{content}</main>}}));
+"#
+    ));
+    let dir = tempfile::tempdir()?;
+    let plans = [&root, &page].map(|compiled| decode_executable(&compiled.plan_bytes).unwrap());
+    let paths = plans.each_ref().map(|plan| {
+        let hash = write(dir.path(), plan);
+        dir.path()
+            .join(format!("{}.plan", crate::auth::hex(&hash.0)))
+    });
+    let assets = Arc::new(PlanAssets::load(&paths)?);
+    let actor = ActingSession {
+        id: SessionId(1),
+        principal: PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest()),
+    };
+    let mut store = Store::open(dir.path().join("db"))?;
+    store.set_member(
+        commonfabric_core_store::members::Subject::Principal(actor.principal),
+        Some(Role::Owner),
+    )?;
+    let open = |store: &mut Store| -> HostResult<_> {
+        let mut core =
+            ExecSpaceCore::new(assets.clone(), vec![actor.principal], Bootstrap::default());
+        core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+        core.open(store)?;
+        Ok(core)
+    };
+    drop(open(&mut store)?);
+
+    let [root_instance, page_instance] = plans
+        .each_ref()
+        .map(|plan| store.configured_instance(plan.header.lineage).unwrap());
+    let lock = &root.updated_lock;
+    let (relation, field) = lock
+        .fields
+        .iter()
+        .find_map(|(relation, fields)| Some((*relation, *fields.active.get("target")?)))
+        .ok_or("Missing field")?;
+    let relation = key(&plans[0], RelationId(relation));
+    let indexes = store.indexes(relation)?;
+    let mut row = empty([8; 32], actor.principal.0, 0, &indexes);
+    row.version = 1;
+    row.fields.insert(field, Stored::Ref(PROFILE));
+    store.write(|w| {
+        w.upsert(relation, &row)?;
+        w.set_root(Some(root_instance))
+    })?;
+
+    let mut core = open(&mut store)?;
+    let mut labels = LabelStore::open(&store)?;
+    let mut request = scan_request(page_instance);
+    request.view = page.updated_lock.views.active["entry#Page.[UI]"];
+    core.prepare_view(&mut store, &labels, actor, &request)?;
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let read = CoreRead {
+        worlds: &mut Worlds::default(),
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let ViewReply::Delivery(_) = core.subscribe(read, actor, request)? else {
+        panic!("Missing delivery")
+    };
+    let demand = &core.bindings.peers[&actor.id].demand[&1];
+    Ok(demand.targets_read.contains(&Target::Handle(PROFILE)))
+}
+
+#[test]
+fn a_page_follows_a_profile_only_if_it_reads_its_lookup() -> HostResult<()> {
+    assert!(follows_profile(
+        "{s.profile===undefined ? <p>None</p> : <p>Some</p>}"
+    )?);
+    assert!(!follows_profile("<p>Nothing</p>")?);
+    Ok(())
+}
+
+#[test]
+fn a_directory_refuses_an_installation_without_its_program_unless_it_was_removed() -> HostResult<()>
+{
+    use commonfabric_core_exec::space_instance::{Genesis, Session, SpaceInstance};
+
+    let owner = PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest());
+    let check = |space: &SpaceInstance| -> HostResult<()> {
+        let root = space.store().read(|s| s.root_instance())?;
+        let assets = PlanAssets::directory(space, root, &Default::default())?;
+        let mut core = ExecSpaceCore::new(assets, vec![owner], Default::default());
+        core.bind_directory_instances(space)?;
+        core.bindings.preflight(space.store())
+    };
+    for removed in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let hashes = [1, 2].map(|n| {
+            let mut plan = fixture();
+            plan.header.lineage = LineageId([n; 32]);
+            write(dir.path(), &plan)
+        });
+        let paths = hashes.map(|hash| {
+            dir.path()
+                .join(format!("{}.plan", crate::auth::hex(&hash.0)))
+        });
+        let genesis = Genesis {
+            space_id: [7; 32],
+            first_owner: owner,
+            root_lineage: None,
+            created_at_ms: 0,
+        };
+        let mut store = SpaceInstance::create(Store::open(&path)?, genesis, true)?.into_store()?;
+        let assets = Arc::new(PlanAssets::load(&paths)?);
+        let mut core = ExecSpaceCore::new(assets, vec![owner], Default::default());
+        core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+        core.open(&mut store)?;
+        let instance = store.configured_instance(LineageId([2; 32]))?;
+
+        let mut space = SpaceInstance::open(store, true)?;
+        check(&space)?;
+        if removed {
+            let session = Session {
+                principal: owner,
+                session_signing_key: [0; 32],
+                acts_for: false,
+            };
+            space.remove(session, instance, 1).unwrap();
+            check(&space)?;
+        }
+        space.into_store()?.park()?;
+        let deleted = rusqlite::Connection::open(&path)?
+            .execute("DELETE FROM plans WHERE hash = ?", [hashes[1].0])?;
+        assert_eq!(deleted, 1);
+
+        let space = SpaceInstance::open(Store::open(&path)?, true)?;
+        let result = check(&space).map_err(|error| error.to_string());
+        if removed {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert_eq!(result, Err("Missing installed lineage".into()));
+        }
+    }
     Ok(())
 }

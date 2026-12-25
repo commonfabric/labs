@@ -52,6 +52,7 @@ pub enum Shape {
     Principal,
     Blob,
     Undefined,
+    Null,
     Literal(String),
     Optional(Box<Self>),
     Array(Box<Self>),
@@ -92,7 +93,7 @@ pub struct Step {
 #[derive(Debug)]
 pub enum Action {
     Wait(i64),
-    Mock(String, Result<String, String>),
+    Mock(String, Result<Reply, String>),
     Send(usize, Export, Expr, Outcome, Option<UiContract>),
     See(usize, Export, Option<Expr>, Expect),
     Activate(usize, Control, Activation),
@@ -119,6 +120,15 @@ pub struct Control {
     pub name: String,
 }
 
+/// What a test sink answers. Only an HTTP answer has a status and headers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub body: String,
+    pub status: u16,
+    /// Headers by their lowercase names.
+    pub headers: Map<String, String>,
+}
+
 #[derive(Debug)]
 pub struct Export {
     pub instance: usize,
@@ -136,6 +146,7 @@ pub enum Expect {
 #[derive(Debug)]
 pub enum Expr {
     Undefined,
+    Null,
     Bool(bool),
     Number(Number),
     String(String),

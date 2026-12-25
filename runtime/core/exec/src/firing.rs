@@ -1,12 +1,13 @@
-//! What a firing of a rule that runs as its writer costs and records. The
-//! server and the pattern test runner host these rules and share this code.
+//! Who the events of `once` and `agent` run as, and what each costs and records.
+//! The server and the pattern test runner host their rules and share this code.
 use crate::{
     Refusal, World,
     outbox::native,
     runtime::{Datum, Run, Value},
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, FieldId, RelationId, RuleBudget, RuleId, RulePrincipal, Text, TypeDef, TypeId,
+    ExecutablePlan, FieldId, RelationId, RuleBudget, RuleId, RulePrincipal, Scope, Text, TypeDef,
+    TypeId,
 };
 use commonfabric_core_kernel::{
     Atom, FactoredLabel, KernelFault, Label, LabelDictionary, TimedLabel,
@@ -264,9 +265,27 @@ pub enum Outcome {
     Pending,
     /// Why the event was refused, and the label class of that error.
     Failed(ReasonClass, u32),
-    /// The handler's result, and the label class of the call's value.
-    Returned(Stored, u32),
+    /// The instance's creator, as whom the event would run, may no longer
+    /// write to the space (VIEW-67). Holds the label class of that error.
+    Stopped(u32),
+    /// The handler's result, if it has one, and the label class of the call's
+    /// value.
+    Returned(Option<Stored>, u32),
 }
+
+/// Whether a rule's events run as the person whose act caused them (VIEW-90).
+/// The events in the user scope do, and so does the run of an agent, which works
+/// for the person who asked for it. Others run as the creator of the instance.
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/165
+pub fn personal(rule: &RulePrincipal) -> bool {
+    matches!(
+        rule,
+        RulePrincipal::Writer { scope, agent, .. } if *scope == Scope::PerUser || *agent
+    )
+}
+
+/// The error of a call whose event would run as a creator without access.
+pub const CREATOR_LOST_ACCESS: &str = "creator-lost-access";
 
 /// The row that records an event sent under its key. While it exists, the
 /// call sends nothing more under that key.
@@ -297,8 +316,12 @@ impl Marker {
                 output.insert(0, Stored::text(&reason.name().into()));
                 result_class = label;
             }
+            Outcome::Stopped(label) => {
+                output.insert(0, Stored::text(&CREATOR_LOST_ACCESS.into()));
+                result_class = label;
+            }
             Outcome::Returned(value, label) => {
-                output.insert(2, value);
+                output.extend(value.map(|value| (2, value)));
                 result_class = label;
             }
         }
@@ -343,14 +366,25 @@ impl Marker {
     }
 }
 
-/// The value and label that a `once` call reads after its handler ran. An
-/// agent run has none until its response arrives.
+/// Whether a value of the type can be a boolean.
+fn includes_bool(plan: &ExecutablePlan, ty: TypeId) -> bool {
+    match &plan.types[ty.0 as usize] {
+        TypeDef::Bool => true,
+        TypeDef::Optional { value } => includes_bool(plan, *value),
+        TypeDef::Union { cases } => cases.values().any(|&case| includes_bool(plan, case)),
+        _ => false,
+    }
+}
+
+/// The value and label that a `once` call reads after its handler ran. The value
+/// is absent if the handler returned none. An agent run has neither until its
+/// response arrives.
 pub fn returned(
     plan: &ExecutablePlan,
     rule: RuleId,
     run: &Run,
     labels: &mut LabelDictionary,
-) -> Result<Option<(Stored, TimedLabel)>, Refusal> {
+) -> Result<Option<(Option<Stored>, TimedLabel)>, Refusal> {
     let definition = &plan.rules[&rule];
     let RulePrincipal::Writer {
         agent: false,
@@ -363,14 +397,30 @@ pub fn returned(
     let ty = member(plan, output, 2)?;
     let value = run.result.as_ref().map_err(|_| Refusal::InvalidInput)?;
     let handler = &plan.handlers[&definition.handler];
-    let result = if matches!(plan.types[handler.result.0 as usize], TypeDef::Unit)
-        && matches!(plan.types[ty.0 as usize], TypeDef::Bool)
-    {
-        Stored::Bool(true)
-    } else {
-        crate::client::encode_field(plan, ty, value)?
+    // The result of a call that names no type is a boolean. It reads `true` when
+    // the handler returned something else. A handler that never returns a boolean
+    // gives a `true` that says nothing about its value.
+    let untyped = match plan.types[ty.0 as usize] {
+        TypeDef::Optional { value } => matches!(plan.types[value.0 as usize], TypeDef::Bool),
+        ref ty => matches!(ty, TypeDef::Bool),
     };
-    let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
+    let (result, label) = if untyped && !includes_bool(plan, handler.result) {
+        (Some(Stored::Bool(true)), labels.public())
+    } else {
+        let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
+        let unit = matches!(plan.types[ty.0 as usize], TypeDef::Unit);
+        let mut content = value;
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*content.value {
+            content = inner;
+        }
+        let stored = match &*content.value {
+            Value::Undefined if !unit => None,
+            Value::Bool(returned) if untyped => Some(Stored::Bool(*returned)),
+            _ if untyped => Some(Stored::Bool(true)),
+            _ => Some(crate::client::encode_result(plan, ty, value)?),
+        };
+        (stored, label)
+    };
     let label = labels
         .join_ids(&label, &run.branch_label)
         .map_err(|_| Refusal::Refused)?;

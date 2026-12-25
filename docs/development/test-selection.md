@@ -82,11 +82,12 @@ debug profile; the Deno tests use prebuilt binaries instead where
 shipped one is, and `browser` or `webkit` for the tests that drive one. In a
 lane, the `cargo` capability fetches the runtime's dependencies, which some of
 its tests build without the network, and points the Cargo builds of every
-suite that needs it at one target directory with one profile, so that their
-builds share what they can.
+suite that needs it at one target directory. It leaves the profile alone, so on
+a developer machine the suites build as `bin/cf` and Cargo run by hand do, and
+share what they compile.
 
 A change reaches each of these as it reaches the Deno counterpart. A Deno test
-or a pattern test is reached by its own file, and a Rust test by the files it is
+or a pattern test is reached by its own file, with the two exceptions below, and a Rust test by the files it is
 written in: those of the module it is in, or of the nearest module around it
 that has files of its own. `modulesOf()` in `base/ci/src/cargo/modules.ts` finds
 those from the target's root by the rules rustc follows, for the forms the
@@ -99,14 +100,23 @@ file holding tests none of its target's recorded tests is written in, such as a
 new test module, makes the target's cheapest recorded test mandatory where
 nothing else of it is, so that the target runs and its tests nothing has
 recorded with it. A change to another file of a Rust target, such as one holding
-no tests, makes none of its tests mandatory. `cargo fmt` and clippy, like `deno
-fmt` and `deno lint`, are reached by no path. A check that builds crates, like
-the type check, is reached through the crates it builds and those they depend on
-by path, and the size budget and the ABI's two builds by the lockfile and the
-toolchain too. Beyond what a change reaches, each is chosen by its history, like
-any other test. A package's own unit suite leaves out the files `native.ts`
-claims, so a member whose tests all run there has no Deno units to measure,
-independently of the coverage exclusion list.
+no tests, makes none of its tests mandatory. `cargo fmt`, like `deno fmt` and
+`deno lint`, is reached by no path. The two clippy checks over the whole
+workspace are reached by its Rust files, manifests, lockfile and toolchain, so a
+pull request that changes any of them runs both. The third,
+`cargo-clippy-abi-wasm`, lints the ABI crate alone, and is reached by that crate
+and those it depends on by path, the workspace's manifest, the lockfile and the
+toolchain. A check that builds crates, like the type check, is reached through
+the crates it builds and those they depend on by path, and the size budget and
+the ABI's two builds by the lockfile and the toolchain too. Two tests of the
+pattern language start the compiler: `compare.test.ts` compares what it refuses
+with a record, and `table-parity.test.ts` compares its table with the
+declarations. A change to the compiler's crates, or to another file that
+`native.ts` names for the test, reaches them as well. Beyond what a change
+reaches, each is chosen by its history, like any other test. A package's own
+unit suite leaves out the files `native.ts` claims, so a member whose tests all
+run there has no Deno units to measure, independently of the coverage exclusion
+list.
 
 ## The modes
 
@@ -594,10 +604,11 @@ deno task test-gap [--dry-run] [--base <ref>] [--seconds <n>]
 
 A pull request's lanes run the units the change edits, whatever the
 topology maps the change onto, and `DISCRETIONARY_SECONDS` of tests chosen by
-score. A test that imports a changed module is in none of those unless its
-score chose it, so the first run to try it can be the one on the default
-branch. This command runs such tests on a workstation, before the pull
-request exists. `--dry-run` prints what it would run and runs nothing.
+score. A test that imports a changed module, or a Rust test program built from a
+changed crate, is in none of those unless its score chose it, so the first run
+to try it can be the one on the default branch. This command runs such tests on
+a workstation, before the pull request exists. `--dry-run` prints what it would
+run and runs nothing.
 
 It works in three steps.
 
@@ -618,9 +629,21 @@ It works in three steps.
    declares, such as the test files of a member that runs whole or of a
    browser half, every file beside a shell suite's scripts together with the
    module `cf` runs, since a step can source, call or deploy any of them, or
-   the pattern a compatibility gate judges. A unit running no file, such as a
-   repository gate, is reached only by a change touching it; the units its
-   suite maps a change onto are mandatory in the lanes already.
+   the pattern a compatibility gate judges. A Rust test program is reached
+   through its crate as well, by its suite's `stepsFrom`: a crate is one step
+   from a change to a file in its directory, or to a file outside that a string
+   literal of its sources names, such as one it includes or a fixture that a
+   test opens. Every crate that depends on it, or that builds a program of it by
+   name, is one step further out. A file that only test programs are written in
+   reaches those programs alone, and the workspace's manifest, lockfile,
+   toolchain and Cargo configuration reach every crate. Three things are not found: a file whose path a
+   Rust source puts together from smaller parts, other than a directory and what
+   is below it; what a TypeScript file that a Rust test runs or compiles imports
+   in its turn; and what the shell, browser and Deno tests that start `cf` or a
+   server owe to the crates.
+   A unit running no file, such as a repository gate, is reached only by a
+   change touching it; the units its suite maps a change onto are mandatory in
+   the lanes already.
 2. **What the pull request runs.** The plan is the one the lanes of a pull
    request with no `ci:` label would pack, from `planOver` in
    `base/ci/src/ci-lane.ts`, against the manifest the checked-out commit
@@ -644,8 +667,12 @@ workstation and its checkout are as their owner set them up. Each such
 capability says instead what the machine lacks of what it would provide, and a
 unit whose suite needs something the machine lacks is set apart before the
 budget is charged, so that a failure the machine causes is not reported as the
-change's. A dry run lists such units, with what is missing, among those left
-out.
+change's. A dry run names such units, under what is missing, among those left
+out. Every unit left out is named, and the last line of the output says how many
+units and tests neither the pull request nor the run covers: how many the time
+limit left out, and how many the run sets apart on this machine. It does not
+count what a stopped run did not get to, which a warning of its own reports.
+Under those set apart stand the commands that run the Rust test programs among them.
 
 Each batch is judged by `judgeBatch` in `base/ci/src/ci-lane.ts`, as a pull
 request's lane judges it, with the tests a flake rate excuses on the default

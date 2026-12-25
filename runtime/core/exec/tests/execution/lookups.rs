@@ -1,6 +1,9 @@
 //! A lookup in a handler reads only the rows it returns, however its key is
 //! written (LANG-126).
-use super::*;
+use super::{
+    row_labels::{PUBLIC, Tasks},
+    *,
+};
 use commonfabric_core_exec::{Reference, runtime::Run};
 use commonfabric_core_ir::identity::Id;
 
@@ -10,6 +13,8 @@ interface Person { name: string; status: "open" }
 interface Task {
   name: string; number: number; status: "open" | "done";
   owner: Person; by: Principal; parent?: Task; due?: number;
+  closed?: string | null; note?: string | null; size?: number | null;
+  level: "low" | "high" | null; back: Person | null;
 }
 interface State { tasks: Task[]; people: Person[]; wanted: string }
 const OPEN = "open";
@@ -83,7 +88,20 @@ impl Lookup {
                     }),
                 ),
             ];
+            let null = |yes: bool, value: Value| {
+                let (tag, value) = if yes { (0, Value::Null) } else { (1, value) };
+                let payload = Datum::new(value, lookup.labels.public());
+                Value::Union { tag, payload }
+            };
+            let other = id != FOUND;
+            fields.push(("level", null(other, Value::Enum(0))));
+            fields.push(("back", null(other, lookup.reference("people", id / 2))));
             if id > 1 {
+                // The task to find has `null` in one field and `-0` in another.
+                let size = if other { id.into() } else { -0.0 };
+                fields.push(("closed", null(!other, text("c", id))));
+                fields.push(("note", null(other, text("t", id))));
+                fields.push(("size", null(false, Value::Number(Number::new(size)))));
                 fields.push(("parent", lookup.reference("tasks", id / 2)));
                 fields.push(("due", number));
             }
@@ -195,6 +213,7 @@ impl Lookup {
         let issuer = oracle_value(&Datum::new(issuer, self.labels.public()));
         world.context.insert(ContextValue::Principal, issuer);
         let environment = Environment {
+            delegate: None,
             origin: Default::default(),
             world: &world,
             clearance: alice.clearance(),
@@ -382,6 +401,85 @@ fn spellings() -> Vec<(&'static str, &'static str, &'static str)> {
             "({ key }, s) => s.tasks.filter((t) => t.parent === key).length",
             "task",
         ),
+        (
+            name,
+            "(_, s) => s.tasks.filter((t) => t.closed === null).length",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => s.tasks.filter((t) => t.closed === null && t.name === key).length",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => s.tasks.filter((t) => t.note === key).length",
+            "name",
+        ),
+        (
+            "string | null",
+            "({ key }, s) => s.tasks.filter((t) => t.closed === key).length",
+            "null",
+        ),
+        (
+            "Task",
+            "({ key }, s) => s.tasks.filter((t) => t.level === key.level).length",
+            "task",
+        ),
+        (
+            name,
+            "(_, s) => s.tasks.filter((t) => t.size === 0).length",
+            "name",
+        ),
+        (
+            name,
+            "(_, s) => s.tasks.filter((t) => t.level === \"high\").length",
+            "name",
+        ),
+        (
+            "Person",
+            "({ key }, s) => s.tasks.filter((t) => t.back === key).length",
+            "person",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                for (const id of [key]) {
+                    if (!s.tasks.some((t) => t.name === id)) continue;
+                    n++;
+                }
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                for (let i = 0; i < 1; i += s.tasks.filter((t) => t.name === key).length) n++;
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                while (n < 1) n += s.tasks.filter((t) => t.name === key).length;
+                return n;
+            }",
+            "name",
+        ),
+        (
+            name,
+            "({ key }, s) => {
+                let n = 0;
+                do { if (s.tasks.some((t) => t.name === key)) n++; } while (n < 1);
+                return n;
+            }",
+            "name",
+        ),
     ]
 }
 
@@ -392,6 +490,10 @@ fn key(lookup: &Lookup, kind: &str) -> Value {
         "record" => Value::Record([(0, Datum::new(name, lookup.labels.public()))].into()),
         "task" => lookup.reference("tasks", FOUND),
         "person" => lookup.reference("people", FOUND / 2),
+        "null" => Value::Union {
+            tag: 0,
+            payload: Datum::new(Value::Null, lookup.labels.public()),
+        },
         _ => panic!("{kind}"),
     }
 }
@@ -428,6 +530,67 @@ fn a_lookup_reads_only_the_rows_it_returns() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+fn a_lookup_by_nan_finds_no_row() {
+    for field in ["number", "due", "size"] {
+        let handler = format!("({{ key }}, s) => s.tasks.filter((t) => t.{field} === key).length");
+        let mut lookup = Lookup::new("number", &handler, 8);
+        let nan = || Value::Number(Number::new(f64::NAN));
+        let payload = Datum::new(nan(), lookup.labels.public());
+        let size = Value::Union { tag: 1, payload };
+        lookup.insert(
+            "tasks",
+            8,
+            [("number", nan()), ("due", nan()), ("size", size)],
+        );
+        let expected = lookup.expected(nan()).result.unwrap();
+        let expected = matches!(&*expected.value, oracle::Value::Number(n) if n.bits() == 0);
+        let found = lookup.run(nan()).result.unwrap();
+        let found = matches!(&*found.value, Value::Number(n) if n.bits() == 0);
+        assert!(expected && found, "{field}: {expected} {found}");
+    }
+}
+
+/// No row passes the filter for a group of `NaN`, so reading its first row stops
+/// as `throw` does. A group query takes the first of the rows with `NaN`
+/// (LANG-153).
+#[test]
+fn a_group_of_nan_has_a_first_row_only_in_a_group_query() {
+    let first = |rows: &str, field: &str| {
+        format!(
+            "[...new Set({rows}.map((t) => t.{field}))].map((n) => {rows}
+                .filter((t) => t.{field} === n).toSorted((a, b) => b.{field} - a.{field})[0])"
+        )
+    };
+    let nan = || Value::Number(Number::new(f64::NAN));
+
+    let handler = format!("({{ key }}, s) => {}.length", first("s.tasks", "number"));
+    let mut lookup = Lookup::new("number", &handler, 8);
+    assert!(lookup.expected(nan()).result.is_ok());
+    assert!(lookup.run(nan()).result.is_ok());
+    lookup.insert("tasks", 8, [("number", nan())]);
+    let expected = lookup.expected(nan()).result.unwrap_err();
+    assert_eq!(expected.fault, oracle::RunFault::Range);
+    let found = lookup.run(nan()).result.unwrap_err();
+    assert_eq!(found.fault, RunFault::Range);
+
+    let list = format!(
+        "{{ list: {}.map((t) => ({{ text: t.text }})) }}",
+        first("s.tasks", "rank")
+    );
+    let mut tasks = Tasks::new(&list);
+    tasks.insert(1, PUBLIC, "a", None);
+    tasks.insert(2, PUBLIC, "b", None);
+    let row = tasks.world.rows.values_mut().last().unwrap();
+    let rank = row
+        .fields
+        .values_mut()
+        .find(|field| matches!(&*field.value, Value::Number(_)))
+        .unwrap();
+    rank.value = nan().into();
+    assert_eq!(tasks.list().unwrap().rows.len(), 2);
 }
 
 #[test]

@@ -32,16 +32,12 @@ commonfabric_core_oplib::select_build! {
             };
         }
 
-        fn stored_null(_: std::marker::PhantomData<TypeId>) -> PlanRejection {
-            PlanRejection::StoredNull
-        }
         #[cfg(target_arch = "wasm32")]
         type TypePairs = commonfabric_core_kernel::index::Index<(TypeId, TypeId), bool>;
         #[cfg(not(target_arch = "wasm32"))]
         type TypePairs = std::collections::BTreeMap<(TypeId, TypeId), bool>;
     }
     full {
-        use reasons::StoredNull as stored_null;
         type TypePairs = std::collections::BTreeMap<(TypeId, TypeId), bool>;
     }
 }
@@ -55,7 +51,7 @@ mod facts;
 mod flows;
 mod imports;
 mod member_query;
-pub use member_query::{MemberQuery, MemberResult, Translation};
+pub use member_query::{MemberColumn, MemberQuery, MemberResult, Translation};
 mod lookup;
 mod profile;
 mod query;
@@ -63,7 +59,12 @@ pub use lookup::{Equality, Lookup, ReferenceLookup, member_lookup, reference_loo
 pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
-pub use sections::{drawing_attribute, safe_preview_url, safe_property, safe_url, url_parameter};
+pub use sections::{
+    computed_drawing_attribute, drawing_attribute, drawing_element, safe_preview_url,
+    safe_property, safe_url, url_parameter,
+};
+mod viewer;
+pub use viewer::{drawn_properties, emptied_property, viewer_property};
 
 pub use commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE;
 use derivations::VerifiedLabels;
@@ -161,7 +162,6 @@ rejections! {
     TypeDepth,
     RecursiveValueType,
     NonCanonicalFloat,
-    StoredNull(TypeId),
     StoredCollection(TypeId),
     UnknownType(TypeId),
     UnknownRelation(RelationId),
@@ -245,7 +245,6 @@ rejections! {
 impl From<CodecError> for PlanRejection {
     fn from(value: CodecError) -> Self {
         match value {
-            CodecError::FunctionLocalType(ty) => stored_null(ty),
             CodecError::LimitExceeded => Self::SizeLimit,
             CodecError::InvalidFloat => Self::NonCanonicalFloat,
             other => diagnostics::Encoding(other),
@@ -298,6 +297,7 @@ struct Artifacts {
     regexes: CompiledRegexes,
     labels: VerifiedLabels,
     editors: editors::Editors,
+    listed_attributes: bool,
 }
 
 enum Checks<'a> {
@@ -385,6 +385,10 @@ impl<'a> PlanSchema<'a> {
         if hash != expected {
             return Err(PlanRejection::HashMismatch);
         }
+        #[cfg(feature = "measure")]
+        if UNDECLARED.lock().expect("refused plans").contains(&hash) {
+            return Err(PlanRejection::SizeLimit);
+        }
         let budget = schema::Budget::default();
         check_sections(plan, imports, &budget, true)
             .map_err(|failure| budget.rejection(failure))?;
@@ -402,6 +406,19 @@ impl<'a> PlanSchema<'a> {
 }
 
 impl<'a> VerifiedPlan<'a> {
+    /// Applies the rules that only a plan entering a space must meet: the
+    /// attribute list, and a stored file for every `src`. A space verifies its
+    /// stored plans whenever it opens, so a plan that an earlier compiler
+    /// produced must still verify there. The renderer refuses what such a plan
+    /// sets against these rules.
+    pub fn admit_new(&self) -> Admission<()> {
+        if self.checks.get().listed_attributes {
+            Ok(())
+        } else {
+            Err(PlanRejection::InvalidTemplate)
+        }
+    }
+
     /// Whether the function uses the entry slot, including passing it to another block.
     pub fn reads_parameter(&self, function: FunctionId, parameter: ParameterId) -> bool {
         self.checks.get().parameter_reads[function.0 as usize] & (1 << parameter.0) != 0
@@ -534,6 +551,33 @@ impl<'a> VerifiedPlan<'a> {
     }
 }
 
+/// An owned plan that passed the checks for a stored predecessor, which leave
+/// out some that a running plan must pass. It has no way to run, so it can
+/// stand for a plan that this build refuses.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct StoredPlan {
+    plan: ExecutablePlan,
+    hash: PlanHash,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StoredPlan {
+    /// Decodes a stored frame and checks its hash and declarations.
+    pub fn read(bytes: &[u8], expected: PlanHash, imports: &[&StoredPlan]) -> Admission<Self> {
+        let (plan, hash) = decode_hashed_executable(bytes).map_err(|error| error.rule)?;
+        let imports = imports.iter().map(|p| (p.hash, &p.plan)).collect();
+        PlanSchema::stored_schema(&plan, expected, imports)?;
+        Ok(Self { plan, hash })
+    }
+
+    pub fn schema(&self) -> PlanSchema<'_> {
+        PlanSchema {
+            plan: &self.plan,
+            hash: self.hash,
+        }
+    }
+}
+
 /// An owned executable plan admitted against a supplied content hash.
 #[derive(Debug)]
 pub struct InstalledPlan {
@@ -573,7 +617,7 @@ impl InstalledPlan {
         if hash != expected {
             return Err(PlanRejection::HashMismatch);
         }
-        let checks = Checks::Owned(check_plan(&plan, imports)?);
+        let checks = Checks::Owned(check_plan(&plan, hash, imports)?);
         Ok(Self { plan, hash, checks })
     }
 
@@ -678,14 +722,33 @@ pub fn verify_plan_with_imports<'a>(
     imports: &[&InstalledPlan],
 ) -> Admission<VerifiedPlan<'a>> {
     let hash = executable_hash(plan)?;
-    let checks = Checks::Owned(check_plan(plan, imports)?);
+    let checks = Checks::Owned(check_plan(plan, hash, imports)?);
     Ok(VerifiedPlan {
         schema: PlanSchema { plan, hash },
         checks,
     })
 }
 
-fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Admission<Artifacts> {
+/// Plans that a test has this build refuse, as a build with a stricter rule
+/// would. A stored plan still supplies its declarations to an upgrade.
+#[cfg(feature = "measure")]
+pub static REFUSED: std::sync::Mutex<std::collections::BTreeSet<PlanHash>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Plans whose declarations a test has this build refuse as well.
+#[cfg(feature = "measure")]
+pub static UNDECLARED: std::sync::Mutex<std::collections::BTreeSet<PlanHash>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn check_plan(
+    plan: &ExecutablePlan,
+    #[cfg_attr(not(feature = "measure"), expect(unused_variables))] hash: PlanHash,
+    imports: &[&InstalledPlan],
+) -> Admission<Artifacts> {
+    #[cfg(feature = "measure")]
+    if REFUSED.lock().expect("refused plans").contains(&hash) {
+        return Err(PlanRejection::SizeLimit);
+    }
     let budget = schema::Budget::default();
     check_sections(plan, installed_schemas(imports), &budget, false)
         .map_err(|failure| budget.rejection(failure))
@@ -695,6 +758,10 @@ fn installed_schemas<'a>(imports: &[&'a InstalledPlan]) -> Vec<(PlanHash, &'a Ex
     imports.iter().map(|p| (p.hash, &p.plan)).collect()
 }
 
+/// Counts the plans checked in isolated measurements.
+#[cfg(feature = "measure")]
+pub static CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Checks the schema and its dependent sections against one shared work budget.
 fn check_sections(
     plan: &ExecutablePlan,
@@ -702,6 +769,8 @@ fn check_sections(
     budget: &schema::Budget,
     predecessor: bool,
 ) -> Check<Artifacts> {
+    #[cfg(feature = "measure")]
+    CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     require(
         plan.header.execution_profile.is_supported(),
         reasons::UnsupportedExecutionProfile(plan.header.execution_profile),
@@ -728,6 +797,7 @@ fn check_sections(
         labels,
         editors,
         person_inputs,
+        listed_attributes: schema.listed_attributes.get(),
     })
 }
 
@@ -757,6 +827,7 @@ mod kind {
     pub const INDEX: u16 = INT | NUMBER;
     pub const NUMERIC: u16 = INDEX | DECIMAL;
     pub const ORDERED: u16 = BOOL | NUMERIC | STRING | DATE_TIME_ENUM | OPAQUE;
+    pub const DRAWN: u16 = BOOL | INDEX | STRING | DATE_TIME_ENUM;
     pub const NATIVE: u16 = UNIT | BOOL | INDEX | STRING | PRINCIPAL | DATE_TIME_ENUM | REASON;
 
     pub fn accepts(ty: &TypeDef, mask: u16) -> bool {

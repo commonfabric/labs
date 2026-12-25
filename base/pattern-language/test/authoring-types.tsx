@@ -5,6 +5,7 @@ import {
   agent,
   type AnyOf,
   type AuthoredByCurrentUser,
+  type AuthoredForCurrentUser,
   type Available,
   type CfcExpiresAtom,
   type CfcPromptSlotBoundAtom,
@@ -90,6 +91,7 @@ export type HasSeparateExpiry = Assert<Assignable<Confidentiality[1], Friday>>;
 export type ExpiryInOr = Assert<Assignable<Friday, Alternatives[number]>>;
 
 type Authored = AuthoredByCurrentUser<string>;
+type AuthoredFor = AuthoredForCurrentUser<string>;
 type Represented = RepresentsCurrentUser<string>;
 type Writer = WriteAuthorizedBy<string, CurrentPrincipal>;
 export type AuthorSubject = Assert<
@@ -98,6 +100,14 @@ export type AuthorSubject = Assert<
     readonly subject: CurrentPrincipal;
   }>
 >;
+export type AuthoredForSubject = Assert<
+  Assignable<Metadata<AuthoredFor>["addIntegrity"][0], {
+    readonly kind: "authored-for";
+    readonly subject: CurrentPrincipal;
+  }>
+>;
+// @ts-expect-error The weaker declaration cannot stand in for authorship.
+export type AuthoredForAsAuthorship = Assert<Assignable<AuthoredFor, Authored>>;
 export type RepresentedSubject = Assert<
   Assignable<Metadata<Represented>["addIntegrity"][0], {
     readonly kind: "represents-principal";
@@ -191,12 +201,10 @@ export const thenableBody = handler<void, object>(
   (): PromiseLike<unknown> => Promise.resolve(),
 );
 export const nullableEvent = handler<{ text: string | null }, object>(
-  // @ts-expect-error An event payload type cannot contain null.
   () => {},
 );
 export const nullableWrite = handler<void, { title: Writable<string | null> }>(
-  // @ts-expect-error A writable field type cannot contain null.
-  () => {},
+  (_, { title }) => title.set(title.get() === null ? "title" : null),
 );
 
 export const handlesDecodedValue = pattern<
@@ -448,6 +456,10 @@ export const presentation = (
             <circle cx={10} cy={10} r={2} />
             <rect width={4} height={5} />
             <line x1={0} y1={0} x2={4} y2={5} />
+            <ellipse cx={4} cy={5} rx="2" ry={1} fillOpacity={0.5} />
+            <polyline points="0,0 4,5" stroke-opacity="0.5" />
+            <polygon points="0,0 4,5 4,0" />
+            {[1].length > 1 && <circle r={2} />}
           </g>
         </svg>
       </cf-card>
@@ -509,8 +521,9 @@ export function connectorTypes(active: boolean) {
   fetchJson<ConnectorRating[]>({ url: active ? "/ratings" : undefined });
   // @ts-expect-error A decoded reply cannot construct an instance reference.
   fetchJson<{ target: InstanceRef<ConnectorRating> }>({ url: "/ratings" });
-  // @ts-expect-error Optional data can be absent but cannot be null.
   generateObject<{ score?: number | null }>(request);
+  // @ts-expect-error A part of a reply cannot be null in every case.
+  generateObject<{ score: null }>(request);
   const save = handler<ConnectorRating, object>((event) => ({
     saved: event.confidence,
   }));
@@ -563,8 +576,6 @@ pattern<object>(() => ({ [UI.terminal]: 42 }));
 pattern<object>(() => ({ [UI.kiosk]: true }));
 // @ts-expect-error A computed presentation in an inferred result also takes a view.
 pattern(() => ({ [UI.kiosk]: "invalid" }));
-// @ts-expect-error A symbol index cannot hide nullable data.
-pattern<{ data: Record<symbol, string | null> }>(() => ({}));
 
 pattern(({ page }: PatternState<{ page: InstanceRef<{ title: string }> }>) => {
   const terminalView = <span>{page.title}</span>;

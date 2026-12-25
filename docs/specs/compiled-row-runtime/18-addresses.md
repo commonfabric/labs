@@ -111,8 +111,9 @@ lists what does.
   1. After an instance, one token names an export. A local declaration
      reserves its name. Only an absent name follows a plan's instance
      spread to the authenticated provider, with the same principal and
-     access checks at each step. A refusal, a failed lookup, a repeated
-     instance, or a path requiring more than sixteen edges ends resolution.
+     access checks at each step. A refusal, a failed lookup, an input that
+     the principal may not read, a repeated instance, or a path requiring
+     more than sixteen edges ends resolution.
      The canonical address names the declaring instance. More than one
      token designates nothing.
   2. After a row, each token names a field of the row's type, then a
@@ -233,9 +234,23 @@ lists what does.
   string is a relative reference (ADDR-12) and is never read as an earlier
   form.
 - **ADDR-21.** A link of a product that designates something in a space
-  contains the canonical address as one percent-encoded component. A
-  product adds its own state, such as which panel is open, beside the
-  address and not inside it.
+  contains the canonical address as one percent-encoded component, except
+  that a link whose path is the address, alone or after a fixed prefix,
+  leaves out the scheme and the authority where that deployment serves
+  the page. The path then holds the rest of the canonical address as
+  ADDR-11 writes it. A reader of such a path accepts both forms, takes a
+  missing authority from the location's host, and gives every other part
+  of the product the whole address. A product adds its own state, such as
+  which panel is open, beside the address and not inside it.
+
+  ```text
+  address    cf://bakery.example/did:peer:3zQmBakerySpace/orders
+  its page   https://bakery.example/did:peer:3zQmBakerySpace/orders
+  elsewhere  https://shop.example/cf%3A%2F%2Fbakery.example%2Fdid%3Apeer%3A3zQmBakerySpace%2Forders
+  ```
+
+  A deployment serves the page for both forms. The first component of the
+  short form begins with `did:`, and no other path of a deployment does.
 
 ```rust
 // Shown for illustration only.
@@ -335,6 +350,12 @@ enum Kind {
   was never sent, and never resolved, is refused as CLIENT-18 says.
   After a resolution that found it, the same event is admitted. After a
   resolution that did not find it, the event is refused.
+- **T-ADDR-11. Links.** Every canonical address in the file of vectors is
+  written as the path of a page on its own deployment and on another, and
+  reading the path with the page's host returns equal bytes. An empty
+  component, a trailing slash, an escaped slash between components, and a
+  whole address followed by another component are refused. A deployment
+  serves the page for both forms, with and without `.embed`.
 
 ## Interfaces to other modules
 

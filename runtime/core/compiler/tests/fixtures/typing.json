@@ -129,19 +129,19 @@
   ],
   "storage": [
     [
-      "Type error",
+      "ok",
       "import {handler,pattern} from '@commonfabric/pattern-language'; interface Row { a:{note:string|null} }"
     ],
     [
-      "Type error",
+      "ok",
       "import {handler,pattern} from '@commonfabric/pattern-language'; handler<{x:null},{}>(()=>{})"
     ],
     [
-      "Type error",
+      "ok",
       "import {handler,pattern} from '@commonfabric/pattern-language'; pattern<{f:(n:null)=>number[]},{}>(()=>({}))"
     ],
     [
-      "Type error",
+      "ok",
       "import {handler,pattern} from '@commonfabric/pattern-language'; pattern<{}, {x:null}>(()=>({x:null}))"
     ],
     [
@@ -149,15 +149,15 @@
       "import {handler,pattern} from '@commonfabric/pattern-language'; pattern<{rows:(string|undefined)[]},{}>(()=>({}))"
     ],
     [
-      "Type error",
+      "ok",
       "import {pattern} from '@commonfabric/pattern-language'; pattern<{}, {x?:number|null}>(()=>({}))"
     ],
     [
-      "Type error",
+      "ok",
       "import {pattern} from '@commonfabric/pattern-language'; pattern<{n:number|null},{}>(()=>({}))"
     ],
     [
-      "Type error",
+      "ok",
       "import {handler} from '@commonfabric/pattern-language'; handler<{x:{y:(null|string)[]}},{}>(()=>{})"
     ],
     [
@@ -297,6 +297,14 @@
       "function count(){const [[a,b=a]=[1,2]]=[[1,2]];return b}"
     ],
     [
+      "ok",
+      "function count(){const [a,[b]]=['x',[2,true]];const n:number=b;return a+n.toString()}"
+    ],
+    [
+      "Type error",
+      "function count(){const [a,b=a]=[1,2].slice();return b}"
+    ],
+    [
       "Type error",
       "const price=1; function cost(){if(true){return price} let price=2;return price}"
     ],
@@ -337,8 +345,12 @@
       "const box={weight:1}; const crate={weight:2,...box}"
     ],
     [
+      "ok",
+      "function weigh(box:{weight?:number}):{weight:string|number}{return {weight:'heavy',...box}}"
+    ],
+    [
       "Type error",
-      "function weigh(box:{weight?:number}){return {weight:'heavy',...box}}"
+      "function weigh(box:{weight?:number}):{weight:string}{return {weight:'heavy',...box}}"
     ],
     [
       "ok",
@@ -542,16 +554,36 @@
     ],
     [
       "ok",
-      "function first<T>(values:T[]):T{return values[0]} const count=first([1,2]); const name=first(['cake'])"
+      "function first<T>(values:T[]):T|undefined{return values[0]} const count=first([1,2]); const name=first(['cake'])"
     ],
     [
       "ok",
       "const weights=[{n:1},{n:2}].filter(({n})=>n>0).map(function (item){return item.n})"
+    ],
+    [
+      "ok",
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); const link:string|undefined=page.result?.headers.get('Link'); const ok:boolean=page.result?.ok??false; const status:number=page.result?.status??0; return {out:ok?`${status}${link??''}`:page.result?.text??''}})"
+    ],
+    [
+      "Type error",
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); return {out:page.result?.headers.get('Link')}})"
+    ],
+    [
+      "EFFECT-75",
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); return {out:page.result?.headers.get('ETag')??''}})"
+    ],
+    [
+      "Type error",
+      "import {fetch,pattern} from '@commonfabric/pattern-language'; export default pattern<{},{out:string}>(()=>{const page=fetch({url:'/',responseHeaders:['Link']}); const text:string|undefined=page.result; return {out:text??''}})"
     ]
   ],
   "substitutions_and_guards": [
     [
       "ok",
+      "function f<T,U>(a:T[],g:(x:T|undefined)=>U):U{return g(a[0])}const n:number=f(['x'],x=>x?.length??0);"
+    ],
+    [
+      "Type error",
       "function f<T,U>(a:T[],g:(x:T)=>U):U{return g(a[0])}const n:number=f(['x'],x=>x.length);"
     ],
     [

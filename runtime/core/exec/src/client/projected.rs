@@ -2,8 +2,13 @@
 //! bindings as a top-level subscription. Mount identity includes the parent
 //! slot, so repeated occurrences of one instance keep separate DOM nodes.
 
+use std::cell::OnceCell;
+
 use super::*;
-use crate::render::{ChildKey, Command, Parent, SlotRef, replaced};
+use crate::{
+    cfc,
+    render::{ChildKey, Command, Parent, SlotRef, replaced},
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn scalar(value: &Datum) -> bool {
@@ -224,11 +229,17 @@ pub(super) fn scene_owners(
     Ok(result)
 }
 
+/// The rows of the last delivery, by view query and row.
+type Confirmed<'a> = PlanTable<(QueryId, Id), &'a crate::eval::OutputRow>;
+
 // A filtered selector removes its region even though the delivery still
-// contains the slots below it. Regions inherit their row, while lists
-// switch to the rows of their own delivered window.
+// contains the slots below it. Until the server evaluates a session edit, the
+// delivery also contains the slots of the arm that the `confirmed` row
+// selects. Regions inherit their row, while lists switch to the rows of their
+// own delivered window.
 fn hidden_region(
     eval: &Evaluator,
+    confirmed: Option<&Confirmed>,
     template: TemplateId,
     row: &crate::eval::OutputRow,
     target: &views::Mount,
@@ -237,6 +248,8 @@ fn hidden_region(
 ) -> Result<bool, Refusal> {
     let plan = eval.plan();
     let (_, parameters) = eval.delivered.ok_or(Refusal::Missing)?;
+    let query = plan.views[&plan.templates[&template].view].query;
+    let confirmed = confirmed.and_then(|rows| rows.get(&(query, row.id)));
     let mut outside_window = false;
     let mut pending = vec![(template, row.id == target.row)];
     let mut seen = PlanKeys::new();
@@ -255,10 +268,24 @@ fn hidden_region(
                     selector,
                     arms,
                     default,
-                } if id != template
-                    || !row.fields()?.contains_key(&def.holes[selector].field.0) =>
-                {
-                    for &arm in arms.values().chain(default) {
+                } => {
+                    let selected = |row: &crate::eval::OutputRow| {
+                        let value = row.fields()?.get(&def.holes[selector].field.0);
+                        Ok(value.map(|value| render::selected(value, arms, *default)))
+                    };
+                    let hidden: Vec<_> = if id != template {
+                        arms.values().chain(default).copied().collect()
+                    } else if let Some(shown) = selected(row)? {
+                        let previous = confirmed.map(|row| selected(row)).transpose()?.flatten();
+                        previous
+                            .filter(|arm| *arm != shown)
+                            .flatten()
+                            .into_iter()
+                            .collect()
+                    } else {
+                        arms.values().chain(default).copied().collect()
+                    };
+                    for arm in hidden {
                         if arm == target.template && owns_row {
                             return Ok(true);
                         }
@@ -315,6 +342,9 @@ fn hidden_region(
     }
     Ok(false)
 }
+
+/// Shown where a member cannot be drawn.
+const UNAVAILABLE: &str = "This item is not available.";
 
 #[derive(Clone)]
 struct Entry {
@@ -404,6 +434,8 @@ impl Windows {
         root: &Subscription,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
         mounts: &[views::Mount],
+        undrawn: &[views::Undrawn],
+        confirmed: &views::Delivered,
         evaluator: &Evaluator,
         roots: &mut RenderBatch,
         labels: &mut LabelDictionary,
@@ -433,7 +465,16 @@ impl Windows {
         // Parent ordinals index the delivered mounts, including omitted subtrees
         // and scalar slots. Only rendered views have an entry for gesture routing.
         let mut owner_images = PlanTable::new();
+        let confirmed_rows = OnceCell::new();
+        let by_row = || {
+            let mut rows = Confirmed::new();
+            for ((query, _), output) in confirmed {
+                rows.extend(output.rows.iter().map(|row| ((*query, row.id), row)));
+            }
+            rows
+        };
         let mut rendered: Vec<Option<usize>> = vec![None; mounts.len()];
+        let mut policies = PlanTable::new();
         'mount: for (index, m) in mounts.iter().enumerate() {
             let host_plan = if m.parent == 0 {
                 root.plan
@@ -533,8 +574,13 @@ impl Windows {
                     };
                     &nested
                 };
-                for (_, node, row) in owners {
-                    if hidden_region(eval, node.template, row, m, labels, counters)? {
+                // A region keeps its row, so the row that the slot names comes first.
+                let inside = owners.clone().filter(|(_, _, row)| row.id == m.row);
+                let others = owners.filter(|(_, _, row)| row.id != m.row);
+                for (_, node, row) in inside.chain(others) {
+                    // Session edits change the root's own rows only.
+                    let confirmed = (parent == 0).then(|| confirmed_rows.get_or_init(by_row));
+                    if hidden_region(eval, confirmed, node.template, row, m, labels, counters)? {
                         continue 'mount;
                     }
                 }
@@ -620,7 +666,12 @@ impl Windows {
             let mut image = views::Image::new();
             views::apply(&mut image, &m.changes)?;
             let delivered = views::restore(&child, &image, labels)?;
-            let world = World::default();
+            // The delivery does not name the space of a member of another space.
+            let own = policies
+                .entry(m.plan)
+                .or_insert_with(|| cfc::PartPolicies::new(&child, &root.session, None, labels));
+            let mut world = World::default();
+            own.enter(&mut world);
             let bindings = Default::default();
             let authority = Default::default();
             let mut eval = Evaluator::new(
@@ -703,6 +754,67 @@ impl Windows {
                 plan: m.plan,
                 verbs,
             });
+        }
+        for place in undrawn {
+            // An ancestor of the place can be hidden, as for a window.
+            let (parent, host) = if place.parent == 0 {
+                (0, root.plan)
+            } else {
+                let index = place.parent as usize - 1;
+                let Some(entry) = *rendered.get(index).ok_or(Refusal::Missing)? else {
+                    continue;
+                };
+                (self.entries[entry].id, self.entries[entry].plan)
+            };
+            let host = plans.get(&host).ok_or(Refusal::Missing)?.verified();
+            let definition = host
+                .templates
+                .get(&place.template)
+                .ok_or(Refusal::Missing)?;
+            let slots = sites(&definition.root);
+            let Some(TemplateNode::MemberView { member: hole, .. }) =
+                slots.get(place.slot as usize)
+            else {
+                return Err(Refusal::InvalidInput);
+            };
+            let field = definition.holes[hole].field;
+            let owner = self.addresses.iter().find(|(p, addr)| {
+                let node = if parent == 0 {
+                    nodes.get(addr).copied()
+                } else {
+                    self.renderer
+                        .mounted(addr)
+                        .and_then(|(id, node)| (id == parent).then_some(node))
+                };
+                *p == parent
+                    && node.is_some_and(|node| {
+                        node.template == place.template
+                            && node.row.as_ref().is_some_and(|row| {
+                                // A pending gesture can have cleared the reference.
+                                row.id == place.row
+                                    && row.fields().is_ok_and(|fields| {
+                                        fields.get(&field.0).and_then(member).is_some()
+                                    })
+                            })
+                    })
+            });
+            let Some((_, owner)) = owner else {
+                continue;
+            };
+            let mut slot = SlotRef {
+                instance: owner.clone(),
+                slot: place.slot,
+            };
+            if parent == 0 {
+                *slots::explicit(&mut slot.instance) |= slots::CHILD;
+            }
+            if !old_texts.contains(&slot) || !self.retained(&slot, subscriptions, id, &regions) {
+                output.push(Command::Minimum {
+                    parent: slot.clone(),
+                    text: Some(Datum::new(Value::Text(UNAVAILABLE.into()), labels.public())),
+                });
+            }
+            self.texts.push(slot);
         }
         let mut removals = vec![];
         for parent in old_texts {

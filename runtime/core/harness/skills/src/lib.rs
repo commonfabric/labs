@@ -21,8 +21,8 @@ use commonfabric_core_kernel::join_labels;
 use harness_loop::{BoxFuture, Call, Fault, Opening, Provider};
 use harness_records::{
     Boundary, CallId, Class, Content, DescribedTool, Digest, Disposition, EffectClass, Health,
-    IngestSource, Label, ModelView, ProviderEntry, ProviderSource, RunsIn, SessionId, Span,
-    ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
+    IngestSource, Label, ModelView, ProviderEntry, ProviderSource, RunsIn, SessionId, Source,
+    SourceRead, Span, ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
 };
 use registry::{Pin, Registry};
 use script::Scripts;
@@ -200,7 +200,16 @@ fn resource(
         "digest": digest, "changed": changed, "binary": text.is_none(),
         "truncated": text.is_some() && bytes.len() > max
     });
-    quoted(visible, fields)
+    let whole = text.is_some_and(|s| s.len() <= max);
+    let mut out = quoted(visible, fields);
+    out.sources = vec![SourceRead {
+        source: Source::File {
+            path: format!("{}/{path}", input["skill"].as_str().unwrap_or_default()),
+            digest: digest.clone(),
+        },
+        whole,
+    }];
+    out
 }
 
 /// Joins `labels` into the outcome's. An outcome with material the kernel

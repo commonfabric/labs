@@ -7,7 +7,7 @@ use super::{
     layout,
     restore::read_restore,
 };
-use crate::lifecycle::chain::Revocations;
+use crate::lifecycle::{Sessions, chain::Revocations};
 use crate::peers::watch::RuleWatch;
 use crate::{HostResult, auth::decode_hex};
 use commonfabric_core_identity::{DelegationId, MlDsa65Did, Revocation, Target};
@@ -15,7 +15,7 @@ use commonfabric_core_ir::plan::LineageId;
 use commonfabric_core_store::watermarks::ExportKey;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::{
     fs,
     path::Path,
@@ -34,7 +34,16 @@ pub struct Follow {
 type Stream = (SpaceId, SpaceId, SpaceId, SpaceId);
 type Drains = std::collections::BTreeMap<Stream, std::sync::Weak<Mutex<()>>>;
 
-pub struct Catalog(Mutex<Connection>, Mutex<Drains>);
+pub struct Catalog(Mutex<Connection>, Mutex<Drains>, OnRecord);
+
+/// The revocations that the database holds, for the checks of a running
+/// server. The two target domains have distinct widths: a 16-byte delegation
+/// ID or a 32-byte delegate digest.
+struct OnRecord {
+    targets: RwLock<BTreeSet<(SpaceId, Vec<u8>)>>,
+    /// The sessions that a revocation can end, once the server has any.
+    sessions: OnceLock<Sessions>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct RuleCut {
@@ -61,8 +70,16 @@ pub struct Active {
 impl Catalog {
     pub fn open(root: &Path, import: bool) -> HostResult<Self> {
         commonfabric_core_store::binding::initialize_sqlite()?;
-        let mut db = Connection::open(root.join("catalog.sqlite"))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        let file = root.join("catalog.sqlite");
+        let mut db = Connection::open(&file)
+            .and_then(|db| {
+                db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+                Ok(db)
+            })
+            .map_err(|error| {
+                let file = file.display();
+                format!("Cannot read {file}: {error}. Nothing was removed.")
+            })?;
         if !db
             .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='active'")?
             .exists([])?
@@ -88,6 +105,7 @@ impl Catalog {
             ",
             )?;
             if import {
+                eprintln!("Building {} from the registrations", file.display());
                 import_directory(root, &tx)?;
             }
             tx.commit()?;
@@ -170,7 +188,15 @@ impl Catalog {
             )?;
         }
         tx.commit()?;
-        Ok(Self(Mutex::new(db), Mutex::default()))
+        let targets = db
+            .prepare("SELECT issuer,target FROM revocations")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let on_record = OnRecord {
+            targets: RwLock::new(targets),
+            sessions: OnceLock::new(),
+        };
+        Ok(Self(Mutex::new(db), Mutex::default(), on_record))
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -301,19 +327,6 @@ impl Catalog {
         Ok(())
     }
 
-    /// Indexes revocation proofs from a mounted space's restore journal so
-    /// revocations recorded on another host are honoured locally.
-    pub fn index_revocations(&self, id: SpaceId, proofs: &[Vec<u8>]) -> HostResult<()> {
-        if proofs.is_empty() {
-            return Ok(());
-        }
-        let mut db = self.db();
-        let tx = db.transaction()?;
-        index_proofs(&tx, id, proofs)?;
-        tx.commit()?;
-        Ok(())
-    }
-
     /// Only after data removal. The tombstone and issuer proofs survive.
     pub fn release(&self, id: SpaceId) -> HostResult<()> {
         let mut db = self.db();
@@ -357,29 +370,80 @@ impl Catalog {
         Ok(())
     }
 
+    /// Takes over the revocations in the files of space `id`, which another
+    /// host can have recorded, and ends the sessions that use a delegation
+    /// they revoke.
     pub fn recover_revocations(&self, id: SpaceId, proofs: &[Vec<u8>]) -> HostResult<()> {
-        if !proofs.is_empty() {
-            let mut db = self.db();
-            let tx = db.transaction()?;
-            index_proofs(&tx, id, proofs)?;
-            tx.commit()?;
+        let revocations = self.index_revocations(id, proofs)?;
+        if let Some(sessions) = self.2.sessions.get() {
+            sessions.end_revoked(&revocations);
         }
         Ok(())
     }
 
+    /// As [`Self::recover_revocations`] for a [`Revocations`] provider, which
+    /// must not call the session registry. Each session's next use ends it.
+    pub(super) fn index_revocations(
+        &self,
+        id: SpaceId,
+        proofs: &[Vec<u8>],
+    ) -> HostResult<Vec<Revocation>> {
+        let revocations = decode_proofs(id, proofs)?;
+        if !revocations.is_empty() {
+            self.put_on_record(id, revocations.iter().map(|r| &r.target))?;
+        }
+        Ok(revocations)
+    }
+
+    fn on_record(
+        &self,
+        issuer: &MlDsa65Did,
+        id: DelegationId,
+        delegate: &MlDsa65Did,
+    ) -> Option<bool> {
+        let targets = self.2.targets.read().ok()?;
+        Some(
+            targets.contains(&(issuer.digest(), id.to_vec()))
+                || targets.contains(&(issuer.digest(), delegate.digest().to_vec())),
+        )
+    }
+
+    /// Adds an issuer's revocations to the database and then to the set that
+    /// every check reads.
+    fn put_on_record<'a>(
+        &self,
+        issuer: SpaceId,
+        targets: impl Iterator<Item = &'a Target> + Clone,
+    ) -> HostResult<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for target in targets.clone() {
+            index_target(&tx, issuer, target)?;
+        }
+        tx.commit()?;
+        drop(db);
+        self.2
+            .targets
+            .write()
+            .map_err(|_| "Revocation records unavailable")?
+            .extend(targets.map(|target| (issuer, target_bytes(target))));
+        Ok(())
+    }
+
+    /// The provider that asks this catalog first. `sessions` are those of the
+    /// server that uses the provider.
     pub(super) fn provider(
         self: &Arc<Self>,
         external: Arc<dyn Revocations>,
         directory: std::sync::Weak<super::create::Shared>,
+        sessions: &Sessions,
     ) -> HostResult<Arc<dyn Revocations>> {
-        let db = self.db();
-        let mut query = db.prepare("SELECT issuer,target FROM revocations")?;
-        let local = query
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        self.2
+            .sessions
+            .set(sessions.clone())
+            .map_err(|_| "The directory already has a server")?;
         Ok(Arc::new(IndexedRevocations {
             catalog: self.clone(),
-            local: RwLock::new(local),
             external,
             directory,
         }))
@@ -525,22 +589,73 @@ fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
             _ => return Err("Missing imported record".into()),
         }
     }
+    let mut unpublished = vec![];
+    let mut deleted = vec![];
     for id in entries(&root.join("data"))? {
-        if !tx
-            .prepare("SELECT 1 FROM active WHERE space_id=?")?
-            .exists([id])?
-        {
-            if matches!(read_registration(root, id)?, Registration::Unknown) {
-                super::create::remove_unpublished(root, id)?;
-            } else if let Err(error) =
-                super::create::remove_deleted(root, id, |revoked| index_proofs(tx, id, revoked))
-            {
-                crate::auth::log_error("Cannot remove a deleted space", error);
-                tx.execute("INSERT INTO active VALUES(?1,?1,0)", [id])?;
+        match read_registration(root, id)? {
+            Registration::Active { .. } => {}
+            Registration::Unknown if super::create::unfinished(root, id)? => unpublished.push(id),
+            Registration::Unknown => {
+                return Err(unregistered(root)?.ok_or("Missing registration")?.into());
             }
+            _ => deleted.push(id),
+        }
+    }
+    // Every space with content is registered, so the rest can go.
+    for id in unpublished {
+        super::create::abandon_creation(root, id)?;
+    }
+    for id in deleted {
+        let removed =
+            super::create::remove_deleted(root, id, |revoked| index_proofs(tx, id, revoked));
+        if let Err(error) = removed {
+            crate::auth::log_error("Cannot remove a deleted space", error);
+            tx.execute("INSERT INTO active VALUES(?1,?1,0)", [id])?;
         }
     }
     Ok(())
+}
+
+/// Tells an operator which registrations are missing. The server serves a
+/// space only under its registration, so the directory keeps files that have
+/// none and does not open. Gives nothing if no space with content lacks one.
+pub(super) fn unregistered(root: &Path) -> HostResult<Option<String>> {
+    let mut missing = vec![];
+    for id in entries(&root.join("data"))? {
+        if matches!(read_registration(root, id)?, Registration::Unknown)
+            && !super::create::unfinished(root, id)?
+        {
+            missing.push(id);
+        }
+    }
+    Ok((!missing.is_empty()).then(|| missing_registrations(root, &missing)))
+}
+
+/// Tells an operator what to do about `missing`, whose files have no
+/// registration.
+pub(super) fn missing_registrations(root: &Path, missing: &[SpaceId]) -> String {
+    let records = root.join("records");
+    let mut message = format!(
+        "No registration in {} for {} of the spaces in {}",
+        records.display(),
+        missing.len(),
+        root.join("data").display(),
+    );
+    // The two shards find a file and keep its identifier out of the log.
+    for (n, id) in missing.iter().take(5).enumerate() {
+        let path = layout::sharded_path(Path::new("records"), *id);
+        let shard = path.parent().expect("sharded path").display();
+        let separator = if n == 0 { ":" } else { "," };
+        message.push_str(&format!("{separator} {shard}/…"));
+    }
+    if missing.len() > 5 {
+        message.push_str(", …");
+    }
+    message.push_str(
+        ". Nothing was removed. Restore the files of `records` from the backup that \
+         holds `data`, or move the directories of spaces that you do not want out of `data`.",
+    );
+    message
 }
 
 fn entries(tree: &Path) -> HostResult<Vec<SpaceId>> {
@@ -581,11 +696,9 @@ fn entries(tree: &Path) -> HostResult<Vec<SpaceId>> {
     Ok(ids)
 }
 
-/// The two target domains have distinct widths (16-byte delegation ID or
-/// 32-byte delegate digest). Queries also check the deployment provider.
+/// Queries the catalog and then the deployment provider.
 struct IndexedRevocations {
     directory: std::sync::Weak<super::create::Shared>,
-    local: RwLock<BTreeSet<(SpaceId, Vec<u8>)>>,
     catalog: Arc<Catalog>,
     external: Arc<dyn Revocations>,
 }
@@ -617,52 +730,59 @@ impl Revocations for IndexedRevocations {
         id: DelegationId,
         delegate: &MlDsa65Did,
     ) -> Option<bool> {
-        let local = self.local.read().ok()?;
-        if local.contains(&(issuer.digest(), id.to_vec()))
-            || local.contains(&(issuer.digest(), delegate.digest().to_vec()))
-        {
-            Some(true)
-        } else {
-            drop(local);
+        if self.catalog.on_record(issuer, id, delegate)? {
+            return Some(true);
+        }
+        if self.external.local_only() {
             // IDENT-21. A local index miss says nothing about a foreign issuer.
-            if self.external.local_only() && !self.directory.upgrade()?.hosts_home(issuer.digest())
-            {
+            if !self.directory.upgrade()?.hosts_home(issuer.digest()) {
                 return None;
             }
-            self.external.revoked(issuer, id, delegate)
+            // The home can have put revocations on record just now.
+            if self.catalog.on_record(issuer, id, delegate)? {
+                return Some(true);
+            }
         }
+        self.external.revoked(issuer, id, delegate)
     }
 
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()> {
         self.external.record(issuer, target)?;
-        index_target(&self.catalog.db(), issuer.digest(), target)?;
-        let bytes = match target {
-            Target::Id(link) => link.to_vec(),
-            Target::Delegate(key) => key.digest().to_vec(),
-        };
-        self.local
-            .write()
-            .expect("revocation index")
-            .insert((issuer.digest(), bytes));
-        Ok(())
+        self.catalog
+            .put_on_record(issuer.digest(), std::iter::once(target))
+    }
+}
+
+fn target_bytes(target: &Target) -> Vec<u8> {
+    match target {
+        Target::Id(link) => link.to_vec(),
+        Target::Delegate(key) => key.digest().to_vec(),
     }
 }
 
 fn index_target(db: &Connection, id: SpaceId, target: &Target) -> HostResult<()> {
-    let sql = "INSERT OR IGNORE INTO revocations VALUES(?,?)";
-    match target {
-        Target::Id(link) => db.execute(sql, params![id, link])?,
-        Target::Delegate(key) => db.execute(sql, [id, key.digest()])?,
-    };
+    db.execute(
+        "INSERT OR IGNORE INTO revocations VALUES(?,?)",
+        params![id, target_bytes(target)],
+    )?;
     Ok(())
 }
 
+fn decode_proofs(id: SpaceId, proofs: &[Vec<u8>]) -> HostResult<Vec<Revocation>> {
+    proofs
+        .iter()
+        .map(|bytes| {
+            let proof = Revocation::decode_stored(bytes)?;
+            if proof.issuer.digest() != id {
+                return Err("Invalid revocation issuer".into());
+            }
+            Ok(proof)
+        })
+        .collect()
+}
+
 fn index_proofs(db: &Connection, id: SpaceId, proofs: &[Vec<u8>]) -> HostResult<()> {
-    for bytes in proofs {
-        let proof = Revocation::decode_stored(bytes)?;
-        if proof.issuer.digest() != id {
-            return Err("Invalid revocation issuer".into());
-        }
+    for proof in decode_proofs(id, proofs)? {
         index_target(db, id, &proof.target)?;
     }
     Ok(())
@@ -811,6 +931,18 @@ impl Catalog {
         Self::enqueue_intents(&mut db, Some(source))
     }
 
+    /// Whether a later change of the same source also waits to run the rules of
+    /// the same consumer.
+    pub(super) fn superseded(&self, cause: &PendingRule) -> HostResult<bool> {
+        let cut = cause.cut;
+        Ok(self.db().query_row(
+            "SELECT EXISTS(SELECT 1 FROM rule_queue
+             WHERE consumer=? AND source=? AND (generation,position)>(?,?))",
+            params![cause.consumer, cut.source, cut.generation, cut.position],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(super) fn recover_intents(&self) -> HostResult<()> {
         Self::enqueue_intents(&mut self.db(), None)
     }
@@ -870,6 +1002,27 @@ impl Catalog {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Removes those of the rules `older` that an earlier change of the same
+    /// source queued for the same consumer as rule `id`. Returns the removed
+    /// ones.
+    pub(super) fn supersede_rules(&self, id: i64, older: &[i64]) -> HostResult<Vec<i64>> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let mut removed = Vec::new();
+        for &old in older {
+            let changed = tx.execute(
+                "DELETE FROM rule_queue WHERE id=?1 AND id<?2 AND (consumer,source)=
+                 (SELECT consumer,source FROM rule_queue WHERE id=?2)",
+                [old, id],
+            )?;
+            if changed == 1 {
+                removed.push(old);
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub(super) fn triggers_rule(&self, source: SpaceId, consumer: SpaceId) -> HostResult<bool> {

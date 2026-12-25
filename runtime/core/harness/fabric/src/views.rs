@@ -51,6 +51,8 @@ struct Reading {
     label: Option<Label>,
     /// The name of the input that continues the read.
     more: String,
+    /// The input of the query.
+    input: Value,
 }
 
 impl Reading {
@@ -83,6 +85,7 @@ impl Reading {
             shown,
             label,
             more,
+            input: Value::Null,
         })
     }
 
@@ -246,6 +249,17 @@ fn projection(
     let mut out = ToolOutcome::of(Disposition::Ok);
     let mut labels = Vec::from_iter(reading.label.take());
     let mut raw = vec![];
+    let before = reading.shown.len() as u64;
+    // The client reads a long query in several steps, and the space can change
+    // between two of them.
+    let position = |name| {
+        let mut read = pages.iter().map(|p| p.json[name].as_u64());
+        let first = read.next()?;
+        first.filter(|_| read.all(|other| other == first))
+    };
+    let (position, user_position) = (position("position"), position("user_position"));
+    // A listing shows some of its rows, and three fields of each.
+    let mut whole = delegate.is_none() && before == 0;
     for delivery in pages {
         let mut kept = Vec::new();
         let mut updates = delivery.json["edits"]
@@ -324,8 +338,10 @@ fn projection(
                         row.to_string().len() + 1 + HANDLE_BYTES * (out.referents.len() - named)
                     };
                     let mut shown = row(data);
+                    whole &= item.get("unavailable").is_none();
                     let mut keep = out.referents.len();
                     if size(&shown, named) > free {
+                        whole = false;
                         if rows.is_empty() {
                             // A row larger than a whole view begins a page,
                             // and its long texts are cut.
@@ -373,6 +389,18 @@ fn projection(
             .reduce(|a, b| join(&a, &b))
             .unwrap_or_else(|| ceiling.clone()),
     );
+    out.sources = vec![SourceRead {
+        source: Source::Query {
+            address: address.to_string(),
+            input: std::mem::take(&mut reading.input),
+            position,
+            user_position,
+            before,
+            rows: rows.len() as u64,
+            more: full,
+        },
+        whole: whole && !full,
+    }];
     let mut fields = json!({"rows":rows});
     if full {
         reading.follow(&mut out, &mut fields)?;
@@ -423,6 +451,11 @@ fn references(
             };
         }
         Type::Optional(t) if !value.is_null() => references(t, value, path, held, generic)?,
+        Type::Union(_) if value.is_null() => {}
+        Type::Union(_) if ty.beside_null().is_some() => {
+            let case = ty.beside_null().ok_or_else(invalid)?;
+            references(&case.ty, value, path, held, generic)?;
+        }
         Type::Record(fs) | Type::Union(fs) => {
             // The client also accepts a field's ID as its key. A tool's
             // schema has only names, and a skipped field would reach the
@@ -549,7 +582,8 @@ impl Engine {
         } else {
             catalog::more(&e.parameters)
         };
-        let reading = Reading::of(call.references, &address, &parameters, more, &self.ceiling)?;
+        let mut reading = Reading::of(call.references, &address, &parameters, more, &self.ceiling)?;
+        reading.input = args;
         // One window holds the rows already shown, a page, and one row more,
         // which tells whether rows follow. A listing filters the rows it
         // reads, so it asks for all of them at once.
@@ -736,6 +770,61 @@ mod tests {
         assert_eq!(out.referents[2].kind, "instance");
     }
 
+    #[test]
+    fn a_nullable_argument_takes_null_or_the_plain_value() {
+        use commonfabric_core_protocol::describe::Field;
+        let field = |id, name: &str, ty| Field {
+            id,
+            ty,
+            name: name.into(),
+            label: String::new(),
+            optional: false,
+        };
+        let nullable = |ty| {
+            let null = Type::Scalar("null".into());
+            Type::Union(vec![field(0, "0", null), field(1, "1", ty)])
+        };
+        let row = nullable(Type::Reference(5));
+        let rows = nullable(Type::Array(Box::new(row.clone())));
+        let event = vec![
+            field(0, "date", nullable(Type::Scalar("string".into()))),
+            field(1, "row", row),
+            field(2, "rows", rows),
+        ];
+        let mut positions = vec![];
+        let schema = catalog::record(&event, "", &mut positions, false);
+        assert_eq!(
+            schema["properties"]["date"],
+            json!({"anyOf":[{"type":"null"},{"type":"string"}]})
+        );
+        let pointers: Vec<_> = positions.iter().map(|p| p.pointer.as_str()).collect();
+        assert_eq!(pointers, ["/row", "/rows"]);
+        assert!(!catalog::indexed(&Type::Record(event.clone())));
+
+        let held = ["/row", "/rows/1"].map(|pointer| Reference {
+            pointer: pointer.into(),
+            referent: Referent {
+                space: None,
+                identity: "held".into(),
+                kind: "row".into(),
+                shape: "relation/7".into(),
+                label: None,
+            },
+            held: None,
+        });
+        let event = Type::Record(event);
+        let check =
+            |mut args: Value| references(&event, &mut args, "", &held, false).map(|()| args);
+        let address = json!({"relation":7,"address":"held"});
+        assert_eq!(
+            check(json!({"date":"2026-01-02","row":"a","rows":[null,"b"]})).unwrap(),
+            json!({"date":"2026-01-02","row":address,"rows":[null,address]})
+        );
+        let empty = json!({"date":null,"row":null,"rows":null});
+        assert_eq!(check(empty.clone()).unwrap(), empty);
+        assert!(check(json!({"date":null,"row":null,"rows":["a"]})).is_err());
+    }
+
     // AGENT-36. The client reads a field by its name or its ID.
     #[test]
     fn a_field_id_cannot_carry_an_address_past_the_reference_check() {
@@ -771,6 +860,36 @@ mod tests {
             json!({"at":{"shop":"cf://example.com/other"}}),
         ] {
             assert!(check(args.clone()).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn tool_6_a_query_read_at_two_positions_states_none_of_them() {
+        let mut empty = Writer::payload();
+        for word in [0, 1, 7, 0, 0] {
+            empty.u32(word).unwrap();
+        }
+        let empty = empty.finish();
+        let step = |position: u64| Delivery {
+            changes: decode_projection(&empty, false).unwrap(),
+            json: json!({"edits":[], "position":position, "user_position":3}),
+        };
+        let owner = SigningKey::from_seed(&[3; 32]);
+        let space = parse_lenient(&format!("cf://example.com/{}", owner.did()), None).unwrap();
+        for (steps, expected) in [(vec![], None), (vec![7, 7], Some(7)), (vec![7, 8], None)] {
+            let read = steps.iter().map(|position| step(*position)).collect();
+            let none = Label::default();
+            let out = projection(&space, read, None, None, &none, Reading::default()).unwrap();
+            let Source::Query {
+                position,
+                user_position,
+                ..
+            } = &out.sources[0].source
+            else {
+                panic!("{:?}", out.sources);
+            };
+            assert_eq!(*position, expected, "{steps:?}");
+            assert_eq!(*user_position, (!steps.is_empty()).then_some(3));
         }
     }
 
@@ -830,7 +949,21 @@ mod tests {
             assert_eq!(raw[0]["edits"], json!(rows));
         };
 
+        let source = |before, rows, more| SourceRead {
+            source: Source::Query {
+                address: space.to_string(),
+                input: Value::Null,
+                position: None,
+                user_position: None,
+                before,
+                rows,
+                more,
+            },
+            whole: false,
+        };
+
         let first = read(BTreeSet::new());
+        assert_eq!(first.sources, [source(0, 1, true)]);
         assert_eq!(
             fields(&first)["rows"],
             json!([{"row":null,"fields":{"4":"rye"}}])
@@ -845,6 +978,7 @@ mod tests {
         assert_eq!(shown.len(), 1);
 
         let last = read(shown);
+        assert_eq!(last.sources, [source(1, 2, false)]);
         let fields = fields(&last);
         assert!(fields.to_string().len() < VIEW_BYTES as usize);
         assert!(fields.get("more").is_none());

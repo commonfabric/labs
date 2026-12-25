@@ -6,9 +6,8 @@ pub(super) struct Demand {
     pub subscription: BrowserSubscription,
     pub request_id: u32,
     pub join_responses: bool,
-    pub missing_requests: Vec<RuleId>,
+    pub missing_requests: Vec<crate::directory::application::Missing>,
     pub parameters: Vec<u8>,
-    pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
     pub targets: BTreeSet<RelationId>,
     pub mounted: BTreeSet<ViewId>,
@@ -32,6 +31,7 @@ pub(super) struct Demand {
     pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
+    pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     pub viewer_role: Option<Role>,
     pub role_revision: u64,
@@ -39,6 +39,9 @@ pub(super) struct Demand {
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
     pub targets_read: BTreeSet<Target>,
+    /// The last second for which the time inputs and the rows of the last
+    /// projection are current.
+    pub expiry: ProviderExpiry,
     pub leaves: mounts::Leaves,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
@@ -48,6 +51,27 @@ pub(super) struct Demand {
 pub(super) struct ProjectedEditor {
     field: FieldUse,
     copies: BTreeSet<(ViewId, FieldId)>,
+}
+
+impl Demand {
+    /// Forgets what the previous projection read. Its cached results do not
+    /// outlive its expiry, because a row expires with no change of position.
+    pub(super) fn begin(&mut self, time: u64) {
+        self.targets_read.clear();
+        if std::mem::take(&mut self.expiry).passed(time as i64) {
+            self.cache.park();
+        }
+    }
+
+    /// The end of the period that the views of the page read at `time`. Every
+    /// view counts if the server evaluates one of them, because the branch
+    /// that shows a list can depend on a view that the browser evaluates.
+    pub(super) fn period_end(&self, plan: &ExecutablePlan, time: u64) -> ProviderExpiry {
+        if self.remote.is_empty() {
+            return Default::default();
+        }
+        ProviderExpiry::views(plan, &self.mounted, time)
+    }
 }
 
 impl ProjectedEditor {
@@ -78,8 +102,72 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
         })
 }
 
-/// The directory resolves membership, checked destinations and the
-/// endpoints of captured verbs in the mounted plan's own namespace.
+/// Returns whether `plan` shows an instance that a row of its own names. Such an
+/// instance can have any plan, and the browser does not get it. The plans of the
+/// items of a `Members` input are installed with the page, so the browser draws
+/// those items itself.
+///
+/// `window::mounts_instances` asks a wider question: whether the page can mount
+/// any instance. It also counts these items and a pattern that a value chooses,
+/// whose plans the browser does get.
+fn shows_members(plan: &ExecutablePlan) -> bool {
+    let installed = |view| {
+        let inputs = dependencies(plan, [ViewInput::View { view }]);
+        inputs.iter().any(|input| {
+            let ViewInput::Members { collection, .. } = input else {
+                return false;
+            };
+            matches!(collection, CollectionSource::Binding { .. })
+        })
+    };
+    plan.templates.values().any(|template| {
+        client::projected::sites(&template.root)
+            .into_iter()
+            .any(|site| matches!(site, TemplateNode::MemberView { .. }))
+            && !installed(template.view)
+    })
+}
+
+/// Returns whether a page that mounts `plans` needs the server to compose its
+/// children, because one of them receives a stored collection. The browser
+/// composes a child from values in its parent's rows, and a collection is not
+/// one of them.
+///
+/// A projection has no values for the fields that a child keeps for itself, so
+/// a page with such a child stays with the browser.
+pub(crate) fn passes_collection<'a>(
+    assets: &PlanAssets,
+    plans: impl IntoIterator<Item = &'a ExecutablePlan>,
+) -> bool {
+    let mut passes = false;
+    for plan in plans {
+        for template in plan.templates.values() {
+            for node in client::projected::sites(&template.root) {
+                let TemplateNode::Application { sub_plan, bindings } = node else {
+                    continue;
+                };
+                let site = &plan.sub_plans[sub_plan];
+                passes |= site
+                    .bindings
+                    .values()
+                    .chain(bindings.values())
+                    .any(|binding| matches!(binding, Binding::Collection { .. }));
+                if let SubPlanTarget::Plan { hash } = site.target
+                    && let Some(child) = assets.entries.get(&hash)
+                    && lookups::keeps_field(&child.installed.verified(), |id| {
+                        site.bindings.contains_key(id) || bindings.contains_key(id)
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    passes
+}
+
+/// The directory resolves membership, checked destinations and the endpoints of
+/// captured verbs in the mounted plan's own namespace.
 pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
     child.reads_membership()
         || checked_destinations(child)
@@ -99,9 +187,7 @@ impl Demand {
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
         if self.join_responses {
             for (&id, rule) in &plan.rules {
-                if matches!(rule.trigger, RuleTrigger::Demand { .. })
-                    && commonfabric_core_exec::outbox::native::input(plan, id).is_some()
-                {
+                if plan.reply(id).is_some() {
                     relations.insert(RelationId(id.0));
                     relations.extend(collections(
                         plan,
@@ -119,8 +205,15 @@ impl Demand {
             .collect()
     }
 
-    pub fn commit_controls(&mut self, batch: u64, edits: &crate::directory::application::Controls) {
+    /// Writes the values of `call`, or of an event or a refresh.
+    pub fn commit_controls(
+        &mut self,
+        batch: u64,
+        edits: &crate::directory::application::Controls,
+        call: Option<u64>,
+    ) {
         self.cache.park();
+        self.waiting.overwrite(edits, call);
         for (key, value) in edits {
             self.controls.insert(key.clone(), (batch, value.clone()));
         }
@@ -132,8 +225,9 @@ impl Demand {
         &self,
         plan: &ExecutablePlan,
         root: &image::Root,
-        reader: &Reader,
+        viewer: &columns::Viewer,
         policy: &BrowserPolicy,
+        labels: &LabelStore,
         image: &views::Image,
     ) -> HostResult<Vec<ConfirmedRow>> {
         if self.projected_editors.is_empty() || policy.inputs.is_empty() {
@@ -144,8 +238,12 @@ impl Demand {
             .values()
             .map(|editor| editor.field.relation)
             .collect::<BTreeSet<_>>();
-        let mut rows = world::rows(root, plan, reader.clone(), relations)?;
-        if let Some(directory) = &reader.selection.directory {
+        let mut rows = world::rows(root, plan, viewer.reader.clone(), relations.iter().copied())?;
+        let defaults = viewer.user_defaults(plan, policy, labels, |r| {
+            !relations.contains(&r) || rows.iter().any(|row| row.relation == r)
+        })?;
+        rows.extend(defaults);
+        if let Some(directory) = &viewer.reader.selection.directory {
             directory.bind(plan, policy, &mut rows)?;
         }
         rows.retain_mut(|entry| {
@@ -175,20 +273,22 @@ impl Demand {
         &self,
         release: Release,
         root: &image::Root,
-        reader: Reader,
+        viewer: &columns::Viewer,
         labels: &LabelStore,
         image: &views::Image,
     ) -> HostResult<Vec<ConfirmedRow>> {
         let plan = release.plan.executable();
-        let mut confirmed = self.editor_rows(plan, root, &reader, release.policy, image)?;
+        let mut confirmed = self.editor_rows(plan, root, viewer, release.policy, labels, image)?;
         if self.prediction.is_empty() {
             return Ok(confirmed);
         }
-        let (viewer, display) = checked(release.policy.session(
+        let (session, display) = checked(release.policy.session(
             release.session,
             0,
             labels.dictionary(),
         ))?;
+        // Few pages have a row that a view shows in full, so this waits for one.
+        let mut admission = None;
         let mut rows = BTreeMap::new();
         for &relation in &self.prediction {
             let Some(source) = root.relation(key(plan, relation)) else {
@@ -202,23 +302,25 @@ impl Demand {
                     continue;
                 };
                 if row.partition == 0
-                    && reader.visible(plan, relation, &row)
-                    && row.labels.declared == 0
-                    && row.labels.integrity == 0
-                    && row.labels.link == 0
-                    && row.reference_labels.is_empty()
-                    && row_classes(&row).all(|id| {
-                        labels.class_shape(id).is_some_and(|shape| {
-                            viewer.clearance().allows(shape) && display.allows(shape)
-                        })
-                    })
+                    && viewer.reader.visible(plan, relation, &row)
                     && !row.fields.is_empty()
                     && row
                         .fields
                         .values()
                         .all(|v| shown.fields.values().any(|f| f.value.as_ref() == Some(v)))
                 {
-                    rows.insert(row.id, confirmed_row(relation, row));
+                    let entry = confirmed_row(relation, row);
+                    let admission = match &mut admission {
+                        Some(admission) => admission,
+                        None => {
+                            let clearances = [session.clearance(), &display];
+                            let class = |id| portable_class(labels, id).ok();
+                            admission.insert(checked(release.admission(clearances, class))?)
+                        }
+                    };
+                    if admission.admits(&entry) {
+                        rows.insert(entry.row.id, entry);
+                    }
                 }
             }
         }
@@ -256,6 +358,8 @@ impl Demand {
             .installed
             .verified();
         let mut children_plans = BTreeSet::new();
+        // The patterns that a value in a row chooses.
+        let mut chosen = BTreeSet::new();
         let mut captures = BTreeSet::new();
         let mut templates = view.template.into_iter().collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
@@ -361,7 +465,11 @@ impl Demand {
                             children_plans.insert(match sub.target {
                                 SubPlanTarget::Plan { hash } => hash,
                                 SubPlanTarget::Reference { interface } => {
-                                    assets.provider(interface).ok_or("Unresolved application")?
+                                    let hash = assets
+                                        .provider(interface)
+                                        .ok_or("Unresolved application")?;
+                                    chosen.insert(hash);
+                                    hash
                                 }
                             });
                         }
@@ -399,7 +507,11 @@ impl Demand {
             for sub in child.sub_plans.values() {
                 let dependency = match sub.target {
                     SubPlanTarget::Plan { hash } => Some(hash),
-                    SubPlanTarget::Reference { interface } => assets.provider(interface),
+                    SubPlanTarget::Reference { interface } => {
+                        let provider = assets.provider(interface);
+                        chosen.extend(provider);
+                        provider
+                    }
                 };
                 if let Some(dependency) = dependency
                     && children_plans.insert(dependency)
@@ -458,11 +570,44 @@ impl Demand {
                     .then_some(hash)
             }))?
         };
+        // Only the server can resolve a wish that the page leaves to a part, or
+        // has the plan of an instance that a reference names. Only the browser
+        // has the fields that a part keeps.
+        let parts = || children_plans.iter().chain(&providers);
+        let keeps_field = |hash: &PlanHash| {
+            let asset = &assets.entries[hash];
+            asset.parts.keep_field
+                || chosen.contains(hash)
+                    && lookups::keeps_field(&asset.installed.verified(), |_| false)
+        };
+        let looks_up = |hash: &PlanHash| {
+            let asset = &assets.entries[hash];
+            !asset.parts.lookups.is_empty()
+                || chosen.contains(hash)
+                    && lookups::open(&asset.installed.verified(), |_| false)
+                        .next()
+                        .is_some()
+        };
+        let page = assets.entries.get(&subscription.plan).map(|a| &a.parts);
+        let looks_up_in_parts =
+            page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
+        let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
+        let shows_members = shows_members(plan)
+            || parts().any(|hash| shows_members(&assets.entries[hash].installed.verified()));
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
-            || children_plans.iter().chain(&providers).any(|hash| {
+            || (looks_up_in_parts || shows_members) && !keeps_field
+            || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
                 needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
-            });
+            })
+            || passes_collection(
+                assets,
+                std::iter::once(plan).chain(
+                    children_plans
+                        .iter()
+                        .map(|hash| assets.entries[hash].installed.verified().executable()),
+                ),
+            );
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.
         let projected_only = !plan.interface.reviewed_writers.is_empty()
@@ -547,15 +692,16 @@ impl Demand {
             },
             withdrawn: None,
             controls: Default::default(),
+            waiting: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
             role_revision: 0,
             links: Default::default(),
             bindings: Default::default(),
             targets_read: Default::default(),
+            expiry: Default::default(),
             leaves: Default::default(),
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
-            caller_digest: None,
             subscription,
             request_id: 0,
             parameters: Vec::new(),
@@ -654,8 +800,9 @@ fn type_targets(
             TypeDef::Reference {
                 kind: RefKind::Instance { .. },
             } => instances = true,
-            TypeDef::FunctionLocal { .. } | TypeDef::Signature { .. } => return None,
+            TypeDef::Signature { .. } => return None,
             TypeDef::Unit
+            | TypeDef::Null
             | TypeDef::Bool
             | TypeDef::Number
             | TypeDef::Int
@@ -752,7 +899,7 @@ pub(crate) fn collections(
 
 /// A nested view carries its own wish and clock dependencies. Its consumer
 /// must advance on changes to those inputs even without a local batch.
-pub(super) fn dependencies(
+pub(crate) fn dependencies(
     plan: &ExecutablePlan,
     inputs: impl IntoIterator<Item = ViewInput>,
 ) -> BTreeSet<ViewInput> {

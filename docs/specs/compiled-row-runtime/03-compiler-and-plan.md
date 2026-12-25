@@ -121,11 +121,19 @@ modules declare, and a list of diagnostics.
   and a defect in the verifier are two defects.
 - **PLAN-96.** Each plan a compile emits has a _source record_: the
   identity of the bundle, the specifier of the module and the name of the
-  export that declare the plan's pattern, and the compiler's version. A
-  bundle that is stored holds the lock the compile returned. Compiling a
-  stored bundle again with the version its record names therefore changes
-  no lock and gives the plan the record belongs to, byte for byte, and
-  anyone who holds the bundle can check that.
+  export that declare the plan's pattern, and the compiler's version. The
+  version is a number. Every change after which the compiler can give
+  another plan for the same source or refuse it, or the verifier can refuse
+  an installed plan, adds a line to a list in the compiler, and the version
+  is the length of that list. No line is ever removed, and a revert adds
+  one. A bundle that is stored holds the lock the compile returned.
+  Compiling a stored bundle again with the version its record names
+  therefore changes no lock and gives the plan the record belongs to, byte
+  for byte, and anyone who holds the bundle can check that. Two records name no single compiler
+  and allow no such check: `0.0.0`, which counts as 0 and as older than
+  every other version, and the record of a plan that came with a release,
+  which has no version until the server has compiled the bundle itself with
+  the same result (LIFE-97).
 
 ### The lock
 
@@ -151,7 +159,10 @@ with it.
   to update the lock, and the change to the lock is then part of the
   reviewed change. A save returns the lock as the compile changed it to
   whoever saved (LIFE-54). A compiler change that would renumber an
-  unchanged pattern fails the same check.
+  unchanged pattern fails the same check. A lock can list an input for the
+  response of a request that is not a dialog, `response:` and the request's
+  name, which the compiler does not make. The input keeps its number while
+  the source has a request of that name.
 - **PLAN-12.** A site has a permanent identifier that the lock records
   ([LIFE-4](13-lifecycle-and-migration.md)). The compiler matches a site to
   its entry by the declaration that contains it and by what the site
@@ -160,6 +171,63 @@ with it.
   moving another site in the same declaration changes no site's identifier
   (DATA-64). Where two sites of one declaration cannot be told apart, the
   compiler reports them, and the author says which entry each continues.
+  A request, a search, a call of `requireIntegrity`, and a child or an instance
+  that is made through a reference are named by the pattern or the handler, by
+  every constant, property and attribute whose value contains them, by the lists
+  whose `map` contains them, and by what they call. In a handler, the name also
+  has the field that is set to the value and the list whose `push` takes it.
+  These are the names that the source uses, such as `room.editor`, without the
+  parameter that holds the state. A constant that binds a handler, as in
+  `const speak = say(s)`, is named by the handler. Any other constant is named
+  by its own name and not by what it stands for, so another value for it changes
+  no name. A constant that takes several fields out of a value is named by all
+  of them. A property name can hold a character that separates the parts of a
+  name, such as `/`, and the lock then has the code of that character. Two sites
+  with the same name are refused, and a constant for each one gives them names.
+  A slice of a list allocates nothing and has no entry.
+
+  A `fetch` in a handler is named by its place in the same way, and by its
+  method and its address. A sink is bound to such a call (FOLLOW-36), so another
+  address in the source is another call. A constant counts by the text that it
+  holds, also in a template, a sum or either side of a conditional. A field of
+  the state and a parameter count by their name: `{.hook}` is a field, and
+  `{@.text}` a field of the event. Every other expression counts as it is
+  written, without its layout and comments, as in `page - 1`, `urlOf(id)` and
+  `s.hooks.at(0)?.url`. In it, each variable stands for what the source gives
+  it: a constant for its value, a `let` for every value that is assigned to it,
+  the variable of a loop for the list, and a list, a map or a set of the handler
+  for every `push`, `set`, `add` and `delete` in the handler. Four other things
+  in the source can change the address and leave the name: what a caller passes
+  to a parameter, the body of a function, the content of a constant record, and
+  when the handler assigns or changes a value. A query can hold a key that the
+  lock must not repeat, so the name shows an address only up to the first `?`,
+  `&`, `=` or `#`. It also stops after a value that it can show only in part,
+  after 120 characters, before a host that can be a name and a password, and
+  where the text after a value does not start with `/`. It then ends in a digest
+  of the whole address. A key in a path is part of the name. What the name shows
+  of an expression can be the name of a variable or a function in it, so another
+  name for that one is another call. An address is refused if more than 256
+  expressions and constants stand in each other.
+  Such a call has no result for a constant to hold. Two calls with the same name
+  need a function each, declared in the handler.
+
+  All calls of `push` that add to one list in a handler are one site, named by
+  the handler and the list. The site numbers the rows that an event adds
+  (DATA-17), so a list can have a `push` in both branches of an `if`. Another
+  `push` changes neither the entry in the lock nor a row that exists.
+
+  A lock can also number these sites by their order. Such a lock says
+  which entry a site continues only together with the source that it was made
+  from. A server has that source and gives the entries their names when it
+  saves the next one. A save that may not change the lock compares the names
+  in the same way and fails if a site would continue the entry of another. It
+  also fails if the lock has two numbers for one site, which the call of a
+  handler that two patterns run can have.
+
+  Without that source, or when the compiler cannot compile it, the author
+  decides about each numbered entry. A space that does not have the pattern yet
+  takes the source and the lock together if they give the plan that the caller
+  names.
 
 What a change to the lock does to stored rows is decided by
 [Lifecycle and migration](13-lifecycle-and-migration.md).
@@ -200,7 +268,7 @@ struct Plan {
 | Constants | Regular expressions, large constant values, and the JSON shape of a type, each once. A JSON shape holds the field names and literal values that the type table omits. A function names a constant by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation, and checks each JSON shape against its type |
 | Functions | Bodies in the function representation | The reference interpreter, the executor |
 | Handlers | For each handler: its function, its event and result types, its state, field by field, as a field, a collection, or an input of the instance, or as open (PLAN-98), whether it is an exported verb, whether it is bound (PLAN-97), and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
-| Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or its writer (VIEW-90), and its budget | The rule engine |
+| Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or that of an issue (VIEW-90), and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
 | Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
 | Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
@@ -211,9 +279,8 @@ struct Plan {
 
 - **PLAN-13.** The header states a format version and the _execution
   profile_ the plan was compiled for, by its hash. The profile is what
-  [Core execution](04-core-execution.md) defines: the fuel cost table, the
-  limits of a run, the Unicode data version, the time-zone data version,
-  the source of mathematical functions, and the regular-expression dialect.
+  [Core execution](04-core-execution.md) defines (CORE-63). It holds no
+  Unicode, time zone, or other data version (CORE-113).
   The core refuses to install a plan whose format or profile it does not
   implement.
 - **PLAN-14.** Every edge between operators, every exported output, every
@@ -290,6 +357,10 @@ struct Plan {
   runs, which the space holds already (DATA-72). The verifier checks the
   site against its own stated interface, and the core checks the named
   plan against that interface when the site first applies it (DATA-74).
+  The named plan can be another program's, whose identifiers say nothing
+  about those of the plan with the site. The core therefore decides each
+  policy of the named plan, such as the integrity an input requires, by
+  that plan's own definition of it.
   A site is applied per row of a query, or once, where its owner is the
   instance. It states where it reads the reference: an input, a field of
   the instance's state, or a field of the row. The verifier rejects a
@@ -414,7 +485,13 @@ an `Apply`.
   of everything the shared work read. If that work fails, so does the
   operator, and it reports this failure before one in a row. In a view, only
   the values that use the failed work are unavailable (VIEW-79). Work under a
-  condition that depends on the row stays with the row.
+  condition that depends on the row stays with the row. A function has at
+  most 64 parameters, and a row that uses more results than that receives
+  the others in one record. A value in the record can also take the label
+  of what the shared work read for the others. A record cannot hold a list
+  of rows. All the work stays with the row where too many of the results
+  are such lists, and where the compiler has used up its fixed allowance
+  for this analysis. A notice then points to the list.
 - **PLAN-101.** The plan declares one index for each of these, and the
   store keeps it (STORE-6):
 
@@ -507,6 +584,9 @@ enum Type {
   function creates is mutable inside that run. Returning it, writing it to a
   row, or passing it to a call that keeps it copies its contents, so nothing
   mutable outlives the run that created it or is shared between two runs.
+  Inside the run, every name, record and array that holds such an array refers
+  to the same one, and a helper gets the same one too, so each sees its changes
+  as in JavaScript (LANG-154).
 - **PLAN-35.** The representation has no function values. A closure in the
   source becomes a function with its captured values as leading parameters.
   A call names its target by index, and the plan's call graph is in the
@@ -531,16 +611,16 @@ The instructions, by group:
 | Constants | A constant of any value type. A `Number` constant is its bits, with one canonical not-a-number. |
 | Numbers | Arithmetic, comparison, and negation for `Number`, for `Int` with a fault on overflow and on division by zero, and for `Decimal` with a stated rounding. Conversions between them. |
 | Booleans | `not`, and comparison. `&&` and `||` are control flow. |
-| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression, or the JSON shape of a parsed or written value, is named by its index in the constants section. |
+| Library | `lib(op, args)`: one operation of the operation library, by its identifier in the execution profile. Every string, regular-expression, date, and formatting operation is one of these. A regular expression, or the JSON shape of a parsed, decoded or written value, is named by its index in the constants section. |
 | Records | `record.new`, `record.get`, `record.with` |
 | Optionals | `opt.none`, `opt.some`, `opt.is_some`, `opt.get`, which the verifier accepts only where `opt.is_some` was tested on the path |
 | Unions and enums | `union.new`, `union.tag`, `union.get` inside the matching arm of a `switch`, `enum.eq` |
-| Arrays, maps, sets | `array.new`, `array.len`, `array.get` with a fault or an absent result out of range as the source form requires, `array.push`, `array.set`, `array.slice`, `array.concat`, and the same for `Map` and `Set`. The array methods that take a callback are lowered to loops. |
+| Arrays, maps, sets | `array.new`, `array.len`, `array.get` with a fault or an absent result out of range as the source form requires, `array.push`, `array.pop`, `array.shift`, `array.set`, which appends at the length and faults at any other position without an element, `array.slice`, `array.concat`, and the same for `Map` and `Set`. The array methods that take a callback are lowered to loops. |
 | References | `ref.eq`. `row.get(row, field)` and `row.exists(row)` read through a row reference. `field.get(ref)` reads through a field reference. |
 | Queries | `query(id, args)`: runs a query of the plan with arguments and gives its rows as an array, or one row that may be absent |
 | Writes | `row.create(relation, record)`, `row.set(row, field, value)`, `row.remove(row)`, `field.set(ref, value)`, `coll.append`, `coll.insert`, `coll.move`, `coll.remove`, `instance.create(use, bindings)` |
 | Pattern references | `pattern.ref(use)` gives a reference to a plan the plan names. `pattern.bind(ref, bindings)` gives one with more inputs bound, and faults on an input already bound. `instance.create_ref(site, ref, bindings)` makes an instance of the plan a reference names (PLAN-88). `label.meets(value, requirement)` tests the integrity a value carries (LANG-91). `reason.of(input)` gives a guarded input's reason (VIEW-81). |
-| Events and effects | `send(handler, event)`, `enqueue(effect, request)`, and `send.member(instance, verb, event)`, which sends an event to a verb of an interface for an instance held by reference, checked against the verb's event type (LANG-85), and `send.verb(ref, event)`, which sends one through a verb reference (DATA-79). `verb.bind(handler, bindings)` gives a verb reference to a handler of the plan, and `verb.member(instance, verb)` gives one to a verb of an interface for an instance held by reference (PLAN-98). |
+| Events and effects | `send(handler, event)`, `enqueue(effect, request)`, `request(rule, rows, owner)`, which reads the response to a request of a derived value (PLAN-121), and `send.member(instance, verb, event)`, which sends an event to a verb of an interface for an instance held by reference, checked against the verb's event type (LANG-85), and `send.verb(ref, event)`, which sends one through a verb reference (DATA-79). `verb.bind(handler, bindings)` gives a verb reference to a handler of the plan, and `verb.member(instance, verb)` gives one to a verb of an interface for an instance held by reference (PLAN-98). |
 | Context | `ctx.principal`, `ctx.time`, `ctx.random`, `ctx.owner`, in a handler only |
 | Control | `block`, `if`, `switch`, `loop`, `br`, `br_if`, `return`, `fault(reason)`, `invalid_value`, `local.get`, `local.set`, `call(function, args)` |
 
@@ -667,7 +747,14 @@ error: this write to a field anyone in the space may read reveals whether
   the _destination_ the site selects, which is the reference, the key, or
   the row the write goes to, and of _whether the site runs_, which is the
   branch label at the site (LABEL-29, LABEL-30): the join over every
-  condition, lookup, loop bound, early return, and `throw` on a path to it.
+  condition, value of a `switch`, lookup, loop bound, `break`, `continue`,
+  early return, and `throw` on a path to it. A path to a site in a loop can
+  go through earlier passes of the loop, so the label includes what those
+  passes read. Those reads are in the record of the site, but they do not
+  refuse a write when it is compiled, because the first pass reaches the
+  site without them. This is sound because admission checks every write of
+  an event against the branch label at its end, which includes the reads of
+  all passes.
 - **PLAN-77.** Each term of a derivation keeps its _influences_: the source
   location of the read that contributed the term, which of the three
   derivations it entered, and the chain of calls between the read and the
@@ -712,7 +799,11 @@ error: this write to a field anyone in the space may read reveals whether
   on others gets a notice naming a refused path. The analysis cannot tell
   whether that path can run. When a later observation makes the kernel
   refuse an earlier staged write at completion, a notice at that write
-  identifies the observation.
+  identifies the observation. A loop has a path without a pass, unless its
+  first pass always runs or its test is known. Where the number of passes is
+  not known, one path stands for each number of further passes. The kernel
+  can refuse a site on that path, but the path never shows that a site is
+  allowed.
 - **PLAN-81.** No annotation in source turns a flow diagnostic off. A flow
   is permitted only by a policy declaration to which the CFC specification
   gives that meaning, and such a declaration reaches the kernel like any
@@ -748,7 +839,8 @@ error: this write to a field anyone in the space may read reveals whether
   A check without diagnostics does not establish an allowance. The checker
   can skip path enumeration when no fixed read floor can force a refusal.
   The detailed report identifies bodies where syntax or precision limits
-  prevented a complete analysis.
+  prevented a complete analysis. In such a body a site is an error when the
+  kernel refuses it for the reads of all paths to it, taken together.
 - **PLAN-86.** The compiler's flow decision is the kernel's and no other
   (PLAN-79). The native compiler checks patterns written in the
   compiled-row language (LANG-99).
@@ -760,9 +852,9 @@ know about a plan without reading its body.
 
 - **PLAN-51.** The interface lists each exported output with its row type
   and its label derivation, each exported query with its parameters, each
-  verb with its event type, its result type, its declared effects, and the
-  requirements a caller has to meet, and each minimum interface the plan
-  provides.
+  verb with its event type, the names of its arguments, its result type, its
+  declared effects, and the requirements a caller has to meet, and each
+  minimum interface the plan provides.
 - **PLAN-103.** A row type records the scope of each field, and `presence` is
   one of the four. For a presence field the plan states the type of its value,
   its declared label, and its default. Each handler lists the presence fields
@@ -806,14 +898,27 @@ know about a plan without reading its body.
   whole. The issue states its scope. The rule's trigger is that derived value
   with the marker excluded. It reads no session-scope or presence field, and
   in the space scope no user-scope field. The rule fires for the latest state
-  and runs as its writer, which in the user scope is the user it fires for.
-  Its handler writes the marker and sends one event to the verb the issue
-  names, and does nothing else. The marker is owned by the instance or the row
-  the call belongs to. For an `agent` call the issue also names the result's
-  type and the response relation, and the handler's one request is to the
-  harness's sink (EFFECT-62). A plan in which any other rule runs as its
-  writer, or in which a derived value requests from a sink that is not
-  repeatable, is rejected.
+  and has the principal that VIEW-90 gives an issue. Its handler writes the
+  marker and sends one event to the verb the issue names, and does nothing
+  else. The marker is owned by the instance or the row the call belongs to.
+  For an `agent` call the issue also names the result's type and the response
+  relation, and the handler's one request is to the harness's sink
+  (EFFECT-62). A plan in which any other rule has the principal of an issue,
+  or in which a derived value requests from a sink that is not repeatable, is
+  rejected.
+- **PLAN-121.** The value of a request in a derived position
+  ([LANG-65](02-pattern-language.md)) is an instruction, `request(rule,
+  rows, owner)`. It names the rule that sends the request, the stored rows
+  that the request is made from, and the row it belongs to where the call is
+  inside a `map` ([LANG-150](02-pattern-language.md)). The request's payload
+  is computed only by the rule's own query, whose parameters from a caller are
+  all references to stored rows. No instruction can state a payload. The
+  verifier checks the type of each row, that the result has the type of the
+  rule's responses, and that the function declares its read of the response
+  relation. An installed plan can instead read a response through an input of
+  its view, for which the server has no value and sends no request. The view
+  then shows the default of that input, a pending response, until the pattern
+  is compiled again.
 - **PLAN-102.** An exported output whose value is a collection of rows is
   a view of those rows whether or not its expression ends in a `map`. An
   export of `rows.toSorted(compare).slice(a, b)`, or of a filter of a
@@ -863,7 +968,8 @@ know about a plan without reading its body.
   compared, never trusted.
 - **PLAN-59.** Nothing in a plan is called signed unless it carries a
   signature that something verifies. Trust in a plan is a statement by a
-  principal over the plan's hash, and it is evaluated by the kernel.
+  principal over the plan's hash, which can name the bundle's hash beside it
+  (LABEL-126), and it is evaluated by the kernel.
 - **PLAN-60.** Debug information is a separate section with its own hash,
   linked to the plan by the plan's hash. A plan runs the same with it and
   without it.
@@ -1109,9 +1215,10 @@ the language and counts which ones compile to a plan that runs.
 - **T-PLAN-20. Kinds of influence.** One fixture each for a confidential
   value written, a confidential value that selects the destination, and a
   confidential value that decides whether the site runs through an `if`, a
-  loop bound, an early return, and a `throw`. In each, the read is also
-  placed two calls down in a helper. Every error names the read's own line
-  and the chain of calls. Renaming the helpers changes no report.
+  `switch`, a loop bound, a `break`, a `continue`, an early return, and a
+  `throw`. In each, the read is also placed two calls down in a helper.
+  Every error names the read's own line and the chain of calls. Renaming
+  the helpers changes no report.
 - **T-PLAN-21. Static verdicts hold.** Over generated handlers and
   generated declarations, a site the compiler reports as refused is refused
   by the reference interpreter in every generated state that reaches it,
@@ -1201,9 +1308,6 @@ the language and counts which ones compile to a plan that runs.
   structured control because a branch's extent is then explicit, which the
   verifier and a later compiler to WebAssembly both use. A flat form with
   basic blocks would be smaller to decode.
-- **Mutable local arrays.** PLAN-34 keeps JavaScript's meaning for an array
-  a function creates and mutates. Whether two names for one such array
-  inside a run are worth supporting is for the survey.
 - **Whether a notice has to be acknowledged.** A cost notice does not stop a
   build. A gate on the interface's counts may be enough.
 - **How much of the lowering table is needed.** Each row is one more thing

@@ -1,7 +1,7 @@
 //! Adds stored columns without rewriting the rows that predate them.
 
 use super::{Database, Error, Result, Row, Snapshot, from_bytes, rows, to_bytes};
-use crate::schema::{RelationKey, Schema, Value, table};
+use crate::schema::{Column, Index, RelationKey, Schema, Value, index_id, index_name, table};
 use commonfabric_core_ir::plan::{ExecutablePlan, RelationId};
 use rusqlite::params;
 use std::collections::BTreeMap;
@@ -75,6 +75,26 @@ fn column_defaults(
         defaults.insert(id, value);
     }
     (defaults.is_empty() || additive(previous, schema)).then_some(defaults)
+}
+
+/// Reports whether `add` completes the change without copying the rows.
+pub(super) fn adds_in_place(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    previous: &Schema,
+    schema: &Schema,
+) -> bool {
+    additive(previous, schema) && column_defaults(plan, relation, previous, schema).is_some()
+}
+
+/// Reports whether populated rows lack a value that the schema requires.
+pub(super) fn lacks_default(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    previous: &Schema,
+    schema: &Schema,
+) -> bool {
+    column_defaults(plan, relation, previous, schema).is_none()
 }
 
 impl Snapshot<'_> {
@@ -191,12 +211,16 @@ fn introductions(db: &Database, key: RelationKey) -> Result<BTreeMap<u32, (u64, 
         .map_or_else(|| Ok(BTreeMap::new()), |bytes| from_bytes(&bytes))
 }
 
-pub(crate) struct LaterColumns(BTreeMap<u32, Value>);
+/// The columns of a relation's present table that an earlier row lacks.
+pub(crate) struct LaterColumns<'a> {
+    schema: &'a Schema,
+    added: BTreeMap<u32, Value>,
+}
 
 impl Snapshot<'_> {
-    pub(crate) fn later_columns(&self, key: RelationKey, batch: u64) -> Result<LaterColumns> {
+    pub(crate) fn later_columns(&self, key: RelationKey, batch: u64) -> Result<LaterColumns<'_>> {
         let schema = self.catalog.schema(key)?;
-        let mut later = BTreeMap::new();
+        let mut added = BTreeMap::new();
         for (id, (through, value)) in introductions(self.db, key)? {
             if through >= batch
                 && let Some(field) = schema.fields.get(&id)
@@ -204,20 +228,25 @@ impl Snapshot<'_> {
                 if !field.accepts(&value) || !field.requires_top_level_value() {
                     return Err(Error::Format("Invalid column introduction"));
                 }
-                later.insert(id, value);
+                added.insert(id, value);
             }
         }
-        Ok(LaterColumns(later))
+        Ok(LaterColumns { schema, added })
     }
 }
 
-impl LaterColumns {
+impl LaterColumns<'_> {
+    /// Whether the table still has a column. A pattern can retire one.
+    pub(crate) fn is_stored(&self, id: u32) -> bool {
+        self.schema.fields.contains_key(&id)
+    }
+
     pub(crate) fn contains(&self, id: u32) -> bool {
-        self.0.contains_key(&id)
+        self.added.contains_key(&id)
     }
 
     pub(crate) fn omit(&self, rows: &mut BTreeMap<[u8; 32], Row>) {
-        for field in self.0.keys() {
+        for field in self.added.keys() {
             for row in rows.values_mut() {
                 row.fields.remove(field);
                 row.field_labels.remove(field);
@@ -226,9 +255,32 @@ impl LaterColumns {
     }
 
     pub(crate) fn supply(&self, row: &mut Row) {
-        for (&id, value) in &self.0 {
+        for (&id, value) in &self.added {
             row.fields.insert(id, value.clone());
             row.field_labels.insert(id, 0);
         }
+        // The log keeps a label for each column that the row had. A column
+        // without a value needs none once the table has lost it. A value
+        // stays, so that the history refuses the row.
+        let fields = &row.fields;
+        let kept = |id: &u32| self.is_stored(*id) || fields.contains_key(id);
+        row.field_labels.retain(|id, _| kept(id));
+        row.reference_labels.retain(|id, _| kept(id));
+    }
+
+    /// The indexes for which a stored row has an entry.
+    pub(crate) fn indexes(&self) -> impl Iterator<Item = Index> {
+        self.schema.indexes.keys().map(|name| index_id(name))
+    }
+
+    /// The columns by which the table orders one of its indexes. The version
+    /// that wrote a row can order an index with the same ID by others.
+    pub(crate) fn index_keys(&self, index: Index) -> impl Iterator<Item = u32> {
+        let access = self.schema.indexes.get(&index_name(index));
+        let keys = access.into_iter().flat_map(|access| &access.keys);
+        keys.filter_map(|(column, _)| match *column {
+            Column::Field(id) => Some(id),
+            _ => None,
+        })
     }
 }

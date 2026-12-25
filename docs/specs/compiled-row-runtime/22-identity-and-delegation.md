@@ -201,10 +201,12 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   (IDENT-11) stands only as the first link of a chain.
 - **IDENT-8.** Every delegation expires, except a control statement
   (IDENT-11). The deployment's configuration bounds the lifetime a server
-  accepts for each kind. A statement is tested against the time of the
+  accepts for each kind. For an `acts-for` delegation the bound is 30 days
+  where the configuration states none. The default for the other kinds is
+  [not ruled](#open-questions). A statement is tested against the time of the
   event or the read it is used for
-  ([SERVER-16](11-server-host.md#sessions)), not against
-  the time the session opened.
+  ([SERVER-16](11-server-host.md#sessions)), not against the time the session
+  opened.
 - **IDENT-30.** Every delegation except a control statement names one
   server, by the identity its deployment signs with
   ([SERVER-13](11-server-host.md#sessions)). A session takes a delegation
@@ -405,13 +407,15 @@ to enter on a device, and IDENT-10 alone would let them link none.
   chain's first issuer as its principal, as a session of `represents` links
   has. It is that principal in
   [LABEL-24](08-labels-and-policy.md#the-acting-principal-and-evidence): its
-  events run with the issuer as the acting principal, and its writes carry
-  the issuer's integrity. Three things set it apart from a session that
+  events run with the issuer as the acting principal, and a row it creates
+  can represent the issuer. Four things set it apart from a session that
   represents the issuer: its access is narrowed by each link (IDENT-14), it
-  carries no evidence of a gesture (IDENT-15), and each of its events
-  records the delegate (IDENT-16). An agent that is the acting principal of
-  its own events, with integrity of its own, is not provided, and is an open
-  question of this module.
+  carries no evidence of a gesture (IDENT-15), each of its events records
+  the delegate (IDENT-16), and what it writes does not carry the issuer's
+  authorship
+  ([LABEL-112](08-labels-and-policy.md#the-acting-principal-and-evidence)).
+  An agent that is the acting principal of its own events, with integrity of
+  its own, is not provided, and is an open question of this module.
 - **IDENT-14.** The access of a session with a chain is the access of the
   chain's first issuer, narrowed by every link:
 
@@ -419,7 +423,12 @@ to enter on a device, and IDENT-10 alone would let them link none.
      link's role, and it has no role in a space a link does not cover.
   2. A read is admitted when the first issuer may make it and the label
      of what is read is within each link's bound on reads.
-  3. An event is admitted when its verb is covered by each link.
+  3. An event is admitted when its verb is covered by each link. An event that
+     a rule sends because of an admitted event needs no verb in the scope of a
+     link: the pattern decides what the admitted verb leads to. The same holds
+     for an event that a rule sends because the session read a view (VIEW-90).
+     Points 1 and 2 apply to both. If a handler sends an event to a verb of
+     another instance, each link covers that verb as well.
   4. Its user-scope partition is the first issuer's.
 
   An entry for the delegate in a member relation adds nothing to such a
@@ -441,9 +450,10 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-16.** Every event of a session with an `acts-for` link records,
   with the event, the delegate of the last such link and the identifier of
   each delegation in the chain. The record is readable where the event's
-  record is. It is what tells an event a delegate sent from one the issuer
-  sent: no label and no integrity carries the difference, and no policy of a
-  pattern reads it.
+  record is, and no policy of a pattern reads it. A label shows the
+  difference in one place: a value the delegate wrote lacks the issuer's
+  `AuthoredBy`, and holds `AuthoredFor` where the deployment records it
+  (LABEL-112).
 - **IDENT-17.** A session may narrow itself. When it opens, a client may
   state a scope for the session
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)), and
@@ -490,8 +500,10 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-20.** The server checks a chain when a session opens and at each
   use of what it conveys (SERVER-15): when an event is admitted, when it
   commits, and when a read or a subscription is evaluated. A use after
-  the expiry, or after a revocation the server holds, is refused. A
-  session whose chain no longer holds receives `closing`
+  the expiry, or after a revocation the server holds, is refused. A host
+  that takes over the files of a home space holds the revocations recorded
+  in them from then on, without a restart. A session whose chain no longer
+  holds receives `closing`
   ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
   the reason `authority`, and its events in the queue are refused with
   class `policy`.
@@ -546,7 +558,7 @@ own instrument, and a label that named the device would make data
 unreadable when a phone is replaced. An agent does not, because a person
 did not write what an agent writes, and a policy that asks for a person's
 authorship has to be able to tell. The alternative for an agent is that
-its writes carry the issuer's integrity as well, bounded by the scope.
+its writes carry the issuer's authorship as well, bounded by the scope.
 That would let an agent take any action a policy reserves for the person
 unless every scope excluded it, so it is not proposed. The alternative for
 a profile is that a profile's session acts as the person, as the store
@@ -605,10 +617,11 @@ social space, and a profile exists so that it does not.
   scope of one space and the `writer` role, opened with the agent's own key.
   It reads what the person may read in that space, reads the person's
   user-scope rows, and gets the refusal of a missing space for a second
-  space the person is a member of. Its write to a field that requires the
-  person's authorship commits and carries the person's integrity, and the
-  event's record holds the agent's principal and the delegation's
-  identifier. The same write from the person's device records neither. With
+  space the person is a member of. Its write to a field that declares the
+  person's authorship commits without that authorship, its write to a field
+  that requires that authorship is refused, and the event's record holds the
+  agent's principal and the delegation's identifier. The same writes from the
+  person's device commit with the person's authorship and record neither. With
   a bound on reads, a row above the bound is absent from its frames in two
   worlds that differ only in that row. A member entry for the agent's own
   principal changes none of these results.
@@ -622,8 +635,15 @@ social space, and a profile exists so that it does not.
   receives `closing` with the reason `authority`, the event is refused,
   and a new session with the same chain is refused, before and after a
   restart of the server and after a restore of a backup taken before the
-  revocation. A delegation that expires while its session is open stops
-  at the first use after the expiry, by the event's time.
+  revocation. An idle agent's session under an `acts-for` delegation of 30
+  days, which a server accepts by default, ends in the same way, and a new
+  one is refused before and after a restart. A longer delegation is refused.
+  The home space moves to another host, which records a revocation, and back
+  to the first. If the first host kept running, the agent's idle session
+  there ends. A new session is refused, also if the first host was stopped
+  when the home space returned.
+  A delegation that expires while its session is open stops at the first use
+  after the expiry, by the event's time.
 - **T-IDENT-7. A profile.** A person opens a session as a profile through
   a device. The profile's rows are written and read, and the person's
   user-scope rows and home space are not readable from that session. In
@@ -757,7 +777,7 @@ them: the owner has ruled on it (D37), and it is a row of
 | --- | --- | --- |
 | The acting principal of a device's session | IDENT-9: the person | The device, linked to the person by a statement |
 | The acting principal of an agent's session | IDENT-13: the issuer, with the agent in the event's record only | The agent. Both, with reads where both may read |
-| Whose integrity an agent's write carries | IDENT-13, IDENT-16: the issuer's, with a record of the delegate | The agent's, with a record of the issuer. The issuer's, bounded by the scope. Both |
+| Whose integrity an agent's write carries | LABEL-112: it can represent the issuer and never carries the issuer's authorship. `AuthoredFor` names both behind a setting | The agent's, with a record of the issuer. The issuer's, bounded by the scope |
 | The access of an agent's session | IDENT-14: the issuer's, narrowed | The agent's own entries only. A grant per job and no standing access |
 | A profile acts as itself | IDENT-11, IDENT-12 | The person acts, and the profile is a space the person owns |
 | Evidence of a gesture signed by a device's key | IDENT-9 counts it as the person's | Only a root key's signature counts |
@@ -794,12 +814,10 @@ them: the owner has ruled on it (D37), and it is a row of
   every member relation accepts in place of the old. The identity library
   decides the form. Until it does, a person's identifier is one key.
 - **An agent as its own acting principal.** IDENT-13 runs an agent's
-  events as the principal it acts for, and the event's record is all that
-  tells them from the person's. A session whose acting principal is the
-  agent, whose writes carry the agent's integrity, and which a pattern's
-  policy can tell from the person's is still needed, so that a field can
-  require that a person wrote it and not an agent. It needs a ruling on
-  an acting principal that reads with another principal's access.
+  events as the principal it acts for. A field can require that the person
+  wrote it (LABEL-112). A session whose acting principal is the agent, and
+  whose writes carry the agent's own integrity, is not provided. It needs a
+  ruling on an acting principal that reads with another principal's access.
 - **A finer scope for reading as a person.** The scope of a `reads-for`
   delegation has the parts of IDENT-6: spaces and a bound on reads. A
   person with several profiles may want one of them to read a part of
@@ -815,5 +833,6 @@ them: the owner has ruled on it (D37), and it is a row of
   the length of one request is a rule of
   [Effects and agents](10-effects-and-agents.md#open-questions) and of the
   specification.
-- **The lifetime a server accepts** for each kind of delegation is
-  configuration with no default.
+- **The lifetime a server accepts** for a `represents` or a `reads-for`
+  delegation is configuration, and its default is not ruled (Q18). The
+  default for an `acts-for` delegation is 30 days (IDENT-8).

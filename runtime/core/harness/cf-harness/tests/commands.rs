@@ -4,7 +4,17 @@
 
 mod support;
 
-use std::{os::unix::fs::PermissionsExt, process::Stdio};
+use std::{
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
+    process::{Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    },
+    time::Duration,
+};
 
 use harness_kit::{binary::SUBJECT, sweep::comparable};
 use serde_json::{Value, json};
@@ -12,6 +22,35 @@ use support::*;
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Runs `run --session` with no prompt on `session`, and fails where the
+/// command does not end.
+fn resumed(world: &World, session: &str) -> Output {
+    let mut child = world
+        .command("run")
+        .args(["--session", session])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ended = harness_kit::binary::exit(&mut child, LIMIT);
+    if ended.is_err() {
+        child.kill().unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    ended.unwrap_or_else(|error| panic!("{error:?}: {}", text(&output.stderr)));
+    output
+}
+
+/// The JSON object a command printed on standard error.
+fn failure(output: &Output) -> Value {
+    let errors = text(&output.stderr);
+    errors
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("{errors}"))
 }
 
 #[test]
@@ -27,11 +66,7 @@ fn t_run_13_run_exits_with_the_status_of_its_terminal_state() {
     let failed = world.output("run", &["--profile", "main", "Say hello."]);
     assert_eq!(failed.status.code(), Some(1));
     assert!(failed.stdout.is_empty());
-    let errors = text(&failed.stderr);
-    let failure: Value = errors
-        .lines()
-        .find_map(|line| serde_json::from_str(line).ok())
-        .unwrap();
+    let failure = failure(&failed);
     assert_eq!(failure["boundary"], "gateway");
     assert!(failure.get("detail").is_none());
 
@@ -317,6 +352,229 @@ fn run_25_run_reports_the_run_it_ended_as_interrupted() {
 }
 
 #[test]
+fn run_25_run_says_why_a_run_was_not_resumed_and_leaves_it_in_flight() {
+    let mut world = World::with_bakery(vec![held(says("Never sent."))]);
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.say(&session, "Say hello.").unwrap();
+    assert!(world.gateway.wait_for_requests(1, LIMIT));
+    serving.kill();
+    drop(world.endpoint.take());
+
+    let refused = || {
+        let ended = resumed(&world, session.as_str());
+        assert_eq!(ended.status.code(), Some(2), "{}", text(&ended.stderr));
+        assert!(ended.stdout.is_empty());
+        let failure = failure(&ended);
+        assert_eq!(failure["boundary"], "tool");
+        let message = failure["message"].as_str().unwrap();
+        assert!(message.contains("was not resumed"), "{message}");
+    };
+    refused();
+    // The run is still in flight, so the next command tries it again, in a
+    // process of its own and in one that serves the home.
+    refused();
+    let _serving = world.listen();
+    refused();
+    assert_eq!(world.gateway.recorded().len(), 1);
+}
+
+#[test]
+fn run_25_run_says_that_a_log_cannot_be_read_and_the_session_is_marked_failed() {
+    let world = World::new(vec![held(says("Never sent."))], json!({}));
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.say(&session, "Say hello.").unwrap();
+    assert!(world.gateway.wait_for_requests(1, LIMIT));
+    serving.kill();
+    let store = rusqlite::Connection::open(world.store()).unwrap();
+    let deleted = store
+        .execute("DELETE FROM event WHERE kind = 'turn-started'", [])
+        .unwrap();
+    assert_eq!(deleted, 1);
+
+    let ended = resumed(&world, session.as_str());
+    assert_eq!(ended.status.code(), Some(2), "{}", text(&ended.stderr));
+    let failure = failure(&ended);
+    assert_eq!(failure["boundary"], "store");
+    let message = failure["message"].as_str().unwrap();
+    assert!(message.contains("was not resumed"), "{message}");
+    let status: String = store
+        .query_row("SELECT status FROM session", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(status, "failed");
+}
+
+#[test]
+fn run_25_run_ends_when_the_store_fails_and_the_next_command_resumes_the_run() {
+    let world = World::new(
+        vec![held(says("Never sent.")), says("Hello."), says("Hello.")],
+        json!({}),
+    );
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.say(&session, "Say hello.").unwrap();
+    assert!(world.gateway.wait_for_requests(1, LIMIT));
+    serving.kill();
+    let store = rusqlite::Connection::open(world.store()).unwrap();
+    store
+        .execute_batch(
+            "CREATE TRIGGER refuse_response BEFORE INSERT ON event
+             WHEN NEW.kind = 'model-message' BEGIN
+                 SELECT RAISE(ABORT, 'refused response');
+             END;",
+        )
+        .unwrap();
+
+    let failed = resumed(&world, session.as_str());
+    let errors = text(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{errors}");
+    assert!(failed.stdout.is_empty());
+    assert!(
+        errors.contains("stays in flight") && errors.contains("refused response"),
+        "{errors}"
+    );
+    assert!(errors.contains(session.as_str()), "{errors}");
+
+    store.execute_batch("DROP TRIGGER refuse_response").unwrap();
+    let ended = resumed(&world, session.as_str());
+    assert_eq!(text(&ended.stdout), "Hello.\n", "{}", text(&ended.stderr));
+}
+
+#[test]
+fn run_23_run_reports_its_run_where_the_session_cannot_be_closed() {
+    let world = World::new(vec![says("Hello."), says("Hello.")], json!({}));
+    let say = || world.output("run", &["--profile", "main", "Say hello."]);
+    assert_eq!(say().status.code(), Some(0));
+    rusqlite::Connection::open(world.store())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_close BEFORE INSERT ON event
+             WHEN NEW.kind = 'session-closed' BEGIN
+                 SELECT RAISE(ABORT, 'refused close');
+             END;",
+        )
+        .unwrap();
+
+    let ended = say();
+    let errors = text(&ended.stderr);
+    assert_eq!(text(&ended.stdout), "Hello.\n", "{errors}");
+    assert_eq!(ended.status.code(), Some(1), "{errors}");
+    assert!(errors.contains("could not be closed"), "{errors}");
+}
+
+/// Relays `front` to `address` until `silent` is set. Each connection after
+/// that is sent to the returned receiver, and nothing on it is answered.
+fn relay(front: TcpListener, address: SocketAddr, silent: Arc<AtomicBool>) -> Receiver<TcpStream> {
+    let (held, holds) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for near in front.incoming() {
+            let near = near.unwrap();
+            if silent.load(Ordering::Acquire) {
+                if held.send(near).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let far = TcpStream::connect(address).unwrap();
+            for (mut from, mut to) in [
+                (near.try_clone().unwrap(), far.try_clone().unwrap()),
+                (far, near),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+    holds
+}
+
+#[test]
+fn run_25_an_interrupt_while_a_run_is_resumed_ends_the_command_at_once() {
+    let mut world = World::with_bakery(vec![held(says("Never sent."))]);
+    let harness_kit::http::Address::Loopback(address) = *world.endpoint.as_ref().unwrap().address()
+    else {
+        unreachable!("the endpoint is on the loopback interface")
+    };
+    let front = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut profile = serde_json::to_value(&world.profile).unwrap();
+    profile["providers"][0]["source"]["tool_endpoint"]["connect"] =
+        json!({ "loopback": front.local_addr().unwrap().to_string() });
+    world.profile = serde_json::from_value(profile).unwrap();
+    world.write_profiles();
+    let silent = Arc::new(AtomicBool::new(false));
+    let holds = relay(front, address, silent.clone());
+
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.say(&session, "Say hello.").unwrap();
+    assert!(world.gateway.wait_for_requests(1, LIMIT));
+    serving.kill();
+    silent.store(true, Ordering::Release);
+
+    let mut child = world
+        .command("run")
+        .args(["--session", session.as_str()])
+        .spawn()
+        .unwrap();
+    let _held = holds.recv_timeout(LIMIT).unwrap();
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    // The command waits ten seconds for a session that it opens itself.
+    let ended = harness_kit::binary::exit(&mut child, Duration::from_secs(8));
+    if ended.is_err() {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert_eq!(ended.unwrap().code(), Some(3));
+}
+
+#[test]
+fn run_25_run_refuses_the_session_of_a_child() {
+    let delegates = calls("delegate", json!({ "profile": "helper", "goal": "Help." }));
+    let mut world = World::new(
+        vec![delegates, held(says("Never sent.")), held(says("Helped."))],
+        json!({}),
+    );
+    let helper = world.profile.clone();
+    world.profile.loop_tools = vec![harness_records::LoopTool::Delegate];
+    world.profile.child_profiles = vec!["helper".into()];
+    world.write_named(&[("main", &world.profile), ("helper", &helper)]);
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.order(&session, "Ask for help.").unwrap();
+    assert!(world.gateway.wait_for_requests(2, LIMIT));
+    serving.kill();
+    let child: String = rusqlite::Connection::open(world.store())
+        .unwrap()
+        .query_row(
+            "SELECT id FROM session WHERE id != ?1",
+            [session.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    let refused = || {
+        let ended = resumed(&world, &child);
+        assert_eq!(ended.status.code(), Some(2), "{}", text(&ended.stderr));
+        let message = failure(&ended)["message"].to_string();
+        assert!(message.contains("The session is a child"), "{message}");
+    };
+    refused();
+    assert_eq!(world.gateway.recorded().len(), 2);
+    // The process that serves the home resumes the parent, which takes the
+    // child's run up.
+    let _serving = world.listen();
+    assert!(world.gateway.wait_for_requests(3, LIMIT));
+    refused();
+}
+
+#[test]
 fn run_26_the_prompt_of_run_is_a_command_only_where_the_configuration_names_its_person() {
     let order = || [calls("place_order", json!({})), says("Done.")];
     let world = World::with_bakery([order(), order()].concat());
@@ -361,7 +619,8 @@ fn t_run_15_describe_lists_what_the_harness_has_and_sends_nothing() {
     let schema = json!({ "type": "object", "required": ["flavor"] });
     let mut helper = world.profile.clone();
     helper.owes = vec![harness_records::ProfileOwed::Result {
-        schema: schema.clone(),
+        schema: schema.clone().into(),
+        shown: None,
     }];
     helper.limits.model_requests = 3;
     let mut parent = world.profile.clone();
@@ -438,6 +697,52 @@ fn a_home_a_store_or_a_file_another_user_can_reach_refuses_every_command() {
         .status()
         .unwrap();
     assert!(served.success());
+}
+
+#[test]
+fn run_23_a_command_names_the_argument_it_cannot_use_and_exits_with_two() {
+    let world = World::new(vec![], json!({}));
+    for (command, arguments, problem) in [
+        ("fetch", &[][..], "`fetch` is no command."),
+        ("run", &["--profile"], "`--profile` takes a value."),
+        (
+            "run",
+            &["--profile", "main", "--profile", "other", "Say hello."],
+            "`--profile` is stated twice.",
+        ),
+        (
+            "run",
+            &["--profile", "main", "--profile-file", "main.json", "Hello."],
+            "The command takes one of `--profile` and `--profile-file`.",
+        ),
+        (
+            "export",
+            &["--session", "ses-none"],
+            "The command needs `--to`.",
+        ),
+        ("audit", &[], "The audit needs one export directory."),
+        ("serve", &["--stdio", "--console"], "Use `serve "),
+        (
+            "auth",
+            &["login"],
+            "`auth` takes `login`, `key`, or `logout`",
+        ),
+    ] {
+        let refused = world.output(command, arguments);
+        assert_eq!(
+            refused.status.code(),
+            Some(2),
+            "{command} {arguments:?}: {}",
+            text(&refused.stderr)
+        );
+        assert!(refused.stdout.is_empty(), "{command} {arguments:?}");
+        let errors = text(&refused.stderr);
+        assert!(
+            errors.starts_with(&format!("cf-harness: {problem}")),
+            "{command} {arguments:?}: {errors}"
+        );
+    }
+    assert!(world.gateway.recorded().is_empty());
 }
 
 #[test]

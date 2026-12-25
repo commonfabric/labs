@@ -109,26 +109,6 @@ impl Machine<'_, '_, '_> {
         Ok(self.row(key).is_some())
     }
 
-    /// A row or field projection binds its result to the current overlay.
-    pub(super) fn project_field(
-        &mut self,
-        frame: &Frame<'_>,
-        key: &RowKey,
-        field: FieldId,
-        link: &Datum,
-    ) -> Step<Datum> {
-        if self.in_unconditional_entry(frame) {
-            self.provenance
-                .read(key.relation, key.id, field, frame.slots.len());
-        }
-        let value = self.read_field(key, field, link)?;
-        if link.selected {
-            self.without_authorship(value)
-        } else {
-            Ok(value)
-        }
-    }
-
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
         let declared = self
             .environment
@@ -178,7 +158,7 @@ impl Machine<'_, '_, '_> {
                     .get(policy)
                     .ok_or(RunFault::PolicyUnavailable)?;
                 let value = fields.get_mut(&field.0).ok_or(RunFault::InvalidValue)?;
-                value.label = self.labels.observe(&value.label, floor)?;
+                value.label = self.labels.declare(&value.label, floor)?;
                 self.use_read_label(floor)?;
             }
         }
@@ -341,6 +321,9 @@ impl Machine<'_, '_, '_> {
                     atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
                         subject: self.subject(atom)?,
                     },
+                    atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
+                        principal: self.subject(atom)?,
+                    },
                     _ => return Ok(None),
                 };
                 Ok(Some(integrity_satisfies_floor(
@@ -365,70 +348,6 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// Only the handler's entry block before a possible early exit can
-    /// establish an unconditional copy from the event.
-    fn in_unconditional_entry(&self, frame: &Frame<'_>) -> bool {
-        frame.unconditional()
-            && self
-                .handler
-                .is_some_and(|id| self.plan.handlers[&id].function == frame.function)
-    }
-
-    /// A reference can select an authored field even when the link itself
-    /// carries no evidence. The payload is frozen and depth-checked here.
-    fn can_supply_author(&self, value: &Datum) -> Step<bool> {
-        if matches!(*value.value, Value::Reference(_))
-            || self
-                .labels
-                .resolve(&value.label)?
-                .integrity()
-                .iter()
-                .any(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
-        {
-            return Ok(true);
-        }
-        for child in value.children() {
-            if self.can_supply_author(child)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Checks provenance before a staged field can supply another write.
-    fn stage_input(
-        &mut self,
-        frame: &Frame<'_>,
-        key: &RowKey,
-        field: FieldId,
-        value: &mut Datum,
-        selected_destination: bool,
-    ) -> Step<bool> {
-        let relevant =
-            !matches!(*value.value, Value::Undefined) && self.can_supply_author(value)?;
-        let copied = if relevant
-            && !selected_destination
-            && !value.selected
-            && self.in_unconditional_entry(frame)
-        {
-            let pc = frame.next - 1;
-            self.charge(pc as u64)?;
-            frame
-                .block
-                .copies_field(pc, field, frame.slots.len(), &self.provenance)
-        } else {
-            false
-        };
-        self.provenance.write(key.relation, key.id, field, copied);
-        if relevant && !copied {
-            self.strip_authorship(value)?;
-            if value.pending_selection {
-                *value = self.freeze(value.clone(), 0)?;
-            }
-        }
-        Ok(copied)
-    }
-
     /// Resolves declared current-principal claims for this exact write.
     fn attest(
         &mut self,
@@ -437,7 +356,6 @@ impl Machine<'_, '_, '_> {
         value: &Datum,
         label: TimedLabel,
         creating: bool,
-        copied: bool,
     ) -> Step<TimedLabel> {
         let column = self
             .plan
@@ -454,7 +372,10 @@ impl Machine<'_, '_, '_> {
         for (atom, kind) in policy
             .and_then(|p| p.authorship.as_ref())
             .into_iter()
-            .map(|a| (a, atom_kind::AUTHORED_BY))
+            .map(|a| match a.kind {
+                atom_kind::AUTHORED_FOR => (a, atom_kind::AUTHORED_FOR),
+                _ => (a, atom_kind::AUTHORED_BY),
+            })
             .chain(
                 policy
                     .and_then(|p| p.represented_principal.as_ref())
@@ -492,10 +413,18 @@ impl Machine<'_, '_, '_> {
             if !declared || !self.writer_allowed(&Destination::Field(key.relation, field))? {
                 return Err(RunFault::PolicyUnavailable.into());
             }
-            let claim = if kind == atom_kind::AUTHORED_BY {
-                IntegrityAtom::AuthoredBy {
-                    sender: subject,
-                    message_id: None,
+            let claim = if kind != atom_kind::REPRESENTS_PRINCIPAL {
+                match (self.environment.origin, self.environment.delegate) {
+                    (EventOrigin::Session, _) => Some(IntegrityAtom::AuthoredBy {
+                        sender: subject,
+                        message_id: None,
+                    }),
+                    // §4.9.6: a delegate wrote the value for the principal.
+                    (EventOrigin::Delegate, Some(delegate)) => Some(IntegrityAtom::AuthoredFor {
+                        principal: subject,
+                        delegate: delegate.into(),
+                    }),
+                    _ => None,
                 }
             } else {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
@@ -505,7 +434,10 @@ impl Machine<'_, '_, '_> {
                         if self.represented_rows.get(row) == Some(&subject) => {}
                     _ => return Err(RunFault::PolicyUnavailable.into()),
                 }
-                IntegrityAtom::RepresentsPrincipal { subject }
+                // A rule's firing composed the row, so nothing shows that the
+                // principal it runs as put these fields together.
+                (self.environment.origin != EventOrigin::Engine)
+                    .then_some(IntegrityAtom::RepresentsPrincipal { subject })
             };
             if !creating
                 && column
@@ -517,18 +449,22 @@ impl Machine<'_, '_, '_> {
             {
                 return Err(RunFault::PolicyUnavailable.into());
             }
-            if kind != atom_kind::AUTHORED_BY || self.environment.origin == EventOrigin::Session {
-                evidence.push(claim);
-            }
+            evidence.extend(claim);
         }
-        // LABEL-108 binds existing authorship to the copied value, independent of its destination.
-        if copied && self.environment.origin == EventOrigin::Engine {
+        // LABEL-108, LABEL-129. A firing passes on who wrote a value and who gave
+        // it by a press, also in an optional field or one of several types,
+        // which wraps the value.
+        if self.environment.origin == EventOrigin::Engine {
+            let mut written = value;
+            while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
+                written = inner;
+            }
             evidence.extend(
                 self.labels
-                    .resolve(&value.label)?
+                    .resolve(&written.label)?
                     .integrity()
                     .iter()
-                    .filter(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                    .filter(|atom| atom.is_of_one_value())
                     .cloned(),
             );
         }
@@ -788,7 +724,7 @@ impl Machine<'_, '_, '_> {
             self.charge(1)?;
             if let Change::Set(key, field, value) = &mut entry.change {
                 let label = self.joined(overwrite.as_ref(), &value.label)?;
-                let label = self.attest(key, *field, value, label, false, true)?;
+                let label = self.attest(key, *field, value, label, false)?;
                 let has_integrity_floor = self.admit(&entry.destination, &label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
@@ -812,8 +748,8 @@ impl Machine<'_, '_, '_> {
             if let Change::Create(key, row) = &mut entry.change {
                 row.existence = self.joined(admission.as_ref(), &row.existence)?;
                 for (field, value) in &mut row.fields {
-                    let label = self.with_branch(value.clone())?.label;
-                    value.label = self.attest(key, *field, value, label, true, true)?;
+                    let label = self.joined(admission.as_ref(), &value.label)?;
+                    value.label = self.attest(key, *field, value, label, true)?;
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -870,13 +806,12 @@ impl Machine<'_, '_, '_> {
         };
         let previous = self.labels.resolve(previous)?.integrity();
         let replacement = self.labels.resolve(replacement)?.integrity();
-        // Authorship and transformations belong to the previous value.
+        // Authorship, a press and transformations belong to the previous value.
         // A declared floor can require evidence for its replacement.
         Ok(previous.iter().all(|atom| {
-            matches!(
-                atom,
-                IntegrityAtom::AuthoredBy { .. } | IntegrityAtom::TransformedBy(_)
-            ) || replacement.binary_search(atom).is_ok()
+            atom.is_of_one_value()
+                || matches!(atom, IntegrityAtom::TransformedBy(_))
+                || replacement.binary_search(atom).is_ok()
         }))
     }
 
@@ -884,7 +819,6 @@ impl Machine<'_, '_, '_> {
         let mut stack = vec![value];
         while let Some(value) = stack.pop() {
             match &*value.value {
-                Value::Null => return Err(RunFault::NullInStoredValue.into()),
                 Value::Map(_) | Value::Set(_) | Value::Reason(_) => {
                     return Err(RunFault::InvalidValue.into());
                 }
@@ -917,8 +851,7 @@ impl Machine<'_, '_, '_> {
             return Err(RunFault::InvalidValue.into());
         }
         let attempted = self.operation_label()?;
-        let copied = self.stage_input(frame, key, field, &mut value, link.selected)?;
-        value.label = self.attest(key, field, &value, attempted, false, copied)?;
+        value.label = self.attest(key, field, &value, attempted, false)?;
         row.fields.insert(field, value.clone());
         self.stage(
             frame,
@@ -985,10 +918,7 @@ impl Machine<'_, '_, '_> {
             }
             Self::storable(&value)?;
             let attempted = self.labels.join_ids(&existence, &value.label)?;
-            let copied = initial.is_some()
-                && owner != Some(*field)
-                && self.stage_input(frame, &key, *field, &mut value, false)?;
-            value.label = self.attest(&key, *field, &value, attempted, true, copied)?;
+            value.label = self.attest(&key, *field, &value, attempted, true)?;
             values.insert(*field, value);
         }
         if self.row(&key).is_some() {

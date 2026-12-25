@@ -15,7 +15,7 @@ const did = didFromDigest(Uint8Array.fromHex(digest));
 const handle = "34".repeat(32);
 const origin = "https://shop.example";
 const base = "cf://shop.example/" + did;
-const page = new URL(rowPath(base + "/~root", false), origin);
+const page = new URL(rowPath(base + "/~root", false, "shop.example"), origin);
 
 describe("controls", () => {
   it("applies and resets clipboard text, profile records and instance handles", () => {
@@ -24,6 +24,9 @@ describe("controls", () => {
       ["cf-copy-button", "text", "text", "one", ""],
       ["cf-profile-badge", "profile", "profile", { name: "Ada" }, undefined],
       ["cf-profile-badge", "$profile", "profile", "Grace", undefined],
+      ["cf-profile-badge", "person", "person", {
+        address: "ada@example.com",
+      }, undefined],
       ["cf-cell-link", "$cell", "cell", { handle }, undefined],
       ["cf-cell-link", "link", "link", base + "/~root", undefined],
     ] as const;
@@ -122,10 +125,13 @@ describe("controls", () => {
         "cfrow1:" + handle,
       ]
     ) {
-      expect(linkPath(target, "", page)).toBe(rowPath(address, false));
+      for (const path of [page.pathname, "/" + encodeURIComponent(address)]) {
+        expect(linkPath(target, "", new URL(path, origin)))
+          .toBe("/" + did + "/cfrow1:" + handle);
+      }
     }
     expect(linkPath(handle, did, new URL("/.embed/", origin))).toBe(
-      rowPath(address, true),
+      "/.embed/" + did + "/cfrow1:" + handle,
     );
     for (
       const target of [

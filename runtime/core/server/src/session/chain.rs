@@ -38,6 +38,11 @@ pub trait Revocations: Send + Sync {
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()>;
 }
 
+/// The longest lifetime of a delegation of any kind that a server accepts by
+/// default, 30 days in milliseconds. A revocation ends a delegation sooner
+/// (IDENT-18).
+pub const DEFAULT_LIFETIME_MS: u64 = 30 * 86_400_000;
+
 /// RULING-PENDING(IDENT-8) Explicit per-kind caps in milliseconds.
 #[derive(Clone)]
 pub struct Policy {
@@ -85,9 +90,9 @@ impl Revocations for Local {
 impl Policy {
     pub(super) fn local() -> Self {
         Self {
-            represents_ms: 30 * 86_400_000,
-            acts_for_ms: 3_600_000,
-            reads_for_ms: 30 * 86_400_000,
+            represents_ms: DEFAULT_LIFETIME_MS,
+            acts_for_ms: DEFAULT_LIFETIME_MS,
+            reads_for_ms: DEFAULT_LIFETIME_MS,
             revocations: Arc::new(Local::default()),
         }
     }
@@ -96,6 +101,26 @@ impl Policy {
         self.revocations
             .revoked(&link.issuer, link.id, &link.delegate)
             != Some(false)
+    }
+
+    /// Whether the revocation of one of `session`'s delegations, or of its
+    /// read grant, is on record, so that no later check can accept them.
+    /// Unavailable records are no such evidence: they refuse the session for
+    /// as long as they are unavailable.
+    pub(crate) fn on_record(&self, session: &crate::interconnect::SessionDelegation) -> bool {
+        let revoked = |issuer: &MlDsa65Did, id, delegate: &MlDsa65Did| {
+            self.revocations.revoked(issuer, id, delegate) == Some(true)
+        };
+        session
+            .chain
+            .iter()
+            .filter_map(|link| Delegation::decode(link).ok())
+            .any(|link| revoked(&link.issuer, link.id, &link.delegate))
+            || session
+                .reads_for
+                .as_ref()
+                .and_then(|grant| ReadDelegation::decode(grant).ok())
+                .is_some_and(|grant| revoked(&grant.issuer, grant.id, &grant.delegate))
     }
 
     fn accepts(&self, link: &Delegation) -> bool {
@@ -677,6 +702,18 @@ impl Verified {
         self.policy.as_ref().is_none_or(|p| p.revoked(link))
     }
 
+    /// Whether one of `revocations` revokes a link of the chain or the read
+    /// grant.
+    pub(crate) fn revoked_by(&self, revocations: &[Revocation]) -> bool {
+        revocations.iter().any(|revocation| {
+            self.links.iter().any(|link| revocation.revokes(link))
+                || self
+                    .read
+                    .as_ref()
+                    .is_some_and(|(grant, _)| revocation.revokes(grant))
+        })
+    }
+
     pub(crate) fn accepts(&self, link: &Delegation) -> bool {
         self.policy.as_ref().is_some_and(|p| p.accepts(link))
     }
@@ -699,10 +736,6 @@ impl Verified {
             .scope
             .spaces
             .contains(&crate::auth::did(id).parse().expect("canonical DID"))
-    }
-
-    pub(crate) fn restricts_verbs(&self) -> bool {
-        self.authority.scope.verbs != Covered::All
     }
 
     pub(crate) fn permits(&self, lineage: LineageId, verb: &str) -> bool {
