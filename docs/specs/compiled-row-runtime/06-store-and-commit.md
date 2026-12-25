@@ -892,9 +892,9 @@ Every table that only grows has a rule that shortens it.
 - **STORE-64.** The space has a _history floor_: the oldest batch whose
   record is kept. A trim advances the floor by age on SERVER-16's clock
   (never by batch count alone, and never past any batch $B > B_{\text{render}}$
-  needed under STORE-31 by an open session's still-valid `render_seq`
-  delivery within `render_validity_ms`, CLIENT-68, so another principal's
-  private writes cannot shorten a confirmed render's lifetime, and never past
+  needed under STORE-31 by an open session's `render_seq` delivery no older
+  than `render_validity_ms`, CLIENT-68, so another principal's private writes
+  cannot take away the state that the record of a refusal holds, and never past
   the oldest batch that sent a request which has not expired and whose answer
   is not applied, since the answer runs in the plan that this batch records)
   and removes,
@@ -904,7 +904,12 @@ Every table that only grows has a rule that shortens it.
   referenced by no retained `batch_log` record and no active session (never
   reusing a trimmed `signer_id`). The database uses incremental vacuuming,
   and a trim returns the pages it freed, so the file shrinks when its
-  content does. The expiry of a request bounds how long it holds the floor,
+  content does. No event and no query waits for a trim that it caused. A trim
+  starts after the turn that finds old history, when nobody has used the space
+  for a second. A space that is always in use gets one short trim each second.
+  A trim that cannot go on comes again a minute later, also if nobody uses the
+  space.
+  The expiry of a request bounds how long it holds the floor,
   also in a space that no connector serves. An answer whose batch is gone does
   not run and settles alone. A row that waits for it takes the error of an
   expired request, so its view can ask again.
@@ -912,12 +917,12 @@ Every table that only grows has a rule that shortens it.
   removed row, an earlier value of a field and the rows of a removed instance
   leave the space's file when the window has passed. An open branch keeps the
   history that it began from, and the owner's list of branches says so.
-- **STORE-65.** Both the retry window and the reviewed-render validity
-  window `render_validity_ms` ([CLIENT-68](09-client-and-rendering.md)) are
+- **STORE-65.** Both the retry window and `render_validity_ms`
+  ([CLIENT-68](09-client-and-rendering.md)) are
   no longer than the history window, so an outcome is kept for as long as
-  STORE-17 lets its event arrive and the historical render state needed by
-  CLIENT-72 is kept throughout `render_validity_ms` independent of private
-  activity in other partitions.
+  STORE-17 lets its event arrive, and the state that a delivery showed is kept
+  for the record of a refusal (CLIENT-72) throughout `render_validity_ms`,
+  independent of private activity in other partitions.
 - **STORE-66.** An integrity record is removed from the dictionary when no
   stored row and no retained log record refers to it. Confidentiality
   classes are kept.
