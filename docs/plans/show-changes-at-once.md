@@ -18,7 +18,7 @@ section says how they were made.
 
 | Step | Today | After the step |
 | --- | --- | --- |
-| 0. A sign | A press on most controls changes nothing until the answer | After 150 ms the pressed control fades until the answer, in every pattern |
+| 0. A sign | A press on most controls changes nothing until the answer | After 150 ms the pressed control pulses until the answer, in every pattern |
 | 1. Choices in this tab | "Edit" on a row of a check list waits | The editor opens at once |
 | 2. Ticks, new and removed rows on simple pages | A tick changes the box, and the page still says "1 left, 0 done" | The row, the count and the list change at once |
 | 3. New rows with a time | The row appears with the answer | The row appears at once. Its time can change by some seconds with the answer |
@@ -78,10 +78,10 @@ page at run time.
 ### 0. A sign without work by the author
 
 If an event is still open after 150 ms and the page shows no result, the pressed
-control fades and gets `aria-busy`. The answer, a refusal or the end of the view
+control pulses and gets `aria-busy`. The answer, a refusal or the end of the view
 removes it. The rules are in the [client
 specification](../specs/compiled-row-runtime/09-client-and-rendering.md) once
-#11262 is merged. It costs 522 compressed bytes of TypeScript and nothing in the
+#11262 is merged. It costs 730 compressed bytes of TypeScript and nothing in the
 browser module.
 
 ### 1. Choices in this tab
@@ -192,7 +192,7 @@ that waits on one row and not on another can tell that a hidden field exists.
 
 | Step | Browser module | Each page |
 | --- | --- | --- |
-| 0 | 0, and 522 bytes of TypeScript | 0 |
+| 0 | 0, and 730 bytes of TypeScript | 0 |
 | 1 and 2 | One way to draw replaces another. Expected below 2 KB | 0 |
 | 3 | Close to 0 | 0 |
 | 4 | Below 1 KB | A few bytes for each list |
