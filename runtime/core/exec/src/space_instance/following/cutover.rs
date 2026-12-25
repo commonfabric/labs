@@ -782,6 +782,7 @@ mod tests {
 
     /// The hash of a plan leaves out the names of the fields of a list, so a
     /// release that renames one can carry the plan that already runs.
+    /// This reads the names. The test writes the record of each release itself.
     #[test]
     fn a_plan_that_comes_again_has_the_names_of_the_later_release() {
         let mut space = space();
