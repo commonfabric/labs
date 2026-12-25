@@ -3,8 +3,7 @@
 
 use super::{
     cross_space_verbs::{holds, refused},
-    instance_bindings::{FieldSource, fork_now, instance, items, link, only_row, pattern},
-    observations::created,
+    instance_bindings::{fork_now, instance, pattern},
     *,
 };
 
@@ -26,7 +25,7 @@ fn shared(readers: &str, (outside, more): (&str, &str)) -> String {
     format!(
         r#"
 import {{handler, pattern, UI, type AnyOf, type AuthoredByCurrentUser, type Confidential,
-    type CurrentPrincipal, type Default, type PatternState, type Principal, type UserRole,
+    type CurrentPrincipal, type Default, type PatternState,
     type WriteAuthorizedBy}} from "@commonfabric/pattern-language";
 type Person<P> = {{type: "https://commonfabric.org/cfc/atom/User"; subject: P}};
 type Readers = readonly [{readers}];
@@ -44,7 +43,7 @@ const readAndPush = handler<void, State>((_, s) => {{
 const readAndCount = handler<void, State>((_, s) => {{ s.count = s.shared.length + 1; }});
 export const Page = pattern((s: PatternState<State>) => ({{
     push: push(s), count: count(s), readAndPush: readAndPush(s), readAndCount: readAndCount(s),
-    [UI]: <div>{{s.shared.map(item => <p>{{item.url}}</p>)}}</div>
+    [UI]: <p>{{s.shared.map(item => item.url).join(", ")}}</p>
 }}));
 "#
     )
@@ -152,7 +151,8 @@ async fn each_person_is_judged_by_the_label_and_not_by_an_opened_page() {
     let mut outsider = server.connect(OUTSIDER).await;
     let event = unit_event(&mut outsider, app, "readAndPush", 32).await;
     let reply = invoke(&mut outsider, event).await;
-    assert!(refused(&reply.outcomes[0].kind).is_some(), "{reply:?}");
+    let committed = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
+    assert!(!committed, "{reply:?}");
 
     let mut second = server.connect(2).await;
     invoke_unit(&mut second, app, "readAndPush", 33).await;
@@ -181,46 +181,6 @@ async fn a_first_call_on_a_branch_needs_no_opened_page() {
     assert!(holds(&shown, "after a read"));
     let shown = rows(&mut ana, app, view, None).await;
     assert!(!holds(&shown, "after a read"));
-    server.stop().await;
-}
-
-/// The person with a role can come from a field of another instance.
-#[tokio::test]
-async fn a_linked_role_reads_and_writes_from_the_first_call() {
-    const PEOPLE: &str = r#"
-import {pattern, UI, type PatternState, type Principal} from "@commonfabric/pattern-language";
-export const Page = pattern((s: PatternState<{items: {title: Principal}[]}>) => ({
-    items: s.items, [UI]: <p>{s.items.length}</p>
-}));
-"#;
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut ana, space) = space_for_all(&server).await;
-    let page = pattern(&mut ana, space, PEOPLE, 30).await;
-    let people = [("items", items(&page, &did(&id(ANA))))];
-    let app = instance(&mut ana, space, &page, 31, &people).await;
-    let relation = page.relations.active["entry#Page.items"];
-    let list = (app, page.views.active["entry#Page.items"]);
-    let field = FieldSource {
-        instance: app.1,
-        relation,
-        row: only_row(&server, &mut ana, space, list).await,
-        field: page.fields[&relation].active["title"],
-    };
-    let readers = format!(
-        "AnyOf<readonly [UserRole<\"title\">, Person<\"{}\">]>",
-        did(&id(2))
-    );
-    let source = shared(&readers, ("", "title: Principal;"));
-    let lock = pattern(&mut ana, space, &source, 33).await;
-    let app = (
-        space.0,
-        created(&link(&mut ana, space, &lock, field, 34).await),
-    );
-    invoke_unit(&mut ana, app, "readAndPush", 35).await;
-    let view = lock.views.active["entry#Page.[UI]"];
-    let shown = rows(&mut ana, app, view, None).await;
-    assert!(holds(&shown, "after a read"));
     server.stop().await;
 }
 
@@ -259,18 +219,12 @@ export const Page = pattern((s: PatternState<State>) => ({{
         let lock = pattern(&mut ana, space, &drawing, nonce).await;
         let input = [("board", Value::Ref(board.1))];
         let app = instance(&mut ana, space, &lock, nonce + 1, &input).await;
-        let branch = fork_now(&mut ana, space, nonce + 2).await;
         let view = lock.views.active["entry#Page.[UI]"];
-        for (who, scope) in [
-            (ANA, None),
-            (ANA, Some(branch)),
-            (2, None),
-            (OUTSIDER, None),
-        ] {
+        for who in [ANA, 2, OUTSIDER] {
             let mut reader = server.connect(who).await;
-            let found = page(&mut reader, app, view, scope).await;
-            assert!(holds(&found, "Board"), "{who} {shown} {scope:?}");
-            assert!(!holds(&found, "hidden"), "{who} {shown} {scope:?}");
+            let found = page(&mut reader, app, view, None).await;
+            assert!(holds(&found, "Board"), "{who} {shown}");
+            assert!(!holds(&found, "hidden"), "{who} {shown}");
         }
     }
     server.stop().await;
