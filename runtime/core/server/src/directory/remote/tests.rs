@@ -1928,8 +1928,6 @@ async fn commits_that_wait_for_a_home_leave_one_scan_that_costs_nothing() -> Hos
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_later_change_can_take_an_event_that_waits_for_a_home() -> HostResult<()> {
-    use crate::directory::catalog::EdgeKind;
-
     let mut host = Host::with(FOLLOW, RemoteLookup::Refused).await?;
     let mut client = host.connect();
     let home = host.beside_home(&mut client).await?;
@@ -1941,13 +1939,10 @@ async fn a_later_change_can_take_an_event_that_waits_for_a_home() -> HostResult<
     host.obstruct(home.home).await?;
 
     let mut client = host.connect();
-    let friend_space = friend.home;
     let follower = std::mem::replace(&mut host.place, friend);
-    let watches = [(friend_space, EdgeKind::RuleTrigger)].into();
     let mut tried_to = 0;
     for (name, id) in [("Ben", 3), ("Cleo", 4)] {
         let shared = &host.directory.shared;
-        shared.catalog.replace_views(follower.home, &watches)?;
         let rename = host.event("rename", Argument::Text(name.into()), id);
         host.commit(&mut client, rename).await?;
         // The server tries the rule for this change before the next one.
