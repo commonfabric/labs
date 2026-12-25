@@ -69,7 +69,6 @@ impl Windows {
         display: &Clearance,
         image: &views::Image,
         labels: &mut LabelDictionary,
-        audience: views::LinkAudience,
         with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
     ) -> Option<views::PartAddresses> {
         let mut host = DirectoryWindows {
@@ -84,7 +83,6 @@ impl Windows {
             display,
             image,
             labels,
-            audience,
             with_members,
         )
     }
@@ -250,7 +248,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         self.windows.expiry.include(expiry);
         self.look_up_in_space(part, open, world)?;
         let supplied = home
-            .supply(part, world, page.session, page.identity, labels, open)
+            .bind_selected(part, world, page.session, page.identity, labels, Some(open))
             .ok()?;
         let mut handles = Handles::new();
         {
@@ -306,22 +304,9 @@ impl mounts::Source for DirectoryWindows<'_> {
     fn membership(&mut self) {
         self.windows.reads_membership = true;
     }
-    fn release(
-        &mut self,
-        plan: &ExecutablePlan,
-        audience: views::LinkAudience,
-        image: &mut views::Image,
-    ) {
-        views::release_links(
-            plan,
-            audience,
-            image,
-            |id| {
-                self.live
-                    .link_address(self.peer, id, &mut self.windows.dependencies)
-            },
-            outside_url,
-        );
+    fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image) {
+        self.live
+            .release_links(self.peer, plan, image, &mut self.windows.dependencies);
     }
     fn deliver(
         &mut self,
