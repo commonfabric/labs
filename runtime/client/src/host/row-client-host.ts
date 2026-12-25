@@ -1182,7 +1182,8 @@ export class RowClientHost {
       if (recovering) {
         this.#recoveringSubs.set(sub.view.subId, sub.view.space);
       }
-      this.#cancelRequest(sub, true);
+      // The delay that a server stated ends with its connection.
+      this.#cancelRequest(sub, connected);
     }
     this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
     if (!connected) {

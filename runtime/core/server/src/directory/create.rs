@@ -274,7 +274,8 @@ impl SpaceSlot {
     /// How long the clients of a fenced space should wait before they repeat
     /// a request, or `None` if the space is not fenced.
     pub(super) fn fenced_for_ms(&self) -> Option<u32> {
-        self.fenced().then(|| retry_ms(self.faults.reopen_at))
+        self.fenced()
+            .then(|| retry_ms(self.faults.reopen_at, self.faults.damaged_at))
     }
 
     /// Closes the space's files because of `error`. The space reopens from
@@ -395,12 +396,11 @@ const MIN_FENCED_RETRY_MS: u32 = 50;
 /// for example while the Home moves to another server.
 const GATE_RETRY_MS: u32 = 1000;
 
-/// The delay for the clients of a fenced space that reopens at `at`, or only
-/// after a restart.
-fn retry_ms(at: Option<Instant>) -> u32 {
-    let wait = at.map_or(super::fence::Faults::LONGEST_DELAY, |at| {
-        at.saturating_duration_since(Instant::now())
-    });
+/// The delay for the clients of a fenced space ([`Faults::client_delay`]).
+///
+/// [`Faults::client_delay`]: super::fence::Faults::client_delay
+fn retry_ms(reopen_at: Option<Instant>, damaged_at: Option<Instant>) -> u32 {
+    let wait = super::fence::Faults::client_delay(reopen_at, damaged_at, Instant::now());
     (wait.as_millis() as u32).max(MIN_FENCED_RETRY_MS)
 }
 
@@ -487,6 +487,8 @@ struct Resident {
     fenced: bool,
     /// When to try reopening the space, if it is fenced and can be reopened.
     reopen_at: Option<Instant>,
+    /// When the space's files were found damaged, if they were.
+    damaged_at: Option<Instant>,
 }
 
 /// Every queued caller owns a lease, including while waiting for the writer.
@@ -561,7 +563,7 @@ impl Drop for Turn {
     fn drop(&mut self) {
         if self.slot.fenced() {
             // A panic can unwind a change without returning its error.
-            if self.slot.faults.reopen_at.is_none() && !self.slot.faults.corrupt {
+            if self.slot.faults.reopen_at.is_none() && self.slot.faults.damaged_at.is_none() {
                 self.slot.fence(&*Box::<dyn std::error::Error>::from(
                     "A change to the space did not finish",
                 ));
@@ -606,6 +608,7 @@ impl Drop for Turn {
         let fenced = self.slot.fenced();
         let newly_fenced = !resident.fenced && fenced;
         resident.reopen_at = self.slot.faults.reopen_at.filter(|_| fenced);
+        resident.damaged_at = self.slot.faults.damaged_at.filter(|_| fenced);
         registry.set_fenced(self.id, fenced);
         if newly_fenced {
             registry.projection_changed.notify_waiters();
@@ -1988,7 +1991,7 @@ impl Shared {
     pub(crate) fn fenced_for_ms(&self, id: SpaceId) -> Option<u32> {
         let registry = self.registry.lock().unwrap();
         let resident = registry.slots.get(&id).filter(|r| r.fenced)?;
-        Some(retry_ms(resident.reopen_at))
+        Some(retry_ms(resident.reopen_at, resident.damaged_at))
     }
 
     /// How many fenced spaces wait for another attempt to open them, and how
@@ -2052,6 +2055,7 @@ impl Shared {
                 activity: Instant::now(),
                 fenced: false,
                 reopen_at: None,
+                damaged_at: None,
             }
         });
         slot.callers += 1;

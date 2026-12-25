@@ -398,16 +398,19 @@ states what a committed outcome and a refusal carry:
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
   sends that event again, and after it every later event it had sent to the
   space, in order and with the same client event identifiers. An event the
-  server had already admitted returns its recorded outcome. The server
-  answers `busy`, and not a refusal, to an event that depends on one it
-  answered `busy`. An event that waits delays no event to another space, also
-  while the client asks for outcomes after a reconnection (CALL-18). Once an
-  event has had no outcome for ten seconds, the shell names the space that it
-  waits for, and says whether the server cannot open that space now
-  (SERVER-65) or is busy, and how many events wait. A person can discard the
-  oldest one there. The client then removes that event and its dependents as
-  after a refusal, and sends the others. The server can have committed a
-  discarded event before the discard, and the page then shows its result.
+  server had already admitted returns its recorded outcome. The server answers
+  `busy`, and not a refusal, to an event that depends on one it answered `busy`.
+  An event that waits delays no event to another space, also while the client
+  asks for outcomes after a reconnection (CALL-18). A stated time ends with its
+  connection, because the server can have been restarted to repair what the
+  event waited for. On a new connection the client sends the events and opens
+  the views that were `busy` at once. Once an event has had no outcome for ten
+  seconds, the shell names the space that it waits for, and says whether the
+  server cannot open that space now (SERVER-65) or is busy, and how many events
+  wait. A person can discard the oldest one there. The client then removes that
+  event and its dependents as after a refusal, and sends the others. The server
+  can have committed a discarded event before the discard, and the page then
+  shows its result.
 - **CLIENT-136.** The shell sends a gesture's events at most 16 ahead of what
   the server has read. The server reads the messages of a session in the
   order they were sent, so a reply to an event shows that it has read every
@@ -1982,12 +1985,13 @@ run in a native application in place of a browser.
 - **T-CLIENT-18. Local feedback.** The author's screen shows a vote within
   one frame at the median, measured from the DOM event to the element
   change, with the server's answer delayed by the injected round trip.
-- **T-CLIENT-19. Outcomes.** A `busy` outcome for the first of three events:
-  all three commit once, in order, after the stated time, and the screen
-  keeps the predictions meanwhile. A `fault` outcome removes the event and
-  its dependents and is not sent again. A `plan-changed` outcome loads the
-  new plan in one request, mounts the changed views again, and leaves the
-  refused action unapplied with a message to the person.
+- **T-CLIENT-19. Outcomes.** A `busy` outcome for the first of three events: all
+  three commit once, in order, after the stated time, and the screen keeps the
+  predictions meanwhile. If the connection is lost before that time, they are
+  sent at once on the next one. A `fault` outcome removes the event and its
+  dependents and is not sent again. A `plan-changed` outcome loads the new plan
+  in one request, mounts the changed views again, and leaves the refused action
+  unapplied with a message to the person.
 
 - **T-CLIENT-21. Two editors.** Two browsers type into one text field at
   the same offset and at different offsets, with one of them delayed by a

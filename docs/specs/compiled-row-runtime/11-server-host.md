@@ -458,12 +458,15 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   because the turn that failed may have committed it. It answers `busy` with a
   delay to every event, saved pattern, subscription, review, and query, and
   `unavailable` to a resolution. A `busy` signed request does not use its
-  sequence number. HTTP requests get status 503 with `Retry-After`. After the
-  space reopens, a repeated event that had committed gets its stored outcome
-  (CALL-9), and one that had not runs. An `unsubscribe` has no answer. Fencing
-  a space ends its subscriptions, and closes each connection that held one, so
-  that the client connects and subscribes again. The space's membership is in the closed
-  files, so any signed-in session that names the space gets the same answer.
+  sequence number. HTTP requests get status 503 with `Retry-After`. The delay of
+  a `busy` lasts until the next attempt of SERVER-64. A damaged space has none.
+  Its delay is half of the time since the damage was found, but at least 30
+  seconds and at most five minutes. After the space reopens, a repeated event
+  that had committed gets its stored outcome (CALL-9), and one that had not
+  runs. An `unsubscribe` has no answer. Fencing a space ends its subscriptions,
+  and closes each connection that held one, so that the client connects and
+  subscribes again. The space's membership is in the closed files, so any
+  signed-in session that names the space gets the same answer.
 - **SERVER-37.** A `fault` result names no cause to a caller, because the
   cause may depend on data the caller cannot read
   ([LABEL-33](08-labels-and-policy.md#observations)). The cause goes to the
@@ -778,26 +781,27 @@ relies on are taken outside the code they measure:
   row values; switching `background_catchup` to `budgeted` refreshes a
   shared parked hub during idle capacity without exceeding `T-SERVER-2`
   fairness bounds and returns the hub's memory to zero on re-park.
-- **T-SERVER-19. A failed turn.** An event is sent while its space cannot
-  write its journal. It gets `busy`, and when the cause has passed the same
-  event commits once. Another event fails after its commit. It gets `busy`,
-  and when the space has reopened the same event gets the outcome of the
-  first commit, with no second batch. While a space is fenced, each kind of
-  request is told to try again. A space whose recovery checks keep failing
-  stays fenced, and one that SQLite reports as damaged is not tried again. A
-  rule whose source failed after its commit fires once when the source has
-  reopened, and a rule that waits for its budget keeps its principal when an
-  unrelated space reopens. A session asks for a space whose database file
-  cannot be opened. It is told to try again, and keeps its other spaces. Twenty
-  sessions that ask for it cause one attempt for each delay. A page that lists
-  a value of that space with others shows the others, and shows that value when
-  the space has reopened. A page offers to make something where the person's home
-  has none. While the home cannot be opened, the page offers nothing, the event
-  that would make it gets `busy`, and an event that does not read the home
-  commits. After the home has reopened, the same event finds what the home has
-  and makes nothing. An event of a `once` call that reads the home is sent then,
-  with nobody connected in between. A call from another space whose verb reads
-  the caller's home gets its outcome then too, without being sent again.
+- **T-SERVER-19. A failed turn.** An event is sent while its space cannot write
+  its journal. It gets `busy`, and when the cause has passed the same event
+  commits once. Another event fails after its commit. It gets `busy`, and when
+  the space has reopened the same event gets the outcome of the first commit,
+  with no second batch. While a space is fenced, each kind of request is told to
+  try again. A space whose recovery checks keep failing stays fenced, and one
+  that SQLite reports as damaged is not tried again and asks its clients to wait
+  longer and longer, up to five minutes. A rule whose source failed after its
+  commit fires once when the source has reopened, and a rule that waits for its
+  budget keeps its principal when an unrelated space reopens. A session asks for
+  a space whose database file cannot be opened. It is told to try again, and
+  keeps its other spaces. Twenty sessions that ask for it cause one attempt for
+  each delay. A page that lists a value of that space with others shows the
+  others, and shows that value when the space has reopened. A page offers to
+  make something where the person's home has none. While the home cannot be
+  opened, the page offers nothing, the event that would make it gets `busy`, and
+  an event that does not read the home commits. After the home has reopened, the
+  same event finds what the home has and makes nothing. An event of a `once`
+  call that reads the home is sent then, with nobody connected in between. A
+  call from another space whose verb reads the caller's home gets its outcome
+  then too, without being sent again.
 
 ## Interfaces to other modules
 

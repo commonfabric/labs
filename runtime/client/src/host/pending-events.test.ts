@@ -234,6 +234,34 @@ describe("pending-events", () => {
       expect(queue.pending).toBe(true);
     });
 
+    it("sends every event at once on a new connection", () => {
+      const queue = new PendingEvents();
+      const other = { ...burst[0], clientEventId: "ff", space: "ab" };
+      for (const event of [other, ...burst.slice(1, 3)]) queue.add(1, event);
+      const flush = (now: number, paused = new Map()) => {
+        const sent: string[] = [];
+        const retry = queue.flush(now, paused, (bytes) => {
+          const event = decodeClientMessage(bytes);
+          if (event.kind === "event") sent.push(event.clientEventId);
+          return true;
+        });
+        return { sent, retry };
+      };
+      const busy = (retryAfterMs: number) =>
+        queue.settle([{ kind: "busy", clientEventId: "ff", retryAfterMs }], 1);
+      flush(1);
+      busy(300_000);
+      queue.disconnect([]);
+      queue.resend();
+      expect(flush(2).sent).toEqual(["ff", ...ids.slice(1, 3)]);
+      queue.resend();
+      const paused = new Map([["ab", new Set([1])]]);
+      expect(flush(3, paused).sent).toEqual(ids.slice(1, 3));
+      busy(300_000);
+      queue.add(1, burst[3]);
+      expect(flush(4)).toEqual({ sent: [ids[3]], retry: 300_001 });
+    });
+
     it("sends more of the backlog before the tab closes", () => {
       const store = new PendingEventsStore("server", "actor", "tab", storage());
       for (const event of burst) store.track(event, "Type");

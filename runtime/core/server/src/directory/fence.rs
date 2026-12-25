@@ -14,9 +14,9 @@ use super::SpaceId;
 /// space which keeps failing does not reopen more than once per delay.
 #[derive(Default)]
 pub(super) struct Faults {
-    /// SQLite found the space's files damaged. Only a restart, after an
+    /// When SQLite found the space's files damaged. Only a restart, after an
     /// operator's repair, reads them again.
-    pub corrupt: bool,
+    pub damaged_at: Option<Instant>,
     /// When to try reopening the space, while it is fenced.
     pub reopen_at: Option<Instant>,
     /// Failures since the last quiet interval.
@@ -32,8 +32,27 @@ pub(super) struct Faults {
 impl Faults {
     const FIRST_DELAY: Duration = Duration::from_millis(250);
     pub const LONGEST_DELAY: Duration = Duration::from_secs(30);
+    /// The longest delay for the clients of a damaged space.
+    const LONGEST_DAMAGED: Duration = Duration::from_secs(300);
     /// A space that has not failed for this long starts over at the first delay.
     const QUIET: Duration = Duration::from_secs(300);
+
+    /// How long the clients of a fenced space wait before they repeat a
+    /// request, if the space is tried again at `reopen_at`. Nothing opens a
+    /// damaged space before a restart, so its clients ask less often the longer
+    /// ago the damage was found.
+    pub fn client_delay(
+        reopen_at: Option<Instant>,
+        damaged_at: Option<Instant>,
+        now: Instant,
+    ) -> Duration {
+        match (reopen_at, damaged_at) {
+            (Some(at), _) => at.saturating_duration_since(now),
+            (None, Some(at)) => (now.saturating_duration_since(at) / 2)
+                .clamp(Self::LONGEST_DELAY, Self::LONGEST_DAMAGED),
+            (None, None) => Self::LONGEST_DELAY,
+        }
+    }
 
     /// Notes why the space is fenced. A turn can report one failure more than
     /// once, and its first cause counts.
@@ -42,14 +61,14 @@ impl Faults {
         {
             self.reported += 1;
         }
-        if self.corrupt || self.reopen_at.is_some() {
+        if self.damaged_at.is_some() || self.reopen_at.is_some() {
             return;
         }
         if self.last.is_none_or(|last| now - last > Self::QUIET) {
             self.count = 0;
         }
-        self.corrupt = corrupt(error);
-        if !self.corrupt {
+        self.damaged_at = corrupt(error).then_some(now);
+        if self.damaged_at.is_none() {
             let delay = Self::FIRST_DELAY * 2_u32.pow(self.count.min(16));
             self.reopen_at = Some(now + delay.min(Self::LONGEST_DELAY));
         }
@@ -73,7 +92,7 @@ impl Faults {
         let space = crate::auth::redacted_space(id);
         // An error from the file system can name the space's own files.
         let cause = crate::auth::scrub_log_text(&self.cause.replace(&crate::auth::hex(id), &space));
-        if self.corrupt {
+        if self.damaged_at.is_some() {
             format!("Damaged space {space} fenced until the server restarts: {cause}")
         } else {
             format!("Space {space} fenced: {cause}")
@@ -345,6 +364,28 @@ mod tests {
     }
 
     #[test]
+    fn clients_ask_less_often_the_longer_a_space_is_damaged() {
+        let mut faults = Faults::default();
+        let start = Instant::now();
+        faults.record(&damage(), start);
+        let delay = |seconds| {
+            let now = start + Duration::from_secs(seconds);
+            Faults::client_delay(faults.reopen_at, faults.damaged_at, now).as_secs()
+        };
+        assert_eq!(
+            [0, 60, 90, 300, 600, 6000].map(delay),
+            [30, 30, 45, 150, 300, 300]
+        );
+
+        let mut faults = Faults::default();
+        faults.record(&StoreError::WritePoisoned, start);
+        assert_eq!(
+            Faults::client_delay(faults.reopen_at, faults.damaged_at, start),
+            Faults::FIRST_DELAY
+        );
+    }
+
+    #[test]
     fn a_fence_is_logged_again_only_for_another_cause() {
         let mut faults = Faults::default();
         let mut lines = 0;
@@ -362,7 +403,7 @@ mod tests {
         let failed = |error: &(dyn Error + 'static)| {
             let mut faults = Faults::default();
             faults.record(error, Instant::now());
-            (faults.corrupt, faults.reopen_at.is_some())
+            (faults.damaged_at.is_some(), faults.reopen_at.is_some())
         };
         let code = |code| StoreError::Sqlite(sqlite_failure(code));
         assert_eq!(failed(&damage()), (true, false));

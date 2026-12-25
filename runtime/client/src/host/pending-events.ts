@@ -148,7 +148,6 @@ export class PendingEvents {
 
   /** Spaces that have replied to an event on this connection. */
   readonly #answered = new Set<string>();
-  #replaying = false;
 
   /** Whether an invocation still needs a terminal reply, including retries. */
   get pending() {
@@ -448,13 +447,18 @@ export class PendingEvents {
     return { ids, unsent };
   }
 
-  /** Marks all outstanding events for retransmission. */
+  /**
+   * Marks all outstanding events for retransmission on a new connection. The
+   * delays that the server stated on the last one end with it, because the
+   * server can have been restarted to repair what they waited for.
+   */
   resend(): void {
-    this.#replaying = true;
     this.#unread = [];
     this.#answered.clear();
     for (const { transmission } of this.#events.values()) {
-      if (transmission) transmission.sent = false;
+      if (!transmission) continue;
+      transmission.sent = false;
+      transmission.retryAt = undefined;
     }
   }
 
@@ -509,21 +513,13 @@ export class PendingEvents {
         continue;
       }
       if (transmission.sent) continue;
-      if (pausedSpaces.has(space)) {
-        if (this.#replaying) return nextRetry;
-        continue;
-      }
+      if (pausedSpaces.has(space)) continue;
       if (transmission.retryAt !== undefined && transmission.retryAt > now) {
-        if (this.#replaying) return transmission.retryAt;
         waiting.add(space);
         nextRetry = Math.min(nextRetry ?? Infinity, transmission.retryAt);
         continue;
       }
-      if (this.#unread.length >= limit) {
-        // A space that is busy later must not hold up the rest of the backlog.
-        this.#replaying = false;
-        return nextRetry;
-      }
+      if (this.#unread.length >= limit) return nextRetry;
       if (!send(transmission.bytes)) return nextRetry;
       this.#unread.push({ id, space, ordered: this.#answered.has(space) });
       transmission.sent = true;
@@ -531,7 +527,6 @@ export class PendingEvents {
       pending.outstandingSends++;
       transmission.retryAt = undefined;
     }
-    this.#replaying = false;
     return nextRetry;
   }
 
