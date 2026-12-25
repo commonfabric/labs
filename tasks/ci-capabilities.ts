@@ -5,6 +5,7 @@ import {
   apt,
   type Capability,
   COMMON_CAPABILITIES,
+  type Exec,
   execOf,
   exported,
   onPath,
@@ -12,6 +13,7 @@ import {
   succeeds,
 } from "@commonfabric/ci/capabilities";
 import { cargoCapability } from "@commonfabric/ci/cargo";
+import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
   darwinLibfusePaths,
   LINUX_LIBFUSE_PATHS,
@@ -122,6 +124,44 @@ const binaryen: LabsCapability = {
 };
 
 /**
+ * The most seconds one command that installs WebKit may take. The commands
+ * take less than a minute from a server that answers.
+ */
+const WEBKIT_BOUND_SECONDS = 240;
+
+/** The most times a command that installs WebKit runs. */
+const WEBKIT_TRIES = 3;
+
+/**
+ * Runs a command that installs `what` in `cwd` until it succeeds, up to
+ * `WEBKIT_TRIES` times. Its output goes to the job's log, so a stall shows how
+ * far the command got.
+ *
+ * @throws where the last try fails too.
+ */
+async function repeated(
+  exec: Exec,
+  what: string,
+  [command, ...args]: readonly string[],
+  cwd: string,
+): Promise<void> {
+  for (let tries = 1;; tries++) {
+    try {
+      await exec(command!, args, { cwd, inheritOutput: true });
+      return;
+    } catch (error) {
+      if (tries < WEBKIT_TRIES) continue;
+      throw new Error(
+        `could not install ${what}: each of ${WEBKIT_TRIES} tries failed or ` +
+          `took more than ${WEBKIT_BOUND_SECONDS}s, and what they said is in ` +
+          `the log above: ${describeFailure(error)}`,
+        { cause: error },
+      );
+    }
+  }
+}
+
+/**
  * The Playwright WebKit the shell's host tests drive, at the version of
  * Playwright the client pins, with the system libraries it needs.
  */
@@ -147,15 +187,33 @@ const webkit: LabsCapability = {
       if (pinned === undefined) {
         throw new Error("runtime/client/deno.jsonc pins no playwright-core");
       }
+      // The servers that WebKit and the libraries it needs come from can
+      // stall, so `timeout` bounds both commands. The lane has no permission
+      // to signal what `sudo` started, so `timeout` runs inside `sudo`, and
+      // `env` hands on the search path that `sudo` replaces.
+      const bound = ["timeout", "--kill-after=30", `${WEBKIT_BOUND_SECONDS}`];
+      const searchPath = `PATH=${Deno.env.get("PATH") ?? ""}`;
       // Deno's Node layer stops while Playwright unpacks WebKit, so Node
       // installs it.
-      await execOf(context)("npx", [
-        "-y",
-        pinned,
-        "install",
-        "--with-deps",
-        "webkit",
-      ], { cwd: client });
+      const playwright = `npx -y ${pinned}`;
+      const exec = execOf(context);
+      // A try that is stopped can leave a package half installed, and `apt-get`
+      // installs nothing until `dpkg` has finished that package.
+      await repeated(exec, "the libraries of WebKit", [
+        "sudo",
+        ...bound,
+        "env",
+        searchPath,
+        "sh",
+        "-c",
+        `dpkg --configure -a && ${playwright} install-deps webkit`,
+      ], client);
+      await repeated(
+        exec,
+        "WebKit",
+        [...bound, ...playwright.split(" "), "install", "webkit"],
+        client,
+      );
     }
     return exported({});
   },

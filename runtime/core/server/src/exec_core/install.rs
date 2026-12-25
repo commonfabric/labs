@@ -700,7 +700,8 @@ impl BrowserBindings {
             .collect::<BTreeSet<_>>();
         for hash in plans {
             if let Some(asset) = self.assets.root(hash)
-                && let Some(lock) = space.lineage_lock(asset.installed.verified().header.lineage)?
+                && let Some(lock) =
+                    space.instance_lock(asset.installed.verified().header.lineage, hash)?
                 && let Some(program) = crate::directory::application::Program::installed(
                     self.assets.clone(),
                     hash,
