@@ -1795,6 +1795,70 @@ fn adding_a_required_field_needs_an_empty_relation() {
     );
 }
 
+/// An added column keeps its first value for the rows from before, also after the
+/// field no longer needs a value.
+#[test]
+fn a_required_field_can_become_optional() {
+    use commonfabric_core_ir::plan::{Constant, ConstantId, Literal, Number};
+
+    let number = |n| Constant::Value {
+        ty: TypeId(0),
+        value: Literal::Number {
+            value: Number::new(n),
+        },
+    };
+    let required = |default| {
+        let mut column = field(0, StorageClass::Column);
+        column.ty.optional = false;
+        column.default = Some(ConstantId(default));
+        column
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("optional");
+    let mut store = Store::open(&path).unwrap();
+    let mut p = plan();
+    let edit = |p: &mut ExecutablePlan, id, def| {
+        let relation = p.relations.get_mut(&RELATION.relation).unwrap();
+        relation.fields.insert(FieldId(id), def);
+    };
+    store.install_plan(&p).unwrap();
+    let mut first = row(1, GRANTED);
+    store.write(|tx| tx.upsert(RELATION, &first)).unwrap();
+    p.constants.push(number(1.0));
+    edit(&mut p, 80, required(0));
+    store.install_plan(&p).unwrap();
+
+    // The same update adds another required field with a default.
+    p.constants.push(number(2.0));
+    edit(&mut p, 80, field(0, StorageClass::Column));
+    edit(&mut p, 81, required(1));
+    let needs =
+        |store: &Store, p: &ExecutablePlan| store.read(|r| r.needs_column_migration(p)).unwrap();
+    assert!(!needs(&store, &p));
+    store.install_plan(&p).unwrap();
+    store.park().unwrap();
+    let mut store = Store::open(&path).unwrap();
+    for (id, value) in [(80, 1.0), (81, 2.0)] {
+        first.fields.insert(id, Value::number(value));
+        first.field_labels.insert(id, 0);
+    }
+    let read = |store: &Store, id: &[u8; 32]| store.read(|r| r.get(RELATION, id)).unwrap();
+    assert_eq!(read(&store, &first.id).as_ref(), Some(&first));
+    let mut second = row(2, GRANTED);
+    second.fields.insert(81, Value::number(3.0));
+    store.write(|tx| tx.upsert(RELATION, &second)).unwrap();
+    first.fields.remove(&80);
+    first.field_labels.remove(&80);
+    store.write(|tx| tx.upsert(RELATION, &first)).unwrap();
+    for row in [&first, &second] {
+        assert_eq!(read(&store, &row.id).as_ref(), Some(row));
+    }
+
+    // A row can lack the value now, so the field cannot require it again.
+    edit(&mut p, 80, required(0));
+    assert!(matches!(store.install_plan(&p), Err(Error::Format(_))));
+}
+
 #[test]
 fn reinstall_after_reopen_rejects_a_changed_field_path() {
     let dir = tempfile::tempdir().unwrap();

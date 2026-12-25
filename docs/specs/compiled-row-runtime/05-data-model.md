@@ -396,7 +396,9 @@ that holds its plan's hash and its owner.
   each field is compared too (DATA-26). A linked field has the scope of
   its row, because a link gives every reader one value (DATA-23). The
   fields of a list have the scopes that the reader's plan states. A
-  source may export fields the reader does not ask for. The same holds
+  source may export fields the reader does not ask for. An optional field
+  and one whose type includes `undefined` read alike, and a reader that
+  declares either also reads a field that always holds a value. The same holds
   for the fields of a record inside an exported value, at any depth. The
   reader receives the fields its type names and no others. The selection
   lowers no label. Each value keeps the confidentiality it has in the

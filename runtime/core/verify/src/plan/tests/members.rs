@@ -300,6 +300,57 @@ fn a_list_matches_the_rows_of_a_sequence() {
     assert_eq!(resolve(&reader, flat, &provider), None);
 }
 
+/// A field that is left out reads like one that holds `undefined`. The column of
+/// a row and the field of a record follow one rule.
+#[test]
+fn a_reader_that_allows_a_missing_value_reads_each_kind_of_field() {
+    type Shape = fn(&mut ExecutablePlan) -> FieldType;
+    let always: Shape = |_| field(STRING);
+    let omitted: Shape = |_| missing(STRING);
+    let undefined: Shape = |plan| field(optional(plan, STRING));
+    let record = |plan: &mut ExecutablePlan, tag: Shape| {
+        let tag = tag(plan);
+        let rows = named(plan, &[("tag", tag.ty)]);
+        let TypeDef::Record { fields } = &mut plan.types[rows.0 as usize - 1] else {
+            unreachable!()
+        };
+        fields.get_mut(&0).unwrap().optional = tag.optional;
+        rows
+    };
+    for (wanted, supplied, read) in [
+        (always, always, Some("Copy")),
+        (always, omitted, None),
+        (always, undefined, None),
+        (omitted, always, Some("Copy")),
+        (omitted, omitted, Some("Copy")),
+        (omitted, undefined, Some("Copy")),
+        (undefined, always, Some("OptionalColumn(Copy)")),
+        (undefined, omitted, Some("OptionalColumn(Copy)")),
+        (undefined, undefined, Some("Optional(Copy)")),
+    ] {
+        let mut reader = fixture();
+        let rows = record(&mut reader, wanted);
+
+        let mut columns = fixture();
+        let tag = supplied(&mut columns);
+        let other = ("title", field(STRING));
+        let view = provide(&mut columns, "items", &[other, ("tag", tag)]);
+        columns.interface.sequences.insert(view);
+        let mut whole = fixture();
+        let ty = record(&mut whole, supplied);
+        provide(&mut whole, "items", &[("items", field(ty))]);
+
+        for provider in [columns, whole] {
+            let found = resolve(&reader, rows, &provider).map(|(_, _, value)| value);
+            let expected = read.map(|value| format!("value: {value} }}"));
+            assert_eq!(found.is_some(), expected.is_some(), "{found:?}");
+            if let (Some(found), Some(expected)) = (found, expected) {
+                assert!(found.contains(&expected), "{found} without {expected}");
+            }
+        }
+    }
+}
+
 #[test]
 fn records_match_by_name_unless_a_plan_has_no_names() {
     let mut named_reader = fixture();

@@ -6432,6 +6432,8 @@ mod instance_bindings;
 mod older_fields;
 #[path = "support/older_indexes.rs"]
 mod older_indexes;
+#[path = "support/optional_fields.rs"]
+mod optional_fields;
 #[path = "support/page_limits.rs"]
 mod page_limits;
 #[path = "support/part_lookups.rs"]

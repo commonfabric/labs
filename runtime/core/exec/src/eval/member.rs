@@ -293,11 +293,12 @@ fn translate(
             return Ok(value.clone());
         }
         (_, Value::Reason(reason)) => Value::Reason(*reason),
+        // A row wraps the value of an optional column too.
+        (Translation::Optional(ty) | Translation::OptionalColumn(ty), Value::Some(v)) => {
+            Value::Some(translate(v, ty, labels, remaining)?)
+        }
         (Translation::OptionalColumn(ty), _) => {
             Value::Some(translate(value, ty, labels, remaining)?)
-        }
-        (Translation::Optional(ty), Value::Some(v)) => {
-            Value::Some(translate(v, ty, labels, remaining)?)
         }
         (Translation::Array(ty), Value::Array(items)) => Value::Array(
             items
@@ -345,6 +346,17 @@ fn translate(
                     }
                     None if column.optional => {
                         *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+                    }
+                    None if matches!(
+                        column.value,
+                        Translation::Optional(_) | Translation::OptionalColumn(_)
+                    ) =>
+                    {
+                        *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+                        let label = labels
+                            .without_authorship(&value.label)
+                            .map_err(|_| Refusal::Refused)?;
+                        result.insert(column.target, Datum::new(Value::Undefined, label));
                     }
                     None => return Err(Refusal::Missing),
                 }
@@ -1029,6 +1041,24 @@ mod tests {
             let expected = read.map(|v| (0, v)).into_iter().collect();
             let result = translate(&given, &shape, &mut labels, &mut 20).unwrap();
             assert_eq!(result, record(expected, &bare_whole));
+        }
+
+        // A reader that allows `undefined` gets the field in each case, with one
+        // wrapper around a value.
+        let shape = Translation::OptionalColumn(Box::new(Translation::Copy));
+        let shape = Translation::Record(vec![column(3, 0, false, shape)]);
+        let bare_presence = labels.without_authorship(&presence).unwrap();
+        let some = |label| Datum::new(Value::Some(int(7, &inner)), label);
+        let absent = |label| Datum::new(Value::Undefined, label);
+        for (given, read) in [
+            (None, absent(bare_whole.clone())),
+            (Some(absent(presence.clone())), absent(presence.clone())),
+            (Some(int(7, &inner)), some(bare_inner)),
+            (Some(some(presence)), some(bare_presence)),
+        ] {
+            let given = record(given.map(|v| (3, v)).into_iter().collect(), &whole);
+            let result = translate(&given, &shape, &mut labels, &mut 20).unwrap();
+            assert_eq!(result, record(vec![(0, read)], &bare_whole));
         }
     }
 

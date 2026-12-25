@@ -395,7 +395,11 @@ fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBi
         Source::Query { query_id, .. } => {
             let id = QueryId(*query_id);
             let columns = edge.binding.fields.values().copied().map(FieldId).collect();
-            query_fits(old, id, new, id, &columns)
+            // The reader's own plan has the parameters of the query, also those that
+            // the core binds.
+            let parameters = old.queries.get(&id).zip(new.queries.get(&id));
+            parameters.is_some_and(|(a, b)| same_parameters(old, &a.parameters, new, &b.parameters))
+                && query_fits(old, id, new, id, &columns)
                 && old
                     .interface
                     .queries
@@ -813,12 +817,12 @@ fn minimum_fits(
             true
         };
     for field in minimum.outputs.values() {
+        let optional = field.ty.optional
+            || matches!(
+                reader.types[field.ty.ty.0 as usize],
+                TypeDef::Optional { .. }
+            );
         if let Some(shape) = reader.field_result(field, provider) {
-            let optional = field.ty.optional
-                || matches!(
-                    reader.types[field.ty.ty.0 as usize],
-                    TypeDef::Optional { .. }
-                );
             if optional
                 && !bound
                     .interface
@@ -839,7 +843,11 @@ fn minimum_fits(
                 for (&column, f) in &output.fields {
                     if f.name.accepts(&field.name) {
                         contract.views.entry(view).or_default().insert(column);
-                        if copies {
+                        // A column that is copied whole can lack its value
+                        // only for a reader that expects this.
+                        let next = provider.interface.outputs.get(&view);
+                        let next = next.and_then(|output| output.fields.get(&column));
+                        if copies && (optional || next.is_some_and(|f| !f.ty.optional)) {
                             contract.read.insert((view, column));
                         }
                     }
