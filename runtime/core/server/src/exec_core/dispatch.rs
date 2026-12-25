@@ -467,9 +467,27 @@ impl Edits {
             if session_only {
                 continue;
             }
+            let def = &plan.relations[&r];
+            let lacks = |(id, column): (&FieldId, &FieldDef)| {
+                !column.ty.optional
+                    && !row.fields.contains_key(&id.0)
+                    && !row.field_labels.contains_key(&id.0)
+            };
+            if def.fields.iter().any(lacks) {
+                let lock = state.selection.directory.as_ref();
+                let lock = lock.and_then(|directory| directory.lock.as_deref());
+                let wished = crate::directory::application::wish_columns(plan, lock);
+                let labeled: BTreeSet<_> = row.field_labels.keys().copied().collect();
+                crate::directory::application::label_absent(def, &mut row, |field| {
+                    let column = FieldUse { relation: r, field };
+                    labeled.contains(&field.0)
+                        || wished.contains(&column)
+                        || state.external(r, field)
+                });
+            }
             // The label of an index follows from the classes of the fields.
             if !incomplete.get() {
-                index_classes(&mut row, &plan.relations[&r], labels, |shape| {
+                index_classes(&mut row, def, labels, |shape| {
                     find(shape, true)
                 })?;
             }
