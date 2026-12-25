@@ -3,8 +3,10 @@
 
 mod compose;
 pub use compose::Child;
-pub(in crate::directory) use compose::{Attempt, Blocked};
-pub(crate) use compose::{Program, Trail, passed_on, unavailable_instance};
+pub(in crate::directory) use compose::{Attempt, Blocked, Ended};
+pub(crate) use compose::{
+    Program, Trail, passed_on, unavailable_instance, unavailable_member, unavailable_members,
+};
 pub use inputs::attach;
 mod context;
 mod demand;
@@ -50,7 +52,7 @@ use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::*,
 };
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
 use commonfabric_core_store::{
     binding::Store,
@@ -80,6 +82,33 @@ pub(super) type RuleRun = (
     commonfabric_core_store::events::PrincipalId,
     bool,
 );
+
+/// What a read records about the other spaces it asks for. The reads of one turn
+/// share the notes of their space, so that each uses what an earlier one found.
+#[derive(Default)]
+pub(super) struct ReadNotes {
+    /// The turns of other spaces that a read can use.
+    pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
+    /// The cut that was read of each other space.
+    pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
+    /// The instances of other spaces that were read. They stay for later turns, as
+    /// long as a view depends on them and they are current.
+    pub foreign: RefCell<compose::ForeignReads>,
+    /// The spaces that were asked for.
+    pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The spaces that could not be read, and the blocked providers.
+    pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The providers that a space behind them blocked for the current reads.
+    pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
+    /// The spaces whose turns the callers of the current read hold,
+    /// outermost first. Empty while this space reads for itself.
+    pub held: RefCell<Vec<super::SpaceId>>,
+    /// The images the current read has consulted.
+    pub remote: RefCell<super::remote::Pass>,
+    /// The edges the current read did not complete, because of `held` or
+    /// because the provider failed. Its result cannot answer another read.
+    pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+}
 
 pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
@@ -125,26 +154,9 @@ pub(super) struct Worker {
     mounts: RefCell<bindings::Mounts>,
     pub home: bool,
     pub directory: std::sync::Weak<super::create::Shared>,
-    pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
-    pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
-    pub foreign: RefCell<compose::ForeignReads>,
     pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
     pub catalog_edges: BTreeMap<super::SpaceId, super::catalog::EdgeKind>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
-    pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The providers that a space behind them blocked for the current reads.
-    pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
-    /// The spaces whose turns the callers of the current read hold,
-    /// outermost first. Empty while this space reads for itself.
-    pub held: RefCell<Vec<super::SpaceId>>,
-    /// The images the current read has consulted.
-    pub remote: RefCell<super::remote::Pass>,
-    /// The edges the current read did not complete, because of `held` or
-    /// because the provider failed. Its result cannot answer another read.
-    pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The number of edges on the longest path the current read followed.
-    pub height: std::cell::Cell<usize>,
     pub homes: crate::exec_core::roots::Homes,
     identity: Arc<SpaceIdentity>,
     admission: Option<ReadAdmission>,
@@ -421,19 +433,9 @@ impl Worker {
             mounts: Default::default(),
             home: false,
             directory: Default::default(),
-            sources: Default::default(),
-            observed: Default::default(),
-            foreign: Default::default(),
             leases: Default::default(),
             catalog_edges: Default::default(),
             watching: Default::default(),
-            remote_dependencies: Default::default(),
-            busy_sources: Default::default(),
-            blocked: Default::default(),
-            held: Default::default(),
-            remote: Default::default(),
-            cuts: Default::default(),
-            height: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
             receipts,
@@ -603,6 +605,8 @@ struct Execution<'a> {
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
     reader: &'a std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     application: &'a Worker,
+    /// What this evaluation reads outside its space.
+    notes: &'a ReadNotes,
     generation: u64,
 }
 
@@ -725,6 +729,7 @@ impl Live {
             core: Some(&self.core),
             reader: &self.reader,
             application: &self.application,
+            notes: &self.notes,
             generation: self.generation,
         }
     }
@@ -1476,6 +1481,17 @@ impl Execution<'_> {
             }
             rows = visible;
         }
+        let person = delegated
+            .map(|person| crate::describe::clearance_at(person, &store, time))
+            .zip(peer);
+        let admits = |label: &FactoredLabel| {
+            clearance.allows(label)
+                || person.as_ref().is_some_and(|(person, peer)| {
+                    person.allows(label)
+                        && bindings::portable(label)
+                            .is_some_and(|l| peer.verified.admits_read_label(&l))
+                })
+        };
         let mut references = inputs::References::new();
         for (&input, binding) in &bindings {
             if let Source::Reference(edge) = &binding.source {
@@ -1499,21 +1515,13 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                // The session reads with its own access or with that of the
-                // person it reads for (IDENT-24), as it reads a row.
-                let readable = |clearance: &commonfabric_core_kernel::Clearance| {
-                    reference.readable(&did(&actor.0), clearance, policy.time)
-                };
-                if !readable(&clearance)
-                    && !delegated
-                        .is_some_and(|p| readable(&crate::describe::clearance_at(p, &store, time)))
-                {
+                if !reference.readable(&did(&actor.0), admits, policy.time) {
                     return None;
                 }
                 dependencies.insert(edge.instance);
                 references.insert(input, reference);
             } else {
-                inputs::readable(binding, &store, &clearance)?;
+                inputs::readable(binding, &store, admits)?;
             }
         }
         let uses_roles = !configured && inputs::uses_roles(plan);

@@ -372,8 +372,8 @@ impl Shared {
         let Some(live) = turn.slot.live.as_deref() else {
             return Fetched::Refused;
         };
-        let _isolated = Isolated::new(&live.application, &[]);
-        live.application.sources.replace(sources);
+        let _isolated = Isolated::new(&live.notes, &[]);
+        live.notes.sources.replace(sources);
         self.fetch_from(live, id, peer, at)
     }
 
@@ -383,7 +383,7 @@ impl Shared {
         }
         // The evaluation and the read below use one turn of the file's space,
         // so no change of a role, a label or a row there can come between.
-        let worker = &live.application;
+        let notes = &live.notes;
         let mut readable = BTreeSet::new();
         let mut missing = BTreeSet::new();
         for space in sent_from(live, peer, at) {
@@ -395,7 +395,7 @@ impl Shared {
             if self.elsewhere(space) {
                 continue;
             }
-            let mut sources = worker.sources.borrow_mut();
+            let mut sources = notes.sources.borrow_mut();
             let turn = match sources.entry(space) {
                 Entry::Occupied(turn) => turn.into_mut(),
                 Entry::Vacant(place) => match self.available(space) {
@@ -426,8 +426,8 @@ impl Shared {
             return Fetched::Refused;
         }
         let Some(file) = self.evaluate(live, id, peer, at) else {
-            let mut lacking = worker.busy_sources.take();
-            let remote = worker.remote.borrow();
+            let mut lacking = notes.busy_sources.take();
+            let remote = notes.remote.borrow();
             lacking.extend(remote.lacking.union(&remote.closed));
             if lacking.is_empty() {
                 return Fetched::Refused;
@@ -447,7 +447,7 @@ impl Shared {
         let bytes = if file.space == id {
             stored(live, &file)
         } else {
-            let sources = worker.sources.borrow();
+            let sources = notes.sources.borrow();
             let Some(turn) = sources.get(&file.space) else {
                 return Fetched::Unavailable;
             };

@@ -340,7 +340,7 @@ impl Subscription {
         delta: bool,
         dependencies: &std::collections::BTreeSet<[u8; 32]>,
     ) -> bool {
-        self.deferred = delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow());
+        self.deferred = delta && !dependencies.is_disjoint(&live.notes.busy_sources.borrow());
         if self.deferred {
             self.dependencies.extend(dependencies);
         }
@@ -452,8 +452,8 @@ impl Subscription {
         mut fanout: Option<&mut Fanout>,
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
-        let _display = live.application.display(peer);
-        let _read = super::compose::ViewRead::new(&live.application);
+        let _display = live.notes.display(peer);
+        let _read = super::compose::ViewRead::new(&live.notes);
         self.limit = None;
         self.missing_requests.clear();
         self.deferred = false;
@@ -556,7 +556,7 @@ impl Subscription {
                     *current.borrow_mut() = Some(projection.policy.clone());
                 }
                 dependencies = std::mem::take(&mut projection.dependencies);
-                if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
+                if delta && !dependencies.is_disjoint(&live.notes.busy_sources.borrow()) {
                     return None;
                 }
                 self.project(
@@ -615,7 +615,7 @@ impl Subscription {
                 // dependencies do not name each such source: those of an
                 // instance that fails are not among them.
                 if let Some(image) = &result.0
-                    && live.application.busy_sources.borrow().is_empty()
+                    && live.notes.busy_sources.borrow().is_empty()
                 {
                     cache.images.insert(key, (image.clone(), result.2.clone()));
                 }
@@ -666,9 +666,7 @@ impl Subscription {
         // A provider may have no subscribers of its own. Keep its upstream
         // cuts on this demand so a leaf commit reaches the final reader.
         self.upstream.clear();
-        for (&(recipient, space, instance, ..), provider) in
-            live.application.foreign.borrow().iter()
-        {
+        for (&(recipient, space, instance, ..), provider) in live.notes.foreign.borrow().iter() {
             let handle =
                 commonfabric_core_store::instances::ExternalInstance { space, instance }.handle();
             if recipient == peer.id && dependencies.contains(handle.as_bytes()) {
@@ -677,7 +675,7 @@ impl Subscription {
         }
         use crate::exec_core::Target;
         let mut targets = BTreeSet::new();
-        if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {
+        if !dependencies.is_disjoint(&live.notes.remote_dependencies.borrow()) {
             targets.extend(dependencies.iter().copied().map(Target::Handle));
         }
         for wish in installed

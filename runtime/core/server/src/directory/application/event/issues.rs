@@ -578,7 +578,7 @@ impl Live {
     /// Whether this evaluation read the rows that `cut` left in its space, or no
     /// rows of that space.
     fn read_at(&self, cut: RuleCut) -> bool {
-        let observed = self.application.observed.borrow();
+        let observed = self.notes.observed.borrow();
         observed.get(&cut.source).is_none_or(|read| {
             read.cut.head().is_some_and(|head| {
                 let p = head.root.positions();
@@ -898,8 +898,8 @@ impl Live {
                     count
                 });
                 let time = now() / 1000;
-                let before = self.application.busy_sources.take();
-                let others = self.application.remote_dependencies.take();
+                let before = self.notes.busy_sources.take();
+                let others = self.notes.remote_dependencies.take();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let place = (instance, installed);
                     let evaluate =
@@ -914,9 +914,9 @@ impl Live {
                     }
                     rows
                 })?;
-                let busy = self.application.busy_sources.replace(before);
-                let read = self.application.remote_dependencies.replace(others);
-                self.application.remote_dependencies.get_mut().extend(&read);
+                let busy = self.notes.busy_sources.replace(before);
+                let read = self.notes.remote_dependencies.replace(others);
+                self.notes.remote_dependencies.get_mut().extend(&read);
                 #[cfg(test)]
                 if let Some(act) = self.application.after_rule_read.take() {
                     act();
@@ -927,7 +927,7 @@ impl Live {
                     let mut added = BTreeSet::new();
                     if let Some((projected, sent)) = &rows {
                         let person = sources::by_person(plan, rule, &projected.policy);
-                        let open = read.is_disjoint(&self.application.remote.borrow().closed);
+                        let open = read.is_disjoint(&self.notes.remote.borrow().closed);
                         let whole = full
                             && busy.is_empty()
                             && open
@@ -954,7 +954,7 @@ impl Live {
                         continue;
                     }
                 }
-                self.application.busy_sources.get_mut().extend(busy);
+                self.notes.busy_sources.get_mut().extend(busy);
                 let Some((mut projected, sent)) = rows else {
                     let cause = if full {
                         "the rows could not be loaded for the principal it runs as"
@@ -1164,7 +1164,7 @@ impl Live {
                             .exported_verb
                             .is_some_and(|verb| settings.reviews(installed.hash, verb));
                         let mut observed = shape.clone();
-                        let before = self.application.busy_sources.take();
+                        let before = self.notes.busy_sources.take();
                         let prepared = if let Some((reason, label)) = &refused {
                             observed = label.clone();
                             Err(*reason)
@@ -1189,7 +1189,7 @@ impl Live {
                             observed = execution.used.refusal(&shape, user.clone())?;
                             prepared
                         };
-                        let busy = self.application.busy_sources.replace(before);
+                        let busy = self.notes.busy_sources.replace(before);
                         if let Some(remote) = &mut remote
                             && self.waits(remote, &busy)
                         {
@@ -1199,7 +1199,7 @@ impl Live {
                             *used -= 1;
                             break;
                         }
-                        self.application.busy_sources.get_mut().extend(busy);
+                        self.notes.busy_sources.get_mut().extend(busy);
                         let mut store = self.core.into_store()?;
                         let class = LabelStore::open(&store)?
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;

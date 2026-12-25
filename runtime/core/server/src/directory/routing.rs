@@ -17,6 +17,7 @@ use commonfabric_core_abi::{
     resolve::ResolvedMessage,
     space::{CreateResult, Created, reviewed_verb},
 };
+use commonfabric_core_exec::roles::SpaceMembers;
 use commonfabric_core_exec::space_instance::{BranchView, Role, SPACE_VERBS, Session, SpaceVerbId};
 use futures_util::future::BoxFuture;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -31,7 +32,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    exec_core::Retry,
+    exec_core::{Retry, composition::SpaceAccess},
     http::socket::Request,
     interconnect::{GateRefusal, WritePermit},
     protocol::{
@@ -364,6 +365,64 @@ impl Peer {
     pub(super) fn read_access(&self, live: &Live) -> Option<Role> {
         self.direct_read(live)
             .max(self.reader(live).map(|_| Role::Reader))
+    }
+
+    /// How the session reads the space, if it may.
+    pub(super) fn space_access(&self, live: &Live) -> Option<SpaceAccess> {
+        SpaceAccess::new(self.direct_read(live), self.reader(live).is_some())
+    }
+
+    /// The same, where `members` holds the roles in `space` and the space is not
+    /// open. The caller has checked that the session is active.
+    pub(super) fn access_by(
+        &self,
+        space: &SpaceId,
+        members: &impl SpaceMembers,
+    ) -> Option<SpaceAccess> {
+        let person = self.verified.reader(space);
+        let role = person.and_then(|person| members.role_of(person));
+        let reads = role.is_some_and(Role::can_read) && self.verified.admits_read_space(members);
+        SpaceAccess::new(self.own_role(members), reads)
+    }
+
+    /// The role of [`Self::direct_read`] in a space that is not open.
+    pub(super) fn own_role(&self, members: &impl SpaceMembers) -> Option<Role> {
+        let role = members.role_of(self.session.principal)?;
+        let admits = self.verified.admits_space(members);
+        admits.then_some(role.min(self.verified.cap()))
+    }
+
+    /// How a page with this clearance reads another space, whose readers have the
+    /// label `audience`.
+    pub(super) fn access_for(
+        &self,
+        live: &Live,
+        audience: &commonfabric_core_kernel::Label,
+        page: &commonfabric_core_kernel::Clearance,
+    ) -> Option<SpaceAccess> {
+        if self.shares(audience, page) {
+            self.space_access(live)
+        } else {
+            SpaceAccess::new(self.direct_read(live), false)
+        }
+    }
+
+    /// Whether a page with this clearance shows what the readers of another space
+    /// share, whose label is `audience`. A session that reads the space for a person
+    /// (IDENT-24) needs a page that may show the person's values, and a grant whose
+    /// bound holds them. For any other page it reads the space as its own profile.
+    /// The label can also have an expiry, and the page decides about that.
+    pub(super) fn shares(
+        &self,
+        audience: &commonfabric_core_kernel::Label,
+        page: &commonfabric_core_kernel::Clearance,
+    ) -> bool {
+        use commonfabric_core_kernel::{Atom, FactoredLabel};
+        let own = Atom::User(crate::auth::did(&self.session.principal.0));
+        let clauses = &audience.confidentiality;
+        clauses.iter().all(|readers| readers.contains(&own))
+            || (!self.verified.has_read_grant() || self.verified.admits_read_label(audience))
+                && FactoredLabel::try_from(audience.clone()).is_ok_and(|label| page.allows(&label))
     }
 
     pub(super) fn authenticated(&self) -> bool {
@@ -2802,17 +2861,17 @@ impl Shared {
     pub(super) fn finish_sources(self: &Arc<Self>, live: &mut Live) -> HostResult<()> {
         use crate::exec_core::Target;
         live.finish_links();
-        live.application.sources.get_mut().clear();
-        live.application.cuts.get_mut().clear();
-        let observed = std::mem::take(live.application.observed.get_mut());
-        let dependencies = std::mem::take(live.application.remote_dependencies.get_mut());
-        let mut busy = std::mem::take(live.application.busy_sources.get_mut());
-        let blocked = std::mem::take(live.application.blocked.get_mut());
+        live.notes.sources.get_mut().clear();
+        live.notes.cuts.get_mut().clear();
+        let observed = std::mem::take(live.notes.observed.get_mut());
+        let dependencies = std::mem::take(live.notes.remote_dependencies.get_mut());
+        let mut busy = std::mem::take(live.notes.busy_sources.get_mut());
+        let blocked = std::mem::take(live.notes.blocked.get_mut());
         let id = live.core.space_id();
         // An image's arrival refreshes its views. A retry before then would
         // meet the same answer.
         busy.retain(|&source| !self.elsewhere(source));
-        let images = live.application.remote.take();
+        let images = live.notes.remote.take();
         let changes = live.with_space_engine(|core| Ok(core.take_dependency_changes()))?;
         let candidates: Vec<_> = changes
             .iter()
@@ -2905,7 +2964,7 @@ impl Shared {
         }
         let mut retry = BTreeSet::new();
         let mut waits = vec![];
-        live.application
+        live.notes
             .foreign
             .get_mut()
             .retain(|&(peer, source, instance, ..), entry| {
@@ -3891,7 +3950,7 @@ impl Shared {
             let mut refreshed = Done;
             if turn.slot.live.is_some()
                 && let Err(e) = turn.slot.update(|mut live| {
-                    *live.application.sources.get_mut() = turns;
+                    *live.notes.sources.get_mut() = turns;
                     let mut live = live.refresh_home(homes, &directory.policy)?;
                     match rules {
                         Some(Rules::Wave(turn)) => {
@@ -4948,11 +5007,11 @@ impl Shared {
                     let mut dictionaries = frame().dictionaries;
                     let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
                     else {
-                        if live.application.busy_sources.borrow().is_empty() {
+                        if live.notes.busy_sources.borrow().is_empty() {
                             peer.refuse_bound(&request, demand.limit());
                         } else {
                             peer.busy(&request);
-                            live.application.forget_reads();
+                            live.notes.forget_reads();
                         }
                         return Ok(());
                     };
@@ -4961,10 +5020,10 @@ impl Shared {
                         if options.once
                             && !app
                                 .dependencies
-                                .is_disjoint(&live.application.busy_sources.borrow())
+                                .is_disjoint(&live.notes.busy_sources.borrow())
                         {
                             peer.busy(&request);
-                            live.application.forget_reads();
+                            live.notes.forget_reads();
                             return Ok(());
                         }
                     }
@@ -5123,7 +5182,7 @@ impl Shared {
                 if deferred {
                     live.subscribers.insert(peer.id, subscriber);
                     peer.busy(&request);
-                    live.application.forget_reads();
+                    live.notes.forget_reads();
                     return Ok(());
                 }
                 if let Some((delta, positions)) = delta {
@@ -5365,7 +5424,7 @@ impl Shared {
                     }
                     crate::protocol::Outcome::Busy { .. } => {
                         peer.await_repeat(&admission, id, &m.client_event_id);
-                        live.application.forget_reads();
+                        live.notes.forget_reads();
                     }
                     _ => {}
                 }
@@ -5598,7 +5657,7 @@ impl Shared {
                         )?,
                         None => live.application_event(peer, m, &self.policy, &effects, branch)?,
                     };
-                    let missing = std::mem::take(&mut live.application.remote.get_mut().missing);
+                    let missing = std::mem::take(&mut live.notes.remote.get_mut().missing);
                     if !missing.is_empty() {
                         if admission.aside.is_some() {
                             held = Some(missing);
@@ -5615,7 +5674,7 @@ impl Shared {
                             );
                     if matches!(&kind, Some(crate::protocol::Outcome::Busy { .. })) {
                         peer.await_repeat(&admission, id, &m.client_event_id);
-                        live.application.forget_reads();
+                        live.notes.forget_reads();
                     }
                     let event = kind.map(|kind| EventOutcome {
                         client_event_id: m.client_event_id.clone(),
@@ -6664,7 +6723,7 @@ pub(super) mod tests {
         protocol::{Outcome, SubscribeMessage, ViewWindow},
     };
     use commonfabric_core_abi::session::{ClientKind, Open};
-    use commonfabric_core_exec::space_instance::{Genesis, SpaceInstance};
+    use commonfabric_core_exec::space_instance::{Genesis, PublishedRoles, SpaceInstance};
     use commonfabric_core_identity::SigningKey;
     use commonfabric_core_store::{binding::Store, members::Subject};
 
@@ -6729,6 +6788,15 @@ pub(super) mod tests {
         } else if let AuthorityCase::Verb(lineage, verb) = case {
             let scope = Scope {
                 verbs: Covered::Only(vec![(lineage, verb.into())]),
+                ..Scope::ALL
+            };
+            (vec![], Some(scope.encode().unwrap()))
+        } else if let AuthorityCase::Bound(people) = case {
+            let people = people
+                .iter()
+                .map(|&seed| SigningKey::from_seed(&[seed; 32]).did().clone());
+            let scope = Scope {
+                reads: Some(people.collect()),
                 ..Scope::ALL
             };
             (vec![], Some(scope.encode().unwrap()))
@@ -7330,7 +7398,7 @@ pub(super) mod tests {
             ),
             "{unread:?}"
         );
-        live.application.busy_sources.get_mut().insert(source);
+        live.notes.busy_sources.get_mut().insert(source);
         let outcome = || live.before_admission(&peer, ReasonClass::Unavailable);
 
         assert!(matches!(outcome(), Outcome::Busy { .. }));
@@ -13141,6 +13209,35 @@ export default pattern((s: PatternState<State>)=>({
             grant_role(live, owner, 2, &issuer, Role::Reader)?;
             assert_eq!(viewer.reader(live), Some(issuer.session.principal));
             assert!(render(live).is_none());
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn a_space_that_is_not_open_gives_a_session_the_same_access() -> HostResult<()> {
+        with_preview(|host, live, owner, _, _, _| {
+            let (_lease, reader, _) = connect_as(host, AuthorityCase::Direct, 5);
+            grant_role(live, owner, 2, &reader, Role::Reader)?;
+            let shown = Some(Some(Role::Reader));
+            // The bound names nobody, a stranger, the owner, and the reader.
+            let bounds: [(&'static [u8], _); 4] =
+                [(&[], None), (&[6], None), (&[2], shown), (&[5], shown)];
+            for (bound, access) in bounds {
+                let (_lease, peer, _) = connect_as(host, AuthorityCase::Bound(bound), 5);
+                let open = peer.space_access(live);
+                let roles = PublishedRoles::load(live.core.store().members()).unwrap();
+                let kept = peer.access_by(&live.core.space_id(), &roles);
+                let found = [open, kept].map(|found| found.map(SpaceAccess::role));
+                assert_eq!(found, [access; 2], "{bound:?}");
+            }
+            // An entry for one principal is none for everyone, whatever its identifier is.
+            let (_lease, peer, _) = connect_as(host, AuthorityCase::Bound(&[]), 5);
+            let mut roles = PublishedRoles::load(live.core.store().members()).unwrap();
+            let nobody = Subject::Principal(PrincipalId([0; 32]));
+            roles.update(nobody, Some(Role::Reader));
+            assert_eq!(peer.own_role(&roles), None);
+            roles.update(Subject::Everyone, Some(Role::Reader));
+            assert_eq!(peer.own_role(&roles), Some(Role::Reader));
             Ok(())
         })
     }
@@ -20971,6 +21068,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Verb([u8; 32], &'static str),
         /// A delegate that covers these verbs.
         DelegateVerbs(&'static [([u8; 32], &'static str)]),
+        /// A session that is sent only what these people may read.
+        Bound(&'static [u8]),
         /// A session that covers one space.
         Within(SpaceId),
         Revoked,
@@ -22355,6 +22454,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             journal_gap_gen: 0,
             core,
             application: Box::new(application),
+            notes: Default::default(),
             reader: reader.into(),
             instance: [6; 32],
             generation: 1,

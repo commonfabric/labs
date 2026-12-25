@@ -15,6 +15,7 @@ use crate::{
     queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
+use commonfabric_core_exec::roles::SpaceRoles;
 use commonfabric_core_exec::space_instance::{PrincipalId, Role, SpaceInstance, Subject};
 use commonfabric_core_ir::plan::{
     EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
@@ -678,12 +679,9 @@ impl Live {
         for (space, head) in reads.observed {
             self.record_head(space, &head);
         }
-        self.application.remote.get_mut().absorb(reads.remote);
-        self.application
-            .remote_dependencies
-            .get_mut()
-            .extend(&reads.busy);
-        self.application.busy_sources.get_mut().extend(reads.busy);
+        self.notes.remote.get_mut().absorb(reads.remote);
+        self.notes.remote_dependencies.get_mut().extend(&reads.busy);
+        self.notes.busy_sources.get_mut().extend(reads.busy);
     }
 }
 
@@ -795,6 +793,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         interface: commonfabric_core_ir::plan::InterfaceId,
         audience: &mut commonfabric_core_kernel::TimedLabel,
         display: bool,
+        trail: &super::application::Trail,
     ) -> HostResult<Result<(ExternalInstance, super::application::ProviderExpiry), UnavailableReason>>
     {
         let refused = Ok(Err(UnavailableReason::Refused));
@@ -829,14 +828,18 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .or_default()
             .insert(target.space);
         reads.remote.begin(&peer, display);
+        let Some(trail) = trail.leave(*target.instance.as_bytes()) else {
+            return Ok(Err(UnavailableReason::Error));
+        };
         if directory.elsewhere(target.space) {
             if !display {
                 world.withheld.instance(handle, target.space);
                 return Ok(Ok((target, super::application::ProviderExpiry(None))));
             }
             let path = vec![self.space];
-            let Some(key) = super::remote::ImageKey::new(&peer, target, reader, interface, path)
-            else {
+            let above = trail.outer();
+            let key = super::remote::ImageKey::new(&peer, target, reader, interface, path, above);
+            let Some(key) = key else {
                 return refused;
             };
             let super::remote::RemoteLookup::Ready(image) =
@@ -844,12 +847,11 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             else {
                 return Ok(Err(reads.absence(&directory, &target)));
             };
-            // XSPACE-59. The provider followed these edges without knowing
-            // the edge that leads to it from here.
-            if image.hops >= super::wave::MAX_DERIVATION_HOPS
-                || image.sources.iter().any(|s| s.space_id == self.space)
-            {
-                return refused;
+            // The provider ended at the levels that were left for it (XSPACE-59).
+            // Its image takes no stack here.
+            trail.reach(image.levels);
+            if image.sources.iter().any(|s| s.space_id == self.space) {
+                return Ok(Err(UnavailableReason::Error));
             }
             let LinkReads {
                 observed, remote, ..
@@ -882,15 +884,15 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         };
         // Both the primary projection and inherited owners can consult
         // another space. Return their exact observations to the reader.
-        let worker = &remote.application;
-        let previous = worker.observed.take();
+        let notes = &remote.notes;
+        let previous = notes.observed.take();
         let mut attempt = super::application::Attempt::default();
-        attempt.swap(worker);
-        let reserved = worker.sources.replace(std::mem::take(&mut reads.reserved));
-        let path = worker.held.replace(vec![self.space]);
-        let cuts = worker.cuts.take();
+        attempt.swap(notes);
+        let reserved = notes.sources.replace(std::mem::take(&mut reads.reserved));
+        let path = notes.held.replace(vec![self.space]);
+        let cuts = notes.cuts.take();
         let touched = std::mem::take(&mut reads.remote.touched);
-        worker.remote.replace(std::mem::take(&mut reads.remote));
+        notes.remote.replace(std::mem::take(&mut reads.remote));
         let result = remote.project_external_handle(
             &peer,
             reader,
@@ -899,15 +901,16 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             (handle, interface, audience),
             target,
             labels,
+            &trail,
         );
-        reads.reserved.extend(worker.sources.replace(reserved));
-        worker.held.replace(path);
-        worker.cuts.replace(cuts);
-        reads.remote = worker.remote.take();
+        reads.reserved.extend(notes.sources.replace(reserved));
+        notes.held.replace(path);
+        notes.cuts.replace(cuts);
+        reads.remote = notes.remote.take();
         let images = std::mem::replace(&mut reads.remote.touched, touched);
         reads.remote.touched.extend(&images);
-        let observed = worker.observed.replace(previous);
-        attempt.swap(worker);
+        let observed = notes.observed.replace(previous);
+        attempt.swap(notes);
         if held {
             reads.reserved.insert(target.space, turn);
         }
@@ -955,6 +958,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
 
 /// Reports a provider that failed, and says what its reader learns.
 fn failure(error: &(dyn std::error::Error + Send + Sync + 'static)) -> UnavailableReason {
+    if error.is::<super::application::Ended>() {
+        return UnavailableReason::Error;
+    }
     if let Some(unfit) = error.downcast_ref() {
         crate::exec_core::diagnostics::unfit(unfit);
         return UnavailableReason::Error;
@@ -1676,10 +1682,10 @@ impl Live {
         if let Some(engine) = &mut self.engine {
             for client in engine.clients.values() {
                 if let Some(peer) = client.peer.upgrade() {
-                    if !self
-                        .core
-                        .role(peer.session.principal)
-                        .is_some_and(|r| r.can_read())
+                    let own = self.core.role(peer.session.principal);
+                    let members = SpaceRoles::new(self.core.store().members());
+                    if !own.is_some_and(Role::can_read)
+                        && peer.access_by(&engine.id, &members).is_none()
                     {
                         peer.update_presence(engine.id, |reads| *reads = Default::default());
                         peer.closed.cancel();
@@ -1787,12 +1793,12 @@ impl Live {
             }
             if let Some(directory) = self.application.directory.upgrade() {
                 for &source in &needed {
-                    if self.application.sources.get_mut().contains_key(&source) {
+                    if self.notes.sources.get_mut().contains_key(&source) {
                         continue;
                     }
                     match directory.available(source) {
                         Ok(turn) => {
-                            self.application.sources.get_mut().insert(source, turn);
+                            self.notes.sources.get_mut().insert(source, turn);
                         }
                         Err(super::create::Unavailable::Busy) => {
                             waiting.insert(source);
@@ -1801,13 +1807,10 @@ impl Live {
                     }
                 }
             }
-            self.application.busy_sources.get_mut().extend(&waiting);
+            self.notes.busy_sources.get_mut().extend(&waiting);
             // A retry reserves the inputs that were free as well.
             if !waiting.is_empty() {
-                self.application
-                    .remote_dependencies
-                    .get_mut()
-                    .extend(&needed);
+                self.notes.remote_dependencies.get_mut().extend(&needed);
             }
             for (session, inputs) in pending {
                 if inputs.is_disjoint(&waiting) {
@@ -1816,9 +1819,9 @@ impl Live {
             }
             let (store, resume) = self.core.pause_rows()?;
             engine.link_reads.lock().unwrap().reserved =
-                std::mem::take(self.application.sources.get_mut());
+                std::mem::take(self.notes.sources.get_mut());
             self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
-            *self.application.sources.get_mut() = std::mem::take(
+            *self.notes.sources.get_mut() = std::mem::take(
                 &mut self
                     .engine
                     .as_ref()

@@ -4,13 +4,16 @@
 use super::*;
 use crate::{
     exec_core::composition::{
-        Declaration, Exported, Frame, MemberSelection, Unreadable, transfer_export,
+        Declaration, Exported, Frame, MemberSelection, SpaceAccess, Unreadable, transfer_export,
     },
     http::PlanAssets,
 };
 use commonfabric_core_exec::{Reference, Value};
 
-use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
+use crate::directory::{
+    remote::{ExportImage, ImageKey, RemoteLookup, SourceCut},
+    wave::MAX_DERIVATION_HOPS,
+};
 use crate::exec_core::composition::Unfit;
 use crate::exec_core::{
     Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
@@ -41,14 +44,11 @@ pub(in crate::directory) struct Attempt {
 }
 
 impl Attempt {
-    /// Exchanges this with what `worker` currently records.
-    pub fn swap(&mut self, worker: &Worker) {
-        std::mem::swap(
-            &mut self.asked,
-            &mut worker.remote_dependencies.borrow_mut(),
-        );
-        std::mem::swap(&mut self.busy, &mut worker.busy_sources.borrow_mut());
-        std::mem::swap(&mut self.blocked, &mut worker.blocked.borrow_mut());
+    /// Exchanges this with what `notes` currently records.
+    pub fn swap(&mut self, notes: &ReadNotes) {
+        std::mem::swap(&mut self.asked, &mut notes.remote_dependencies.borrow_mut());
+        std::mem::swap(&mut self.busy, &mut notes.busy_sources.borrow_mut());
+        std::mem::swap(&mut self.blocked, &mut notes.blocked.borrow_mut());
     }
 
     /// Every space asked for, also by a blocked provider.
@@ -118,19 +118,19 @@ impl Attempt {
 /// it in the same turn. A provider can be blocked for one viewer alone, for
 /// example by the space of the viewer's profile.
 pub(super) struct ViewRead<'a> {
-    worker: &'a Worker,
+    notes: &'a ReadNotes,
     earlier: Attempt,
 }
 
 impl<'a> ViewRead<'a> {
-    pub fn new(worker: &'a Worker) -> Self {
+    pub fn new(notes: &'a ReadNotes) -> Self {
         let mut earlier = Attempt::default();
-        earlier.swap(worker);
+        earlier.swap(notes);
         // A view can use what an earlier one has read, and depends on it too.
-        worker
+        notes
             .remote_dependencies
             .replace(std::mem::take(&mut earlier.asked));
-        Self { worker, earlier }
+        Self { notes, earlier }
     }
 }
 
@@ -138,17 +138,17 @@ impl Drop for ViewRead<'_> {
     fn drop(&mut self) {
         let mut turn = std::mem::take(&mut self.earlier);
         let mut read = Attempt::default();
-        read.swap(self.worker);
+        read.swap(self.notes);
         turn.merge(read);
-        turn.swap(self.worker);
+        turn.swap(self.notes);
     }
 }
 
 // A nested read can use the remaining reservations. It also learns which
 // spaces its callers hold, because it can never acquire their turns.
 struct SourceLoan<'a> {
-    consumer: &'a Worker,
-    provider: &'a Worker,
+    consumer: &'a ReadNotes,
+    provider: &'a ReadNotes,
     held: Vec<Space>,
     /// The remote spaces the consumer refers to by other edges.
     touched: std::collections::BTreeSet<Space>,
@@ -157,7 +157,7 @@ struct SourceLoan<'a> {
 }
 
 impl<'a> SourceLoan<'a> {
-    fn new(consumer: &'a Worker, space: Space, provider: &'a Worker) -> Self {
+    fn new(consumer: &'a ReadNotes, space: Space, provider: &'a ReadNotes) -> Self {
         consumer.sources.swap(&provider.sources);
         let touched = std::mem::take(&mut consumer.remote.borrow_mut().touched);
         consumer.remote.swap(&provider.remote);
@@ -210,26 +210,6 @@ pub(in crate::directory) struct Observation {
 }
 
 impl Worker {
-    /// XSPACE-59. An edge back into a space on the current path, or one
-    /// past the hop limit, is unavailable at once. Its turn is held by a
-    /// caller of this read, so waiting for it would never end.
-    fn follows(&self, space: Space) -> bool {
-        let held = self.held.borrow();
-        let follows =
-            held.len() < super::super::wave::MAX_DERIVATION_HOPS && !held.contains(&space);
-        if follows {
-            self.height.set(self.height.get().max(1));
-        } else {
-            self.cuts.borrow_mut().insert(space);
-        }
-        follows
-    }
-
-    /// Counts the edge to a provider that itself read `height` edges deep.
-    fn rise(&self, height: usize) {
-        self.height.set(self.height.get().max(height + 1));
-    }
-
     /// Tells the operator, once, that an instance fails for those that refer to
     /// it. They show it as unavailable, which does not say why.
     fn unreadable(&self, id: Id, plan: PlanHash, reason: impl std::fmt::Display) {
@@ -240,9 +220,22 @@ impl Worker {
             crate::auth::log_error(&instance, error);
         }
     }
+}
+
+impl ReadNotes {
+    /// XSPACE-59. An edge back into a space on the current path is unavailable
+    /// at once. Its turn is held by a caller of this read, so waiting for it
+    /// would never end. [`Trail`] limits how long the path is.
+    fn follows(&self, space: Space) -> bool {
+        let follows = !self.held.borrow().contains(&space);
+        if !follows {
+            self.cuts.borrow_mut().insert(space);
+        }
+        follows
+    }
 
     /// Takes over the edges a provider's read could not follow. An edge back
-    /// into `space`, this worker's own, is cut on every path that reads the
+    /// into `space`, the space of these notes, is cut on every path that reads the
     /// provider from here. Returns whether another cut depends on the path,
     /// so that the result cannot answer a different one.
     fn absorb_cuts(&self, space: Space, mut cuts: std::collections::BTreeSet<Space>) -> bool {
@@ -254,7 +247,12 @@ impl Worker {
 
     // A diamond can reach the same space through two different providers.
     // Keep the first cut and retry through the edge the consumer watches.
-    fn record_observation(&self, provider: Space, observation: Observation) -> Option<()> {
+    fn record_observation(
+        &self,
+        directory: &Weak<crate::directory::Shared>,
+        provider: Space,
+        observation: Observation,
+    ) -> Option<()> {
         use std::collections::btree_map::Entry;
         match self.observed.borrow_mut().entry(observation.basis.space_id) {
             Entry::Vacant(entry) => {
@@ -263,7 +261,7 @@ impl Worker {
             Entry::Occupied(entry) => {
                 let first = entry.get();
                 if first.basis != observation.basis || !first.cut.same(&observation.cut) {
-                    self.disagree(provider, [&first.cut, &observation.cut]);
+                    self.disagree(directory, provider, [&first.cut, &observation.cut]);
                     return None;
                 }
             }
@@ -273,7 +271,7 @@ impl Worker {
 }
 
 /// Lets a render read remote values until it drops.
-pub(super) struct Display<'a>(&'a Worker);
+pub(super) struct Display<'a>(&'a ReadNotes);
 
 impl Drop for Display<'_> {
     fn drop(&mut self) {
@@ -281,7 +279,7 @@ impl Drop for Display<'_> {
     }
 }
 
-impl Worker {
+impl ReadNotes {
     /// Forgets the reads of a request that is answered `busy`. The turn would
     /// otherwise refresh the open views for them. A client repeats the request,
     /// and it would find its source in use by that refresh each time.
@@ -338,10 +336,15 @@ impl Worker {
 
     // A retry takes a local source at its latest cut. An image keeps its
     // cut until a newer one arrives, which also refreshes the view.
-    fn disagree(&self, provider: Space, cuts: [&SourceCut; 2]) {
+    fn disagree(
+        &self,
+        directory: &Weak<crate::directory::Shared>,
+        provider: Space,
+        cuts: [&SourceCut; 2],
+    ) {
         let mut remote = self.remote.borrow_mut();
         if remote.display
-            && let Some(directory) = self.directory.upgrade()
+            && let Some(directory) = directory.upgrade()
         {
             let mut images = cuts.into_iter().filter_map(SourceCut::image).peekable();
             if images.peek().is_some() {
@@ -353,11 +356,16 @@ impl Worker {
     }
 
     /// Records the image's own cut and every cut it was computed from.
-    fn record_image(&self, space: Space, image: &Arc<ExportImage>) -> Option<()> {
+    fn record_image(
+        &self,
+        directory: &Weak<crate::directory::Shared>,
+        space: Space,
+        image: &Arc<ExportImage>,
+    ) -> Option<()> {
         let cut = SourceCut::Remote(Arc::downgrade(image));
         for basis in std::iter::once(image.basis(space)).chain(image.sources.iter().cloned()) {
             let cut = cut.clone();
-            self.record_observation(space, Observation { cut, basis })?;
+            self.record_observation(directory, space, Observation { cut, basis })?;
         }
         Some(())
     }
@@ -396,8 +404,8 @@ struct PreparedExports {
     remote: std::collections::BTreeSet<Space>,
     /// All spaces that the provider read, also where it got no value.
     read: std::collections::BTreeSet<Space>,
-    /// The number of edges on the longest path the provider followed.
-    height: usize,
+    /// The most levels that the provider had open below its own.
+    levels: usize,
     #[cfg(test)]
     after_read: RefCell<Option<crate::protocol::EventMessage>>,
 }
@@ -405,20 +413,21 @@ struct PreparedExports {
 impl PreparedExports {
     // Preserve the exact cuts used to build the fields, even if a head
     // advances between validation and commit.
-    fn record_sources(&self, worker: &Worker, provider: Space) -> Option<()> {
+    fn record_sources(&self, live: &Live, provider: Space) -> Option<()> {
+        let directory = &live.application.directory;
         for source in self.sources.values() {
-            worker.record_observation(provider, source.clone())?;
+            live.notes
+                .record_observation(directory, provider, source.clone())?;
         }
         Some(())
     }
 
-    /// A prepared value that read a space on the current path, or that ends
-    /// past the hop limit from here, would answer an edge that a cold read
+    /// A prepared value that read a space on the current path, or that has more
+    /// levels than fit below `trail`, would answer an edge that a cold read
     /// cuts. Both must give the same result.
-    fn crosses(&self, worker: &Worker) -> bool {
-        let held = worker.held.borrow();
-        held.len() + self.height >= super::super::wave::MAX_DERIVATION_HOPS
-            || held.iter().any(|space| self.sources.contains_key(space))
+    fn crosses(&self, notes: &ReadNotes, trail: &Trail) -> bool {
+        let held = notes.held.borrow();
+        !trail.holds(self.levels) || held.iter().any(|space| self.sources.contains_key(space))
     }
 
     fn current(&self, worker: &Worker) -> bool {
@@ -807,7 +816,7 @@ impl Projection {
 /// goes back to it, because a later read can need the same space.
 pub(super) struct SourceTurn<'a> {
     turn: Option<super::super::create::Turn>,
-    lender: Option<&'a Worker>,
+    lender: Option<&'a ReadNotes>,
 }
 
 impl std::ops::Deref for SourceTurn<'_> {
@@ -832,7 +841,7 @@ impl Drop for SourceTurn<'_> {
 /// reserved from the time all are open until its last read, so that no other
 /// work on the space can make it busy in between.
 struct OpenedSources<'a> {
-    worker: &'a Worker,
+    notes: &'a ReadNotes,
     /// How many reads of each space are still to come.
     reads: BTreeMap<Space, usize>,
 }
@@ -844,7 +853,7 @@ impl OpenedSources<'_> {
             *reads -= 1;
             if *reads == 0 {
                 self.reads.remove(&space);
-                self.worker.sources.borrow_mut().remove(&space);
+                self.notes.sources.borrow_mut().remove(&space);
             }
         }
     }
@@ -852,7 +861,7 @@ impl OpenedSources<'_> {
 
 impl Drop for OpenedSources<'_> {
     fn drop(&mut self) {
-        let mut sources = self.worker.sources.borrow_mut();
+        let mut sources = self.notes.sources.borrow_mut();
         for space in self.reads.keys() {
             sources.remove(space);
         }
@@ -869,10 +878,10 @@ impl Live {
     }
 
     pub(super) fn acquire_source(&self, space: Space) -> Option<SourceTurn<'_>> {
-        let worker = &self.application;
-        worker.remote_dependencies.borrow_mut().insert(space);
-        let directory = worker.directory.upgrade()?;
-        let reservation = worker.sources.borrow_mut().remove(&space);
+        let notes = &self.notes;
+        notes.remote_dependencies.borrow_mut().insert(space);
+        let directory = self.application.directory.upgrade()?;
+        let reservation = notes.sources.borrow_mut().remove(&space);
         let reserved = reservation.is_some();
         let mut turn = match reservation {
             Some(turn) => turn,
@@ -883,62 +892,66 @@ impl Live {
                 // unmounted) marks the source unavailable/busy rather than
                 // silently reading it as absent and committing wrong state.
                 Err(_) => {
-                    worker.busy_sources.borrow_mut().insert(space);
+                    notes.busy_sources.borrow_mut().insert(space);
                     // An earlier read could still use it.
-                    if let Some(blocked) = worker.blocked.borrow_mut().get_mut(&space) {
+                    if let Some(blocked) = notes.blocked.borrow_mut().get_mut(&space) {
                         blocked.obstacles.insert(space);
                     }
-                    worker.remote.borrow_mut().lacking.insert(space);
+                    notes.remote.borrow_mut().lacking.insert(space);
                     return None;
                 }
             },
         };
         if turn.slot.wake(&directory, space).is_err() {
-            worker.remote.borrow_mut().closed.insert(space);
+            notes.remote.borrow_mut().closed.insert(space);
             return None;
         }
         Some(SourceTurn {
             turn: Some(turn),
-            lender: reserved.then_some(worker),
+            lender: reserved.then_some(notes),
         })
     }
 
     /// A commit in one of `spaces`, which a provider has read, changes what this
     /// space reads from the provider too.
     fn read_through(&self, spaces: &std::collections::BTreeSet<Space>) {
-        let mut asked = self.application.remote_dependencies.borrow_mut();
+        let mut asked = self.notes.remote_dependencies.borrow_mut();
         asked.extend(spaces);
     }
 
     /// Whether a view for `peer` has to open `space` here to read it.
     fn opens(&self, peer: &Peer, space: Space) -> bool {
-        let worker = &self.application;
+        let notes = &self.notes;
         space != self.core.space_id()
             && peer.verified.covers(&space)
-            && !worker.held.borrow().contains(&space)
-            && !worker.sources.borrow().contains_key(&space)
-            && worker.directory.upgrade().is_some_and(|directory| {
-                directory.heads.get(space).is_none() && !directory.elsewhere(space)
-            })
+            && !notes.held.borrow().contains(&space)
+            && !notes.sources.borrow().contains_key(&space)
+            && self
+                .application
+                .directory
+                .upgrade()
+                .is_some_and(|directory| {
+                    directory.heads.get(space).is_none() && !directory.elsewhere(space)
+                })
     }
 
     /// Opens the spaces of `reads` at the same time if there are several. It
     /// decides nothing: a read opens a space that is missing here, and reports
     /// why it cannot.
     fn open_together(&self, reads: BTreeMap<Space, usize>) -> OpenedSources<'_> {
-        let worker = &self.application;
+        let notes = &self.notes;
         let mut opened = OpenedSources {
-            worker,
+            notes,
             reads: BTreeMap::new(),
         };
-        if worker.held.borrow().len() < super::super::wave::MAX_DERIVATION_HOPS
+        if notes.held.borrow().len() < super::super::wave::MAX_DERIVATION_HOPS
             && reads.len() > 1
-            && let Some(directory) = worker.directory.upgrade()
+            && let Some(directory) = self.application.directory.upgrade()
         {
             let spaces: Vec<_> = reads.keys().copied().collect();
             for turn in directory.wake_together(&spaces) {
                 opened.reads.insert(turn.id, reads[&turn.id]);
-                worker.sources.borrow_mut().insert(turn.id, turn);
+                notes.sources.borrow_mut().insert(turn.id, turn);
             }
         }
         opened
@@ -948,9 +961,9 @@ impl Live {
     /// returns whether it did.
     fn blocked_by(&self, provider: Space, read: &Attempt) -> bool {
         let mut attempt = Attempt::default();
-        attempt.swap(&self.application);
+        attempt.swap(&self.notes);
         let blocked = attempt.add(self.core.space_id(), provider, read);
-        attempt.swap(&self.application);
+        attempt.swap(&self.notes);
         blocked
     }
 
@@ -965,7 +978,8 @@ impl Live {
         space: Space,
         head: &Arc<PublishedSpaceHead>,
     ) -> Option<()> {
-        self.application.record_observation(
+        self.notes.record_observation(
+            &self.application.directory,
             space,
             Observation {
                 cut: SourceCut::local(head),
@@ -990,14 +1004,14 @@ impl Live {
             if !peer.verified.covers(&address.space) || address.space == self.core.space_id() {
                 return None;
             }
-            let worker = &self.application;
-            if !worker.follows(address.space) {
-                return None;
+            let (worker, notes) = (&self.application, &self.notes);
+            if !notes.follows(address.space) {
+                return ended();
             }
-            worker
-                .remote_dependencies
-                .borrow_mut()
-                .insert(address.space);
+            let Some(trail) = &trail.leave(*address.instance.as_bytes()) else {
+                return ended();
+            };
+            notes.remote_dependencies.borrow_mut().insert(address.space);
             let key = (
                 peer.id,
                 address.space,
@@ -1006,15 +1020,25 @@ impl Live {
                 interface,
             );
             let directory = worker.directory.upgrade()?;
-            let elsewhere = directory.elsewhere(address.space);
             // The files of a space that left can still be open here.
-            if !elsewhere
-                && let Some(source) = worker.foreign.borrow().get(&key)
+            if directory.elsewhere(address.space) {
+                return self.project_remote(
+                    &directory,
+                    peer,
+                    host,
+                    reader,
+                    (handle, interface, known),
+                    address,
+                    labels,
+                    trail,
+                );
+            }
+            if let Some(source) = notes.foreign.borrow().get(&key)
                 && let Some(head) = directory.heads.get(address.space)
                 && source.current(Some(&head))
                 && source.exports.as_ref().is_none_or(|exports| {
                     !exports.dependencies_only
-                        && !exports.crosses(worker)
+                        && !exports.crosses(notes, trail)
                         && exports.current(worker)
                 })
                 && (!reader.reads_space_members() || source.members.is_some())
@@ -1023,16 +1047,19 @@ impl Live {
                 if !peer.active() || peer.verified.live(now()).is_err() {
                     return None;
                 }
-                let role = head
-                    .roles
-                    .role(peer.session.principal)?
-                    .min(peer.verified.cap());
-                if !role.can_read() {
+                let own = peer.own_role(&head.roles);
+                let access = if peer.shares(&source.audience, host.session.clearance()) {
+                    peer.access_by(&address.space, &head.roles)
+                } else {
+                    SpaceAccess::new(own, false)
+                };
+                let Some(access) = access else {
+                    own?;
                     host.world
                         .project_sender(handle, &did(&peer.session.principal.0), labels)
                         .ok()?;
                     return None;
-                }
+                };
                 let audience = labels.intern(source.audience.clone()).ok()?;
                 *known = audience.clone();
 
@@ -1042,14 +1069,14 @@ impl Live {
                     interface,
                     audience: audience.clone(),
                     path: Label::default(),
-                    role,
+                    access,
                 };
                 if let Some(exports) = &source.exports {
-                    exports.record_sources(worker, address.space)?;
-                    let mut dependencies = worker.remote_dependencies.borrow_mut();
+                    exports.record_sources(self, address.space)?;
+                    let mut dependencies = notes.remote_dependencies.borrow_mut();
                     dependencies.extend(&exports.read);
                     drop(dependencies);
-                    worker.rise(exports.height);
+                    trail.reach(exports.levels);
                     #[cfg(test)]
                     if let Some(write) = exports.after_read.take() {
                         advance_source(worker, peer, write).unwrap();
@@ -1107,17 +1134,6 @@ impl Live {
                 }
                 return Some(Ok(source.expiry));
             }
-            if elsewhere {
-                return self.project_remote(
-                    &directory,
-                    peer,
-                    host,
-                    reader,
-                    (handle, interface, known),
-                    address,
-                    labels,
-                );
-            }
             let remote = self.acquire_source(address.space)?;
             let live = remote.slot.live.as_deref()?;
             let result = self.project_provider(
@@ -1134,14 +1150,22 @@ impl Live {
             self.observe(address.space)?;
             result
         } else {
+            let instance = *edge.0.as_bytes();
+            let Some(trail) = trail.enter(instance) else {
+                // The reason tells that the instance exists, as a value would.
+                if let Some(target) = self.instance_plan(peer, instance, None) {
+                    *edge.2 = labels.intern(target.existence.clone()).ok()?;
+                }
+                return ended();
+            };
             let context = (labels, dependencies);
-            self.project_provider(peer, host, reader, edge, None, context, trail)
+            self.project_provider(peer, host, reader, edge, None, context, &trail)
         }
     }
 
     /// The spaces a read crosses before it leaves this server.
     fn remote_path(&self) -> Vec<Space> {
-        let mut path = self.application.held.borrow().clone();
+        let mut path = self.notes.held.borrow().clone();
         path.push(self.core.space_id());
         path
     }
@@ -1158,13 +1182,15 @@ impl Live {
         target: commonfabric_core_store::instances::ExternalInstance,
     ) -> Result<Option<Arc<ExportImage>>, crate::protocol::ReasonClass> {
         use crate::protocol::ReasonClass::{NotFound, Unavailable};
-        let worker = &self.application;
+        let notes = &self.notes;
         if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
             return Err(NotFound);
         }
-        let key =
-            ImageKey::new(peer, target, reader, interface, self.remote_path()).ok_or(NotFound)?;
-        let mut remote = worker.remote.borrow_mut();
+        // A page that shows the instance itself reads the same image.
+        let path = self.remote_path();
+        let above = path.len();
+        let key = ImageKey::new(peer, target, reader, interface, path, above).ok_or(NotFound)?;
+        let mut remote = notes.remote.borrow_mut();
         match remote.read(directory.remote.as_ref(), &key) {
             RemoteLookup::Ready(image)
                 if image.visible() && reader.accepts_slot(interface, &image.plan.verified()) =>
@@ -1178,7 +1204,7 @@ impl Live {
                 Err(NotFound)
             }
             RemoteLookup::Unavailable => {
-                worker.busy_sources.borrow_mut().insert(target.space);
+                notes.busy_sources.borrow_mut().insert(target.space);
                 Err(Unavailable)
             }
         }
@@ -1204,8 +1230,9 @@ impl Live {
         // The handler reads the role and nothing the image was computed
         // from, so its receipt names this cut alone. A view that reads the
         // stored reference applies XSPACE-59 to the rest.
-        self.application
+        self.notes
             .record_observation(
+                &self.application.directory,
                 target.space,
                 Observation {
                     cut: SourceCut::Remote(Arc::downgrade(&image)),
@@ -1219,7 +1246,7 @@ impl Live {
             handle,
             (
                 viewer.as_str().into(),
-                commonfabric_core_store::schema::Role::Reader,
+                Some(commonfabric_core_store::schema::Role::Reader),
                 audience,
             ),
         );
@@ -1240,30 +1267,29 @@ impl Live {
         (handle, interface, known): (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
-        let worker = &self.application;
-        if !worker.remote.borrow().display {
-            worker.remote.borrow_mut().touched.insert(address.space);
+        let notes = &self.notes;
+        if !notes.remote.borrow().display {
+            notes.remote.borrow_mut().touched.insert(address.space);
             host.world.withheld.instance(handle, address.space);
             return Some(Ok(ProviderExpiry(None)));
         }
-        let key = ImageKey::new(peer, address, reader, interface, self.remote_path())?;
-        let lookup = worker
+        let path = self.remote_path();
+        let key = ImageKey::new(peer, address, reader, interface, path, trail.outer())?;
+        let lookup = notes
             .remote
             .borrow_mut()
             .read(directory.remote.as_ref(), &key);
         let RemoteLookup::Ready(image) = lookup else {
             return None;
         };
-        // XSPACE-59. The provider followed these edges without knowing the
-        // path that leads to it from here.
+        // The provider ended at the levels that were left for it (XSPACE-59). Its
+        // image takes no stack here.
+        trail.reach(image.levels);
         {
-            let held = worker.held.borrow();
-            let mut cuts = worker.cuts.borrow_mut();
-            if held.len() + image.hops >= super::super::wave::MAX_DERIVATION_HOPS {
-                cuts.insert(address.space);
-                return None;
-            }
+            let held = notes.held.borrow();
+            let mut cuts = notes.cuts.borrow_mut();
             let own = self.core.space_id();
             let mut cycles = image
                 .sources
@@ -1273,11 +1299,10 @@ impl Live {
                 .peekable();
             if cycles.peek().is_some() {
                 cuts.extend(cycles);
-                return None;
+                return ended();
             }
         }
-        worker.rise(image.hops);
-        worker.record_image(address.space, &image)?;
+        notes.record_image(&self.application.directory, address.space, &image)?;
         let projected = image.project(
             peer,
             reader,
@@ -1362,9 +1387,10 @@ impl Live {
         }
         // The role does not depend on the inputs that lead to the fields.
         let viewer = did(&peer.session.principal.0).as_str().into();
-        world
-            .instance_roles
-            .insert(site.handle, (viewer, site.role, site.audience.clone()));
+        world.instance_roles.insert(
+            site.handle,
+            (viewer, site.access.role(), site.audience.clone()),
+        );
         let mut expiry = ProviderExpiry(None);
         for (owner, (installed, path, fields)) in owners {
             wrapper.2.insert(owner);
@@ -1374,8 +1400,19 @@ impl Live {
             let (frame, source) = if owner == instance {
                 (wrapper.0, &mut *wrapper.1)
             } else {
+                let Some(trail) = trail.enter(owner) else {
+                    let reference = (site.handle, site.interface);
+                    let audience = passed_on(labels, &site.audience, path).ok()?;
+                    unavailable_members(
+                        world,
+                        reference,
+                        &fields,
+                        &audience,
+                        UnavailableReason::Error,
+                    );
+                    continue;
+                };
                 let labels = &mut LabelDictionary::new();
-                let trail = trail.enter(owner)?;
                 nested = self
                     .execution()
                     .composed(peer, &installed, true, labels, &trail)?;
@@ -1390,7 +1427,7 @@ impl Live {
                     selected: Some(fields),
                     handle: site.handle,
                     interface: site.interface,
-                    role: site.role,
+                    access: site.access,
                     audience: site.audience.clone(),
                     path,
                 },
@@ -1419,7 +1456,8 @@ impl Live {
         Some(Ok(expiry))
     }
 
-    /// Projects one external instance from this space into a SpaceEngine world.
+    /// Projects one external instance from this space, the last of `trail`, into
+    /// a SpaceEngine world.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::directory) fn project_external_handle(
         &self,
@@ -1430,18 +1468,19 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, known) = edge;
-        let role = peer.direct_read(self)?;
-        if !role.can_read() {
+        let readers = super::super::views::members_label(self);
+        let Some(access) = peer.access_for(self, &readers, session.clearance()) else {
+            peer.direct_read(self)?;
             if peer.verified.live(now()).is_ok() {
                 world
                     .project_sender(handle, &did(&peer.session.principal.0), labels)
                     .ok()?;
             }
             return None;
-        }
-        let readers = super::super::views::members_label(self);
+        };
         if readers.confidentiality.iter().any(Vec::is_empty) {
             return None;
         }
@@ -1467,8 +1506,7 @@ impl Live {
             &mut LabelDictionary::new(),
             None,
         )?;
-        let trail = Trail::new(*address.instance.as_bytes());
-        let Some(mut nested) = self.compose_projection(peer, &target, true, current, &trail) else {
+        let Some(mut nested) = self.compose_projection(peer, &target, true, current, trail) else {
             return Some(Err("Provider composition failed".into()));
         };
         let frame = nested.frame(target.hash)?;
@@ -1478,7 +1516,7 @@ impl Live {
             interface,
             audience: audience.clone(),
             path: Label::default(),
-            role,
+            access,
         };
         let mut expiry = nested.provider_expiry;
         if target.plan.interface.delegate.is_some() {
@@ -1491,7 +1529,7 @@ impl Live {
                 world,
                 session,
                 labels,
-                &trail,
+                trail,
             )? {
                 Ok(inherited) => expiry.include(inherited),
                 Err(error) => return Some(Err(error)),
@@ -1524,6 +1562,7 @@ impl Live {
         Some(Ok(expiry))
     }
 
+    /// Projects the last instance of `trail` into the world of its reader.
     #[allow(clippy::too_many_arguments)]
     fn project_provider(
         &self,
@@ -1540,19 +1579,23 @@ impl Live {
             Some((live, address)) => (live, address.instance, Some(address)),
             None => (self, handle, None),
         };
-        let role = peer.direct_read(live)?;
-        if !role.can_read() {
+        let readers = external.map(|_| super::super::views::members_label(live));
+        let access = match &readers {
+            Some(readers) => peer.access_for(live, readers, host.session.clearance()),
+            None => peer.space_access(live),
+        };
+        let Some(access) = access else {
+            peer.direct_read(live)?;
             if external.is_some() && peer.verified.live(now()).is_ok() {
                 host.world
                     .project_sender(handle, &did(&peer.session.principal.0), labels)
                     .ok()?;
             }
             return None;
-        }
+        };
         // SPACE-10 is implicit only inside the source. Guard availability
         // before checking the instance, including absent optional exports.
-        let mut audience = if external.is_some() {
-            let readers = super::super::views::members_label(live);
+        let mut audience = if let Some(readers) = readers {
             if readers.confidentiality.iter().any(Vec::is_empty) {
                 return None;
             }
@@ -1577,11 +1620,6 @@ impl Live {
         if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
             return Some(Err(Unfit::new(reader, &pd.plan).into()));
         }
-        let trail = if external.is_some() {
-            trail.leave(*id.as_bytes())?
-        } else {
-            trail.enter(*id.as_bytes())?
-        };
         let mut cacheable = true;
         let mut exports = PreparedExports::default();
         if external.is_some()
@@ -1614,29 +1652,26 @@ impl Live {
                 None,
             )?;
             // Isolate this composition's reads from the provider's own events.
-            let previous = live.application.observed.take();
-            let cuts = live.application.cuts.take();
-            let height = live.application.height.take();
-            let (projection, attempt) = {
-                let loan =
-                    SourceLoan::new(&self.application, self.core.space_id(), &live.application);
-                let projection = live.compose_projection(peer, &target, true, current, &trail);
+            let previous = live.notes.observed.take();
+            let cuts = live.notes.cuts.take();
+            let ((projection, attempt), levels) = trail.levels_of(|| {
+                let loan = SourceLoan::new(&self.notes, self.core.space_id(), &live.notes);
+                let projection = live.compose_projection(peer, &target, true, current, trail);
                 exports.remote = loan.touched();
                 (projection, loan.attempt())
-            };
-            let cuts = live.application.cuts.replace(cuts);
-            cacheable &= !self.application.absorb_cuts(self.core.space_id(), cuts);
-            // Another path can read what this one had no count left for.
-            cacheable &= !trail.full();
-            exports.height = live.application.height.replace(height);
-            self.application.rise(exports.height);
-            exports.sources = live.application.observed.replace(previous);
+            });
+            exports.levels = levels;
+            let cuts = live.notes.cuts.replace(cuts);
+            cacheable &= !self.notes.absorb_cuts(self.core.space_id(), cuts);
+            // Another read can reach what this one left out.
+            cacheable &= !trail.full() && trail.holds(exports.levels);
+            exports.sources = live.notes.observed.replace(previous);
             exports.read.extend(attempt.all());
             self.read_through(&exports.read);
             if self.blocked_by(address.space, &attempt) {
                 return None;
             }
-            exports.record_sources(&self.application, address.space)?;
+            exports.record_sources(self, address.space)?;
             let Some(projection) = projection else {
                 return Some(Err("Provider composition failed".into()));
             };
@@ -1644,7 +1679,7 @@ impl Live {
         } else {
             let labels = &mut LabelDictionary::new();
             live.execution()
-                .composed(peer, &target, true, labels, &trail)?
+                .composed(peer, &target, true, labels, trail)?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -1674,7 +1709,7 @@ impl Live {
             interface,
             audience: audience.clone(),
             path: Label::default(),
-            role,
+            access,
         };
         if spread && external.is_none() {
             let result = live.project_inherited(
@@ -1686,19 +1721,17 @@ impl Live {
                 &mut host.world,
                 &host.session,
                 labels,
-                &trail,
+                trail,
             )?;
             match result {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
                 Err(error) => return Some(Err(error)),
             }
         } else if spread {
-            let previous = live.application.observed.take();
-            let cuts = live.application.cuts.take();
-            let height = live.application.height.take();
+            let previous = live.notes.observed.take();
+            let cuts = live.notes.cuts.take();
             let (result, attempt) = {
-                let loan =
-                    SourceLoan::new(&self.application, self.core.space_id(), &live.application);
+                let loan = SourceLoan::new(&self.notes, self.core.space_id(), &live.notes);
                 let inherited = live.project_inherited(
                     peer,
                     reader,
@@ -1708,25 +1741,23 @@ impl Live {
                     &mut host.world,
                     &host.session,
                     labels,
-                    &trail,
+                    trail,
                 );
                 exports.remote.append(&mut loan.touched());
                 (inherited, loan.attempt())
             };
-            let cuts = live.application.cuts.replace(cuts);
-            self.application.absorb_cuts(self.core.space_id(), cuts);
-            exports.height = exports.height.max(live.application.height.replace(height));
-            self.application.rise(exports.height);
+            let cuts = live.notes.cuts.replace(cuts);
+            self.notes.absorb_cuts(self.core.space_id(), cuts);
             exports.dependencies_only = true;
             exports
                 .sources
-                .extend(live.application.observed.replace(previous));
+                .extend(live.notes.observed.replace(previous));
             exports.read.extend(attempt.all());
             self.read_through(&exports.read);
             if self.blocked_by(live.core.space_id(), &attempt) {
                 return None;
             }
-            exports.record_sources(&self.application, live.core.space_id())?;
+            exports.record_sources(self, live.core.space_id())?;
             match result? {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
                 Err(error) => return Some(Err(error)),
@@ -1816,7 +1847,7 @@ impl Live {
                 classes,
                 members: entries,
             };
-            self.application.foreign.borrow_mut().insert(
+            self.notes.foreign.borrow_mut().insert(
                 (peer.id, address.space, id, reader.hash(), interface),
                 cached,
             );
@@ -1854,14 +1885,32 @@ impl Live {
 /// it, a few instances that all refer to each other have many paths.
 const MAX_INDIRECT: usize = 16_384;
 
-/// The levels from the root of a page to the instance being read or drawn. An
-/// application is on the level below its page and belongs to the same instance.
+/// The levels from a page or an event down to the instance being read or drawn.
+/// An application of a sub-pattern repeats its instance.
+///
+/// Every level needs a part of the stack of the thread that evaluates
+/// ([`EVALUATION_STACK_BYTES`](crate::launch::EVALUATION_STACK_BYTES)). XSPACE-59
+/// ends a trail at [`MAX_DERIVATION_HOPS`] levels below its page. A level counts
+/// the same whether an instance is drawn or read, here or in another space.
 #[derive(Clone)]
 pub(crate) struct Trail {
+    /// The levels since the last start, for the instances that close a cycle.
     levels: Vec<[u8; 32]>,
+    /// The levels of the windows and spaces around these.
+    above: usize,
     /// Whether it came here from another space.
     crossed: bool,
-    indirect: std::rc::Rc<std::cell::Cell<usize>>,
+    used: std::rc::Rc<Used>,
+}
+
+/// What all paths of one read share.
+#[derive(Default)]
+struct Used {
+    /// The instances reached through another instance.
+    indirect: std::cell::Cell<usize>,
+    /// The most levels that were open, and one more where an instance was left
+    /// out because none was free.
+    levels: std::cell::Cell<usize>,
 }
 
 impl Trail {
@@ -1870,28 +1919,85 @@ impl Trail {
     pub fn outside() -> Self {
         Self {
             levels: vec![],
+            above: 0,
             crossed: false,
-            indirect: Default::default(),
+            used: Default::default(),
+        }
+    }
+
+    /// Starts outside every instance, below this trail.
+    pub fn apart(&self) -> Self {
+        Self {
+            levels: vec![],
+            above: self.total(),
+            crossed: false,
+            used: self.used.clone(),
         }
     }
 
     pub fn new(root: [u8; 32]) -> Self {
         Self {
             levels: vec![root],
-            crossed: false,
-            indirect: Default::default(),
+            ..Self::outside()
         }
     }
 
-    /// Starts at `instance`, as on its own page, and counts with this trail.
+    /// Starts at `instance` for a reader on another server, which has `above`
+    /// levels open.
+    pub fn under(above: usize, instance: [u8; 32]) -> Self {
+        Self {
+            above,
+            ..Self::new(instance)
+        }
+    }
+
+    /// Starts at `instance`, the last of this trail, as on its own page.
     pub fn restart(&self, instance: [u8; 32]) -> Self {
         Self {
             levels: vec![instance],
+            above: self.above + self.depth(),
             crossed: false,
-            indirect: self.indirect.clone(),
+            used: self.used.clone(),
         }
     }
 
+    /// The levels that are open.
+    fn total(&self) -> usize {
+        self.above + self.levels.len()
+    }
+
+    /// The levels that are open above the last one.
+    pub fn outer(&self) -> usize {
+        self.total().saturating_sub(1)
+    }
+
+    /// How many more levels fit.
+    pub fn room(&self) -> usize {
+        (1 + MAX_DERIVATION_HOPS).saturating_sub(self.total())
+    }
+
+    /// Whether `below` more levels fit.
+    pub fn holds(&self, below: usize) -> bool {
+        below <= self.room()
+    }
+
+    /// Records that `below` more levels were open.
+    pub fn reach(&self, below: usize) {
+        let levels = &self.used.levels;
+        levels.set(levels.get().max(self.total() + below));
+    }
+
+    /// Runs `read`, and returns with its result how many levels it opened.
+    pub fn levels_of<T>(&self, read: impl FnOnce() -> T) -> (T, usize) {
+        let before = self.used.levels.replace(self.total());
+        let result = read();
+        let below = self.used.levels.get() - self.total();
+        self.used.levels.set(before);
+        self.reach(below);
+        (result, below)
+    }
+
+    /// The levels below the last start.
     pub fn depth(&self) -> usize {
         self.levels.len().saturating_sub(1)
     }
@@ -1906,30 +2012,37 @@ impl Trail {
         self.below(instance)
     }
 
-    /// Goes to an instance of another space, where the levels start again.
-    /// [`Worker::follows`] ends a cycle of spaces.
-    fn leave(&self, instance: [u8; 32]) -> Option<Self> {
+    /// Goes to an instance of another space, where the same identifier names
+    /// another instance. [`ReadNotes::follows`] ends a cycle of spaces.
+    pub fn leave(&self, instance: [u8; 32]) -> Option<Self> {
         self.count()?;
-        Some(Self {
+        self.fits().then(|| Self {
+            levels: vec![instance],
             crossed: true,
-            ..self.restart(instance)
+            ..self.apart()
         })
     }
 
     fn count(&self) -> Option<()> {
         if self.crossed || self.depth() > 0 {
-            let count = self.indirect.get();
+            let count = self.used.indirect.get();
             if count >= MAX_INDIRECT {
                 return None;
             }
-            self.indirect.set(count + 1);
+            self.used.indirect.set(count + 1);
         }
         Some(())
     }
 
+    /// Whether there is room for one more level.
+    fn fits(&self) -> bool {
+        self.reach(1);
+        self.holds(1)
+    }
+
     /// Whether the count can have left an instance out.
     fn full(&self) -> bool {
-        self.indirect.get() >= MAX_INDIRECT
+        self.used.indirect.get() >= MAX_INDIRECT
     }
 
     /// Goes to an application of the same instance.
@@ -1938,7 +2051,7 @@ impl Trail {
     }
 
     fn below(&self, instance: [u8; 32]) -> Option<Self> {
-        if self.depth() + 1 >= 12 {
+        if !self.fits() {
             return None;
         }
         let mut next = self.clone();
@@ -1979,7 +2092,7 @@ impl Execution<'_> {
 }
 
 #[test]
-fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
+fn a_trail_ends_at_a_cycle_at_its_levels_and_at_its_count() {
     let trail = Trail::new([0; 32]);
     assert!(trail.enter([0; 32]).is_none());
     let next = trail.enter([1; 32]).unwrap();
@@ -1987,14 +2100,17 @@ fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
     assert!(next.application().unwrap().enter([1; 32]).is_none());
 
     let mut deep = trail.clone();
-    for level in 1..12 {
+    for level in 1..=MAX_DERIVATION_HOPS as u8 {
+        assert!(deep.holds(1));
         deep = deep.enter([level; 32]).unwrap();
     }
-    assert!(deep.enter([12; 32]).is_none());
+    assert!(!deep.holds(1));
+    assert!(deep.enter([99; 32]).is_none());
     assert!(deep.application().is_none());
+    assert!(deep.leave([99; 32]).is_none());
 
     // Instances that the page itself refers to are not counted.
-    trail.indirect.set(MAX_INDIRECT - 1);
+    trail.used.indirect.set(MAX_INDIRECT - 1);
     assert!(next.enter([2; 32]).is_some());
     assert!(next.enter([2; 32]).is_none());
     assert!(next.restart([2; 32]).enter([3; 32]).is_some());
@@ -2011,12 +2127,110 @@ fn a_trail_starts_outside_and_counts_on_in_another_space() {
     let away = page.enter([1; 32]).unwrap().leave([2; 32]).unwrap();
     assert_eq!(away.depth(), 0);
     assert!(away.enter([2; 32]).is_none());
-    away.indirect.set(MAX_INDIRECT - 1);
+    away.used.indirect.set(MAX_INDIRECT - 1);
     assert!(!away.full());
     assert!(away.enter([1; 32]).is_some());
     assert!(away.full());
     assert!(away.enter([1; 32]).is_none());
     assert!(away.leave([3; 32]).is_none());
+
+    // A part of the page starts outside again, with the same count.
+    let part = away.apart().enter([0; 32]).unwrap();
+    assert!(part.enter([1; 32]).unwrap().enter([2; 32]).is_none());
+}
+
+#[test]
+fn a_trail_counts_a_window_and_a_space_as_any_other_level() {
+    let read = Trail::new([0; 32]).enter([1; 32]).unwrap();
+    assert_eq!(read.total(), 2);
+    assert_eq!(read.restart([1; 32]).total(), 2);
+    assert_eq!(read.application().unwrap().total(), 3);
+    assert_eq!(read.leave([0; 32]).unwrap().total(), 3);
+    assert_eq!(read.apart().enter([0; 32]).unwrap().total(), 3);
+    assert_eq!(Trail::under(2, [0; 32]).total(), 3);
+
+    let steps: [fn(&Trail, u8) -> Option<Trail>; 4] = [
+        |trail, id| trail.enter([id; 32]),
+        |trail, id| Some(trail.enter([id; 32])?.restart([id; 32])),
+        |trail, id| trail.leave([id; 32]),
+        |trail, _| trail.application(),
+    ];
+    for step in steps {
+        let mut trail = Trail::new([0; 32]);
+        for id in 1..=MAX_DERIVATION_HOPS as u8 {
+            trail = step(&trail, id).unwrap();
+        }
+        assert!(step(&trail, 99).is_none());
+    }
+}
+
+#[test]
+fn a_read_reports_the_levels_that_it_opened() {
+    let page = Trail::new([0; 32]);
+    let open = |trail: &Trail, id| trail.leave([id; 32]).unwrap();
+    let ((), below) = page.levels_of(|| {
+        let ((), below) = open(&page, 1).levels_of(|| {});
+        assert_eq!(below, 0);
+        open(&open(&page, 2), 3);
+    });
+    assert_eq!(below, 2);
+    assert!(page.holds(below));
+
+    // One more level says that an instance was left out.
+    let last = Trail::under(MAX_DERIVATION_HOPS, [0; 32]);
+    assert_eq!(last.levels_of(|| last.enter([1; 32]).is_none()), (true, 1));
+    assert!(!last.holds(1));
+}
+
+/// Why a reader gets no value of a member. `Error` also tells it from a member that
+/// its reader may not have.
+fn absent(
+    label: commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
+) -> commonfabric_core_exec::Datum {
+    let status = match reason {
+        UnavailableReason::Syncing | UnavailableReason::Error => Value::Reason(reason),
+        _ => Value::Bool(true),
+    };
+    commonfabric_core_exec::Datum::new(status, label)
+}
+
+/// Makes one member unavailable to its reader.
+pub(crate) fn unavailable_member(
+    world: &mut World,
+    slot: (
+        Id,
+        InterfaceId,
+        Option<commonfabric_core_ir::plan::ExportFieldId>,
+    ),
+    label: commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
+) {
+    world.member_values.remove(&slot);
+    world.plain_members.remove(&slot);
+    world.member_unavailable.insert(slot, absent(label, reason));
+}
+
+/// Makes the fields and queries unavailable that a reference takes from an
+/// instance that declares them. The other members of the reference stay.
+pub(crate) fn unavailable_members(
+    world: &mut World,
+    (id, interface): (Id, InterfaceId),
+    selected: &MemberSelection,
+    label: &commonfabric_core_kernel::TimedLabel,
+    reason: UnavailableReason,
+) {
+    for &field in &selected.fields {
+        unavailable_member(world, (id, interface, Some(field)), label.clone(), reason);
+    }
+    if selected.queries.is_empty() {
+        return;
+    }
+    let sources = world.member_queries.entry((id, interface)).or_default();
+    for &query in &selected.queries {
+        let member = commonfabric_core_exec::eval::member::Member::Method(query);
+        sources.insert(member, Err(absent(label.clone(), reason)));
+    }
 }
 
 /// Adds the label of the inputs that led to an instance to the label that its
@@ -2038,11 +2252,6 @@ pub(crate) fn unavailable_instance(
     audience: commonfabric_core_kernel::TimedLabel,
     reason: UnavailableReason,
 ) {
-    let missing = match reason {
-        UnavailableReason::Syncing | UnavailableReason::Error => Value::Reason(reason),
-        _ => Value::Bool(true),
-    };
-    let missing = commonfabric_core_exec::Datum::new(missing, audience);
     world.member_queries.remove(&(id, interface));
     world.member_arrays.retain(|_, source| !matches!(source, commonfabric_core_exec::runtime::ArraySource::Member(handle, contract, ..) if (*handle, *contract) == (id,interface)));
     for export in std::iter::once(None).chain(
@@ -2052,11 +2261,26 @@ pub(crate) fn unavailable_instance(
             .copied()
             .map(Some),
     ) {
-        let slot = (id, interface, export);
-        world.member_values.remove(&slot);
-        world.plain_members.remove(&slot);
-        world.member_unavailable.insert(slot, missing.clone());
+        unavailable_member(world, (id, interface, export), audience.clone(), reason);
     }
+}
+
+/// Says that a trail ends before an instance (XSPACE-59). The instance has the
+/// reason `Error`, as any other computation that cannot finish. `Refused` would
+/// say that its reader may not have it.
+#[derive(Debug)]
+pub(in crate::directory) struct Ended;
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A reference closes a cycle or goes too deep")
+    }
+}
+
+impl std::error::Error for Ended {}
+
+fn ended<T>() -> Option<HostResult<T>> {
+    Some(Err(Ended.into()))
 }
 
 /// A reference to an instance: the row and field that hold it, and what the reader
@@ -2097,6 +2321,7 @@ impl Live {
     ) -> Result<T, UnavailableReason> {
         match projected {
             Some(Ok(value)) => return Ok(value),
+            Some(Err(error)) if error.is::<Ended>() => return Err(UnavailableReason::Error),
             Some(Err(error)) => {
                 if let Some(unfit) = error.downcast_ref() {
                     crate::exec_core::diagnostics::unfit(unfit);
@@ -2104,7 +2329,7 @@ impl Live {
                 }
                 crate::exec_core::diagnostics::provider(&*error);
                 if let Some(address) = external {
-                    self.application.cuts.borrow_mut().insert(address.space);
+                    self.notes.cuts.borrow_mut().insert(address.space);
                 }
             }
             None => {}
@@ -2195,8 +2420,8 @@ impl Live {
         else {
             return UnavailableReason::Refused;
         };
-        let busy = self.application.busy_sources.borrow();
-        let remote = self.application.remote.borrow();
+        let busy = self.notes.busy_sources.borrow();
+        let remote = self.notes.remote.borrow();
         remote.absence(&directory, &target, &busy)
     }
 
@@ -2209,11 +2434,11 @@ impl Live {
         id: Id,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
     ) {
-        let worker = &self.application;
-        if !worker.remote.borrow().request {
+        let notes = &self.notes;
+        if !notes.remote.borrow().request {
             return;
         }
-        let busy = worker.busy_sources.borrow();
+        let busy = notes.busy_sources.borrow();
         let space = match external {
             Some(address) => busy.get(&address.space),
             None => busy.first(),
@@ -2445,7 +2670,7 @@ impl Live {
                     id,
                     (
                         current.session.principal.as_str().into(),
-                        current.policy.viewer_role?,
+                        current.policy.viewer_role,
                         existence.clone(),
                     ),
                 );
@@ -2692,14 +2917,12 @@ impl Live {
                         Some((selected, Some(projection)))
                     });
                     let Some((selected, projection)) = selected else {
+                        let reference = (id, interface);
                         let reason = UnavailableReason::Error;
                         let world = &mut host.world;
-                        let known = audience.clone();
-                        unavailable_instance(world, &d.plan, id, interface, known, reason);
+                        unavailable_members(world, reference, &fields, &audience, reason);
                         self.withhold_busy(world, id, None);
-                        let labels = &mut current.labels;
-                        program.external_arguments(id, interface, labels, world)?;
-                        continue 'edges;
+                        continue;
                     };
                     let declaration = selected.declaration();
                     let extra;
@@ -2753,7 +2976,7 @@ impl Live {
                             interface,
                             audience: existence.clone(),
                             path,
-                            role: peer.direct_read(self).ok_or("No access")?,
+                            access: peer.space_access(self).ok_or("No access")?,
                         },
                         &declaration,
                         || selected.query_plan(None),
@@ -2793,9 +3016,8 @@ impl Live {
                         )?);
                 }
                 if current.historical.is_some() && installed.plan.reads_membership() {
-                    let role = current.policy.viewer_role.ok_or("No role")?;
                     let shown = host.world.instance_roles.get_mut(&id);
-                    shown.ok_or("Unknown role")?.1 = role;
+                    shown.ok_or("Unknown role")?.1 = current.policy.viewer_role;
                 }
                 continue;
             }
@@ -2813,7 +3035,7 @@ impl Live {
                     interface,
                     audience: existence.clone(),
                     path: Label::default(),
-                    role: peer.direct_read(self).ok_or("No access")?,
+                    access: peer.space_access(self).ok_or("No access")?,
                 };
                 frame.project_reference(
                     &d.plan,
@@ -2829,32 +3051,37 @@ impl Live {
                 // project_reference installs the role it checked for access.
                 // Only the audit projection needs the earlier display role.
                 if current.historical.is_some() && installed.plan.reads_membership() {
-                    let role = current.policy.viewer_role.ok_or("No role")?;
                     let shown = host.world.instance_roles.get_mut(&id);
-                    shown.ok_or("Unknown role")?.1 = role;
+                    shown.ok_or("Unknown role")?.1 = current.policy.viewer_role;
                 }
                 continue;
             }
             if let Some((input, mark)) = &input {
-                current.home_inputs.extend(program.project_input(
-                    input,
-                    mark,
-                    crate::exec_core::composition::ReferenceSite {
-                        selected: None,
-                        handle: id,
-                        interface,
-                        audience: existence.clone(),
-                        path: Label::default(),
-                        role: current.policy.viewer_role.ok_or("No role")?,
-                    },
-                    &provider,
-                    &frame,
-                    &self.application.identity,
-                    &mut current.labels,
-                    None,
-                    &mut host.world,
-                    &host.session,
-                )?);
+                current.home_inputs.extend(
+                    program.project_input(
+                        input,
+                        mark,
+                        crate::exec_core::composition::ReferenceSite {
+                            selected: None,
+                            handle: id,
+                            interface,
+                            audience: existence.clone(),
+                            path: Label::default(),
+                            access: SpaceAccess::new(
+                                current.policy.viewer_role,
+                                peer.reader(self).is_some(),
+                            )
+                            .ok_or("No access")?,
+                        },
+                        &provider,
+                        &frame,
+                        &self.application.identity,
+                        &mut current.labels,
+                        None,
+                        &mut host.world,
+                        &host.session,
+                    )?,
+                );
                 continue;
             }
             let has_view = crate::http::web_view(&target.plan).is_some();
@@ -3598,13 +3825,8 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     let held = directory.shared.turn(provider).await.unwrap();
     let live = turn.slot.live.as_mut().unwrap();
     assert!(live.source(provider).is_none());
-    assert!(live.application.busy_sources.borrow().contains(&provider));
-    assert!(
-        live.application
-            .remote_dependencies
-            .borrow()
-            .contains(&provider)
-    );
+    assert!(live.notes.busy_sources.borrow().contains(&provider));
+    assert!(live.notes.remote_dependencies.borrow().contains(&provider));
     drop(held);
     assert_eq!(live.source(provider).unwrap().id, provider);
     assert!(directory.shared.available(provider).is_ok());
@@ -3723,7 +3945,7 @@ async fn a_view_reads_the_spaces_of_a_cold_chain_in_any_order() -> HostResult<()
             let live = turn.slot.live.as_ref().unwrap();
             // Each pass is a view of its own. One view refuses a space that it
             // finds at two heads, and these spaces have just reopened.
-            live.application.forget_reads();
+            live.notes.forget_reads();
             let reads = order.into_iter().chain(plain).map(|space| (space, 1));
             let mut opened = live.open_together(reads.collect());
             let together: Vec<_> = opened.reads.keys().copied().collect();
@@ -3766,12 +3988,12 @@ async fn a_read_gives_back_the_turn_it_was_lent() {
     let lent = directory.shared.turn(provider).await.unwrap();
     let mut turn = directory.shared.turn(target).await.unwrap();
     let live = turn.slot.live.as_mut().unwrap();
-    live.application.sources.get_mut().insert(provider, lent);
+    live.notes.sources.get_mut().insert(provider, lent);
     for _ in 0..2 {
         assert_eq!(live.source(provider).unwrap().id, provider);
         assert!(directory.shared.available(provider).is_err());
     }
-    live.application.sources.get_mut().clear();
+    live.notes.sources.get_mut().clear();
 }
 
 #[cfg(test)]
@@ -5224,14 +5446,14 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             let source = shared.turn(leaf).await.unwrap();
             let mut held = None;
             consumer.slot.update(|mut live| {
-                live.application.sources.get_mut().insert(leaf, source);
+                live.notes.sources.get_mut().insert(leaf, source);
                 if !reads {
                     configure_demand(&mut live, hash, *instance, vec![])?;
                 }
                 let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
-                held = live.application.sources.get_mut().remove(&leaf);
+                held = live.notes.sources.get_mut().remove(&leaf);
                 shared.finish_sources(&mut live)?;
-                live.application.foreign.get_mut().clear();
+                live.notes.foreign.get_mut().clear();
                 Ok(live)
             })?;
             assert!(held.is_some());
@@ -5352,7 +5574,7 @@ export const Page=pattern((s:PatternState<State>)=>({
                 consumer.slot.update(|mut live| {
                     use crate::directory::routing::Publication;
                     let source = held.take().map(|turn| (leaf, turn));
-                    live.application.sources.get_mut().extend(source);
+                    live.notes.sources.get_mut().extend(source);
                     let effects = live.application.effects.clone();
                     let (mut live, kind, publication) =
                         live.application_event(&peer, message, &shared.policy, &effects, None)?;
@@ -5552,7 +5774,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         let leaf = space(&note)?;
         let source = shared.turn(leaf).await.unwrap();
         consumer.slot.update(|mut live| {
-            live.application.sources.get_mut().insert(leaf, source);
+            live.notes.sources.get_mut().insert(leaf, source);
             let mut live = live.refresh_home([leaf].into(), &shared.policy)?;
             shared.finish_sources(&mut live)?;
             Ok(live)
@@ -5955,18 +6177,18 @@ export const Book = pattern((s:PatternState<State>)=>({
         for source in [shelf, leaf] {
             let mut turn = shared.turn(source).await.unwrap();
             let live = turn.slot.live.as_mut().unwrap();
-            live.application.foreign.get_mut().clear();
+            live.notes.foreign.get_mut().clear();
             turns.insert(source, turn);
         }
         // Run one refresh synchronously so a deferred read fails here
         // before the directory can schedule another attempt.
         consumer.slot.update(|mut live| {
-            live.application.foreign.get_mut().clear();
-            *live.application.sources.get_mut() = turns;
+            live.notes.foreign.get_mut().clear();
+            *live.notes.sources.get_mut() = turns;
             let mut live = live.refresh_home([shelf].into(), &shared.policy)?;
-            assert!(live.application.busy_sources.get_mut().is_empty());
-            assert_eq!(live.application.observed.get_mut().len(), 2);
-            assert!(live.application.sources.get_mut().contains_key(&leaf));
+            assert!(live.notes.busy_sources.get_mut().is_empty());
+            assert_eq!(live.notes.observed.get_mut().len(), 2);
+            assert!(live.notes.sources.get_mut().contains_key(&leaf));
             shared.finish_sources(&mut live)?;
             Ok(live)
         })?;
@@ -6006,31 +6228,29 @@ export default Page;
         client.set_busy_retry(Some(BusyRetry::default()));
         let reply = client.replay([63; 32]).await?;
         assert_eq!(reply["status"], "committed", "{reply}");
-        // XSPACE-59. At the hop limit the shelf's own edge is cut, with the
+        // XSPACE-59. An edge back into a space of the path is cut, with the
         // shelf's exports prepared or not. This view stays open when it is.
         let guarded = exchange(&mut socket, subscribe("available", false, 3)).await;
         assert_eq!(titles(guarded), ["Empty", "Empty"]);
         let mut consumer = shared.turn(space(&book)?).await.unwrap();
         consumer.slot.update(|mut live| {
-            let limit = super::super::wave::MAX_DERIVATION_HOPS;
-            for (hops, warm, cut) in [
-                (limit - 2, true, vec![]),
-                (limit - 1, true, vec![leaf]),
-                (limit - 1, false, vec![leaf]),
-                (limit - 2, true, vec![]),
+            for (path, warm, cut) in [
+                (vec![[1; 32]], true, vec![]),
+                (vec![leaf], true, vec![leaf]),
+                (vec![leaf], false, vec![leaf]),
+                (vec![[1; 32]], true, vec![]),
             ] {
                 if !warm {
-                    live.application.foreign.get_mut().clear();
+                    live.notes.foreign.get_mut().clear();
                 }
-                let path = (0..hops).map(|n| [n as u8; 32]).collect();
-                live.application.held.replace(path);
+                live.notes.held.replace(path.clone());
                 live = live.refresh_home([shelf].into(), &shared.policy)?;
-                let cuts = live.application.cuts.take();
-                assert_eq!(Vec::from_iter(cuts), cut, "{hops} {warm}");
-                assert!(live.application.observed.get_mut().contains_key(&shelf));
+                let cuts = live.notes.cuts.take();
+                assert_eq!(Vec::from_iter(cuts), cut, "{path:?} {warm}");
+                assert!(live.notes.observed.get_mut().contains_key(&shelf));
                 shared.finish_sources(&mut live)?;
             }
-            live.application.held.take();
+            live.notes.held.take();
             Ok(live)
         })?;
         drop(consumer);
@@ -6056,7 +6276,7 @@ export default Page;
         let consumer = space(&book)?;
         let deadline = |turn: &super::super::create::Turn| {
             let live = turn.slot.live.as_ref().unwrap();
-            let cache = live.application.foreign.borrow();
+            let cache = live.notes.foreign.borrow();
             let provider = cache.values().next().unwrap();
             let last = provider.expiry.0.expect("configured demand deadline");
             (last + 1) as u64 * 1000
@@ -6174,7 +6394,7 @@ export default Page;
     {
         let turn = shared.turn(space(&book)?).await?;
         let live = turn.slot.live.as_ref().unwrap();
-        assert!(live.application.busy_sources.borrow().is_empty());
+        assert!(live.notes.busy_sources.borrow().is_empty());
     }
 
     // A live fallback receives a replacement as soon as the provider is free.
@@ -6213,7 +6433,7 @@ export default Page;
             for id in std::iter::once(space(&book)?).chain(sources.iter().copied()) {
                 let mut turn = shared.turn(id).await.unwrap();
                 let live = turn.slot.live.as_mut().unwrap();
-                live.application.foreign.get_mut().clear();
+                live.notes.foreign.get_mut().clear();
             }
         }
         let mut writers = Vec::new();
@@ -6246,7 +6466,7 @@ export default Page;
                 {
                     let mut turn = shared.turn(consumer).await.unwrap();
                     let live = turn.slot.live.as_mut().unwrap();
-                    let cached = live.application.foreign.get_mut();
+                    let cached = live.notes.foreign.get_mut();
                     assert_eq!(cached.len(), 2);
                     // Composition visits handles in key order. Advance the leaf
                     // after the first shelf contributes its cached position.
@@ -6336,7 +6556,7 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 for page in providers.iter().chain([&book]) {
                     let mut turn = shared.turn(space(page)?).await.unwrap();
                     let live = turn.slot.live.as_mut().unwrap();
-                    live.application.foreign.get_mut().clear();
+                    live.notes.foreign.get_mut().clear();
                     let demands = live.subscribers.values_mut().flat_map(|s| &mut s.demands);
                     for read in demands.filter_map(|(_, d)| d.application.as_mut()) {
                         read.upstream.clear();
@@ -6351,9 +6571,9 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
                 let live = turn.slot.live.as_mut().unwrap();
                 for page in shelves {
                     let shelf = space(page)?;
-                    let worker = &mut live.application;
-                    worker.remote_dependencies.get_mut().insert(shelf);
-                    worker.busy_sources.get_mut().insert(shelf);
+                    let notes = &mut live.notes;
+                    notes.remote_dependencies.get_mut().insert(shelf);
+                    notes.busy_sources.get_mut().insert(shelf);
                 }
                 shared.finish_sources(live)
             };
@@ -6386,7 +6606,7 @@ export const Label=pattern((s:PatternState<{piece:InstanceRef<{title:string}>}>)
             let shown = async || {
                 let mut turn = shared.turn(consumer).await.unwrap();
                 let live = turn.slot.live.as_mut().unwrap();
-                assert_eq!(live.application.foreign.get_mut().len(), 2);
+                assert_eq!(live.notes.foreign.get_mut().len(), 2);
             };
 
             // A request that finds the leaf in use does not refresh the page.
