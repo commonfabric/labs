@@ -495,9 +495,10 @@ anything in this section.
   it. A read there also adds the labels that the instance's plan on the main line
   declares, so a stricter label closes the rows of a branch made before the save.
   If the main line's plan does not decode, the instance is unavailable on the
-  branch. A field or a relation that the main line's plan no longer has keeps
-  the rules of the last version that had it, because its rows stay stored. The
-  same holds for a list that an instance of an earlier version was given.
+  branch. A relation that the main line's plan no longer has keeps the rules
+  of the last version that had it, because its rows stay stored. The same
+  holds for a field, because a branch can restore a value of it from the log,
+  and for a list that an instance of an earlier version was given.
   Where the server cannot read a version that may have these rules, or cannot
   resolve one of them, it withholds only that field or relation.
 - **LIFE-20.** An undo reverts no effect that left and returns no consumed

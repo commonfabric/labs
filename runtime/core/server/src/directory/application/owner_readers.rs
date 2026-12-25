@@ -69,8 +69,8 @@ impl Search {
 
     /// Adds the rules of the next version. The rows are under those of the latest
     /// version that has the relation. A field that this version no longer has is
-    /// also under those of the last version that had it, because its values stay
-    /// stored.
+    /// also under those of the last version that had it, because a branch can restore
+    /// a value of it from the log.
     fn visit(&mut self, version: Option<&ExecutablePlan>) {
         let Some(plan) = version else {
             // This version can have rules that nobody can see here.

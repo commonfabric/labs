@@ -538,40 +538,44 @@ async fn a_stricter_label_closes_the_rows_that_a_page_gave_to_an_instance() {
     shelf.server.stop().await;
 }
 
-/// The rows of a deleted field or list stay stored. On a branch from before the save
-/// they keep the rule of the last version that had the field or the list. The version
-/// that deletes them declares no rule at all.
+/// The rows of a deleted list stay stored. A deleted field loses its values, and a branch
+/// restores the value of a row that changed after the fork from the log. Both keep the
+/// rule of the last version that had the field or the list. The version that deletes them
+/// declares no rule at all.
 #[tokio::test]
 async fn a_private_field_stays_private_after_a_save_deletes_it() {
     let page = [LIST, "{s.items.map(item => <i>{`rank ${item.rank}`}</i>)}"].concat();
+    let push = r#"s.items.push({ rank: 1, text: "alpha" });"#;
+    let change = r#"
+    for (const item of s.items) item.text = "beta";
+    if (s.items.length === 0) s.items.push({ rank: 1, text: "alpha" });
+"#;
+    let source = SHELF.replace("PAGE", &page).replace(push, change);
     let field = [
         ("rank: number; text: Words<string>", "rank: number"),
-        (r#"{ rank: 1, text: "alpha" }"#, "{ rank: 1 }"),
+        (change, "s.items.push({ rank: 1 });"),
         (LIST, ""),
     ];
     let list = [
         ("items: Items<Default<Item[], []>>;", ""),
-        (r#"s.items.push({ rank: 1, text: "alpha" });"#, ""),
+        (change, ""),
         (page.as_str(), ""),
     ];
     for (deleted, edits) in [("field", field), ("list", list)] {
-        let mut shelf = Shelf::start(&page).await;
+        let mut shelf = Shelf::open(source.clone(), false).await;
         shelf.promote().await;
         let mut branches = Vec::new();
         for person in [OWNER, OTHER] {
             branches.push((person, shelf.fork(person, 20 + person).await));
         }
+        invoke_unit(&mut shelf.owner, shelf.shelf, "add", 6).await;
         let view = shelf.view("[UI]");
         shelf.restrict(&["Words"], &[]).await;
         shelf.restrict(&[], &edits).await;
         for (person, branch) in branches {
             let case = format!("{deleted} deleted, person {person}");
             let page = shelf.page(person, Some(branch), shelf.shelf, view).await;
-            // A branch can refuse everybody a page that shows a deleted field.
-            let Some(page) = page else {
-                assert_eq!(deleted, "field", "{case}");
-                continue;
-            };
+            let page = page.unwrap_or_else(|| panic!("{case}"));
             assert_eq!(holds(&page, "list alpha"), person == OWNER, "{case}");
             assert!(holds(&page, "rank 1"), "{case}");
         }
