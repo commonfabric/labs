@@ -218,6 +218,37 @@ describe("collaborative-composition", { ignore: unitOnly }, () => {
       expect(await copy.textContent()).toBe("! an");
     }));
 
+  it("keeps what the person types between two copies of the saved text", () =>
+    withEditor(async (page) => {
+      await page.keyboard.type("!");
+      await page.evaluate(async () => {
+        fixture.compose(" an");
+        fixture.refused("event1");
+        const first = fixture.snapshot(4, "Bring cups");
+        fixture.input().dispatchEvent(new CompositionEvent("compositionend"));
+        await first;
+      });
+      await page.locator('cf-code-editor[data-pending="false"]').waitFor();
+      await page.keyboard.press("End");
+      await page.keyboard.type(" and");
+      await page.evaluate(() => fixture.snapshot(4, "Bring cups"));
+      expect((await state(page)).value).toBe("Bring cups and");
+    }));
+
+  it("leaves an edit out that arrives between a refusal and the saved text", () =>
+    withEditor(async (page) => {
+      await page.keyboard.press("ControlOrMeta+A");
+      await page.keyboard.press("Delete");
+      const value = await page.evaluate(async () => {
+        fixture.refused("event1");
+        fixture.insert(5, 10, " and tea");
+        await fixture.snapshot(5, "Bring cups and tea");
+        return fixture.input().value;
+      });
+      expect(value).toBe("Bring cups and tea");
+      expect((await state(page)).taken).toEqual([" and tea"]);
+    }));
+
   it("shows the changes when too many wait for a composition", () =>
     withEditor(async (page) => {
       await page.evaluate(() => {

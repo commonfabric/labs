@@ -123,6 +123,24 @@ export function insert(
   }).then(() => taken.push(text), (error) => taken.push(String(error)));
 }
 
+/** Refuses the edit with this event, as the server does. */
+export const refused = (clientEventId: string) =>
+  editor.settle({
+    kind: "refused",
+    clientEventId,
+    reason: { class: "policy" },
+    generation: 0n,
+  });
+
+/** Hands the saved text to the editor. */
+export const snapshot = (version: number, text: string) =>
+  editor.receive({
+    kind: "snapshot",
+    ...address,
+    version: BigInt(version),
+    text,
+  });
+
 /** Sends the events of a composition that shows `texts` one after the other. */
 export function compose(...texts: string[]) {
   const node = input();
@@ -143,11 +161,6 @@ export function compose(...texts: string[]) {
 }
 
 editor.connect(address);
-await editor.receive({
-  kind: "snapshot",
-  ...address,
-  version: 4n,
-  text: "Bring cups",
-});
+await snapshot(4, "Bring cups");
 input().focus();
 input().setSelectionRange(10, 10);

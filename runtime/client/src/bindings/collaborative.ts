@@ -475,6 +475,11 @@ export class CollaborativeEditor {
   /** Applies a change to the text, or nothing of it during a composition. */
   async #change(message: TextUpdate): Promise<boolean> {
     if (message.kind === "snapshot") {
+      // The server sends the text after a refusal and again when it is asked.
+      // The person may have typed since the first one.
+      if (!this.#requested && message.version === this.#confirmed?.version) {
+        return true;
+      }
       this.#requested = false;
       this.#report();
       this.#selected = false;
@@ -487,6 +492,9 @@ export class CollaborativeEditor {
       this.#surface.input.setSelectionRange(0, 0);
       this.#label();
     } else {
+      // The text that comes contains this edit. The editor may still show a
+      // refused one, for which these offsets are wrong.
+      if (this.#requested) return true;
       const current = this.#confirmed;
       if (!current || message.version !== current.version + 1n) {
         this.#request();
