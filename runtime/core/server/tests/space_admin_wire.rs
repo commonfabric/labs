@@ -6301,11 +6301,15 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     );
 }
 
+#[path = "support/configured_references.rs"]
+mod configured_references;
 #[path = "support/cross_space_verbs.rs"]
 mod cross_space_verbs;
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/interface_changes.rs"]
+mod interface_changes;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]

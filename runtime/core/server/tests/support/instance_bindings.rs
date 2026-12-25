@@ -881,21 +881,7 @@ impl Connected {
 
     /// Saves a new version of one of the two patterns. Returns the notices.
     async fn save(&mut self, lock: &PlanLock, source: &str, n: u8) -> Vec<Diagnostic> {
-        self.save_with(lock, source, n, vec![]).await
-    }
-
-    /// Saves a new version, and confirms `edits` of its lock.
-    async fn save_with(
-        &mut self,
-        lock: &PlanLock,
-        source: &str,
-        n: u8,
-        edits: Vec<LockEdit>,
-    ) -> Vec<Diagnostic> {
-        let options = Options {
-            edits,
-            ..options(n, Condition::ExpectedRevision(1))
-        };
+        let options = options(n, Condition::ExpectedRevision(1));
         let (saved, _) = save_next(&mut self.owner, self.target, source, lock, options).await;
         let SaveResult::Accepted { diagnostics, .. } = saved else {
             panic!("{saved:?}")
@@ -945,26 +931,10 @@ async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
     let hidden = connected.press(13).await;
     assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
 
-    // The lock numbers another pattern and its verbs under a hash of what the
-    // caller expects of it. A connection has that number, so the author confirms
-    // that the new hash continues the earlier one.
+    // The caller's new contract with the board needs no decision in the lock.
     let page = connected.page.clone();
     let caller = transferring(["sender", "receiver"]);
-    let [from, to] = [&page, &initial_lock(&caller)].map(|lock| {
-        let mut names = lock.exports.active.keys();
-        names.find(|n| n.starts_with("interface:")).unwrap().clone()
-    });
-    let renamed = [
-        ("exports", "", ""),
-        ("handlers", "", ".transfer"),
-        ("handlers", "provide:", ".transfer"),
-    ]
-    .map(|(section, before, after)| LockEdit {
-        section: section.into(),
-        name: format!("{before}{from}{after}"),
-        rename_to: Some(format!("{before}{to}{after}")),
-    });
-    let notices = connected.save_with(&page, &caller, 9, renamed.into()).await;
+    let notices = connected.save(&page, &caller, 9).await;
     let mut rules = notices.iter().map(|notice| notice.rule.as_str());
     assert!(rules.all(|rule| rule != "XSPACE-38"), "{notices:?}");
     assert_eq!(refused(&connected.send(10).await), None);
@@ -6207,8 +6177,9 @@ async fn verb_reply(
 }
 
 // VIEW-80, VIEW-84. A provider that no longer has what a reader declares is
-// unavailable to it, in the same space and in another one. The rest of the
-// page stays, no handler that uses the provider runs, and the page recovers.
+// not available there, in the same space and in another one. The rest of the page
+// stays, with what the provider still gives. No handler that uses the missing value
+// runs, and the page recovers.
 #[tokio::test]
 async fn a_page_stays_when_its_provider_drops_an_export() {
     drops_an_export(Provider::Direct).await;
@@ -6249,10 +6220,10 @@ async fn follows(server: &Server, live: &mut Socket, app: Space, page: &PlanLock
 }
 
 // VIEW-84. A rule and a handler do not take a missing value for one that is
-// there. Both ask whether an optional value is present, and the provider lacks
-// another one that the reader requires.
+// there. Both ask whether an optional value is present, and the provider has it
+// with another type.
 #[tokio::test]
-async fn nothing_runs_on_the_value_of_a_provider_that_drops_an_export() {
+async fn nothing_runs_on_a_value_that_its_provider_gives_another_type() {
     let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
     let task = r#"
 import {handler,pattern,type PatternState} from "@commonfabric/pattern-language";
@@ -6286,8 +6257,8 @@ export const Page = pattern((s:PatternState<State>)=>{
         call_connect(&server, dir.path(), space, reader, app).await;
         lists.push(((space, reader.1), reader, lock));
     }
-    let without = task.replace("name:s.title, ", "");
-    let updated = upgrade(&mut owner, near, &without, &tasks, 7, 1).await;
+    let other = task.replace("ended:s.ended,", "ended:7,");
+    let updated = upgrade(&mut owner, near, &other, &tasks, 7, 1).await;
     let SaveResult::Accepted { lock, .. } = updated else {
         panic!("{updated:?}")
     };
@@ -6445,7 +6416,7 @@ export const Page = pattern((s:PatternState<State>)=>{
         let live = watch(&server, 1, page, &lock, "Tea").await;
         pages.push((live, page, lock));
     }
-    let without = topic.replace(", name:s.title", "");
+    let without = topic.replace("heading:s.title, ", "");
     let updated = upgrade(&mut owner, near, &without, &topics, 20, 1).await;
     assert!(
         matches!(updated, SaveResult::Accepted { .. }),
@@ -6570,20 +6541,20 @@ type Seen = {seen:string};
 type State = {title:string;page?:InstanceRef<Seen>};
 const connect = handler<{card:InstanceRef<Seen>},Pick<State,"page">>(({card},s)=>{s.page=card;});
 export const Page = pattern((s:PatternState<State>)=>({
-    connect:connect(s), heading:s.title, name:s.title, detail:(q:{prefix:string})=>q.prefix+s.title,
+    connect:connect(s), heading:s.title, name:"kept "+s.title, detail:(q:{prefix:string})=>q.prefix+s.title,
     [UI]: <p>{s.page===undefined || isUnavailable(s.page.seen) ? s.title : s.page.seen}</p>
 }));
 "#;
     let named = ("{heading:string;name:string}", "s.card.heading");
     let queried = (
-        "{heading:string;detail:(q:{prefix:string})=>string}",
+        "{name:string;detail:(q:{prefix:string})=>string}",
         r#"s.card.detail({prefix:""})"#,
     );
     let query = "detail:(q:{prefix:string})=>q.prefix+s.title,";
     let mut wrong = vec![];
     for ((contract, value), old, new) in [
-        (named, "name:s.title,", ""),
-        (named, "name:s.title,", "name:7,"),
+        (named, "heading:s.title,", ""),
+        (named, "heading:s.title,", "heading:7,"),
         (queried, query, ""),
         (queried, query, "detail:(q:{prefix:string})=>7,"),
     ] {
@@ -6592,15 +6563,17 @@ import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,UI} fro
 type Card = CONTRACT;
 type State = {card?:InstanceRef<Card>;note:string};
 const connect = handler<{card:InstanceRef<Card>},Pick<State,"card">>(({card},s)=>{s.card=card;});
-const take = handler<void,State>((_,s)=>{s.note=s.card===undefined ? "none" : s.card.heading;});
+const take = handler<void,State>((_,s)=>{s.note=s.card===undefined ? "none" : s.card.TAKEN;});
 export const Page = pattern((s:PatternState<State>)=>({
     connect:connect(s), take:take(s), seen:s.note, [UI]: <div>
         <p>{s.card===undefined ? "none" : isUnavailable(VALUE) ? "gone" : VALUE}</p><i>{s.note}</i>
-        <b>{s.card===undefined ? "none" : VALUE}</b>
+        <b>{s.card===undefined ? "none" : VALUE}</b><em>{s.card===undefined ? "" : s.card.name}</em>
     </div>
 }));
 "#
         .replace("CONTRACT", contract)
+        // A handler cannot ask a query.
+        .replace("TAKEN", if value == named.1 { "heading" } else { "name" })
         .replace("VALUE", value);
         let mut cards = pattern(&mut owner, near, provider, next()).await;
         let card = instance(&mut owner, near, &cards, next(), &[("title", text("Tea"))]).await;
@@ -6608,7 +6581,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         let shown = if kind == Provider::PassedOn {
             let wrapper = r#"
 import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern(({page}:PatternState<{page:InstanceRef<{heading:string}>}>)=>({...page}));
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{name:string}>}>)=>({...page}));
 "#;
             let wrapper = pattern(&mut owner, near, wrapper, next()).await;
             let inputs = [("page", Value::Ref(card.1))];
@@ -6653,12 +6626,14 @@ export const Page = pattern(({page}:PatternState<{page:InstanceRef<{heading:stri
                     continue;
                 };
                 let table = [first.rows, first.dictionaries.identifiers].concat();
-                for (part, shown) in [("here", true), (present, true), (absent, false)] {
+                // What the provider still gives stays too.
+                let kept = [("here", true), ("kept Tea", true)];
+                for (part, shown) in kept.into_iter().chain([(present, true), (absent, false)]) {
                     if contains_value(&table, text(part)) != shown {
                         wrong.push((place, part.into()));
                     }
                 }
-                if present == "gone" {
+                if present == "gone" && value == named.1 {
                     let event = [100 + next(); 32];
                     let space = if app.0 == near.0 { near } else { far };
                     let argument = serde_json::json!({});
@@ -7007,26 +6982,14 @@ export const Page = pattern((s:PatternState<State>,{viewer})=>({
 }));
 "#;
 
-/// Returns the lock that the first compile of a source makes.
-fn initial_lock(source: &str) -> PlanLock {
-    compile(source, None).updated_lock
-}
-
 /// Compiles the saved source again to read the numbers of its types.
 fn compiled(source: &str, lock: &PlanLock) -> commonfabric_core_ir::plan::ExecutablePlan {
-    let plan = compile(source, Some(lock)).plan_bytes;
-    commonfabric_core_ir::plan::decode_executable(&plan).unwrap()
-}
-
-fn compile(source: &str, lock: Option<&PlanLock>) -> commonfabric_core_compiler::CompiledPlan {
-    use commonfabric_core_compiler::{
-        CompileRequest, CompileResponse, LockMode, compile_in_process,
-    };
+    use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
     let request = CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
-        lock: lock.cloned(),
-        lock_mode: lock.map_or(LockMode::Init, |_| LockMode::Update),
+        lock: Some(lock.clone()),
+        lock_mode: commonfabric_core_compiler::LockMode::Update,
         limits: Default::default(),
         edits: Default::default(),
     };
@@ -7038,7 +7001,7 @@ fn compile(source: &str, lock: Option<&PlanLock>) -> commonfabric_core_compiler:
     else {
         panic!("{result:?}")
     };
-    *compiled
+    commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap()
 }
 
 /// Builds a value that a type accepts.

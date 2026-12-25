@@ -500,7 +500,7 @@ impl Windows {
             let slots = sites(&definition.root);
             let site = slots.get(m.slot as usize).ok_or(Refusal::Missing)?;
             // Check the declared site even when its owner or an ancestor is hidden.
-            let (interface, reference) = match site {
+            let (contract, reference) = match site {
                 TemplateNode::Application { sub_plan, .. } => match host.sub_plans[sub_plan].target
                 {
                     SubPlanTarget::Reference { interface } => {
@@ -514,17 +514,12 @@ impl Windows {
                     SubPlanTarget::Plan { hash } if hash == m.plan => (None, None),
                     _ => return Err(Refusal::Refused),
                 },
-                TemplateNode::MemberView { interface, .. } => (Some(*interface), None),
+                // The view of an instance reads nothing through the host's contract.
+                TemplateNode::MemberView { .. } => (None, None),
                 _ => return Err(Refusal::InvalidInput),
             };
             let child = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
-            if interface.is_some_and(|id| {
-                if matches!(site, TemplateNode::MemberView { .. }) {
-                    !host.accepts_mount(id, &child)
-                } else {
-                    !host.accepts_slot(id, &child)
-                }
-            }) {
+            if contract.is_some_and(|id| !host.accepts_slot(id, &child)) {
                 return Err(Refusal::Refused);
             }
             let scalar = if let TemplateNode::Application { sub_plan, .. } = site

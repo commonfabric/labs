@@ -869,13 +869,10 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             // The provider sends another image when this one ends.
             let current = super::application::ProviderExpiry(None);
             let edge = (handle, interface, audience);
-            return Ok(
-                match image.project(&peer, reader, world, session, edge, labels) {
-                    Some(Ok(())) => Ok((target, current)),
-                    Some(Err(error)) => Err(failure(&*error)),
-                    None => Err(UnavailableReason::Refused),
-                },
-            );
+            return Ok(image
+                .project(&peer, reader, world, session, edge, labels)
+                .map(|()| (target, current))
+                .ok_or(UnavailableReason::Refused));
         }
         let held = reads.reserved.contains_key(&target.space);
         let Some(turn) = reads.target(&directory, target.space) else {
@@ -961,10 +958,6 @@ impl crate::exec_core::DirectoryLinks for Destinations {
 /// Reports a provider that failed, and says what its reader learns.
 fn failure(error: &(dyn std::error::Error + Send + Sync + 'static)) -> UnavailableReason {
     if error.is::<super::application::Ended>() {
-        return UnavailableReason::Error;
-    }
-    if let Some(unfit) = error.downcast_ref() {
-        crate::exec_core::diagnostics::unfit(unfit);
         return UnavailableReason::Error;
     }
     crate::exec_core::diagnostics::provider(error);

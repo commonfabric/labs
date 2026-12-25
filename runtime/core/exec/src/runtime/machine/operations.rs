@@ -677,6 +677,7 @@ impl Machine<'_, '_, '_> {
                                     .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
                                 let Some(array) = array else {
                                     // An instance without values has no queries either.
+                                    // Another one names each query that it lacks.
                                     let window = kind == LibraryOpId::MEMBER_WINDOW;
                                     let slot = (handle, interface, window.then_some(field));
                                     let name = if window {
@@ -686,7 +687,7 @@ impl Machine<'_, '_, '_> {
                                         query.map(|q| &q.name)
                                     };
                                     let status = match source {
-                                        Some(Err(status)) => Some(status),
+                                        Some(Err(reason)) => Some(reason),
                                         _ => world.member_unavailable.get(&slot),
                                     };
                                     return self
