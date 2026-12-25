@@ -166,24 +166,6 @@ pub(super) struct Snapshot {
     partition: u32,
     pub(super) browser: client::BrowserSession,
     pub(super) policy: client::BrowserPolicy,
-    /// The readable members of the instances that the state fields name. A
-    /// handler has a state input for each member that it reads.
-    members: Map<InputId, Datum>,
-}
-
-impl Snapshot {
-    /// Returns the value of a handler's state input.
-    pub(super) fn state_input(
-        &self,
-        eval: &Evaluator<'_>,
-        id: InputId,
-        labels: &mut LabelDictionary,
-    ) -> std::result::Result<Datum, Refusal> {
-        match self.members.get(&id) {
-            Some(member) => Ok(member.clone()),
-            None => eval.input(id, labels),
-        }
-    }
 }
 
 /// Each hop uses the clearances of the actor reading the export.
@@ -486,6 +468,13 @@ fn restore_text(
                             FieldId(field.field),
                         ))
                     },
+                    |(row, field)| {
+                        let column = FieldUse {
+                            relation: row.relation,
+                            field: *field,
+                        };
+                        !plan.interface.field_scopes.contains_key(&column)
+                    },
                     |_, class, dictionary| {
                         let invalid = || binding::Error::Format("Unresolved text label");
                         let label = classes.label(class).ok_or_else(invalid)?;
@@ -527,7 +516,7 @@ impl Runner<'_> {
         self.project_presence(actor, index, &mut snap)?;
         if self.role(actor).is_some_and(space::Role::can_read) {
             let plan = self.instances[index].plan.verified();
-            let mut edges = std::collections::BTreeMap::new();
+            let mut edges = std::collections::BTreeSet::new();
             for (key, row) in &snap.world.rows {
                 for (&field, v) in &row.fields {
                     let ty = plan.relations[&key.relation].fields[&field].ty.ty;
@@ -535,21 +524,19 @@ impl Runner<'_> {
                         &plan,
                         ty,
                         v,
-                        &row.existence,
-                        &mut self.labels,
-                        &mut |id, interface, label| {
+                        &mut |id, interface| {
                             if let Some(provider) =
                                 self.instances.iter().position(|i| i.id == *id.as_bytes())
                             {
-                                edges.insert((provider, interface), label);
+                                edges.insert((provider, interface));
                             }
                         },
                     )
                     .map_err(debug)?;
                 }
             }
-            for ((provider, interface), label) in edges {
-                self.project_instance(actor, index, &mut snap, provider, interface, label)?;
+            for (provider, interface) in edges {
+                self.project_instance(actor, index, &mut snap, provider, interface)?;
             }
             let instance = &self.instances[index];
             let reader = instance.declaration(instance.source.plans.len() - 1)?;
@@ -573,18 +560,26 @@ impl Runner<'_> {
                 let Some((key, field)) = snap.world.inputs.get(&input) else {
                     continue;
                 };
-                if let Some(value) = snap
-                    .world
-                    .rows
-                    .get(key)
-                    .and_then(|row| row.fields.get(field))
+                if let Some(row) = snap.world.rows.get(key)
+                    && let Some(value) = row.fields.get(field)
                     && let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) =
                         *value.value
                 {
-                    let members = reader
-                        .input_arguments(name, id, interface, &mut snap.world)
+                    let mark = snap
+                        .world
+                        .stored_label(key, *field, &mut self.labels)
+                        .map_err(debug)?
+                        .ok_or("unlabeled input")?;
+                    reader
+                        .input_arguments(
+                            name,
+                            id,
+                            interface,
+                            &mark,
+                            &mut self.labels,
+                            &mut snap.world,
+                        )
                         .map_err(debug)?;
-                    snap.members.extend(members);
                 }
             }
         }
@@ -598,7 +593,6 @@ impl Runner<'_> {
         host: &mut Snapshot,
         provider: usize,
         interface: InterfaceId,
-        label: commonfabric_core_kernel::TimedLabel,
     ) -> Result<()> {
         let mut snap = self.local_snapshot(actor, provider)?;
         self.project_presence(actor, provider, &mut snap)?;
@@ -620,7 +614,6 @@ impl Runner<'_> {
             interface,
             role,
             audience: self.labels.public(),
-            label,
         };
         frame
             .project_reference(
@@ -828,7 +821,6 @@ impl Runner<'_> {
             partition: partition_id,
             browser,
             policy,
-            members: Default::default(),
         };
         if snapshot
             .policy
@@ -1455,8 +1447,7 @@ impl Runner<'_> {
             .clone())
     }
 
-    /// Runs a session's event, then the rules that its commit sets off. The act
-    /// of somebody who may not write sets none off. A later one finds what is due.
+    /// Runs a session's event, then the rules that its commit sets off.
     pub(super) fn send(
         &mut self,
         actor: usize,
@@ -1469,8 +1460,7 @@ impl Runner<'_> {
         if !matches!(
             disposition,
             Disposition::Refused { .. } | Disposition::Fault
-        ) && self.role(actor).is_some_and(space::Role::can_write)
-        {
+        ) {
             self.fire(actor, index, None)?;
         }
         Ok(disposition)
@@ -1520,15 +1510,13 @@ impl Runner<'_> {
             &plan,
             plan.handlers[&handler].argument_row_type,
             &arg,
-            &self.labels.public(),
-            &mut self.labels,
-            &mut |id, interface, label| edges.push((id, interface, label)),
+            &mut |id, interface| edges.push((id, interface)),
         )
         .is_err()
         {
             return Ok(refused(ReasonClass::Invalid));
         }
-        for (id, interface, label) in edges {
+        for (id, interface) in edges {
             let Some(provider) = self.instances.iter().position(|i| i.id == *id.as_bytes()) else {
                 return Ok(refused(ReasonClass::NotFound));
             };
@@ -1541,7 +1529,7 @@ impl Runner<'_> {
                 return Ok(refused(ReasonClass::NotFound));
             }
             if self
-                .project_instance(actor, index, &mut snap, provider, interface, label)
+                .project_instance(actor, index, &mut snap, provider, interface)
                 .is_err()
             {
                 return Ok(refused(ReasonClass::NotFound));
@@ -1741,14 +1729,7 @@ impl Runner<'_> {
         };
         let mut args = vec![arg];
         for &input in definition.state.values() {
-            match snap.state_input(&eval, input, &mut self.labels) {
-                Ok(value) => args.push(value),
-                // VIEW-84: a handler does not run without one of its inputs.
-                Err(refusal) => {
-                    self.store.0.admission_mut().release(&admission);
-                    return Ok(refused(refusal.into()));
-                }
-            }
+            args.push(eval.input(input, &mut self.labels).map_err(debug)?);
         }
         let mut cause = None;
         let mut returned = None;
@@ -1838,8 +1819,17 @@ impl Runner<'_> {
                 && let Ok((pending, state)) =
                     instance.stage_child(staged, &snap.world, &self.labels, &self.store)
             {
-                first = pending.prepare(&mut self.store, principal).map_err(debug)?;
-                Some((pending, state))
+                match pending.prepare(&mut self.store, principal).map_err(debug)? {
+                    Ok(rows) => {
+                        first = rows;
+                        Some((pending, state))
+                    }
+                    Err(class) => {
+                        changes.clear();
+                        disposition = refused(class);
+                        None
+                    }
+                }
             } else {
                 changes.clear();
                 disposition = refused(ReasonClass::Policy);

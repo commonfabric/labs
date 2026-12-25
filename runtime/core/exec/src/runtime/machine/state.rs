@@ -10,6 +10,7 @@ use commonfabric_core_kernel::{
     FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
     decisions::authorize_write, integrity_satisfies_floor, ref_writes::Writer,
 };
+use commonfabric_core_store::schema::projection::{Creation, Place};
 
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::{
@@ -492,28 +493,31 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    /// Checks what each state input requires before any user code runs. An
-    /// absent value meets every requirement here, while a view refuses one whose
-    /// label lacks the integrity. A wish with no binding was checked when it
-    /// resolved.
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub(super) fn check_state(&mut self, id: HandlerId, values: &[Datum]) -> Step<()> {
+    /// Marks the state inputs that require integrity. The instruction that uses
+    /// one tests it, however the value got there (LABEL-93). A wish with no
+    /// binding was checked when it resolved.
+    pub(super) fn mark_state(&self, id: HandlerId, slots: &mut [Slot]) -> Step<()> {
         let (plan, world) = (self.plan, self.environment.world);
-        for (input, value) in plan.handlers[&id].state.values().zip(values) {
+        for (input, slot) in plan.handlers[&id].state.values().zip(slots) {
             let def = plan.inputs.get(input).ok_or_else(Failure::invalid_plan)?;
-            if def.requires_integrity.is_none()
-                || def.wish.is_some() && !world.inputs.contains_key(input)
-            {
-                continue;
-            }
-            // RULING-PENDING(LABEL-93) Absence is an observation too.
-            self.operand(&value.label)?;
-            self.branch_on()?;
-            if !matches!(*value.value, Value::Undefined) {
-                self.check_integrity(def.requires_integrity, &value.label)?;
+            if def.wish.is_none() || world.inputs.contains_key(input) {
+                slot.requires = def.requires_integrity;
             }
         }
         Ok(())
+    }
+
+    /// Tests a state input before an instruction uses it. An absent value meets
+    /// every requirement here, while a view refuses one whose label lacks the
+    /// integrity.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn check_use(&mut self, requirement: Option<PolicyId>, value: &Datum) -> Step<()> {
+        // RULING-PENDING(LABEL-93) Absence is an observation too.
+        self.branch_on()?;
+        if matches!(*value.value, Value::Undefined) {
+            return Ok(());
+        }
+        self.check_integrity(requirement, &value.label)
     }
 
     fn check_event_field(&mut self, field: &FieldType, value: Option<&Datum>) -> Step<()> {
@@ -1691,7 +1695,12 @@ impl Machine<'_, '_, '_> {
             return Err(Failure::invalid_plan());
         }
         let (id, ordinal) = self.next_id(site)?;
-        self.overlay.reads.allocations.insert(id, (site, ordinal));
+        let created = Creation {
+            site,
+            ordinal,
+            place: self.place.take().map(Place::new),
+        };
+        self.overlay.reads.allocations.insert(id, created);
         Ok(id)
     }
 

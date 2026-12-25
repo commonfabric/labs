@@ -1093,7 +1093,7 @@ impl Runner<'_> {
                         }
                         let mut args = vec![arg];
                         for &input in plan.handlers[&id].state.values() {
-                            let Ok(arg) = snap.state_input(&eval, input, &mut self.labels) else {
+                            let Ok(arg) = eval.input(input, &mut self.labels) else {
                                 return Ok(None);
                             };
                             args.push(arg);
@@ -1137,7 +1137,8 @@ impl Runner<'_> {
                             integrity: shape.integrity().to_vec(),
                             confidentiality: vec![],
                         };
-                        let text = if result == "unit" {
+                        let missing = matches!(*returned.value, Value::Undefined);
+                        let text = if missing || result == "unit" {
                             "Committed".into()
                         } else {
                             let Some(data) = native::encode_data(result, returned) else {

@@ -59,9 +59,17 @@ across viewers is in
   their existence (LABEL-36). Nothing gains integrity by being read. This
   requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
-- **LABEL-93.** A handler that requires integrity of an input is not run
-  when the input does not carry it, and its event is refused as an event
-  of the wrong type is (VIEW-84). A derived computation that requires it
+- **LABEL-93.** An input of a handler that requires integrity is tested by
+  the instruction that uses its value, and a member of an instance by the
+  instruction that reads it. If the value does not carry the integrity, the
+  run stops there without effects, and its event is refused as an event of
+  the wrong type is (VIEW-84). An instruction that only hands the value on,
+  to a nested block, to the next turn of a loop, to a local variable or to a
+  function, does not use it. What a function returns is used. A requirement
+  on an input that no instruction of the run uses decides nothing, as CFC
+  §8.10.3 says for inputs that are not consumed. This includes an input that
+  only an arm uses that the run does not take. A derived computation that
+  requires integrity
   is not run either, and its result is unavailable and refused, which its
   consumers propagate (VIEW-80). Where declared labels already show that
   the requirement holds, the static check accepts the site and nothing is
@@ -410,21 +418,24 @@ the meaning. In summary:
   assigned it. A value that an untaken arm would have assigned, an early
   return, and a failed assertion are therefore all covered.
 - **LABEL-116.** A value that a function passes on unchanged keeps its
-  integrity, however it was chosen (§8.4.3). This holds for an element read
-  by its position, a value of a `Map`, the result of an arm or of a loop,
-  an argument and a result of a call, and a value held in a local. What led
-  to the choice adds its confidentiality and takes no integrity away
-  (§8.9.2): the condition, the position, and the branch label. A text that
-  Ada wrote is therefore Ada's wherever a pattern shows it, stores it from
-  a firing (LABEL-108), or sends it. The value's integrity does not state
-  who made the choice. Evidence that an endorsed operation produced the
-  value (§8.7.2) covers what the operation read, so the value loses it
-  where a module policy governs what led to the choice (§3.8.4). A value
-  that an operation computes, from one operand or from several, is a new
-  value. It has only the integrity that all operands and the branch label
-  share and that LABEL-15 lets survive a computation. A constant chosen by
-  a condition has no author either, also where a person wrote what the
-  condition reads.
+  integrity, however it was chosen (§8.4.3). This holds for an element read by
+  its position, an element of a list made with `concat`, `with`, `toSpliced`,
+  or `toSorted`, a value of a `Map`, the result of an arm or of a loop, an
+  argument and a result of a call, a value held in a local, and a value that
+  an instance reads from the output of another one. What led to the choice
+  adds its confidentiality and takes no integrity away (§8.9.2): the
+  condition, the position, and the branch label. A text that Ada wrote is
+  therefore Ada's wherever a pattern shows it, stores it from a firing
+  (LABEL-108), or sends it. The value's integrity does not state who made the
+  choice. Evidence that an endorsed operation produced the value (§8.7.2)
+  covers what the operation read, so the value loses it where a module policy
+  governs what led to the choice (§3.8.4). A value that an operation computes,
+  from one operand or from several, is a new value. It has only the integrity
+  that all operands and the branch label share and that LABEL-15 lets survive
+  a computation. A record of which an instance reads only some fields from
+  another one is a new value too, and each field keeps what it had. A constant
+  chosen by a condition has no author either, also where a person wrote what
+  the condition reads.
 - **LABEL-31.** Ending a branch's contribution where the branch ends is a
   narrowing, and this design has none (PLAN-40). A list of the values the
   arms assign is not enough to make one sound: an arm that returns, faults,
@@ -989,11 +1000,13 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   of that class on an input is present or absent on a derived output as the
   registry says.
   A text that a person wrote is passed on by position, through `map`,
-  `filter`, `find`, and `reduce`, through `?:`, `&&`, `??`, and `switch`,
+  `filter`, `find`, and `reduce`, through `concat`, `with`, `toSpliced`, and
+  `toSorted`, through `?:`, `&&`, `??`, and `switch`,
   through a loop, and through a helper. It keeps its author each time, and
   so does a text that a condition on another person's row selects
-  (LABEL-116). The same text with a character added has no author, and
-  neither has a constant that a condition selects.
+  (LABEL-116). A text that an instance reads from another one keeps it too.
+  The same text with a character added has no author, and neither has a
+  constant that a condition selects.
 - **T-LABEL-8. Lattice.** A plan that relies on a pair the kernel cannot
   derive is refused at installation. Renumbering identifiers changes no
   decision.
@@ -1290,10 +1303,12 @@ identifier that no parked or open row cites, or when a parked or open
 row's requirement that has been built has no marker. It runs at every
 milestone's gate, and its list is what the owner reads at the revisit.
 
-A marked site refuses where the proposal is in doubt: it never admits a flow or
-a write that the proposed requirement would refuse, and where the proposal is
-itself a relaxation, the site is behind a setting that is off unless a
-deployment turns it on. [Settings for proposed
+Where the proposal is in doubt, a marked site does what the ruled requirements
+already decide. It refuses nothing that they admit, and admits nothing that they
+refuse. Refusing more is not the safe choice
+([Runtime layers](../../development/runtime-layers.md#reasons-for-a-restriction-that-do-not-hold)).
+Where the proposal is itself a relaxation, the site is behind a setting that is
+off unless a deployment turns it on. [Settings for proposed
 relaxations](#settings-for-proposed-relaxations) lists them. After the build
 the owner goes through every parked and open row with what was learned, rules
 on it, and the ruling is filed with the CFC specification under the
@@ -1319,13 +1334,12 @@ a setting this table does not list.
 | `sender_role` | [SPACE-10](21-spaces-and-membership.md#members-and-roles), [SHARE-14](23-sharing-and-invitations.md#sending-without-reading) | No subject is given the `sender` role, and a principal sends an event to a space only with the `writer` role or higher. |
 | `invitation_by_secret` | [SHARE-4](23-sharing-and-invitations.md#an-invitation) | Every invitation names its addressee, and an `invite` with none is refused. |
 
-Neither of the first two settings changes a handler that requires an
-integrity (LABEL-93), which is not run in either case, and none of the
-first three changes a rule on confidentiality. The last two admit a
-principal to a space, or admit its events, where the member relation
-without them would not. A test
-that depends on a setting runs with it off and with it on, and states
-what holds in each case.
+Neither of the first two settings changes a handler that uses an input
+without the integrity that it requires (LABEL-93): its event is refused in
+either case. None of the first three changes a rule on confidentiality. The
+last two admit a principal to a space, or admit its events, where the member
+relation without them would not. A test that depends on a setting runs with
+it off and with it on, and states what holds in each case.
 
 ### Ruled by the owner
 

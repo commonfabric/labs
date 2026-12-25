@@ -16,7 +16,7 @@ use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_verify::VerifiedPlan;
 use std::{rc::Rc, sync::Arc};
 
-use super::{Execution, InstancePlan, Peer, compose::Program, cursor};
+use super::{Execution, InstancePlan, Offer, Peer, compose::Program, cursor};
 use crate::{exec_core::demand, protocol::ReasonClass};
 
 /// The rows of a root, with labels of the dictionary of the event that reads
@@ -89,6 +89,10 @@ impl Execution<'_> {
             .instance_plan(peer, *root.id.as_bytes(), None)
             .filter(|provider| provider.existence == Default::default())
         else {
+            let mut reader = live.reader.borrow_mut();
+            if let Some(Offer::NoRoot) = Offer::read(&mut reader, live, None, names[0]) {
+                world.wishes.no_root(live.core.space_id());
+            }
             return Ok(());
         };
         // No two exports of a plan share a name, so this loads one view for
@@ -111,7 +115,7 @@ impl Execution<'_> {
         let Some(source) = Program::load(live, &provider) else {
             return Ok(());
         };
-        let read = |views: &[ViewId], labels| {
+        let read = |views: &[ViewId], labels: &mut LabelDictionary| {
             live.execution().project_with(
                 peer.session.principal,
                 Some(peer),
@@ -122,10 +126,10 @@ impl Execution<'_> {
                 cursor::exports(&provider.plan, views),
             )
         };
-        // A refused read does not give the labels of the event back. So a read
-        // without rows tells first whether the peer may read the root's inputs.
+        // A read without rows tells first whether the peer may read the root's
+        // inputs.
         let earlier = live.application.busy_sources.take();
-        let readable = read(&[], LabelDictionary::new()).is_some();
+        let readable = read(&[], &mut LabelDictionary::new()).is_some();
         let busy = live.application.busy_sources.replace(earlier);
         if !busy.is_empty() {
             // The event runs again when the spaces that the root reads are free.
@@ -136,7 +140,7 @@ impl Execution<'_> {
             world.wishes.no_root(live.core.space_id());
             return Ok(());
         }
-        let current = read(&views, std::mem::take(labels)).ok_or(ReasonClass::Policy)?;
+        let current = read(&views, labels).ok_or(ReasonClass::Policy)?;
         *labels = current.labels;
         let identity = live.application.identity.clone();
         // The evaluator of this event is the only user of the root.

@@ -8,7 +8,6 @@ pub(super) struct Demand {
     pub join_responses: bool,
     pub missing_requests: Vec<crate::directory::application::Missing>,
     pub parameters: Vec<u8>,
-    pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
     pub targets: BTreeSet<RelationId>,
     pub mounted: BTreeSet<ViewId>,
@@ -101,6 +100,32 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
                     | SinkClass::BlobSource
             )
         })
+}
+
+/// Returns whether `plan` shows an instance that a row of its own names. Such an
+/// instance can have any plan, and the browser does not get it. The plans of the
+/// items of a `Members` input are installed with the page, so the browser draws
+/// those items itself.
+///
+/// `window::mounts_instances` asks a wider question: whether the page can mount
+/// any instance. It also counts these items and a pattern that a value chooses,
+/// whose plans the browser does get.
+fn shows_members(plan: &ExecutablePlan) -> bool {
+    let installed = |view| {
+        let inputs = dependencies(plan, [ViewInput::View { view }]);
+        inputs.iter().any(|input| {
+            let ViewInput::Members { collection, .. } = input else {
+                return false;
+            };
+            matches!(collection, CollectionSource::Binding { .. })
+        })
+    };
+    plan.templates.values().any(|template| {
+        client::projected::sites(&template.root)
+            .into_iter()
+            .any(|site| matches!(site, TemplateNode::MemberView { .. }))
+            && !installed(template.view)
+    })
 }
 
 /// Returns whether a page that mounts `plans` needs the server to compose its
@@ -541,8 +566,9 @@ impl Demand {
                     .then_some(hash)
             }))?
         };
-        // Only the server can resolve a wish that the page leaves to a part,
-        // and only the browser has the fields that a part keeps.
+        // Only the server can resolve a wish that the page leaves to a part, or
+        // has the plan of an instance that a reference names. Only the browser
+        // has the fields that a part keeps.
         let parts = || children_plans.iter().chain(&providers);
         let keeps_field = |hash: &PlanHash| {
             let asset = &assets.entries[hash];
@@ -562,8 +588,10 @@ impl Demand {
         let looks_up_in_parts =
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
+        let shows_members = shows_members(plan)
+            || parts().any(|hash| shows_members(&assets.entries[hash].installed.verified()));
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
-            || looks_up_in_parts && !keeps_field
+            || (looks_up_in_parts || shows_members) && !keeps_field
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
                 needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
@@ -670,7 +698,6 @@ impl Demand {
             expiry: Default::default(),
             leaves: Default::default(),
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
-            caller_digest: None,
             subscription,
             request_id: 0,
             parameters: Vec::new(),

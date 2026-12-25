@@ -17,6 +17,7 @@ use std::{
     rc::Rc,
 };
 
+mod arrays;
 mod bytes;
 mod composition;
 mod data;
@@ -31,6 +32,7 @@ mod json;
 mod null;
 mod period;
 mod query;
+mod records;
 mod removal;
 mod schema;
 mod sites;
@@ -81,9 +83,6 @@ struct Lower<'a, 'b> {
     pending: Map<SubPlanUseId, PendingUse>,
     instances: Map<(String, u32), Value>,
     projections: Map<(String, String), InputId>,
-    /// The input of the state field and the member of each `isUnavailable` or
-    /// `isSyncing` question in the current handler.
-    asked: Set<(InputId, String)>,
     arguments: Map<InputId, Trace>,
     providers: schema::Providers,
     plan: ExecutablePlan,
@@ -117,6 +116,9 @@ struct Lower<'a, 'b> {
     item: Option<ListItem>,
     private_texts: Vec<(TemplateId, HoleId, PrivateText)>,
     notices: Vec<Error>,
+    /// Queries that only the rules of these requests run, although each can
+    /// also hold other requests that these depend on.
+    own_queries: Map<QueryId, Set<RuleId>>,
     active: Set<Key>,
     /// The call whose sign orders the elements of a sort.
     ordering: Option<(String, Span)>,
@@ -138,6 +140,9 @@ struct Lower<'a, 'b> {
     extra_arms: Option<view::ExtraArms>,
     style_work: usize,
     share_work: usize,
+
+    /// Whether the elements in progress are inside an `svg`.
+    drawing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -470,7 +475,6 @@ pub(crate) fn build(
             pending: Map::new(),
             instances: Map::new(),
             projections: Map::new(),
-            asked: Set::new(),
             arguments: Map::new(),
             providers,
             plan: emit::new_plan(LineageId(bytes)),
@@ -498,6 +502,7 @@ pub(crate) fn build(
             item: None,
             private_texts: vec![],
             notices: vec![],
+            own_queries: Map::new(),
             active: Set::new(),
             ordering: None,
             loop_assignments: None,
@@ -515,6 +520,7 @@ pub(crate) fn build(
             tool_views: Map::new(),
             style_work,
             share_work,
+            drawing: false,
         };
         for (key, name, _, _) in &handlers {
             l.handlers

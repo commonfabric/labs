@@ -121,7 +121,8 @@ cross-space queries (D51).
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
   dependency edge that creates a cycle or exceeds `16` hops marks that
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
-  once, without recursion or waiting.
+  once, without recursion or waiting. A reference or a wish that closes a
+  cycle inside one space is unavailable to its reader in the same way.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,
@@ -360,6 +361,11 @@ over authenticated peer connections as follows:
      call whose verb reads a third space waits while that space is in use.
   3. The calling space records the outcome in the batch that removes the
      call, and answers the sessions that wait for it.
+  4. The evidence of a reviewed press covers the calling verb and does not go
+     with the call. While the call waits, no other event can use that evidence.
+     The batch of step 3 consumes it if the call committed, as LABEL-77 says.
+     After a refusal or a fault the person can use it again, and after an
+     outcome that does not say whether the verb ran, nobody can.
 
   One person's calls from one space to another run in the order they were
   made. They do not wait for the calls of another person or to another space,
@@ -442,7 +448,8 @@ over authenticated peer connections as follows:
   vector, or reviewed text; a verb that needs a reviewed gesture, or that
   calls another instance or reads its exports; and a space that this server
   does not hold. A call waits without an outcome while the called space cannot
-  run it, or if that space leaves this server after the call is recorded.
+  run it, or if that space leaves this server after the call is recorded. A
+  call to an instance whose plan the core cannot run does not wait (LIFE-98).
 
 ### Two commits
 

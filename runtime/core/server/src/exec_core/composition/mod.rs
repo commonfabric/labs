@@ -594,7 +594,7 @@ impl Frame {
     }
 
     /// Supplies state inputs that no row of the instance holds, such as the
-    /// members of an instance that one of its fields names.
+    /// wishes that a profile answers for its person.
     pub(crate) fn bind_arguments(&mut self, inputs: BTreeMap<InputId, Datum>) {
         self.arguments.extend(inputs);
     }
@@ -795,8 +795,7 @@ pub fn first_rows(
     labels: &LabelDictionary,
 ) -> HostResult<(PlanTable<InputId, Datum>, FirstRows)> {
     fn public(value: &Datum, labels: &LabelDictionary) -> HostResult<()> {
-        // A join with the public label keeps every confidentiality clause.
-        if labels.resolve(&value.label)?.join(&Default::default()) != Default::default() {
+        if !labels.is_public(&value.label) {
             return Err("Protected creation requires a labeled instance".into());
         }
         value.children().try_for_each(|value| public(value, labels))

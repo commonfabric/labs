@@ -42,7 +42,12 @@ const PLAN_CHANGES: &[&str] = &[
     "A row can use more shared values than a function has parameters.",
     "A function in a handler can create an instance.",
     "The lock names the `fetch` calls of a handler.",
-    "A handler that uses a member of an instance waits for the server, and one that asks whether a member is available takes it.",
+    "A request that only a function with a parameter reads has a query of its own. [refused]",
+    "Local arrays are changed in place, and arrays and records are read by index and with a rest.",
+    "Names in a contract's shape are quoted as JSON.",
+    "Casing follows Unicode 18.",
+    "A name in the lock keeps every character of an identifier.",
+    "A handler takes only the inputs that it uses, and reads a member of an instance when its code gets there.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

@@ -2,10 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use commonfabric_core_ir::{
-    identity::{Cause, SpaceIdentity, mint},
-    plan::*,
-};
+use commonfabric_core_ir::identity::{Cause, SpaceIdentity, mint};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
     TimedLabel, make_principal,
@@ -1236,6 +1233,126 @@ fn pure_function_pairs_have_the_same_caller_visible_result_and_fuel() {
     );
 }
 
+/// The engine's tests compare more cases with this interpreter
+/// (`exec/tests/execution/elements.rs`).
+#[test]
+fn an_operation_that_chooses_elements_keeps_the_label_of_each() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let list = add_type(&mut plan, TypeDef::Array { element: TEXT });
+    let found = add_type(&mut plan, TypeDef::Optional { value: TEXT });
+    let mut run = |op: Profile, arguments: Vec<(TypeId, Datum)>| {
+        let (types, arguments): (Vec<_>, _) = arguments.into_iter().unzip();
+        let op = LibraryOpId(op as u32);
+        let mut body = Body::new(&types);
+        let operation = Operation::Library {
+            op,
+            arguments: (0..types.len() as u32).map(v).collect(),
+            regex: None,
+        };
+        let result = match op.0 == Profile::ArrayAt as u32 {
+            true => found,
+            false => list,
+        };
+        let result = body.add(operation, Some(result));
+        let body = function(body.finish(ret(result.0)), &[], FunctionKind::Pure);
+        plan.functions.push(body);
+        let environment = Environment {
+            delegate: None,
+            origin: Default::default(),
+            world: &fixture.world,
+            clearance: &fixture.reader,
+            reader: None,
+            library: &[(op, LibraryOp::Collection(Family::Array, "at"))].into(),
+            identity: &fixture.identity,
+            ingress: 1,
+        };
+        let id = FunctionId(plan.functions.len() as u32 - 1);
+        interpret(
+            &plan,
+            id,
+            arguments,
+            &environment,
+            &mut fixture.labels,
+            1_000,
+        )
+        .unwrap()
+        .result
+    };
+    let (public, secret) = (fixture.public.clone(), fixture.secret.clone());
+    let word = |name: &str, label: &TimedLabel| Datum::new(Value::Text(text(name)), label.clone());
+    let place = |n, label: &TimedLabel| {
+        let place = Value::Number(Number::new(n));
+        (NUMBER, Datum::new(place, label.clone()))
+    };
+    let (b, a, c) = (word("b", &public), word("a", &secret), word("c", &public));
+    let many = |items: &[&Datum], label: &TimedLabel| {
+        let items = items.iter().map(|&item| item.clone()).collect();
+        Datum::new(Value::Array(items), label.clone())
+    };
+    let array = || (list, many(&[&b, &a], &public));
+    let item = || (TEXT, c.clone());
+    for (op, arguments, expected) in [
+        (
+            Profile::ArrayConcat,
+            vec![array(), item(), array()],
+            many(&[&b, &a, &c, &b, &a], &public),
+        ),
+        (
+            Profile::ArrayWith,
+            vec![array(), place(1., &public), item()],
+            many(&[&b, &c], &public),
+        ),
+        (
+            Profile::ArrayToSpliced,
+            vec![array(), place(1., &secret)],
+            many(&[&b], &secret),
+        ),
+        // The order says something about each text.
+        (
+            Profile::ArrayToSorted,
+            vec![array()],
+            many(&[&a, &b], &secret),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(0., &public)],
+            b.clone(),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(1., &public)],
+            a.clone(),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(0., &secret)],
+            word("b", &secret),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(2., &public)],
+            Datum::new(Value::Undefined, public.clone()),
+        ),
+    ] {
+        assert_eq!(run(op, arguments).unwrap(), expected, "{op:?}");
+    }
+    for (op, arguments, fault) in [
+        (
+            Profile::ArrayWith,
+            vec![array(), place(2., &public), item()],
+            RunFault::Range,
+        ),
+        (
+            Profile::ArrayConcat,
+            vec![item(), array()],
+            RunFault::InvalidValue,
+        ),
+    ] {
+        assert_eq!(run(op, arguments).unwrap_err().fault, fault, "{op:?}");
+    }
+}
+
 #[test]
 fn a_call_result_joins_even_an_ignored_argument() {
     let mut fixture = Fixture::new();
@@ -2203,10 +2320,31 @@ fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_eac
 }
 
 #[test]
-fn a_handler_runs_only_over_state_inputs_with_the_required_integrity() {
+fn a_handler_uses_only_state_inputs_with_the_required_integrity() {
     let mut fixture = Fixture::new();
     let mut plan = plan();
     let optional = add_type(&mut plan, TypeDef::Optional { value: INT });
+    // The first handler only hands the input to a block that ignores it.
+    let mut body = Body::new(&[UNIT, optional]);
+    let arm = Body::new(&[optional]).arm(&[v(1)], Exit::Yield { value: None });
+    body.add(Operation::Block { arm }, None);
+    let one = body.add(constant(0), Some(INT));
+    let same = Operation::IntCompare {
+        op: Comparison::Equal,
+        left: one,
+        right: one,
+    };
+    let answer = body.add(same, Some(BOOL));
+    let function = typed_function(
+        &mut plan,
+        body.finish(ret(answer.0)),
+        BOOL,
+        &[],
+        FunctionKind::Handler,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    let idle = typed_handler(&mut plan, function, BOOL);
     let mut body = Body::new(&[UNIT, optional]);
     let present = body.add(Operation::OptionalIsSome { value: v(1) }, Some(BOOL));
     let function = typed_function(
@@ -2220,6 +2358,8 @@ fn a_handler_runs_only_over_state_inputs_with_the_required_integrity() {
     );
     let main = typed_handler(&mut plan, function, BOOL);
     let input = plan.handlers[&main].state[&ParameterId(1)];
+    let listed = plan.handlers.get_mut(&idle).unwrap();
+    listed.state.insert(ParameterId(1), input);
     let floor = IntegrityPattern::PolicyCertified {
         policy_id: Some("signed".into()),
         enforcer: None,
@@ -2247,14 +2387,14 @@ fn a_handler_runs_only_over_state_inputs_with_the_required_integrity() {
         some(&signed),
         fixture.public(Value::Undefined),
     ];
-    let mut run = |plan: &ExecutablePlan, bound: bool| {
+    let mut run = |plan: &ExecutablePlan, handler, bound: bool| {
         values.clone().map(|value| {
             let mut world = fixture.world.clone();
             if bound {
                 world.inputs.insert(input, value.clone());
             }
             let args = vec![fixture.public(Value::Record(BTreeMap::new())), value];
-            let run = fixture.run_in(plan, main, args, 128, &world, false);
+            let run = fixture.run_in(plan, handler, args, 128, &world, false);
             run.result
                 .map(|value| (*value.value).clone())
                 .map_err(|e| e.fault)
@@ -2263,16 +2403,20 @@ fn a_handler_runs_only_over_state_inputs_with_the_required_integrity() {
     let answer = |present| Ok(Value::Bool(present));
     let unchecked = [answer(true), answer(true), answer(false)];
     let checked = [Err(RunFault::ReadRefused), answer(true), answer(false)];
-    assert_eq!(run(&plan, false), unchecked);
+    assert_eq!(run(&plan, main, false), unchecked);
     plan.inputs.get_mut(&input).unwrap().requires_integrity = Some(PolicyId(0));
-    assert_eq!(run(&plan, false), checked);
+    assert_eq!(run(&plan, main, false), checked);
+    assert_eq!(
+        run(&plan, idle, false),
+        [answer(true), answer(true), answer(true)]
+    );
     // An unbound wish was checked when it resolved.
     plan.inputs.get_mut(&input).unwrap().wish = Some(WishSpec {
         source: WishSource::Home,
         name: "count".into(),
     });
-    assert_eq!(run(&plan, false), unchecked);
-    assert_eq!(run(&plan, true), checked);
+    assert_eq!(run(&plan, main, false), unchecked);
+    assert_eq!(run(&plan, main, true), checked);
 }
 
 #[test]

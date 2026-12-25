@@ -46,6 +46,8 @@ type Step<T> = Result<T, Failure>;
 struct Slot {
     datum: Datum,
     mutable: Option<Rc<RefCell<LocalCollection>>>,
+    /// The integrity that an instruction needs to use this state input.
+    requires: Option<PolicyId>,
 }
 
 impl Slot {
@@ -53,6 +55,7 @@ impl Slot {
         Self {
             datum,
             mutable: None,
+            requires: None,
         }
     }
 
@@ -71,6 +74,7 @@ impl Slot {
         Self {
             datum: Datum::new(Value::Undefined, datum.label),
             mutable: Some(cell),
+            requires: None,
         }
     }
 }
@@ -196,13 +200,10 @@ pub(super) fn execute(
         Entry::Handler(id) => match plan.handlers.get(&id) {
             Some(handler) => machine
                 .check_event(id, handler, arguments.first_mut())
-                .and_then(|()| machine.check_state(handler, arguments.get(1..).unwrap_or_default()))
                 .and_then(|()| {
-                    machine.evaluate(
-                        handler.function,
-                        arguments.into_iter().map(Slot::immutable).collect(),
-                        0,
-                    )
+                    let mut slots: Vec<_> = arguments.into_iter().map(Slot::immutable).collect();
+                    machine.mark_state(handler, slots.get_mut(1..).unwrap_or_default())?;
+                    machine.evaluate(handler.function, slots, 0)
                 }),
             None => Err(RunFault::InvalidPlan.into()),
         },
@@ -318,8 +319,18 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(datum)
     }
 
+    /// Reads the value of a slot for an instruction that uses it. A slot that is
+    /// only handed on goes through `datum`.
+    fn used(&mut self, slot: &Slot) -> Step<Datum> {
+        let value = self.datum(slot)?;
+        if slot.requires.is_some() {
+            self.check_use(slot.requires, &value)?;
+        }
+        Ok(value)
+    }
+
     fn arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
-        self.datum(&frame.slot(id)?)
+        self.used(&frame.slot(id)?)
     }
 
     fn args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
@@ -668,6 +679,10 @@ impl<'p> Machine<'p, '_, '_> {
             }
             if matches!(frames[target].kind, FrameKind::Function) {
                 calls -= 1;
+                if let Some(slot) = &mut value {
+                    self.used(slot)?;
+                    slot.requires = None;
+                }
             }
             if let Some(label) = &frames[target].call_operands {
                 self.operand(label)?;
