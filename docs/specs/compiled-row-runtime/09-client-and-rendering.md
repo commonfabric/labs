@@ -551,6 +551,7 @@ enum Change {
     ListMove { list: ListRef, key: Key, before: Option<Key> },
     ListRemove { list: ListRef, key: Key },
     Rekey { list: ListRef, from: Key, to: Key },
+    ListReason { list: ListRef, reason: Option<UnavailableReason> },
     Refused { event: ClientEventId, reason: Reason },
 }
 ```
@@ -558,7 +559,9 @@ enum Change {
 - **CLIENT-33.** `ListMove` moves the existing element. `Rekey` changes the
   key of an existing element. Neither removes an element and creates another,
   so focus, selection, scroll position, and text being composed stay with the
-  item.
+  item. `ListReason` says why a list has no rows (VIEW-79), and without a
+  reason that it can be computed again. The host shows a text for a failed
+  list and nothing for one that is pending or syncing.
 
 ### Lists and windows
 

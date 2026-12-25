@@ -2418,15 +2418,17 @@ export const Home = pattern((s: PatternState<State>) => ({
     let source = r#"
 import {handler, isUnavailable, pattern, UI, type Default, type PatternState, type PerSpace,
     type Wish} from '@commonfabric/pattern-language';
-type State = {count: PerSpace<Default<number,0>>; profile?: Wish<{name: string},"home","profile">};
-const add = handler<void,State>((_, s) => { s.count = s.count + 1; });
+type State = {count: PerSpace<Default<number,0>>; people: PerSpace<Default<{name: string}[],[]>>;
+    profile?: Wish<{name: string},"home","profile">};
+const add = handler<void,State>((_, s) => { s.count = s.count + 1; s.people.push({name: "Ada"}); });
 const greet = handler<void,State>((_, s) => {
     if (s.profile !== undefined) s.count = s.count + s.profile.name.length;
 });
 export const Page = pattern((s: PatternState<State>) => ({
     add: add(s), greet: greet(s), count: s.count,
     offer: isUnavailable(s.profile) ? "Not readable" : s.profile === undefined ? "Make one" : s.profile.name,
-    [UI]: <main><p>Rehearsal {s.count}</p><b>{s.profile?.name}</b></main>
+    [UI]: <main><p>Rehearsal {s.count}</p><b>{s.profile?.name}</b>
+        <ul>{s.people.filter((p) => p.name !== s.profile?.name).map((p) => <li>{p.name}</li>)}</ul></main>
 }));
 "#;
     let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
@@ -2458,6 +2460,22 @@ export const Page = pattern((s: PatternState<State>) => ({
     assert_wish_refused(&refused, "profile");
     let count = rows(&mut owner, app, view("count"), None).await;
     assert_value(&count, Value::Number(1.0_f64.to_bits()));
+    // The list of the person whose home does not fit has a reason, which only a
+    // page that can show it receives.
+    for (person, understands, shown) in [
+        (1, vec!["base", "list-reason"], true),
+        (1, vec!["base"], false),
+        (2, vec!["base"], true),
+    ] {
+        let url = format!("ws://{}/ws", server.addr);
+        let features = understands.iter().map(|name| name.to_string()).collect();
+        let browser = socket::browser();
+        let (mut page, _) = socket::open_with_features(url, person, browser, None, features).await;
+        let request = subscription(app.0, app.1, view("[UI]"));
+        let reply = instance_bindings::open_view(&mut page, request).await;
+        let first = matches!(reply, ServerMessage::First(_));
+        assert_eq!(first, shown, "{person} {understands:?} {reply:?}");
+    }
     server.stop().await;
 }
 
@@ -6359,10 +6377,15 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
         senders.push((socket, m));
     }
     let (mut warm, m) = senders.pop().unwrap();
-    assert_eq!(
-        result(&invoke(&mut warm, m).await),
-        &Value::Number(1f64.to_bits())
-    );
+    // The server writes the line of an event into its work log when the event's
+    // turn ends, which can be after the answer. The space handles its events one
+    // turn after the other, so the answer to a repeat follows that line.
+    for _ in 0..2 {
+        assert_eq!(
+            result(&invoke(&mut warm, m.clone()).await),
+            &Value::Number(1f64.to_bits())
+        );
+    }
     let path = dir.path().join("work.jsonl");
     fs::write(&path, "").unwrap();
     let retry = senders[0].1.clone();
@@ -6388,7 +6411,6 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     .await;
     let mut values = replies.into_iter().flatten().collect::<Vec<_>>();
     assert_eq!(values.len(), usize::from(N) - usize::from(disconnect));
-    let work = fs::read_to_string(path).unwrap();
     if disconnect {
         // Replay covers both disconnects before admission and lost replies.
         // In either case every increment must appear exactly once.
@@ -6401,6 +6423,12 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     let expected = values[0];
     values.sort();
     assert_eq!(values, (2..=N + 1).collect::<Vec<_>>());
+    assert_eq!(
+        result(&invoke(&mut warm, retry).await),
+        &Value::Number(f64::from(expected).to_bits())
+    );
+    // The answer to the repeat follows the lines of all the calls before it.
+    let work = fs::read_to_string(path).unwrap();
     let syncs = work
         .lines()
         .map(|l| {
@@ -6411,10 +6439,6 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
         .sum::<u64>();
     eprintln!("{N} concurrent calls used {syncs} writer syncs");
     assert!(syncs > 0 && syncs < u64::from(N), "{work}");
-    assert_eq!(
-        result(&invoke(&mut warm, retry).await),
-        &Value::Number(f64::from(expected).to_bits())
-    );
 }
 
 #[path = "support/configured_references.rs"]

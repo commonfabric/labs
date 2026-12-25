@@ -42,6 +42,7 @@ import {
 import { registerComponents } from "../../../client/src/boot/components.ts";
 import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
+import { closeInOrder } from "../../../client/src/host/signing-queue.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
 import { Backoff } from "./backoff.ts";
 import {
@@ -678,7 +679,7 @@ export async function mountAddress(
       connection,
       retire() {
         retired = true;
-        connection.socket.close();
+        closeInOrder(connection.socket);
       },
     };
     return connection;

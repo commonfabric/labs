@@ -12,7 +12,7 @@ use crate::{
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
-        routing::{Publication, RuleWriter},
+        routing::{NOBODY, Publication, RuleWriter},
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
@@ -53,8 +53,8 @@ use super::{
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
-pub(in crate::directory) use issues::RuleRetry;
-pub(super) use issues::{RuleKey, Settled};
+pub(super) use issues::Settled;
+pub(in crate::directory) use issues::{RuleKey, RuleRetry};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
@@ -76,7 +76,7 @@ pub(super) enum Input<'a> {
         &'a Datum,
         &'a commonfabric_core_kernel::LabelDictionary,
     ),
-    Notice(&'a BTreeMap<u32, String>),
+    Notice(&'a BTreeMap<u32, Value>),
     Member(RuleId, commonfabric_core_ir::identity::Id),
     Demand(&'a super::demand::Reader<'a>, &'a super::demand::Activation),
     Verb(&'a Peer, &'a EventMessage, Role, Origin<'a>),
@@ -3100,20 +3100,25 @@ impl Execution<'_> {
         // A demand firing can send the requests of many rows in one commit.
         let mut batch = vec![];
         let argument = match input {
-            Input::Notice(fields) => Datum::new(
-                Value::Record(
-                    fields
-                        .iter()
-                        .map(|(&slot, text)| {
-                            (
-                                slot,
-                                Datum::new(Value::Text(text.as_str().into()), labels.public()),
-                            )
-                        })
-                        .collect(),
-                ),
-                labels.public(),
-            ),
+            // A notice names a request in another space, for its requester only.
+            Input::Notice(fields) => {
+                let [owner, ..] = crate::exec_core::principal_labels(actor);
+                let owner = labels.intern(owner).map_err(|_| ReasonClass::Policy)?;
+                let fields = fields.iter();
+                let values = fields.map(|(&slot, value)| {
+                    let value = Datum::new(value.clone(), owner.clone());
+                    (slot, value)
+                });
+                let argument = Datum::new(Value::Record(values.collect()), owner.clone());
+                // That the handler ran shows that its requester asked for
+                // something in another space, even if it reads no argument. What
+                // decided a write has to fit the field (CFC §8.12.5). A field
+                // without declared readers also refuses the values, until change
+                // 2.5 of `docs/plans/runtime-layers/` keeps a value's label.
+                trigger = owner;
+                evaluator.trigger = Some(&trigger);
+                argument
+            }
             Input::Issue(peer, id, _, arg, source) => {
                 let rule = &plan.rules[&id];
                 fuel = rule.budget.fuel;
@@ -4805,9 +4810,9 @@ impl Live {
                 .application
                 .directory
                 .upgrade()
-                .map(|d| d.catalog.rule_wakes(space, true))
+                .map(|d| d.catalog.causes_rules(space))
                 .transpose()?
-                .is_some_and(|ids| !ids.is_empty())
+                .unwrap_or_default()
         {
             replies.truncate(1);
             more = true;
@@ -4892,9 +4897,15 @@ impl Live {
             // first who may write of those who waited for it.
             let writes =
                 |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
-            let person = reply.causes.iter().find(writes).or(reply.causes.first());
-            let person = person.copied().unwrap_or(reply.request.principal);
-            self.application.response_writer = Some(RuleWriter::new(person, None));
+            let mut people = reply.causes.iter().filter(|&&person| person != NOBODY);
+            let first = people.clone().next();
+            let person = people.find(writes).or(first).copied();
+            let nobody = person.is_none() && !reply.causes.is_empty();
+            let person = person.unwrap_or(reply.request.principal);
+            self.application.response_writer = Some(match nobody {
+                true => RuleWriter::ended(person),
+                false => RuleWriter::new(person, None),
+            });
             let mut installed = reply.installation(&self, registry)?.ready();
             let lost = installed.is_none() && reply.target.owning_row.is_some();
             if lost {
