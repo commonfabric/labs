@@ -1311,6 +1311,12 @@ impl BrowserBindings {
             &|_| true,
             None,
         )?;
+        if composition::lists_absent(plan) {
+            let clearance = session.clearance();
+            home_inputs.extend(composition::named_lists(
+                &verified, clearance, dictionary, world,
+            )?);
+        }
         // The sender has to look again before it acts on a row that the run of
         // an earlier event did not create where the sender expected it.
         let unnamed = |class| {

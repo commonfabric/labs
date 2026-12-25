@@ -362,3 +362,55 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}))
     let (_tab, render) = Tab::open(&server, "text", app, &page).await;
     assert_eq!(times(&render, "Ann"), 1);
 }
+
+/// TEMPORARY: a text of an instance that a field or a row names after the page
+/// was created.
+async fn late(editor: &str, body: &str) {
+    let source = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type Text} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{title:string}>;
+type State = {card?:Card; rows:Default<{card:Card}[],[]>; step:Default<string,"new">; body:Default<Text,"">};
+const take = handler<{card:Card},State>(({card},s)=>{ s.card = card; s.rows.push({card}); s.step = "taken"; });
+const Page = pattern((s:PatternState<State>)=>({
+    take:take(s),
+    [UI]:<main>EDITOR<p>{s.step}</p>BODY</main>
+}));
+export default Page;
+"#;
+    const CARD: &str = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
+"#;
+    let source = source.replace("EDITOR", editor).replace("BODY", body);
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let near = pattern(&mut owner, space, CARD, 2).await;
+    let card = instance(&mut owner, space, &near, 3, &[("title", text("Ann"))]).await;
+    let page = pattern(&mut owner, space, &source, 5).await;
+    let app = instance(&mut owner, space, &page, 6, &[]).await;
+    let named = vec![("card", Argument::Handle(card.1))];
+    call(&mut owner, app, "take", 7, named).await;
+    let reply = read(&server, 1, app, &page).await;
+    let bytes = reply.encode().unwrap();
+    let seen = ["taken", "Ann"].map(|text| times(&bytes, text));
+    assert_eq!(seen, [1, 1], "{reply:?}");
+}
+
+const EDITOR: &str = "<cf-code-editor $value={s.body}/>";
+
+#[tokio::test]
+async fn temporary_late_field_without_an_editor() {
+    late("", "<b>{s.card?.title}</b>").await;
+}
+
+#[tokio::test]
+async fn temporary_late_field_beside_an_editor() {
+    late(EDITOR, "<b>{s.card?.title}</b>").await;
+}
+
+#[tokio::test]
+async fn temporary_row_beside_an_editor() {
+    late(EDITOR, "{s.rows.map((r)=><b>{r.card.title}</b>)}").await;
+}

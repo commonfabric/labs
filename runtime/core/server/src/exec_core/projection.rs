@@ -718,6 +718,10 @@ impl Read<'_> {
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
             }
+            if super::composition::lists_absent(plan) {
+                let clearance = session.clearance();
+                super::composition::named_lists(verified, clearance, dictionary, world)?;
+            }
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
             let request = &demand.subscription.clone();

@@ -204,85 +204,100 @@ impl Declaration<'_> {
         labels: &mut LabelDictionary,
         world: &mut World,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
-        let mut arguments = BTreeMap::new();
-        let mut missing = BTreeMap::new();
-        let mut withheld = BTreeMap::new();
+        let mut members = Vec::new();
         for (&export, required) in &self.plan.interface.requires[&interface].outputs {
             let name = String::from_utf16(&required.name.current.to_utf16())?;
-            let Some(&argument) = self
+            let argument = self
                 .lock
                 .exports
                 .active
-                .get(&format!("member:{}.{}.{}", self.name, input, name))
-            else {
-                continue;
-            };
-            let input = InputId(argument);
-            world.member_arrays.remove(&input);
-            if let Some(source) = world.withheld.source(&(id, interface, Some(export))) {
-                missing.insert(input, None);
-                world.withheld.input(input, source);
-                withheld.insert(input, source);
-                continue;
-            }
-            let mut value = projected_member(world, id, interface, export);
-            if let Some(value) = &mut value {
-                value.label = labels.observe(&value.label, mark)?;
-            }
-            // A list that failed is the source of its rows too, so that a view
-            // of them fails for the same reason.
-            if self.plan.array_type(required).is_some()
-                && value.as_ref().is_some_and(|value| {
-                    !matches!(*value.value, Value::Reason(reason) if reason != UnavailableReason::Error)
-                })
-            {
-                world.member_arrays.insert(
-                    input,
-                    ArraySource::Member(
-                        id,
-                        interface,
-                        export,
-                        mark.clone(),
-                    ),
-                );
-            }
-            match value {
-                Some(value) if !matches!(*value.value, Value::Reason(_)) => {
-                    let ty = self.plan.inputs[&input].ty;
-                    // An optional instance makes the input for a field that its
-                    // contract requires optional.
-                    let value = match required.ty.optional {
-                        true => value,
-                        false => with_presence(&self.plan, ty, value),
-                    };
-                    arguments.insert(input, value);
-                }
-                reason => {
-                    missing.insert(input, reason);
-                }
-            }
+                .get(&format!("member:{}.{}.{}", self.name, input, name));
+            members.extend(argument.map(|&input| (InputId(input), export)));
         }
-        for (&q, query) in &self.plan.queries {
-            for param in &query.parameters {
-                if let ParameterSource::Input { input } = param.source {
-                    let key = (q, param.id);
-                    match (arguments.get(&input), missing.get(&input)) {
-                        (Some(value), _) | (None, Some(Some(value))) => {
-                            world.query_parameters.insert(key, value.clone());
-                        }
-                        (None, Some(None)) => {
-                            world.query_parameters.remove(&key);
-                            if let Some(&source) = withheld.get(&input) {
-                                world.withheld.parameter(key, source);
-                            }
-                        }
-                        (None, None) => {}
-                    }
-                }
-            }
-        }
-        Ok(arguments)
+        supply_members(&self.plan, members, id, interface, mark, labels, world)
     }
+}
+
+/// Supplies the query parameters of the inputs that read exports of one instance
+/// from its checked projections. `mark` is the label of the reference to it.
+fn supply_members(
+    plan: &VerifiedPlan<'_>,
+    members: Vec<(InputId, ExportFieldId)>,
+    id: Id,
+    interface: InterfaceId,
+    mark: &TimedLabel,
+    labels: &mut LabelDictionary,
+    world: &mut World,
+) -> HostResult<BTreeMap<InputId, Datum>> {
+    let mut arguments = BTreeMap::new();
+    let mut missing = BTreeMap::new();
+    let mut withheld = BTreeMap::new();
+    for (input, export) in members {
+        let required = &plan.interface.requires[&interface].outputs[&export];
+        world.member_arrays.remove(&input);
+        if let Some(source) = world.withheld.source(&(id, interface, Some(export))) {
+            missing.insert(input, None);
+            world.withheld.input(input, source);
+            withheld.insert(input, source);
+            continue;
+        }
+        let mut value = projected_member(world, id, interface, export);
+        if let Some(value) = &mut value {
+            value.label = labels.observe(&value.label, mark)?;
+        }
+        // A list that failed is the source of its rows too, so that a view
+        // of them fails for the same reason.
+        if plan.array_type(required).is_some()
+            && value.as_ref().is_some_and(|value| {
+                !matches!(*value.value, Value::Reason(reason) if reason != UnavailableReason::Error)
+            })
+        {
+            world.member_arrays.insert(
+                input,
+                ArraySource::Member(
+                    id,
+                    interface,
+                    export,
+                    mark.clone(),
+                ),
+            );
+        }
+        match value {
+            Some(value) if !matches!(*value.value, Value::Reason(_)) => {
+                let ty = plan.inputs[&input].ty;
+                // An optional instance makes the input for a field that its
+                // contract requires optional.
+                let value = match required.ty.optional {
+                    true => value,
+                    false => with_presence(plan, ty, value),
+                };
+                arguments.insert(input, value);
+            }
+            reason => {
+                missing.insert(input, reason);
+            }
+        }
+    }
+    for (&q, query) in &plan.queries {
+        for param in &query.parameters {
+            if let ParameterSource::Input { input } = param.source {
+                let key = (q, param.id);
+                match (arguments.get(&input), missing.get(&input)) {
+                    (Some(value), _) | (None, Some(Some(value))) => {
+                        world.query_parameters.insert(key, value.clone());
+                    }
+                    (None, Some(None)) => {
+                        world.query_parameters.remove(&key);
+                        if let Some(&source) = withheld.get(&input) {
+                            world.withheld.parameter(key, source);
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+    Ok(arguments)
 }
 
 /// The lists that a plan reads from an instance that can be absent, each with the
@@ -340,6 +355,63 @@ pub(crate) fn absent_lists(
             }
         }
         arguments.insert(list, value);
+    }
+    Ok(arguments)
+}
+
+/// Supplies the lists of the instances that optional fields name. A field can get
+/// its instance after the page was created, and then no binding leads there. A
+/// list that has no projection is unavailable (VIEW-80).
+pub(crate) fn named_lists(
+    plan: &VerifiedPlan<'_>,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+    world: &mut World,
+) -> HostResult<BTreeMap<InputId, Datum>> {
+    let mut lists = BTreeMap::<_, Vec<_>>::new();
+    for (list, instance) in optional_lists(plan) {
+        let export = plan.interface.member_inputs[&list].export;
+        lists.entry(instance).or_default().push((list, export));
+    }
+    let mut arguments = BTreeMap::new();
+    for (instance, members) in lists {
+        let slot = &plan.inputs[&instance];
+        let interface = commonfabric_core_exec::space_instance::instance_interface(plan, slot);
+        let interface = interface.ok_or("Missing instance interface")?;
+        let Some((key, field)) = world.inputs.get(&instance).cloned() else {
+            continue;
+        };
+        let named = world.rows.get(&key).and_then(|row| row.fields.get(&field));
+        let Some(Value::Reference(Reference::Handle(id))) = named.map(|datum| &*datum.value) else {
+            continue;
+        };
+        let id = *id;
+        let Some(mark) = checked(world.stored_label(&key, field, labels))? else {
+            continue;
+        };
+        if !labels.can_access_id(clearance, &mark)? {
+            continue;
+        }
+        let unread = members.iter().filter(|(_, export)| {
+            let slot = (id, interface, Some(*export));
+            world.withheld.source(&slot).is_none()
+                && projected_member(world, id, interface, *export).is_none()
+        });
+        let unread: BTreeSet<_> = unread.map(|&(list, _)| list).collect();
+        arguments.extend(supply_members(
+            plan, members, id, interface, &mark, labels, world,
+        )?);
+        let reason = Datum::new(Value::Reason(UnavailableReason::Refused), mark);
+        for (&query, def) in &plan.queries {
+            for param in &def.parameters {
+                if let ParameterSource::Input { input } = param.source
+                    && unread.contains(&input)
+                {
+                    let key = (query, param.id);
+                    world.query_parameters.insert(key, reason.clone());
+                }
+            }
+        }
     }
     Ok(arguments)
 }

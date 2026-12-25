@@ -930,8 +930,9 @@ impl BrowserBindings {
         }
     }
 
-    /// Supplies the lists that `parent` reads from instances that are absent.
-    fn absent_inputs(
+    /// Supplies the lists that `parent` reads from instances that can be absent.
+    /// [`Self::compose_inputs`] replaces those of an instance that it projects.
+    fn optional_lists(
         &self,
         parent: &mut world::Projection,
         browser: &BrowserSession,
@@ -947,12 +948,11 @@ impl BrowserBindings {
             return Ok(BTreeMap::new());
         }
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
-        composition::absent_lists(
-            &plan,
-            caller.clearance(),
-            &mut parent.dictionary,
-            &mut parent.world,
-        )
+        let (labels, world) = (&mut parent.dictionary, &mut parent.world);
+        let mut lists = composition::absent_lists(&plan, caller.clearance(), labels, world)?;
+        let named = composition::named_lists(&plan, caller.clearance(), labels, world)?;
+        lists.extend(named);
+        Ok(lists)
     }
 
     /// Follows authenticated input edges in the reader's image. The provider
@@ -971,7 +971,7 @@ impl BrowserBindings {
         depth: usize,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let (parent, worlds) = projection.split();
-        let mut arguments = self.absent_inputs(parent, browser, policy)?;
+        let mut arguments = self.optional_lists(parent, browser, policy)?;
         if !self.has_instances(policy.instance) {
             return Ok(arguments);
         }
@@ -999,7 +999,10 @@ impl BrowserBindings {
             {
                 return Err("Mismatched instance interface".into());
             }
-            let Some(datum) = row.fields.get(field) else {
+            // A field that was emptied under a label keeps an `undefined` with it.
+            let value = row.fields.get(field);
+            let Some(datum) = value.filter(|datum| !matches!(*datum.value, Value::Undefined))
+            else {
                 if matches!(consumer.types[slot.ty.0 as usize], TypeDef::Optional { .. }) {
                     continue;
                 }
