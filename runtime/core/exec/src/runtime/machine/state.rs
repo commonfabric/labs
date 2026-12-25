@@ -12,7 +12,7 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_store::schema::projection::{Creation, Place};
 
-use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
+use super::{Datum, Failure, FailureKind, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::{
     eval::EventOrigin,
     runtime::{Change, Destination, Read, Reference, Row, RowKey, SnapshotReader, Staged, World},
@@ -665,7 +665,12 @@ impl Machine<'_, '_, '_> {
             return Ok(vec![]);
         };
         let mut evidence = vec![];
-        self.owner_condition(policy)?;
+        if let Some(owner) = policy.condition(atom_kind::OWNER_PRINCIPAL) {
+            let subject = self.subject(owner)?;
+            if !self.environment.session.owns(&subject.as_str().into()) {
+                return Err(Failure::policy_unavailable());
+            }
+        }
         if let Some(action) = policy.condition(atom_kind::UI_ACTION) {
             #[cfg(target_arch = "wasm32")]
             {
@@ -708,22 +713,12 @@ impl Machine<'_, '_, '_> {
             .collect())
     }
 
-    fn owner_condition(&mut self, policy: &PolicyDef) -> Step<()> {
-        if let Some(owner) = policy.condition(atom_kind::OWNER_PRINCIPAL) {
-            let subject = self.subject(owner)?;
-            if !self.environment.session.owns(&subject.as_str().into()) {
-                return Err(Failure::policy_unavailable());
-            }
-        }
-        Ok(())
-    }
-
     /// The evidence that the write conditions of a field give a value. A new row
     /// starts with the declared default of a field that the handler left out.
-    /// Nobody writes that value, so it needs neither the named writer nor the
-    /// press (§8.15.4). `None` is such a default in an event that lacks one of
-    /// them. The requirement of an owner applies to a default too. A later write
-    /// to the field in the same event is not `creating` and meets every condition.
+    /// Nobody writes that value, so it needs neither the named writer, the press
+    /// nor the owner (§8.15.4). `None` is such a default in an event that lacks
+    /// one of them. A later write to the field in the same event is not `creating`
+    /// and meets every condition.
     fn write_evidence(
         &mut self,
         key: &RowKey,
@@ -733,9 +728,7 @@ impl Machine<'_, '_, '_> {
     ) -> Step<Option<Vec<IntegrityAtom>>> {
         let writer = self.writer_allowed(&Destination::Field(key.relation, field));
         if creating && self.is_default(key, field) {
-            if let Some(id) = ceiling {
-                self.owner_condition(&self.plan.policies[&id])?;
-            }
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
             if !writer {
                 return Ok(None);
             }

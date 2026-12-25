@@ -3429,3 +3429,57 @@ export const evidence = test("no evidence", (t) => {
         "seed 0\nPASS no evidence\n"
     );
 }
+
+/// A field that only one person may write stays with that person when somebody
+/// else adds the row.
+#[test]
+fn a_default_leaves_the_field_to_its_owner() {
+    let dir = scenario(
+        r#"import {
+  type Cfc, type CurrentPrincipal, type Default, handler, pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+type Item = {
+  title: string;
+  approval: Cfc<Default<string, "nobody yet">, { ownerPrincipal: CurrentPrincipal }>;
+};
+type State = { items: Default<Item[], []> };
+const add = handler<void, State>((_, s) => { s.items.push({ title: "plain" }); });
+const forge = handler<{ approval: string }, State>(({ approval }, s) => {
+  s.items.push({ title: "forged", approval });
+});
+const approve = handler<void, State>((_, s) => {
+  for (const item of s.items) item.approval = "approved";
+});
+const both = handler<void, State>((_, s) => {
+  s.items.push({ title: "both" });
+  for (const item of s.items) item.approval = "approved";
+});
+export default pattern((s: PatternState<State>) => ({
+  items: s.items, add: add(s), forge: forge(s), approve: approve(s), both: both(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const owner = test("the owner", (t) => {
+  const ada = t.owner("Ada");
+  const bea = t.writer("Bea");
+  const page = Page({});
+  return [
+    bea.sends(page.forge, { approval: "approved" }).refused("policy"),
+    bea.sends(page.forge, { approval: "nobody yet" }).refused("policy"),
+    bea.sends(page.both, undefined).refused("policy"),
+    ada.sees(page.items, []),
+    bea.sends(page.add, undefined),
+    ada.sees(page.items, [{ title: "plain", approval: "nobody yet" }]),
+    bea.sends(page.approve, undefined).refused("policy"),
+    ada.sees(page.items, [{ approval: "nobody yet" }]),
+    ada.sends(page.approve, undefined),
+    bea.sees(page.items, [{ title: "plain", approval: "approved" }]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS the owner\n"
+    );
+}
