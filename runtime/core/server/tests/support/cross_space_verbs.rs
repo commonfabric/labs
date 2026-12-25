@@ -1380,6 +1380,8 @@ fn storing() -> String {
         ("addKept", "s.board.add({by:s.board.kept});"),
         ("keepKept", "s.board.keep({by:s.board.kept+1});"),
         ("addSecret", "s.board.add({by:s.board.n+s.secret});"),
+        ("keepShown", "s.secret=s.board.n;"),
+        ("approveShown", "s.approved=s.board.n;"),
         (
             "addOther",
             r#"if (s.other===undefined) throw new Error("Not connected.");
@@ -1413,17 +1415,22 @@ fn storing() -> String {
     )
     .replace(
         "type Default,",
-        "type Default,type Confidential,type CurrentPrincipal,",
+        "type Default,type AddIntegrity,type Confidential,type CurrentPrincipal,",
     )
     .replace(
         "board?:Board;",
         r#"board?:Board; other?:Board; secret:Confidential<Default<number,3>,readonly [
             {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
+        ]>; approved:Confidential<AddIntegrity<Default<number,3>,"approved">,readonly [
+            {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
         ]>;"#,
     )
     .replace("s.board=board;", "s.board=board; s.other=board;")
     .replace("const reset =", &format!("{handlers}const reset ="))
-    .replace("reset:reset(s),", &format!("reset:reset(s),{exports}"))
+    .replace(
+        "reset:reset(s),",
+        &format!("reset:reset(s),secret:s.secret,approved:s.approved,{exports}"),
+    )
 }
 
 /// What a view reads in its own space keeps the label of that space, and the
@@ -1461,6 +1468,36 @@ async fn a_call_carries_data_stored_beside_the_view_with_its_label() {
         let called = spaces.verb(name, []).await;
         assert_eq!(refused(&called), None, "{name}: {called:?}");
         spaces.count(n).await;
+    }
+    spaces.stop().await;
+}
+
+/// Persons 1 and 2 can read the board, and person 3 only the view. The space of
+/// the view has not stored a value with the readers of the board before. The field
+/// `approved` also adds a certificate to its values, without a reviewed press.
+#[tokio::test]
+async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
+    let mut spaces = Spaces::with(&keeping(), &storing()).await;
+    let nonce = spaces.next();
+    let grant = SpaceVerb::Grant(person(3), Role::Reader);
+    commit(&mut spaces.owner, spaces.view_home, nonce, grant).await;
+    let mut other = spaces.server.as_ref().unwrap().connect(3).await;
+    let added = spaces.verb("addOne", []).await;
+    assert_eq!(refused(&added), None, "{added:?}");
+    for (name, field) in [("keepShown", "secret"), ("approveShown", "approved")] {
+        let field = export(&spaces.view_shape, field).id;
+        let before = read_rows(&mut other, spaces.view, field).await;
+        assert_value(&before, Value::Number(3f64.to_bits()));
+        for _ in 0..2 {
+            let kept = spaces.verb(name, []).await;
+            assert_eq!(refused(&kept), None, "{name}: {kept:?}");
+        }
+        for reader in [&mut spaces.tab, &mut spaces.owner] {
+            let shown = read_rows(reader, spaces.view, field).await;
+            assert_value(&shown, Value::Number(1f64.to_bits()));
+        }
+        let hidden = answered(&mut other, spaces.view, field).await;
+        assert!(matches!(hidden, ServerMessage::Refusal(_)), "{hidden:?}");
     }
     spaces.stop().await;
 }
