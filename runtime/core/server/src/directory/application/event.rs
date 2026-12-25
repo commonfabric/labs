@@ -1629,6 +1629,13 @@ impl Live {
                 outcome
             }
         };
+        // The event can have changed the people of a role.
+        if changed
+            && inputs::uses_roles(&installed.plan)
+            && let Some(present) = self.instance_plan(peer, instance, branch)
+        {
+            self = self.prepare_actor(actor, instance, &present, settings)?;
+        }
         if staged_issues && frames.is_empty() {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;

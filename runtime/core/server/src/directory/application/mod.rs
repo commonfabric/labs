@@ -667,12 +667,35 @@ impl Live {
             return Ok(vec![]);
         }
         let id = Id::from_bytes(instance);
-        let (bindings, present) = self.reader.borrow_mut().read(|s| {
-            let bindings = s.bindings(id)?;
-            let lock = installed.lock.as_deref();
-            let present = inputs::Present::stored(s, plan, lock, id, &bindings)?;
-            Ok((bindings, present))
-        })?;
+        let lock = installed.lock.as_deref();
+        let (bindings, present) = if let Some((view, _)) = &installed.branch {
+            let bindings = self.core.bindings_at(actor, id, view.base_batch)?;
+            let identity = &self.application.identity;
+            let rows = inputs::role_rows(plan, lock, &bindings, instance, identity);
+            let keys = rows.into_iter().map(|(relation, id)| {
+                let lineage = plan.header.lineage;
+                (RelationKey { lineage, relation }, id)
+            });
+            let clearance = crate::describe::clearance_at(actor, labels, now() / 1000);
+            let rows = self
+                .core
+                .branch_rows(actor, view.branch_id, &clearance, keys)?;
+            let rows: Vec<_> = rows
+                .into_iter()
+                .map(|(key, row)| ConfirmedRow {
+                    relation: key.relation,
+                    row: row.into(),
+                })
+                .collect();
+            let present = inputs::Present::of_rows(plan, lock, instance, &bindings, &rows);
+            (bindings, present)
+        } else {
+            self.reader.borrow_mut().read(|s| {
+                let bindings = s.bindings(id)?;
+                let present = inputs::Present::stored(s, plan, lock, id, &bindings)?;
+                Ok((bindings, present))
+            })?
+        };
         let references = inputs::References::new();
         let roles =
             inputs::roles_with_references(plan, &bindings, &present, &references, Some(labels));
@@ -720,6 +743,46 @@ impl Live {
             settings.configure(&mut self.core);
         }
         Ok(self)
+    }
+
+    /// Adds the labels that the policies of an instance have for the readers of
+    /// its open subscriptions. The people of a role can have changed.
+    pub(in crate::directory) fn prepare_subscribers(
+        &mut self,
+        instances: &[[u8; 32]],
+    ) -> HostResult<()> {
+        let mut readers = BTreeMap::new();
+        for subscriber in self.subscribers.values() {
+            let Some(peer) = subscriber.peer.upgrade() else {
+                continue;
+            };
+            for demand in subscriber.demands.values() {
+                if let Some(read) = &demand.application
+                    && demand.branch.is_none()
+                    && instances.contains(&read.instance())
+                    && let Some(plan) = read.current(self, &peer, None)
+                    && inputs::uses_roles(&plan.plan)
+                {
+                    readers.insert((peer.session.principal, read.instance()), plan);
+                }
+            }
+        }
+        if readers.is_empty() {
+            return Ok(());
+        }
+        let labels = LabelStore::open(self.core.store())?;
+        let mut missing = vec![];
+        for ((actor, instance), plan) in readers {
+            missing.extend(self.policy_labels(actor, instance, &plan, &labels)?);
+        }
+        if !missing.is_empty() {
+            self.core.reserve_classes(&missing)?;
+            if let Some(engine) = &mut self.engine {
+                let labels = LabelStore::open(self.core.store())?;
+                engine.paused().replace_labels(labels);
+            }
+        }
+        Ok(())
     }
 
     /// Reserves application ingress under the exclusive space turn when the

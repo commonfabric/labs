@@ -212,22 +212,14 @@ impl DirectoryInputs {
         inputs::Present::stored(snapshot, plan, lock, instance, bindings)
     }
 
-    /// The addresses of the instance's own rows that say who has a role. A row
-    /// can have either of two, and it need not exist yet.
+    /// The addresses of the instance's own rows that say who has a role.
     fn role_rows(&self, plan: &ExecutablePlan, identity: &SpaceIdentity) -> BTreeSet<[u8; 32]> {
-        let owner = Id::from_bytes(self.instance);
-        let bindings = self.bindings.iter();
-        let places = bindings.flat_map(|b| inputs::role_places(plan, self.lock.as_deref(), b));
-        places
-            .flat_map(|(_, place)| {
-                let relation = place.relation;
-                [
-                    client::session_key(self.instance, relation, 0).id,
-                    space_state(identity, owner, plan.header.lineage, relation),
-                ]
-            })
-            .map(|id| *id.as_bytes())
-            .collect()
+        let Some(bindings) = &self.bindings else {
+            return BTreeSet::new();
+        };
+        let lock = self.lock.as_deref();
+        let rows = inputs::role_rows(plan, lock, bindings, self.instance, identity);
+        rows.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Validates a complete snapshot before exposing its roles and input addresses.

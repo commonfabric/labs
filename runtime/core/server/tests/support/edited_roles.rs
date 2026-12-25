@@ -8,7 +8,8 @@ use commonfabric_core_protocol::describe::Type;
 use super::{
     cross_space_verbs::{described, holds},
     instance_bindings::{
-        address, bind_input, instance, open, open_view, owned_page, pattern, private_space, text,
+        address, bind_input, fork_now, instance, open, open_view, owned_page, pattern,
+        private_space, text,
     },
     roles::agent,
     *,
@@ -159,6 +160,10 @@ async fn check(change: Change) {
 
     let mut bens_page = stay(&server, BEN, app, &page).await;
     let mut carls_page = stay(&server, CARL, app, &page).await;
+    // A subscription to one export, as `cf follow` has it.
+    let mut bens_follow = server.connect(BEN).await;
+    let shown = page.views.active["entry#Page.shown"];
+    exchange(&mut bens_follow, subscription(app.0, app.1, shown)).await;
     match change {
         Change::Handler => {
             let mut carl = server.connect(CARL).await;
@@ -180,6 +185,8 @@ async fn check(change: Change) {
     invoke_unit(&mut ana, app, "second", 24).await;
     let shown = holds(&received(&mut bens_page).await, "the second note");
     results.push(("Ben's open page, a baker", [shown; 4], EVERYWHERE));
+    let shown = holds(&received(&mut bens_follow).await, "the second note");
+    results.push(("What Ben follows, a baker", [shown; 4], EVERYWHERE));
 
     // A session that an agent of Ben has open all the time.
     let mut bens_agent = agent(&server, BEN, true).await;
@@ -197,6 +204,10 @@ async fn check(change: Change) {
         [holds(&read, FIRST); 4],
         NOWHERE,
     ));
+    // Nobody has opened a page with these people yet.
+    let mut anas_agent = agent(&server, ANA, true).await;
+    let read = once(&mut anas_agent, app, &page, "shown").await;
+    results.push(("Ana's agent", [holds(&read, FIRST); 4], EVERYWHERE));
     let size = once(&mut ana, app, &page, "size").await;
     assert!(holds(&size, "one baker"), "{change:?}");
     let hidden = holds(&received(&mut bens_page).await, HIDDEN);
@@ -204,6 +215,8 @@ async fn check(change: Change) {
     invoke_unit(&mut ana, app, "later", 26).await;
     let shown = holds(&received(&mut bens_page).await, LATER);
     results.push(("Ben's open page, after leaving", [shown; 4], NOWHERE));
+    let shown = holds(&received(&mut bens_follow).await, LATER);
+    results.push(("What Ben follows, after leaving", [shown; 4], NOWHERE));
     for note in [FIRST, LATER] {
         let ben = gets(&server, BEN, app, &page, note).await;
         results.push(("Ben, after leaving", ben, NOWHERE));
@@ -211,7 +224,14 @@ async fn check(change: Change) {
         results.push(("Carl, after leaving", carl, NOWHERE));
     }
 
-    drop((ana, bens_page, carls_page, bens_agent));
+    drop((
+        ana,
+        bens_page,
+        bens_follow,
+        carls_page,
+        bens_agent,
+        anas_agent,
+    ));
     server.stop().await;
     server = Server::start(dir.path(), 99).await;
     let ben = gets(&server, BEN, app, &page, FIRST).await;
@@ -394,5 +414,34 @@ async fn a_page_of_another_instance_follows_a_handler_that_changes_a_role() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+/// A branch has its own list, and so has the space that it started from.
+#[tokio::test]
+async fn a_branch_has_the_people_that_its_own_list_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = setup(&server).await;
+    admit(&mut ana, space).await;
+    let page = pattern(&mut ana, space, BAKERY, 20).await;
+    let given = [("bakers", people(&[ANA, BEN]))];
+    let app = instance(&mut ana, space, &page, 21, &given).await;
+    invoke_unit(&mut ana, app, "first", 22).await;
+    let shown = page.views.active["entry#Page.shown"];
+    let branch = fork_now(&mut ana, space, 23).await;
+    for (n, verb, expected) in [(24, "nobody", false), (25, "alone", true)] {
+        let event = unit_event(&mut ana, app, verb, n).await;
+        let event = ClientMessage::Event(event);
+        let reply = exchange(&mut ana, event.encode_scoped(Some(branch)).unwrap()).await;
+        let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
+        assert_eq!(result(&frame), &Value::Unit, "{verb}");
+        let read = read_bytes(&mut ana, app, shown, vec![], Some(branch)).await;
+        assert_eq!(holds(&read, FIRST), expected, "{verb}");
+        for who in [ANA, BEN] {
+            let found = gets(&server, who, app, &page, FIRST).await;
+            assert_eq!(found, EVERYWHERE, "{who} after {verb}");
+        }
+    }
     server.stop().await;
 }

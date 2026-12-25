@@ -795,6 +795,27 @@ pub(crate) fn role_places(
     places
 }
 
+/// The addresses of the rows that hold [`role_places`]. A row can have either of
+/// two, and it need not exist yet.
+pub(crate) fn role_rows(
+    plan: &ExecutablePlan,
+    lock: Option<&[u8]>,
+    bindings: &BTreeMap<InputId, Binding>,
+    instance: [u8; 32],
+    identity: &SpaceIdentity,
+) -> Vec<(RelationId, [u8; 32])> {
+    let owner = Id::from_bytes(instance);
+    let places = role_places(plan, lock, bindings).into_values();
+    places
+        .flat_map(|FieldUse { relation, .. }| {
+            let state =
+                exec_core::install::space_state(identity, owner, plan.header.lineage, relation);
+            [client::session_key(instance, relation, 0).id, state]
+                .map(|id| (relation, *id.as_bytes()))
+        })
+        .collect()
+}
+
 /// The people that each role names. There are none if not everyone may read who
 /// has the role, so nobody reads what it protects. A name can have an author, as
 /// one that a person chose in a page does.
