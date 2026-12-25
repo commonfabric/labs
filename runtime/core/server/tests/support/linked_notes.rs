@@ -125,6 +125,35 @@ async fn a_cycle_is_cut_for_the_path_that_it_is_on_and_for_no_other() {
     server.stop().await;
 }
 
+/// Each note shows the titles of the others, as a page with the notes that link
+/// to it does. No title depends on another note.
+#[tokio::test]
+async fn notes_that_link_back_show_each_other() {
+    if !plan_loads::alone() {
+        return;
+    }
+    const COUNT: usize = 14;
+    let titled = NOTE.replace(
+        r#"shown:s.title+s.notes.map(n=>isUnavailable(n.note.shown)?"-":"+").join("")"#,
+        "shown:s.title",
+    );
+    assert_ne!(titled, NOTE);
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut notes = Notes::new(&server, &titled, COUNT.try_into().unwrap()).await;
+    for from in 0..COUNT {
+        notes.link(from, (0..COUNT).filter(|&to| to != from)).await;
+    }
+    let started = std::time::Instant::now();
+    let (rows, composed) = notes.open(&server, 0).await;
+    eprintln!("{composed} compositions in {:?}", started.elapsed());
+    for n in 1..COUNT {
+        assert_value(&rows, text(&format!("note {n} ")));
+    }
+    assert!(composed <= COUNT * 2, "{composed}");
+    server.stop().await;
+}
+
 /// A page reads one note through an open reference and through one that only its
 /// owner may know of. What each path gives keeps the label of that path.
 #[tokio::test]

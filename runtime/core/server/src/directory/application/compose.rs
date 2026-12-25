@@ -1773,7 +1773,8 @@ impl<T> Kept<T> {
     }
 }
 
-type KeptInstances<T> = RefCell<BTreeMap<Space, Vec<Kept<T>>>>;
+/// Results by instance, and by whether the instance was composed alone.
+type KeptInstances<T> = RefCell<BTreeMap<(Space, bool), Vec<Kept<T>>>>;
 
 /// The levels from the root of a page to the instance being read or drawn. An
 /// application is on the level below its page and belongs to the same instance.
@@ -1782,6 +1783,10 @@ pub(crate) struct Trail {
     levels: Vec<[u8; 32]>,
     /// Whether it came here from another space.
     crossed: bool,
+    /// Whether the reader of the last instance takes only values that do not
+    /// read through a reference. The instances of this space that such an
+    /// instance refers to are not composed for it.
+    alone: bool,
     indirect: std::rc::Rc<std::cell::Cell<usize>>,
     /// Compositions whose labels are in the dictionary of this read.
     kept: std::rc::Rc<KeptInstances<std::rc::Rc<Composed>>>,
@@ -1799,6 +1804,7 @@ impl Trail {
         Self {
             levels: vec![],
             crossed: false,
+            alone: false,
             indirect: Default::default(),
             kept: Default::default(),
             bytes: Default::default(),
@@ -1899,7 +1905,8 @@ impl Trail {
         compose: impl FnOnce() -> Option<T>,
     ) -> Option<T> {
         let id = *self.levels.last()?;
-        let known = kept.borrow().get(&id).and_then(|kept| {
+        let key = (id, self.alone);
+        let known = kept.borrow().get(&key).and_then(|kept| {
             let mut same = kept.iter().filter(|kept| kept.holds(&self.levels));
             let kept = same.find(|kept| kept.composed.as_ref().is_none_or(&usable))?;
             Some((kept.composed.clone(), kept.reach.clone()))
@@ -1921,7 +1928,7 @@ impl Trail {
         // Another path can read what this one had no count left for.
         if !self.full() {
             let mut kept = kept.borrow_mut();
-            let kept = kept.entry(id).or_default();
+            let kept = kept.entry(key).or_default();
             if kept.len() < MAX_KEPT && composed.as_ref().is_none_or(fits) {
                 kept.push(Kept {
                     depth,
@@ -1970,6 +1977,7 @@ impl Trail {
             return None;
         }
         let mut next = self.clone();
+        next.alone = false;
         next.levels.push(instance);
         self.record(|depth, reach| reach.height = reach.height.max(next.levels.len() - depth));
         Some(next)
@@ -1978,17 +1986,31 @@ impl Trail {
 
 impl Execution<'_> {
     /// Composes an instance that the last one of `trail` refers to, once for all
-    /// paths of the read that give the same result. Returns `None` if it cannot
-    /// be composed, if it closes a cycle, or if it goes too deep.
+    /// paths of the read that give the same result. Its readers take only the
+    /// members of `contracts` from it. Returns `None` if it cannot be composed,
+    /// if it closes a cycle, or if it goes too deep.
     fn referenced(
         &self,
         peer: &Peer,
         id: Space,
         installed: &InstancePlan,
+        contracts: &[&MinimumInterface],
         labels: &mut LabelDictionary,
         trail: &Trail,
     ) -> Option<std::rc::Rc<Composed>> {
-        let below = trail.follow(id)?;
+        let mut below = trail.follow(id)?;
+        let taken = |name: &ExportName| {
+            contracts.iter().any(|c| {
+                let queries = c.queries.values().map(|q| &q.name);
+                let mut names = c.outputs.values().map(|f| &f.name).chain(queries);
+                names.any(|n| name.accepts(n))
+            })
+        };
+        let outputs = installed.plan.interface.outputs.iter();
+        let views = outputs.filter(|(_, output)| taken(&output.name));
+        below.alone = !installed
+            .plan
+            .shows_member_exports(views.map(|(&view, _)| view));
         // A frame that has read a withheld member withholds all that is read of
         // it later.
         let usable = |c: &std::rc::Rc<Composed>| c.frame.world.withheld.read().is_none();
@@ -2488,6 +2510,10 @@ impl Live {
                     ),
                 );
             }
+            // The role above is no member, so a value can read it.
+            if trail.alone {
+                continue;
+            }
             if edges.iter().all(|(row, field, interface)| {
                 matches!(
                     *host.world.rows[row].fields[field].value,
@@ -2523,7 +2549,12 @@ impl Live {
             let mut execution = self.execution();
             execution.render_positions = current.historical.as_ref().map(|render| render.positions);
             let labels = &mut current.labels;
-            let nested = execution.referenced(peer, *id.as_bytes(), &target, labels, trail);
+            let contracts = edges
+                .iter()
+                .map(|(_, _, i)| d.plan.interface.requires.get(i));
+            let contracts = contracts.collect::<Option<Vec<_>>>()?;
+            let nested =
+                execution.referenced(peer, *id.as_bytes(), &target, &contracts, labels, trail);
             let Some(nested) = nested else {
                 for (_, _, interface) in edges {
                     let reason = UnavailableReason::Error;
@@ -2626,8 +2657,14 @@ impl Live {
                             frame
                         } else {
                             let labels = &mut current.labels;
-                            let projection =
-                                execution.referenced(peer, owner, &installed, labels, trail);
+                            let projection = execution.referenced(
+                                peer,
+                                owner,
+                                &installed,
+                                &[contract],
+                                labels,
+                                trail,
+                            );
                             let Some(projection) = projection else {
                                 let reason = UnavailableReason::Error;
                                 let world = &mut host.world;
