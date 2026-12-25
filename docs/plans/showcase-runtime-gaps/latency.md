@@ -25,13 +25,15 @@ Of 44 presses, one is complete before the server answers ("What if?" in Nine Ass
 
 ## Why a press waits
 
-- **32 of 44:** the handler changes only this tab or this person's session, and the browser runs it at once. But for an
+- **31 of 44:** the handler changes only this tab or this person's session, and the browser runs it at once. But for an
   instance that is not the root of its space, the server sends finished views without rows (`|| directory` in
   `core/server/src/exec_core/demand.rs:612`). The browser has nothing to compute the page from, and waits.
+  Every one of the 31 changes a part that also reads a stored list or number.
 - **4 (all of bar-42):** the button is in a child pattern and calls a verb of the parent. The compiler never predicts that
   (`core/compiler/src/lower/view.rs:646`).
 - **7:** the handler reads or writes rows of a list, or needs a wish or a review.
 - **1:** the handler is predicted, but nothing is drawn from it.
+- **1** does not wait: it changes only copies of values of the session.
 
 While it waits, the server computes the whole view again, whatever changed. That is 26% to 75% of its work for a press.
 
@@ -97,9 +99,9 @@ gave the savings above, which has to be counted first.
 
 ### 38. The rows of a short list go to the page
 
-**Fault.** The cause of 32 of the 44 presses above.
+**Fault.** The cause of 31 of the 44 presses above.
 **Build.** Step 1 of labs#11304, and before its other steps. That plan says that step 1 alone shows a person nothing new. From
-reading the code, it completes these 32 presses, because their handlers run in the browser already. **Check that first** with
+reading the code, it completes these 31 presses, because their handlers run in the browser already. **Check that first** with
 the reduced patterns `r1`, `r2` and `r3` in `cases/38-short-lists`.
 **Waits for** the open ruling of REPLICA-10: may the server change from rows to finished views when somebody adds a row that
 the person may not read?
@@ -176,7 +178,7 @@ Computed, not measured:
 
 - **Server on the same machine:** items 34, 35 and 40 bring most pages below 300 ms. Two Sleeves also needs item 42.
 - **Server at 30 ms and 15 Mbit/s:** with items 34, 35, 40, 41 and 42, 250 to 350 ms.
-- **Presses:** items 38 and 39 complete 36 of the 44 before the answer. The other steps of labs#11304 cover most of the rest. A
+- **Presses:** items 38 and 39 complete 35 of the 44 before the answer, and one is complete today. The other steps of labs#11304 cover most of the rest. A
   press that needs a review waits by design and shows that it waits (#11262).
 - **Server's work for a press:** even with all items, the large pages probably miss 1.5 ms. Cheaper single evaluations are the
   subject of #11307 and #11214.
