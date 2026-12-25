@@ -480,6 +480,7 @@ describe("directory instances", { ignore: unavailable }, () => {
         const sockets: WebSocketRoute[] = [];
         let online = Promise.resolve();
         let held: (() => void)[] | undefined;
+        // The most parts that one frame since the last press left out.
         let reused = 0;
         await page.routeWebSocket(/\/ws$/, async (route) => {
           await online;
@@ -488,7 +489,10 @@ describe("directory instances", { ignore: unavailable }, () => {
           server.onMessage((data) => {
             if (typeof data !== "string") {
               const message = decodeServerMessage(new Uint8Array(data));
-              if (message.kind === "frame") reused = reusedParts(message);
+              // The page also gets frames that only answer its own requests.
+              if (message.kind === "frame") {
+                reused = Math.max(reused, reusedParts(message));
+              }
             }
             const deliver = () => route.send(data);
             if (held) held.push(deliver);
@@ -504,6 +508,7 @@ describe("directory instances", { ignore: unavailable }, () => {
           at.locator(`section > i:text-is("${presses} presses")`).waitFor();
         const press = async (from: Page, name: string, seen = [page, peer]) => {
           presses++;
+          reused = 0;
           await from.getByRole("button", { name, exact: true }).click();
           await Promise.all(seen.map(shows));
         };
