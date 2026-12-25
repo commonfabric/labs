@@ -30,12 +30,14 @@ done
 nproc
 bad=0
 [ -n "${ONLY:-}" ] && CASES=("$ONLY") || CASES=("4 6 8 10" ring spaces)
+for ((round = 1; round <= ${ROUNDS:-1}; round++)); do
 for cases in "${CASES[@]}"; do
-  echo "== $cases, load $(cut -d' ' -f1-3 /proc/loadavg)"
+  echo "== $cases, round $round, load $(cut -d' ' -f1-3 /proc/loadavg)"
   # shellcheck disable=SC2086
-  timeout 1800 python3 -I "$work/measure.py" "$work/run-${cases// /-}" "${builds[@]}" $cases || {
+  timeout 1800 python3 -I "$work/measure.py" "$work/run-$round-${cases// /-}" "${builds[@]}" $cases || {
     echo "== ended with status $?"
     bad=1
   }
+done
 done
 exit $bad
