@@ -962,6 +962,9 @@ const isDismissed = (acts: Awaited<ReturnType<typeof sameLeaves>>) =>
  * Ends a leave that the person dismisses. An action of a control records this
  * first, so that no page carries the leave out while this one goes on, and the
  * next page finishes the dismissal if this one goes away.
+ *
+ * The space may never answer, so the person counts as a member until it does.
+ * `asked` settles when Home's list agrees with the answer, or without one.
  */
 async function dismissLeave(
   connect: Connect,
@@ -974,15 +977,26 @@ async function dismissLeave(
     await run.once(dismissal, () => Promise.resolve());
   }
   const [begun] = await leaveRuns(home, { did, membershipId });
-  let instance = begun?.instance ?? "";
-  let entry: Parameters<typeof endLeave>[2] = { membershipId };
-  try {
+  const instance = begun?.instance ?? "";
+  await endLeave(home, { did, membershipId, instance }, { membershipId });
+  for (const { run } of acts) await run.complete();
+  const correct = async () => {
     // The space can have carried the leave out before the page heard of it.
-    ({ instance, entry } = await askSpace(connect, home, did));
-  } catch {
-    // Without an answer the person counts as a member.
-  }
-  await endLeave(home, { did, membershipId, instance }, entry);
+    const { instance, entry } = await askSpace(connect, home, did);
+    if (entry?.membershipId !== membershipId) {
+      await endLeave(home, { did, membershipId, instance }, entry);
+    }
+  };
+  return { asked: correct().catch(() => {}) };
+}
+
+/**
+ * Ends what is left of an earlier dismissal when the person confirms a leave
+ * of the same membership, so that no page takes it for one of the new leave.
+ */
+export async function endDismissal(home: PersonalDirectory, given: Given) {
+  const acts = await sameLeaves(home, given);
+  if (!isDismissed(acts)) return;
   for (const { run } of acts) await run.complete();
 }
 
@@ -1001,7 +1015,7 @@ async function finishLeave(
   const { did, membership } = change;
   const acts = await sameLeaves(home, change);
   if (!pressed && isDismissed(acts)) {
-    return { rest: dismissLeave(connect, home, change) };
+    return { rest: (await dismissLeave(connect, home, change)).asked };
   }
   const space = await askSpace(connect, home, did);
   const { instance, target } = space;
@@ -1138,7 +1152,9 @@ async function showLeave(
     async () => {
       await (await finishLeave(connect, home, change, true))?.rest;
     },
-    () => dismissLeave(connect, home, change),
+    async () => {
+      await dismissLeave(connect, home, change);
+    },
   );
 }
 
@@ -1290,6 +1306,7 @@ export async function proposeSpaceAct(
       proposal,
     );
     try {
+      if (isLeave(proposal)) await endDismissal(home, proposal);
       await home.startSpaceAct(runId, encode(proposal));
       await driveChange(device, connect, home, runId, proposal, proofs);
     } finally {

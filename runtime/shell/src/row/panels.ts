@@ -44,7 +44,7 @@ import {
   projectionFor,
 } from "./pattern-history.ts";
 import { proposalsPanel } from "./proposals.ts";
-import { resumeInterrupted } from "./space-act.ts";
+import { endDismissal, resumeInterrupted } from "./space-act.ts";
 
 export { type Connect, directoryFor, localSpace } from "./membership.ts";
 
@@ -659,6 +659,10 @@ async function drawPanels(
         action(line, "Leave", async () => {
           const instance = await (await connect(space.did)).driver
             .spaceInstance();
+          await endDismissal(personal, {
+            did: space.did,
+            membership: space.membershipId,
+          });
           await leaveRowSpace(await target(space.did, instance), personal);
           location.assign(url(root(principal)));
         });

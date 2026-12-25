@@ -11,7 +11,7 @@ import {
 import { describe, it } from "@commonfabric/test-support/test";
 
 import type { PersonalDirectory } from "../src/row/directory.ts";
-import { resumeInterrupted } from "../src/row/space-act.ts";
+import { endDismissal, resumeInterrupted } from "../src/row/space-act.ts";
 import { membershipTarget } from "../src/row/membership.ts";
 import { installGlobals } from "./browser-globals.ts";
 
@@ -60,6 +60,8 @@ function interruptedLeave() {
     hasVerb: false,
     /** The step of Home at which the page goes away. */
     stopsAt: "",
+    /** Whether the space leaves every question without an answer. */
+    silent: false,
     /** Whether the page goes away before the answer to a leave arrives. */
     losesAnswer: false,
     /** Runs while the verb that a control names for its result is at work. */
@@ -82,6 +84,7 @@ function interruptedLeave() {
   const committed = { kind: "committed" };
   const driver = {
     resolve(address: string) {
+      if (state.silent) return new Promise(() => {});
       if (!state.reachable) throw new Error("Connection lost");
       if (address.endsWith("~root") && !state.hasVerb) {
         return { kind: "notFound" };
@@ -267,6 +270,7 @@ function interruptedLeave() {
   let messages = createElement();
   return {
     state,
+    home,
 
     /** Has Home begin to carry out the Leave, as the first attempt did. */
     begin: (attempt = "first attempt") =>
@@ -502,10 +506,46 @@ describe("resumeInterrupted()", () => {
 
       state.reachable = true;
       expect(await page.press("Dismiss")).toBe(0);
+      // The answer of the space arrives after the notice has gone.
+      await new Promise((resolve) => setTimeout(resolve));
 
       expect(state).toMatchObject({ spaces: [], runs: [], acts: [] });
     });
+
+    it(`dismisses ${controlled ? "the action" : "the run of Home"} when the space never answers`, async () => {
+      using page = interruptedLeave();
+      const { state } = page;
+      if (!controlled) state.acts = [];
+      await page.begin();
+      state.reachable = false;
+      expect(await page.open()).toHaveLength(1);
+
+      state.silent = true;
+      expect(await page.press("Dismiss")).toBe(0);
+      expect(state).toMatchObject({ spaces: listed, runs: [], acts: [] });
+    });
   }
+
+  it("does not take a new Leave for one that was dismissed before", async () => {
+    using page = interruptedLeave();
+    const { state, home } = page;
+    state.reachable = false;
+    await page.begin();
+    await page.open();
+    state.stopsAt = "remove";
+    await expect(page.press("Dismiss")).rejects.toThrow();
+    state.stopsAt = "";
+
+    await endDismissal(home, { did, membership });
+    state.acts.push({ runId: "0a".repeat(32), proposal });
+    await page.begin("second attempt");
+    expect(await page.open()).toEqual([notice]);
+
+    state.reachable = true;
+    expect(await page.open()).toEqual([]);
+    expect(state.log).toEqual(["left"]);
+    expect(state).toMatchObject({ spaces: [], runs: [], acts: [] });
+  });
 
   for (const showActs of [true, false]) {
     it(`never leaves after a dismissal that stopped before Home ended the run, in a page that shows ${showActs ? "" : "no "}actions`, async () => {
