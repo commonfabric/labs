@@ -151,10 +151,25 @@ impl Sessions {
     pub(crate) fn detached(
         principal: PrincipalId,
     ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
+        Self::of_server(|redaction| {
+            chain::direct(principal, None, now(), redaction)
+                .map_err(|_| "Invalid principal of a detached session".into())
+        })
+    }
+
+    /// As [`Self::detached`], with the limits that a session had.
+    pub(crate) fn limited(
+        limits: &chain::SessionLimits,
+    ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
+        Self::of_server(|redaction| chain::limited(limits, redaction))
+    }
+
+    fn of_server(
+        verified: impl FnOnce([u8; 32]) -> HostResult<chain::Verified>,
+    ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
         let random = || random().map_err(|_| "No randomness for a session");
         let token = random()?;
-        let verified = chain::direct(principal, None, now(), random()?)
-            .map_err(|_| "Invalid principal of a detached session")?;
+        let verified = verified(random()?)?;
         let session = Active {
             verified: Arc::new(verified.clone()),
             expires: u64::MAX,

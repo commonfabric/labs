@@ -177,6 +177,8 @@ struct Sequencing {
     /// The plans of the instances that the space could not hold. The log
     /// names each once.
     misfits: std::collections::BTreeSet<PlanHash>,
+    /// The scans that the next commit asks for, with the names of their limits.
+    scan_limits: Vec<(u64, [u8; 32])>,
 }
 
 impl Sequencing {

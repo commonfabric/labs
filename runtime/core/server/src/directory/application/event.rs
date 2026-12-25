@@ -4345,7 +4345,8 @@ impl Execution<'_> {
 
 struct Response {
     queued: QueuedEvent,
-    /// The people whose events began the chains that wait for the answer.
+    /// The people whose events began the chains that wait for the answer. A person
+    /// whose session had limits is named by these limits.
     causes: Vec<PrincipalId>,
     target: EventTarget,
     result: ResponseEvent,
@@ -4907,16 +4908,25 @@ impl Live {
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             // The answer starts what is due as a change of one person does: the
             // first who may write of those who waited for it.
-            let writes =
-                |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
-            let mut people = reply.causes.iter().filter(|&&person| person != NOBODY);
-            let first = people.clone().next();
-            let person = people.find(writes).or(first).copied();
+            let mut people = vec![];
+            for &began in &reply.causes {
+                people.extend(self.continues(began)?);
+            }
+            let writes = |(person, peer): &(PrincipalId, Option<Arc<Peer>>)| {
+                let role = match peer {
+                    Some(peer) => peer.access(&self),
+                    None => self.core.role(*person),
+                };
+                role.is_some_and(Role::can_write)
+            };
+            let first = people.iter().position(writes).unwrap_or(0);
+            let person = people.into_iter().nth(first);
             let nobody = person.is_none() && !reply.causes.is_empty();
-            let person = person.unwrap_or(reply.request.principal);
+            let (person, peer) = person.unwrap_or((reply.request.principal, None));
+            let person = (person, peer.as_deref());
             self.application.response_writer = Some(match nobody {
-                true => RuleWriter::ended(person),
-                false => RuleWriter::new(person, None),
+                true => RuleWriter::ended(person.0),
+                false => RuleWriter::new(person.0, person.1),
             });
             let mut installed = reply.installation(&self, registry)?.ready();
             let lost = installed.is_none() && reply.target.owning_row.is_some();
@@ -4951,12 +4961,15 @@ impl Live {
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 let staged = self.stage_issues(
                     &reply.queued,
-                    (person, None),
+                    person,
                     reply.target.instance,
                     installed,
                     &mut overlay,
                 )?;
-                let mut outbox = super::demand::outbox(self.core.into_store()?)?;
+                let scans = std::mem::take(&mut self.application.sequencing.scan_limits);
+                let store = self.core.into_store()?;
+                crate::directory::restore::record_scan_limits(store.path(), &scans)?;
+                let mut outbox = super::demand::outbox(store)?;
                 let report = requests.receive_with_firings(
                     &mut outbox,
                     reply.queued,
@@ -4974,7 +4987,7 @@ impl Live {
                 if !report.changed.is_empty() {
                     self.publish_response(reply.target.instance)?;
                     if staged {
-                        self = self.drain_issues(None, settings)?.0;
+                        self = self.drain_issues(person.1, settings)?.0;
                     }
                 }
                 continue;
@@ -5007,7 +5020,7 @@ impl Live {
             if let Some(plan) = &installed {
                 staged = self.stage_issues(
                     &reply.queued,
-                    (person, None),
+                    person,
                     reply.target.instance,
                     plan,
                     &mut prepared.0,
@@ -5016,13 +5029,8 @@ impl Live {
             if let Some((target, plan)) = &prepared.2.destination
                 && *target != reply.target.instance
             {
-                staged |= self.stage_issues(
-                    &reply.queued,
-                    (person, None),
-                    *target,
-                    plan,
-                    &mut prepared.0,
-                )?;
+                staged |=
+                    self.stage_issues(&reply.queued, person, *target, plan, &mut prepared.0)?;
             }
             if !matches!(reply.result.response, OutboxResponse::Ok(_))
                 && prepared.0.commit_decision.applied()
@@ -5058,7 +5066,7 @@ impl Live {
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
             if staged {
-                self = self.drain_issues(None, settings)?.0;
+                self = self.drain_issues(person.1, settings)?.0;
             }
             if !report.changed.is_empty() {
                 self.publish_response(reply.target.instance)?;
@@ -5367,6 +5375,7 @@ fn commit_batch(
         overlay
     });
     events.push(queued);
+    let scans = std::mem::take(&mut sequencing.scan_limits);
     let mut signatures = BTreeMap::new();
     let mut signer_keys = BTreeMap::new();
     if let Some(proof) = signed {
@@ -5414,6 +5423,9 @@ fn commit_batch(
                         writer.record_provenance(first, &proof)?;
                     }
                     writer.record_provenance(ingress, &proof)?;
+                }
+                for (scan, limits) in &scans {
+                    writer.record_scan_limits(*scan, limits)?;
                 }
                 effects.commit(writer, ingress, actor, creator_delegate)?;
                 if let Some(settled) = &effects.settles {

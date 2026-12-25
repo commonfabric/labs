@@ -172,6 +172,8 @@ pub(crate) struct Peer {
     held_reads: Mutex<std::collections::BTreeSet<(SpaceId, u32)>>,
     pub(super) rooms:
         Mutex<std::collections::BTreeSet<commonfabric_core_abi::collaborative::Editor>>,
+    /// Set once the catalog has the session's limits.
+    limits_kept: std::sync::OnceLock<()>,
     /// How many refused events the session has logged. The streams of a
     /// routed session share one count.
     refusals_logged: std::sync::OnceLock<Arc<AtomicUsize>>,
@@ -277,6 +279,7 @@ impl Peer {
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
                 held_reads: Mutex::default(),
+                limits_kept: Default::default(),
                 rooms: Mutex::default(),
                 refusals_logged: Default::default(),
             }),
@@ -291,13 +294,27 @@ impl Peer {
     /// reads as the instance's creator (VIEW-90). A call from another space uses
     /// it to act as its person (XSPACE-70). Nothing is sent to it.
     pub(super) fn detached(principal: PrincipalId) -> HostResult<Arc<Self>> {
-        let (registry, verified, token) = crate::lifecycle::Sessions::detached(principal)?;
+        Self::of_server(crate::lifecycle::Sessions::detached(principal)?)
+    }
+
+    /// As [`Self::detached`], for work that a session with these limits left. It
+    /// has the narrower of these limits and what the person may do now.
+    pub(super) fn limited(
+        limits: &crate::lifecycle::chain::SessionLimits,
+    ) -> HostResult<Arc<Self>> {
+        Self::of_server(crate::lifecycle::Sessions::limited(limits)?)
+    }
+
+    fn of_server(
+        (registry, verified, token): (crate::lifecycle::Sessions, Verified, [u8; 32]),
+    ) -> HostResult<Arc<Self>> {
+        let principal = verified.access_principal();
         let authority = commonfabric_core_address::Authority::new("localhost", None)
             .map_err(|_| "Invalid authority of a detached session")?;
         let session = Session {
             principal,
             session_signing_key: principal.0,
-            acts_for: false,
+            acts_for: verified.acts_for(),
         };
         let identity = (token, authority);
         let limits = Limits::default();
@@ -1201,15 +1218,18 @@ impl Live {
     }
 }
 
-/// Stands for the person who began a chain where no session can lend the chain
-/// its authority. No key has this digest.
+/// Stands for the person who began a chain where the limits of their session are
+/// not known. No key has this digest.
 pub(super) const NOBODY: PrincipalId = PrincipalId([0; 32]);
 
-// Only a live verified session can supply narrowed authority. Persist
-// its identity and attribution, never a reusable credential.
+// Persist the limits and the attribution of a session, never a reusable
+// credential.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct RuleWriter {
     pub actor: PrincipalId,
+    /// The name of the session's limits, which the catalog keeps. An earlier
+    /// server stored the number of the session, whose limits nobody knows once
+    /// the session has ended.
     pub session: Option<SpaceId>,
     pub proof: Option<commonfabric_core_store::space::Provenance>,
     /// The presses that began the chain of the change, by their `press_id`.
@@ -1218,8 +1238,8 @@ pub(super) struct RuleWriter {
     pub presses: Vec<String>,
 }
 
-/// Two are equal if the changes came from the same person and session, whatever
-/// presses began them.
+/// Two are equal if the changes came from the same person with the same limits,
+/// whatever presses began them.
 impl PartialEq for RuleWriter {
     fn eq(&self, other: &Self) -> bool {
         (self.actor, self.session, &self.proof) == (other.actor, other.session, &other.proof)
@@ -1238,20 +1258,14 @@ impl RuleWriter {
     pub(super) fn new(actor: PrincipalId, peer: Option<&Peer>) -> Self {
         Self {
             actor,
-            session: peer
-                .filter(|p| {
-                    !p.verified.unrestricted()
-                        || !p.verified.chain().is_empty()
-                        || p.verified.has_read_grant()
-                })
-                .map(|p| p.id),
+            session: peer.and_then(|p| p.verified.limits()).map(|(id, _)| *id),
             proof: peer.and_then(Peer::provenance),
             presses: vec![],
         }
     }
 
-    /// The writer of an act whose limited session has ended. No session has
-    /// this ID, so none can lend its authority to the act.
+    /// The writer of an act whose limits are not known. No limits have this name,
+    /// so nothing runs for the person.
     pub(super) fn ended(actor: PrincipalId) -> Self {
         Self {
             actor,
@@ -1263,14 +1277,14 @@ impl RuleWriter {
 
     const ENDED: SpaceId = [0; 32];
 
-    /// The person for whom the answer to a request can continue the chain of this
-    /// act: nobody, if the act has the limits of a session other than `peer`,
-    /// which is then no longer open.
-    pub(super) fn began(&self, peer: Option<&Peer>) -> PrincipalId {
-        let open = |session| peer.is_some_and(|peer| peer.id == session && peer.active());
-        match self.session.is_none_or(open) {
-            true => self.actor,
-            false => NOBODY,
+    /// For whom the answer to a request can continue the chain of this act: the
+    /// person, or the name of the limits that the act had. Nobody, if the limits
+    /// are not known.
+    pub(super) fn began(&self) -> PrincipalId {
+        match self.session {
+            None => self.actor,
+            Some(id) if crate::lifecycle::chain::names_limits(&id) => PrincipalId(id),
+            Some(_) => NOBODY,
         }
     }
 }
@@ -3099,6 +3113,9 @@ impl Shared {
         mut writer: Option<RuleCause>,
     ) -> HostResult<()> {
         let cut = self.unpublished_cut(home);
+        if let Some(peer) = writer.as_ref().and_then(|cause| cause.peer.as_ref()) {
+            self.keep_limits(peer)?;
+        }
         let presses = self.pressed.lock().unwrap().remove(&home);
         if let (Some(cause), Some(presses)) = (&mut writer, presses) {
             // The readers already know the changes up to this position.
@@ -3145,6 +3162,20 @@ impl Shared {
         if cut.is_some() {
             self.push_watches(home);
             self.cold.lock().unwrap().advanced(home, &self.catalog)?;
+        }
+        Ok(())
+    }
+
+    /// Keeps the limits of a session before anything is stored that names them.
+    pub(super) fn keep_limits(&self, peer: &Peer) -> HostResult<()> {
+        // The server's own session has them from the catalog.
+        if !peer.detached
+            && peer.limits_kept.get().is_none()
+            && let Some((id, limits)) = peer.verified.limits()
+        {
+            self.catalog
+                .keep_limits(id, limits, crate::lifecycle::now())?;
+            let _ = peer.limits_kept.set(());
         }
         Ok(())
     }
@@ -3689,7 +3720,14 @@ impl Shared {
         let peer = turn
             .peer
             .as_ref()
-            .filter(|p| RuleWriter::new(p.session.principal, Some(p)) == *writer);
+            .filter(|p| RuleWriter::new(p.session.principal, Some(p)) == *writer)
+            .cloned();
+        // The session can have ended. Its limits still hold for what it caused.
+        let peer = match (peer, writer.session) {
+            (None, Some(limits)) => live.limited(limits)?,
+            (peer, _) => peer,
+        };
+        let peer = peer.as_ref();
         let before = self.last_cut(space)?;
         // The source can change while the rules wait for a turn.
         let current = turn.current && !self.catalog.superseded(&turn.cause)?;
@@ -6587,13 +6625,11 @@ impl Shared {
 impl Peer {
     /// LIFE-84 also records the signing instrument of a represented session.
     pub(super) fn creator_delegate(&self) -> Option<PrincipalId> {
-        let link = self.verified.chain().last()?;
-        let delegate = if self.verified.acts_for() {
-            self.verified.principal()
-        } else {
-            &link.delegate
-        };
-        Some(PrincipalId(delegate.digest()))
+        let delegate = self.verified.last_delegate()?;
+        Some(match self.verified.acts_for() {
+            true => PrincipalId(self.verified.principal().digest()),
+            false => delegate,
+        })
     }
 
     pub(crate) fn provenance(&self) -> Option<commonfabric_core_store::space::Provenance> {
@@ -15907,7 +15943,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     /// The session covers one space. It ends while the events of its commit wait
-    /// for their allowance, and the next attempt leaves some of them again.
+    /// for their allowance. The next attempt sends one and leaves the other.
     #[tokio::test]
     async fn a_held_event_keeps_the_limits_of_its_session() -> HostResult<()> {
         use super::super::restore::deferred_scan;
@@ -18707,7 +18743,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
         let writers: [(Writer<'_>, usize); 3] = [
             (&|peer| RuleWriter::new(person(peer), None), 1),
             (&|peer| RuleWriter::ended(person(peer)), 0),
-            // The session was still open when it changed the board.
+            // An earlier server stored the number of a session with limits.
             (&limited, 0),
         ];
         for (n, (writer, agents)) in writers.into_iter().enumerate() {
@@ -18951,22 +18987,42 @@ export const Page=pattern((s:PatternState<State>)=>({
         Ok(())
     }
 
-    /// What runs the rules can still hold the connection of a session that has
-    /// ended.
+    /// What a session caused goes on with its limits, also after the session has
+    /// ended. A session with all access of its person has none.
     #[tokio::test]
-    async fn a_session_with_limits_lends_its_authority_only_while_it_is_open() -> HostResult<()> {
+    async fn the_limits_of_a_session_outlast_it() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (lease, peer, _output) = connect(&host);
-        let actor = peer.session.principal;
-        let writer = RuleWriter {
-            actor,
-            session: Some(peer.id),
-            proof: None,
-            presses: vec![],
-        };
-        assert_eq!(writer.began(Some(&peer)), actor);
+        let (_lease, person, _output) = connect(&host);
+        let actor = person.session.principal;
+        assert!(person.verified.limits().is_none());
+        assert_eq!(RuleWriter::new(actor, Some(&person)).began(), actor);
+
+        let (lease, delegate, _replies) = connect_writer(&host, AuthorityCase::DelegateToPublic);
+        let writer = RuleWriter::new(actor, Some(&delegate));
+        let (id, limits) = delegate.verified.limits().unwrap().clone();
+        assert_eq!(writer.began(), PrincipalId(id));
         drop(lease);
-        assert_eq!(writer.began(Some(&peer)), NOBODY);
+        let kept = rmp_serde::from_slice(&rmp_serde::to_vec(&*limits)?)?;
+        let later = Peer::limited(&kept)?;
+        assert!(later.active() && later.detached && later.session.acts_for);
+        assert_eq!(later.session.principal, actor);
+        assert!(RuleWriter::new(actor, Some(&later)) == writer);
+        assert_eq!(later.provenance(), delegate.provenance());
+        assert_eq!(later.creator_delegate(), delegate.creator_delegate());
+        let own = commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
+                crate::auth::did(&actor.0),
+            )]],
+            ..Default::default()
+        };
+        assert!(person.verified.admits_label(&own));
+        assert!(!later.verified.admits_label(&own));
+
+        // An earlier server stored the number of the session.
+        let session = Some(delegate.id);
+        let older = RuleWriter { session, ..writer };
+        assert_eq!(older.began(), NOBODY);
+        assert_eq!(RuleWriter::ended(actor).began(), NOBODY);
         Ok(())
     }
 
@@ -19987,7 +20043,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             panic!("{} causes", causes.len())
         };
         assert!(cause.writer.actor == other.session.principal);
-        let limited = (role == Role::Writer).then_some(other.id);
+        let limits = other.verified.limits().map(|(id, _)| *id);
+        let limited = limits.filter(|_| role == Role::Writer);
         assert_eq!(cause.writer.session, limited);
         assert_eq!(cause.writer.proof.is_some(), limited.is_some());
         Ok(())

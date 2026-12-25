@@ -1373,7 +1373,27 @@ pub(super) fn unpin_issue(database: &Path, cause: i64, target: EventTarget) -> H
     Ok(())
 }
 
+/// As the commit does for the scans that it asks for. Some answers are committed
+/// where no batch can record more. The record is then written before the commit.
+pub(super) fn record_scan_limits(
+    database: &Path,
+    scans: &[(u64, super::SpaceId)],
+) -> HostResult<()> {
+    if scans.is_empty() {
+        return Ok(());
+    }
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    for (ingress, limits) in scans {
+        let row = params![ingress, limits];
+        tx.execute("INSERT OR REPLACE INTO scan_limits VALUES(?,?)", row)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Records that a chain that `person` began waits for the answers to `requests`.
+/// `person` can be the name of the limits of the session that began it.
 /// A request is named by its stored response, or by the random seed of the event
 /// that made it. The record is written before the commit that makes a request, so
 /// the answer always finds it. If that commit fails, the record has no request.

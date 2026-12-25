@@ -21,7 +21,7 @@ impl Store {
                 'deferred_issue_scans','finish_deferred_scan','issue_writers',
                 'queued_issues','issue_cause','consume_queued_issue',
                 'issue_sources','issue_source','consume_issue_source',
-                'request_causes'))=16
+                'request_causes','scan_limits','finish_limited_scan'))=18
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
@@ -107,8 +107,15 @@ impl Store {
             .pop())
     }
 
+    /// The name of the limits that the event which asked for this scan had.
+    pub fn scan_limits(&self, ingress: u64) -> Result<Option<[u8; 32]>> {
+        let limits = "SELECT limits FROM scan_limits WHERE ingress=?";
+        Ok(self.db.query(limits, [ingress], |r| r.get(0))?.pop())
+    }
+
     /// The people whose chains wait for the answer to a request, in the order in
-    /// which they came to it. `request` is the identifier of the stored response,
+    /// which they came to it. A person whose session had limits is named by these
+    /// limits. `request` is the identifier of the stored response,
     /// or the random seed of the event of a call that made the request.
     pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<PrincipalId>> {
         self.db.query(
@@ -316,6 +323,10 @@ const ORIGINS: &str = "
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS issue_source ON issue_sources(source);
       CREATE TABLE IF NOT EXISTS request_causes(request BLOB, person BLOB, PRIMARY KEY(request, person));
+      CREATE TABLE IF NOT EXISTS scan_limits(ingress INTEGER PRIMARY KEY, limits BLOB NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS finish_limited_scan AFTER UPDATE OF outcome ON events
+      WHEN OLD.outcome IS NULL AND NEW.outcome IS NOT NULL AND OLD.retry_key IS NULL
+      BEGIN DELETE FROM scan_limits WHERE ingress=NEW.ingress; END;
       CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN

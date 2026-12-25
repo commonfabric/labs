@@ -161,9 +161,52 @@ pub struct Event<'a> {
     pub evidence: Option<Gesture<'a>>,
 }
 
+/// What a session may do, kept for work that goes on without the session, such as
+/// what follows the answer to a request. It is no credential: it holds no key and
+/// no signature, and nobody can open a session with it.
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionLimits {
+    /// The person. What they may do when the work runs limits it too.
+    pub issuer: PrincipalId,
+    principal: PrincipalId,
+    acts_for: bool,
+    #[serde(with = "serde_bytes")]
+    scope: Vec<u8>,
+    stated_reads: bool,
+    delegations: Vec<DelegationId>,
+    /// The delegate of the last link.
+    delegate: Option<PrincipalId>,
+    /// Whether the session could also read as another person. The work cannot.
+    read_grant: bool,
+}
+
+/// Starts the names of limits. The digest of a person's key does not start with
+/// it, except by a chance of 2^-64.
+const LIMITS: [u8; 8] = *b"\0limits\0";
+
+/// Whether `id` names the limits of a session, and not a session or a person.
+pub(crate) fn names_limits(id: &[u8; 32]) -> bool {
+    id.starts_with(&LIMITS)
+}
+
+impl SessionLimits {
+    /// The name of these limits. Sessions with the same limits share it.
+    fn id(&self) -> [u8; 32] {
+        let bytes = rmp_serde::to_vec(self).expect("limits of a session");
+        let mut id = commonfabric_core_identity::sha256(&bytes);
+        id[..LIMITS.len()].copy_from_slice(&LIMITS);
+        id
+    }
+}
+
+/// The name of a session's limits, and the limits.
+type Named = ([u8; 32], Arc<SessionLimits>);
+
 /// RULING-PENDING(IDENT-12) No serialization or diagnostic dump of the chain.
 #[derive(Clone)]
 pub struct Verified {
+    /// Computed once. None where the session has all access of its person.
+    limits: Arc<std::sync::OnceLock<Option<Named>>>,
     pub(crate) invocation: Arc<std::sync::Mutex<Option<super::interaction::Evidence>>>,
     pub(crate) renders: Arc<std::sync::Mutex<super::interaction::Renders>>,
     pub(crate) live_edits: bool,
@@ -284,6 +327,7 @@ pub(crate) fn direct(
     let authority =
         verify_chain(&[], &signer, None, time, |_| false).map_err(|_| Refused::Authentication)?;
     Ok(Verified {
+        limits: Default::default(),
         invocation: Default::default(),
         renders: Default::default(),
         live_edits: false,
@@ -303,6 +347,20 @@ pub(crate) fn direct(
         links: vec![],
         policy: policy.cloned(),
     })
+}
+
+/// The access that a session with these limits had. It does not end with the
+/// session or with its delegation: the space accepted the work before (IDENT-20).
+pub(crate) fn limited(limits: &SessionLimits, redaction: [u8; 32]) -> HostResult<Verified> {
+    let direct = direct(limits.issuer, None, 0, redaction);
+    let mut verified = direct.map_err(|_| "Invalid person of a session's limits")?;
+    verified.authority.principal = MlDsa65Did::from_digest(limits.principal.0);
+    verified.authority.acts_for = limits.acts_for;
+    verified.authority.scope = Scope::decode(&limits.scope)?;
+    verified.stated_reads = limits.stated_reads;
+    let named = Some((limits.id(), Arc::new(limits.clone())));
+    verified.limits = Arc::new(named.into());
+    Ok(verified)
 }
 
 /// Verifies an `open` on a connection that has presented `keys`. On success
@@ -479,6 +537,7 @@ pub(crate) fn verify_delegated(
         })
         .transpose()?;
     Ok(Verified {
+        limits: Default::default(),
         invocation: Default::default(),
         renders: Default::default(),
         live_edits: false,
@@ -699,6 +758,35 @@ impl Verified {
         &self.links
     }
 
+    /// The limits of this session with their name, or None if it has all access
+    /// of its person and nothing that could end.
+    pub(crate) fn limits(&self) -> Option<&Named> {
+        let limits = || {
+            if self.unrestricted() && self.links.is_empty() && self.read.is_none() {
+                return None;
+            }
+            let digest = |id: &MlDsa65Did| PrincipalId(id.digest());
+            let scope = self.authority.scope.encode();
+            let limits = SessionLimits {
+                issuer: self.access_principal(),
+                principal: digest(self.principal()),
+                acts_for: self.acts_for(),
+                scope: scope.expect("the scope of a verified session"),
+                stated_reads: self.stated_reads,
+                delegations: self.links.iter().map(|link| link.id).collect(),
+                delegate: self.links.last().map(|link| digest(&link.delegate)),
+                read_grant: self.has_read_grant(),
+            };
+            Some((limits.id(), Arc::new(limits)))
+        };
+        self.limits.get_or_init(limits).as_ref()
+    }
+
+    /// The delegate of the last link, also where only the limits are left.
+    pub(crate) fn last_delegate(&self) -> Option<PrincipalId> {
+        self.limits()?.1.delegate
+    }
+
     pub(crate) fn publish(&self, record: &Revocation) -> HostResult<()> {
         self.policy
             .as_ref()
@@ -793,6 +881,7 @@ impl Verified {
     pub(crate) fn capped_at_reader(mut self) -> Self {
         let role = &mut self.authority.scope.role;
         *role = (*role).min(Ceiling::Reader);
+        self.limits = Default::default();
         self
     }
 
@@ -938,7 +1027,10 @@ impl Verified {
     pub(crate) fn provenance(&self) -> Option<Provenance> {
         self.authority.acts_for.then(|| Provenance {
             issuer: self.access_principal(),
-            delegations: self.links.iter().map(|l| l.id).collect(),
+            delegations: match self.limits() {
+                Some((_, limits)) => limits.delegations.clone(),
+                None => vec![],
+            },
         })
     }
 }

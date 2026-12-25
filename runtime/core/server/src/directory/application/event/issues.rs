@@ -203,13 +203,23 @@ impl Live {
         }
         // The answer to a request that nobody waits for lends no authority.
         let answer = self.application.response_writer.as_ref();
-        let limited = answer.is_some_and(|writer| peer.is_none() && writer.session.is_some());
-        let handler = if limited || RuleWriter::new(person, peer).session.is_some() {
-            RESTRICTED_SCAN
-        } else {
-            ISSUE_SCAN
+        let limits = match peer {
+            Some(_) => RuleWriter::new(person, peer).session,
+            None => answer.and_then(|writer| writer.session),
         };
-        self.stage_internal((source, person), instance, hash.0, handler, overlay)?;
+        let handler = match limits {
+            Some(_) => RESTRICTED_SCAN,
+            None => ISSUE_SCAN,
+        };
+        let scan = self.stage_internal((source, person), instance, hash.0, handler, overlay)?;
+        if let (Some(scan), Some(limits)) = (scan, limits) {
+            if let (Some(peer), Some(directory)) = (peer, self.application.directory.upgrade()) {
+                directory.keep_limits(peer)?;
+            }
+            let limits = Some(limits).filter(crate::lifecycle::chain::names_limits);
+            let named = limits.map(|limits| (scan, limits));
+            self.application.sequencing.scan_limits.extend(named);
+        }
         Ok(true)
     }
 
@@ -288,9 +298,26 @@ impl Live {
                 scan.targets.extend(pinned.into_iter().filter(own));
             }
             let peer = peer.filter(|p| p.session.principal == actor && p.active());
+            // The session can have ended. Its limits still hold for what it caused.
+            let limits = match &retained {
+                Some(scan) => scan.writer.session,
+                None if target.handler == RESTRICTED_SCAN => {
+                    self.core.store().scan_limits(ingress)?
+                }
+                None => None,
+            };
+            let kept;
+            let peer = match limits {
+                Some(id) if RuleWriter::new(actor, peer).session != limits => {
+                    kept = self.limited(id)?;
+                    kept.as_deref()
+                }
+                // An earlier server did not store the limits.
+                None if target.handler == RESTRICTED_SCAN => None,
+                _ => peer,
+            };
             let writer = RuleWriter::new(actor, peer);
-            // A retry keeps the limits of the session that caused the scan, also
-            // after that session has ended.
+            // A retry keeps the limits of the session that caused the scan.
             let cause = retained.as_ref().map(|scan| scan.writer.clone());
             let ended = target.handler == RESTRICTED_SCAN && writer.session.is_none();
             let mut scan = LocalScan {
@@ -344,7 +371,7 @@ impl Live {
                 let fired;
                 let deferred;
                 (self, fired, deferred) = self.evaluate_issues(
-                    (scan.writer.began(peer), admitted.then_some((actor, peer))),
+                    (scan.writer.began(), admitted.then_some((actor, peer))),
                     (target.instance, &installed),
                     None,
                     (Some(&mut scan), None),
@@ -512,7 +539,7 @@ impl Live {
             let changed;
             let deferred;
             (self, changed, deferred) = self.evaluate_issues(
-                (writer.began(peer), person),
+                (writer.began(), person),
                 (target, &installed),
                 None,
                 (
@@ -688,8 +715,12 @@ impl Live {
             return Ok((self, false, None));
         }
         let actor = peer.session.principal;
+        if let Some(directory) = self.application.directory.upgrade() {
+            directory.keep_limits(peer)?;
+        }
+        let began = RuleWriter::new(actor, Some(peer)).began();
         let (mut live, changed, held) = self.evaluate_issues(
-            (actor, Some((actor, Some(peer)))),
+            (began, Some((actor, Some(peer)))),
             (instance, installed),
             Some(view),
             (None, None),
@@ -789,6 +820,32 @@ impl Live {
             &mut projected.labels,
         );
         Some((projected, sent))
+    }
+
+    /// The server's own session with the limits of this name, or None if the
+    /// server does not know them.
+    pub(in crate::directory) fn limited(&self, limits: SpaceId) -> HostResult<Option<Arc<Peer>>> {
+        let Some(directory) = self.application.directory.upgrade() else {
+            return Ok(None);
+        };
+        let limits = directory.catalog.limits(&limits)?;
+        limits.map(|limits| Peer::limited(&limits)).transpose()
+    }
+
+    /// For whom a chain goes on that `began` names, with their limits. None if the
+    /// limits are not known.
+    pub(super) fn continues(
+        &self,
+        began: PrincipalId,
+    ) -> HostResult<Option<(PrincipalId, Option<Arc<Peer>>)>> {
+        if began == NOBODY {
+            return Ok(None);
+        }
+        if !crate::lifecycle::chain::names_limits(&began.0) {
+            return Ok(Some((began, None)));
+        }
+        let limited = self.limited(began.0)?;
+        Ok(limited.map(|peer| (peer.session.principal, Some(peer))))
     }
 
     /// The creator of `instance` and the server's own session for them, while
@@ -1290,8 +1347,9 @@ impl Live {
                         // The host records a refusal itself, because the
                         // person's session may have ended.
                         let caller = peer.filter(|p| first && !p.detached);
-                        if !first {
+                        if caller.is_none() {
                             prepared.2.writer = peer.and_then(Peer::provenance);
+                            prepared.2.creator_delegate = peer.and_then(Peer::creator_delegate);
                         }
                         if !prepared.1.is_empty() {
                             let event = BTreeSet::from([queued.random_seed]);
@@ -1438,18 +1496,20 @@ impl Live {
         request: [u8; 32],
         handler: u32,
         overlay: &mut EventOverlay,
-    ) -> HostResult<()> {
+    ) -> HostResult<Option<u64>> {
         let target = EventTarget {
             instance,
             handler,
             owning_row: Some(request),
         };
         let time = source.admitted_at_ms;
+        let mut staged = None;
         if let Some(Admission::New(next)) = self
             .application
             .reserved()?
             .admit(principal, target, None, time, time)?
         {
+            staged = Some(next.ingress());
             overlay
                 .rule_firings
                 .push(commonfabric_core_store::sequencer::RuleFiring {
@@ -1460,7 +1520,7 @@ impl Live {
                     target: target.encode(),
                 });
         }
-        Ok(())
+        Ok(staged)
     }
 
     /// The durable handoff names only the source row. Read its latest state

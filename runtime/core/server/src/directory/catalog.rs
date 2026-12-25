@@ -224,6 +224,8 @@ impl Catalog {
                 peer BLOB,source_space BLOB,consumer BLOB,watch BLOB,registration BLOB NOT NULL,upstream INTEGER NOT NULL,
                 PRIMARY KEY(peer,source_space,consumer,watch,upstream)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS watched_sources ON rule_watches(source_space);
+            CREATE TABLE IF NOT EXISTS session_limits(
+                id BLOB PRIMARY KEY, limits BLOB NOT NULL, used_at INTEGER NOT NULL) WITHOUT ROWID;
         ")?;
         for table in ["rule_intents", "rule_queue"] {
             let named = "SELECT 1 FROM pragma_table_info(?) WHERE name='presses'";
@@ -1080,6 +1082,40 @@ impl Catalog {
 
     pub(super) fn parked_downstream(&self, source: SpaceId) -> HostResult<usize> {
         Ok(self.db().query_row("SELECT count(DISTINCT consumer) FROM dep_edges WHERE source_space=? AND NOT EXISTS (SELECT 1 FROM active WHERE space_id=consumer)",[source],|r|r.get(0))?)
+    }
+
+    /// Keeps the limits of a session under their name. A session that is opened
+    /// later with the same limits renews them.
+    pub(super) fn keep_limits(
+        &self,
+        id: &SpaceId,
+        limits: &crate::lifecycle::chain::SessionLimits,
+        time: u64,
+    ) -> HostResult<()> {
+        /// How long limits are kept after a session last used them. A request
+        /// expires long before that.
+        const KEPT_MS: u64 = 90 * 86_400_000;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let end = time.saturating_sub(KEPT_MS);
+        tx.execute("DELETE FROM session_limits WHERE used_at<?", [end])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO session_limits(id,limits,used_at) VALUES(?,?,?)",
+            params![id, rmp_serde::to_vec(limits)?, time],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn limits(
+        &self,
+        id: &SpaceId,
+    ) -> HostResult<Option<crate::lifecycle::chain::SessionLimits>> {
+        let limits = "SELECT limits FROM session_limits WHERE id=?";
+        let limits: Option<Vec<u8>> = self.db().query_row(limits, [id], |r| r.get(0)).optional()?;
+        Ok(limits
+            .map(|bytes| rmp_serde::from_slice(&bytes))
+            .transpose()?)
     }
 
     pub(super) fn queue_rules(
