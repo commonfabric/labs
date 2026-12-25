@@ -86,44 +86,23 @@ An ordinary pattern needs only these declarations:
 
 ## Changes
 
-1. **A stored value has the readers of its place, bound to who stored it**, if
-   the declaration of its readers (`Confidential`) has an atom of
-   `ContextValue::Principal`. `MaxConfidentiality` is no such declaration. It
-   only limits what may be written, and lies in `write_ceiling`, while the
-   readers lie in `existence`, `declared_floor` and `floor`. So the owner of a
-   Home still reads the offers that others send. `create_row` joins the resolved
-   policy of the collection into the row's existence, and that of the collection
-   and the field into each field; `write_field` does the latter. They take it
-   from `world.policies`, not from `world.existence`, where the server also
-   joins labels of rows that this person may not know
-   (`application/mod.rs:1913`). A stored value then names its own readers, so
-   `observes_replaced` (`ir/src/plan/mod.rs`) no longer looks at the declared
-   readers. It keeps `Text`, and a list whose `write_ceiling` names the acting
-   person. The same goes into
-   `reference/src/plan_exec/machine/state.rs` and the initial rows
-   (`server/src/exec_core/seed.rs`, `workloads/src/pattern_test/setup.rs`).
-   - _The person_ is `Machine::principal()`, whose session it is: Ada for their
-     own event, for an agent of Ada and for the answer to Ada's request, and
-     whoever installs for initial rows. A write without a person is refused, as
-     `readers` (`exec/src/cfc/mod.rs:585`) already does.
-   - _A clause that also names a role_ is stored with the members that the role
-     has at the write, as labeled events are today. A known limit: a new baker
-     does not read reviews from before, and a former baker still does. Other
-     declarations are joined at each read and follow the role. _Later:_ an atom
-     for the role in that instance, looked up when somebody reads, like
-     `Space(S)` of plan 2 (statement 4 of the guide).
-   - _Patterns:_ `NewReview` of the bakery loses its labels. The outputs of Home
-     and `directory.tsx` ask who reads before they read (`viewer ===
-     state.owner`), so a visitor gets an empty list.
+1. **A stored value has the readers of its place, also where they include a
+   role.** A write stores each clause that names the acting person and no role,
+   with that person in it (LABEL-130). A clause that also names a role, such as
+   "me or the baker", is evaluated at each read with the reader as the acting
+   person, so every member of the space reads the value unless the value brings
+   a label of its own.
+   - _The clause_ has to be stored with an atom for the role in that instance,
+     which is looked up when somebody reads, like `Space(S)` of plan 2 (statement
+     4 of the guide). A new baker then reads reviews from before, and a former
+     one no longer does. `create_row` and `write_field` take the person from
+     `Machine::person()`, as LABEL-130 does.
+   - _Patterns:_ `NewReview` of the bakery loses its labels.
 
-   _Tests:_ `a_listing_leaves_out_the_rows_a_member_may_not_see`
-   (`workloads/tests/pattern_test.rs`) without labels in `Added`: Ada reads two
-   reviews, Ben his own; again after change 5 of plan 2, which takes the
-   existence label before the fields. `server/tests/gesture_delivery.rs`: the
-   baker reads all; an agent of Ada adds one that Ben does not see.
-   `home/home.test.tsx`: a visitor gets no `agentRuns`, and the owner reads an
-   offer that a stranger sent. _Person:_ a private review is private. +190 −40.
-   Depends on nothing.
+   _Tests:_ `server/tests/gesture_delivery.rs`: the baker reads all, and an
+   agent of Ada adds one that Ben does not see; then somebody else becomes the
+   baker. _Person:_ a review for its author and the baker is private without a
+   label on the event. Depends on nothing.
 
 2. **One text for each refusal.** A new `compiler/src/advice.rs` takes the
    place, the source of the value and the kernel's answer, and returns the

@@ -275,8 +275,8 @@ Checks run in four places:
   LABEL-24 and LABEL-99. For the values given at an installation it is
   whoever installs. A default in a pattern's source has no writer and gets
   no clause, and neither does a field that each principal has for itself. A
-  role in the clause is stored with the members it has at the write. The
-  clause is added after the event is admitted, so it does not limit the
+  clause that also names a role is not stored, and is evaluated at each read
+  with the reader as the acting principal. The clause is added after the event is admitted, so it does not limit the
   other writes of the event. This requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
 - **LABEL-131.** A write that replaces a value in such a place does not
@@ -1306,7 +1306,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   store have no label of their own. One person, their agent and a second
   person each add a row and write the field. Each person and their agent
   read their own rows, and the field while they wrote it last. A person whom
-  the declaration also names by a role reads all of it. The same holds after
+  the declaration does not name reads none of it. The same holds after
   a restart, for a value given at the installation, and for one that a
   handler gives to a new instance. A shared field that the same event writes
   stays readable to everyone. A private fact cannot decide that another
