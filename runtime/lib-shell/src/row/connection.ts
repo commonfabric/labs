@@ -96,7 +96,12 @@ export async function connectDevice(
           identity,
           message,
           browserSupport,
-          firstView ? ["base", "presence", "first-view"] : ["base", "presence"],
+          [
+            "base",
+            "presence",
+            "first-drawing",
+            ...firstView ? ["first-view" as const] : [],
+          ],
           homeRoot,
         );
         const { message: open } = proof;

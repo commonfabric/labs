@@ -18,7 +18,7 @@ use commonfabric_core_abi::{
     Core,
     describe::{Callable, Describe, Described, ExportKind, Type},
     resolve::{Kind, Resolved, ResolvedMessage},
-    session::{ClientKind, Control, FIRST_VIEW},
+    session::{ClientKind, Control, FIRST_DRAWING, FIRST_VIEW},
 };
 use commonfabric_core_address::Authority;
 use commonfabric_core_exec::roles::{Role, SpaceRoles, Subject};
@@ -561,6 +561,41 @@ async fn opening_an_explicit_presentation_mounts_its_declared_view() {
         panic!("Expected a mounted presentation")
     };
     assert_eq!((first.seq, first.request_id, first.sub_id), (3, 3, 65536));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_opening_view_carries_changes_only_for_a_browser_that_draws_them() {
+    let server = Server::start(plan(), 1, None).await;
+    let address = format!("cf://{}/{}/~root", server.addr, did(&installed::id(1)));
+    for draws in [false, true] {
+        let features: &[&str] = if draws {
+            &[FIRST_VIEW, FIRST_DRAWING]
+        } else {
+            &[FIRST_VIEW]
+        };
+        let (mut browser, reply) = first_view::open_with(
+            server.addr,
+            server.instance,
+            engine_kind(),
+            1,
+            &[address.as_bytes()],
+            features,
+        )
+        .await;
+        let Control::Welcome { offers, .. } = reply else {
+            panic!("Expected a session")
+        };
+        assert_eq!(offers.iter().any(|name| name == FIRST_DRAWING), draws);
+        ResolvedMessage::decode(&receive(&mut browser).await).unwrap();
+        Described::decode(&receive(&mut browser).await).unwrap();
+        let ServerMessage::First(first) =
+            ServerMessage::decode(&receive(&mut browser).await).unwrap()
+        else {
+            panic!("Expected a mounted view")
+        };
+        assert_eq!(first.changes.is_some(), draws);
+    }
     server.stop().await;
 }
 

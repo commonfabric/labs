@@ -55,6 +55,7 @@ import {
   DeviceHandshakeInterrupted,
   DeviceIdentity,
   DirectoryBusy,
+  drawingFor,
   exchangeGenesis,
   guestChannel,
   hostChannel,
@@ -398,7 +399,13 @@ describe("Compiled-row shell", () => {
     };
     expect(interfaceView(page, api)?.view).toBe(5);
     // The page draws the server's changes before its worker is ready.
-    expect(interfaceView(page, api)?.includeChanges).toBe(true);
+    const drawn = interfaceView(page, api)!;
+    expect(drawn.includeChanges).toBe(true);
+    expect(drawingFor(drawn, ["first-view", "first-drawing"])).toEqual(drawn);
+    const plain = { ...drawn, includeChanges: false };
+    expect(drawingFor(drawn, ["first-view"])).toEqual(plain);
+    expect(drawingFor(drawn)).toEqual(plain);
+    expect(drawingFor(plain, ["first-drawing"])).toEqual(plain);
     const wrapped: Described = {
       ...api,
       delegated: true,
