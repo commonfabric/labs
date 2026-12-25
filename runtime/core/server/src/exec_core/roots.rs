@@ -1000,7 +1000,13 @@ impl wish::Root for Snapshot {
                 rows
             }
         };
-        let mut world = client::materialize(&policy, &self.plan(), rows, labels, &classes)?;
+        let complete = |relation| match &self.rows {
+            SnapshotRows::Dynamic { .. } => true,
+            SnapshotRows::Resident { relations, .. } => relations.contains(&relation),
+        };
+        let missing = client::MissingTarget::Gone(&complete);
+        let plan = self.plan();
+        let mut world = client::materialize_with(&policy, &plan, rows, labels, &classes, missing)?;
         if let SnapshotRows::Resident { reader, .. } = &self.rows
             && let Some(directory) = &reader.selection.directory
         {

@@ -4,6 +4,7 @@ use super::*;
 use super::{
     cross_space_verbs::{holds, refused},
     observations::created,
+    part_lookups::{Tab, times},
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{
@@ -39,12 +40,23 @@ pub(super) async fn pattern(owner: &mut Socket, target: Space, source: &str, n: 
 /// Saves a pattern, with the lineage that `space_for_root` names if it is for
 /// the root.
 async fn save_as(owner: &mut Socket, target: Space, source: &str, n: u8, root: bool) -> PlanLock {
-    let (saved, _) = if root {
+    save_lineage(owner, target, source, n, root.then_some([42; 32])).await
+}
+
+/// Saves a pattern, with this lineage if it is given.
+async fn save_lineage(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    n: u8,
+    lineage: Option<[u8; 32]>,
+) -> PlanLock {
+    let (saved, _) = if let Some(lineage) = lineage {
         let bundle = SourceBundle {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source.into())].into(),
             lock: Some(
-                PlanLock::new(hex::encode([42; 32]))
+                PlanLock::new(hex::encode(lineage))
                     .unwrap()
                     .to_json()
                     .unwrap()
@@ -1186,24 +1198,35 @@ async fn by_address(
     }
 }
 
+/// Finds the rows of a list. After that, `tab` can link to them.
+async fn list_rows(
+    server: &Server,
+    tab: &mut Socket,
+    target: Space,
+    (app, items): (Space, u32),
+) -> Vec<[u8; 32]> {
+    let space = format!("cf://{}/{}", server.addr, did(&target.0));
+    lookup_address(tab, space).await;
+    let view = commonfabric_core_server::describe::ROW;
+    let mut listed = vec![];
+    // The list has an identifier too.
+    for id in ids(&rows(tab, app, items, None).await) {
+        let found = read(tab, target, view, preview_parameters(id, None), None).await;
+        if matches!(found, ServerMessage::First(_)) {
+            listed.push(id);
+        }
+    }
+    listed
+}
+
 /// Finds the row of a list that has one. After that, `tab` can link to it.
 pub(super) async fn only_row(
     server: &Server,
     tab: &mut Socket,
     target: Space,
-    (app, items): (Space, u32),
+    items: (Space, u32),
 ) -> [u8; 32] {
-    let space = format!("cf://{}/{}", server.addr, did(&target.0));
-    lookup_address(tab, space).await;
-    let view = commonfabric_core_server::describe::ROW;
-    // The list has an identifier too.
-    for id in ids(&rows(tab, app, items, None).await) {
-        let found = read(tab, target, view, preview_parameters(id, None), None).await;
-        if matches!(found, ServerMessage::First(_)) {
-            return id;
-        }
-    }
-    panic!("no row")
+    list_rows(server, tab, target, items).await[0]
 }
 
 /// A link gives every reader one value, so an update cannot give each person a
@@ -1399,6 +1422,256 @@ export const Page = pattern((s:PatternState<State>)=>({
     assert!(holds(&mine, "second try") && !holds(&mine, "first"));
     let others = rows(&mut other, app, notes, None).await;
     assert!(holds(&others, "nothing") && !holds(&others, "second try"));
+    server.stop().await;
+}
+
+/// An optional field needs no default. Whoever has no value of their own reads
+/// `undefined`, also after they removed it.
+#[tokio::test]
+async fn an_optional_scoped_field_of_a_row_is_absent_until_its_reader_sets_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Confidential,type CurrentPrincipal,type Default,type PerUser,type PerSession,UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type Item = {title:string;note?:PerUser<string>;draft?:PerSession<string>;tag:PerUser<string|undefined>;
+    hint?:PerUser<Private<string>>};
+type State = {items:Default<Item[],[]>;own:PerUser<Private<Default<string,"secret">>>;copy:Default<string,"none">};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"item",note:"given",draft:"typed"});});
+const plain = handler<void,State>((_,s)=>{s.items.push({title:"plain",note:undefined});});
+const clear = handler<void,State>((_,s)=>{for(const item of s.items){item.note=undefined;item.draft=undefined;}});
+const label = handler<void,State>((_,s)=>{for(const item of s.items) item.tag="mine";});
+const keep = handler<void,State>((_,s)=>{for(const item of s.items) item.hint=s.own;});
+const hide = handler<void,State>((_,s)=>{for(const item of s.items) if(s.own==="secret") item.hint=undefined;});
+const publish = handler<void,State>((_,s)=>{for(const item of s.items) s.copy=item.hint??"none";});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), plain:plain(s), clear:clear(s), label:label(s), keep:keep(s), hide:hide(s), publish:publish(s),
+    items:s.items, hints:s.items.map(item=>({hint:item.hint??"no hint"})),
+    notes:s.items.map(({title,note,draft,tag})=>({title,note:note??"nothing",draft:draft??"empty",tag:tag??"unset"})),
+    [UI]: <div>{s.items.map(item=><p>{item.note??"nothing"}{item.draft??"empty"}</p>)}</div>
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    let notes = page.views.active["entry#Page.notes"];
+    let mut other = server.connect(2).await;
+    let reads = async |socket: &mut Socket, present: &[&str], missing: &[&str]| {
+        let seen = rows(socket, app, notes, None).await;
+        for text in present {
+            assert!(holds(&seen, text), "{text}");
+        }
+        for text in missing {
+            assert!(!holds(&seen, text), "{text}");
+        }
+    };
+    invoke_unit(&mut owner, app, "plain", 3).await;
+    reads(&mut owner, &["plain", "nothing", "empty", "unset"], &[]).await;
+    invoke_unit(&mut owner, app, "add", 4).await;
+    invoke_unit(&mut owner, app, "label", 5).await;
+    reads(&mut owner, &["given", "typed", "mine"], &["unset"]).await;
+    let values = ["given", "typed", "mine"];
+    reads(&mut other, &["item", "nothing", "empty", "unset"], &values).await;
+    let other_tab = shows(open(&server, 1, app, &page).await, "given");
+    assert!(!holds(&other_tab.rows, "typed"));
+
+    // An open page and a read by address follow a removal too.
+    let items = (app, page.views.active["entry#Page.items"]);
+    let mut tab = watch(&server, 1, app, &page, "given").await;
+    invoke_unit(&mut owner, app, "clear", 6).await;
+    let delta = direct_delta(&mut tab).await;
+    assert!(holds(&delta, "nothing") && !holds(&delta, "given"));
+    let cleared = ["item", "nothing", "empty", "mine"];
+    reads(&mut owner, &cleared, &["given", "typed"]).await;
+    let listed = list_rows(&server, &mut owner, target, items).await;
+    assert_eq!(listed.len(), 2);
+    for row in listed {
+        for tab in [&mut owner, &mut other] {
+            let read = by_address(&server, tab, target, items, row).await;
+            assert!(!holds(&read, "given"));
+        }
+    }
+
+    // A removal says as much as a value about what it depends on.
+    let hints = page.views.active["entry#Page.hints"];
+    for (name, nonce, hint) in [("keep", 7, "secret"), ("hide", 8, "no hint")] {
+        invoke_unit(&mut owner, app, name, nonce).await;
+        assert!(holds(&rows(&mut owner, app, hints, None).await, hint));
+        let publish = unit_event(&mut owner, app, "publish", nonce + 10).await;
+        let reply = invoke(&mut owner, publish).await;
+        let policy = Some(ReasonClass::Policy);
+        assert_eq!(refused(&reply.replies[0].kind), policy, "{name}");
+    }
+    server.stop().await;
+}
+
+/// Nobody has a value of their own on a branch, so a new row there can only leave
+/// an optional field out.
+#[tokio::test]
+async fn a_new_row_on_a_branch_can_leave_out_an_optional_scoped_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,UI} from "@commonfabric/pattern-language";
+type Item = {title:string;note?:PerUser<string>;draft?:PerSession<string>};
+type State = {items:Default<Item[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"item",note:"given",draft:"typed"});});
+const plain = handler<void,State>((_,s)=>{s.items.push({title:"plain",note:undefined});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), plain:plain(s), items:s.items,
+    [UI]: <div>{s.items.map(item=><p>{item.title}{item.note??"nothing"}</p>)}</div>
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    invoke_unit(&mut owner, app, "add", 3).await;
+    let branch = fork_now(&mut owner, target, 4).await;
+    for (name, nonce, reason) in [("plain", 5, None), ("add", 6, Some(ReasonClass::Policy))] {
+        let call = unit_event(&mut owner, app, name, nonce).await;
+        let call = ClientMessage::Event(call).encode_scoped(Some(branch));
+        let reply = exchange(&mut owner, call.unwrap()).await;
+        let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+        assert_eq!(refused(&frame.replies[0].kind), reason, "{name}");
+    }
+    server.stop().await;
+}
+
+/// A person's own reference to a row brings the row to their page only.
+#[tokio::test]
+async fn a_personal_reference_in_a_row_is_read_by_its_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, target, 10, grant).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,UI} from "@commonfabric/pattern-language";
+interface Choice {title:string}
+type Vote = {title:string;pick?:PerUser<Choice>};
+type State = {choices:Default<Choice[],[]>;votes:Default<Vote[],[]>};
+const add = handler<void,State>((_,s)=>{s.choices.push({title:"soup"});s.votes.push({title:"lunch"});});
+const pick = handler<void,State>((_,s)=>{
+    const choice = s.choices.at(-1);
+    if (choice === undefined) throw new Error("No choice.");
+    for (const vote of s.votes) vote.pick = choice;
+});
+const clear = handler<void,State>((_,s)=>{for(const vote of s.votes) vote.pick = undefined;});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), pick:pick(s), clear:clear(s),
+    [UI]: <div>{s.votes.map(vote=><p>{vote.title}{vote.pick?.title ?? "nothing"}</p>)}</div>
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    let paint = async |server: &Server, viewer| {
+        let tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+        let (_, render) = Tab::show(tab, "votes", app, &page).await;
+        ["lunch", "soup", "nothing"].map(|text| times(&render, text))
+    };
+    invoke_unit(&mut owner, app, "add", 3).await;
+    let (mut open, _) = Tab::open(&server, "votes", app, &page).await;
+    invoke_unit(&mut owner, app, "pick", 4).await;
+    open.follow("votes", vec!["soup"]).await;
+    assert_eq!(paint(&server, 1).await, [1, 1, 0]);
+    assert_eq!(paint(&server, 2).await, [1, 0, 1]);
+    server.stop().await;
+
+    let server = Server::start(dir.path(), 99).await;
+    assert_eq!(paint(&server, 1).await, [1, 1, 0]);
+    assert_eq!(paint(&server, 2).await, [1, 0, 1]);
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "clear", 5).await;
+    assert_eq!(paint(&server, 1).await, [1, 0, 1]);
+    server.stop().await;
+}
+
+/// Each person has their own value of a required field. A person without one sees
+/// the rest of the row, whether the field never had a default or lost it in an
+/// update.
+#[tokio::test]
+async fn a_required_scoped_field_of_a_row_needs_no_default() {
+    // Today a child shows nothing while one of its required inputs is unavailable.
+    let parts = [
+        ("{s.items.map(item=><p>{item.title}{item.tag}</p>)}", 1),
+        (
+            "{s.items.map(item=><Line title={item.title} tag={item.tag}/>)}",
+            0,
+        ),
+    ];
+    for (part, titles) in parts {
+        for had_default in [false, true] {
+            required_without_a_default(part, titles, had_default).await;
+        }
+    }
+}
+
+/// `titles` counts the titles of a row that a person without a value sees.
+async fn required_without_a_default(part: &str, titles: usize, had_default: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, target, 10, grant).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,UI} from "@commonfabric/pattern-language";
+type Item = {title:string;tag:PerUser<string>};
+type State = {items:Default<Item[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"first",tag:"given"});});
+const mark = handler<void,State>((_,s)=>{for(const item of s.items) item.tag="changed";});
+const rename = handler<void,State>((_,s)=>{for(const item of s.items) item.title="second";});
+const copy = handler<void,State>((_,s)=>{for(const item of s.items) item.title=item.tag;});
+const Line = pattern((s:PatternState<{title:string;tag:string}>)=>({[UI]:<p>{s.title}{s.tag}</p>}));
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), mark:mark(s), rename:rename(s), copy:copy(s), items:s.items,
+    [UI]: <div>PART</div>
+}));
+"#
+    .replace("PART", part);
+    let first = if had_default {
+        source.replace("PerUser<string>", r#"PerUser<Default<string,"none">>"#)
+    } else {
+        source.clone()
+    };
+    let mut page = pattern(&mut owner, target, &first, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    invoke_unit(&mut owner, app, "add", 3).await;
+    if had_default {
+        let saved = upgrade(&mut owner, target, &source, &page, 4, 1).await;
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        page = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    }
+
+    let paint = async |server: &Server, viewer| {
+        let tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+        let (_, render) = Tab::show(tab, part, app, &page).await;
+        ["first", "second", "given", "changed", "none"].map(|text| times(&render, text))
+    };
+    assert_eq!(paint(&server, 1).await, [1, 0, 1, 0, 0]);
+    assert_eq!(paint(&server, 2).await, [titles, 0, 0, 0, 0], "{part}");
+    for (name, nonce) in [("add", 5), ("mark", 6), ("rename", 7)] {
+        invoke_unit(&mut owner, app, name, nonce).await;
+    }
+    assert_eq!(paint(&server, 1).await, [0, 2, 0, 2, 0]);
+    assert_eq!(paint(&server, 2).await, [0, 2 * titles, 0, 0, 0], "{part}");
+
+    server.stop().await;
+    server = Server::start(dir.path(), 99).await;
+    assert_eq!(paint(&server, 1).await, [0, 2, 0, 2, 0]);
+    assert_eq!(paint(&server, 2).await, [0, 2 * titles, 0, 0, 0], "{part}");
+    // An event that reads the value of a person who has none has nothing to store.
+    let mut other = server.connect(2).await;
+    let event = unit_event(&mut other, app, "copy", 8).await;
+    let reply = invoke(&mut other, event).await;
+    assert!(refused(&reply.replies[0].kind).is_some(), "{reply:?}");
+    invoke_unit(&mut other, app, "mark", 9).await;
+    assert_eq!(paint(&server, 2).await, [0, 2, 0, 2, 0]);
+    invoke_unit(&mut other, app, "copy", 10).await;
+    assert_eq!(paint(&server, 1).await, [0, 0, 0, 4, 0]);
     server.stop().await;
 }
 

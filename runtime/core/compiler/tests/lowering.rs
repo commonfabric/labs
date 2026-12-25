@@ -2228,6 +2228,64 @@ fn fabrichat_links_the_thread_editor_separately_from_the_room() {
     assert_eq!(linked(&req).0, a);
 }
 
+/// Whoever has no value of their own reads the default or `undefined`.
+#[test]
+fn a_scoped_field_of_a_row_without_a_default_gets_a_notice() {
+    let notices = |request: &CompileRequest| {
+        let notices = accepted(request).0.diagnostics.into_iter();
+        let notices = notices.filter(|d| d.rule == "DATA-23");
+        notices.map(|d| d.message).collect::<Vec<_>>()
+    };
+    let source = |field: &str| {
+        request(&format!(
+            r#"
+import {{pattern,type Default,type PatternState,type PerSession,type PerUser}} from '@commonfabric/pattern-language';
+type Item={{title:string;{field}}};
+export default pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{tags:s.items.map(i=>({{tag:i.tag}}))}}));
+"#
+        ))
+    };
+    for field in [
+        "tag:string",
+        "tag?:PerUser<string>",
+        "tag:PerSession<string|undefined>",
+        "tag:PerUser<Default<string,''>>",
+    ] {
+        assert_eq!(notices(&source(field)), [], "{field}");
+    }
+    // An installation gives the state of an instance its values.
+    let state = request(
+        r#"
+import {pattern,type PatternState,type PerUser} from '@commonfabric/pattern-language';
+export default pattern((s:PatternState<{tag:PerUser<string>}>)=>({tag:s.tag}));
+"#,
+    );
+    assert_eq!(notices(&state), []);
+    for field in [
+        "tag:PerUser<string>",
+        "tag:PerSession<number|null>",
+        "tag:PerUser<{x:number}>",
+    ] {
+        let notices = notices(&source(field));
+        let [message] = notices.as_slice() else {
+            panic!("{field}: {notices:?}")
+        };
+        assert!(
+            message.contains("`tag` of the rows of `items`"),
+            "{message}"
+        );
+    }
+    // The provider of a wished list stores its rows.
+    let wished = request(
+        r#"
+import {pattern,UI,isReady,type PatternState,type PerUser,type Wish} from '@commonfabric/pattern-language';
+type Item={title:string;tag:PerUser<string>};
+export default pattern((s:PatternState<{items:Wish<Item[],'space','items'>}>)=>({[UI]:isReady(s.items)?<ul>{s.items.map(i=><li>{i.tag}</li>)}</ul>:<p>none</p>}));
+"#,
+    );
+    assert_eq!(notices(&wished), []);
+}
+
 #[test]
 fn value_library_carries_caller_influences_into_outputs() {
     let mut req = request(

@@ -27,7 +27,7 @@ use commonfabric_core_compiler::{
 use commonfabric_core_ir::plan::{ExecutablePlan, InputId, PlanHash};
 use commonfabric_core_server::{HostResult, protocol::*};
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{Row, Store},
     members::{Role, Subject},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -411,9 +411,9 @@ impl Harness {
         Self::start(dir, plan, signers).await
     }
 
-    /// Stops the server and returns the owner of each stored row of a relation.
-    /// The name is the one in the plan's lock.
-    pub async fn stored_owners(self, plan: &CompiledPlan, relation: &str) -> Vec<[u8; 32]> {
+    /// Stops the server and returns the stored rows of a relation. The name is
+    /// the one in the plan's lock.
+    pub async fn stored_rows(self, plan: &CompiledPlan, relation: &str) -> Vec<Row> {
         let dir = self.stop().await;
         let lineage = commonfabric_core_ir::plan::decode_executable(&plan.plan_bytes)
             .unwrap()
@@ -426,8 +426,7 @@ impl Harness {
             ),
         };
         let store = Store::open(installed::path(dir.path(), SPACE)).unwrap();
-        let rows = store.read(|s| s.scan_relation(relation)).unwrap();
-        rows.into_iter().map(|row| row.owner).collect()
+        store.read(|s| s.scan_relation(relation)).unwrap()
     }
 
     pub(super) fn seed(plan: &CompiledPlan, signers: &[u8]) -> tempfile::TempDir {

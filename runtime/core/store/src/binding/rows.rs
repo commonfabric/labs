@@ -67,6 +67,26 @@ pub struct Row {
 }
 
 impl Row {
+    /// Prepares the stored row for an event that writes it again. The row keeps
+    /// the fields of `relation`, with value and label. The event then replaces
+    /// those that it wrote (DATA-15). A row that it `created` keeps none.
+    pub fn rewrite(&mut self, relation: &commonfabric_core_ir::plan::RelationDef, created: bool) {
+        let keeps = |id: &u32| {
+            !created
+                && relation
+                    .fields
+                    .contains_key(&commonfabric_core_ir::plan::FieldId(*id))
+        };
+        self.fields.retain(|id, _| keeps(id));
+        self.field_labels.retain(|id, _| keeps(id));
+    }
+
+    /// Whether the row has stored this field, also as absent. It has not if an
+    /// update of the pattern added the field after the last write.
+    pub fn has_stored(&self, field: u32) -> bool {
+        self.fields.contains_key(&field) || self.field_labels.contains_key(&field)
+    }
+
     /// STORE-73 includes only existence and the fields that decide this key.
     /// The caller resolves class IDs in the dictionary of the current write.
     pub fn index_label<'a>(

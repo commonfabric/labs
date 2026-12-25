@@ -643,6 +643,33 @@ fn t_store_9_windows_seek_past_repeated_external_keys() {
 }
 
 #[test]
+fn a_row_that_is_written_again_starts_from_the_stored_fields_of_its_plan() {
+    const REMOVED: u32 = 7;
+    let plan = plan();
+    let relation = &plan.relations[&RELATION.relation];
+    let mut stored = row(1, GRANTED);
+    let fields = stored.fields.clone();
+    stored.fields.insert(REMOVED, Value::number(1.0));
+    stored.field_labels = [(2, WITHHELD), (REMOVED, GRANTED)].into();
+
+    let mut row = stored.clone();
+    row.rewrite(relation, false);
+    assert_eq!(row.fields, fields);
+    assert_eq!(row.field_labels, [(2, WITHHELD)].into());
+    row.fields.remove(&2);
+    // A stored field can be absent. Its label says so.
+    assert_eq!(
+        [2, 25, REMOVED].map(|id| row.has_stored(id)),
+        [true, true, false]
+    );
+
+    // An event that replaces the row writes all of its fields.
+    let mut row = stored;
+    row.rewrite(relation, true);
+    assert_eq!([2, 25, REMOVED].map(|id| row.has_stored(id)), [false; 3]);
+}
+
+#[test]
 fn t_store_23_and_24_pack_nested_values_and_compare_absence_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space");

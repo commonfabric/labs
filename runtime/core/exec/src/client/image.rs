@@ -346,6 +346,25 @@ fn column(plan: &ExecutablePlan, ty: TypeId) -> image::FieldKind {
     })
 }
 
+/// What it means that an image lacks the row that a stored reference names.
+#[derive(Clone, Copy)]
+pub enum MissingTarget<'a> {
+    /// The image has to be loaded again.
+    Refused,
+    /// The row can exist. A computation that needs it cannot run on this image.
+    Unknown,
+    /// The row is gone (DATA-15) if the image has every relation of its type.
+    /// The function tells whether a relation was loaded.
+    Gone(&'a dyn Fn(RelationId) -> bool),
+}
+
+/// Where an image finds the rows that its stored references name.
+#[derive(Clone, Copy)]
+pub struct Targets<'a> {
+    pub held: &'a PlanTable<[u8; 32], RelationId>,
+    pub missing: MissingTarget<'a>,
+}
+
 /// The confirmed image owns the bytes. Only the current subscription keeps
 /// decoded values, never a clearance, a policy decision or a speculative write.
 pub(super) struct Decoded {
@@ -400,9 +419,10 @@ impl RowIndex {
     }
 }
 
-/// A deletion can invalidate a reference anywhere, including a nested field.
-/// Validate that complete image again. Otherwise existing references keep
-/// their targets and the changed rows can refer to any new row in this batch.
+/// A deletion can leave a reference without a target anywhere, including in a
+/// nested field, so that image is decoded again. Otherwise existing references
+/// keep their targets and the changed rows can refer to any new row in this
+/// batch.
 pub(super) struct Refresh<'a> {
     pub index: RowIndex,
     previous: Option<&'a Decoded>,
@@ -517,7 +537,10 @@ impl Decoded {
         dictionary: &mut LabelDictionary,
         classes: &PlanTable<u32, TimedLabel>,
     ) -> Result<World, Refusal> {
-        let mut world = World::default();
+        let mut world = World {
+            partial: true,
+            ..Default::default()
+        };
         crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
         self.copy_into(&mut world);
         self.index.expire(&mut world, policy.time);
@@ -579,14 +602,17 @@ impl Refresh<'_> {
             self.index.expire(&mut world, policy.time);
         }
         let public = dictionary.public();
-        update_rows(
+        update_image(
             &mut world,
             policy,
             plan,
             self.rows,
             classes,
-            &public,
-            &self.index.references,
+            dictionary,
+            Targets {
+                held: &self.index.references,
+                missing: MissingTarget::Unknown,
+            },
         )?;
         let decoded = Decoded {
             index: self.index,
@@ -607,20 +633,26 @@ pub fn materialize(
     dictionary: &mut LabelDictionary,
     classes: &PlanTable<u32, TimedLabel>,
 ) -> Result<World, Refusal> {
+    let missing = MissingTarget::Refused;
+    materialize_with(policy, plan, rows, dictionary, classes, missing)
+}
+
+/// Decodes the rows of an image that can lack the targets of its references.
+pub fn materialize_with(
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    rows: impl IntoIterator<Item = ConfirmedRow>,
+    dictionary: &mut LabelDictionary,
+    classes: &PlanTable<u32, TimedLabel>,
+    missing: MissingTarget,
+) -> Result<World, Refusal> {
     let mut world = World::default();
     let public = dictionary.public();
     crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
     let rows: Vec<_> = rows.into_iter().collect();
-    let references = reference_map(&rows)?;
-    update_rows(
-        &mut world,
-        policy,
-        plan,
-        rows,
-        classes,
-        &public,
-        &references,
-    )?;
+    let held = &reference_map(&rows)?;
+    let targets = Targets { held, missing };
+    update_image(&mut world, policy, plan, rows, classes, dictionary, targets)?;
     bind_inputs(&mut world, policy, plan, &public)?;
     Ok(world)
 }
@@ -636,6 +668,42 @@ pub fn update_rows(
     public: &TimedLabel,
     references: &PlanTable<[u8; 32], RelationId>,
 ) -> Result<(), Refusal> {
+    let targets = Targets {
+        held: references,
+        missing: MissingTarget::Refused,
+    };
+    decode_rows(world, policy, plan, rows, classes, public, targets)?;
+    Ok(())
+}
+
+/// Decodes the changed rows of an image that can lack the targets of its
+/// references. The targets include new rows created in the same turn.
+pub fn update_image(
+    world: &mut World,
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    rows: Vec<ConfirmedRow>,
+    classes: &PlanTable<u32, TimedLabel>,
+    dictionary: &mut LabelDictionary,
+    targets: Targets,
+) -> Result<(), Refusal> {
+    let public = &dictionary.public();
+    let unsettled = decode_rows(world, policy, plan, rows, classes, public, targets)?;
+    world.partial |= matches!(targets.missing, MissingTarget::Unknown);
+    settle_rows(world, policy, plan, unsettled, dictionary, targets)
+}
+
+/// Decodes the changed rows of an image whose other rows can still follow.
+/// Returns the rows that `settle_rows` needs after the last one of them.
+pub fn decode_rows(
+    world: &mut World,
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    rows: Vec<ConfirmedRow>,
+    classes: &PlanTable<u32, TimedLabel>,
+    public: &TimedLabel,
+    targets: Targets,
+) -> Result<Vec<RowKey>, Refusal> {
     let label = |class: u32| {
         if class == 0 {
             Ok(public.clone())
@@ -643,6 +711,7 @@ pub fn update_rows(
             classes.get(&class).cloned().ok_or(Refusal::Refused)
         }
     };
+    let mut unsettled = vec![];
     for confirmed in rows {
         if confirmed.expired(policy.time) {
             continue;
@@ -668,6 +737,11 @@ pub fn update_rows(
                 .row_order
                 .insert(key.clone(), (u64::from_be_bytes(bytes), existence.clone()));
         }
+        let mut decoder = Decoder {
+            plan,
+            targets,
+            unsettled: false,
+        };
         let mut fields = Vec::with_capacity(row.fields.len());
         for (id, value) in row.fields {
             let id = FieldId(id);
@@ -678,10 +752,10 @@ pub fn update_rows(
                     .copied()
                     .unwrap_or(row.labels.derived),
             )?;
-            fields.push((
-                id,
-                decode(plan, field.ty.ty, value, &field_label, references, 0)?,
-            ));
+            fields.push((id, decoder.value(field.ty.ty, value, &field_label, 0)?));
+        }
+        if decoder.unsettled {
+            unsettled.push(key.clone());
         }
         // The populated prefix is in field order. Append absent slots and
         // merge once, even when all of their IDs precede the populated ones.
@@ -705,7 +779,174 @@ pub fn update_rows(
             },
         );
     }
+    Ok(unsettled)
+}
+
+/// Applies DATA-15 to the references of these rows. A reference can name a row
+/// that is decoded after it, so the image has to have every row that is loaded
+/// with them.
+pub fn settle_rows(
+    world: &mut World,
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    unsettled: Vec<RowKey>,
+    labels: &mut LabelDictionary,
+    targets: Targets,
+) -> Result<(), Refusal> {
+    let MissingTarget::Gone(loaded) = targets.missing else {
+        return Ok(());
+    };
+    for key in unsettled {
+        let definition = &plan.relations[&key.relation];
+        let mut row = world.rows.get(&key).ok_or(Refusal::Refused)?.clone();
+        let mut references = References {
+            plan,
+            world,
+            scope: definition.scope,
+            held: &|key| targets.held.contains_key(key.id.as_bytes()),
+            loaded: &|relation| loaded(relation).then_some(true).ok_or(Refusal::Refused),
+            reader: None,
+            labels,
+            gone: Gone::default(),
+        };
+        for (id, value) in row.fields.iter_mut() {
+            references.settle(&definition.fields[id].ty, value)?;
+        }
+        let gone = references.gone;
+        bury(world, plan, policy, &gone);
+        world.rows.insert(key, row);
+    }
     Ok(())
+}
+
+/// The rows that a reader does not find, each with the label of that read.
+pub type Gone = RowTable<TimedLabel>;
+
+/// Lets a read of these rows find nothing, under the label of each. Returns
+/// those that were not known to be gone.
+fn bury(
+    world: &mut World,
+    plan: &ExecutablePlan,
+    policy: &super::BrowserPolicy,
+    gone: &Gone,
+) -> Vec<RowKey> {
+    let mut buried = vec![];
+    for (key, label) in gone {
+        // The image can have a row that this reader may not know of.
+        if world.rows.contains_key(key) || world.tombstones.contains_key(key) {
+            continue;
+        }
+        if plan.relations[&key.relation].scope != Scope::PerSpace {
+            let partition = policy.partition.to_le_bytes().to_vec();
+            world.partitions.insert(key.clone(), partition);
+        }
+        world.tombstones.insert(key.clone(), label.clone());
+        buried.push(key.clone());
+    }
+    buried
+}
+
+/// A value that a tab holds for a field of its session row.
+pub struct SessionValue {
+    /// The value, whose references to rows that are gone read as absent.
+    pub datum: Datum,
+    gone: Gone,
+}
+
+/// What `SessionValue::store` changed. An image can outlive the values of a tab.
+pub struct Replaced {
+    pub field: FieldId,
+    /// The value that the field had before.
+    pub value: Option<Datum>,
+    /// The rows that only the value of the tab names.
+    pub buried: Vec<RowKey>,
+}
+
+impl Replaced {
+    /// Forgets the rows that only the value of the tab names.
+    pub fn unbury(&self, world: &mut World) {
+        for key in &self.buried {
+            world.tombstones.remove(key);
+            world.partitions.remove(key);
+        }
+    }
+
+    /// Undoes the change of the session row and of the world.
+    pub fn restore(self, world: &mut World, session: &RowKey) -> Option<()> {
+        self.unbury(world);
+        let fields = &mut world.rows.get_mut(session)?.fields;
+        match self.value {
+            Some(value) => fields.insert(self.field, value),
+            None => fields.remove(&self.field),
+        };
+        Some(())
+    }
+}
+
+impl SessionValue {
+    /// Applies DATA-15 to the value for its only reader. `loaded` tells whether
+    /// the image has every row of a relation that the reader can have.
+    pub fn new(
+        world: &World,
+        plan: &ExecutablePlan,
+        ty: &FieldType,
+        mut datum: Datum,
+        reader: &commonfabric_core_kernel::Clearance,
+        loaded: &dyn Fn(RelationId) -> bool,
+        labels: &mut LabelDictionary,
+    ) -> Result<Self, Refusal> {
+        let mut references = References {
+            plan,
+            world,
+            scope: Scope::PerSession,
+            held: &|_| false,
+            loaded: &|relation| Ok(loaded(relation)),
+            reader: Some(reader),
+            labels,
+            gone: Gone::default(),
+        };
+        references.settle(ty, &mut datum)?;
+        let gone = references.gone;
+        Ok(Self { datum, gone })
+    }
+
+    /// Puts the value into a row of the tab.
+    pub fn store(
+        self,
+        world: &mut World,
+        (plan, policy): (&ExecutablePlan, &super::BrowserPolicy),
+        row: &RowKey,
+        field: FieldId,
+    ) -> Result<Replaced, Refusal> {
+        let row = world.rows.get_mut(row).ok_or(Refusal::Missing)?;
+        Ok(Replaced {
+            field,
+            value: row.fields.insert(field, self.datum),
+            buried: bury(world, plan, policy, &self.gone),
+        })
+    }
+}
+
+/// Applies DATA-15 to the values that a tab sends with an event. Returns the
+/// rows that they name and that the event does not find.
+pub fn settle_session_inputs(
+    world: &World,
+    plan: &ExecutablePlan,
+    values: &mut PlanTable<(RowKey, FieldId), Datum>,
+    reader: &commonfabric_core_kernel::Clearance,
+    loaded: &dyn Fn(RelationId) -> bool,
+    labels: &mut LabelDictionary,
+) -> Result<Gone, Refusal> {
+    let mut gone = Gone::default();
+    for ((row, field), value) in values.iter_mut() {
+        let ty = &plan.relations[&row.relation].fields[field].ty;
+        let settled = SessionValue::new(world, plan, ty, value.clone(), reader, loaded, labels)?;
+        *value = settled.datum;
+        for (key, label) in &settled.gone {
+            gone.insert(key.clone(), label.clone());
+        }
+    }
+    Ok(gone)
 }
 
 /// Returns the synthetic singleton key shared by session reads and replay.
@@ -934,132 +1175,382 @@ pub(super) fn decode(
     references: &PlanTable<[u8; 32], RelationId>,
     depth: usize,
 ) -> Result<Datum, Refusal> {
-    if depth >= 32 {
-        return Err(Refusal::Limit);
+    let mut decoder = Decoder {
+        plan,
+        targets: Targets {
+            held: references,
+            missing: MissingTarget::Refused,
+        },
+        unsettled: false,
+    };
+    decoder.value(ty, value, label, depth)
+}
+
+struct Decoder<'a> {
+    plan: &'a ExecutablePlan,
+    targets: Targets<'a>,
+    /// Whether a reference names a row that the image lacks, or that it has and
+    /// this reader may not know of.
+    unsettled: bool,
+}
+
+/// The stored relations of a type whose rows another row can refer to.
+fn homes(
+    plan: &ExecutablePlan,
+    row_type: TypeId,
+) -> impl Iterator<Item = (RelationId, &RelationDef)> {
+    let relations = plan.relations.iter().map(|(&id, def)| (id, def));
+    relations.filter(move |(_, def)| {
+        def.row_type == row_type
+            && def.source == RelationSource::Stored
+            && def.scope != Scope::PerSession
+    })
+}
+
+/// The row types that an optional reference in a value of a field can name.
+pub(crate) fn optional_references(plan: &ExecutablePlan, field: &FieldType) -> Vec<TypeId> {
+    let mut pending = vec![(field.ty, field.optional)];
+    let mut seen = PlanKeys::new();
+    let mut found = vec![];
+    while let Some((ty, optional)) = pending.pop() {
+        if !seen.insert((ty, optional)) {
+            continue;
+        }
+        match &plan.types[ty.0 as usize] {
+            TypeDef::Reference {
+                kind:
+                    RefKind::RowRef { row_type }
+                    | RefKind::FieldRef { row_type, .. }
+                    | RefKind::Writable { row_type, .. },
+            } if optional => found.push(*row_type),
+            TypeDef::Optional { value } => pending.push((*value, true)),
+            TypeDef::Array { element } => pending.push((*element, false)),
+            TypeDef::Record { fields } => {
+                pending.extend(fields.values().map(|field| (field.ty, field.optional)));
+            }
+            TypeDef::Union { cases } => pending.extend(cases.values().map(|&case| (case, false))),
+            _ => {}
+        }
     }
-    use schema::Value as S;
-    let ty = plan.types.get(ty.0 as usize).ok_or(Refusal::InvalidInput)?;
-    let child = |ty, value| decode(plan, ty, value, label, references, depth + 1);
-    let value = match (ty, value) {
-        (TypeDef::Unit, S::Unit) => Value::Undefined,
-        (TypeDef::Null, S::Unit) => Value::Null,
-        (TypeDef::Bool, S::Bool(value)) => Value::Bool(value),
-        (TypeDef::Int, S::Int(value)) => Value::Int(value),
-        (TypeDef::Number, S::Number(value)) => Value::Number(Number::new(f64::from_bits(value))),
-        (TypeDef::Decimal { scale: expected }, S::Decimal { coefficient, scale })
-            if expected == &scale =>
+    found
+}
+
+/// The relations whose rows an optional reference in a row of `relation` can
+/// name. The reference reads as absent after the row is removed (DATA-15).
+pub fn optional_targets(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+) -> std::collections::BTreeSet<RelationId> {
+    let fields = plan.relations[&relation].fields.values();
+    let types = fields.flat_map(|field| optional_references(plan, &field.ty));
+    types
+        .flat_map(|row_type| homes(plan, row_type).map(|(id, _)| id))
+        .collect()
+}
+
+/// The parameters of the policies that say who may know of a row of the relation.
+fn membership_parameters<'a>(
+    plan: &'a ExecutablePlan,
+    def: &RelationDef,
+) -> impl Iterator<Item = &'a AtomParameter> {
+    let policies = [def.policies.existence, def.policies.write_ceiling];
+    let policies = policies.into_iter().flatten().map(|id| &plan.policies[&id]);
+    let clauses = policies.flat_map(|policy| &policy.confidentiality.clauses);
+    let atoms = clauses.flat_map(|clause| &clause.alternatives);
+    atoms.flat_map(|atom| &atom.parameters)
+}
+
+/// Whether each reader has other rows of the relation.
+fn has_rows_per_reader(plan: &ExecutablePlan, def: &RelationDef) -> bool {
+    membership_parameters(plan, def).any(|p| matches!(p, AtomParameter::Context { .. }))
+}
+
+/// Applies DATA-15 to the references of a decoded value.
+///
+/// Nothing in a reference says which relation held a row that is gone, so it is
+/// taken for one of the first relation of its type, and a read that finds
+/// nothing has the label of all of them.
+///
+/// A missing row can also be one that this reader may not know of. An optional
+/// field reads as absent only if whoever reads the reference may know of the
+/// rows in those relations. Otherwise the reference stays, and a read through it
+/// has the outcome of a read of a row that the reader may not know of. An image
+/// can have such a row, and it counts as missing.
+struct References<'a> {
+    plan: &'a ExecutablePlan,
+    world: &'a World,
+    /// The scope of the row that has the value.
+    scope: Scope,
+    /// Whether a row exists that `world` can lack.
+    held: &'a dyn Fn(&RowKey) -> bool,
+    /// Whether the image has every row of a relation that the reader can have.
+    loaded: &'a dyn Fn(RelationId) -> Result<bool, Refusal>,
+    /// The only reader of the value. Without one, the label of the reference
+    /// says who can read it.
+    reader: Option<&'a commonfabric_core_kernel::Clearance>,
+    labels: &'a mut LabelDictionary,
+    /// The rows that a read does not find, each with the label of that read.
+    gone: Gone,
+}
+
+impl References<'_> {
+    fn settle(&mut self, ty: &FieldType, value: &mut Datum) -> Result<(), Refusal> {
+        // An optional column can have a presence wrapper of its own.
+        if ty.optional
+            && !matches!(self.plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
+            && let Value::Some(inner) = Rc::make_mut(&mut value.value)
         {
-            Value::Decimal { coefficient, scale }
+            self.visit(ty.ty, true, inner)?;
+            return self.unwrap(value);
         }
-        (TypeDef::Time, S::Int(value)) => Value::Time(value),
-        (TypeDef::Date, S::Int(value)) => Value::Date(value),
-        (TypeDef::String, S::Text(value)) => {
-            Value::Text(Text::from_index_key(&value).map_err(|_| Refusal::InvalidInput)?)
-        }
-        (TypeDef::Principal, S::Text(value) | S::Opaque(value)) => {
-            Value::Principal(Text::from_index_key(&value).map_err(|_| Refusal::InvalidInput)?)
-        }
-        (TypeDef::Bytes, S::Bytes(value)) => Value::Bytes(Bytes(value)),
-        (TypeDef::Opaque, S::Opaque(value)) => Value::Opaque(Bytes(value)),
-        (TypeDef::Blob, S::Blob(value)) => Value::Blob(value),
-        (TypeDef::Enum { cases }, S::Enum(value)) if cases.contains_key(&value) => {
-            Value::Enum(value)
-        }
-        (
-            TypeDef::Reference {
-                kind: RefKind::RowRef { row_type },
-            },
-            S::Ref(id),
-        ) => {
-            let relation = *references.get(&id).ok_or(Refusal::Refused)?;
-            if plan
-                .relations
-                .get(&relation)
-                .is_none_or(|def| def.row_type != *row_type)
-            {
-                return Err(Refusal::Refused);
-            }
-            Value::Reference(Reference::Row(RowKey {
-                relation,
-                id: parse_id(&id),
-            }))
-        }
-        (
-            TypeDef::Reference {
-                kind: RefKind::Verb { .. } | RefKind::Instance { .. },
-            },
-            S::Ref(id),
-        ) => Value::Reference(Reference::Handle(parse_id(&id))),
-        (TypeDef::Reference { kind }, S::Ref(id)) => {
-            let (RefKind::Writable { field, row_type } | RefKind::FieldRef { field, row_type }) =
-                kind
-            else {
-                return Err(Refusal::Refused);
-            };
-            let relation = *references.get(&id).ok_or(Refusal::Refused)?;
-            if plan
-                .relations
-                .get(&relation)
-                .is_none_or(|def| def.row_type != *row_type)
-            {
-                return Err(Refusal::Refused);
-            }
-            Value::Reference(Reference::Field {
-                row: RowKey {
-                    relation,
-                    id: parse_id(&id),
+        self.visit(ty.ty, ty.optional, value)
+    }
+
+    fn visit(&mut self, ty: TypeId, optional: bool, value: &mut Datum) -> Result<(), Refusal> {
+        let plan = self.plan;
+        let label = value.label.clone();
+        match (&plan.types[ty.0 as usize], Rc::make_mut(&mut value.value)) {
+            (
+                TypeDef::Reference {
+                    kind:
+                        RefKind::RowRef { row_type }
+                        | RefKind::FieldRef { row_type, .. }
+                        | RefKind::Writable { row_type, .. },
                 },
-                field: *field,
-                writable: matches!(kind, RefKind::Writable { .. }),
-            })
-        }
-        (TypeDef::Array { element }, S::Array(items)) => Value::Array(try_map(items, |item| {
-            item.map(|item| child(*element, item))
-                .unwrap_or_else(|| Ok(Datum::new(Value::Undefined, label.clone())))
-        })?),
-        (TypeDef::Record { fields }, S::Record(values)) => {
-            let mut record = try_map(values, |(id, value)| {
-                Ok((
-                    id,
-                    child(fields.get(&id).ok_or(Refusal::InvalidInput)?.ty, value)?,
-                ))
-            })?;
-            let populated = record.len();
-            for (&id, field) in fields {
-                if !field.optional
-                    && matches!(plan.types[field.ty.0 as usize], TypeDef::Optional { .. })
-                    && record[..populated]
-                        .binary_search_by_key(&id, |(key, _)| *key)
-                        .is_err()
-                {
-                    record.push((id, Datum::new(Value::Undefined, label.clone())));
+                Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }),
+            ) => {
+                let key = key.clone();
+                let Some((bound, known)) = self.missing(*row_type, &key, &label)? else {
+                    return Ok(());
+                };
+                if optional && known {
+                    // Whoever wrote the reference did not write that the row is gone.
+                    let label = crate::cfc::join(self.labels, &label, &bound)?;
+                    *value = Datum::new(Value::Undefined, label);
+                }
+                self.gone.insert(key, bound);
+            }
+            (TypeDef::Optional { value: ty }, Value::Some(inner)) => {
+                self.visit(*ty, true, inner)?;
+                self.unwrap(value)?;
+            }
+            (TypeDef::Array { element }, Value::Array(items)) => {
+                for item in items {
+                    self.visit(*element, false, item)?;
                 }
             }
-            Value::Record(crate::table(record))
+            (TypeDef::Record { fields }, Value::Record(values)) => {
+                for (id, value) in values.iter_mut() {
+                    self.settle(&fields[id], value)?;
+                }
+            }
+            (TypeDef::Union { cases }, Value::Union { tag, payload }) => {
+                self.visit(cases[tag], false, payload)?;
+            }
+            _ => {}
         }
-        (TypeDef::Optional { value: inner }, value) => Value::Some(child(*inner, value)?),
-        (TypeDef::Union { cases }, S::Union(tag, value)) => {
-            let ty = *cases.get(&tag).ok_or(Refusal::InvalidInput)?;
-            let payload = value
-                .map(|value| child(ty, *value))
-                .transpose()?
-                .unwrap_or_else(|| Datum::new(Value::Undefined, label.clone()));
-            Value::Union { tag, payload }
+        Ok(())
+    }
+
+    /// An optional value whose content is absent is absent itself.
+    fn unwrap(&mut self, value: &mut Datum) -> Result<(), Refusal> {
+        if let Value::Some(inner) = &*value.value
+            && matches!(*inner.value, Value::Undefined)
+        {
+            let label = crate::cfc::join(self.labels, &value.label, &inner.label)?;
+            *value = Datum::new(Value::Undefined, label);
         }
-        (
-            TypeDef::Vector {
-                source: VectorSource::Numbers,
+        Ok(())
+    }
+
+    /// The label of a read that finds nothing, and whether whoever reads the
+    /// reference may know that the row is gone. Nothing if the image has the row
+    /// or cannot tell.
+    fn missing(
+        &mut self,
+        row_type: TypeId,
+        key: &RowKey,
+        label: &TimedLabel,
+    ) -> Result<Option<(TimedLabel, bool)>, Refusal> {
+        let held = match self.world.rows.get(key) {
+            Some(row) => !self.hidden(key, row)?,
+            None => (self.held)(key),
+        };
+        if held {
+            return Ok(None);
+        }
+        let mut known = true;
+        let mut bound = self.labels.public();
+        for (relation, def) in homes(self.plan, row_type) {
+            if !(self.loaded)(relation)? {
+                return Ok(None);
+            }
+            // The image has no rows of other people, and their rows are not gone.
+            known &= def.scope == Scope::PerSpace || self.scope != Scope::PerSpace;
+            // A row keeps the readers of the time at which it was made, and the
+            // members of a role can be others now.
+            known &= !membership_parameters(self.plan, def)
+                .any(|p| matches!(p, AtomParameter::Input { .. }));
+            let membership = crate::cfc::membership_bound(self.world, relation, self.labels)?;
+            bound = crate::cfc::join(self.labels, &bound, &membership)?;
+        }
+        known &= match self.reader {
+            Some(reader) => self.labels.can_access_id(reader, &bound),
+            None => self.labels.can_write_ids(&bound, label),
+        }
+        .map_err(|_| Refusal::Refused)?;
+        Ok(Some((bound, known)))
+    }
+
+    /// Whether the image has the row, but this reader may not know of it. The
+    /// label of a relation with rows per reader is the one of this reader's rows.
+    fn hidden(&mut self, key: &RowKey, row: &Row) -> Result<bool, Refusal> {
+        if !has_rows_per_reader(self.plan, &self.plan.relations[&key.relation]) {
+            return Ok(false);
+        }
+        let bound = crate::cfc::membership_bound(self.world, key.relation, self.labels)?;
+        let own = self.labels.can_write_ids(&row.existence, &bound);
+        Ok(!own.map_err(|_| Refusal::Refused)?)
+    }
+}
+
+impl Decoder<'_> {
+    fn row(&mut self, row_type: TypeId, id: &[u8; 32]) -> Result<RowKey, Refusal> {
+        let relation = match (self.targets.held.get(id), self.targets.missing) {
+            (Some(&relation), _) => {
+                let def = self.plan.relations.get(&relation);
+                let def = def.filter(|def| def.row_type == row_type);
+                self.unsettled |= def.is_some_and(|def| has_rows_per_reader(self.plan, def));
+                def.map(|_| relation)
+            }
+            (None, MissingTarget::Refused) => None,
+            (None, _) => {
+                self.unsettled = true;
+                homes(self.plan, row_type).map(|(id, _)| id).next()
+            }
+        };
+        Ok(RowKey {
+            relation: relation.ok_or(Refusal::Refused)?,
+            id: parse_id(id),
+        })
+    }
+
+    fn value(
+        &mut self,
+        ty: TypeId,
+        value: schema::Value,
+        label: &TimedLabel,
+        depth: usize,
+    ) -> Result<Datum, Refusal> {
+        if depth >= 32 {
+            return Err(Refusal::Limit);
+        }
+        use schema::Value as S;
+        let plan = self.plan;
+        let ty = plan.types.get(ty.0 as usize).ok_or(Refusal::InvalidInput)?;
+        let depth = depth + 1;
+        let value = match (ty, value) {
+            (TypeDef::Unit, S::Unit) => Value::Undefined,
+            (TypeDef::Null, S::Unit) => Value::Null,
+            (TypeDef::Bool, S::Bool(value)) => Value::Bool(value),
+            (TypeDef::Int, S::Int(value)) => Value::Int(value),
+            (TypeDef::Number, S::Number(value)) => {
+                Value::Number(Number::new(f64::from_bits(value)))
+            }
+            (TypeDef::Decimal { scale: expected }, S::Decimal { coefficient, scale })
+                if expected == &scale =>
+            {
+                Value::Decimal { coefficient, scale }
+            }
+            (TypeDef::Time, S::Int(value)) => Value::Time(value),
+            (TypeDef::Date, S::Int(value)) => Value::Date(value),
+            (TypeDef::String, S::Text(value)) => {
+                Value::Text(Text::from_index_key(&value).map_err(|_| Refusal::InvalidInput)?)
+            }
+            (TypeDef::Principal, S::Text(value) | S::Opaque(value)) => {
+                Value::Principal(Text::from_index_key(&value).map_err(|_| Refusal::InvalidInput)?)
+            }
+            (TypeDef::Bytes, S::Bytes(value)) => Value::Bytes(Bytes(value)),
+            (TypeDef::Opaque, S::Opaque(value)) => Value::Opaque(Bytes(value)),
+            (TypeDef::Blob, S::Blob(value)) => Value::Blob(value),
+            (TypeDef::Enum { cases }, S::Enum(value)) if cases.contains_key(&value) => {
+                Value::Enum(value)
+            }
+            (
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { row_type },
+                },
+                S::Ref(id),
+            ) => Value::Reference(Reference::Row(self.row(*row_type, &id)?)),
+            (
+                TypeDef::Reference {
+                    kind: RefKind::Verb { .. } | RefKind::Instance { .. },
+                },
+                S::Ref(id),
+            ) => Value::Reference(Reference::Handle(parse_id(&id))),
+            (TypeDef::Reference { kind }, S::Ref(id)) => {
+                let (RefKind::Writable { field, row_type } | RefKind::FieldRef { field, row_type }) =
+                    kind
+                else {
+                    return Err(Refusal::Refused);
+                };
+                Value::Reference(Reference::Field {
+                    row: self.row(*row_type, &id)?,
+                    field: *field,
+                    writable: matches!(kind, RefKind::Writable { .. }),
+                })
+            }
+            (TypeDef::Array { element }, S::Array(items)) => {
+                Value::Array(try_map(items, |item| {
+                    item.map(|item| self.value(*element, item, label, depth))
+                        .unwrap_or_else(|| Ok(Datum::new(Value::Undefined, label.clone())))
+                })?)
+            }
+            (TypeDef::Record { fields }, S::Record(values)) => {
+                let mut record = Vec::with_capacity(values.len());
+                for (id, value) in values {
+                    let field = fields.get(&id).ok_or(Refusal::InvalidInput)?;
+                    record.push((id, self.value(field.ty, value, label, depth)?));
+                }
+                let populated = record.len();
+                for (&id, field) in fields {
+                    if !field.optional
+                        && matches!(plan.types[field.ty.0 as usize], TypeDef::Optional { .. })
+                        && record[..populated]
+                            .binary_search_by_key(&id, |(key, _)| *key)
+                            .is_err()
+                    {
+                        record.push((id, Datum::new(Value::Undefined, label.clone())));
+                    }
+                }
+                Value::Record(crate::table(record))
+            }
+            (TypeDef::Optional { value: inner }, value) => {
+                Value::Some(self.value(*inner, value, label, depth)?)
+            }
+            (TypeDef::Union { cases }, S::Union(tag, value)) => {
+                let ty = *cases.get(&tag).ok_or(Refusal::InvalidInput)?;
+                let payload = value
+                    .map(|value| self.value(ty, *value, label, depth))
+                    .transpose()?
+                    .unwrap_or_else(|| Datum::new(Value::Undefined, label.clone()));
+                Value::Union { tag, payload }
+            }
+            (
+                TypeDef::Vector {
+                    source: VectorSource::Numbers,
+                },
+                S::Vector(values),
+            ) => Value::Vector {
+                origin: VectorOrigin::Numbers,
+                components: try_map(values, |value| {
+                    Component::new(f32::from_bits(value)).map_err(|_| Refusal::InvalidInput)
+                })?,
             },
-            S::Vector(values),
-        ) => Value::Vector {
-            origin: VectorOrigin::Numbers,
-            components: try_map(values, |value| {
-                Component::new(f32::from_bits(value)).map_err(|_| Refusal::InvalidInput)
-            })?,
-        },
-        _ => return Err(Refusal::InvalidInput),
-    };
-    Ok(Datum::new(value, label.clone()))
+            _ => return Err(Refusal::InvalidInput),
+        };
+        Ok(Datum::new(value, label.clone()))
+    }
 }
 
 #[test]
@@ -1119,7 +1610,7 @@ fn confirmed_rows_merge_last_edits_in_relation_and_id_order() {
 }
 
 #[test]
-fn removing_a_target_revalidates_unchanged_references() {
+fn removing_a_target_keeps_the_rows_that_refer_to_it() {
     use crate::browser_fixture as fixture;
 
     let mut plan = fixture::fixture();
@@ -1157,12 +1648,24 @@ fn removing_a_target_revalidates_unchanged_references() {
         relation: fixture::REL,
         id: [2; 32],
     };
-    let result =
-        next.refresh(&confirmed, &[remove])
-            .unwrap()
-            .decode(&policy, &plan, &mut labels, &classes);
-    assert!(matches!(result, Err(Refusal::Refused)));
-    assert_eq!(next.rows.len(), 2);
+    // The browser keeps the other row. It cannot tell whether the target is gone.
+    let edits = [remove];
+    let refresh = next.refresh(&confirmed, &edits).unwrap();
+    let last = refresh
+        .decode(&policy, &plan, &mut labels, &classes)
+        .unwrap();
+    assert_eq!(last.rows.len(), 1);
+    let world = last.world(&policy, &plan, &mut labels, &classes).unwrap();
+    assert!(world.partial);
+    let (_, row) = world.rows.iter().next().unwrap();
+    let target = RowKey {
+        relation: fixture::REL,
+        id: parse_id(&[2; 32]),
+    };
+    assert_eq!(
+        *row.fields[&fixture::KEY].value,
+        Value::Reference(Reference::Row(target))
+    );
 }
 
 #[test]
