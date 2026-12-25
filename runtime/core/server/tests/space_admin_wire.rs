@@ -6290,6 +6290,8 @@ mod cross_space_verbs;
 mod instance_bindings;
 #[path = "support/older_fields.rs"]
 mod older_fields;
+#[path = "support/older_indexes.rs"]
+mod older_indexes;
 #[path = "support/page_limits.rs"]
 mod page_limits;
 #[path = "support/part_lookups.rs"]
