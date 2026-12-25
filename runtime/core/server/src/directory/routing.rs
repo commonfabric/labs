@@ -2230,8 +2230,7 @@ impl Shared {
                     .collect::<Vec<_>>();
                 turn.slot.update(|live| {
                     if recorded.is_some() {
-                        live.core.store().take_work();
-                        live.reader.borrow().take_work();
+                        super::work::begin(&live);
                     }
                     let (mut live, replies, changed) =
                         live.application_group(&calls, &self.policy)?;
@@ -2272,12 +2271,7 @@ impl Shared {
                     if committed > 0
                         && let Some(kind) = recorded
                     {
-                        super::work::record(
-                            kind,
-                            start.elapsed(),
-                            live.reader.borrow().take_work(),
-                            live.core.store().take_work(),
-                        );
+                        super::work::record(kind, start.elapsed(), &live);
                     }
                     Ok(live)
                 })
@@ -2903,8 +2897,7 @@ impl Shared {
         if recorded.is_some()
             && let Some(live) = slot.live.as_ref()
         {
-            live.reader.borrow().take_work();
-            live.core.store().take_work();
+            super::work::begin(live);
         }
         let unsubscribe = match &request {
             Request::View(ClientMessage::Unsubscribe(m), _) => Some(m.sub_id),
@@ -2954,12 +2947,7 @@ impl Shared {
         if let Some(kind) = recorded
             && let Some(live) = slot.live.as_ref()
         {
-            super::work::record(
-                kind,
-                entered.elapsed(),
-                live.reader.borrow().take_work(),
-                live.core.store().take_work(),
-            );
+            super::work::record(kind, entered.elapsed(), live);
         }
         if home && write {
             self.publish_home(id, slot)?;
