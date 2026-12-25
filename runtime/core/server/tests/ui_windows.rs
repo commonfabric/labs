@@ -799,14 +799,19 @@ export const Page=pattern((s:PatternState<State>)=>({
             assert_eq!(alone, reply, "Other instances changed a reply");
         }
         // The second author may not read the lines of the first.
-        let refused = |replies: &[(String, Reply)]| {
-            let refused = replies.iter().filter(|(_, reply)| reply.is_err());
-            refused.map(|(name, _)| name.clone()).collect::<Vec<_>>()
-        };
-        assert_eq!(refused(&before[0]), Vec::<String>::new());
+        let shown = before[1].iter().filter(|(_, reply)| {
+            let rows = reply.as_ref().map_or(&[][..], |shown| &shown.rows);
+            ["one", "two", "three"].iter().any(|line| {
+                let line: Vec<u8> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                rows.windows(line.len()).any(|bytes| bytes == line)
+            })
+        });
+        let shown: Vec<_> = shown.map(|(name, _)| name.as_str()).collect();
         assert_eq!(
-            refused(&before[1]),
-            ["top for 2", "all for 2", "best for 2", "empty for 2"]
+            shown,
+            ["top for 1", "all for 1", "best for 1", "[UI] for 1"],
+            "{:?}",
+            before[1]
         );
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
