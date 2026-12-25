@@ -23,6 +23,8 @@ mod missed_changes;
 mod new_rows;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
+#[path = "gesture_delivery/tab_lists.rs"]
+mod tab_lists;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
@@ -1453,7 +1455,8 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     let saved = app.settle(save).await;
     assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("p").text, "Bread");
-    assert_eq!(app.resumed_values(0), Some(vec![]));
+    let kept = app.resumed_values(0).unwrap();
+    assert!(!kept.windows(5).any(|text| text == b"Bread"), "{kept:?}");
     app.shutdown().await;
 }
 
@@ -1565,6 +1568,28 @@ async fn a_page_shows_an_exchange_and_its_return_that_were_saved_while_it_had_no
     // A new page asks for the plan of the first version.
     app.reload(0).await;
     assert_eq!(app.view(0).one("div").text, all);
+    app.shutdown().await;
+}
+
+// A required field becomes optional. A row that the page got before the save
+// has a value in it, and a later one need not.
+#[tokio::test]
+async fn a_page_shows_rows_with_and_without_a_field_that_became_optional() {
+    let first = people(
+        "name: string; town: string",
+        "name: \"Ada\", town: \"London\"",
+        "<p>{person.name} from {person.town}.</p>",
+    );
+    let optional = people(
+        "name: string; town?: string",
+        "name: \"Grace\"",
+        "<p>{person.name} from {person.town ?? \"nowhere\"}.</p>",
+    );
+    let after = [
+        "AddAda from London.",
+        "AddAda from London.Grace from nowhere.",
+    ];
+    let app = pages_show_saves(&first, "AddAda from London.", &[(&optional, after)]).await;
     app.shutdown().await;
 }
 

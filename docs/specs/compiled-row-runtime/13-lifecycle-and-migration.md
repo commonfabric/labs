@@ -391,7 +391,9 @@ that space's queue.
   relations and fields by identifier, verbs and exported views against the
   promises of
   [Designing verbs so they can change](../../history/plans/verb-evolution.md), and
-  sites by the lock. The comparison's result is the list of changes in
+  sites by the lock. A stored reference to a row still fits if it names rows
+  of the same relation. A change in the fields of those rows is judged where
+  their relation is compared. The comparison's result is the list of changes in
   the table above. A stored plan whose prediction is no longer admissible
   can supply declarations for this comparison only. Its bytes must decode,
   match the stored hash and pass the schema and flow checks. It cannot serve
