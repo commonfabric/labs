@@ -157,6 +157,12 @@ const refused = (clientEventId: string, reason: Reason): Change => ({
   event: id(clientEventId),
   reason,
 });
+/** The refusal of a gesture for which the page made no event. */
+const refusedGesture = (reason: Reason): Change => ({
+  kind: "Refused",
+  event: undefined,
+  reason,
+});
 const oldHash = "a".repeat(64);
 const newHash = "b".repeat(64);
 const rootTemplate = template({
@@ -713,7 +719,9 @@ describe("host", () => {
     }
 
     it("returns the text when the page refuses to send it", async () => {
-      const f = send({ changes: [refused("mine", { class: "handler" })] });
+      const f = send({
+        changes: [refusedGesture({ class: "handler" })],
+      });
       expect(f.texts.restored).toBe(1);
       expect(f.errors).toEqual([]);
       await f.host.close();
@@ -746,8 +754,26 @@ describe("host", () => {
       await f.host.close();
     });
 
+    it("returns no text whose result the server does not disclose", async () => {
+      const f = send({ event: event("mine"), changes: [] });
+      f.answer({
+        kind: "undisclosed",
+        clientEventId: id("mine"),
+        generation: 1n,
+      });
+      f.answer(committed("other"), refused("mine", { class: "policy" }));
+      expect(f.texts.restored).toBe(0);
+      await f.host.close();
+    });
+
     it("returns no text to a handler that only changes the page", async () => {
-      const f = send({ changes: [setHole(1, 0, "local")] });
+      // The reply also has the late refusal of another message.
+      const f = send({
+        changes: [
+          refused("other", { class: "policy" }),
+          setHole(1, 0, "local"),
+        ],
+      });
       expect(f.text()).toBe("local");
       expect(f.texts.restored).toBe(0);
       await f.host.close();
@@ -4093,7 +4119,7 @@ for (
     }
     f.submit(
       action === "refuse"
-        ? { changes: [refused("approved", { class: "evidence" })] }
+        ? { changes: [refusedGesture({ class: "evidence" })] }
         : { event: event("approved"), changes: [] },
       1,
       () => {

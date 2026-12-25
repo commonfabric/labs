@@ -1075,11 +1075,16 @@ export class RowClientHost {
           submitted?.(result);
           if (result.event) {
             edits.sent(event, result.event.clientEventId);
-            texts.sent(event, result.event.clientEventId);
+            texts.sent(event, result.event.clientEventId, result.subId);
             if (result.changes.length) {
               signs.finish(result.event.clientEventId);
             }
-          } else if (result.changes.some(({ kind }) => kind === "Refused")) {
+          } else if (
+            // A refusal with an ID is the late result of an earlier event.
+            result.changes.some((change) =>
+              change.kind === "Refused" && change.event === undefined
+            )
+          ) {
             texts.failed(event);
           }
           this.#apply(result, unpainted && edits.open ? undefined : event);
@@ -1137,6 +1142,7 @@ export class RowClientHost {
       if (a.subId === subId) this.#activations.delete(id);
     }
     this.#pending.retire(subId);
+    this.#renderer.sentTexts.retire(subId);
     this.#clearInactiveDisplays();
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
@@ -2153,9 +2159,12 @@ export class RowClientHost {
         }
         this.#deliveringOutcomes = [];
         for (const outcome of message.outcomes) {
+          if (outcome.kind === "undisclosed") {
+            this.#renderer.sentTexts.forget(outcome.clientEventId);
+          }
           if (outcome.kind !== "committed") continue;
           const { clientEventId: id, positions } = outcome;
-          this.#renderer.sentTexts.committed(id);
+          this.#renderer.sentTexts.forget(id);
           const sub = this.#subscriptions.get(
             this.#pending.subscriptionOf(id) ?? 0,
           );
@@ -2423,6 +2432,7 @@ export class RowClientHost {
         sub.confirmedWindow = undefined;
         this.#journalUnsent();
         this.#pending.retire(message.subId);
+        this.#renderer.sentTexts.retire(message.subId);
         this.#clearInactiveDisplays();
         this.#finishBaseline(sub);
       }

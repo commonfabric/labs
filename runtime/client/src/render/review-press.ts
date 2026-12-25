@@ -124,16 +124,21 @@ export class ReviewPresses {
             ? binding.capture
             : undefined;
         }
+        const root = target.shadowRoot;
+        const inside = root
+          ? event.composedPath().filter((node): node is Element =>
+            node instanceof Element && node.getRootNode() === root
+          )
+          : [];
+        // A component marks its own controls that send nothing.
+        if (inside.some((node) => node.hasAttribute("data-local"))) return;
         // The message input also sends directly from its text field.
         if (
           binding.eventType === "cf-send" && event instanceof KeyboardEvent &&
           event.key === "Enter" && !event.shiftKey
         ) return binding.capture;
-        const root = target.shadowRoot;
         if (
-          root &&
-          event.composedPath().some((node) =>
-            node instanceof Element && node.getRootNode() === root &&
+          inside.some((node) =>
             node.matches("button, cf-button, [role=button], input[type=submit]")
           )
         ) return binding.capture;

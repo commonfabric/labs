@@ -140,10 +140,13 @@ export class CFMessageInput extends BaseElement {
     else this._setText(message);
   }
 
-  private _putBack(index: number) {
+  /** Removes an unsent message from the list, and can add it to the input. */
+  private _settle(index: number, putBack: boolean) {
     const message = this.unsent[index]!;
     this.unsent = this.unsent.toSpliced(index, 1);
-    this._setText(this.value ? `${this.value} ${message}` : message);
+    if (putBack) {
+      this._setText(this.value ? `${this.value} ${message}` : message);
+    }
     this._inputElement!.focus();
   }
 
@@ -187,13 +190,17 @@ export class CFMessageInput extends BaseElement {
       <div role="status">
         ${this.unsent.map((message, index) =>
           html`
-            <div class="unsent">
+            <div class="unsent" data-local>
               <span>Not sent: ${message}</span>
-              <cf-button
-                size="sm"
-                variant="outline"
-                @click="${() => this._putBack(index)}"
-              >Put back</cf-button>
+              ${["Put back", "Discard"].map((label, choice) =>
+                html`
+                  <cf-button
+                    size="sm"
+                    variant="outline"
+                    @click="${() => this._settle(index, choice === 0)}"
+                  >${label}</cf-button>
+                `
+              )}
             </div>
           `
         )}

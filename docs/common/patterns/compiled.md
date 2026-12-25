@@ -138,7 +138,9 @@ export default pattern((s: PatternState<State>) => {
   one.
 - `cf-message-input` empties its field when it sends. If the message is refused,
   the field gets the text back. If the person has typed something else by then,
-  the unsent text appears below the field with a button that adds it.
+  the unsent text appears below the field with buttons that add or discard it.
+  If the component has left the page by then, the text is lost, so keep the
+  component mounted after a send.
 - Pass each value unchanged. The compiler refuses `e.message.trim()` in the
   arrow, so compute with the value in the handler.
 - An event that sends nothing, such as a click, takes an arrow without a

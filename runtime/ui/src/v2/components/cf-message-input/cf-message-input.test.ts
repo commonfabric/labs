@@ -211,6 +211,13 @@ describe("cf-message-input", () => {
       expect(input.value).toBe("three one");
       expect(element.value).toBe("three one");
       expect(unsent(element)).toEqual(["Not sent: two"]);
+
+      element.shadowRoot!.querySelectorAll<HTMLElement>(
+        "[role=status] cf-button",
+      )[1]!.click();
+      await element.updateComplete;
+      expect(input.value).toBe("three one");
+      expect(unsent(element)).toEqual([]);
     });
 
     it("emits nothing while the input holds only whitespace", async () => {
