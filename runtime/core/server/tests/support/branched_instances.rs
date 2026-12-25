@@ -265,7 +265,7 @@ type Output = {add:Verb<void>; count:number; opens:string[]; text:Confidential<s
 const add = handler<void,State>((_,s)=>{s.items.push({open:"for everybody",text:"for one person"});});
 export const Page = pattern<State,Output>((s:PatternState<State>)=>({
     add:add(s), count:s.items.length, opens:s.items.map(i=>i.open), text:s.items[0]?.text ?? "",
-    [UI]:<p>{s.items.map(i=><b>{i.open}{i.text}</b>)}{s.draft}</p>
+    [UI]:<p>{s.items.map(i=><b>{i.open}</b>)}{s.items[0]?.text ?? ""}{s.draft}</p>
 }));
 "#;
 
