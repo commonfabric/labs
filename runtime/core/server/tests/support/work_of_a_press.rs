@@ -175,13 +175,21 @@ impl Pages {
         event.client_event_id = self.sent.to_le_bytes().repeat(8);
         event.created_at_ms = now() as f64;
         let bytes = ClientMessage::Event(event.clone()).encode().unwrap();
-        self.tab.send(Message::Binary(bytes.into())).await.unwrap();
+        let message = Message::Binary(bytes.into());
+        self.tab.send(message.clone()).await.unwrap();
         let mut saved = false;
         while !(saved && changed) {
             let frame = frame(&mut self.tab).await;
             changed |= !frame.deltas.is_empty();
             for outcome in &frame.outcomes {
                 assert_eq!(outcome.client_event_id, event.client_event_id);
+                if let Outcome::Busy { retry_after_ms } = outcome.kind {
+                    // The presses of one person came too fast. The server did
+                    // no work for this one, and says when to send it again.
+                    tokio::time::sleep(Duration::from_millis(retry_after_ms.into())).await;
+                    self.tab.send(message.clone()).await.unwrap();
+                    continue;
+                }
                 assert!(refused(&outcome.kind).is_none(), "{outcome:?}");
                 saved = true;
             }
