@@ -7,7 +7,7 @@ use commonfabric_core_exec::outbox::SinkSpec;
 use commonfabric_core_exec::space_instance::{Session, SpaceInstance};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_server::directory::system::{REQUESTS, REQUESTS_SOURCE};
+use commonfabric_core_server::directory::system::{Pattern, REQUESTS, REQUESTS_SOURCE};
 use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan, Store},
     events::PrincipalId,
@@ -85,16 +85,20 @@ pub fn install_queue(dir: &Path) -> [u8; 32] {
 }
 
 pub fn home(dir: &Path) {
-    use commonfabric_core_server::directory::system::HOME_ROOT;
-    let plan = &HOME_ROOT.plan;
+    home_of(dir, &commonfabric_core_server::directory::system::HOME_ROOT);
+}
+
+/// Installs `pattern`, a version of the server's Home, in the home of `key(1)`.
+pub fn home_of(dir: &Path, pattern: &Pattern) {
+    let plan = &pattern.plan;
     installed::create(dir, 1, &key(1), plan);
     let mut store = Store::open(installed::path(dir, 1)).unwrap();
-    for link in &HOME_ROOT.compiled.links {
+    for link in &pattern.compiled.links {
         store
             .install_plan(&decode_executable(&link.plan_bytes).unwrap())
             .unwrap();
     }
-    let modules = HOME_ROOT
+    let modules = pattern
         .request
         .modules
         .iter()
@@ -103,7 +107,7 @@ pub fn home(dir: &Path) {
     let files = SourceFiles {
         entry: "main.tsx".into(),
         modules,
-        lock: HOME_ROOT
+        lock: pattern
             .compiled
             .updated_lock
             .to_json()
@@ -116,7 +120,7 @@ pub fn home(dir: &Path) {
                 plan,
                 entry: "main.tsx",
                 export: "Home",
-                debug: Some(&HOME_ROOT.compiled.debug_frame),
+                debug: Some(&pattern.compiled.debug_frame),
             }],
             &files.record("test").unwrap(),
             Some(&files),
