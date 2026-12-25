@@ -322,9 +322,24 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
       await page.locator("#cover").evaluate((cover) => cover.remove());
     }
     await press.style("svg", size);
-    await press.style("circle", "opacity:0");
+    const unpainted = [
+      "opacity:0",
+      "display:none",
+      "fill:none",
+      "fill:transparent",
+      "fill-opacity:0.1",
+      "fill:none;stroke:#000;stroke-width:0",
+      "r:0;stroke:#000",
+      "transform:translate(200px,200px)",
+    ];
+    for (const style of unpainted) {
+      await press.style("circle", style);
+      await pay.press("Enter");
+      await press.expect(covered);
+    }
+    await press.style("circle", "fill:none;stroke:#000");
     await pay.press("Enter");
-    await press.expect(covered);
+    await press.expect({ pressed: ["20"] });
   },
 
   async "a wrapper without a box, whose style has no effect"(press, page) {

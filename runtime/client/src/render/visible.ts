@@ -761,14 +761,43 @@ function drawElement(at: Element): Drawn {
   return { at, plane, boxes: [boxOf(at, plane)], text: false };
 }
 
+/** Whether a shape, or one in a group, paints something in the drawing. */
+function isPainted(shape: SVGElement, drawing: SVGSVGElement): boolean {
+  if (!(shape instanceof SVGGeometryElement)) {
+    return [...shape.children].some((child) =>
+      child instanceof SVGElement && isPainted(child, drawing)
+    );
+  }
+  const style = getComputedStyle(shape);
+  if (style.visibility !== "visible") return false;
+  const inside = shape.getBoundingClientRect();
+  const outside = drawing.getBoundingClientRect();
+  if (
+    inside.right < outside.left || inside.left > outside.right ||
+    inside.bottom < outside.top || inside.top > outside.bottom
+  ) return false;
+  const { width, height } = shape.getBBox();
+  const isFlat = width === 0 || height === 0;
+  // A line and a path can be flat. No other flat shape is painted.
+  const isLine = shape instanceof SVGLineElement ||
+    shape instanceof SVGPathElement || shape instanceof SVGPolylineElement ||
+    shape instanceof SVGPolygonElement;
+  if (isFlat && (!isLine || width + height === 0)) return false;
+  const shown = opacity(shape);
+  const isSolid = (paint: string, part: string) =>
+    paint !== "none" &&
+    shown * colorOpacity(paint) * parseFloat(part) >= LEGIBLE;
+  return !isFlat && isSolid(style.fill, style.fillOpacity) ||
+    parseFloat(style.strokeWidth) > 0 &&
+      isSolid(style.stroke, style.strokeOpacity);
+}
+
 function drawValue(node: Node): Drawn | undefined {
   if (node instanceof SVGElement && node.ownerSVGElement) {
     // A shape does not fill its box, so the whole drawing has to show.
     let drawing = node.ownerSVGElement;
     while (drawing.ownerSVGElement) drawing = drawing.ownerSVGElement;
-    const isShown = getComputedStyle(node).visibility === "visible" &&
-      opacity(node) >= LEGIBLE;
-    return isShown ? drawElement(drawing) : undefined;
+    return isPainted(node, drawing) ? drawElement(drawing) : undefined;
   }
   if (!(node instanceof Text)) {
     return node instanceof Element ? drawElement(node) : undefined;
