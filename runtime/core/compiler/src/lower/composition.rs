@@ -2,10 +2,7 @@
 
 use super::sites::{self, Owner, Site};
 use super::*;
-use crate::{
-    ast_lib::AstKind,
-    frontend::{Origin, called, member_of},
-};
+use crate::frontend::{Origin, called, member_of};
 
 /// The authoring functions that make a request in a pattern body.
 const REQUESTS: [&str; 9] = [
@@ -216,25 +213,23 @@ fn state_field<'a>(
     let Expression::Identifier(id) = e.get_inner_expression() else {
         return None;
     };
-    let (file, symbol) = graph.symbol(file, id)?;
+    let key = graph.symbol(file, id)?;
+    let (file, symbol) = &key;
     // Each file numbers its symbols from the start.
     if file == parameter.0
-        && let Some(field) = field(parameter.1, symbol)
+        && let Some(field) = field(parameter.1, *symbol)
     {
         return Some(field);
     }
-    let source = &graph.sources[file.as_str()];
-    let AstKind::VariableDeclarator(constant) = source.decls.get(&symbol)? else {
-        return None;
-    };
-    if !source.constant.contains(&symbol) {
-        return None;
+    if let Some(value) = graph.initializer(&key) {
+        return state_field(graph, parameter, file, value, depth + 1);
     }
-    let from = state_field(graph, parameter, &file, constant.init.as_ref()?, depth + 1)?;
-    match field(&constant.id, symbol)? {
-        name if name.is_empty() => Some(from),
-        name => from.is_empty().then_some(name),
-    }
+    // `const { mine } = s`
+    let from = graph.sources[file.as_str()].taken.get(symbol);
+    let from = from.filter(|v| !v.each && v.kind == VariableDeclarationKind::Const)?;
+    let whole = state_field(graph, parameter, file, from.value, depth + 1)?;
+    let name = field(from.pattern, *symbol)?;
+    whole.is_empty().then_some(name)
 }
 
 /// The lists that `source` takes from instances which can be absent, as
