@@ -376,7 +376,7 @@ fn follow(earlier: &Pattern, pattern: &Pattern) -> (String, BTreeMap<u32, usize>
     let store = Store::open(database(root, &space)).unwrap();
     let follow = store.list_follows().unwrap().pop().unwrap();
     let catalog = Store::open(database(root, &catalog)).unwrap();
-    let releases = catalog.list_release_statements(pattern.plan.header.lineage);
+    let releases = catalog.list_release_statements(pattern.plan.header.lineage.0);
     let last = releases.unwrap().pop().unwrap();
     let last = SignedStatement::decode_stored(&last.bytes).unwrap();
     let digest = last.digest().unwrap();

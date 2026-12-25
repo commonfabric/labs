@@ -5,7 +5,7 @@
 #[path = "support/release_cli.rs"]
 mod release_cli;
 use commonfabric_core_exec::upgrade::COMPARISON;
-use commonfabric_core_identity::{LineageId, releases::SignedStatement};
+use commonfabric_core_identity::releases::SignedStatement;
 use commonfabric_core_store::{binding::Store, space::follow::Refusal};
 use release_cli::{Server, database, did, setup};
 use rusqlite::Connection;
@@ -269,7 +269,7 @@ fn a_follow_tries_a_release_again_that_an_earlier_comparison_refused() {
     let catalog = Store::open(database(root, &source)).unwrap();
     let key = first["lineage"].as_str().map(hex::decode).unwrap().unwrap();
     let statements = catalog
-        .list_release_statements(LineageId(key.try_into().unwrap()))
+        .list_release_statements(key.try_into().unwrap())
         .unwrap();
     let release = SignedStatement::decode_stored(&statements.last().unwrap().bytes).unwrap();
     let release = release.digest().unwrap();
