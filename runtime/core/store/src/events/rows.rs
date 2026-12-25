@@ -25,6 +25,23 @@ impl Snapshot<'_> {
             |_| Ok(()),
         )?.is_empty())
     }
+
+    /// Returns the batch that recorded the outcome of this principal's event.
+    /// The event stays here at least as long as its batch stays in the log,
+    /// so a caller can locate a retained event without decoding a batch.
+    pub fn event_batch(
+        &self,
+        ingress: IngressId,
+        principal: PrincipalId,
+    ) -> Result<Option<BatchId>> {
+        let batches = self.db().query(
+            "SELECT batch FROM events
+             WHERE ingress = ? AND principal = ? AND outcome IS NOT NULL",
+            params![sql_integer(ingress), principal.0],
+            |row| Ok(decode_batch(row, 0)),
+        )?;
+        Ok(batches.into_iter().next().transpose()?.flatten())
+    }
 }
 
 /// Looks up one exact retry scope using the partial unique index.
