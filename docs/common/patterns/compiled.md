@@ -333,6 +333,10 @@ equal if they name the same pattern in the same version of the same source and
 bind the same instances from values with the same label. A stored reference does
 not need the instance that supplied it.
 
+On a branch of a space, an event can store only references that the space already
+had when the branch was made. It is refused with `invalid` if it stores a new
+one. Store the reference in the space itself, and then make the branch.
+
 A handler creates an instance from a stored reference by calling it with the
 inputs that its type names, as in `entry.kind({ note })`. They can be values,
 instances, and verbs that are bound to one row. An instance with such a verb is

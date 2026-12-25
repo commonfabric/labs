@@ -4166,9 +4166,10 @@ impl Execution<'_> {
                         stored.fields.insert(field.0, digest);
                         continue;
                     }
-                    // The store of the space gets no reference from a branch.
+                    // The store of the space gets no reference from a branch. No label
+                    // decides this, so the reason is not `Policy`.
                     if installed.branch.is_some() {
-                        return Err(ReasonClass::Policy);
+                        return Err(ReasonClass::Invalid);
                     }
                     let source = match reference.supplier == Id::from_bytes(instance) {
                         true => installed,

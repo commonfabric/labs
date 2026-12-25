@@ -785,7 +785,7 @@ async fn a_branch_shows_the_offers_of_its_chat() {
         ("other", Argument::Bool(false)),
     ];
     let sent = send_on(&mut room.owner, installer, "install", n, new, branch).await;
-    assert!(sent.is_some());
+    assert_eq!(sent, Some(ReasonClass::Invalid));
     assert_eq!(room.page_on(branch, 1, &["three"]).await, [0]);
     // What happens in the space afterwards does not change the branch.
     room.rename(room.chat.0, "one", "first").await;
