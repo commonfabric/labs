@@ -110,25 +110,6 @@ describe("CFCollapsible", () => {
       expect(base.classList.contains("disabled")).toBe(true);
     });
 
-    it("sizes the content wrapper to the content while open, and to zero while closed", async () => {
-      const element = new CFCollapsible();
-      await mount(element);
-      // happy-dom lays nothing out, so the content is given a height.
-      Object.defineProperty(part(element, ".content"), "scrollHeight", {
-        value: 120,
-      });
-      const wrapper = part(element, ".content-wrapper");
-      expect(wrapper.style.height).toBe("0px");
-
-      element.open = true;
-      await element.updateComplete;
-      expect(wrapper.style.height).toBe("120px");
-
-      element.open = false;
-      await element.updateComplete;
-      expect(wrapper.style.height).toBe("0px");
-    });
-
     it("updates the trigger when `open` or `disabled` changes", async () => {
       const { element, trigger } = await mountCollapsible();
 

@@ -1,7 +1,11 @@
+import { forwardActivation } from "@commonfabric/ui-handles";
 import { html, PropertyValues, unsafeCSS } from "lit";
 import { classMap } from "lit/directives/class-map.js";
 import { BaseElement } from "../../core/base-element.ts";
 import { collapsibleStyles } from "./styles.ts";
+
+/** What takes the focus by itself, unless it is out of the Tab order. */
+const focusable = "a[href],button,input,select,textarea,summary,[tabindex]";
 
 /**
  * CFCollapsible - Single collapsible section with trigger and content
@@ -11,7 +15,8 @@ import { collapsibleStyles } from "./styles.ts";
  * @attr {boolean} open - Whether the collapsible is open
  * @attr {boolean} disabled - Whether the collapsible is disabled
  *
- * @slot trigger - Clickable trigger element
+ * @slot trigger - Clickable trigger element. One that cannot take the focus, such as a text, becomes a Tab stop that
+ *   Enter and Space press.
  * @slot - Default slot for collapsible content
  *
  * @fires cf-toggle - Fired on open/close with detail: { open }
@@ -32,33 +37,15 @@ export class CFCollapsible extends BaseElement {
   declare open: boolean;
   declare disabled: boolean;
 
-  private _contentWrapper: HTMLElement | null = null;
-  private _content: HTMLElement | null = null;
   private _triggerSlot: HTMLSlotElement | null = null;
   private _triggerWrapperEl: HTMLElement | null = null;
+  /** The triggers that take the focus only because this element lets them. */
+  readonly #tabStops = new WeakSet<EventTarget>();
 
   constructor() {
     super();
     this.open = false;
     this.disabled = false;
-  }
-
-  get contentWrapper(): HTMLElement | null {
-    if (!this._contentWrapper) {
-      this._contentWrapper = this.shadowRoot?.querySelector(
-        ".content-wrapper",
-      ) as HTMLElement | null;
-    }
-    return this._contentWrapper;
-  }
-
-  get content(): HTMLElement | null {
-    if (!this._content) {
-      this._content = this.shadowRoot?.querySelector(".content") as
-        | HTMLElement
-        | null;
-    }
-    return this._content;
   }
 
   get triggerSlot(): HTMLSlotElement | null {
@@ -83,21 +70,21 @@ export class CFCollapsible extends BaseElement {
     super.connectedCallback();
     // Set up event delegation for trigger clicks
     this.addEventListener("click", this.handleClick);
+    this.addEventListener("keydown", this.#handleKeydown);
   }
 
   override disconnectedCallback() {
     super.disconnectedCallback();
     this.removeEventListener("click", this.handleClick);
+    this.removeEventListener("keydown", this.#handleKeydown);
   }
 
   override firstUpdated() {
     this.setupTriggerHandlers();
-    this.updateContentHeight();
   }
 
   override updated(changedProperties: PropertyValues) {
     if (changedProperties.has("open")) {
-      this.updateContentHeight();
       this.updateTriggerAttributes();
     }
     if (changedProperties.has("disabled")) {
@@ -120,7 +107,7 @@ export class CFCollapsible extends BaseElement {
         </div>
         <div class="content-wrapper" part="content-wrapper">
           <div class="content" part="content">
-            <slot></slot>
+            <div class="body"><slot></slot></div>
           </div>
         </div>
       </div>
@@ -135,8 +122,21 @@ export class CFCollapsible extends BaseElement {
     for (const element of this.#triggerElements()) {
       element.setAttribute("role", "button");
       element.setAttribute("aria-controls", "collapsible-content");
+      this.#addTabStop(element);
     }
     this.updateTriggerAttributes();
+  }
+
+  /** Lets a trigger without a control of its own take the focus. */
+  async #addTabStop(trigger: HTMLElement): Promise<void> {
+    // A component shows what is inside it only after its first render.
+    if ("updateComplete" in trigger) await trigger.updateComplete;
+    if (
+      trigger.matches(focusable) || trigger.querySelector(focusable) ||
+      trigger.shadowRoot?.querySelector(focusable)
+    ) return;
+    this.#tabStops.add(trigger);
+    trigger.tabIndex = this.disabled ? -1 : 0;
   }
 
   private updateTriggerAttributes(): void {
@@ -148,6 +148,9 @@ export class CFCollapsible extends BaseElement {
         element.removeAttribute("aria-disabled");
       }
       element.style.cursor = this.disabled ? "not-allowed" : "pointer";
+      if (this.#tabStops.has(element)) {
+        element.tabIndex = this.disabled ? -1 : 0;
+      }
     }
   }
 
@@ -167,14 +170,25 @@ export class CFCollapsible extends BaseElement {
     }
   };
 
-  private updateContentHeight(): void {
-    const { contentWrapper, content } = this;
-    if (contentWrapper && content) {
-      contentWrapper.style.height = this.open
-        ? `${content.scrollHeight}px`
-        : "0px";
-    }
-  }
+  #handleKeydown = (event: KeyboardEvent): void => {
+    const { target } = event;
+    if (
+      event.defaultPrevented || this.disabled || !target ||
+      !this.#tabStops.has(target) || !["Enter", " "].includes(event.key)
+    ) return;
+    event.preventDefault();
+    // A held key presses once.
+    if (event.repeat) return;
+    forwardActivation(
+      target,
+      event,
+      new MouseEvent("click", {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+      }),
+    );
+  };
 
   /**
    * Toggle the open state
