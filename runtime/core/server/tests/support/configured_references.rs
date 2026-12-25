@@ -695,7 +695,8 @@ async fn an_instance_keeps_offers_of_its_own_and_hands_them_on() {
     let n = room.next();
     let new = vec![("name", Argument::Text("two".into()))];
     let sent = send_on(&mut room.owner, keeper, "add", n, new, branch).await;
-    assert_eq!(sent, Some(ReasonClass::Invalid));
+    let unsupported = ReasonClass::Unsupported(Unsupported::Branch);
+    assert_eq!(sent, Some(unsupported));
     assert_eq!(room.page_on(branch, 1, &["one", "two"]).await, [1, 0]);
     room.open("one").await;
     assert_eq!(room.export("titles", &["Reds"]).await, [1]);

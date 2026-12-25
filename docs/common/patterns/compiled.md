@@ -400,7 +400,7 @@ bind the same instances from values with the same label. A stored reference does
 not need the instance that supplied it.
 
 On a branch of a space, an event can store only references that the space already
-had when the branch was made. It is refused with `invalid` if it stores a new
+had when the branch was made. It is refused with `unsupported` if it stores a new
 one. Store the reference in the space itself, and then make the branch.
 
 A handler creates an instance from a stored reference by calling it with the
