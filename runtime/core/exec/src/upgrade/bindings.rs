@@ -259,6 +259,7 @@ fn check_bindings<'a>(
                     return Ok(false);
                 }
                 let mut chain = Vec::new();
+                let mut ends = false;
                 if matches!(edge.binding.source, Source::Instance(_)) {
                     // Read the authenticated links from the same snapshot as
                     // the binding. IDs on either side of a link are local.
@@ -266,8 +267,13 @@ fn check_bindings<'a>(
                     let mut owner = edge.provider;
                     let mut delegate = provider.interface.delegate;
                     while let Some(input) = delegate {
+                        // An input can lead into another space, back to a wrapper, or
+                        // to an instance that not everyone may know of. Reads check
+                        // what is there. The minimum that the wrapper declares for
+                        // the input holds wherever it leads.
+                        ends = true;
                         if seen.len() >= 16 || !seen.insert(owner) {
-                            return Ok(false);
+                            break;
                         }
                         let Some(next) = view.find(home, |s| {
                             let Some(child) = s.instance(owner)? else { return Ok(None) };
@@ -275,13 +281,14 @@ fn check_bindings<'a>(
                             let Some(Source::Instance(link)) = bindings.get(&input).map(|b| &b.source)
                             else { return Ok(None) };
                             Ok((link.label == 0).then_some(Id::from_bytes(link.instance)))
-                        })? else {return Ok(false)};
+                        })? else {break};
                         if seen.contains(&next) || matches!(view, View::Branch { removed, .. } if removed.contains(next.as_bytes())) {
-                            return Ok(false);
+                            break;
                         }
                         let Some((installed, linked)) = view.find(home, |s| s.binding_endpoint(next))? else {
-                            return Ok(false);
+                            break;
                         };
+                        ends = false;
                         let (hash, private) = if linked { (installed.plan, None) } else { version(installed) };
                         if !load_plan(store, home, &view, hash, private, &mut delegates)? {
                             return Ok(false);
@@ -292,7 +299,7 @@ fn check_bindings<'a>(
                     }
                 }
                 let inherited = chain.iter().map(|h| delegates[h].schema()).collect::<Vec<_>>();
-                return Ok(handle_fits(reader, provider, bound, &edge, &inherited));
+                return Ok(handle_fits(reader, provider, bound, &edge, &inherited, ends));
             }
             if edge.consumer_moves
                 && let Source::Reference(link) = &edge.binding.source
@@ -600,12 +607,15 @@ fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool
     }
 }
 
+/// Checks a handle against `provider` and the plans that it passes on, in their order.
+/// `ends` states that nobody can follow the input of the last one here.
 fn handle_fits(
     reader: &PlanSchema<'_>,
     provider: &PlanSchema<'_>,
     bound: &PlanSchema<'_>,
     edge: &RetainedBinding,
     inherited: &[PlanSchema<'_>],
+    ends: bool,
 ) -> bool {
     let Some(slot) = reader.inputs.get(&edge.input) else {
         return false;
@@ -673,36 +683,47 @@ fn handle_fits(
     let Some(minimum) = reader.interface.requires.get(id) else {
         return false;
     };
-    if inherited.is_empty() {
-        return minimum_fits(reader, provider, bound, minimum);
-    }
     // A local declaration reserves its name across kinds. Compare stable
     // column, handler and query numbers only within the declaring plan.
     let mut remaining = minimum.clone();
     let mut current = provider;
     let mut prior = bound;
     for next in inherited {
-        let owns = |name: &ExportName| {
-            prior.interface.declares_member(name) || current.interface.declares_member(name)
-        };
-        let mut local = remaining.clone();
-        local.outputs.retain(|_, f| owns(&f.name));
-        local.verbs.retain(|_, v| owns(&v.name));
-        local.queries.retain(|_, q| owns(&q.name));
+        let local = take_declared(&mut remaining, prior, current);
         if !minimum_fits(reader, current, prior, &local) {
             return false;
         }
-        remaining
-            .outputs
-            .retain(|k, _| !local.outputs.contains_key(k));
-        remaining.verbs.retain(|k, _| !local.verbs.contains_key(k));
-        remaining
-            .queries
-            .retain(|k, _| !local.queries.contains_key(k));
         prior = next;
         current = next;
     }
-    minimum_fits(reader, current, prior, &remaining)
+    if !ends {
+        return minimum_fits(reader, current, prior, &remaining);
+    }
+    let local = take_declared(&mut remaining, prior, current);
+    minimum_fits(reader, current, prior, &local) && reader.accepts_inherited(&remaining, current)
+}
+
+/// Moves the members that either version of a wrapper declares itself out of a contract.
+fn take_declared(
+    remaining: &mut MinimumInterface,
+    prior: &PlanSchema<'_>,
+    current: &PlanSchema<'_>,
+) -> MinimumInterface {
+    let owns = |name: &ExportName| {
+        prior.interface.declares_member(name) || current.interface.declares_member(name)
+    };
+    let mut local = remaining.clone();
+    local.outputs.retain(|_, f| owns(&f.name));
+    local.verbs.retain(|_, v| owns(&v.name));
+    local.queries.retain(|_, q| owns(&q.name));
+    remaining
+        .outputs
+        .retain(|k, _| !local.outputs.contains_key(k));
+    remaining.verbs.retain(|k, _| !local.verbs.contains_key(k));
+    remaining
+        .queries
+        .retain(|k, _| !local.queries.contains_key(k));
+    local
 }
 
 fn minimum_fits(
