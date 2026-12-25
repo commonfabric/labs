@@ -108,8 +108,8 @@ fn set_prompt(tasks: &mut Tasks, label: Label) {
     }
 }
 
-/// A new key is what sends an event, so the event is as private as each value
-/// in its key, also where the event itself says nothing.
+/// Whether an event is sent depends on its key, so the event is as private as
+/// each value in the key, also where the event itself says nothing.
 #[test]
 fn an_event_has_the_labels_of_the_values_in_its_key() {
     for (key, hidden) in [
