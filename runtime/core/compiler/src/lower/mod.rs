@@ -677,6 +677,7 @@ pub(crate) fn build(
             ));
         }
         l.bind_operations()?;
+        l.name_arguments(&root)?;
         policies.extend(l.plan.policies.clone());
         // A field setter has no instruction of its own in the view's SSA.
         // Check its flow separately from the debug entries keyed by instruction.
@@ -695,7 +696,6 @@ pub(crate) fn build(
             &passed,
             l.graph.budget,
         )?;
-        l.name_arguments(&root)?;
         let flows = flow::check(&policies, l.sinks, false, &inputs, &sources, l.graph.budget)?;
         for (&ty, names) in &l.names {
             if let TypeDef::Record { fields } = &l.plan.types[ty.0 as usize]
