@@ -145,6 +145,23 @@ impl Trees {
         }
     }
 
+    /// Collects each value of a subscription's embedded views that is this row.
+    pub fn shown<'a>(
+        &'a self,
+        id: u32,
+        plan: PlanHash,
+        row: &crate::RowKey,
+        found: &mut Vec<&'a Datum>,
+    ) {
+        let Some(tree) = self.trees.get(&id) else {
+            return;
+        };
+        match &tree.windows {
+            Some(windows) => windows.shown(plan, row, found),
+            None => tree.composition.shown(plan, row, found),
+        }
+    }
+
     /// Finds the event binding of a gesture in an embedded view of a
     /// subscription. Returns nothing if none shows its element any more.
     #[cfg_attr(target_arch = "wasm32", inline(never))]

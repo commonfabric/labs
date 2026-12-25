@@ -6352,7 +6352,7 @@ fn event_arguments(plan: &ExecutablePlan) -> (Vec<String>, usize) {
             .flat_map(|(_, e)| e.arguments.values())
         {
             match argument {
-                EventArgument::Payload { name } => {
+                EventArgument::Payload { name } | EventArgument::Handle { name } => {
                     names.push(String::from_utf16(&name.to_utf16()).unwrap());
                 }
                 EventArgument::Column { .. } => computed += 1,
@@ -6429,6 +6429,50 @@ fn an_event_arrow_joins_what_the_event_sends_with_values_of_the_view() {
     ] {
         let (_, plan) = accepted(&request(&EVENT_ARROW.replace("VIEW", view)));
         assert_eq!(event_arguments(&plan), (vec![sent.to_owned()], 1), "{view}");
+    }
+}
+
+#[test]
+fn a_drop_sends_the_row_that_the_person_dropped() {
+    let source = r#"import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface Thing {name:string;at:Default<number,0>}
+interface State {things:Default<Thing[],[]>;name:Default<string,"">}
+const plain=handler<{sourceCell:Thing},State>((e,_)=>{e.sourceCell.at=1;});
+const inside=handler<{detail:{sourceCell:Thing}},State>(({detail},_)=>{detail.sourceCell.at=1;});
+const placed=handler<{detail:{sourceCell:Thing};fractionX?:number},State>((e,_)=>{e.detail.sourceCell.at=e.fractionX??0;});
+const put=handler<{to:number;thing:Thing;x?:number},State>((e,_)=>{e.thing.at=e.to+(e.x??0);});
+const named=handler<{name:string},State>((e,s)=>{s.name=e.name;});
+const typed=handler<{detail:{sourceCell:Thing;type:string}},State>((e,_)=>{e.detail.sourceCell.at=1;});
+export default pattern((s:PatternState<State>)=>{
+  const a=put(s);
+  const b=named(s);
+  return {[UI]:<main>
+    {s.things.map((thing)=><cf-drag-source $cell={thing}>{thing.name}</cf-drag-source>)}
+    <cf-drop-zone oncf-drop={EVENT}>Here</cf-drop-zone>
+  </main>};
+});"#;
+    for (event, sent) in [
+        ("plain(s)", &["sourceCell"][..]),
+        ("inside(s)", &["sourceCell"]),
+        ("placed(s)", &["fractionX", "sourceCell"]),
+        ("(e)=>a({to:1,thing:e.sourceCell})", &["sourceCell"]),
+        (
+            "({detail,fractionX})=>a({to:1,thing:detail.sourceCell,x:fractionX})",
+            &["fractionX", "sourceCell"],
+        ),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("EVENT", event)));
+        let mut names = event_arguments(&plan).0;
+        names.sort();
+        assert_eq!(names, sent, "{event}");
+    }
+    for (event, message) in [
+        // The row is no text and no number.
+        ("(e)=>b({name:e.sourceCell})", "not assignable to String"),
+        ("typed(s)", "the event sends no type"),
+        ("(e)=>a({to:1,thing:e.row})", "`e.sourceCell`"),
+    ] {
+        refused_with(&request(&source.replace("EVENT", event)), message, event);
     }
 }
 

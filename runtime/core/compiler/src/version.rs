@@ -51,6 +51,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A plan states the names of the arguments of its verbs and of the verbs it calls.",
     "An event arrow passes values that the event sends by their own names. [refused]",
     "A press sends its place in the element, and a pointer no longer its place in the window. [refused]",
+    "A drop sends the row that the person dropped, and its place in the zone.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

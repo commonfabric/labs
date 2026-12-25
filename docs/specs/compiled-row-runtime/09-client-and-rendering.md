@@ -486,6 +486,12 @@ A template holds:
   pointer, and the argument's optional field is then absent. It does not
   supply the size of the element, which follows from the values shown there,
   or the pointer's place in the window, from which the size can be calculated.
+- **CLIENT-140.** A drop sends the row that the person dropped as a reference
+  that the core resolves itself. The core accepts it only where a value that it
+  drew on this page for this person is that row, in any part of the page, and
+  takes the value with the label that it has there. It gives one answer to a
+  row that exists and is not shown, to a row of another type, and to a row that
+  does not exist.
 - **CLIENT-134.** A template sets only the attributes listed for its
   element. Every element and component takes `class`, `id`, `role`, `slot`,
   `style`, `title`, `data-*` and `aria-*`, except `aria-activedescendant`,

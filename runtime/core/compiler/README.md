@@ -227,8 +227,10 @@ Other literal input types, inputs with no type, textareas and selects supply
 `onClick`, `onPointerDown`, `onPointerUp` and `onPointerMove` supply `fractionX`
 and `fractionY`, the place in the element. An activation with the keyboard has
 no place, so a handler takes them in optional fields. Other native events,
-including form submissions, supply no fields. A component supplies only the
-fields of its own declared gesture. The
+including form submissions, supply no fields. `oncf-drop` of a `cf-drop-zone`
+supplies the dropped row as `sourceCell`, which only a field for a row takes,
+and the place in the zone. A component supplies only the fields of its own
+declared gesture. The
 [host's event contract](../../client/README.md#event-arguments) also applies to
 optional handler fields and named event interfaces. Requesting a rendered
 property, an echoed value or an undeclared field is a compile error.

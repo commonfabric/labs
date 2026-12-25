@@ -372,7 +372,10 @@ export const componentBindings: ComponentBindingRegistry = {
       (event.type === "cf-drop" || event.type === "cf-drag-enter")
     ) {
       const row = detail(event, name);
-      if (typeof row === "string") return { handled: true, value: row };
+      // The core compares the row with those that it drew on this page.
+      if (typeof row === "string" || typeof row === "object" && row !== null) {
+        return { handled: true, value: row };
+      }
     }
     if (
       name === "value" && (tag === "cf-input" || tag === "cf-textarea") &&

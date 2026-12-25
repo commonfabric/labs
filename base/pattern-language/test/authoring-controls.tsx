@@ -273,6 +273,7 @@ export const eventArrows = (
   attach: Verb<{ round: number; files: { file: BlobRef; name: string }[] }>,
   pin: Verb<{ x?: number; y?: number }>,
   put: Verb<{ x: number }>,
+  move: Verb<{ card: { title: string }; x?: number }>,
 ) => (
   <div onPointerMove={(e) => pin({ x: e.fractionX, y: e.fractionY })}>
     {/* @ts-expect-error The place in the window tells the element's size. */}
@@ -280,6 +281,13 @@ export const eventArrows = (
     <button
       type="button"
       onClick={(e) => pin({ x: e.fractionX, y: e.fractionY })}
+    />
+    <cf-drop-zone
+      oncf-drop={(e) => move({ card: e.detail.sourceCell, x: e.fractionX })}
+    />
+    <cf-drop-zone
+      // @ts-expect-error A drop outside of the layout has no place.
+      oncf-drop={(e) => put({ x: e.fractionX })}
     />
     <p onPointerDown={({ fractionX }) => pin({ x: fractionX, y: 0 })} />
     <button

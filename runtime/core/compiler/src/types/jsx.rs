@@ -1118,6 +1118,12 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
         {
             place_data()
         }
+        ("cf-drop-zone", "oncf-drop") => {
+            let row = || ("sourceCell", T::Dropped);
+            let detail = ("detail", T::record([row()]));
+            let [x, y] = PLACE.map(|name| (name, T::Number.optional()));
+            T::record([row(), detail, x, y])
+        }
         ("cf-input" | "cf-textarea", "oncf-input" | "oncf-change" | "oncf-submit")
         | ("cf-select", "oncf-change" | "onChange")
         | ("cf-tabs" | "cf-image-input" | "cf-url-param", "oncf-change") => text_data(),
@@ -1186,8 +1192,11 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
 /// follows from the text that is shown there and would lose that text's label.
 /// So is the place in the window: two of them with their fractions give the size.
 fn place_data() -> Ty {
-    T::record(["fractionX", "fractionY"].map(|name| (name, T::Number.optional())))
+    T::record(PLACE.map(|name| (name, T::Number.optional())))
 }
+
+/// The names under which an event sends its place in the element.
+const PLACE: [&str; 2] = ["fractionX", "fractionY"];
 
 /// A compiled detail argument wraps the same scalar as a direct value.
 fn text_data() -> Ty {

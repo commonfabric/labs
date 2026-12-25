@@ -189,6 +189,18 @@ impl Composition {
         Ok(output)
     }
 
+    /// Collects each value of the embedded views that is this row.
+    pub(crate) fn shown<'a>(
+        &'a self,
+        plan: PlanHash,
+        row: &crate::RowKey,
+        found: &mut Vec<&'a Datum>,
+    ) {
+        for root in self.children.values().filter_map(|c| c.root.as_ref()) {
+            root.shown(plan, row, found);
+        }
+    }
+
     /// Returns the current child event binding and its captured row.
     pub fn event<'a>(
         &self,

@@ -1729,6 +1729,10 @@ function payloadValue(
   if (!Object.is(event.target, element) || !(event instanceof CustomEvent)) {
     return;
   }
+  if (
+    event.type === "cf-drop" && element.localName === "cf-drop-zone" &&
+    (name === "fractionX" || name === "fractionY")
+  ) return eventPlace(element, event)?.[name];
   // The core wraps a scalar for a handler taking { detail: { value } }.
   const field = name === "detail" ? "value" : name;
   if (!EVENT_DATA.get(element.localName)?.get(event.type)?.includes(field)) {

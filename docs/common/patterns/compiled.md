@@ -2061,10 +2061,68 @@ confirmed result separate.
 ## Move a row by dragging it
 
 A `cf-drag-source` identifies the row with `$cell` and names the kind of drag
-with `type`. A `cf-drop-zone` accepts that kind with `accept`. Bind the
-destination to the zone's `oncf-drop` handler. The handler receives the source
-row in `detail.sourceCell`. Check permission to move that row to the destination
-inside the handler, even when the source is disabled in the view.
+with `type`. A `cf-drop-zone` accepts that kind with `accept`. Its `oncf-drop`
+sends the row that the person dropped as `e.sourceCell`, and the place inside
+the zone as `e.fractionX` and `e.fractionY`, as a press does:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Card {
+  title: string;
+  x: Default<number, 0>;
+}
+
+interface State {
+  cards: Default<Card[], []>;
+}
+
+const place = handler<{ card: Card; x?: number }, State>(({ card, x }) => {
+  card.x = x ?? 0.5;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const put = place(s);
+  return {
+    [UI]: (
+      <main>
+        {s.cards.map((card) => (
+          <section>
+            <cf-drag-source $cell={card} type="card">{card.title}</cf-drag-source>
+            <button type="button" onClick={() => put({ card, x: 0 })}>
+              Move {card.title} to the start
+            </button>
+          </section>
+        ))}
+        <cf-drop-zone
+          accept="card"
+          oncf-drop={(e) => put({ card: e.sourceCell, x: e.fractionX })}
+        >
+          <p>Drop a card here</p>
+        </cf-drop-zone>
+      </main>
+    ),
+  };
+});
+```
+
+- The handler's field says which rows it takes. A handler that is bound without
+  an arrow takes the row in a field named `sourceCell`, or in
+  `detail.sourceCell`.
+- The person can drop a row that this page shows, in any part of it. A drop of
+  any other row, or of a row of another type, is refused.
+- The row keeps its label. A drop of a private row does not release it.
+- Check permission to move that row to the destination inside the handler, even
+  when the source is disabled in the view.
+- Offer a second way, such as the button above, to people who do not use a
+  pointer.
 
 The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
 uses `board-card` for both `type` and `accept`.
