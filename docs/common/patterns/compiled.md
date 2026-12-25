@@ -1519,6 +1519,11 @@ with `const role = myRole()`. Show ordinary editing controls when
 `role === "owner" || role === "writer"`. Use `role === "owner"` only for
 controls bound to `RequiresOwner` handlers.
 
+`members()` lists who belongs to the space, with the role of each. The entries
+have a fixed order that means nothing to a person. Sort them before you show
+them, for example by role and then by the name that your own rows hold. The
+[Loom](../../../patterns/system/loom/main.tsx) does this for its roster.
+
 ## Show what depends on the time of day
 
 A page gets the time from the second argument of the pattern body. This page
