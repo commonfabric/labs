@@ -308,6 +308,10 @@ may be optional or allow `null`, and the list of the parent may not be a `Wish`.
 If the patterns are in two files, export the `interface` from one and import it
 in the other.
 
+A child can take a single value of an `interface`, as in `item: Item`. If the
+page has a list of that `interface`, pass a row of the list. If it has none, pass
+a record, as in `<Card item={{ text: s.title }} />`.
+
 A new instance starts with public data only:
 
 - When an argument or a row contains a private value, or when a private value

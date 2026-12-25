@@ -1051,6 +1051,7 @@ pub(super) fn storage(
     graph: &Graph,
 ) -> Result<()> {
     let mut owners = Map::<String, schema::Owners>::new();
+    let mut given = Map::<String, Set<String>>::new();
     for root in sequence.iter().rev() {
         let pattern = patterns.get_mut(root).unwrap();
         let sources = owners.remove(root).unwrap_or_default();
@@ -1058,12 +1059,27 @@ pub(super) fn storage(
             .applications
             .keys()
             .any(|key| graph.facts.instance_args.contains_key(key));
-        pattern.rows = schema::inventory(&sources, root, &pattern.state, decl, needs_owner)
-            .map_err(|message| {
-                let (file, start) = &pattern.origin;
-                graph.error(file, Span::new(*start, *start), "PLAN-50", message)
-            })?;
-        for app in pattern.applications.values() {
+        pattern.rows = schema::inventory(
+            &sources,
+            root,
+            &pattern.state,
+            decl,
+            &given.remove(root).unwrap_or_default(),
+            needs_owner,
+        )
+        .map_err(|message| {
+            let (file, start) = &pattern.origin;
+            graph.error(file, Span::new(*start, *start), "PLAN-50", message)
+        })?;
+        for (place, app) in &pattern.applications {
+            let all = given.entry(app.target.clone()).or_default();
+            all.extend(graph.facts.given.get(place).into_iter().flatten().cloned());
+            // Whoever gets a bound pattern gives the inputs that `bind` leaves out,
+            // and only those that the contract names.
+            if let Some(Ty::Pattern(inputs, _)) = &app.contract {
+                let names = inputs.fields().into_iter().flat_map(|f| f.keys().cloned());
+                all.extend(names);
+            }
             owners
                 .entry(app.target.clone())
                 .or_default()

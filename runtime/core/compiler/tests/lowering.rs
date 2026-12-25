@@ -12688,6 +12688,9 @@ mod arrays;
 #[path = "lowering/matches.rs"]
 mod matches;
 
+#[path = "lowering/named_records.rs"]
+mod named_records;
+
 #[path = "lowering/nested.rs"]
 mod nested;
 

@@ -800,6 +800,8 @@ pub(crate) struct Facts<'a> {
     pub public_boundary: bool,
     pub regions: Map<(String, u32), usize>,
     pub applications: Map<(String, u32), Key>,
+    /// The inputs that each element or call of a pattern gives.
+    pub given: Map<(String, u32), Set<String>>,
     pub slots: Map<(String, u32), (Key, Option<String>)>,
     pub bound_contracts: Map<(String, u32), (Ty, Ty)>,
     pub instance_args: Map<(String, u32), Ty>,

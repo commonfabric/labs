@@ -400,7 +400,10 @@ impl<'a> Checker<'a, '_> {
             }
             (T::Pattern(input, output), [x]) => {
                 let arguments = self.instance_arguments(x, &input, s)?;
-                self.checked(x, &arguments)?;
+                let given = self.checked(x, &arguments)?;
+                let given = given.fields().into_iter().flat_map(|f| f.keys().cloned());
+                let given = given.collect();
+                self.facts.given.insert((self.file.clone(), s.start), given);
                 match call.callee.get_inner_expression() {
                     Expression::Identifier(id) => self.application(s.start, id, None),
                     Expression::StaticMemberExpression(m) => {

@@ -6292,6 +6292,8 @@ mod instance_bindings;
 mod older_fields;
 #[path = "support/older_indexes.rs"]
 mod older_indexes;
+#[path = "support/given_records.rs"]
+mod given_records;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
