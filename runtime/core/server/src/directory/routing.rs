@@ -16600,6 +16600,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let mut counts = vec![sent(&turn)?];
         assert!((2..ROWS as usize).contains(&counts[0]), "{counts:?}");
         if restart {
+            // The turn is held, so that nothing evaluates a row before the end.
             directory.shutdown().await;
             drop(turn);
             drop(directory);
@@ -16653,15 +16654,23 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // Compares each evaluation with that of the whole list.
         crate::exec_core::cursor::CHECKS.set(true);
         let own = "s.greeting";
-        for (steps, value, alone) in [
-            (".filter(task=>task.text!==s.greeting)", own, true),
+        for (steps, value, shared_list, alone) in [
+            (".filter(task=>task.text!==s.greeting)", own, "", true),
             (
                 ".toSorted((a,b)=>a.text<b.text?-1:1).slice(0,3)",
                 own,
+                "",
                 false,
             ),
             // The rows share a value that each of them can change.
-            ("", r#"s.tasks.filter(t=>t.text==="a").length"#, false),
+            ("", r#"s.tasks.filter(t=>t.text==="a").length"#, "", false),
+            // They share a list that comes from other rows.
+            (
+                "",
+                r#"notes.includes(task.text)?"noted":"new""#,
+                "const notes=s.others.map(other=>other.note);",
+                false,
+            ),
         ] {
             let dir = tempfile::tempdir()?;
             let policy = super::super::CreationPolicy {
@@ -16681,10 +16690,14 @@ const write=handler<{text:string},State>(({text},s)=>{s.others.push({note:text})
 const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
+ SHARED
  return {add:add(s),edit:edit(s),remove:remove(s),greet:greet(s),write:write(s),send,
  tasks:s.tasksSTEPS.map(task=>({pending:once(send,{text:`${VALUE} ${task.text}`},task.text).pending}))};
 });"#;
-            let code = code.replace("STEPS", steps).replace("VALUE", value);
+            let code = code
+                .replace("STEPS", steps)
+                .replace("VALUE", value)
+                .replace("SHARED", shared_list);
             let space = RuleSpace::install(&directory, &first, &code, |_| {}).await?;
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
@@ -16710,7 +16723,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 };
                 let text = ["a", "b", "a!", "b!"][text as usize];
                 let rows = submit(&mut turn, n, verb, text)?;
-                if verb == "write" {
+                if verb == "write" && shared_list.is_empty() {
                     assert_eq!(rows, 0, "{n}");
                 }
             }

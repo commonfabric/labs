@@ -915,13 +915,14 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   wrote, and the rows whose `once` call or model request it answered. A row that
   the writer may not read is evaluated again after every commit, because the
   writer can become able to read it. A row whose model request waits for the
-  rate limit is evaluated again when the next requests can be sent. A commit evaluates all rows if it changes
-  anything else that the query reads, such as a single value or a row that rows
-  of the collection refer to. It also evaluates all rows where a clock, a wish
-  or another instance can change an event. Where a row can refer to another row
-  of the collection, or the rows share a value computed from the collection, it
-  evaluates all rows if it changes a row of the collection. A row belongs to the
-  commit that changed it last, and its event runs as the writer of that commit.
+  rate limit is evaluated again when the next requests can be sent. A commit
+  evaluates all rows if it changes anything else that the query reads, such as a
+  single value or a row that rows of the collection refer to. It also evaluates
+  all rows where a clock, a wish or another instance can change an event. Where a
+  row can refer to another row of the collection, or the rows share a value
+  computed from the collection, it evaluates all rows if it changes a row of the
+  collection. A row belongs to the commit that changed it last, and its event
+  runs as the writer of that commit.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A
