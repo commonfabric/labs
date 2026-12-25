@@ -101,7 +101,9 @@ const FORMAT: &[u8] = b"6";
 pub const COMMIT_PAGES: i32 = 12_288;
 
 /// Recovery must accept the largest commit starting just below high water.
-pub const WAL_PAGE_BOUND: u64 = 2 * COMMIT_PAGES as u64;
+/// The bound leaves room for a server that starts small commits at twice
+/// `COMMIT_PAGES`, so that this one can open the store after it.
+pub const WAL_PAGE_BOUND: u64 = 3 * COMMIT_PAGES as u64;
 
 /// The WAL sizes, in pages, that decide when a write transaction checkpoints.
 #[derive(Clone, Copy)]
@@ -763,6 +765,7 @@ impl Store {
         #[cfg(all(test, unix))]
         crate::park::fault::wake("lock")?;
         let (path, lock) = lock::acquire(path)?;
+        checkpoint::require_whole_log(&path)?;
         #[cfg(all(test, unix))]
         crate::park::fault::wake("WAL validation")?;
         let wal_bytes_read = wal::validate(&path)?;
@@ -1966,6 +1969,9 @@ impl Drop for Store {
         self.idle_reader.take();
         self.idle_projections.take();
         self.readers.close();
+        if let Some(checkpointer) = &self.checkpointer {
+            checkpointer.close(&self.db, &self.path, &self.readers);
+        }
         #[cfg(feature = "test-support")]
         TEST_GATES.lock().unwrap().remove(&self.path);
     }
@@ -3262,6 +3268,55 @@ mod tests {
         assert_eq!(read(&reopened.db), ["before"]);
     }
 
+    /// A store with rows whose last byte tells which write they come from.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn scattered(path: &Path) -> Store {
+        let store = Store::open_locked(path, None, true).unwrap();
+        store
+            .db
+            .batch("CREATE TABLE IF NOT EXISTS scattered (n INTEGER PRIMARY KEY, v BLOB)")
+            .unwrap();
+        store
+    }
+
+    /// Writes every `step`th row below `rows`, each in a page of its own.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn fill(store: &mut Store, step: u32, rows: u32, byte: u8) -> Result<()> {
+        store.transact_bounded(COMMIT_PAGES, |db, _| {
+            db.execute(
+                "INSERT OR REPLACE INTO scattered
+                 WITH RECURSIVE k(n) AS (VALUES (0) UNION ALL SELECT n + ?1 FROM k WHERE n < ?2)
+                 SELECT n, CAST(zeroblob(3000) || char(?3) AS BLOB) FROM k WHERE n < ?2",
+                params![step, rows, byte],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn filled(store: &Store, byte: u8) -> u32 {
+        store
+            .db
+            .query(
+                "SELECT count(*) FROM scattered WHERE substr(v, 3001) = CAST(char(?) AS BLOB)",
+                [byte],
+                |row| row.get(0),
+            )
+            .unwrap()[0]
+    }
+
+    /// Opens the database file without its log.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn without_log(path: &Path) -> Store {
+        for suffix in ["-wal", "-shm", "-synced"] {
+            let log = lock::sidecar(path, suffix);
+            if log.exists() {
+                std::fs::remove_file(log).unwrap();
+            }
+        }
+        scattered(path)
+    }
+
     /// The kernel reports a failed write once. A portion that passed over the
     /// error would let the next sync succeed without the data.
     #[cfg(target_os = "linux")]
@@ -3269,31 +3324,7 @@ mod tests {
     fn t_store_32_a_large_write_fails_if_the_disk_refuses_a_portion() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("portions");
-        let mut store = Store::open_locked(&path, None, true).unwrap();
-        store
-            .db
-            .batch("CREATE TABLE scattered (n INTEGER PRIMARY KEY, v BLOB)")
-            .unwrap();
-        let fill = |store: &mut Store, step: u32, byte: u8| {
-            store.transact_bounded(COMMIT_PAGES, |db, _| {
-                db.execute(
-                    "INSERT OR REPLACE INTO scattered
-                     WITH RECURSIVE k(n) AS (VALUES (0) UNION ALL SELECT n + ? FROM k WHERE n < 800)
-                     SELECT n, CAST(zeroblob(3000) || char(?) AS BLOB) FROM k WHERE n < 800",
-                    params![step, byte],
-                )
-            })
-        };
-        let count = |store: &Store, byte: u8| {
-            store
-                .db
-                .query(
-                    "SELECT count(*) FROM scattered WHERE substr(v, 3001) = CAST(char(?) AS BLOB)",
-                    [byte],
-                    |row| row.get::<_, u32>(0),
-                )
-                .unwrap()[0]
-        };
+        let mut store = scattered(&path);
         let refused = |write: &mut dyn FnMut() -> Result<()>| {
             let error =
                 probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, write).unwrap_err();
@@ -3304,28 +3335,125 @@ mod tests {
             );
         };
         // 800 rows need more than one portion of the log.
-        refused(&mut || fill(&mut store, 1, b'a').map(|_| ()));
-        assert_eq!(count(&store, b'a'), 0);
-        fill(&mut store, 1, b'a').unwrap();
+        refused(&mut || fill(&mut store, 1, 800, b'a'));
+        assert_eq!(filled(&store, b'a'), 0);
+        fill(&mut store, 1, 800, b'a').unwrap();
         store.checkpointer().unwrap().backfill().unwrap();
         // 100 rows fit in one, but lie in more than 32 places of the store.
         probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, || {
-            fill(&mut store, 8, b'b')
+            fill(&mut store, 8, 800, b'b')
         })
         .unwrap();
         refused(&mut || store.checkpointer().unwrap().backfill());
+        drop(store);
+        let store = scattered(&path);
         store.checkpointer().unwrap().backfill().unwrap();
         drop(store);
-        for suffix in ["-wal", "-shm"] {
-            let log = lock::sidecar(&path, suffix);
-            if log.exists() {
-                std::fs::remove_file(log).unwrap();
+        let store = without_log(&path);
+        assert_eq!([filled(&store, b'a'), filled(&store, b'b')], [700, 100]);
+    }
+
+    /// SQLite's writes and syncs have to reach the coordination of all spaces.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t_store_32_sqlite_writes_in_portions_and_announces_small_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = scattered(&dir.path().join("announced"));
+        fill(&mut store, 1, 800, b'a').unwrap();
+        store.checkpointer().unwrap().backfill().unwrap();
+
+        let disk = portions::tests::OwnDisk::new();
+        // The first commit after a complete copy also syncs a new log header.
+        fill(&mut store, 8, 800, b'b').unwrap();
+        assert_eq!(disk.counts(), [2, 0]);
+        fill(&mut store, 8, 8, b'c').unwrap();
+        assert_eq!(disk.counts(), [3, 0]);
+        // More than 1 MiB is a large write itself.
+        fill(&mut store, 1, 800, b'd').unwrap();
+        assert_eq!(disk.counts(), [3, 0]);
+        store.checkpointer().unwrap().backfill().unwrap();
+        let [_, copied] = disk.counts();
+        // 800 pages in one place are 3 MiB.
+        assert!((3..=6).contains(&copied), "{copied} portions");
+
+        fill(&mut store, 8, 800, b'e').unwrap();
+        let [commits, _] = disk.counts();
+        let waited = disk.beside_a_stalled_commit(|| {
+            store.checkpointer().unwrap().backfill().unwrap();
+        });
+        let [after, scattered] = disk.counts();
+        assert_eq!(after, commits + 1);
+        // 100 places, and those of the indexes above them.
+        let portions = u32::try_from(scattered - copied).unwrap();
+        assert!((3..=4).contains(&portions), "{portions} portions");
+        assert!(waited >= portions::tests::OwnDisk::PATIENCE * portions);
+
+        let waited = disk.beside_a_stalled_commit(|| fill(&mut store, 1, 800, b'f').unwrap());
+        assert!(
+            waited >= portions::tests::OwnDisk::PATIENCE * 2,
+            "{waited:?}"
+        );
+    }
+
+    /// The kernel can report a page that a copy lost to the next copy, which
+    /// starts after the frames of the first.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn t_store_33_a_failed_copy_makes_the_space_copy_its_whole_log_again() {
+        use std::os::unix::fs::FileExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lost");
+        let mut store = scattered(&path);
+        fill(&mut store, 1, 100, b'a').unwrap();
+        let mut reader = store.reader().unwrap();
+        reader
+            .read(|snapshot| {
+                snapshot
+                    .db
+                    .query("SELECT count(*) FROM scattered", [], |_| Ok(()))?;
+                fill(&mut store, 2, 100, b'b')?;
+                // This copy ends at the snapshot, without a sync of the store.
+                store.checkpointer()?.backfill()
+            })
+            .unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut page = vec![0; store.page_size as usize];
+        let mut lost = 0;
+        for number in 1..file.metadata().unwrap().len() / store.page_size {
+            let at = number * store.page_size;
+            file.read_exact_at(&mut page, at).unwrap();
+            // The last byte of a row is the last one of its page.
+            if page.last() == Some(&b'a') {
+                file.write_all_at(&vec![0; page.len()], at).unwrap();
+                lost += 1;
             }
         }
-        std::fs::remove_file(lock::sidecar(&path, "-synced")).unwrap();
-        // The database file alone holds both writes after the second copy.
-        let store = Store::open(&path).unwrap();
-        assert_eq!([count(&store, b'a'), count(&store, b'b')], [700, 100]);
+        assert_eq!(lost, 100);
+
+        let copy = |store: &Store| store.checkpointer().unwrap().backfill();
+        probe::with_failed_fullfsync(probe::FullSyncFailure::Commit, || copy(&store)).unwrap_err();
+        for _ in 0..2 {
+            copy(&store).unwrap_err();
+        }
+        // Commits go on until the log is full.
+        fill(&mut store, 100, 100, b'c').unwrap();
+        drop(store);
+        let refused = Store::open_locked(&path, None, true).map(|_| ());
+        assert!(matches!(refused, Err(Error::ReadersOpen)), "{refused:?}");
+        drop(reader);
+        let store = scattered(&path);
+        copy(&store).unwrap();
+        drop(store);
+        let store = without_log(&path);
+        assert_eq!(
+            [b'a', b'b', b'c'].map(|byte| filled(&store, byte)),
+            [50, 49, 1]
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

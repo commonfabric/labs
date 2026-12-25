@@ -4,9 +4,10 @@
 
 use std::{
     cell::RefCell,
-    path::Path,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError, Weak,
         mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
     },
     thread,
@@ -17,6 +18,7 @@ use rusqlite::OpenFlags;
 use super::{
     Error, Result,
     connection::{Database, Work},
+    read_gate::ReadGate,
 };
 
 pub(super) const CHECKPOINT_PAGES: u32 = 128;
@@ -26,6 +28,39 @@ const WORKERS: usize = 2;
 struct Connection {
     db: Database,
     error: Option<Error>,
+    /// Whether a checkpoint has failed (STORE-93). The disk reports a page that
+    /// it lost once, and the checkpoint that hears of it may be a later one than
+    /// the checkpoint that wrote the page. SQLite would go on after the frames
+    /// of the earlier one and then discard the log.
+    failed: bool,
+}
+
+impl Connection {
+    fn checkpoint(&mut self, sql: &str) -> Result<()> {
+        if self.failed {
+            return Err(self.error.take().unwrap_or(Error::CheckpointClosed));
+        }
+        let result = checkpoint(&self.db, sql);
+        self.failed = !matches!(result, Ok(()) | Err(Error::CheckpointBusy));
+        result
+    }
+}
+
+/// The spaces whose last checkpoint failed, with the readers that were open.
+static FAILED: Mutex<BTreeMap<PathBuf, Weak<ReadGate>>> = Mutex::new(BTreeMap::new());
+
+/// Refuses to open a space whose last checkpoint failed while an old reader is
+/// open. Without one, SQLite starts with the whole log again.
+pub(super) fn require_whole_log(path: &Path) -> Result<()> {
+    let mut failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+    if failed
+        .get(path)
+        .is_some_and(|readers| readers.strong_count() > 0)
+    {
+        return Err(Error::ReadersOpen);
+    }
+    failed.remove(path);
+    Ok(())
 }
 
 struct Job {
@@ -51,8 +86,8 @@ fn pool() -> Result<Sender<Job>> {
                 loop {
                     let next = queue.lock().expect("checkpoint queue").recv();
                     let Ok(mut job) = next else { break };
-                    job.connection.error =
-                        checkpoint(&job.connection.db, "PRAGMA wal_checkpoint(PASSIVE)").err();
+                    let result = job.connection.checkpoint("PRAGMA wal_checkpoint(PASSIVE)");
+                    job.connection.error = result.err();
                     let _ = job.reply.send(job.connection);
                 }
             })?;
@@ -81,7 +116,11 @@ impl Checkpointer {
         crate::park::fault::wake("checkpoint worker startup")?;
         Ok(Self {
             queue: pool()?,
-            state: RefCell::new(State::Ready(Box::new(Connection { db, error: None }))),
+            state: RefCell::new(State::Ready(Box::new(Connection {
+                db,
+                error: None,
+                failed: false,
+            }))),
         })
     }
 
@@ -132,9 +171,25 @@ impl Checkpointer {
         self.reset("PRAGMA wal_checkpoint(RESTART)")
     }
 
+    /// If a checkpoint has failed, keeps the log when the space closes, and lets
+    /// it open again only without `readers`.
+    pub(super) fn close(&self, db: &Database, path: &Path, readers: &Arc<ReadGate>) {
+        let failed = self.with_connection(|connection| {
+            if connection.failed {
+                connection.db.keep_wal_on_close()?;
+                db.keep_wal_on_close()?;
+            }
+            Ok(connection.failed)
+        });
+        if failed.unwrap_or(true) {
+            let mut spaces = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+            spaces.insert(path.to_path_buf(), Arc::downgrade(readers));
+        }
+    }
+
     fn reset(&self, sql: &str) -> Result<()> {
         self.with_connection(|connection| {
-            match (checkpoint(&connection.db, sql), connection.error.take()) {
+            match (connection.checkpoint(sql), connection.error.take()) {
                 (Err(Error::CheckpointBusy), Some(error)) => Err(error),
                 (result, _) => result,
             }

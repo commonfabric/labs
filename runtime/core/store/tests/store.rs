@@ -16,7 +16,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
-    binding::{Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
+    binding::{self, Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
     image::Cursor,
     schema::{Index, RelationKey, Value},
 };
@@ -1993,11 +1993,9 @@ fn t_store_8_rejects_a_transaction_over_the_frame_budget_and_reopens() {
     ));
     let work = store.take_work();
     assert_eq!(work.transactions, 0);
-    // Half of the frame allowance plus one WAL header.
-    assert!(
-        work.bytes_written <= (store.wal_bound_bytes() + 32) / 2,
-        "{work:?}"
-    );
+    // The frames of one commit plus one WAL header.
+    let commit = store.wal_bound_bytes() * binding::COMMIT_PAGES as u64 / binding::WAL_PAGE_BOUND;
+    assert!(work.bytes_written <= commit + 32, "{work:?}");
     assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
     assert_eq!(
         store
