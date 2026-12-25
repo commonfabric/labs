@@ -3267,6 +3267,7 @@ type State = {{
 export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</main> }}));"#
         ))
     };
+    let mut wrong = vec![];
     // How many places for an instance the page has, and how many conditions.
     for (shown, instances, regions) in [
         ("s.notes", 1, 0),
@@ -3358,7 +3359,16 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
         ),
         ("(s.maybe && s.notes)?.count", 0, 0),
     ] {
-        let (_, plan) = accepted(&source(shown));
+        let response = parity(&source(shown));
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = response
+        else {
+            wrong.push(format!("{shown}: {response:?}"));
+            continue;
+        };
+        let (plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
         let (mut places, mut conditions) = (0, 0);
         let mut nodes = plan.templates.values().map(|t| &t.root).collect::<Vec<_>>();
         while let Some(node) = nodes.pop() {
@@ -3371,7 +3381,9 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
                 _ => {}
             }
         }
-        assert_eq!((places, conditions), (instances, regions), "{shown}");
+        if (places, conditions) != (instances, regions) {
+            wrong.push(format!("{shown}: {places} places, {conditions} conditions"));
+        }
     }
     for (shown, message) in [
         ("s.rows", "items.map((item) => <li>{item.title}</li>)"),
@@ -3429,8 +3441,13 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
         ),
         ("s.bytes", "Write a text, a number or an element"),
     ] {
-        refused_with(&source(shown), message, shown);
+        match parity(&source(shown)) {
+            CompileResponse::Rejected(errors) if errors[0].message.contains(message) => (),
+            CompileResponse::Rejected(errors) => wrong.push(format!("{shown}: {errors:?}")),
+            _ => wrong.push(format!("{shown}: accepted")),
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A choice between instances keeps its type where no page shows it.

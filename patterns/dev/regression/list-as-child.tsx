@@ -11,18 +11,21 @@ import {
 
 type State = {
   tags: Default<string[], []>;
-  more?: (string | number)[];
   rows: Default<{ name: string }[], []>;
   open: Default<boolean, false>;
   title: Default<string, "">;
   note?: string;
 };
 
+function mixed(title: string, tags: number): (string | number)[] {
+  return title === "" ? [] : [title, tags];
+}
+
 export default pattern((s: PatternState<State>) => ({
   [UI]: (
     <main>
       <h1>{s.tags}</h1>
-      <h2>{s.more}</h2>
+      <h2>{mixed(s.title, s.tags.length)}</h2>
       <h3>{s.rows.map((row) => `${row.name};`)}</h3>
       <h4>{s.tags.map((tag) => [tag, "!"])}</h4>
       <h5>
