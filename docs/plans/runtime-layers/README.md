@@ -46,7 +46,7 @@ has been measured or run unless a plan says so.
 
 ## The first pull requests
 
-In this order: 13.6, 6.1, 1.5, 1.1, 4.6, 3.3, 11.4, 5.1, 12.1, 6.7. Then 12.2,
+In this order: 6.1, 1.5, 1.1, 4.6, 3.3, 11.4, 5.1, 12.1, 6.7. Then 12.2,
 12.3, 2.1, 3.1 and 3.2. None of them waits for a specification: code that
 carries out a ruling lands with a marker ([plan
 15](15-specification-and-cleanup.md)).
@@ -84,8 +84,7 @@ only a part of the change needs it.
 | --- | --- | --- | --- | --- |
 | open PRs | Land [labs#11075](https://github.com/commonfabric/labs/pull/11075), [labs#11033](https://github.com/commonfabric/labs/pull/11033) | review | specs#166 for the first | After labs#11075, an agent with the default profile opens nothing in a private space until its profile names the person |
 | 8.5 | A press gives a command: land [labs#11150](https://github.com/commonfabric/labs/pull/11150) | review | specs#169 | Until 3.3, a covered control gives one too |
-| 13.6 | One helper for the four places |  |  |  |
-| 9.1 | Fifth place and list of failures | 13.6 |  |  |
+| 9.1 | Fifth place and list of failures |  |  |  |
 | 9.10 | Delete the unused old protocol |  |  | Check [fact 4](#check-these-when-building) first |
 | 15.1 + 11.1 | Text and markers out of date |  |  |  |
 | 15.7 | Review rules |  |  |  |
@@ -132,6 +131,7 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 12.1 | A press names where the control was drawn | 3.3 |  |  |
 | 1.2 | A page says why it did not open | 1.1 |  |  |
 | 9.3a | Work that waits in its own space needs no open page | [labs#11154](https://github.com/commonfabric/labs/pull/11154), [labs#11168](https://github.com/commonfabric/labs/pull/11168) |  | A call into another space still ends with the session of an agent until 9.3b |
+| 9.12 | Rules that read another instance of their space | [labs#11112](https://github.com/commonfabric/labs/pull/11112) |  |  |
 | 1.7 | An undo looks up the version that each row uses | [labs#11040](https://github.com/commonfabric/labs/pull/11040) |  | Built. Rows whose label names the people of an input still refuse an undo, and an event on a branch cannot create an instance |
 | 1.3 | Only the kernel says `label` | 1.1 |  | Watch the count of faults in the log |
 | 6.2a | The label decides; requests count per person | 6.1 | specs#166 | Removes the field `sinks`, after `commonfabric/infra` has added `services` for every host |
@@ -203,6 +203,7 @@ One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
+| 13.10 | A missing value has no limit of its own | 1.5, 13.1, 2.5 and the conditional expression under "Later" in plan 2 | A | A field stored before with its default shows others "Not shown to you" |
 | 4.3 | A person's own copy keeps its author | 4.1, 3.5, 2.5 | specs#50 | A pattern that copies another person's text into a field for one's own words is refused: Lunch Poll, Topics, Lobby, FabriChat declare such fields. Run their tests first |
 | 3.6 | Remove the page analysis | 3.5 | specs#158 |  |
 | 3.7 | Guest frames | 3.5 |  | In Safari a hostile guest can still look up a host name, until 3.9 |

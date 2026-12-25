@@ -4,33 +4,35 @@
 use std::{
     collections::BTreeSet,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use harness_records::{
     Boundary, CallId, Class, Decision, DelegateInput, Disposition, EffectClass, EnforcementMode,
     EventBody, Failure, HandleSource, Limits, LoopClass, ModelView, Mount, ParentRef, Profile,
     ProfileChoice, ProfileName, PromptPart, PromptRole, RunOutcome, SessionId, SnapshotProfile,
-    Span, Subject, ToolDescriptor, ToolOutcome, Verdict,
+    Span, Subject, TerminalReport, ToolDescriptor, ToolOutcome, Verdict,
     event::{ChildCompleted, ChildStarted},
     run::ChildRecord,
 };
 use harness_store::digest_bytes;
 
 use crate::{
-    calls::{Head, Performed, Prepared, Shown, unknown_effect},
+    calls::{Action, Head, Performed, Prepared, Shown, unknown_effect},
     failure::{self, Step, Stop},
     handles::Handles,
     labels,
     provider::Reference,
-    run::{Grant, Run, last_report, terminal},
+    run::{Grant, Run, SharedCost, last_report, recorded_usage, terminal},
     schema_check,
-    session::{Draft, OpenRequest, TurnStart, digests, enforcing, owed_result},
-    signal::Canceled,
+    session::{Draft, Harness, OpenRequest, TurnStart, digests, enforcing, owed_result},
+    signal::{BoxFuture, Canceled, first},
 };
 
 const NO_SUCH_PROFILE: &str = "This session's profile names no child profile of that name.";
 const NOT_WITHIN: &str = "The child's profile is not within the bounds of this session.";
 const NOT_STARTED: &str = "The child run could not be started.";
+const BESIDE_CHILDREN: &str = "another call was run beside child runs";
 const TOO_LARGE: &str = "What the child run returned is larger than its bound.";
 const NO_MATCH: &str = "What the child run returned does not match the schema of its return.";
 
@@ -52,6 +54,32 @@ pub(crate) struct ChildPlan {
     goal: String,
     /// The handles the child is to hold, each with the parent's token.
     handles: Vec<(String, Reference)>,
+}
+
+/// A child whose session is open and whose run has started or had ended.
+struct ChildRun {
+    session: SessionId,
+    record: ChildRecord,
+    profile: SnapshotProfile,
+}
+
+/// What starting a child came to.
+enum Opened {
+    /// The child, with what carries its run forward. That is `None` where
+    /// the run had ended before a resume.
+    Child(Box<ChildRun>, Option<Driven>),
+    /// No child runs, and this is the outcome of the call.
+    Not(Performed),
+}
+
+/// A child's run on its way to its terminal state.
+type Driven = BoxFuture<'static, Result<TerminalReport, Failure>>;
+
+/// Carries the run of `session` to its terminal state. The future holds
+/// nothing of the parent's run, which records the start and the end of one
+/// child while others go on.
+fn drive(h: Harness, session: SessionId, grant: Grant) -> Driven {
+    Box::pin(async move { h.drive_with(&session, Some(grant)).await })
 }
 
 /// The widest effect class among `tools`, by the order of the classes. A
@@ -520,26 +548,125 @@ impl Run {
         }
     }
 
+    /// Runs the children of a group of `delegate` calls at the same time, in
+    /// this task, and gives what each call came to. A child that fails leaves
+    /// the others running (AGENT-13). Where the parent has to stop, no other
+    /// child starts, and those that go on end first: they are given the
+    /// parent's signal and its deadline.
+    pub(crate) async fn run_children(
+        &mut self,
+        group: &mut [Prepared],
+    ) -> (Vec<Option<Performed>>, Option<Stop>) {
+        let mut performed: Vec<Option<Performed>> = group.iter().map(|_| None).collect();
+        let mut stop = None;
+        let costs = self
+            .shared_costs()
+            .map_err(|failed| stop = Some(failed))
+            .unwrap_or_default();
+        let mut places = Vec::new();
+        let mut driven = Vec::new();
+        for (place, prepared) in group.iter_mut().enumerate() {
+            let plan = match std::mem::replace(&mut prepared.action, Action::Done(Shown::ok(""))) {
+                Action::Delegate(plan) => *plan,
+                Action::Done(shown) => {
+                    performed[place] = Some(Performed::Shown(shown));
+                    continue;
+                }
+                Action::Loop(_) | Action::Invoke { .. } => {
+                    stop.get_or_insert(Stop::Fail(failure::corrupt(BESIDE_CHILDREN)));
+                    continue;
+                }
+            };
+            stop = stop.or_else(|| self.check_running().err());
+            if stop.is_some() {
+                self.abandon_child(plan).await;
+                continue;
+            }
+            let ended = match self.start_child(prepared, plan, false, &costs).await {
+                Ok(Opened::Child(child, Some(future))) => {
+                    places.push((place, child));
+                    driven.push(future);
+                    continue;
+                }
+                Ok(Opened::Child(child, None)) => self.end_child(*child).await,
+                Ok(Opened::Not(outcome)) => Ok(outcome),
+                Err(failed) => Err(failed),
+            };
+            match ended {
+                Ok(outcome) => performed[place] = Some(outcome),
+                Err(failed) => stop = Some(failed),
+            }
+        }
+        while !driven.is_empty() {
+            let (at, ended) = first(&mut driven).await;
+            drop(driven.swap_remove(at));
+            let (place, child) = places.swap_remove(at);
+            match self.driven(*child, ended).await {
+                Ok(outcome) => performed[place] = Some(outcome),
+                // Nothing more is recorded once the store has failed.
+                Err(failed) if stop.is_none() || matches!(failed, Stop::Store(_)) => {
+                    stop = Some(failed);
+                }
+                Err(_) => {}
+            }
+        }
+        (performed, stop)
+    }
+
+    /// Runs the one child of a call that the end of its parent's run closes.
+    pub(crate) async fn close_child(
+        &mut self,
+        prepared: &mut Prepared,
+        plan: ChildPlan,
+    ) -> Step<Performed> {
+        let costs = self.shared_costs()?;
+        match self.start_child(prepared, plan, true, &costs).await? {
+            Opened::Child(child, Some(future)) => {
+                let ended = future.await;
+                self.driven(*child, ended).await
+            }
+            Opened::Child(child, None) => self.end_child(*child).await,
+            Opened::Not(outcome) => Ok(outcome),
+        }
+    }
+
+    /// Takes the end of a child's run, where it has one. A run with no
+    /// terminal state stops its parent (AGENT-43).
+    async fn driven(
+        &mut self,
+        child: ChildRun,
+        ended: Result<TerminalReport, Failure>,
+    ) -> Step<Performed> {
+        if let Err(failure) = ended {
+            self.h.forget(&child.session).await;
+            return Err(if of_store(&failure) {
+                Stop::Store(failure)
+            } else {
+                Stop::Fail(failure)
+            });
+        }
+        self.end_child(child).await
+    }
+
     /// Starts the child a `delegate` call planned, or takes up the one a
-    /// resumed call started before, carries its run to its terminal state
-    /// in this task, and returns what the child returned as the call's
-    /// outcome (AGENT-42, AGENT-43).
-    pub(crate) async fn run_child(
+    /// resumed call started before.
+    async fn start_child(
         &mut self,
         prepared: &mut Prepared,
         plan: ChildPlan,
         closing: bool,
-    ) -> Step<Performed> {
+        costs: &[Arc<SharedCost>],
+    ) -> Step<Opened> {
         let may_have_started = closing || plan.draft.is_none();
         let open_failed = || {
             if may_have_started {
-                return Ok(unknown_effect());
+                return Ok(Opened::Not(unknown_effect()));
             }
-            Ok(Performed::Shown(Shown::failed(
+            Ok(Opened::Not(Performed::Shown(Shown::failed(
                 LoopClass::Child.into(),
                 false,
                 NOT_STARTED,
-            )))
+            ))))
         };
         let store = self.h.setup().store.clone();
         let call = prepared.call.call.clone();
@@ -569,7 +696,7 @@ impl Run {
         // A refused restore can end the child with an interrupted report.
         // Only a terminal child can supply an outcome without reopening.
         if !opened && (stored.in_flight || stored.turns == 0) {
-            return Ok(unknown_effect());
+            return Ok(Opened::Not(unknown_effect()));
         }
 
         if stored.turns == 0 {
@@ -644,12 +771,27 @@ impl Run {
         }
         prepared.sent = true;
         let Some(stored) = store.session(&session)? else {
-            return Ok(unknown_effect());
+            return Ok(Opened::Not(unknown_effect()));
         };
         let Some(run) = stored.run.clone() else {
-            return Ok(unknown_effect());
+            return Ok(Opened::Not(unknown_effect()));
         };
-        let mut record = ChildRecord {
+        // What a child taken up after a resume had spent counts beside what
+        // its siblings spend now. That of a child whose end is recorded is
+        // counted among the earlier children already.
+        let counted = self
+            .state
+            .children
+            .iter()
+            .any(|child| child.call == call && child.state.is_some());
+        if !counted && !costs.is_empty() {
+            for (session, records) in recorded_usage(&store, &session)? {
+                for cost in costs {
+                    cost.count(&session, &records);
+                }
+            }
+        }
+        let record = ChildRecord {
             call: call.clone(),
             session: session.clone(),
             run,
@@ -667,23 +809,33 @@ impl Run {
             self.flush()?;
         }
 
-        if stored.in_flight {
+        let driven = stored.in_flight.then(|| {
             let grant = Grant {
                 active_deadline: self.active_deadline,
                 bindings: self.bindings().to_vec(),
-                delegate: call.clone(),
+                delegate: call,
                 class,
+                costs: costs.to_vec(),
             };
-            let driven = Box::pin(self.h.drive_with(&session, Some(grant))).await;
-            if let Err(failure) = driven {
-                self.h.forget(&session).await;
-                return Err(if of_store(&failure) {
-                    Stop::Store(failure)
-                } else {
-                    Stop::Fail(failure)
-                });
-            }
-        }
+            drive(self.h.clone(), session.clone(), grant)
+        });
+        let child = ChildRun {
+            session,
+            record,
+            profile: stored.snapshot.profile,
+        };
+        Ok(Opened::Child(Box::new(child), driven))
+    }
+
+    /// Records the end of a child's run and gives what the child returned as
+    /// the outcome of its call (AGENT-42, AGENT-43).
+    async fn end_child(&mut self, child: ChildRun) -> Step<Performed> {
+        let ChildRun {
+            session,
+            mut record,
+            profile,
+        } = child;
+        let store = self.h.setup().store.clone();
         self.h.forget(&session).await;
         let Some((report, labels)) = last_report(&store, &session)? else {
             return Ok(unknown_effect());
@@ -701,7 +853,7 @@ impl Run {
             .state
             .children
             .iter()
-            .any(|child| child.call == call && child.state.is_some());
+            .any(|child| child.call == record.call && child.state.is_some());
         if !recorded {
             self.push(
                 EventBody::ChildCompleted(ChildCompleted { child: record }),
@@ -712,7 +864,7 @@ impl Run {
         // The return is checked against the schema of the result the
         // child's profile says its run owes (AGENT-15), whatever the child's
         // own run checked (AGENT-42).
-        let schema = owed_result(&stored.snapshot.profile).map(|(schema, _)| schema.value());
+        let schema = owed_result(&profile).map(|(schema, _)| schema.value());
         // A failure of a child is an outcome with the child's conversation
         // label, as its return is: whether a child failed, and how, depends
         // on what the child read. So after a child ends, the parent's

@@ -18,12 +18,11 @@ impl Captured {
 }
 
 impl Frame {
-    /// Resolves a handle-only application using the original configurator's input
-    /// names. The endpoint registry is supplied by the authenticated space writer.
+    /// Resolves a handle-only application. The endpoint registry is supplied by
+    /// the authenticated space writer.
     pub fn capture(
         &self,
         host: &Declaration,
-        origin: &Declaration,
         child: &Declaration,
         entry: &commonfabric_core_exec::runtime::Staged,
         endpoints: &BTreeMap<Id, PlanHash>,
@@ -33,7 +32,7 @@ impl Frame {
             return Err("Expected creation".into());
         };
         let (
-            Value::Reference(Reference::Pattern { use_id, bindings }),
+            Value::Reference(Reference::Pattern { bindings, .. }),
             Value::Reference(Reference::Handle(id)),
         ) = (&*target.value, &*instance.value)
         else {
@@ -42,16 +41,19 @@ impl Frame {
         let Destination::Instance(site) = entry.destination else {
             return Err("Missing site".into());
         };
-        if self.hash != host.plan.hash()
-            || origin.plan.sub_plans.get(use_id).is_none_or(|p| {
-                p.target
-                    != (SubPlanTarget::Plan {
-                        hash: child.plan.hash(),
-                    })
-            })
-        {
+        if self.hash != host.plan.hash() {
             return Err("Unknown configured plan".into());
         }
+        let Some(SubPlanTarget::Reference { interface }) =
+            host.plan.sub_plans.get(&site).map(|s| &s.target)
+        else {
+            return Err("Missing contract".into());
+        };
+        // The pattern can have changed since it was bound (DATA-74, DATA-78).
+        if !host.plan.accepts_slot(*interface, &child.plan) {
+            return Err("Wrong pattern interface".into());
+        }
+        let contract = &host.plan.interface.requires[interface];
         let signatures = host
             .plan
             .interface
@@ -75,23 +77,11 @@ impl Frame {
         };
         let mut inputs = PlanTable::new();
         let mut captured = false;
-        let mut contracts = origin.plan.interface.requires.values().filter(|c| {
-            c.inputs
-                .keys()
-                .map(|id| id.0)
-                .eq(bindings.keys().map(|id| id.0))
-        });
-        let contract = contracts.next().ok_or("Unknown input contract")?;
-        if contracts.next().is_some() {
-            return Err("Ambiguous input contract".into());
-        }
         for (&key, v) in bindings {
             let Value::Reference(Reference::Handle(address)) = &*v.value else {
                 return Err("Expected bound handle".into());
             };
-            let field = &contract.inputs[&ExportFieldId(key.0)];
-            let name = String::from_utf16(&field.name.current.to_utf16())?;
-            let input = child.input(&name)?;
+            let input = child.contract_input(ExportFieldId(key.0))?;
             let label = class(&v.label)?;
             let endpoint = |instance: Id, provider: PlanHash, interface| InstanceSource {
                 instance: *instance.as_bytes(),
@@ -104,25 +94,19 @@ impl Frame {
             let source = match &child.plan.types[child.plan.inputs[&input].ty.0 as usize] {
                 TypeDef::Reference {
                     kind: RefKind::Instance { interface },
-                } => {
-                    if !matches!(origin.plan.types[field.ty.ty.0 as usize],TypeDef::Reference{kind:RefKind::Instance{interface:expected}} if expected==*interface)
-                    {
-                        return Err("Wrong input interface".into());
-                    }
-                    Source::Instance(endpoint(
-                        *address,
-                        *endpoints.get(address).ok_or("Unknown endpoint")?,
-                        interface.0,
-                    ))
-                }
+                } => Source::Instance(endpoint(
+                    *address,
+                    *endpoints.get(address).ok_or("Unknown endpoint")?,
+                    interface.0,
+                )),
                 TypeDef::Reference {
                     kind: RefKind::Verb { signature },
                 } if *address == handle && signatures.get(&key) == Some(capture) => {
-                    if !child.plan.accepts_export(
-                        child.plan.inputs[&input].ty,
-                        &origin.plan,
-                        field.ty.ty,
-                    ) {
+                    let given = contract.inputs.get(&ExportFieldId(key.0));
+                    if !given.is_some_and(|given| {
+                        let input = child.plan.inputs[&input].ty;
+                        child.plan.accepts_export(input, &host.plan, given.ty.ty)
+                    }) {
                         return Err("Wrong verb signature".into());
                     }
                     captured = true;
@@ -155,6 +139,9 @@ impl Frame {
         }
         if !captured {
             return Err("Unbound verb".into());
+        }
+        if child.lacks_input(&inputs) {
+            return Err("Unbound input".into());
         }
         Ok(Captured { instance, inputs })
     }

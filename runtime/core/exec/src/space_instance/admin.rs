@@ -1625,6 +1625,16 @@ impl SpaceInstance {
         {
             refusal = Some(SaveRefusal::MigrationRequired);
         }
+        // The comparison of the plans can accept what the tables cannot hold.
+        if refusal.is_none() && previous.is_some() {
+            use commonfabric_core_verify::upgrade::Target;
+            let earlier = branch.is_some().then(|| verified.executable());
+            let field = (self.store).read(|s| binding::changed_type(s, earlier, root.plan))?;
+            refusal = field.map(|(relation, field)| {
+                let target = Target::Field(relation, field);
+                SaveRefusal::Upgrade(UpgradeRejection::IncompatibleTypeWithoutMigration(target))
+            });
+        }
         let present_revision = previous.map(|s| s.revision);
         let matches = match request.condition {
             SaveCondition::None => true,
@@ -2535,6 +2545,20 @@ impl SpaceInstance {
                     .map(|instance| instance.created_at_position)
             })
             .or_else(|| self.admin.removed.get(&id).map(|life| life.start))
+    }
+
+    /// The last batch that bound an input of this instance again after the
+    /// instance was created.
+    pub fn last_rebinding(&self, id: Id) -> Option<u64> {
+        let inputs = (id, InputId(0))..=(id, InputId(u32::MAX));
+        let versions = self
+            .admin
+            .binders
+            .range(inputs)
+            .map(|(_, versions)| versions);
+        // An input keeps every binding it ever had, the latest last.
+        let latest = versions.filter_map(|versions| versions.last());
+        latest.map(|&(batch, _)| batch).max()
     }
 
     /// Restores the scalar and instance bindings visible at a retained branch base.

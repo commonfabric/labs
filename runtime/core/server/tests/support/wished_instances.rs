@@ -21,15 +21,18 @@ export const Home = pattern((s:PatternState<State>)=>({
 
 /// A card that finds another through a lookup, or that stores a reference to it
 /// if `finds` is empty. It shows its own title, the title of the card it finds,
-/// and what that card finds.
+/// and what that card finds. Its note is for the first person, who alone reads the
+/// spaces.
 fn card(finds: &str) -> String {
     let source = r#"
-import {pattern,handler,UI,isUnavailable,type PatternState,type InstanceRef,type Default,type Wish} from "@commonfabric/pattern-language";
+import {pattern,handler,UI,isUnavailable,type PatternState,type InstanceRef,type Confidential,type Default,type Wish} from "@commonfabric/pattern-language";
 type Card = {title:string;finds:string};
-type State = {title:string;note:Default<string,"no note">;card?:Wish<InstanceRef<Card>,"home","FINDS">};
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {title:string;note:Confidential<Default<string,"no note">,Owner>;card?:Wish<InstanceRef<Card>,"home","FINDS">};
 const copy = handler<{},State>((_,s)=>{s.note="note: "+(s.card===undefined ? "nothing" : s.card.finds);});
+const mark = handler<{},State>((_,s)=>{s.note="note: ";});
 export const Page = pattern((s:PatternState<State>)=>({
-    copy:copy(s), title:s.title,
+    copy:copy(s), mark:mark(s), title:s.title,
     finds:s.card===undefined ? "nothing" : isUnavailable(s.card.title) ? "unavailable" : s.card.title,
     [UI]: <ol>
         <li>{s.title}</li>
@@ -39,7 +42,8 @@ export const Page = pattern((s:PatternState<State>)=>({
     </ol>
 }));
 "#
-    .replace("FINDS", finds);
+    .replace("FINDS", finds)
+    .replace("OWNER", &did(&id(1)));
     if finds.is_empty() {
         source
             .replace(
@@ -73,6 +77,9 @@ struct Cards {
     dir: tempfile::TempDir,
     server: Server,
     owner: Socket,
+    home: Space,
+    /// The space of the home, and then that of each card.
+    spaces: Vec<Space>,
     cards: Vec<(Space, PlanLock)>,
 }
 
@@ -93,6 +100,7 @@ impl Cards {
             panic!("{frame:?}")
         };
         let home = (space.0, root.as_slice().try_into().unwrap());
+        let mut spaces = vec![space];
         let mut made: Vec<(Space, PlanLock)> = vec![];
         for (n, &(number, title, finds)) in cards.iter().enumerate() {
             let title = Value::text(&title.into());
@@ -105,6 +113,7 @@ impl Cards {
                     bindings.push(("card", Value::Ref(made.last().unwrap().0.1)));
                 }
                 let app = instance(&mut owner, space, &lock, n + 1, &bindings).await;
+                spaces.push(spaces[0]);
                 made.push((app, lock));
             } else {
                 let bindings = |lock: &PlanLock| {
@@ -117,6 +126,7 @@ impl Cards {
                 let Value::Bytes(app) = result(&frame) else {
                     panic!("{frame:?}")
                 };
+                spaces.push(space);
                 made.push(((space.0, app.as_slice().try_into().unwrap()), lock));
             }
         }
@@ -143,6 +153,8 @@ impl Cards {
             dir,
             server,
             owner,
+            home,
+            spaces,
             cards: made,
         }
     }
@@ -196,8 +208,57 @@ async fn cards_of_two_spaces_that_find_each_other_open() {
 
 #[tokio::test]
 async fn a_card_in_the_home_and_one_outside_that_find_each_other_open() {
-    let cards = Cards::new(&[(1, "Ada", "c1"), (12, "Grace", "c0")]).await;
+    let mut cards = Cards::new(&[(1, "Ada", "c1"), (12, "Grace", "c0")]).await;
     let expected = ["Ada", "Grace", "unavailable", "no note"];
+    assert_eq!(cards.open(0).await, expected);
+    assert_eq!(cards.open(1).await, expected);
+
+    // A handler of the card outside reads the one in the home. While it runs, nothing
+    // else reads its space, so the card in the home does not find the one outside.
+    let app = cards.cards[1].0;
+    call(&mut cards.owner, app, "copy", 81, vec![]).await;
+    let expected = ["Ada", "Grace", "unavailable", "unavailable", "note: "];
+    assert_eq!(cards.open(1).await, expected);
+}
+
+/// The home gets the card while the page that looks it up is open.
+#[tokio::test]
+async fn a_card_that_the_home_gets_later_reaches_an_open_page() {
+    let mut cards = Cards::new(&[(12, "Grace", "c1")]).await;
+    let (app, lock) = &cards.cards[0];
+    let (mut tab, first) = Tab::open(&cards.server, "a card", *app, lock).await;
+    assert_eq!(shown(&first), ["Grace", "nothing", "nothing", "no note"]);
+
+    let (home, space) = (cards.home, cards.spaces[0]);
+    let lock = pattern(&mut cards.owner, space, &card("c1"), 40).await;
+    let title = [("title", Value::text(&"Ada".into()))];
+    let added = instance(&mut cards.owner, space, &lock, 41, &title).await;
+    let added = vec![("card", Argument::Handle(added.1))];
+    call(&mut cards.owner, home, "add", 95, added).await;
+    // The added card finds itself.
+    let expected = ["Ada", "Grace", "unavailable", "no note"];
+    tab.follow("the card", vec!["Ada", "unavailable"]).await;
+    assert_eq!(cards.open(0).await, expected);
+}
+
+/// A person who loses the access to a card keeps the page that looks it up, and the
+/// handlers that do not read the card (LANG-114, VIEW-84).
+#[tokio::test]
+async fn a_handler_runs_without_the_card_that_it_does_not_read() {
+    let mut cards = Cards::new(&[(11, "Ada", "c1"), (12, "Grace", "c0")]).await;
+    let (app, other) = (cards.cards[0].0, cards.spaces[2]);
+    let grant = SpaceVerb::Grant(person(2), Role::Owner);
+    commit(&mut cards.owner, other, 70, grant).await;
+    commit(&mut cards.owner, other, 71, SpaceVerb::Leave).await;
+    let expected = ["Ada", "unavailable", "unavailable", "no note"];
+    assert_eq!(cards.open(0).await, expected);
+
+    let reads = unit_event(&mut cards.owner, app, "copy", 80).await;
+    let reply = invoke(&mut cards.owner, reads).await;
+    let refused = matches!(reply.outcomes[0].kind, Outcome::Refused { .. });
+    assert!(refused, "{reply:?}");
+    call(&mut cards.owner, app, "mark", 81, vec![]).await;
+    let expected = ["Ada", "unavailable", "unavailable", "note: "];
     assert_eq!(cards.open(0).await, expected);
 }
 

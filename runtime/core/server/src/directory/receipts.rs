@@ -420,7 +420,21 @@ impl Live {
         handler: u32,
         receipt: &mut call::Outcome,
     ) -> HostResult<()> {
+        if !peer
+            .verified
+            .admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                self.core.store().members(),
+            ))
+        {
+            receipt.disposition = call::Disposition::Undisclosed;
+        }
         let mut label = commonfabric_core_kernel::Label::default();
+        if super::requests::is_verb(handler) {
+            match super::requests::observed(self, peer, &receipt.disposition)? {
+                Some(observed) => label = observed,
+                None => receipt.disposition = call::Disposition::Undisclosed,
+            }
+        }
         if handler == SpaceVerbId::Instantiate as u32
             && let call::Disposition::Committed {
                 result: call::Shown::Value(Value::Bytes(bytes)),
@@ -448,12 +462,24 @@ impl Live {
         Ok(())
     }
 
+    /// Reads the position that the next change of the space follows.
+    pub(crate) fn read_position(&mut self) -> HostResult<()> {
+        let mut reader = self.core.store().reader()?;
+        self.position = reader.read(|s| Ok(s.image_positions()?.space_position + 1))?;
+        Ok(())
+    }
+
     fn space_handler(&self, digest: [u8; 32]) -> Option<u32> {
         SPACE_VERBS
             .into_iter()
             .map(|(_, v)| v as u32)
             .chain(
                 commonfabric_core_exec::space_instance::following::VERBS
+                    .iter()
+                    .map(|v| v.1 as u32),
+            )
+            .chain(
+                commonfabric_core_exec::space_instance::requests::VERBS
                     .iter()
                     .map(|v| v.1 as u32),
             )
@@ -765,7 +791,12 @@ impl Live {
                 {
                     return Ok((self.before_admission(peer, class), previous));
                 }
-                if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
+                // A client sends a delegation again if it lost the answer, so
+                // the refusal of one that is already here needs no record.
+                let repeated = verb == SpaceVerbId::RecordDelegation && class == ReasonClass::Guard;
+                if branch.is_some()
+                    || repeated
+                    || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {
                     return Ok((rejected(class), previous));
                 }

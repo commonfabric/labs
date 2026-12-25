@@ -67,7 +67,8 @@ export interface CargoTarget {
   /**
    * The repository files a change to which reaches the target: the files
    * of all its modules. A change elsewhere, such as to the library an
-   * integration test calls, does not reach it.
+   * integration test calls, does not reach it here. `crateReach()` in
+   * `./reach.ts` follows those.
    */
   sources: readonly string[];
 }

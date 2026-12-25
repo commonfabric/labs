@@ -47,12 +47,16 @@ impl Core {
         self.page_reply(result)
     }
 
-    /// Names the bound that refused a call of the page, as "fuel 1048576".
+    /// Names the bound that refused a call of the page, as "fuel 1048576". A plan
+    /// that this core does not admit has a code of its own, because the page can
+    /// then load a newer build (CONN-21).
     fn page_reply(&mut self, result: Result<Writer>) -> Vec<u8> {
+        let unreadable = self.browser.take_unreadable_plan();
         match (result, self.browser.take_limit()) {
             (Err(Error::Limit), Some((name, value))) => {
                 Writer::error("limit_exceeded", &format!("{name} {value}"))
             }
+            (Err(_), _) if unreadable => reply(Err(Error::Plan)),
             (result, _) => reply(result),
         }
     }
@@ -1260,6 +1264,11 @@ fn reason(write: &mut Writer, reason: UnavailableReason) -> Result<()> {
     })
 }
 
+fn optional_reason(write: &mut Writer, value: Option<UnavailableReason>) -> Result<()> {
+    write.byte(u8::from(value.is_some()))?;
+    value.map_or(Ok(()), |value| reason(write, value))
+}
+
 /// Reads a subscription parameter vector using the same literals as a first image.
 pub fn view_parameters(bytes: &[u8]) -> Option<Vec<Literal>> {
     if bytes.is_empty() {
@@ -1654,12 +1663,8 @@ mod tests {
         assert!(table.into_iter().eq([(1, 2), (3, 1)]));
     }
 
-    /// Returns a page that has just refused more plans than it can hold.
-    fn overfull() -> Core {
-        let plan = |i: u8| PlanBytes {
-            hash: PlanHash([i; 32]),
-            bytes: vec![],
-        };
+    /// Opens a view of the plan `main` in a new page, with `plans` from the server.
+    fn opened(main: PlanHash, plans: Vec<PlanBytes>) -> (Core, Option<Refusal>) {
         let mut core = Core::default();
         let refused = core.browser.first(First {
             policy: Default::default(),
@@ -1673,7 +1678,7 @@ mod tests {
                 id: 1,
                 space: vec![1],
                 instance: vec![2],
-                plan: PlanHash([0; 32]),
+                plan: main,
                 view: ViewId(0),
                 params: vec![],
                 window: Default::default(),
@@ -1681,10 +1686,46 @@ mod tests {
             space_position: 1,
             user_position: None,
             rows: vec![],
-            plans: (0..33).map(plan).collect(),
+            plans,
         });
-        assert_eq!(refused, Err(Refusal::Limit));
+        (core, refused.err())
+    }
+
+    /// Returns a page that has just refused more plans than it can hold.
+    fn overfull() -> Core {
+        let plan = |i: u8| PlanBytes {
+            hash: PlanHash([i; 32]),
+            bytes: vec![],
+        };
+        let (core, refused) = opened(PlanHash([0; 32]), (0..33).map(plan).collect());
+        assert_eq!(refused, Some(Refusal::Limit));
         core
+    }
+
+    #[test]
+    fn a_page_says_that_it_cannot_read_a_plan_of_a_newer_server() {
+        let plan = crate::tests::plan(1, commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE);
+        let hash = executable_hash(&plan).unwrap();
+        let bytes = encode_executable(&plan).unwrap();
+        let mut newer = bytes.clone();
+        newer.push(1); // A section that this core does not know.
+
+        let (mut core, refused) = opened(hash, vec![PlanBytes { hash, bytes: newer }]);
+        assert_eq!(refused, Some(Refusal::InvalidInput));
+        assert_eq!(core.page_reply(Err(Error::Arguments)), Error::Plan.reply());
+        // Only the call that brought the plan says so.
+        assert_eq!(
+            core.page_reply(Err(Error::Arguments)),
+            Error::Arguments.reply()
+        );
+
+        // The view is missing here, which a newer core would not repair.
+        let (mut core, refused) = opened(hash, vec![PlanBytes { hash, bytes }]);
+        assert!(refused.is_some());
+        assert_eq!(
+            core.page_reply(Err(Error::Arguments)),
+            Error::Arguments.reply()
+        );
     }
 
     #[test]

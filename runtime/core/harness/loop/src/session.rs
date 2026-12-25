@@ -2434,6 +2434,7 @@ mod tests {
             attachments: None,
             idle_ms: None,
             pending_ms: None,
+            child_runs_at_once: None,
         };
         let opened = harness
             .open(OpenRequest {

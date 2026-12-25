@@ -54,6 +54,7 @@ fn run_ended(session: &str, turn: &str, run: &str) -> NewEvent {
             },
             children: Vec::new(),
             resources: Vec::new(),
+            sources: Default::default(),
         },
     })))
 }

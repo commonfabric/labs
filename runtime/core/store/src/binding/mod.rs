@@ -59,8 +59,8 @@ use std::{
 };
 
 use commonfabric_core_ir::plan::{
-    CodecError, ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
-    decode_hashed_executable, encode_executable, executable_hash, executable_lineage,
+    CodecError, ExecutablePlan, FieldId, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef,
+    RelationId, decode_hashed_executable, encode_executable, executable_hash, executable_lineage,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -2527,6 +2527,66 @@ impl Snapshot<'_> {
         self.db.record_build();
     }
 
+    /// The fields of the table, if they are not the ones that `def` declares.
+    /// A later plan of the lineage can have added or removed some.
+    pub fn other_fields(
+        &self,
+        key: RelationKey,
+        def: &commonfabric_core_ir::plan::RelationDef,
+    ) -> Option<BTreeSet<u32>> {
+        let fields = &self.catalog.schemas.get(&key)?.fields;
+        (!fields.keys().eq(def.fields.keys().map(|id| &id.0)))
+            .then(|| fields.keys().copied().collect())
+    }
+
+    /// Whether a reader can use the indexes that `def` declares. A table has
+    /// the indexes of the installed plan. An earlier plan can declare one that
+    /// the table no longer has, or whose number now stands for another key. A
+    /// relation without a table has no rows to find.
+    pub fn has_indexes(
+        &self,
+        key: RelationKey,
+        def: &commonfabric_core_ir::plan::RelationDef,
+    ) -> bool {
+        let Some(schema) = self.catalog.schemas.get(&key) else {
+            return true;
+        };
+        def.indexes.iter().all(|(id, index)| {
+            crate::schema::Access::declared(def, index).is_none_or(|access| {
+                let name = crate::schema::index_name(Index::Declared(id.0));
+                schema.indexes.get(&name) == Some(&access)
+            })
+        })
+    }
+
+    /// Whether the table has the fields and the indexes that `def` declares, and
+    /// no others. The writer of a row gives each index of the table a class.
+    pub fn follows(&self, key: RelationKey, def: &commonfabric_core_ir::plan::RelationDef) -> bool {
+        let Some(schema) = self.catalog.schemas.get(&key) else {
+            return true;
+        };
+        let stored = schema.indexes.keys();
+        let stored = stored.filter(|name| matches!(index_id(name), Index::Declared(_)));
+        let declared = def.indexes.values();
+        let declared = declared.filter(|i| crate::schema::Access::declared(def, i).is_some());
+        self.other_fields(key, def).is_none()
+            && stored.count() == declared.count()
+            && self.has_indexes(key, def)
+    }
+
+    /// Changes whenever a table or an index is added or removed. An index that
+    /// comes back lacks the changes from the time without it.
+    pub fn layout_version(&self) -> Result<u32> {
+        let sql = "SELECT schema_version FROM pragma_schema_version";
+        let version = self.db.query(sql, [], |row| row.get(0))?.pop();
+        version.ok_or(Error::Format("Missing schema version"))
+    }
+
+    /// The executable of this lineage's latest committed installation.
+    pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
+        active_plan(self.db, lineage)
+    }
+
     /// The physical indexes whose classes an event must supply.
     pub fn indexes(&self, key: RelationKey) -> Result<Vec<Index>> {
         Ok(self
@@ -2645,29 +2705,61 @@ fn migrate(
     crate::labels::retire_bindings(db, key, previous, schema)
 }
 
-/// A stored field keeps its type and path until a migration function maps it.
+/// A stored field keeps its type and path until a migration function maps it. It
+/// can become optional without one.
 fn check_retained_fields(previous: &Schema, schema: &Schema, retirement: bool) -> Result<()> {
     if previous.fields.iter().any(|(id, field)| {
         schema
             .fields
             .get(id)
-            .map_or(!retirement, |next| !next.same_type(field))
+            .map_or(!retirement, |next| !next.keeps_values(field))
     }) {
         return Err(Error::Format(
             "Removing fields or changing their semantic type requires a lifecycle migration",
         ));
     }
-    if previous.fields.iter().any(|(id, field)| {
-        schema
-            .fields
-            .get(id)
-            .is_some_and(|next| next.path != field.path)
-    }) {
+    if changed_field(previous, schema).is_some() {
         return Err(Error::Format(
             "Changing an existing field path requires a lifecycle migration",
         ));
     }
     Ok(())
+}
+
+/// The first field of both layouts whose stored values the next one cannot hold.
+fn changed_field(previous: &Schema, schema: &Schema) -> Option<FieldId> {
+    let mut fields = previous.fields.iter();
+    fields
+        .find(|(id, field)| {
+            let next = schema.fields.get(id);
+            next.is_some_and(|next| !next.keeps_values(field) || next.path != field.path)
+        })
+        .map(|(&id, _)| FieldId(id))
+}
+
+/// Finds a field whose stored values `plan` cannot hold without a migration.
+/// `prior` is the plan of a branch. Without it, the tables of the space count.
+pub fn changed_type(
+    snapshot: &Snapshot<'_>,
+    prior: Option<&ExecutablePlan>,
+    plan: &ExecutablePlan,
+) -> Result<Option<(RelationId, FieldId)>> {
+    let prior = prior.map(Schema::derive).transpose();
+    let prior = prior.map_err(Error::Format)?;
+    for (relation, schema) in Schema::derive(plan).map_err(Error::Format)? {
+        let previous = match &prior {
+            Some(prior) => prior.get(&relation),
+            None => snapshot.catalog.schemas.get(&RelationKey {
+                lineage: plan.header.lineage,
+                relation,
+            }),
+        };
+        let field = previous.and_then(|previous| changed_field(previous, &schema));
+        if let Some(field) = field {
+            return Ok(Some((relation, field)));
+        }
+    }
+    Ok(None)
 }
 
 /// Fits a stored row to the next layout. Each value keeps its label, and only
@@ -2686,7 +2778,7 @@ fn convert_row(
         .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
     let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
     schema
-        .normalize_values(&mut fields)
+        .normalize_values(&mut fields, &row.field_labels)
         .map_err(Error::Format)?;
     row.fields = fields.into_owned();
     for (name, index) in &schema.indexes {
@@ -3436,6 +3528,7 @@ mod tests {
         for failure in failures {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("lost");
+            let other = scattered(&dir.path().join("other"));
             let mut store = scattered(&path);
             fill(&mut store, 1, 100, b'a').unwrap();
             let mut before = store.reader().unwrap();
@@ -3459,8 +3552,16 @@ mod tests {
             let copy = |store: &Store| store.checkpointer().unwrap().backfill();
             let refused = probe::with_failed_fullfsync(failure, || copy(&store));
             assert!(matches!(refused, Err(Error::Sqlite(_))), "{refused:?}");
-            // Its connection still has the lost pages in memory.
-            assert_eq!(filled(&store.db, b'z'), 50);
+            // SQLite shares one page memory between the connections of a process,
+            // so another one can take the pages that this one has. It then reads
+            // the rows from the log.
+            other.db.batch("PRAGMA shrink_memory").unwrap();
+            assert_eq!(
+                b"abz".map(|byte| filled(&store.db, byte)),
+                [50, 50, 0],
+                "{failure:?}"
+            );
+            // The store does not know which pages stayed in memory.
             let refused = fill(&mut store, 100, 100, b'c');
             assert!(
                 matches!(refused, Err(Error::CheckpointClosed)),

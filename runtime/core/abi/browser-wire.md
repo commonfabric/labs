@@ -165,10 +165,10 @@ canonical envelopes.
   list, tag 1 with a 32-byte verb handle, or tag 2 with row target and u32
   field. The session input blob is empty or a list of row target, u32 field, and
   value triples. If the event carries lists of the tab, a list of them follows:
-  each is a u32 relation and its rows in order, and each row is its 32-byte
-  identifier and a list of u32 field numbers and values. An expected refusal
-  succeeds with a Refused, a Threw, or an Outdated command and no outbound
-  event.
+  each is a u32 relation and a list of its rows in order, which can be empty,
+  and each row is its 32-byte identifier and a list of u32 field numbers and
+  values. An expected refusal succeeds with a Refused, a Threw, or an Outdated
+  command and no outbound event.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as
   u64 seconds. The host schedules another paint at that deadline, even if the

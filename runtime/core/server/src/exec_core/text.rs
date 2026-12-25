@@ -928,7 +928,7 @@ pub(crate) mod tests {
                 assert_eq!(parts.len(), 1);
                 assert_eq!(parts[0].1, [0, 1]);
                 assert_eq!(s.text_numbers(site.index, &row.owner)?.len(), 2);
-                assert!(!s.projection_admitted(relation, &row.owner, |id| id != 2)?);
+                assert!(!s.projection_admitted(relation, &row.owner, |_| true, |id| id != 2)?);
                 Ok(())
             })
             .unwrap();

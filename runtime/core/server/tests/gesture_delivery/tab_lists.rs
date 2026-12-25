@@ -137,6 +137,21 @@ async fn a_handler_changes_the_list_and_stored_values_together() {
     }
 }
 
+/// The space does not keep the change of the line, and both tabs still get what
+/// it stores then and later.
+#[tokio::test]
+async fn a_handler_changes_a_line_and_a_stored_value() {
+    let act = "for (const line of s.lines) line.done = true; s.count = s.count + 1;";
+    for page in pages(LIST, act) {
+        let mut app = press(&page, &["Write", "Act", "Act"]).await;
+        assert_eq!(texts(app.view(0), "p"), ["2", ""]);
+        assert_eq!(texts(app.view(1), "p"), ["2", ""]);
+        committed(&app.fire(1, click("Act")).await);
+        assert_eq!(texts(app.view(0), "p"), ["3", ""]);
+        app.shutdown().await;
+    }
+}
+
 /// The labels of what a person typed name the author, and restrict no reader.
 #[tokio::test]
 async fn a_handler_reads_a_line_that_the_person_typed() {

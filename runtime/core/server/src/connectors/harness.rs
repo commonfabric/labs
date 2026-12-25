@@ -59,7 +59,7 @@ fn requester(principal: PrincipalId) -> Value {
 }
 
 /// The request of an `agent` call, as the outbox keeps it for the harness.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct AgentPayload {
     #[serde(default)]
     pub unbounded: bool,
@@ -74,6 +74,31 @@ pub struct AgentPayload {
 impl AgentPayload {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         serde_json::from_slice(bytes.strip_prefix(&[2])?).ok()
+    }
+
+    /// The task of any request for a harness. An effect with a plain text asks
+    /// with a prompt of one part, and names no profile and no schema. `asked`
+    /// is the label of the request.
+    pub(crate) fn of(request: &Request, asked: &Label) -> Option<Self> {
+        let (kind, text) = request.payload_bytes.split_first()?;
+        if *kind > 1 {
+            return Self::decode(&request.payload_bytes);
+        }
+        let author = (*kind == 1).then(|| IntegrityAtom::AuthoredBy {
+            sender: did(&request.principal.0),
+            message_id: None,
+        });
+        let label = Label {
+            confidentiality: asked.confidentiality.clone(),
+            integrity: author.into_iter().collect(),
+        };
+        // A stored text can hold unpaired surrogates, which no JSON has.
+        let text = commonfabric_core_ir::plan::Text::from_index_key(text).ok()?;
+        let text = String::from_utf16_lossy(&text.to_utf16());
+        Some(Self {
+            parts: vec![(text, label)],
+            ..Self::default()
+        })
     }
 }
 

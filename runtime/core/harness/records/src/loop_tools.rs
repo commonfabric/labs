@@ -161,7 +161,9 @@ impl LoopTool {
                 "Delegate to a child run",
                 "Starts a child run with the profile named `profile` and waits for what it \
                  returns. `goal` is all the child is told: it starts with an empty context. \
-                 `handles` are the handles the child is to hold, and it holds no other.",
+                 `handles` are the handles the child is to hold, and it holds no other. \
+                 Children that only read run at the same time where one response starts \
+                 several in a row.",
                 json!({
                     "type": "object",
                     "properties": {
