@@ -7,8 +7,9 @@
  * A difference fails nothing by itself. A compiler change may relax a label,
  * and a reviewer has to see that it does. The task fails where it cannot
  * compare, where the comparison finds something and the compiler has no higher
- * version, where it finds an urgent kind or a refusal that the line of the new
- * version does not name, and where an earlier version no longer has its line.
+ * version, where it finds an urgent kind or a refusal that the change's file in
+ * the compiler's `plan-changes/` does not name, and where the file or the line
+ * of an earlier change is missing or changed.
  * Only the version tells whether an installed plan comes from an earlier
  * compiler, also where the change is in the verifier.
  *
@@ -79,10 +80,22 @@ export interface Compilers {
   comparer: string;
 }
 
-/** The list whose length is the compiler's version. */
+/** What the compiler counts for its version. */
+export interface PlanChanges {
+  /** The lines of the closed list, for the changes that have no file. */
+  closed: string[];
+
+  /** The line of each file, by the file's name. */
+  files: Map<string, string>;
+}
+
+/** The closed list of changes of plans. */
 const VERSIONS = "runtime/core/compiler/src/version.rs";
 
-/** The name of a refusal in a line of the version list. */
+/** The folder with one file for each change of plans that is not listed. */
+const CHANGES = "runtime/core/compiler/plan-changes";
+
+/** The name of a refusal in the line of a change of plans. */
 const REFUSED = "refused";
 
 /**
@@ -379,13 +392,14 @@ function isRefused({ refused, failure, relocked }: Compared): boolean {
 }
 
 /**
- * Returns the lines of the compiler's version list in the sources under `root`,
- * one for each change of plans. Sources from before the list have none. Refuses
- * a list that holds anything else, since a comment there could pass for a line.
+ * Returns the changes of plans that the compiler's sources under `root` name.
+ * Sources from before the list or the folder have none there. Refuses anything
+ * else in either place, since the compiler might count it, or might not.
  */
-export async function planChanges(root: string): Promise<string[]> {
+export async function planChanges(root: string): Promise<PlanChanges> {
+  const files = await changeFiles(join(root, CHANGES));
   const path = join(root, VERSIONS);
-  if (!await exists(path)) return [];
+  if (!await exists(path)) return { closed: [], files };
   const source = await Deno.readTextFile(path);
   const list = source.match(
     /const PLAN_CHANGES[^=]*= &\[\n([^]*?)\n\];/,
@@ -393,62 +407,108 @@ export async function planChanges(root: string): Promise<string[]> {
   if (list === undefined) {
     throw new Error(`\`${VERSIONS}\` has no \`PLAN_CHANGES\``);
   }
-  return list.split("\n").map((line) => {
+  const closed = list.split("\n").map((line) => {
     const change = line.match(/^ {4}"((?:[^"\\]|\\.)*)",$/)?.[1];
     if (change === undefined) {
       throw new Error(
         `\`PLAN_CHANGES\` in \`${VERSIONS}\` holds \`${line.trim()}\`. ` +
-          "Write each change as one string on one line, and nothing else.",
+          "It has one string on each line, and nothing else.",
       );
     }
     return change;
   });
+  return { closed, files };
+}
+
+/** Returns the line of each file in `folder`, by name and in its order. */
+async function changeFiles(folder: string): Promise<Map<string, string>> {
+  const files = new Map<string, string>();
+  if (!await exists(folder)) return files;
+  const names = (await Array.fromAsync(Deno.readDir(folder)))
+    .map(({ name }) => name)
+    // A file manager or an editor can leave a hidden file here.
+    .filter((name) => name !== "README.md" && !name.startsWith("."));
+  for (const name of names.sort()) {
+    if (!/^[a-z0-9-]+\.txt$/.test(name)) {
+      throw new Error(
+        `\`${CHANGES}/${name}\` is not a name for a change of plans. Use ` +
+          "lowercase letters, digits and hyphens, and end it with `.txt`.",
+      );
+    }
+    const text = await Deno.readTextFile(join(folder, name));
+    const line = text.match(/^(\S.*)\n$/)?.[1];
+    if (line === undefined) {
+      throw new Error(
+        `\`${CHANGES}/${name}\` has to hold one line that says what changes, ` +
+          "and nothing else.",
+      );
+    }
+    files.set(name, line);
+  }
+  return files;
 }
 
 /**
- * Returns what is wrong with the version list `after` of a change to a compiler
- * with the list `before`, or `undefined`.
+ * Returns what is wrong with the changes of plans `after` that a compiler
+ * names, where the compiler it was made from names `before`, or `undefined`.
  */
 export function versionFault(
-  before: string[],
-  after: string[],
+  before: PlanChanges,
+  after: PlanChanges,
   compared: Compared[],
 ): string | undefined {
-  const lost = before.find((line, index) => after[index] !== line);
+  const { closed } = before;
+  const lost = closed.find((line, index) => after.closed[index] !== line);
   if (lost !== undefined) {
     return `The line "${lost}" of \`PLAN_CHANGES\` in \`${VERSIONS}\` is ` +
-      "missing, changed or moved. Stored plans can name its version, so lines " +
-      "are only ever added at the end, also by a revert.";
+      "missing, changed or moved. Stored plans name these versions, so the " +
+      "list stays as it is.";
+  }
+  // A base from before the list has none to compare with.
+  const extra = closed.length > 0 ? after.closed[closed.length] : undefined;
+  if (extra !== undefined) {
+    return `\`PLAN_CHANGES\` in \`${VERSIONS}\` is closed. Move the line ` +
+      `"${extra}" to a file of its own, as \`${CHANGES}/README.md\` says.`;
+  }
+  for (const [name, line] of before.files) {
+    if (after.files.get(name) === line) continue;
+    return `\`${CHANGES}/${name}\` is missing or changed. It held "${line}". ` +
+      "Stored plans name the versions, so a file is never removed, renamed or " +
+      "changed. A revert adds a file.";
   }
   const found = compared.some((entry) =>
     entry.differences.length > 0 || isRefused(entry)
   );
-  const added = after.slice(before.length);
+  const added = [...after.files].filter(([name]) => !before.files.has(name));
   const all = effects(compared);
   const names = / \[([^\]]*)\]$/;
-  const named = (lines: string[]) =>
-    new Set(lines.flatMap((line) => line.match(names)?.[1].split(", ") ?? []));
+  const named = (files: [string, string][]) =>
+    new Set(
+      files.flatMap(([, line]) => line.match(names)?.[1].split(", ") ?? []),
+    );
   const missing = [...all].filter(([name]) => !named(added).has(name));
   if (!found || added.length > 0 && missing.length === 0) return;
-  const others = named(added.slice(0, -1));
-  const own = [...all.keys()].filter((name) => !others.has(name));
-  const line = (added.at(-1) ?? "<What changes.>").replace(names, "") +
-    (own.length === 0 ? "" : ` [${own.join(", ")}]`);
   const looser = compared.some(({ differences }) =>
     differences.some(({ kind, part }) =>
       kind === "confidentiality relaxed" && STORED.includes(part)
     )
   );
-  const [fault, act] = added.length === 0
-    ? ["the compiler has no new version.", "add"]
-    : ["its line in the version list does not name:", "use"];
+  const [file, text] = added[0] ??
+    ["<pull request or short name>.txt", "<What changes.>"];
+  const line = text.replace(names, "") +
+    (all.size === 0 ? "" : ` [${[...all.keys()].join(", ")}]`);
+  const paths = added.map(([name]) => `\`${CHANGES}/${name}\``).join(", ");
   return [
     "This change gives other plans for unchanged patterns, or refuses them, " +
-    `and ${fault}`,
+    (added.length === 0
+      ? "and the compiler has no new version."
+      : "and the line of the change does not name:"),
     ...missing.map(([name, files]) => `- ${name}: ${firstFew(files)}`),
-    `If that is not intended, correct the compiler. If it is, ${act} this as ` +
-    `the last line of \`PLAN_CHANGES\` in \`${VERSIONS}\`:`,
-    `    "${line}",`,
+    "If that is not intended, correct the compiler. If it is, " +
+    (added.length > 1
+      ? `name each effect in the file of the change that has it: ${paths}`
+      : `${added.length === 0 ? "add" : "correct"} the file ` +
+        `\`${CHANGES}/${file}\`, with this line:\n${line}`),
     ...(looser ? [LOOSER] : []),
   ].join("\n");
 }
