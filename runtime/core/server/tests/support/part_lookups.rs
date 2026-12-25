@@ -444,6 +444,35 @@ impl Tab {
         render
     }
 
+    /// Prints what the page receives during some seconds.
+    pub(super) async fn watch(&mut self, page: &str, texts: &[&str]) {
+        let limit = std::time::Duration::from_secs(4);
+        while let Ok(message) = timeout(limit, self.socket.next()).await {
+            match message {
+                Some(Ok(Message::Binary(message))) => {
+                    if let Ok(ServerMessage::Frame(_) | ServerMessage::First(_)) =
+                        ServerMessage::decode(&message)
+                    {
+                        let render = self.paint(&message);
+                        let shown: Vec<_> =
+                            texts.iter().filter(|text| paints(&render, text)).collect();
+                        eprintln!("TRIAL {page} paints {shown:?}");
+                    } else {
+                        eprintln!(
+                            "TRIAL {page} control {:?}",
+                            commonfabric_core_abi::session::Control::decode(&message)
+                        );
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                other => {
+                    eprintln!("TRIAL {page} ends with {other:?}");
+                    return;
+                }
+            }
+        }
+    }
+
     /// Waits until the open page has painted each text.
     pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
         while !texts.is_empty() {

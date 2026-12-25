@@ -267,3 +267,74 @@ async fn the_first_page_with_a_lookup_finds_a_main_page_that_nobody_reads() {
     follow_the_main_page(&mut owner, main, tabs).await;
     server.stop().await;
 }
+
+/// Only for a trial: what open pages receive, for three ways to look up.
+#[tokio::test]
+async fn trial_what_open_pages_receive() {
+    let texts = [
+        "open nothing",
+        "open text-1",
+        "own secret-1",
+        "no open text",
+        "no own text",
+    ];
+    let private = format!(
+        r#"Wish<Confidential<string,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:"{}"}}]>,"space","own">"#,
+        did(&id(1))
+    );
+    let plain = r#"Wish<string,"space","own">"#;
+    let variants = [
+        (
+            "public only",
+            LOOKS_UP.replace(
+                r#" own?:Wish<string,"space","own">"#,
+                r#" own?:Wish<string,"space","other">"#,
+            ),
+        ),
+        ("plain", LOOKS_UP.to_owned()),
+        (
+            "private",
+            LOOKS_UP
+                .replace(plain, &private)
+                .replace("type PatternState,", "type PatternState,type Confidential,"),
+        ),
+    ];
+    for (name, source) in variants {
+        for before in [true, false] {
+            eprintln!("TRIAL == {name}, page opened before the main page: {before}");
+            let dir = tempfile::tempdir().unwrap();
+            let server = Server::start(dir.path(), 99).await;
+            let mut owner = server.connect(1).await;
+            let space = space_for_root(&mut owner).await;
+            let grant = SpaceVerb::Grant(person(2), Role::Writer);
+            commit(&mut owner, space, 20, grant).await;
+            let lock = pattern(&mut owner, space, &source, 21).await;
+            let app = instance(&mut owner, space, &lock, 22, &[]).await;
+            let (tabs, main) = if before {
+                let tabs = pages_that_look_up(&server, app, &lock).await;
+                (tabs, name_a_main_page(&mut owner, space).await)
+            } else {
+                let main = name_a_main_page(&mut owner, space).await;
+                (pages_that_look_up(&server, app, &lock).await, main)
+            };
+            for text in [None, Some("text-1")] {
+                if let Some(text) = text {
+                    send_text(&mut owner, main, "write", text, 34).await;
+                }
+                eprintln!("TRIAL written {text:?}");
+            }
+            for (mut tab, page) in tabs.into_iter().zip(["the owner", "a member"]) {
+                tab.watch(page, &texts).await;
+            }
+            for viewer in [1, 2] {
+                let url = format!("ws://{}/ws", server.addr);
+                let socket = socket::authenticate_url(url, viewer).await;
+                let (_, shown) = Tab::show(socket, "again", app, &lock).await;
+                let shown: Vec<_> = texts.iter().filter(|text| paints(&shown, text)).collect();
+                eprintln!("TRIAL {viewer} opens again and sees {shown:?}");
+            }
+            server.stop().await;
+        }
+    }
+    panic!("TRIAL finished");
+}
