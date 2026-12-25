@@ -2529,10 +2529,9 @@ impl Read<'_, '_> {
         if self.meets_integrity(requirement, &value)? {
             Ok(value)
         } else {
-            Ok(Datum::new(
-                Value::Reason(UnavailableReason::Refused),
-                self.shared.clone(),
-            ))
+            // The reason depends on the label of the value that lacks the evidence.
+            let reason = Value::Reason(UnavailableReason::Refused);
+            Ok(Datum::new(reason, value.label))
         }
     }
 

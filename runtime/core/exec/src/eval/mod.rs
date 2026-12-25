@@ -933,12 +933,34 @@ impl<'a> Evaluator<'a> {
             let clearance = self.session.clearance();
             let refused = |_| Refusal::Refused;
             if labels.can_access_id(clearance, binding).map_err(refused)?
-                && !cfc::readable(&value, clearance, labels).map_err(refused)?
+                && !(cfc::readable(&value, clearance, labels).map_err(refused)?
+                    && self.has_evidence((row.relation, field), &value, labels))
             {
                 return cfc::withheld(binding, self.session, labels).map_err(refused);
             }
         }
         Ok(value)
+    }
+
+    /// Whether a stored value has the integrity that its field requires. A child
+    /// can take the value in an input that requires none (LABEL-92).
+    fn has_evidence(
+        &self,
+        (relation, field): (RelationId, FieldId),
+        value: &Datum,
+        labels: &LabelDictionary,
+    ) -> bool {
+        let field = self.plan.relations.get(&relation);
+        let field = field.and_then(|relation| relation.fields.get(&field));
+        let required = field.and_then(|field| field.ty.requires_integrity);
+        let met = required.is_none_or(|policy| {
+            let floor = self.world.integrity.get(&policy);
+            floor.is_some_and(|f| labels.satisfies_integrity_id(f, &value.label) == Ok(true))
+        });
+        if !met {
+            cfc::Cause::Integrity.refused();
+        }
+        met
     }
 
     /// Reads the field that `link` names, for a child that takes its value. The

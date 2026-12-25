@@ -176,6 +176,50 @@ export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>
     }
 }
 
+/// A note requires its viewer as author, and the page passes it to a part that
+/// requires nothing. The part shows it to its author and to nobody else, whether
+/// the browser or the server composes the parts.
+#[tokio::test]
+async fn a_page_passes_no_value_without_its_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let writer = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, space, 9, writer).await;
+    let url = format!("ws://{}/ws", server.addr);
+    for (n, added) in [(10, ""), (20, ADDED)] {
+        let source = format!(
+            r#"{SHARED}
+const Open = pattern((s:PatternState<{{text:string}}>)=>({{[UI]:<p><i>part stays</i>{{`part ${{s.text}}`}}</p>}}));
+type State = {{
+    note:RequiresIntegrity<AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof write>>,Author>;
+    text:Default<string,"">;
+    secret:Private;
+    kinds:Default<{{kind:Kind}}[],[]>;
+}};
+const write = handler<{{text:string}},Pick<State,"note">>(({{text}},s)=>{{s.note=text;}});
+export const Page = pattern((s:PatternState<State>)=>({{
+    write:write(s),
+    [UI]:<main><i>page stays</i><b>{{`page ${{s.note}}`}}</b><Open text={{s.note}}/>{added}</main>
+}}));
+export default Page;"#
+        );
+        let lock = save_with(&mut owner, space, &source, n, lineage(n)).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        call(&mut owner, app, "write", n + 2, text("text", "written")).await;
+        for (viewer, author) in [(1, true), (2, false)] {
+            let socket = socket::authenticate_url(url.clone(), viewer).await;
+            let (_, shown) = Tab::show(socket, "Page", app, &lock).await;
+            let texts = ["page stays", "part stays", "page written", "part written"];
+            assert_eq!(
+                texts.map(|text| paints(&shown, text)),
+                [true, true, author, author],
+                "{added} {viewer}"
+            );
+        }
+    }
+}
+
 /// Each of two people writes a row, and a text requires its viewer as author. The
 /// other person's text is withheld alone, whether the list permits `skip` or not.
 #[tokio::test]
