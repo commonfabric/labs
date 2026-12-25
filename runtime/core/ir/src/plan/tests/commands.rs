@@ -1,7 +1,7 @@
 use super::*;
 
 /// The number of the reviewed control in the templates of this file.
-const CONTROL: u32 = 3;
+const PRESSED: u32 = 3;
 
 fn text(value: &str) -> TemplateNode {
     TemplateNode::Text {
@@ -47,7 +47,7 @@ fn words_of(name: Option<&str>, children: Vec<TemplateNode>) -> Option<String> {
     let event = EventBinding {
         target: EventBindingTarget::Reviewed {
             handler: HANDLER,
-            node: CONTROL,
+            node: PRESSED,
             discloses: PlanKeys::from([HoleId(1)]),
         },
         argument_row_type: ROW,
@@ -86,7 +86,7 @@ fn words_of(name: Option<&str>, children: Vec<TemplateNode>) -> Option<String> {
     });
     let disclosed = |id: HoleId| (id == HoleId(1)).then(|| "rye".to_owned());
     assert_eq!(template.reviewed_words(9, &constants, &disclosed), None);
-    template.reviewed_words(CONTROL, &constants, &disclosed)
+    template.reviewed_words(PRESSED, &constants, &disclosed)
 }
 
 #[test]
