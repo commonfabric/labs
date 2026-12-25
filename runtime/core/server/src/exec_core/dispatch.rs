@@ -17,6 +17,31 @@ use commonfabric_core_ir::collaborative::{
 use commonfabric_core_kernel::LabelDictionary;
 use std::collections::VecDeque;
 
+/// The labels that an event writes and that the space has not stored yet, such
+/// as those of a value for two people together. The event runs again when they
+/// have numbers, and nothing of the run before is kept.
+#[derive(Default)]
+pub(super) struct Missing(std::cell::RefCell<Vec<FactoredLabel>>);
+
+impl Missing {
+    /// The number of a stored label. A label that is not stored gets any
+    /// number, because this run does not count.
+    fn number(&self, labels: &LabelStore, label: &FactoredLabel) -> u32 {
+        labels.find_class(label).unwrap_or_else(|| {
+            self.0.borrow_mut().push(label.clone());
+            0
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+
+    pub fn into_labels(self) -> Vec<FactoredLabel> {
+        self.0.into_inner()
+    }
+}
+
 pub(super) struct Edit<'a> {
     pub input: InputId,
     pub base: u64,
@@ -30,6 +55,7 @@ pub(super) fn edit_text(
     evaluator: &Evaluator,
     dictionary: &mut LabelDictionary,
     labels: &LabelStore,
+    missing: &Missing,
     overlay: &OverlayView,
     result: &mut EventOverlay,
     edit: Edit,
@@ -63,9 +89,7 @@ pub(super) fn edit_text(
     let Change::Set(_, _, value) = &entry.change else {
         return Err("Expected text field write".into());
     };
-    let Some(class) = labels.find_class(dictionary.resolve(&value.label)?) else {
-        return Ok(Err(Invalid::Invalid));
-    };
+    let class = missing.number(labels, dictionary.resolve(&value.label)?);
     result.set_text_label(field, class)?;
 
     // The sequencer keeps its pending operations private. A later event in
@@ -216,6 +240,7 @@ impl Edits {
                 host: tx.host,
                 actor: tx.request.session,
                 labels: tx.labels,
+                missing: tx.missing,
                 overlay: tx.overlay,
             },
             plan,
@@ -239,6 +264,7 @@ impl Edits {
             host,
             actor,
             labels,
+            missing,
             overlay,
         } = *context;
         let partition = partition(actor.principal);
@@ -323,9 +349,7 @@ impl Edits {
                 row.issuer = Some(actor.principal.0);
             }
             let resolve = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
-                labels
-                    .find_class(dictionary.resolve(l)?)
-                    .ok_or_else(|| "Uninstalled write class".into())
+                Ok(missing.number(labels, dictionary.resolve(l)?))
             };
             row.labels.existence = resolve(&data.existence)?;
             row.occurrence = world
@@ -452,7 +476,11 @@ impl Edits {
                         || state.external(r, field)
                 });
             }
-            index_classes(&mut row, &plan.relations[&r], labels)?;
+            // The label of an index entry joins labels of the row.
+            if missing.is_empty() {
+                let number = |label: &FactoredLabel| Some(missing.number(labels, label));
+                number_index(&mut row, &plan.relations[&r], labels, number)?;
+            }
             result.upserts.push((k, row));
         }
         for entry in self.text {
@@ -471,11 +499,9 @@ impl Edits {
                 &entry,
                 |address| Ok(collaborative::field(plan, address)),
                 |label| {
-                    dictionary
-                        .resolve(label)
-                        .ok()
-                        .and_then(|shape| labels.find_class(shape))
-                        .ok_or(binding::Error::Format("Missing text class"))
+                    let shape = dictionary.resolve(label);
+                    let shape = shape.map_err(|_| binding::Error::Format("Missing text class"))?;
+                    Ok(missing.number(labels, shape))
                 },
             )?;
             projection.history.stage(plan, entry);
@@ -555,6 +581,7 @@ struct RowContext<'a, 'store> {
     host: &'a BrowserBindings,
     actor: ActingSession,
     labels: &'a LabelStore,
+    missing: &'a Missing,
     overlay: &'a OverlayView<'store>,
 }
 
@@ -562,6 +589,7 @@ pub(super) struct Transaction<'a, 'store> {
     pub host: &'a BrowserBindings,
     pub request: &'a AdmittedRequest,
     pub labels: &'a LabelStore,
+    pub missing: &'a Missing,
     pub overlay: &'a OverlayView<'store>,
     pub allocations: &'a EventAllocations,
 }
@@ -871,6 +899,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             })
             .collect();
         let mut target = None;
+        let missing = Missing::default();
         assert_eq!(
             commonfabric_core_store::binding::thread_io().opens,
             before.opens
@@ -949,6 +978,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                                     host,
                                     actor,
                                     labels: &labels,
+                                    missing: &missing,
                                     overlay,
                                 },
                                 plan,
@@ -968,12 +998,21 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                             }],
                         };
                         assert_eq!(
-                            edit_text(&evaluator, dictionary, &labels, overlay, &mut result, edit)
-                                .unwrap(),
+                            edit_text(
+                                &evaluator,
+                                dictionary,
+                                &labels,
+                                &missing,
+                                overlay,
+                                &mut result,
+                                edit
+                            )
+                            .unwrap(),
                             Ok(event.ingress)
                         );
                     }
                     drop(guard);
+                    assert!(missing.is_empty());
                     worlds.observe(&result);
                     Ok(result)
                 },

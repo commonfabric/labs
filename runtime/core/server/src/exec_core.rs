@@ -287,11 +287,21 @@ pub(crate) fn index_classes(
     def: &RelationDef,
     labels: &LabelStore,
 ) -> HostResult<()> {
+    number_index(row, def, labels, |label| labels.find_class(label))
+}
+
+/// Labels the index entries of a row with the numbers that `number` gives.
+fn number_index(
+    row: &mut Row,
+    def: &RelationDef,
+    labels: &LabelStore,
+    number: impl Fn(&FactoredLabel) -> Option<u32>,
+) -> HostResult<()> {
     for index in row.visibility.keys().copied().collect::<Vec<_>>() {
         let shape = row
             .index_label(def, index, |id| labels.class_shape(id))
             .ok_or("Unknown index label")?;
-        let class = labels.find_class(&shape).ok_or("Uninstalled index class")?;
+        let class = number(&shape).ok_or("Uninstalled index class")?;
         row.visibility.insert(index, class);
     }
     Ok(())
@@ -1292,11 +1302,13 @@ impl BrowserBindings {
                 return decline(ReasonClass::Policy);
             }
             let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            let missing = dispatch::Missing::default();
             dispatch::Edits::seed_text(
                 &dispatch::Transaction {
                     host: self,
                     request,
                     labels,
+                    missing: &missing,
                     overlay,
                     allocations: &Default::default(),
                 },
@@ -1318,6 +1330,7 @@ impl BrowserBindings {
                 ),
                 dictionary,
                 labels,
+                &missing,
                 overlay,
                 &mut result,
                 dispatch::Edit {
@@ -1335,6 +1348,11 @@ impl BrowserBindings {
                 Err(error) if error.is::<binding::Error>() => return Err(error),
                 Err(_) => return decline(ReasonClass::Policy),
             };
+            if !missing.is_empty() {
+                drop(guard);
+                worlds.lack(request, missing);
+                return decline(ReasonClass::Policy);
+            }
             let partition = result.upserts.last().ok_or("Missing text row")?.1.partition;
             let disposition = Disposition::Committed {
                 positions: call::Positions {
@@ -1609,10 +1627,12 @@ impl BrowserBindings {
                 }
             }
         }
+        let missing = dispatch::Missing::default();
         let tx = dispatch::Transaction {
             host: self,
             request,
             labels,
+            missing: &missing,
             overlay,
             allocations: &allocations,
         };
@@ -1650,6 +1670,13 @@ impl BrowserBindings {
                 persisted.map(|()| None)
             }
         };
+        if !missing.is_empty() {
+            if let Some(upload) = upload {
+                worlds.uploads.insert(request.ingress(), upload);
+            }
+            worlds.lack(request, missing);
+            return decline(ReasonClass::Policy);
+        }
         let refusal = match staged {
             Ok(refusal) => refusal,
             Err(error) if error.is::<binding::Error>() => return Err(error),
@@ -4456,6 +4483,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         }
         self.refresh_installation(resources.sequencer.store())?;
         resources.worlds.uploads.clear();
+        resources.worlds.missing.clear();
         let mut rejected = BTreeMap::new();
         if let Some(image) = &mut self.image {
             self.bindings
@@ -4548,36 +4576,64 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 }
                 _ => &asset.installed,
             };
-            let invalid = |_| binding::Error::Format("Cannot stage upload labels");
-            let Some(classes) = &mut staged else {
-                return self.bindings.invoke(
-                    installed.verified(),
-                    request,
-                    overlay,
-                    resources.labels,
-                    resources.worlds,
-                );
+            let invalid = |_| binding::Error::Format("Cannot stage labels");
+            let load = |overlay: &OverlayView<'_>| {
+                let mut classes = LabelStore::load(overlay.durable_snapshot()).map_err(invalid)?;
+                for (id, shape) in overlay.staged_classes() {
+                    if classes.stage_class(shape).map_err(invalid)? != *id {
+                        return Err(binding::Error::Format("Staged class changed"));
+                    }
+                }
+                Ok(classes)
             };
             // A late refusal frees its provisional IDs for the next event.
             if provisional
                 .take()
                 .is_some_and(|ingress| !overlay.applied(ingress))
             {
-                *classes = LabelStore::load(overlay.durable_snapshot()).map_err(invalid)?;
-                for (id, shape) in overlay.staged_classes() {
-                    if classes.stage_class(shape).map_err(invalid)? != *id {
-                        return Err(binding::Error::Format("Upload class changed"));
-                    }
-                }
+                staged = Some(load(overlay)?);
             }
+            let classes = match &mut staged {
+                Some(classes) => classes,
+                None => {
+                    let result = self.bindings.invoke(
+                        installed.verified(),
+                        request,
+                        overlay,
+                        resources.labels,
+                        resources.worlds,
+                    )?;
+                    if resources.worlds.missing.is_empty() {
+                        return Ok(result);
+                    }
+                    staged.insert(load(overlay)?)
+                }
+            };
             let first = classes.next_class(0).map_err(invalid)?;
-            let mut result = self.bindings.invoke(
-                installed.verified(),
-                request,
-                overlay,
-                classes,
-                resources.worlds,
-            )?;
+            // Each run can name labels that the one before did not come to,
+            // such as those of index entries.
+            let mut result = loop {
+                for shape in std::mem::take(&mut resources.worlds.missing) {
+                    classes.stage_class(&shape).map_err(invalid)?;
+                }
+                let result = self.bindings.invoke(
+                    installed.verified(),
+                    request,
+                    overlay,
+                    classes,
+                    resources.worlds,
+                )?;
+                let missing = &resources.worlds.missing;
+                if missing.is_empty() {
+                    break result;
+                }
+                if missing
+                    .iter()
+                    .all(|shape| classes.find_class(shape).is_some())
+                {
+                    return Err(binding::Error::Format("Unknown class of a write"));
+                }
+            };
             let end = classes.next_class(0).map_err(invalid)?;
             if first < end {
                 result.classes = (first..end)

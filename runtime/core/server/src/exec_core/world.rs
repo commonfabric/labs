@@ -46,6 +46,8 @@ type Viewer = (LineageId, [u8; 32], [u8; 32]);
 pub struct Worlds {
     pub(super) windows: std::collections::VecDeque<super::window::Page>,
     pub(super) uploads: BTreeMap<u64, (commonfabric_core_exec::Datum, LabelDictionary)>,
+    /// The labels that the last event needs before it can commit.
+    pub(super) missing: Vec<FactoredLabel>,
     pub(super) batch: collaborative::Batch,
     pub(super) active: BTreeMap<(SessionId, u32), Viewer>,
     entries: BTreeMap<(Viewer, Option<SessionId>), Box<Projection>>,
@@ -945,6 +947,12 @@ impl Worlds {
     pub(crate) fn invalidate_bindings(&mut self) {
         self.windows.clear();
         self.entries.clear();
+    }
+
+    /// Keeps the labels that an event lacks, and nothing that its run changed.
+    pub(super) fn lack(&mut self, request: &AdmittedRequest, missing: dispatch::Missing) {
+        self.missing = missing.into_labels();
+        self.invalidate_instance(request.target.instance);
     }
 
     pub(super) fn invalidate_instance(&mut self, instance: [u8; 32]) {
