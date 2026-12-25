@@ -1,76 +1,48 @@
 [
   {
-    "pull": 11219,
-    "kinds": [
-      "own checks"
-    ],
-    "extra": [
-      "press"
-    ],
+    "pull": 11149,
     "previous": [
       "89ba795313"
     ],
     "seconds": 2400
   },
   {
-    "pull": 11204,
+    "pull": 11224,
     "previous": [
       "89ba795313"
     ],
     "seconds": 2400
   },
   {
-    "pull": 11232,
+    "pull": 11222,
     "previous": [
       "89ba795313"
     ],
     "seconds": 2400
   },
   {
-    "pull": 11208,
-    "extra": [
-      "reasons"
-    ],
+    "pull": 11192,
     "previous": [
       "89ba795313"
     ],
     "seconds": 2400
   },
   {
-    "pull": 11186,
-    "extra": [
-      "homes"
-    ],
+    "pull": 11228,
     "previous": [
       "89ba795313"
     ],
     "seconds": 2400
   },
   {
-    "pull": 11186,
-    "kinds": [
-      "own checks"
-    ],
-    "extra": [
-      "scans"
-    ],
+    "pull": 11248,
     "previous": [
       "89ba795313"
     ],
     "seconds": 2400
   },
   {
-    "pull": 11186,
-    "kinds": [
-      "counter-check"
-    ],
-    "previous": [
-      "89ba795313"
-    ],
-    "seconds": 2400
-  },
-  {
-    "pull": 11187,
+    "pull": 11225,
     "previous": [
       "89ba795313"
     ],
