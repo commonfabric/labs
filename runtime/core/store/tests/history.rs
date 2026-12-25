@@ -1925,6 +1925,57 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
     }
 }
 
+/// An event of a branch can store a value whose label the space did not have. The
+/// replay gives the label the same number, so a later label gets another one.
+#[test]
+fn a_replayed_branch_keeps_the_label_that_its_event_added() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+
+    let label = |name: &str| Label {
+        confidentiality: vec![vec![Atom::User(name.into())]],
+        ..Default::default()
+    };
+    let add = |store: &mut Store, name: &str| {
+        LabelStore::open(store)
+            .unwrap()
+            .write(store, |tx| tx.intern_class(label(name)))
+            .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = setup(&dir.path().join("source"));
+    let mut dest = setup(&dir.path().join("dest"));
+    submit(&mut source, 1, writes(vec![], &[]));
+    let mut branch = Branch::fork(&mut source, WRITER, 7, 1).unwrap();
+    let class = add(&mut source, "first");
+    let mut private = row(3, 30);
+    private.labels.existence = class;
+    private.field_labels.insert(2, class);
+    branch
+        .record(&mut source, event(2), writes(vec![private], &[]))
+        .unwrap();
+    assert!(branch.events()[0].outcome.applied());
+
+    source
+        .read(|snapshot| {
+            Sequencer::open(&mut dest, BatchLimits::default())?.replay_batch(
+                snapshot,
+                0,
+                1,
+                &mut |_, _, _| Ok(writes(vec![], &[])),
+                BatchOptions::default(),
+            )
+        })
+        .unwrap();
+    assert_ne!(add(&mut dest, "second"), class);
+    let restored = Branch::open(&dest, WRITER, 7).unwrap();
+    for (name, reads) in [("first", true), ("second", false)] {
+        let person = make_principal(10, &[Atom::User(name.into())]);
+        let clearance = Clearance::new(&person, &[], Default::default());
+        let read = restored.get(&dest, WRITER, &clearance, R, &[3; 32]);
+        assert_eq!(matches!(read, Ok(Some(_))), reads, "{name} {read:?}");
+    }
+}
+
 #[test]
 fn embedded_branch_steps_recover_without_a_source_blob() {
     use commonfabric_core_kernel::{Clearance, make_principal};
