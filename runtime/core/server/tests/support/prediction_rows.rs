@@ -276,3 +276,39 @@ export const Page = pattern((s: PatternState<State>) => ({
     }
     assert_eq!(positions[0], positions[1]);
 }
+
+/// A row of somebody else that is gone again leaves no trace in the rows after it.
+/// The browser computes this list itself, so its page gets the stored rows.
+#[tokio::test]
+async fn a_row_does_not_tell_that_a_hidden_row_was_removed_before_it() {
+    let source = r#"
+import {
+    handler, pattern, UI, type Confidential, type CurrentPrincipal, type Default, type PatternState,
+} from '@commonfabric/pattern-language';
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type State = { items: Confidential<Default<{ title: string }[], []>, Own> };
+const add = handler<{ title: Confidential<string, Own> }, State>(({ title }, s) => {
+    if (title !== "") s.items.push({ title });
+});
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    [UI]: <ul>{s.items.map((item) => <li>{item.title}</li>)}</ul>,
+}));
+"#;
+    let mut positions = Vec::new();
+    for hidden in ["", "secret"] {
+        let mut list = List::start(source, hidden).await;
+        let mut other = list.server.connect(2).await;
+        List::add_from(&mut other, list.page, "same", 50).await;
+        if !hidden.is_empty() {
+            let undo = event(list.space, 60, SpaceVerbId::Undo, one([5; 32]), None);
+            result(&invoke(&mut list.owner, undo).await);
+        }
+        let page = list.opens(2, None).await;
+        let page = page.expect("the page of the second person");
+        assert_eq!(page.stored, 1, "{page:?}");
+        positions.push(page.position());
+        list.server.stop().await;
+    }
+    assert_eq!(positions[0], positions[1]);
+}
