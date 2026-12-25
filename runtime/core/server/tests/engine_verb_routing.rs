@@ -3034,6 +3034,8 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
         }
         store.park().unwrap();
         let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+        // The page can only name an instance that the server showed to it.
+        let mut page = shelves.page(addr, 2).await;
         if removed {
             let mut owner = shelves.page(addr, 1).await;
             let forget = shelves.press(&owner, "entry#forget", 80);
@@ -3063,7 +3065,6 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
                 "{reply:?}"
             );
         }
-        let mut page = shelves.page(addr, 2).await;
         let looked =
             press_with_open(&shelves, &mut page, ("entry#look", 1), 2, shelves.shelf).await;
         let closed =
