@@ -915,12 +915,15 @@ impl Live {
             Source::Event(_) => return None,
         };
         // The page sends the session's fields with its event.
-        let session = Core::session_inputs(&event.session_values, &public, &Default::default())?;
-        if let Some((_, value)) = session
-            .iter()
+        let tab = Core::tab_values(&event.session_values, &public, &Default::default())?;
+        if let Some((_, value)) = (tab.fields.iter())
             .find(|((key, field), _)| key.relation == column.relation && *field == column.field)
         {
             return Some(value.instances());
+        }
+        if let Some(rows) = tab.lists.get(&column.relation) {
+            let named = rows.iter().filter_map(|row| row.fields.get(&column.field));
+            return Some(named.flat_map(Datum::instances).collect());
         }
         let rows = state.world.rows.iter();
         let rows = rows.filter(|(key, _)| key.relation == column.relation);
