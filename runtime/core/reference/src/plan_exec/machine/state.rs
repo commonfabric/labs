@@ -647,7 +647,7 @@ impl Machine<'_, '_, '_> {
             let environment = self.environment;
             let recipient = environment.world.services.get(effect);
             let recipient = *recipient.ok_or(RunFault::PolicyUnavailable)?;
-            let asking = environment.session.clearance();
+            let asking = environment.clearance;
             return match self.labels.may_send(asking, label, recipient)? {
                 Access::Allowed => Ok(false),
                 Access::Refused(_) => Err(RunFault::WriteRefused(site.clone()).into()),

@@ -823,7 +823,7 @@ impl Machine<'_, '_, '_> {
                     .filter(|binding| binding.dimension > 0)
                     .ok_or(RunFault::PolicyUnavailable)?;
                 input.label = self.operation_label()?;
-                let asking = self.environment.session.clearance();
+                let asking = self.environment.clearance;
                 let sent = self
                     .labels
                     .may_send(asking, &input.label, binding.recipient)?;

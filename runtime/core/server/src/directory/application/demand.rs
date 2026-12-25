@@ -396,7 +396,9 @@ impl Activation {
                 requests
                     .key(self.id, &request, &mut viewer.labels)
                     .map_err(|_| ReasonClass::Policy)?;
-                requests.reserve(self.id).map_err(|_| ReasonClass::Budget)?;
+                requests
+                    .reserve(&self.limits)
+                    .map_err(|_| ReasonClass::Budget)?;
                 Ok(transfer(&record, &viewer.labels, labels)?)
             };
             match accept() {

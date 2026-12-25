@@ -544,7 +544,7 @@ impl Read<'_> {
                 ))
             });
             if let Some(requests) = &requests {
-                demand.expiry.include(requests.expiry(world));
+                demand.expiry.include(requests.expiry());
             }
             world.requests = requests
                 .clone()

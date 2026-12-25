@@ -580,7 +580,7 @@ struct Execution<'a> {
 
     /// The person whose event began the chain in which a rule sends this one.
     /// The requests of the event count for this person.
-    began: Option<PrincipalId>,
+    began: Option<commonfabric_core_store::events::PrincipalId>,
 
     /// When a rule's event can be tried again, if it asks for more requests than
     /// its person has left in this interval.
