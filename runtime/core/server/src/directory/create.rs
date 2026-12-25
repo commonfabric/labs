@@ -1875,6 +1875,7 @@ impl SpaceSlot {
                 }
                 let mut live = live;
                 live.application.plans = SpacePlans::new(directory.plans.clone());
+                live.application.plans.unfixed = super::follow::recompile::unfixed(&live.core);
                 live = live.drain_issues(None, &directory.policy)?.0;
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;

@@ -54,6 +54,19 @@ const PLAN_CHANGES: &[&str] = &[
     "A plan states the names of the arguments of its verbs and of the verbs it calls.",
 ];
 
+/// The changes that installed patterns get without a save (LIFE-90). Each is a
+/// line of the list above, with what a plan from before it lacks.
+///
+/// A server compiles the source of a running plan again if its compiler is
+/// older than the last of these lines (LIFE-99). That is one compile for each
+/// such pattern, and a page that is open loads again if its plan changes. So
+/// add a line here only if installed patterns show a wrong result without it,
+/// or if you measured on installed patterns that it saves enough work.
+const INSTALLED_FIXES: &[(&str, &str)] = &[(
+    "The compiler has a version.",
+    "Each row of a list repeats work whose result all rows share.",
+)];
+
 /// The compiler's version. A higher one is a later compiler.
 pub const VERSION: u32 = PLAN_CHANGES.len() as u32;
 
@@ -77,9 +90,40 @@ pub fn is_older(version: &str, than: &str) -> bool {
         .is_some_and(|(version, than)| version < than)
 }
 
+/// The first version whose plans have every fix in `INSTALLED_FIXES`.
+pub fn last_installed_fix() -> u32 {
+    let is_fix = |line: &&str| INSTALLED_FIXES.iter().any(|(fix, _)| fix == line);
+    let last = PLAN_CHANGES.iter().rposition(is_fix);
+    last.map_or(0, |line| line as u32 + 1)
+}
+
+/// Returns true if an installed plan of this version lacks one of the fixes. A
+/// record without a version does not say so.
+pub fn lacks_installed_fix(version: &str) -> bool {
+    recorded_version(version).is_some_and(|version| version < last_installed_fix())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_fix_for_installed_patterns_is_a_line_of_the_list() {
+        for (line, lacks) in INSTALLED_FIXES {
+            assert!(PLAN_CHANGES.contains(line), "{line}");
+            assert!(!lacks.is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_a_plan_from_before_the_last_fix_lacks_one() {
+        let fix = last_installed_fix();
+        assert!((1..=VERSION).contains(&fix));
+        assert!(lacks_installed_fix("0.0.0"));
+        assert!(lacks_installed_fix(&(fix - 1).to_string()));
+        assert!(!lacks_installed_fix(&fix.to_string()));
+        assert!(!lacks_installed_fix("release"));
+    }
 
     #[test]
     fn a_record_from_before_the_list_is_older_than_this_compiler() {

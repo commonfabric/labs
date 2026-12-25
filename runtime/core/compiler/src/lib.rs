@@ -70,7 +70,7 @@ pub use frontend::{
 pub use isolated::{SubprocessCompiler, compile_isolated};
 pub use limits::{Limits, MAX_MODULE_BYTES};
 pub use lock::{LockMode, PlanLock};
-pub use version::{VERSION, is_older, recorded_version};
+pub use version::{VERSION, is_older, lacks_installed_fix, last_installed_fix, recorded_version};
 
 /// Compiler extension for a host-resolved integrity requirement. The text
 /// parameter names the policy whose certification the reader requires.

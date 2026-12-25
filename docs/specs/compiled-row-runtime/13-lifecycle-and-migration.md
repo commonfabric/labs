@@ -365,24 +365,31 @@ source with the plan.
   `unavailable` for a person who may see the instance, and as `not-found` for
   anyone else. A call that still waits when the plan that made it is refused
   ends as `unavailable`.
-- **LIFE-99.** The server replaces two kinds of running plan under LIFE-90,
+- **LIFE-99.** The server replaces three kinds of running plan under LIFE-90,
   once a space has opened and first uses the plan. A _refused_ plan is one
   that the core does not run, or that links such a plan (LIFE-98). An
   _outdated_ plan runs, but has a form that the compiler no longer gives and
   that a space serves only in part, or it links such a plan. The core names
   each such form. There is one: a page that reads the response to a request
-  through an input, and so shows only the input's default. No plan is replaced
-  for its age alone.
+  through an input, and so shows only the input's default. An _unfixed_ plan
+  runs too, and an older compiler made it than the first one with every fix
+  that installed patterns are to get. The compiler lists these fixes and says
+  for each what an older plan lacks. A change belongs there only if installed
+  patterns show a wrong result without it, or if measurements on installed
+  patterns show that it saves enough work. No plan is replaced for its age
+  alone.
 
-  The space is open meanwhile, and an outdated plan runs until it is
+  The space is open meanwhile, and an outdated or unfixed plan runs until it is
   replaced. The server compiles only a plan whose source record names a lower
   version than its own compiler has (PLAN-96), because the same compiler
   gives the same plan. It runs these compiles one at a time, under its own
   principal's bounds (SERVER-53), and installs the result only if the lineage
   still runs the old plan. Spaces that run one plan from one bundle share the
   compiler's answer. A version that an owner saves in the meantime stays. If an
-  owner goes back to an outdated plan that the server has replaced, that stays
-  too.
+  owner goes back to an outdated or unfixed plan that the server has replaced,
+  that stays too. A compiler with every fix can give an unfixed plan again, or
+  one that the space does not take. The server then leaves the plan until the
+  compiler lists another fix.
 
   A followed lineage stays followed, and the next release replaces the
   server's plan as it would replace the release's own (LIFE-90). A space that
@@ -392,7 +399,7 @@ source with the plan.
 
   Until LABEL-126 is built, what names the old plan by its hash does not cover
   the plan that the server made from the same source. The server therefore keeps
-  a plan, refused or outdated, in these cases, and its log names the plan and
+  a plan of any of the three kinds in these cases, and its log names the plan and
   the reason:
 
   - A setting of the operator names plans by their hashes: `reviewed_actions`
@@ -403,7 +410,7 @@ source with the plan.
 
   A person who may only read a published pattern can create a room from it
   while the publisher's space runs the plan of a release. The server therefore
-  also keeps an outdated plan of which the space offers a release. It does so
+  also keeps an outdated or unfixed plan of which the space offers a release. It does so
   until that release is retracted or the lineage is deprecated. It replaces a
   refused plan, which no room can run either. The pattern can be used for a
   room again once its publisher releases the version that the server made.
@@ -1279,8 +1286,11 @@ an outcome, a retry key, and a place in the batch log
   whose settings name plans by their hashes replaces none, and the next server
   without them does. A server also keeps a plan of the Proposals pattern, every
   plan of a space with a connector binding, and an outdated plan of which the
-  space offers a release. A plan of an older compiler that is neither refused
-  nor outdated is not compiled, and the space records nothing for it.
+  space offers a release. A plan from before a fix for installed patterns is
+  compiled once when a page uses it, and runs until then. If the result is the
+  same plan, a later compiler without another fix does not compile it. A plan
+  of an older compiler that is of none of the three kinds is not compiled, and
+  the space records nothing for it.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

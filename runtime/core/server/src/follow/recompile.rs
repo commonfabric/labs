@@ -1,5 +1,6 @@
-//! Compiles the stored bundle of a plan again that this server refuses or that
-//! is outdated, and installs the result (LIFE-99). The space is open meanwhile.
+//! Compiles the stored bundle of a plan again that this server refuses, that is
+//! outdated, or that lacks a fix for installed patterns, and installs the result
+//! (LIFE-99). The space is open meanwhile.
 //! Only the instances of a refused plan are unavailable (LIFE-98).
 
 use super::*;
@@ -9,8 +10,10 @@ use crate::{
     directory::{create::Turn, source::emitted},
     source::stored_request,
 };
-use commonfabric_core_compiler::{CompileRequest, CompiledPlan, VERSION, is_older};
-use commonfabric_core_exec::space_instance::{Recompile, Saved};
+use commonfabric_core_compiler::{
+    CompileRequest, CompiledPlan, VERSION, is_older, lacks_installed_fix, last_installed_fix,
+};
+use commonfabric_core_exec::space_instance::{Recompile, Saved, SpaceInstance};
 use tokio::sync::OnceCell;
 
 /// Raise this when a try that failed can succeed with the same compiler
@@ -49,8 +52,34 @@ fn build() -> String {
     format!("{VERSION}.{RULES}")
 }
 
-/// Starts to replace each running plan that was found refused or outdated, or
-/// that links one, since the last call.
+/// Returns the running plans that lack a fix for installed patterns, when a
+/// space opens. Leaves out a plan for whose source a compiler with all fixes
+/// gave the same plan, or one that the space does not take. So a compiler from
+/// after an unrelated change does not try it again.
+pub(in crate::directory) fn unfixed(core: &SpaceInstance) -> BTreeSet<PlanHash> {
+    let lacks_fix = |running: &Saved| -> HostResult<bool> {
+        let version = core.compiler_version(running)?;
+        Ok(version.is_some_and(|version| lacks_installed_fix(&version))
+            && !core.recompile(running.lineage)?.is_some_and(has_all_fixes))
+    };
+    let running = core.running_with_source().filter(|running| {
+        lacks_fix(running).unwrap_or_else(|error| {
+            log_error("Reading the compiler version of a plan failed", error);
+            false
+        })
+    });
+    running.map(|running| running.plan_hash).collect()
+}
+
+/// Whether `last` ended for good with a compiler that has every fix.
+fn has_all_fixes(last: Recompile) -> bool {
+    let version = last.build.strip_suffix(&format!(".{RULES}"));
+    let version = version.and_then(|version| version.parse::<u32>().ok());
+    last.refused.is_some() && version.is_some_and(|version| version >= last_installed_fix())
+}
+
+/// Starts to replace each running plan that was refused, or used and found
+/// outdated or without a fix, since the last call, and each that links one.
 pub(in crate::directory) fn start(dir: &Arc<Shared>, live: &mut Live) {
     // The plans stay in their list until the server can compile.
     let Some(rt) = dir.following.runtime.get() else {

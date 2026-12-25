@@ -45,8 +45,10 @@ fn earlier_title(plan: &mut ExecutablePlan) {
 }
 
 /// Saves `source` as the second version of `app` with an older compiler.
+/// It has every fix for installed patterns.
 async fn save_with_older_compiler(desk: &mut Desk, app: App, source: &str) -> App {
-    other_compiler::select(&app.lock.lineage, "1", earlier_title);
+    let version = commonfabric_core_compiler::last_installed_fix().to_string();
+    other_compiler::select(&app.lock.lineage, &version, earlier_title);
     saved(desk, app, source).await
 }
 
@@ -584,6 +586,59 @@ async fn a_plan_is_not_replaced_for_its_age() {
     })
     .await;
     desk.server.stop().await;
+}
+
+/// The compiler has a list of fixes that installed patterns get (LIFE-99).
+#[tokio::test]
+async fn a_plan_from_before_a_fix_is_compiled_again_once() {
+    for changes in [true, false] {
+        let source = PAGE.replace("NAME", "neighbor y");
+        let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root y")).await;
+        let app = desk.install(&source).await;
+        let source = source.replace("neighbor y", "neighbor y, second");
+        let edit = move |plan: &mut ExecutablePlan| {
+            if changes {
+                earlier_title(plan);
+            }
+        };
+        other_compiler::select(&app.lock.lineage, "0.0.0", edit);
+        let app = saved(&mut desk, app, &source).await;
+
+        // The server looks at the plan once a page uses it. It runs meanwhile.
+        let mut desk = desk.restart().await;
+        let (_tab, reply) = desk.page(&app).await;
+        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+        let running = |space: &SpaceInstance| space.running(lineage(&app)).unwrap();
+        if changes {
+            found(&desk, |space| {
+                Some(running(space)).filter(|v| v.actor == HOST)
+            })
+            .await;
+            assert_ne!(read_copy(&desk, running).plan_hash, app.plan);
+            desk.runs_again(&app).await;
+            desk.works(&app, 0).await;
+        } else {
+            let last = ended(&desk, &app).await;
+            assert!(last.refused.as_ref().unwrap().contains("the same plan"));
+            assert_eq!(read_copy(&desk, running).plan_hash, app.plan);
+
+            // An older compiler with every fix has given this answer as well.
+            let fix = commonfabric_core_compiler::last_installed_fix();
+            let rules = last.build.split_once('.').unwrap().1;
+            let build = format!("{fix}.{rules}");
+            let earlier = Recompile { build, ..last };
+            let write = |space: &mut SpaceInstance| {
+                space.record_recompile(lineage(&app), &earlier).unwrap();
+            };
+            (desk, ()) = between_servers(desk, write).await;
+            desk.works(&app, 0).await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let last = read_copy(&desk, |space| space.recompile(lineage(&app)).unwrap());
+            assert_eq!(last, Some(earlier));
+        }
+        desk.works(&root, 0).await;
+        desk.server.stop().await;
+    }
 }
 
 #[tokio::test]
