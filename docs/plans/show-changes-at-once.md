@@ -153,16 +153,17 @@ server has to do these things:
   is not the root then makes only those views finished views that need it. Each
   reason in `projected_only` is examined before it is narrowed. For example, a
   row can contain the source of a link that the person may not see.
-  "Not the root of its space" protects values that are not in the instance's own
-  rows. The pattern that creates an instance passes inputs to it, and a field can
-  be linked to a value of another instance. For each reader the server puts the
-  current value and its label in the place of the stored one
-  (`DirectoryInputs::bind` and `apply_references` in `exec_core/install.rs`), and
-  an instance can lend a list in the same way. With the stored row of its fields
-  alone, the browser would compute from another value or from none. If such a
-  value is no longer available, the server empties the views and keeps the
-  subscription. So the rule stays for the page's own fields and for lent lists.
-  It is not needed for the rows of a list that the instance stores itself.
+  "Not the root of its space" protects values that are not in the instance's
+  own rows. The pattern that creates an instance passes inputs to it, and a
+  field can be linked to a value of another instance. For each reader the
+  server puts the current value and its label in the place of the stored one
+  (`DirectoryInputs::bind` and `apply_references` in `exec_core/install.rs`),
+  and an instance can lend a list in the same way. With the stored row of its
+  fields alone, the browser would compute from another value or from none. If
+  such a value is no longer available, the server empties the views and keeps
+  the subscription. So the rule stays for the page's own fields and for lent
+  lists. It is not needed for the rows of a list that the instance stores
+  itself.
 - **Send the rows of a list** if all of this holds:
   - The person and the display may read every row of the list and all of its
     fields, also a field that a row lacks. `Admission::admits` decides this, as
@@ -297,8 +298,8 @@ a handler can read, and from the stored labels. It never follows from a value
 that the person may not read: not from its kind, a `null`, its length, or the
 branch that the handler would take. Then a person learns only that there is
 something that they may not read. The owner accepted that on December 25, 2026
-([Decisions](#decisions)). The CFC specification does not state it yet, so step 5
-needs a specs pull request that does, before its code. It also needs its own
+([Decisions](#decisions)). The CFC specification does not state it yet, so step
+5 needs a specs pull request that does, before its code. It also needs its own
 design with measurements.
 
 Steps 1 and 5 each get a test with two states that differ only in the hidden
