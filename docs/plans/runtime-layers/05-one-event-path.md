@@ -73,9 +73,10 @@ referenced instances for the queue; `project_with`, `compose_projection` and
 `project_handle` do for the directory, and `attach_root` (`application/root.rs`)
 does for a called handler, though not for an agent or a branch.
 `compose_handles` composes nothing for a front page. On a rehearsal branch it
-composes the page, and an event there reads no other instance. A stored
-reference that cannot be read is marked unavailable. One in the argument
-of an event still refuses the event.
+composes the page, but a wish for a value of the space's root stays unavailable
+there, and an event reads no other instance. A stored reference that cannot be
+read is marked unavailable. One in the argument of an event still refuses the
+event.
 
 **The front page.** `cf instantiate --root` stores a descriptor (`Installation`
 in `exec_core/install.rs`). A row that an event adds to a shared list belongs to
