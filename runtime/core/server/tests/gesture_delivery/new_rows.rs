@@ -557,7 +557,7 @@ async fn measure_tabs_that_name_rows() {
     println!("| rows | tabs | rows that each tab names | other press, median ms | slowest ms |");
     println!("| ---: | ---: | ---: | ---: | ---: |");
     for rows in [100, 10_000] {
-        for tabs in [1, 10, 50] {
+        for tabs in [1, 10, 100] {
             let source = r#"
 import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
 interface Task { title: string }
@@ -574,11 +574,15 @@ const pick = handler<{ count: number }, State>(({ count }, s) => {
   s.picked = s.tasks.slice(0, count).map((task) => ({ task }));
 });
 const press = handler<void, State>((_, s) => { s.presses += 1; });
+const drop = handler<void, State>((_, s) => {
+  for (const task of s.tasks.slice(0, 100)) s.tasks.remove(task);
+});
 export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <button onClick={fill(s)}>Fill</button><button onClick={press(s)}>Press</button>
   <button onClick={() => pick(s)({ count: 1 })}>One</button>
   <button onClick={() => pick(s)({ count: 100 })}>Hundred</button>
   <button onClick={() => pick(s)({ count: 1000 })}>Thousand</button>
+  <button onClick={drop(s)}>Drop</button>
   <i>{s.picked.length}</i><p>{s.presses}</p>
 </main> }));"#;
             let signers: Vec<u8> = (1..=tabs).collect();
@@ -586,11 +590,22 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
             for _ in 0..rows / 100 {
                 app.fire(0, click("Fill")).await;
             }
-            for (named, button) in [(0, ""), (1, "One"), (100, "Hundred"), (1000, "Thousand")] {
+            for (named, button) in [
+                (0, ""),
+                (1, "One"),
+                (100, "Hundred"),
+                (1000, "Thousand"),
+                // The tabs still name the rows, which are gone now.
+                (1000, "Drop"),
+            ] {
                 if named > rows {
                     continue;
                 }
-                for tab in (0..signers.len()).filter(|_| named > 0) {
+                for _ in (0..10).filter(|_| button == "Drop") {
+                    app.fire(0, click("Drop")).await;
+                }
+                let gone = if button == "Drop" { " (removed)" } else { "" };
+                for tab in (0..signers.len()).filter(|_| named > 0 && gone.is_empty()) {
                     app.fire(tab, click(button)).await;
                     assert_eq!(app.view(tab).one("i").text, named.to_string());
                 }
@@ -602,7 +617,7 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
                 }
                 times.sort_by(f64::total_cmp);
                 println!(
-                    "| {rows} | {tabs} | {named} | {:.1} | {:.1} |",
+                    "| {rows} | {tabs} | {named}{gone} | {:.1} | {:.1} |",
                     times[10], times[19]
                 );
             }

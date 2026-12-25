@@ -42,6 +42,10 @@ pub(super) struct Demand {
     /// The rows that the values of the tab named which its last events carried.
     /// The tab can copy a reference without an event (CLIENT-52).
     pub carried: BTreeMap<FieldUse, BTreeSet<[u8; 32]>>,
+    /// What the person could read when `removed` last held for the page.
+    pub rights: Option<Box<Rights>>,
+    /// The batch of the image that `removed` last looked at.
+    pub loaded: u64,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     pub viewer_role: Option<Role>,
@@ -54,6 +58,8 @@ pub(super) struct Demand {
     /// projection are current.
     pub expiry: ProviderExpiry,
     pub leaves: mounts::Leaves,
+    /// What the last projection read. `None` if something else can change it.
+    pub read: Option<Box<projection::Basis>>,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
     >,
@@ -193,6 +199,15 @@ pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
 }
 
 impl Demand {
+    /// The relations of which the browser gets rows beside the finished views.
+    pub fn released_relations(&self) -> impl Iterator<Item = RelationId> {
+        let editors = self.projected_editors.values();
+        self.prediction
+            .iter()
+            .copied()
+            .chain(editors.map(|editor| editor.field.relation))
+    }
+
     /// Hydrate response rows for the server-side join, keeping them out of
     /// the relations released to the browser.
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
@@ -729,6 +744,8 @@ impl Demand {
             controls: Default::default(),
             chosen: Default::default(),
             carried: Default::default(),
+            rights: None,
+            loaded: 0,
             waiting: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
@@ -738,6 +755,7 @@ impl Demand {
             targets_read: Default::default(),
             expiry: Default::default(),
             leaves: Default::default(),
+            read: None,
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
             subscription,
             request_id: 0,
@@ -928,7 +946,7 @@ impl Demand {
             let source = root
                 .relation(key(plan, relation))
                 .ok_or("Missing support relation")?;
-            let row = source.slot(id).and_then(|slot| source.row(slot));
+            let row = source.slot(id).and_then(|slot| source.row_header(slot));
             if row.is_some_and(|row| {
                 reader.visible(plan, relation, &row) && knows(row.labels.existence)
             }) {
@@ -974,6 +992,16 @@ impl Demand {
         }
         Ok(removed)
     }
+}
+
+/// What decides, beside the row itself, whether a reader may know of a row. The
+/// time is not part of it: no reader gets a row whose label has a deadline.
+#[derive(PartialEq)]
+pub struct Rights {
+    /// With the time 0 and no removed rows.
+    pub policy: BrowserPolicy,
+    pub grants: (usize, usize),
+    pub roles: u64,
 }
 
 /// The rows that optional references in the values of a tab name.

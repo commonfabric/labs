@@ -280,6 +280,35 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Requires a live row and readable existence for every nested row argument.
+    pub fn may_name(&self, value: &Datum, labels: &mut LabelDictionary) -> bool {
+        self.finds(value, None, labels)
+    }
+
+    /// Whether each row that the value names is readable or one of the `gone`.
+    pub(crate) fn finds(
+        &self,
+        value: &Datum,
+        gone: Option<&crate::client::Gone>,
+        labels: &mut LabelDictionary,
+    ) -> bool {
+        match &*value.value {
+            Value::Reference(
+                crate::Reference::Row(key) | crate::Reference::Field { row: key, .. },
+            ) => {
+                gone.is_some_and(|gone| gone.contains_key(key))
+                    || self.in_scope(key)
+                        && self.world.rows.get(key).is_some_and(|row| {
+                            let reader = self.session.clearance();
+                            labels.can_access_id(reader, &row.existence) == Ok(true)
+                        })
+            }
+            _ => value
+                .children()
+                .all(|value| self.finds(value, gone, labels)),
+        }
+    }
+
     /// Returns the verified executable used for this snapshot.
     pub fn plan(&self) -> &'a VerifiedPlan<'a> {
         self.plan

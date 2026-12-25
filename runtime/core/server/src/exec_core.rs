@@ -1778,6 +1778,7 @@ impl BrowserBindings {
         demand.request_id = request.request_id;
         demand.parameters.clone_from(&request.parameters);
         demand.role_revision = self.publication.role_revision;
+        demand.loaded = self.loaded;
         let batch = read.sequencer.durable().batch;
         let resumed = crate::directory::application::resumed_controls(
             plan,
@@ -2254,9 +2255,29 @@ impl BrowserBindings {
                     });
                     // An event can bring a value of the tab and change no row.
                     let named = self.names_removed(peer.actor);
+<<<<<<< HEAD
                     let mut moved = moved || named && demand.chosen != demand.chosen(plan);
                     // What the person may read can change without a change of a row.
                     if named && !moved {
+=======
+                    let loaded = std::mem::replace(&mut demand.loaded, self.loaded) != self.loaded;
+                    let mut moved =
+                        moved || named && (loaded || demand.chosen != demand.chosen(plan));
+                    // What the person may read can change without a change of a
+                    // row. While it stays the same, so do the answers.
+                    let rights = (named && !demand.targets.is_empty()).then(|| demand::Rights {
+                        policy: client::BrowserPolicy {
+                            time: 0,
+                            ..policy.clone()
+                        },
+                        grants: labels.grant_revision(),
+                        roles: self.publication.role_revision,
+                    });
+                    let same = rights.as_ref() == demand.rights.as_deref()
+                        && !self.roots.has_read_grant(peer.actor);
+                    demand.rights = rights.map(Box::new);
+                    if named && !moved && !same {
+>>>>>>> claude/removed-targets
                         let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
                         let gone: BTreeSet<_> = shown.removed.iter().map(Id::as_bytes).collect();
                         if !gone.is_empty() || !demand.chosen.is_empty() {
@@ -2270,6 +2291,18 @@ impl BrowserBindings {
                     if !demand.targets.is_empty() && !moved {
                         let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
                         policy.removed.clone_from(&shown.removed);
+                        if named && cursor::check_loads() {
+                            let relations = demand.relations.iter().copied();
+                            let rows = world::rows(root, plan, viewer.clone(), relations)?;
+                            let support = demand.support(root, plan, viewer.clone(), &rows)?;
+                            let rows = rows.iter().chain(&support);
+                            let knows = self.knows(peer.actor, &peer.session, &policy, labels)?;
+                            assert_eq!(
+                                demand.removed(root, plan, &viewer, knows, rows)?,
+                                policy.removed,
+                                "The list of removed rows changed with no change of a row"
+                            );
+                        }
                     } else if !demand.targets.is_empty() {
                         let rows = world::rows(
                             root,
@@ -2320,26 +2353,44 @@ impl BrowserBindings {
                     demand.cache.park();
                 }
                 let mut reset = removed.then_some(Reset::Retire);
-                if !demand.remote.is_empty() {
+                let read = projection::Read {
+                    roots: &self.roots,
+                    sites: &self.sites,
+                    assets: &self.assets,
+                    host: self,
+                    root,
+                    actor: peer.actor,
+                    session: &peer.session,
+                    labels,
+                    policy: &policy,
+                    identity: self.identity.as_ref().ok_or("Missing identity")?,
+                    revisions: &self.revisions,
+                    reshaped: &self.reshaped,
+                    store,
+                };
+                let settles = demand.projected_only
+                    && frame
+                        .settlements
+                        .iter()
+                        .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
+                let silent = edits.is_empty() && !settles && !returned.contains_key(&sub);
+                // The rows beside the views come with a projection, and a
+                // delta of the page has to name them.
+                let kept = request.is_none()
+                    && !unavailable
+                    && !role_changed
+                    && demand.withdrawn.is_none()
+                    && peer.recipient.policy_position(sub) == Some(policy.position)
+                    && (silent || demand.released_relations().next().is_none())
+                    && read.unchanged(&verified, demand, peer.recipient.views(sub));
+                if kept && silent {
+                    continue;
+                }
+                if !demand.remote.is_empty() && !kept {
                     let projected = if unavailable {
                         Err(projection::UnavailableProjection.into())
                     } else {
-                        projection::Read {
-                            roots: &self.roots,
-                            sites: &self.sites,
-                            assets: &self.assets,
-                            host: self,
-                            root,
-                            actor: peer.actor,
-                            session: &peer.session,
-                            labels,
-                            policy: &policy,
-                            identity: self.identity.as_ref().ok_or("Missing identity")?,
-                            revisions: &self.revisions,
-                            reshaped: &self.reshaped,
-                            store,
-                        }
-                        .project(&verified, demand, worlds)
+                        read.project(&verified, demand, worlds)
                     };
                     let (current, applied, mounts) = match projected {
                         // Withdraw the old values, keeping the demand live so a
@@ -2437,11 +2488,6 @@ impl BrowserBindings {
                     })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;
-                let settling_projection = demand.projected_only
-                    && frame
-                        .settlements
-                        .iter()
-                        .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
                 // A browser without a result replays the handler.
                 let mut session = returned.remove(&sub).unwrap_or_default();
                 if unavailable {
@@ -2476,7 +2522,7 @@ impl BrowserBindings {
                     && edits.is_empty()
                     && session.is_empty()
                     && !projections.contains_key(&sub)
-                    && !settling_projection
+                    && !settles
                     && demand.applied == policy.members
                 {
                     continue;
@@ -2606,6 +2652,12 @@ impl BrowserBindings {
                         &**error,
                     );
                 }
+            }
+        }
+        if result.is_err() {
+            // The browser may not have what was computed.
+            for demand in peer.demand.values_mut() {
+                demand.read = None;
             }
         }
         if result.is_err()
@@ -3317,7 +3369,7 @@ impl Bindings for BrowserBindings {
                     self.peers.remove(&actor.id);
                 }
                 diagnostics::subscription(&request, "subscribe", &*error);
-                ViewReply::Refusal(Refusal::Refused)
+                ViewReply::Refusal(diagnostics::refusal(&*error))
             }
         })
     }
@@ -3333,7 +3385,7 @@ impl Bindings for BrowserBindings {
         let Ok(delivery_time) = policy_time(read.sequencer) else {
             return Ok(ViewReply::Refusal(Refusal::Refused));
         };
-        let Ok(delivery) = self.refresh(
+        let delivery = match self.refresh(
             actor.id,
             read.sequencer,
             read.labels,
@@ -3343,8 +3395,9 @@ impl Bindings for BrowserBindings {
             &[],
             read.worlds,
             &mut Vec::new(),
-        ) else {
-            return Ok(ViewReply::Refusal(Refusal::Refused));
+        ) {
+            Ok(delivery) => delivery,
+            Err(error) => return Ok(ViewReply::Refusal(diagnostics::refusal(&*error))),
         };
         let demand = self
             .peers
