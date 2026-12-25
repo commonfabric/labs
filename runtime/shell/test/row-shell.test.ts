@@ -1027,6 +1027,31 @@ describe("registrationStatus()", () => {
     });
   });
 
+  it("does not ask for a reload when the connection ended, and skips Home", async () => {
+    const connection = (readyState: number) => ({
+      socket: { readyState } as WebSocket,
+    });
+    // The page can have its next connection before the registration fails.
+    for (const next of [WebSocket.CLOSED, WebSocket.OPEN]) {
+      const recording = Promise.withResolvers<boolean>();
+      let current = connection(WebSocket.OPEN);
+      const status = registrationStatus(recording.promise, () => current);
+      Object.assign(current.socket, { readyState: WebSocket.CLOSED });
+      current = connection(next);
+      recording.reject(new Error("Connection closed"));
+      expect(await status).toEqual({ ready: false });
+    }
+  });
+
+  it("asks for a reload when the registration fails on an open connection", async () => {
+    const socket = { readyState: WebSocket.OPEN } as WebSocket;
+    const recording = Promise.reject(new Error("Enrollment refused"));
+    expect(await registrationStatus(recording, () => ({ socket }))).toEqual({
+      ready: false,
+      notice: "Device registration failed. Reload to try again.",
+    });
+  });
+
   it("allows Home with a queued retry and reports the pending delegation", async () => {
     expect(await registrationStatus(Promise.resolve(true))).toEqual({
       ready: true,
