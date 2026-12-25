@@ -177,6 +177,14 @@ A `for` loop can update two variables:
 An assignment is a statement and not a value. Write `i++` on a line of its own
 instead of inside `items.at(i++)`.
 
+A loop can go through a text by position, as above. `text.length`, `text[i]` and
+`text.charCodeAt(i)` cost the same in a long text as in a short one, and
+`text.indexOf("\n", start)` costs the distance to the next line. `result += part`
+copies `result` each time. For a long result, `push` the parts to an array and
+call `join("")` after the loop. An array holds at most 4,096 elements, and one
+more ends the event. So push large parts and not single characters. Where a text
+can have more lines than that, put several lines into one part.
+
 Labels are not supported. To leave two loops at once, move the inner loops to a
 function and leave them with `return`. In place of `for ... in`, write
 `for (const key of Object.keys(record))`. The keys come in the order of their
