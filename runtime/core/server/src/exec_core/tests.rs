@@ -1280,6 +1280,21 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
     Ok(())
 }
 
+/// A new instance has no place for a private value, also not inside a list.
+#[test]
+fn a_new_instance_takes_no_argument_that_holds_a_private_value() {
+    use commonfabric_core_exec::Datum;
+    let mut labels = commonfabric_core_kernel::LabelDictionary::new();
+    let secret = labels.intern(private(&did(&[2; 32]))).unwrap();
+    for (label, taken) in [(labels.public(), true), (secret, false)] {
+        let list = |item| Datum::new(Value::Array(vec![item]), labels.public());
+        let text = Datum::new(Value::Text("text".into()), label);
+        let arguments = [(InputId(0), list(list(text)))].into();
+        let rows = composition::first_rows(&fixture(), &arguments, &labels);
+        assert_eq!(rows.is_ok(), taken);
+    }
+}
+
 /// Compiles a module that needs no import of another module.
 pub(super) fn compile(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
     use commonfabric_core_compiler::{

@@ -675,6 +675,167 @@ fn an_array_loses_the_label_of_an_element_that_is_taken_out() {
     }
 }
 
+/// The number of the elements and an element beside a private one say nothing
+/// about the private one (LABEL-117). They are private if the private text
+/// decided whether, where or under which key the operation took place.
+#[test]
+fn a_container_depends_on_what_decided_its_shape() {
+    let (list, map) = ("own.length", "own.size");
+    for (change, count, public) in [
+        (r#"const own = ["a"]; own.push(text);"#, list, true),
+        (
+            r#"const own = ["a"]; own.push(text, text);"#,
+            r#"(own[0] ?? "").length"#,
+            true,
+        ),
+        (r#"const own = ["a"]; own[0] = text;"#, list, true),
+        (
+            r#"const own = ["a"]; own[1] = text;"#,
+            r#"(own[0] ?? "").length"#,
+            true,
+        ),
+        (r#"const own = ["a"]; own.unshift(text);"#, list, true),
+        (r#"const own = ["a"]; own.splice(0, 0, text);"#, list, true),
+        (r#"const own = ["a", "b"]; own.fill(text);"#, list, true),
+        (
+            r#"const own = new Map<string, string>(); own.set("a", text);"#,
+            map,
+            true,
+        ),
+        (
+            r#"const own = new Map<string, string>([["a", text]]);"#,
+            map,
+            true,
+        ),
+        (
+            r#"const own = ["a"]; if (text === "x") own.push("b");"#,
+            list,
+            false,
+        ),
+        (
+            r#"const own = ["a"]; own[text.length - 6] = "b";"#,
+            list,
+            false,
+        ),
+        (
+            r#"const own = ["a"]; own.splice(0, text.length - 5);"#,
+            list,
+            false,
+        ),
+        (
+            r#"const own = ["a"]; own.push(text);"#,
+            r#"own.join("").length"#,
+            false,
+        ),
+        (
+            r#"const own = ["a"]; own.push(text);"#,
+            "JSON.stringify(own).length",
+            false,
+        ),
+        (
+            r#"const own = ["a"]; const held = { own }; own.push(text);"#,
+            "held.own.length",
+            true,
+        ),
+        (
+            r#"const own = ["a"]; const held = { own }; own.push(text);"#,
+            "JSON.stringify(held).length",
+            false,
+        ),
+        (
+            r#"const own = new Set<string>(); own.add(text);"#,
+            map,
+            false,
+        ),
+        (
+            r#"const own = new Map<string, string>(); own.set(text, "a");"#,
+            map,
+            false,
+        ),
+    ] {
+        let functions = format!(
+            "function both(text: string): {{ left: number; taken: string }} {{
+                {change} const left = {count}; return {{ left, taken: text }}; }}"
+        );
+        let mut tasks = Tasks::with_functions(
+            &functions,
+            "{ list: s.tasks.map((t) => ({ v: both(t.text) })) }",
+        );
+        tasks.insert(1, private(), "secret", None);
+        let output = tasks.list().unwrap();
+        let own = tasks.labels.intern(private()).unwrap();
+        let both = first_field(&first_field(&output.rows[0].record));
+        let Value::Record(fields) = &*both.value else {
+            panic!("{both:?}");
+        };
+        let mut fields = fields.values();
+        let left = fields.find(|field| matches!(&*field.value, Value::Number(_)));
+        let label = if public { tasks.labels.public() } else { own };
+        assert_eq!(left.unwrap().label, label, "{change} {count}");
+    }
+}
+
+/// A value that is too deep fails with the label of what is nested in it. A
+/// private element that is gone again decides nothing.
+#[test]
+fn a_nested_element_decides_whether_a_value_is_too_deep() {
+    let nested = |inner: &str, levels: u32| {
+        let first = format!("const a0 = {inner};");
+        (1..=levels).fold(first, |all, i| format!("{all} const a{i} = [a{}];", i - 1))
+    };
+    // Each has a text of one character 33 levels deep, or an empty array 32. In
+    // the second, `pop` takes the text away, but its depth still counts. The
+    // length of a list that no method changes would be private in any case.
+    let bodies = [
+        format!(
+            "{} const own = [a31]; own.push(a31); return own.length;",
+            nested(r#"text.split("")"#, 31)
+        ),
+        format!(
+            r#"const none: string[] = []; const own = [none, text.split("")]; own.pop();
+            {} const all = [a30]; all.push(a30); return all.length;"#,
+            nested("own", 30)
+        ),
+    ];
+    for (body, text, fits) in [
+        (&bodies[0], "", true),
+        (&bodies[0], "a", false),
+        (&bodies[1], "", true),
+        (&bodies[1], "a", false),
+    ] {
+        let mut app = super::json::App::new(&format!(
+            "import {{ handler, pattern, type Default, type PatternState }}
+                from '@commonfabric/pattern-language';
+            type State = {{ out: Default<string, ''> }};
+            const count = (text: string): number => {{ {body} }};
+            const load = handler<{{ text: string }}, State>(({{ text }}, s) => {{
+                s.out = `${{count(text)}}`;
+            }});
+            export default pattern((s: PatternState<State>) => ({{ out: s.out, load: load(s) }}));"
+        ));
+        let results = app.compare_executors(text);
+        // The function that makes the first row of the state returns a list.
+        let mut counts = results.iter().filter(|result| match result {
+            Ok(value) => matches!(*value.value, Value::Number(_)),
+            Err(_) => true,
+        });
+        let (Some(result), None) = (counts.next(), counts.next()) else {
+            panic!("{body}: {results:?}")
+        };
+        if fits {
+            let result = result.as_ref().unwrap();
+            assert_eq!(*result.value, Value::Number(Number::new(2.)), "{body}");
+            assert_eq!(result.label, app.labels.public(), "{body}");
+        } else {
+            let fault = commonfabric_core_exec::runtime::FaultObservation {
+                fault: RunFault::ResourceLimit,
+                label: app.labels.intern(private()).unwrap(),
+            };
+            assert_eq!(*result, Err(format!("{fault:?}")), "{body}");
+        }
+    }
+}
+
 #[test]
 fn an_element_keeps_its_author_when_an_array_changes() {
     for (body, kept) in [
