@@ -3431,7 +3431,7 @@ mod tests {
             let mut plan = fixture::fixture();
             fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction = prediction;
             let view = plan.views.get_mut(&fixture::VIEW).unwrap();
-            view.inputs.push(ViewInput::TimeBucket { seconds: 60 });
+            view.inputs.insert(ViewInput::TimeBucket { seconds: 60 });
             let mut core = BrowserCore::default();
             core.first(fixture::baseline(&plan)).unwrap();
             core.tick(10_000.).unwrap();
