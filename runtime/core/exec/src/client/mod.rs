@@ -1759,6 +1759,11 @@ impl BrowserCore {
                     if verified.relations[&key.relation].fields[field].storage
                         == StorageClass::Presence)
             });
+        let bound = Bound {
+            world: &world,
+            known: remote.is_none(),
+            home: request.space == session.home_space(),
+        };
         let event = if session_local {
             if !edits.iter().all(|entry| entry.is_session(&verified)) {
                 return Err(Refusal::Refused);
@@ -1812,8 +1817,9 @@ impl BrowserCore {
                 relation: key.relation,
                 field: *field,
             });
-            let footprint = Footprint::of_fields(plan, &request.instance, changed);
-            independent_of = self.independent_of(&request.space, Some(&footprint), &[]);
+            let footprint =
+                Footprint::of_fields(&verified, plan, &request.instance, changed, &bound);
+            independent_of = self.independent_of(&request.space, footprint.as_ref(), &[]);
             let values = session_payload(verified.executable(), values, &mut self.labels)?;
             let refresh = (!values.is_empty()).then(|| Event {
                 subscription: id,
@@ -1858,22 +1864,15 @@ impl BrowserCore {
             );
             // A child can be bound to the state of its parent.
             let footprint = match &target {
-                Target::Handler(handler, _) if root_event => Footprint::of_handler(
-                    &verified,
-                    plan,
-                    &request.instance,
-                    *handler,
-                    &Bound {
-                        world: &world,
-                        known: remote.is_none(),
-                    },
-                ),
+                Target::Handler(handler, _) if root_event => {
+                    Footprint::of_handler(&verified, plan, &request.instance, *handler, &bound)
+                }
                 Target::Field(row, field) if root_event => {
                     let changed = FieldUse {
                         relation: row.relation,
                         field: *field,
                     };
-                    Some(Footprint::of_fields(plan, &request.instance, [changed]))
+                    Footprint::of_fields(&verified, plan, &request.instance, [changed], &bound)
                 }
                 _ => None,
             };

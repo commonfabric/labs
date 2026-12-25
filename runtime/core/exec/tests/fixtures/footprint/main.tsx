@@ -1,4 +1,6 @@
-/** Handlers whose events can use the same values. `join` reads a home. */
+/**
+ * Handlers whose events can use the same values. `join` and `sign` read a home.
+ */
 
 import {
   type Default,
@@ -22,16 +24,22 @@ interface Item {
 
 interface State {
   profile?: Wish<InstanceRef<Profile>, "home", "profile">;
+  alias?: Wish<string, "home", "alias">;
   title: PerSpace<Default<string, "Plan">>;
   published: PerSpace<Default<string, "">>;
   people: PerSpace<Default<{ name: string }[], []>>;
   items: PerSpace<Default<Item[], []>>;
+  signatures: PerSpace<Default<{ name: string }[], []>>;
 }
 
 const join = handler<void, Pick<State, "profile" | "people">>((_, state) => {
   const profile = state.profile;
   if (profile === undefined || isUnavailable(profile.profile)) return;
   state.people.push({ name: profile.profile?.displayName ?? "" });
+});
+
+const sign = handler<void, Pick<State, "alias" | "signatures">>((_, state) => {
+  state.signatures.push({ name: state.alias ?? "" });
 });
 
 const tick = handler<{ item: Item }, Pick<State, "items">>(({ item }) => {
@@ -72,7 +80,9 @@ export default pattern((state: PatternState<State>) => ({
   title: state.title,
   published: state.published,
   people: state.people.map((person) => person.name),
+  signatures: state.signatures.map((signature) => signature.name),
   join: join(state),
+  sign: sign(state),
   tick: tick(state),
   finish: finish(state),
   add: add(state),

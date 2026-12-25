@@ -794,7 +794,10 @@ export async function displayPanels(
   // join can make an initially missing address accessible.
   const initial = directoryFirst ? undefined : await opened;
   const deferSidebar = initial?.kind === "found";
-  if (!deferSidebar && !await registrationReady()) return;
+  if (!deferSidebar && !await registrationReady()) {
+    opening.abort();
+    return;
+  }
   const retry = !deferSidebar && await populateSidebar(false);
   if (state.panel === "members") {
     opening.abort();
@@ -805,7 +808,7 @@ export async function displayPanels(
   const result = initial && !retry
     ? initial
     : await resolveOpening(app, driver, address);
-  if (waited && did === principal) {
+  if (waited && directoryFirst) {
     // Everything around the page was read before its space opened.
     readAgain(connection, false).catch((error) => notify(String(error)));
   }

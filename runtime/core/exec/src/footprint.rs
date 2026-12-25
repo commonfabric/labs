@@ -41,6 +41,9 @@ pub(crate) struct Bound<'a> {
     /// Whether the page knows every value that the handler gets. Without some
     /// of them it leaves the lookup to the server.
     pub known: bool,
+
+    /// Whether the space is the home that the wishes of the page read.
+    pub home: bool,
 }
 
 impl Bound<'_> {
@@ -133,8 +136,9 @@ impl Uses {
     fn input(&mut self, plan: &ExecutablePlan, bound: &Bound, input: InputId) {
         let wish = plan.inputs.get(&input).and_then(|def| def.wish.as_ref());
         if let Some(wish) = wish {
-            // A wish for a value of the person's home reads another space.
-            self.elsewhere |= wish.source == WishSource::Space;
+            // Outside of the home, a wish for one of its values reads another
+            // space, where no event of this space changes anything.
+            self.elsewhere |= bound.home || wish.source == WishSource::Space;
         } else if let Some(field) = bound.column(input) {
             self.fields.insert(field);
         } else {
@@ -221,21 +225,28 @@ impl Uses {
 }
 
 impl Footprint {
-    /// The footprint of an event that only sets these fields.
+    /// The footprint of an event that only sets these fields, or `None` if a
+    /// policy of the plan names one of them.
     pub fn of_fields(
-        plan: PlanHash,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
         instance: &[u8],
         fields: impl IntoIterator<Item = FieldUse>,
-    ) -> Self {
+        bound: &Bound,
+    ) -> Option<Self> {
         let mut writes = Uses::default();
         writes.fields.extend(fields);
-        Self {
+        let governed = writes
+            .fields
+            .iter()
+            .any(|field| governs(plan, bound, field));
+        (!governed).then(|| Self {
             instance: instance.to_vec(),
-            plan,
+            plan: hash,
             reads: Uses::default(),
             writes,
             requests: false,
-        }
+        })
     }
 
     /// The footprint of an event that runs `handler`, or `None` if the plan
@@ -263,6 +274,8 @@ impl Footprint {
         if writes.fields.iter().any(governs) {
             return None;
         }
+        // The policy fields of a new row protect only that row, and every other
+        // use of it is a use of these fields.
         for &relation in &effects.creates {
             writes.relation(plan, relation);
         }
@@ -422,9 +435,15 @@ mod tests {
         }
 
         fn footprint(&self, name: &str, instance: u8, world: &World) -> Option<Footprint> {
+            self.placed(name, instance, world, false)
+        }
+
+        /// The same if the space is the person's home.
+        fn placed(&self, name: &str, instance: u8, world: &World, home: bool) -> Option<Footprint> {
             let bound = Bound {
                 world,
                 known: false,
+                home,
             };
             let handler = self.handler(name);
             Footprint::of_handler(&self.plan, PlanHash([0; 32]), &[instance], handler, &bound)
@@ -484,6 +503,17 @@ mod tests {
     }
 
     #[test]
+    fn a_wish_for_a_value_of_the_home_reads_this_space_if_it_is_the_home() {
+        let fixture = Fixture::new();
+        let rename = fixture.footprint("rename", 2, &fixture.world).unwrap();
+        for home in [false, true] {
+            let sign = fixture.placed("sign", 1, &fixture.world, home).unwrap();
+            assert_eq!(sign.independent(&rename), !home);
+            assert!(sign.independent(&fixture.of("rename")));
+        }
+    }
+
+    #[test]
     fn a_handler_whose_plan_does_not_state_its_changes_has_no_footprint() {
         let mut fixture = Fixture::new();
         let tick = fixture.handler("tick");
@@ -517,5 +547,21 @@ mod tests {
         fixture.plan.policies.insert(PolicyId(u32::MAX), policy);
         assert!(!known(&fixture, "tick"));
         assert!(known(&fixture, "add"));
+
+        let (row, field) = fixture.world.inputs.values().next().unwrap();
+        let state = FieldUse {
+            relation: row.relation,
+            field: *field,
+        };
+        let edit = |field| {
+            let bound = Bound {
+                world: &fixture.world,
+                known: true,
+                home: false,
+            };
+            Footprint::of_fields(&fixture.plan, PlanHash([0; 32]), &[1], [field], &bound)
+        };
+        assert!(edit(fixture.done()).is_none());
+        assert!(edit(state).is_some());
     }
 }
