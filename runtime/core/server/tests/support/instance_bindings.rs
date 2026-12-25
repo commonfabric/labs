@@ -2320,11 +2320,12 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
 /// Presses the button of an open page. The browser queue writes the row, and
 /// the directory writes the one of a call from outside.
 async fn press_note(server: &Server, app: Space, lock: &PlanLock, nonce: u8) {
+    let mut owner = server.connect(1).await;
+    let mut press = unit_event(&mut owner, app, "note", nonce).await;
+    press.handler = lock.handlers.active["entry#note"];
     let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
     let view = lock.views.active["entry#Page.[UI]"];
     open_view(&mut tab, subscription(app.0, app.1, view)).await;
-    let mut press = event(app, nonce, SpaceVerbId::Leave, vec![0; 4], None);
-    press.handler = lock.handlers.active["entry#note"];
     let reply = invoke_when_free(&mut tab, press).await;
     assert!(
         matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
