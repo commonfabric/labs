@@ -44,7 +44,7 @@ use commonfabric_core_store::{
     },
     signers::SignedBy,
 };
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -1083,32 +1083,40 @@ impl Live {
                     }
                     Ok(())
                 };
-                let compatible = message.plan.is_none_or(|hash| {
-                    hash == installed.hash.0
-                        || self
-                            .core
-                            .executable_bytes(PlanHash(hash))
-                            .ok()
-                            .flatten()
-                            .and_then(|bytes| {
-                                self.application.plans.declared(
-                                    self.core.store(),
-                                    PlanHash(hash),
-                                    &bytes,
-                                )
-                            })
-                            .is_some_and(|old| {
-                                crate::describe::same_call(
-                                    &old,
-                                    &installed.plan,
-                                    VerbId(message.handler),
-                                )
-                            })
-                });
+                // The numbers of the arguments belong to the plan that the
+                // event names (CALL-8).
+                let current = match message.plan {
+                    Some(hash) if hash != installed.hash.0 => self
+                        .core
+                        .executable_bytes(PlanHash(hash))
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| {
+                            self.application.plans.declared(
+                                self.core.store(),
+                                PlanHash(hash),
+                                &bytes,
+                            )
+                        })
+                        .and_then(|old| {
+                            crate::describe::moved_arguments(
+                                &old,
+                                &installed.plan,
+                                VerbId(message.handler),
+                                &message.arguments,
+                            )
+                        })
+                        .map(|arguments| {
+                            let mut moved = message.clone();
+                            moved.arguments = arguments;
+                            Cow::Owned(moved)
+                        }),
+                    _ => Some(Cow::Borrowed(message)),
+                };
                 let resolved = if let Some(resolved) = resolved_pair {
                     Ok(resolved)
-                } else if compatible {
-                    self.resolve_arguments(peer, message, &installed, handler)
+                } else if let Some(current) = current {
+                    self.resolve_arguments(peer, &current, &installed, handler)
                 } else {
                     Ok(message.clone())
                 };
@@ -1372,15 +1380,15 @@ impl Live {
                         );
                         // A branch holds no row of a relation that declares
                         // authorship or writers. The check precedes any write.
-                        // This server may not decode the plan that declares
-                        // the rows (LIFE-98).
+                        // The server may not know the declarations of a row
+                        // (LIFE-100).
                         let refused = match &committed {
                             Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
                                 Some(ReasonClass::Policy)
                             }
-                            Err(AdminError::History(HistoryError::Undecoded(_))) => {
-                                Some(ReasonClass::Unavailable)
-                            }
+                            Err(AdminError::History(
+                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
+                            )) => Some(ReasonClass::Unavailable),
                             _ => None,
                         };
                         if let Some(class) = refused {
@@ -3408,10 +3416,25 @@ impl Execution<'_> {
                 .get(interface)
                 .and_then(|contract| contract.verbs.get(verb))
                 .ok_or(ReasonClass::Invalid)?;
-            let (id, owner) = live
-                .member_owner(peer, *id.as_bytes(), &contract_verb.name)
-                .map_err(|_| ReasonClass::Unavailable)?
-                .ok_or(ReasonClass::NotFound)?;
+            let passed = live
+                .member_owner(
+                    peer,
+                    &live.path_reader(peer, None),
+                    *id.as_bytes(),
+                    &contract_verb.name,
+                )
+                .map_err(|_| ReasonClass::Unavailable)?;
+            // The input decides where the receiver stores something, so everybody who
+            // may read that place would learn which instance the input names (CFC
+            // §14.3.5). The reason is the same wherever the input leads.
+            if passed.label != Default::default() {
+                let mut refused = declined(Disposition::Refused {
+                    reason: call::Reason::new(ReasonClass::Policy),
+                })?;
+                refused.0.commit_decision.record_observation(observation);
+                return Ok(refused);
+            }
+            let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {
@@ -3448,10 +3471,10 @@ impl Execution<'_> {
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
-            let (handler, argument) = frame
-                .receive(&origin.declaration(), &destination, &routed, &mut labels)
-                .map_err(|_| ReasonClass::Policy)?;
-            let verb = forwarded.plan.handlers[&handler]
+            let receiver = destination
+                .receiver(&origin.declaration(), *interface, *verb)
+                .ok_or(ReasonClass::Policy)?;
+            let verb = forwarded.plan.handlers[&receiver.export.handler]
                 .exported_verb
                 .ok_or(ReasonClass::NotFound)?;
             let (_, role) =
@@ -3461,6 +3484,12 @@ impl Execution<'_> {
             {
                 return Err(missing_role(role, peer.access(live)));
             }
+            if !receiver.fits {
+                return declined(Disposition::PlanChanged);
+            }
+            let (handler, argument) = frame
+                .receive(&origin.declaration(), &destination, &routed, &mut labels)
+                .map_err(|_| ReasonClass::Policy)?;
             if forwarded
                 .plan
                 .interface
@@ -3592,26 +3621,39 @@ impl Execution<'_> {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            // A reviewed field can combine its new certificate with copied
-            // evidence or a role's confidentiality. A firing can store another
-            // person's text, an agent can be sent one, and a call from another
-            // space brings the evidence of its argument, each under what led to
-            // it. Stage the executor's exact label with the row and the consumed
-            // gesture. A certificate needs the review also where the label has
-            // an author.
-            let reviewed = covered
-                && ceiling
-                    .and_then(|id| plan.policies.get(&id))
-                    .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
-                    .is_some();
-            let has = |evidence: fn(&IntegrityAtom) -> bool| shape.integrity().iter().any(evidence);
-            let admitted = matches!(input, Input::Demand(..) | Input::Call(_))
+            // The space has not stored this label before, for example because the
+            // value comes from another space. Stage the executor's exact label
+            // with the row and the consumed gesture. A certificate of a policy
+            // needs the review, also where the label has an author, and one of an
+            // enforcer needs the author. Neither holds for a certificate that the
+            // field adds to each of its values, where a firing or a call brought
+            // the certificate as evidence of its argument, or where the value also
+            // has evidence of its ingestion.
+            let condition = |kind| {
+                let policy = ceiling.and_then(|id| plan.policies.get(&id));
+                policy.and_then(|policy| policy.condition(kind))
+            };
+            let reviewed = covered && condition(atom_kind::UI_ACTION).is_some();
+            let added = condition(atom_kind::ADD_INTEGRITY)
+                .and_then(|add| add.parameters.first()?.certifications())
+                .unwrap_or_default();
+            let brought = shape.integrity().iter().filter(|atom| {
+                !matches!(
+                    atom,
+                    IntegrityAtom::PolicyCertified { policy_id, enforcer: None }
+                        if added.contains(policy_id)
+                )
+            });
+            let has = |evidence: fn(&IntegrityAtom) -> bool| brought.clone().any(evidence);
+            let certified = has(|atom| matches!(atom, IntegrityAtom::PolicyCertified { .. }));
+            let admitted = !certified
+                || matches!(input, Input::Demand(..) | Input::Call(_))
                 || has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
                 || match has(|atom| {
                     matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })
                 }) {
                     true => reviewed,
-                    false => has(IntegrityAtom::is_authorship),
+                    false => has(IntegrityAtom::is_of_one_value),
                 };
             if installed.branch.is_some() || !admitted {
                 return Err(ReasonClass::Policy);
