@@ -1,137 +1,8 @@
-diff --git a/runtime/core/server/src/exec_core/demand.rs b/runtime/core/server/src/exec_core/demand.rs
-index ecac4a17c6..2f41bc7e1b 100644
---- a/runtime/core/server/src/exec_core/demand.rs
-+++ b/runtime/core/server/src/exec_core/demand.rs
-@@ -39,7 +39,8 @@ pub(super) struct Demand {
-     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
-     pub wishes: BTreeSet<InputId>,
-     pub targets_read: BTreeSet<Target>,
--    /// Whether the page or one of its parts shows a value of another instance.
-+    /// Whether the page or one of its parts shows a value of another instance, which
-+    /// can read further ones for it.
-     pub shows_exports: bool,
-     /// The same, for a page that itself reads the instances which its rows
-     /// name. A page with a place for an instance that it cannot draw does not.
-@@ -650,6 +651,8 @@ impl Demand {
-         // a part keeps a field. The values of other instances are missing there.
-         let reads_exports = shows_in_page && !shows_items && (!shows_members || project_children);
-         let reads_members = reads_exports || reads_in_parts;
-+        let shows_exports =
-+            shows_in_page || shows_in_parts || shows_declared_instance(plan, &mounted, policy);
-         // A reviewed control needs confirmed view labels and provenance
-         // for its disclosure set, even on a locally editable root.
-         let projected_only = !plan.interface.reviewed_writers.is_empty()
-@@ -742,7 +745,7 @@ impl Demand {
-             links: Default::default(),
-             bindings: Default::default(),
-             targets_read: Default::default(),
--            shows_exports: shows_in_page || shows_in_parts,
-+            shows_exports,
-             reads_members,
-             nested: 0,
-             path: Vec::new(),
-@@ -761,6 +764,24 @@ impl Demand {
-     }
- }
- 
-+/// Whether a page shows a field of an instance that one of its inputs declares.
-+/// Such a field is an input of the page too, and it has no stored column.
-+fn shows_declared_instance(
-+    plan: &ExecutablePlan,
-+    mounted: &BTreeSet<ViewId>,
-+    policy: &BrowserPolicy,
-+) -> bool {
-+    provider::declares_instances(plan)
-+        && dependencies(plan, mounted.iter().map(|&view| ViewInput::View { view }))
-+            .iter()
-+            .any(|dependency| match dependency {
-+                ViewInput::Binding { input } | ViewInput::BindingRelation { input, .. } => {
-+                    plan.inputs[input].wish.is_none() && !policy.inputs.contains_key(input)
-+                }
-+                _ => false,
-+            })
-+}
-+
- /// The parts that a page draws at `places` and the parts that those draw. Each has
- /// the view that is drawn of it and all the views that this one can show.
- fn drawn_parts(
-diff --git a/runtime/core/server/tests/support/directory.rs b/runtime/core/server/tests/support/directory.rs
-index d9c0cbc1d1..f7277a8ad3 100644
---- a/runtime/core/server/tests/support/directory.rs
-+++ b/runtime/core/server/tests/support/directory.rs
-@@ -420,7 +420,17 @@ async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
-     frame
- }
- async fn commit(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb<'_>) -> FrameMessage {
--    let m = signed(s, target, n, verb, 1).await;
-+    commit_as(s, target, n, verb, 1).await
-+}
-+/// The same for a session of the person `signer`.
-+async fn commit_as(
-+    s: &mut Socket,
-+    target: Space,
-+    n: u8,
-+    verb: SpaceVerb<'_>,
-+    signer: u8,
-+) -> FrameMessage {
-+    let m = signed(s, target, n, verb, signer).await;
-     let f = invoke(s, m).await;
-     assert!(
-         matches!(f.outcomes[0].kind, Outcome::Committed { .. }),
 diff --git a/runtime/core/server/tests/support/instance_bindings.rs b/runtime/core/server/tests/support/instance_bindings.rs
-index f41e089989..7920909ab8 100644
+index e616b22923..44c171f4e0 100644
 --- a/runtime/core/server/tests/support/instance_bindings.rs
 +++ b/runtime/core/server/tests/support/instance_bindings.rs
-@@ -7940,9 +7940,10 @@ async fn a_root_reads_the_own_field_of_a_wrapper_whose_instance_is_elsewhere() {
-     .await;
- }
- 
--// The contract has no field that could be marked as unavailable.
-+// A page cannot ask whether a method is unavailable. For a person who may not read
-+// what it reads, the view fails as a whole, with and without a text editor.
- #[tokio::test]
--async fn a_page_with_a_text_editor_shows_that_a_method_is_unavailable() {
-+async fn a_page_with_a_text_editor_withholds_a_method_as_any_other_page_does() {
-     let dir = tempfile::tempdir().unwrap();
-     let link = field_reference(dir.path(), alice(), None).await;
-     let source = r#"
-@@ -7956,12 +7957,21 @@ export const Page = pattern((s:PatternState<State>)=>({
-         :isUnavailable(s.card.marked({mark:"marked"}))?"gone":s.card.marked({mark:"marked"})}</p></div>
- }));
- "#;
-+    let plain = source
-+        .replace("<cf-code-editor $value={s.body}/>", "")
-+        .replace("body:Default<Text,\"\">", "");
-+    assert!(!plain.contains("Text,\""));
-     let mut owner = link.server.connect(1).await;
--    let page = pattern(&mut owner, link.target, source, 15).await;
--    let app = instance(&mut owner, link.target, &page, 16, &[]).await;
--    call_connect(&link.server, dir.path(), link.target, app, link.consumer).await;
--    for (viewer, expected) in [(1, "marked"), (2, "gone")] {
--        shows(open(&link.server, viewer, app, &page).await, expected);
-+    for (n, source) in [(15, plain.as_str()), (17, source)] {
-+        let page = pattern(&mut owner, link.target, source, n).await;
-+        let app = instance(&mut owner, link.target, &page, n + 1, &[]).await;
-+        call_connect(&link.server, dir.path(), link.target, app, link.consumer).await;
-+        shows(open(&link.server, 1, app, &page).await, "marked");
-+        let withheld = open(&link.server, 2, app, &page).await;
-+        assert!(
-+            matches!(withheld, ServerMessage::Refusal(_)),
-+            "{withheld:?}"
-+        );
-     }
-     link.server.stop().await;
- }
-@@ -7988,7 +7998,7 @@ export const Page = pattern((s:PatternState<State>)=>({title:s.title+" "+s.mine}
-         // The server may end the page instead, and the browser then opens it again.
-         let updated = async {
-             while let Some(Ok(Message::Binary(bytes))) = reader.next().await {
--                let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
-+                let Ok(ServerMessage::Frame(frame)) = ServerMessage::decode(&bytes) else {
-                     return false;
-                 };
-                 let mut deltas = frame.deltas.iter();
-@@ -10787,3 +10797,39 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
+@@ -10787,3 +10787,44 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
      assert!(wrong.is_empty(), "{wrong:#?}");
      server.stop().await;
  }
@@ -141,7 +12,6 @@ index f41e089989..7920909ab8 100644
 +    for editing in [false, true] {
 +        for (what, body) in [
 +            ("draws", "<div>{s.shown}</div>"),
-+            ("reads", "<div>{s.shown.title}</div>"),
 +            ("both", "<div>{s.shown.title}{s.shown}</div>"),
 +        ] {
 +            let source = front_page(editing).replace("<p>{s.shown.title}</p>", body);
@@ -151,20 +21,26 @@ index f41e089989..7920909ab8 100644
 +                    let dir = tempfile::tempdir().unwrap();
 +                    let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
 +                    front.show_note(20).await;
-+                    for viewer in [1, 2] {
-+                        let result = match front.open(viewer).await {
-+                            ServerMessage::First(first) => {
-+                                let table = &first.dictionaries.identifiers;
-+                                let drawn = commonfabric_core_abi::resolve::mount_delivery(table, false)
++                    eprintln!(
++                        "DRAW start {what} editor={editing} root={rooted} elsewhere={elsewhere}"
++                    );
++                    let result = match front.open(1).await {
++                        ServerMessage::First(first) => {
++                            let table = &first.dictionaries.identifiers;
++                            let drawn =
++                                commonfabric_core_abi::resolve::mount_delivery(table, false)
 +                                    .map(|d| d.ids.contains(&front.note.1));
-+                                let value = contains_value(table, text("first")) || contains_value(&first.rows, text("first"));
-+                                let named = |bytes: &[u8]| bytes.windows(32).any(|w| *w == front.note.1);
-+                                format!("opens, mounted {drawn:?}, title {value}, named in table {} rows {} changes {}", named(table), named(&first.rows), first.changes.as_deref().is_some_and(named))
-+                            }
-+                            other => format!("{other:?}"),
-+                        };
-+                        eprintln!("DRAW {what} editor={editing} root={rooted} elsewhere={elsewhere} viewer={viewer}: {result}");
-+                    }
++                            format!(
++                                "opens, mounted {drawn:?} title {}",
++                                contains_value(table, text("first"))
++                                    || contains_value(&first.rows, text("first"))
++                            )
++                        }
++                        other => format!("{other:?}"),
++                    };
++                    eprintln!(
++                        "DRAW {what} editor={editing} root={rooted} elsewhere={elsewhere}: {result}"
++                    );
 +                }
 +            })
 +            .await;
@@ -172,24 +48,39 @@ index f41e089989..7920909ab8 100644
 +    }
 +}
 diff --git a/runtime/core/server/tests/support/wished_instances.rs b/runtime/core/server/tests/support/wished_instances.rs
-index 492f94b668..3b23fb92ef 100644
+index 2eabf9f121..6c90a44e5c 100644
 --- a/runtime/core/server/tests/support/wished_instances.rs
 +++ b/runtime/core/server/tests/support/wished_instances.rs
-@@ -281,7 +281,7 @@ async fn reads_what_a_card_finds(editing: bool, rooted: bool, elsewhere: bool) {
-             panic!("{frame:?}")
-         };
-         let grant = SpaceVerb::Grant(person(1), Role::Reader);
--        commit(&mut third, space, 32, grant).await;
-+        commit_as(&mut third, space, 32, grant, 3).await;
-         let found = (space.0, app.as_slice().try_into().unwrap());
-         (found, space, lock.exports.active["input:entry#Page.title"])
-     } else {
-@@ -310,7 +310,7 @@ async fn reads_what_a_card_finds(editing: bool, rooted: bool, elsewhere: bool) {
-     bind_input(owner, target, found.1, input, 36, title("Hopper")).await;
-     tab.follow("the page", vec!["near Hopper"]).await;
-     if elsewhere {
--        commit(&mut third, target, 37, SpaceVerb::Revoke(person(1))).await;
-+        commit_as(&mut third, target, 37, SpaceVerb::Revoke(person(1)), 3).await;
-         tab.follow("the page", vec!["near unavailable"]).await;
-         let (_, first) = Tab::open(&cards.server, "the page", app, &page).await;
-         assert_eq!(shows(&first, "near unavailable"), (1, 1));
+@@ -335,3 +335,32 @@ async fn reads_what_a_card_finds(editing: bool, rooted: bool, elsewhere: bool) {
+         assert_eq!(times(&first, "Hopper"), 0);
+     }
+ }
++
++/// An ordinary page finds a card of its own space through a home in another one.
++#[tokio::test]
++async fn diagnose_drawing_home_card() {
++    let mut cards = Cards::new(&[]).await;
++    let place = space_for_root(&mut cards.owner).await;
++    let lock = pattern(&mut cards.owner, place, &card("c0"), 30).await;
++    let near = instance(
++        &mut cards.owner,
++        place,
++        &lock,
++        31,
++        &[("title", Value::text(&"Ada".into()))],
++    )
++    .await;
++    let found = instance(
++        &mut cards.owner,
++        place,
++        &lock,
++        32,
++        &[("title", Value::text(&"Grace".into()))],
++    )
++    .await;
++    cards.offer(found, 33).await;
++    eprintln!(
++        "DRAW home card {:?}",
++        shown(&Tab::open(&cards.server, "a card", near, &lock).await.1)
++    );
++}

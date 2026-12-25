@@ -1,77 +1,145 @@
-diff --git a/runtime/core/server/src/exec_core/composition/members.rs b/runtime/core/server/src/exec_core/composition/members.rs
-index d9967475a7..76eaf40f34 100644
---- a/runtime/core/server/src/exec_core/composition/members.rs
-+++ b/runtime/core/server/src/exec_core/composition/members.rs
-@@ -554,6 +554,7 @@ impl Frame {
-             world.plain_members.remove(&slot);
+diff --git a/runtime/core/server/src/exec_core/mounts.rs b/runtime/core/server/src/exec_core/mounts.rs
+index a55bf9ff61..e989f4f08d 100644
+--- a/runtime/core/server/src/exec_core/mounts.rs
++++ b/runtime/core/server/src/exec_core/mounts.rs
+@@ -401,6 +401,7 @@ fn mount(
+             view,
+         } => {
+             let value = row.field(def.holes[member].field).ok()?;
++            eprintln!("DIAG draw value {:?}", value.value);
+             if *value.value == Value::Undefined || value.reason().is_some() {
+                 return Some(());
+             }
+@@ -408,7 +409,10 @@ fn mount(
+             // The page is read again when a failed member changes.
+             source.observe(*id.as_bytes());
+             next = trail.enter(*id.as_bytes());
+-            let member = source.member(id, labels, next.as_ref()?)?;
++            eprintln!("DIAG draw {id:?} next {}", next.is_some());
++            let member = source.member(id, labels, next.as_ref()?);
++            eprintln!("DIAG draw member {}", member.is_some());
++            let member = member?;
+             let hash = member.hash;
+             context = member.context;
+             let contract = host.interface.requires.get(interface)?;
+@@ -1096,10 +1100,26 @@ impl Source for Windows<'_, '_> {
+         let visible =
+             |id| crate::describe::visible(read.store, read.actor.principal, read.labels, id);
+         if !visible(id) {
++            eprintln!("DIAG draw invisible");
+             return None;
          }
-         for (slot, plain, value) in projected {
-+            eprintln!("DIAG field {:?}/{:?}: {}", slot.1, slot.2, match &value { Ok(v) => format!("value {:?}", v.value), Err(Unreadable::Refused(l)) => format!("refused {:?}", labels.resolve(l)), Err(Unreadable::Syncing(_)) => "syncing".into(), Err(Unreadable::Withheld(_)) => "withheld".into() });
-             if plain {
-                 world.plain_members.insert(slot);
-             } else {
-@@ -683,6 +684,7 @@ impl Frame {
-         ) {
-             Ok(output) => output,
-             Err(unavailable) => {
-+                eprintln!("DIAG compute {name}: reason {:?} denied {} wish {:?}", unavailable.reason, counters.clearance_denied, counters.refused_wish);
-                 if let Reason::Error { kind, .. } = &unavailable.reason {
-                     report_export(decl, view, kind == "Limit");
-                 }
-diff --git a/runtime/core/server/src/exec_core/diagnostics.rs b/runtime/core/server/src/exec_core/diagnostics.rs
-index 82732426f9..da81bf2e71 100644
---- a/runtime/core/server/src/exec_core/diagnostics.rs
-+++ b/runtime/core/server/src/exec_core/diagnostics.rs
-@@ -49,6 +49,7 @@ fn diagnostic(
-     let failure = error.downcast_ref::<Failure>();
-     let phase = failure.and_then(|f| f.phase).unwrap_or(phase);
-     let step = failure.map_or(step, |f| f.step);
-+    eprintln!("CAUSE {phase} {step}: {error:?}");
-     let variant = failure.map_or_else(|| "HostError".into(), |f| format!("{:?}", f.variant));
-     let view = failure
-         .and_then(|f| f.view)
+-        let row = read.host.resolve_root(read.store, id.as_bytes()).ok()?;
+-        let verified = read.assets.installed_plan(row.plan)?.installed.verified();
++        let row = read
++            .host
++            .resolve_root(read.store, id.as_bytes())
++            .ok()
++            .or_else(|| {
++                eprintln!("DIAG draw step 1");
++                None
++            })?;
++        let verified = read
++            .assets
++            .installed_plan(row.plan)
++            .or_else(|| {
++                eprintln!("DIAG draw step 8");
++                None
++            })?
++            .installed
++            .verified();
+         let policy = read
+             .host
+             .policy(
+@@ -1107,9 +1127,21 @@ impl Source for Windows<'_, '_> {
+                 &verified,
+                 read.labels,
+                 read.actor,
+-                read.policy.time.saturating_mul(1000).try_into().ok()?,
++                read.policy
++                    .time
++                    .saturating_mul(1000)
++                    .try_into()
++                    .ok()
++                    .or_else(|| {
++                        eprintln!("DIAG draw step 2");
++                        None
++                    })?,
+             )
+-            .ok()?;
++            .ok()
++            .or_else(|| {
++                eprintln!("DIAG draw step 3");
++                None
++            })?;
+         let source = columns::Source::Store(read.store);
+         let mut guard = self
+             .worlds
+@@ -1121,7 +1153,11 @@ impl Source for Windows<'_, '_> {
+                 read.root,
+                 None,
+             )
+-            .ok()?;
++            .ok()
++            .or_else(|| {
++                eprintln!("DIAG draw step 4");
++                None
++            })?;
+         // The drawn instance reads its inputs as on its own page, and they can be
+         // fields of the page around it.
+         let page = std::mem::replace(&mut self.demand.path, vec![*id.as_bytes()]);
+@@ -1141,16 +1177,26 @@ impl Source for Windows<'_, '_> {
+             )
+             .ok();
+         self.demand.path = page;
+-        composed?;
++        composed.or_else(|| {
++            eprintln!("DIAG draw step 9");
++            None
++        })?;
+         read.roots
+             .check_local(read.actor, read.labels, guard.classes.keys().copied())
+-            .ok()?;
++            .ok()
++            .or_else(|| {
++                eprintln!("DIAG draw step 5");
++                None
++            })?;
+         self.demand
+             .expiry
+             .include(ProviderExpiry::plan(&verified, policy.time));
+         self.demand.expiry.include(guard.next_expiry(policy.time));
+         let (mut world, mut labels) = guard.into_parts();
+-        let (session, display) = policy.session(read.session, 0, &labels).ok()?;
++        let (session, display) = policy.session(read.session, 0, &labels).ok().or_else(|| {
++            eprintln!("DIAG draw step 6");
++            None
++        })?;
+         let homes = read.roots.attach(read.actor, &verified, &mut world);
+         homes.track(
+             read.roots,
+@@ -1162,7 +1208,11 @@ impl Source for Windows<'_, '_> {
+         );
+         homes
+             .bind(&verified, &mut world, &session, read.identity, &mut labels)
+-            .ok()?;
++            .ok()
++            .or_else(|| {
++                eprintln!("DIAG draw step 7");
++                None
++            })?;
+         Some(Member {
+             hash: row.plan,
+             world,
 diff --git a/runtime/core/server/src/exec_core/projection.rs b/runtime/core/server/src/exec_core/projection.rs
-index 5894ce6ba2..57034f4836 100644
+index 41c54c070b..ac44ad0697 100644
 --- a/runtime/core/server/src/exec_core/projection.rs
 +++ b/runtime/core/server/src/exec_core/projection.rs
-@@ -893,6 +893,12 @@ impl Read<'_> {
-                 }
-                 Ok(walk)
-             })?;
-+            if let Err(error) = &walk {
-+                eprintln!("DIAG walk view {view_id:?} step {step} {error:?} denied {} wish {:?} projected_only {} reads_members {} shows {}", counters.clearance_denied, counters.refused_wish, demand.projected_only, demand.reads_members, demand.shows_exports);
-+                for (slot, v) in &world.member_unavailable { eprintln!("DIAG   unavailable {:?}/{:?} {:?}", slot.1, slot.2, v.value); }
-+                for (slot, v) in &world.member_values { eprintln!("DIAG   value {:?}/{:?} {:?}", slot.1, slot.2, v.value); }
-+                eprintln!("DIAG   queries {:?}", world.member_queries.keys().collect::<Vec<_>>());
-+            }
-             if matches!(walk, Err(Refusal::Refused))
-                 && demand.projected_only
-                 && counters.clearance_denied
-diff --git a/runtime/core/server/src/exec_core/provider.rs b/runtime/core/server/src/exec_core/provider.rs
-index 9a7afbe142..380d626f71 100644
---- a/runtime/core/server/src/exec_core/provider.rs
-+++ b/runtime/core/server/src/exec_core/provider.rs
-@@ -1092,6 +1092,7 @@ impl BrowserBindings {
-             time.saturating_mul(1000).try_into()?,
-         )?
-         else {
-+            eprintln!("DIAG frame none: policy");
-             return Ok(None);
-         };
-         let mut guard = worlds.project(
-@@ -1163,6 +1164,7 @@ impl BrowserBindings {
-                 // A refused wish withdraws this provider. The caller continues
-                 // with the others, so that the consumer can recover in any order.
-                 Err(error) if demand.is_some() && error.is::<roots::WishRefused>() => {
-+                    eprintln!("DIAG frame none: wish");
-                     return Ok(None);
-                 }
-                 Err(error) => return Err(error),
-@@ -1739,6 +1741,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
-         interface: InterfaceId,
-     ) {
-         let step = (id, reader.hash(), interface);
-+        eprintln!("DIAG neighbor {id:?} {interface:?} depth {} again {}", self.depth, self.demand.path.contains(&step));
-         let projected = !self.demand.path.contains(&step) && {
-             self.demand.path.push(step);
-             let projected = self
+@@ -949,6 +949,7 @@ impl Read<'_> {
+                 &bindings,
+                 &authority,
+             );
++            eprintln!("DIAG draw project_children {}", demand.project_children);
+             let mounts = if demand.project_children {
+                 // A mounted reader shares one authorized snapshot per projection.
+                 // The parent browser policy receives only its own inputs.

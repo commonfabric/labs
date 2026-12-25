@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  HEAD: f2182e1a1a8f80e1654873c4a883af7bed30e4df
+  HEAD: 386e1568dfd72214c19b8a09280c004a383d887d
   MAIN: 314a2cb28d67a8be0f228cb266a213d809b0e452
 jobs:
   diagnose:
@@ -37,4 +37,3 @@ jobs:
         run: |
           cargo test --locked --no-run -p commonfabric-core-server --test space_admin_wire
           cargo test --locked -p commonfabric-core-server --test space_admin_wire -- --nocapture --test-threads=1 diagnose_drawing || true
-          cargo test --locked --no-fail-fast -p commonfabric-core-server --test space_admin_wire -- --skip diagnose_drawing
