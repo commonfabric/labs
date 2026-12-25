@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import type { Page } from "playwright-core";
 
 import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -11,6 +12,17 @@ import { didFromDigest } from "@commonfabric/identity/peer";
 const origin = "https://shop.example";
 const did = didFromDigest(new Uint8Array(32));
 const target = "cf://shop.example/" + did + "/~root";
+
+/**
+ * Waits until the page has registered a control. The module that does so waits
+ * for another one at its top level, so the page can load before it has run.
+ */
+function defined(page: Page, tag: string) {
+  return page.evaluate(
+    (tag) => customElements.whenDefined(tag).then(() => {}),
+    tag,
+  );
+}
 
 describe("controls", { ignore: unitOnly }, () => {
   it("requests Leaflet only on mount and reports a pin choice without echoing its label", async () => {
@@ -42,9 +54,7 @@ describe("controls", { ignore: unitOnly }, () => {
         });
       });
       await page.goto(origin);
-      await page.evaluate(() =>
-        customElements.whenDefined("cf-map").then(() => {})
-      );
+      await defined(page, "cf-map");
       expect(requests).toBe(0);
       await page.evaluate(() => {
         const element = document.createElement("cf-map");
@@ -294,6 +304,7 @@ describe("controls", { ignore: unitOnly }, () => {
         });
       });
       await page.goto(origin);
+      await defined(page, "cf-profile-badge");
       const hosted = page.locator("#hosted");
       const face = hosted.locator("a");
       const name = hosted.locator(".name");
@@ -546,6 +557,7 @@ describe("controls", { ignore: unitOnly }, () => {
         });
       });
       await page.goto(origin);
+      await defined(page, "cf-person-input");
       const finder = page.locator("#finder");
       const input = finder.locator("input");
       const rows = finder.locator("li");
@@ -807,6 +819,7 @@ describe("controls", { ignore: unitOnly }, () => {
         });
       });
       await page.goto(origin);
+      await defined(page, "cf-people");
       const group = page.locator("#group");
       const faces = group.locator("cf-profile-badge");
       const more = group.locator(".more");
