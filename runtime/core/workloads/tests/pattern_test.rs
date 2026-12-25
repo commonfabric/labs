@@ -2557,6 +2557,27 @@ fn a_call_reads_what_a_handler_returned_from_a_branch() {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// The type that a call names can list the same cases in another order.
+#[test]
+fn a_call_reads_a_text_or_a_record_that_a_handler_returned() {
+    for named in ["string | { size: number }", "{ size: number } | string"] {
+        let body = r#"const copyItem = copy(s);
+  return { addItem, copyItem, sent: s.items.map(item => once<NAMED>(copyItem, { name: item.name })) };"#
+            .replace("NAMED", named);
+        let report = rule_test(
+            r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
+  if (name === "fig") return { size: 3 };
+  return "no " + name;
+});"#,
+            &body,
+            r#"ada.sends(app.addItem, { name: "fig" }),
+    ada.sends(app.addItem, { name: "plum" }),
+    ada.sees(app.sent, [{ pending: false, result: { size: 3 } }, { pending: false, result: "no plum" }])"#,
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{named}: {report}");
+    }
+}
+
 #[test]
 fn a_refused_event_reads_as_an_error_and_is_not_sent_again() {
     let handlers = r#"const copy = handler<{ name: string }, State>(({ name }, s) => {
