@@ -630,8 +630,8 @@ pub(super) const NEVER_ONE_ROW: &str = "One side is a stored row, and the other 
                                         should hold the row itself, its type has to be an \
                                         `interface` that only one list uses. Otherwise compare \
                                         a field of both, as in `a.name === b.name`";
-pub(super) const TWO_RECORDS: &str = "These two records have different types and cannot be compared. \
-                                      Compare a field of both, as in `a.name === b.name`";
+pub(super) const TWO_RECORDS: &str = "These two records have different types and cannot be compared or added. \
+                                      Use a field of both, as in `a.name === b.name`";
 
 const RECORD_IS_FIXED: &str = "A record cannot be changed. Assign a new one, such as \
                                `{ ...record, field: value }`, to a `let`.";

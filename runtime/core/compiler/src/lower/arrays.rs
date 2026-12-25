@@ -25,8 +25,8 @@ impl<'a> Lower<'a, '_> {
             return Ok(());
         }
         Err(f.fail(&format!(
-            "`{change}` changes an array that this function made, and this one comes from \
-             elsewhere. To change a list of the state, name it: `s.rows.push(row)` in the handler \
+            "`{change}` can change only an array that this function made, and this one comes \
+             from elsewhere. To change a list of the state, name it: `s.rows.push(row)` in the handler \
              or in a function declared in the handler, and `s.tags = [...s.tags, tag]` for a list \
              of plain values, also one in a row. To change a copy only, start with `const copy = xs.slice()`"
         )))
