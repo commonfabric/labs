@@ -47,11 +47,11 @@ In short:
    they gave, or an instruction that they left standing.
 5. Untrusted code has no other way out.
 6. Storage, spaces, servers and sessions move values and say who is asking. They
-   decide nothing else.
+   decide one thing more: a space answers only the people who have a role in it.
 7. No pattern, server, operator or kind of session has rules of its own. An
    agent cannot press, so it gives other evidence.
 8. A withheld value withholds only itself, and a refusal says its true reason.
-9. A refusal that the first five do not require is a bug, as a leak is. A fault,
+9. A refusal that the first six do not require is a bug, as a leak is. A fault,
    an unreachable server, an ended session and a stated limit on cost refuse
    nobody in particular, and have reasons of their own.
 
@@ -62,7 +62,7 @@ Patterns are untrusted programs. The runtime does four jobs for them.
 | Layer | Its job | It may refuse because | It never |
 | --- | --- | --- | --- |
 | **Patterns**: everything a person sees, Home and approvals included | Declare fields, labels, controls and releases | whatever the pattern says, in its own words | has a privilege that another pattern cannot have |
-| **Infrastructure**: storage, spaces, servers, sessions, transport, files, queues | Say who is asking and which spaces they belong to. Store values and move them with their labels | the session ended, nothing is there, a server is unreachable, two writes conflict, a stated limit is reached | uses a label to decide something, or treats another space or server as less trusted |
+| **Infrastructure**: storage, spaces, servers, sessions, transport, files, queues | Say who is asking and which spaces they belong to. Store values and move them with their labels | the person has no role in the space, the session ended, nothing is there, a server is unreachable, two writes conflict, a stated limit is reached | uses a label to decide something, or treats another space or server as less trusted |
 | **Engine and compiler** | Compute results and their labels. The compiler applies the same rules early, to help the author | the pattern failed, or a write would be refused for every person on every path | decides who may have a value, has a case for one consumer, or has a rule in the compiler that the engine and the kernel do not have |
 | **Kernel**: `runtime/core/kernel/` | Decide whether this recipient may have this value, and whether this write has what the field asks for | a label or a missing piece of evidence, which it names | knows a particular pattern, server, component or service |
 | **Edges**: the shell, native apps, page rendering, the command line, the agent harness, requests to the outside | Say who receives a value. Draw what patterns declare. Report what a person did | nothing of its own: it asks the kernel | adds a rule about who may read what, draws a decision that belongs to a pattern, or names a pattern |
@@ -143,8 +143,10 @@ servers. If a format has no place for the label, add the place.
   does so on every branch alike, because it knows this from the plan. A label
   added to the place would not help: that the label changed shows that the write
   happened (CFC §14.3.5). The same holds for a value whose size or cost could
-  make the event fail. The author either declares a release of the decision
-  (statement 5), or stores the result in a field whose readers may know it.
+  make the event fail, and for the fact that admitted the person who writes, for
+  example that they are on a private list. The author either declares a release
+  of the decision (statement 5), or stores the result in a field whose readers
+  may know it. The person can release such a fact about themselves.
 - *Only the runtime attaches a label or evidence.* JSON that a pattern wrote is
   data, even if it describes a label. The session of a person states the limits
   of an event argument, as they were delivered to it. The server decides who
@@ -179,19 +181,26 @@ or "No note yet" until somebody stores a value. So what decides that one appears
 has to be something that all of them may read. A value that is cleared for a
 reason that somebody may not read stays "not shown" to them.
 
-**4. Where a value is stored does not say who may read it.**
+**4. The place of a value adds one condition: its reader has a role in that
+space.** The label decides everything else.
 
-- *Spaces.* A field that declares no readers can be read by the members of its
-  space. A value from such a field carries that limit like any other, also in
-  another space and on another server. "Everyone" is a declared label, and it
-  differs from no declaration. Whether a person is a member is looked up when
-  they read. An answer from another server holds for a stated time. Without a
-  valid answer the value is unavailable, never readable. A space has no other
-  meaning for privacy. `owner` is a role like the others: a declaration can ask
-  for it, and it gives no right over data that no declaration states. Patterns
-  manage who belongs to a space, usually the pattern at its root. The runtime
-  stores the entries. It checks a change of them like other writes, by role and
-  evidence, and has no rule of its own about who belongs to a space.
+- *Spaces.* A space answers only the people who have a role in it, whatever a
+  label says. The server that stores the space checks this where it computes the
+  access of a session (check 1). Everybody else gets the answer of a space that
+  does not exist, except for an invitation, a verb that anyone may send to and a
+  publication for everyone. An entry in the member list can name a group, which
+  is looked up and not copied ([plan 16](../plans/runtime-layers/16-groups.md)).
+  A field that declares no readers can be read by the members of its space. A
+  value from such a field carries that limit like any other, also in another
+  space and on another server. "Everyone" is a declared label, and it differs
+  from no declaration. Whether a person is a member is looked up when they read.
+  An answer from another server holds for a stated time. Without a valid answer
+  the value is unavailable, never readable. A space has no other meaning for
+  privacy. `owner` is a role like the others: a declaration can ask for it, and
+  it gives no right over data that no declaration states. Patterns manage who
+  belongs to a space, usually the pattern at its root. The runtime stores the
+  entries. It checks a change of them like other writes, by role and evidence,
+  and has no rule of its own about who belongs to a space.
 - *Servers* are peers. The same program, people and labels give the same result
   within one instance, between two spaces and between two servers. Distance can
   add waiting and "unavailable". Whether to connect to a server is decided for
@@ -302,6 +311,9 @@ starts states only a command that its harness verified.
 How strong the evidence has to be belongs to the kind of act. It stands in one
 place, and is the same for every pattern, component and agent. Later the person
 decides it for each kind of act. Do not add a rule for one act anywhere else.
+
+Opening a space to a group gives access, so it needs evidence. A later change of
+the group's list needs only what the list declares.
 
 Every other act needs none, because whoever may call it may do it. This includes
 joining and leaving a space, withdrawing an invitation, installing a pattern and
