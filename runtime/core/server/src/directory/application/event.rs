@@ -876,6 +876,9 @@ impl Live {
         if branch.is_none() && self.await_call(peer, message)? {
             return Ok((self, None, None));
         }
+        if branch.is_some() {
+            self = self.prepare_actor(actor, instance, &installed, settings)?;
+        }
         let mut certificates = Vec::new();
         // Directory instances can receive an event before any subscription.
         if branch.is_none() {
@@ -891,6 +894,7 @@ impl Live {
                     certificates.push(label);
                 }
             }
+            certificates.extend(self.missing_audiences(actor, instance, &installed, &labels)?);
         }
         let home = installed.plan.reads_home();
         let bound = peer.verified.write_bound();
@@ -936,6 +940,9 @@ impl Live {
                 argument_class = ids.pop().ok_or("Missing argument label")?;
             }
             self.core = resume(store)?;
+            if let Some(engine) = &mut self.engine {
+                engine.paused().replace_labels(labels);
+            }
         }
         let edit = peer.verified.paired(message);
         // A pair needs consecutive IDs and shares one retry cache until
@@ -5456,6 +5463,7 @@ impl super::Worker {
         settings: &CreationPolicy,
     ) -> Result<EventOutcome, AdminError> {
         let invalid = binding::Error::Format("Invalid branch application input");
+        let unlabeled = || binding::Error::Format("Cannot register the audiences of a page");
         let Some((&instance, verb)) = event.target.split_first_chunk::<32>() else {
             return Err(ReasonClass::Invalid.into());
         };
@@ -5486,7 +5494,7 @@ impl super::Worker {
                 .and_then(|mut labels| labels.intern_labels(store, &claims))
                 .map_err(|_| binding::Error::Format("Cannot record a delegate's label"))?;
         }
-        let reader = std::cell::RefCell::new(core.store().reader()?);
+        let mut reader = std::cell::RefCell::new(core.store().reader()?);
         let mut installed = match delayed(
             &mut reader.borrow_mut(),
             core.store(),
@@ -5535,6 +5543,20 @@ impl super::Worker {
             || peer.verified.live(now()).is_err()
         {
             return Err(ReasonClass::Policy.into());
+        }
+        // A role can name other people here than it did on the branch.
+        if !installed.plan.policies.is_empty() {
+            let store = core.row_writer()?;
+            let bindings = store.read(|s| s.bindings(id))?;
+            let mut labels = LabelStore::open(store).map_err(|_| unlabeled())?;
+            let missing = super::unregistered_audiences(&installed.plan, &bindings, actor, &labels)
+                .map_err(|_| unlabeled())?;
+            if !missing.is_empty() {
+                labels
+                    .intern_labels(store, &missing)
+                    .map_err(|_| unlabeled())?;
+                reader = std::cell::RefCell::new(store.reader()?);
+            }
         }
         let time = self.sequencing.event_time(core.store())?;
         let key = crate::directory::branch::merge_key(branch, event);
