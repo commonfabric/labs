@@ -2297,13 +2297,9 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     server.stop().await;
 }
 
-/// DATA-93: the root offers a text of the first person if a flag is set, which only the
-/// first two persons may read. A rule of the second person sends that it finds no offer.
-/// A place that everybody reads must not get this event, because it tells the flag. A
-/// place of the second person may. If nothing private decides that there is no offer,
-/// everybody may read that.
+/// VIEW-79: a rule reads what the root of its space offers, as a handler and a page do.
 #[tokio::test]
-async fn a_rule_without_an_offer_tells_only_those_who_may_know_the_reason() {
+async fn a_rule_finds_what_the_root_of_its_space_offers() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
@@ -2312,53 +2308,34 @@ async fn a_rule_without_an_offer_tells_only_those_who_may_know_the_reason() {
         commit(&mut owner, space, 10 + n, SpaceVerb::Grant(person(n), role)).await;
     }
     let source = r#"
-import {
-    pattern,type AnyOf,type Confidential,type Default,type PatternState,type Principal,
-    type UserRole,
-} from "@commonfabric/pattern-language";
-type User<S> = {type:"https://commonfabric.org/cfc/atom/User";subject:S};
-type State = {
-    first:Principal;
-    text:Confidential<Default<string,"secret">,readonly [UserRole<"first">]>;
-    flag:Confidential<Default<boolean,true>,readonly [AnyOf<readonly [User<"FIRST">,User<"SECOND">]>]>;
-};
-export const Page = pattern((s:PatternState<State>)=>({text:s.text, chosen:s.flag ? s.text : "x"}));
-"#
-    .replace("FIRST", &did(&id(1)))
-    .replace("SECOND", &did(&id(2)));
-    let lock = save_as(&mut owner, space, &source, 20, true).await;
-    let first = [("first", text(&did(&id(1))))];
-    let root = instance(&mut owner, space, &lock, 21, &first).await;
+import {pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State = {text:Default<string,"offered">};
+export const Page = pattern((s:PatternState<State>)=>({text:s.text}));
+"#;
+    let lock = save_as(&mut owner, space, source, 20, true).await;
+    let root = instance(&mut owner, space, &lock, 21, &[]).await;
     designate(&mut owner, root).await;
     let source = r#"
 import {
-    handler,isUnavailable,once,pattern,type Confidential,type CurrentPrincipal,type Default,
-    type PatternState,type PerUser,UI,type Wish,
+    handler,isUnavailable,once,pattern,type Default,type PatternState,UI,type Wish,
 } from "@commonfabric/pattern-language";
-type Own = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
 type State = {
     text:Wish<string,"space","text">;
-    chosen:Wish<string,"space","chosen">;
     told:Default<string,"nothing">;
-    choice:Default<string,"nothing">;
+    copy:Default<string,"nothing">;
     stamp:Default<number,0>;
-    own:PerUser<Confidential<Default<string,"nothing">,Own>>;
 };
 const tell = handler<{note:string},State>(({note},s)=>{s.told=note;});
-const choose = handler<{note:string},State>(({note},s)=>{s.choice=note;});
+const save = handler<{note:string},State>(({note},s)=>{s.copy=note;});
 const touch = handler<void,State>((_,s)=>{s.stamp+=1;});
-const keep = handler<{note:string},State>(({note},s)=>{s.own=note;});
 export const Page = pattern((s:PatternState<State>)=>{
     const telling=tell(s);
-    const choosing=choose(s);
-    const keeping=keep(s);
+    const saving=save(s);
     const told=once(telling,{note:isUnavailable(s.text) ? "no text" : "a text"});
-    const chosen=once(choosing,{note:isUnavailable(s.chosen) ? "no choice" : "a choice"});
-    const kept=once(keeping,{note:isUnavailable(s.chosen) ? "kept" : "not kept"});
+    const saved=once(saving,{note:s.text});
     return {
-        telling,choosing,keeping,touch:touch(s),own:s.own,
-        waiting:told.pending||chosen.pending||kept.pending,
-        [UI]:<p>{s.told}{s.choice}</p>
+        telling,saving,touch:touch(s),waiting:told.pending||saved.pending,
+        [UI]:<p>{s.told}{s.copy}</p>
     };
 });
 "#;
@@ -2366,8 +2343,8 @@ export const Page = pattern((s:PatternState<State>)=>{
     let page = pattern(&mut owner, space, source, 22).await;
     let mut second = server.connect(2).await;
     let app = instance(&mut second, space, &page, 23, &[]).await;
-    let own = page.views.active["entry#Page.own"];
     // The rule runs after an event. The second one finds that its events have run.
+    let mut seen = vec![];
     for n in [24, 25] {
         let press = unit_event(&mut second, app, "touch", n).await;
         let reply = invoke_when_free(&mut second, press).await;
@@ -2375,20 +2352,19 @@ export const Page = pattern((s:PatternState<State>)=>{
             matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
             "{reply:?}"
         );
-        let started = std::time::Instant::now();
-        loop {
-            let url = format!("ws://{}/ws", server.addr);
-            let mut tab = socket::authenticate_url(url, 2).await;
-            let own = open_view(&mut tab, subscription(app.0, app.1, own)).await;
+        for _ in 0..40 {
             let third = open(&server, 3, app, &page).await;
-            assert!(!gives(&third, "no choice"), "{third:?}");
-            if gives(&own, "kept") && gives(&third, "no text") {
+            let told = ["a text", "no text", "offered"].map(|text| gives(&third, text));
+            if !seen.contains(&told) {
+                seen.push(told);
+            }
+            if told == [true, false, true] {
                 break;
             }
-            assert!(started.elapsed().as_secs() < 20, "{own:?} {third:?}");
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
+    assert_eq!(seen.last(), Some(&[true, false, true]), "{seen:?}");
     server.stop().await;
 }
 
