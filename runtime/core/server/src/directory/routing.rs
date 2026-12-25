@@ -15393,22 +15393,27 @@ export const Board=pattern((s:PatternState<State>)=>({count:s.lines.length,add:a
         let covered = vec![(sender, "addTwo"), (sender, "pass"), (receiver, "add")].leak();
         let (own, all) = (&covered[..2], &covered[..]);
         let (mut lines, mut n) = (0, 1);
-        for (limits, verb, argument, admitted) in [
-            (AuthorityCase::Direct, "pass", by(), true),
-            (AuthorityCase::Within(relay.id), "pass", by(), true),
-            (AuthorityCase::DelegateWriter, "addTwo", None, true),
-            (AuthorityCase::DelegateVerbs(all), "addTwo", None, true),
-            (AuthorityCase::DelegateVerbs(all), "pass", by(), false),
-            (AuthorityCase::DelegateVerbs(own), "addTwo", None, false),
-            (AuthorityCase::Verb(sender, "addTwo"), "addTwo", None, false),
+        let scope = Some(ReasonClass::SCOPE);
+        for (limits, verb, argument, expected) in [
+            (AuthorityCase::Direct, "pass", by(), None),
+            (AuthorityCase::Within(relay.id), "pass", by(), None),
+            (AuthorityCase::DelegateWriter, "addTwo", None, None),
+            (AuthorityCase::DelegateVerbs(all), "addTwo", None, None),
+            (
+                AuthorityCase::DelegateVerbs(all),
+                "pass",
+                by(),
+                Some(ReasonClass::Policy),
+            ),
+            (AuthorityCase::DelegateVerbs(own), "addTwo", None, scope),
+            (AuthorityCase::Verb(sender, "addTwo"), "addTwo", None, scope),
         ] {
             n += 1;
             let (_lease, session, _output) = connect_writer(&host, limits);
             let event = (n, &session);
             let reason = relay.refusal(shared, &mut turn, event, verb, argument)?;
-            let expected = (!admitted).then_some(ReasonClass::Policy);
             assert_eq!(reason, expected, "event {n}");
-            lines += usize::from(admitted);
+            lines += usize::from(expected.is_none());
             let store = turn.slot.live.as_ref().unwrap().core.store();
             let rows = store.read(|s| s.scan_relation(board.relation("by")))?;
             assert_eq!(rows.len(), lines, "event {n}");

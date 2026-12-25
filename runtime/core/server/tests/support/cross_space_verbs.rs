@@ -1878,7 +1878,7 @@ async fn an_agent_calls_a_verb_that_calls_another_instance() {
         (spaces.view_shape.lineage.0, "addOne".into()),
         (spaces.board_shape.lineage.0, "add".into()),
     ];
-    for (n, expected) in [(0.0, Some(ReasonClass::Policy)), (1.0, None)] {
+    for (n, expected) in [(0.0, Some(ReasonClass::SCOPE)), (1.0, None)] {
         verbs.sort();
         let covered = Covered::Only(verbs.clone());
         let mut agent = agent(&spaces, scope(&[10, 11], covered, Ceiling::Writer)).await;
