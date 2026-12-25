@@ -11,10 +11,10 @@
 //! includes waking the space. `hydration_rows` counts the subset of
 //! `rows_decoded` used to load the shared image on each connection.
 //!
-//! `projections` is how often the server collected the rows of an instance of
-//! this space for one person. An instance that the page refers to counts too, so
-//! the number shows how many instances a request reached, even when their rows
-//! were in memory. Like the rows, it leaves out the instances of other spaces.
+//! `projections` is how often `project_with()` collected the rows of an instance
+//! of this space, even when they were in memory. An instance that the page refers
+//! to counts too. Like the rows, it leaves out the instances of other spaces. It
+//! does not grow with the pages that other people have open. The rows do.
 
 use std::{fs::OpenOptions, io::Write, path::PathBuf, sync::OnceLock, time::Duration};
 

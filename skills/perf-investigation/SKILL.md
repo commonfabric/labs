@@ -82,19 +82,19 @@ launcher builds a debug binary. For comparable timings use the release
 Each line names the request (`subscribe`, `window`, `event`, `other`), reader
 work (`rows_read`, `rows_decoded`, `pages_read`) and `writer` work (`rows_read`,
 `pages_read`, `bytes_read`, `bytes_written`, `syncs`, `transactions`).
-`projections` counts the instances whose rows the server collected, once for
-each person. When it grows with the cards of a page, a press does work for cards
-that it does not touch. `runtime/core/server/tests/support/work_of_a_press.rs`
-compares such growth with accepted numbers. Wall time in `micros` starts with
-the space `Turn` already held and includes wake. Waiting for the space mutex and
-queueing in `lookup_pool` both precede it
-(`runtime/core/server/src/session/socket.rs`). Compare wire latency against
-`micros` at fixed RTT and payload size as concurrency rises. A growing gap
-exposes queueing alongside transport and client overhead. Compare one hot space
-with many independent spaces to distinguish the mutex from the pool. For engine
-requests, the wait for the space's assigned `row-engine` worker falls inside
-`micros`. Profile those threads separately from the `row-directory` workers
-sampled by `load.py`.
+`projections` counts how often `project_with()` collected the rows of an
+instance. It does not grow with the pages that other people have open. When it
+grows with the cards of a page, a press does work for cards that it does not
+touch. `runtime/core/server/tests/support/work_of_a_press.rs` compares such
+growth with accepted numbers. Wall time in `micros` starts with the space `Turn`
+already held and includes wake. Waiting for the space mutex and queueing in
+`lookup_pool` both precede it (`runtime/core/server/src/session/socket.rs`).
+Compare wire latency against `micros` at fixed RTT and payload size as
+concurrency rises. A growing gap exposes queueing alongside transport and client
+overhead. Compare one hot space with many independent spaces to distinguish the
+mutex from the pool. For engine requests, the wait for the space's assigned
+`row-engine` worker falls inside `micros`. Profile those threads separately from
+the `row-directory` workers sampled by `load.py`.
 
 **2. Load-narrowing soundness check (`CF_CHECK_LOADS`).** Implemented in
 `runtime/core/server/src/exec_core/cursor.rs`,
