@@ -383,7 +383,7 @@ impl Evaluator<'_> {
             value.label = cfc::observe(labels, &value.label, &output.existence)
                 .map_err(|_| Unavailable::Refused)?;
         }
-        if !cfc::readable(&value, self.session.clearance(), labels)
+        if !cfc::admits(&value, self.session.clearance(), labels)
             .map_err(|_| Unavailable::Refused)?
         {
             return Err(Unavailable::Withheld);
