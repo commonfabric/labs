@@ -902,6 +902,8 @@ Every table that only grows has a rule that shortens it.
   content does. No event and no query waits for a trim that it caused. A trim
   starts after the turn that finds old history, when nobody has used the space
   for a second. A space that is always in use gets one short trim each second.
+  A trim that cannot go on comes again a minute later, also if nobody uses the
+  space.
   The expiry of a request bounds how long it holds the floor,
   also in a space that no connector serves. An answer whose batch is gone does
   not run and settles alone. A row that waits for it takes the error of an

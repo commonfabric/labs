@@ -13101,11 +13101,105 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         assert_eq!(positions(live)?, (floor, head + 1));
         drop(turn);
 
-        while trims.recv_timeout(std::time::Duration::from_secs(30))? {}
+        while trims
+            .recv_timeout(std::time::Duration::from_secs(30))?
+            .is_some()
+        {}
         let turn = shared.turn(id).await.unwrap();
         let live = turn.slot.live.as_ref().unwrap();
         assert_eq!(positions(live)?, (head + 1, head + 1));
         assert!(!live.application.has_old_history());
+        Ok(())
+    }
+
+    /// A trim that cannot go on leaves the space alone for a minute and then comes
+    /// again, also if nobody uses the space.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_trim_that_cannot_go_on_comes_again_after_a_minute() -> HostResult<()> {
+        use super::super::create::TRIM_RETRY;
+        use commonfabric_core_store::log::history_floor;
+        use std::time::{Duration, Instant};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Hindrance {
+            Branch,
+            Checkpoint,
+            Gate,
+        }
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        for hindrance in [Hindrance::Branch, Hindrance::Checkpoint, Hindrance::Gate] {
+            let (_dir, directory, gate, id, name) = watched().await?;
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_first, owner, _output) = connect(&host);
+            let (_second, other, _output) = connect_as(&host, AuthorityCase::Direct, 4);
+            let shared = &directory.shared;
+            let trims = shared.observe_trims();
+            let floor = |live: &Live| live.core.store().read(|s| Ok(history_floor(s)?.max(1)));
+
+            let mut turn = shared.turn(id).await.unwrap();
+            turn.slot.wake(shared, id)?;
+            let live = turn.slot.live.as_mut().unwrap();
+            for role in [Role::Reader, Role::Writer] {
+                grant_role(live, &owner, 2, &other, role)?;
+            }
+            let first = floor(live)?;
+            let kept = live.core.store().read(|s| Ok(s.image_positions()?.batch))?;
+            assert!(kept > first);
+            if hindrance == Hindrance::Branch {
+                live.core.branch(owner.session, kept).unwrap();
+            }
+            for role in [Role::Reader, Role::Writer] {
+                grant_role(live, &owner, 2, &other, role)?;
+            }
+            let old = Some(crate::lifecycle::now() as i64 + 2 * DAY_MS);
+            let mut reader = live.core.store().reader()?;
+            reader.set_checkpoint_timeout_for_test(Duration::ZERO);
+            let asked = Instant::now();
+            // A trim can also end because its time is up.
+            let wait = || loop {
+                let wait = trims.recv_timeout(Duration::from_secs(30)).unwrap();
+                if wait != Some(Duration::ZERO) {
+                    break wait;
+                }
+            };
+            let wait = match hindrance {
+                Hindrance::Checkpoint => reader.read(|_| {
+                    turn.slot
+                        .update(|mut live| {
+                            let (mut store, resume) = live.core.pause_rows()?;
+                            store.fill_wal_for_test()?;
+                            live.core = resume(store)?;
+                            live.application.trim_time = old;
+                            Ok(live)
+                        })
+                        .unwrap();
+                    drop(turn);
+                    Ok(wait())
+                })?,
+                _ => {
+                    live.application.trim_time = old;
+                    if hindrance == Hindrance::Gate {
+                        gate.table.seal(&name);
+                    }
+                    drop(turn);
+                    let wait = wait();
+                    gate.table.open(&name, 2);
+                    wait
+                }
+            };
+            assert_eq!(wait, Some(TRIM_RETRY), "{hindrance:?}");
+            assert!(!shared.fenced(id), "{hindrance:?}");
+            let next = shared.trim_asked(id);
+            assert!(next.is_some_and(|at| at >= asked + TRIM_RETRY));
+            let turn = shared.turn(id).await.unwrap();
+            let live = turn.slot.live.as_ref().unwrap();
+            let expected = if hindrance == Hindrance::Branch {
+                kept
+            } else {
+                first
+            };
+            assert_eq!(floor(live)?, expected, "{hindrance:?}");
+        }
         Ok(())
     }
 

@@ -363,25 +363,26 @@ impl Worker {
     }
 
     /// Removes old history (STORE-64), for a short time because the turn makes
-    /// writers wait. If something still needs the oldest batch, the next attempt
-    /// comes a minute later.
-    pub(super) fn trim_history(&mut self, core: &mut SpaceInstance) -> HostResult<()> {
+    /// writers wait. If old history is left, this returns how long the next trim
+    /// waits: not at all if the time was up, and longer if something still needs
+    /// the oldest batch.
+    pub(super) fn trim_history(
+        &mut self,
+        core: &mut SpaceInstance,
+    ) -> HostResult<Option<Duration>> {
         const PASS: Duration = Duration::from_millis(25);
-        const HELD_MS: i64 = 60_000;
         let started = Instant::now();
         let time = self.trim_time();
-        let mut trimmed = false;
-        while core.retain_outcomes(time, self.receipts.clock_lead_ms)? {
-            trimmed = true;
-            if started.elapsed() >= PASS {
-                break;
+        let wait = loop {
+            if !core.retain_outcomes(time, self.receipts.clock_lead_ms)? {
+                break super::create::TRIM_RETRY;
             }
-        }
-        if trimmed {
-            return self.schedule_trim(core);
-        }
-        self.trim_after = time.saturating_add(HELD_MS);
-        Ok(())
+            if started.elapsed() >= PASS {
+                break Duration::ZERO;
+            }
+        };
+        self.schedule_trim(core)?;
+        Ok(self.has_old_history().then_some(wait))
     }
 
     pub(super) fn needs_maintenance(&self) -> bool {

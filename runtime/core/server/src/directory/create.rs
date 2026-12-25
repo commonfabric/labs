@@ -392,9 +392,13 @@ struct Maintenance {
     queue: VecDeque<SpaceId>,
     checkpoints: VecDeque<(Instant, SpaceId)>,
     pending: BTreeSet<SpaceId>,
-    /// The spaces with old history, and when each asked for a trim.
+    /// The spaces with old history, and when each asked for a trim. A space whose
+    /// trim could not finish asks at a later time, also if nobody uses it.
     trims: BTreeMap<SpaceId, Instant>,
 }
+
+/// How long a trim waits after one that could not go on.
+pub(super) const TRIM_RETRY: Duration = Duration::from_secs(60);
 
 impl Maintenance {
     const CHECKPOINT_RETRY: Duration = Duration::from_millis(100);
@@ -437,9 +441,9 @@ struct Registry {
     maintenance: Maintenance,
     #[cfg(test)]
     text_pending_and_deferred: Option<mpsc::Sender<(bool, bool)>>,
-    /// Receives whether old history is left after each trim.
+    /// Receives after each trim how long the next one waits.
     #[cfg(test)]
-    trimmed: Option<mpsc::Sender<bool>>,
+    trimmed: Option<mpsc::Sender<Option<Duration>>>,
     slots: BTreeMap<SpaceId, Resident>,
     signal: Option<mpsc::SyncSender<()>>,
 }
@@ -2215,12 +2219,19 @@ impl Shared {
         }
     }
 
-    /// Reports after each trim whether old history is left.
+    /// Reports after each trim how long the next one waits, if old history is left.
     #[cfg(test)]
-    pub(super) fn observe_trims(&self) -> mpsc::Receiver<bool> {
+    pub(super) fn observe_trims(&self) -> mpsc::Receiver<Option<Duration>> {
         let (sender, trims) = mpsc::channel();
         self.registry.lock().unwrap().trimmed = Some(sender);
         trims
+    }
+
+    /// When this space asked for a trim, or will ask for the next one.
+    #[cfg(test)]
+    pub(super) fn trim_asked(&self, id: SpaceId) -> Option<Instant> {
+        let registry = self.registry.lock().unwrap();
+        registry.maintenance.trims.get(&id).copied()
     }
 
     /// Trims the history of the space that is next, if its time has come.
@@ -2235,26 +2246,27 @@ impl Shared {
             registry.maintenance.trims.remove(&id);
             id
         };
-        let Some(mut turn) = runtime.block_on(self.maintenance_turn(id)) else {
-            return;
-        };
-        turn.sweeping = true;
-        let mut left = false;
-        if let Some(live) = turn.slot.live.as_mut() {
-            match live.application.trim_history(&mut live.core) {
-                Ok(()) => left = live.application.has_old_history(),
-                Err(error) if checkpoint_busy(&*error) => left = true,
-                Err(error) => turn.slot.fence(&*error),
+        // The gate can refuse the turn for a while.
+        let mut again = Some(TRIM_RETRY);
+        if let Some(mut turn) = runtime.block_on(self.maintenance_turn(id)) {
+            turn.sweeping = true;
+            again = None;
+            if let Some(live) = turn.slot.live.as_mut() {
+                match live.application.trim_history(&mut live.core) {
+                    Ok(wait) => again = wait,
+                    Err(error) if checkpoint_busy(&*error) => again = Some(TRIM_RETRY),
+                    Err(error) => turn.slot.fence(&*error),
+                }
             }
         }
-        drop(turn);
         let mut registry = self.registry.lock().unwrap();
-        if left {
-            registry.maintenance.trims.insert(id, Instant::now());
+        if let Some(wait) = again {
+            let trims = &mut registry.maintenance.trims;
+            trims.insert(id, Instant::now() + wait);
         }
         #[cfg(test)]
         if let Some(sender) = &registry.trimmed {
-            let _ = sender.send(left);
+            let _ = sender.send(again);
         }
     }
 
