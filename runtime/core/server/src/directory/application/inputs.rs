@@ -2,7 +2,12 @@
 //! its compiler lock. Collection occurrences are minted inside the writer turn.
 
 use super::*;
-use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass, resolve::Passed};
+use crate::{
+    exec_core,
+    plans::verified::{Declared, declared},
+    protocol::ReasonClass,
+    resolve::Passed,
+};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
@@ -502,7 +507,16 @@ impl Inputs {
     ) -> Result<InitialState> {
         let identity = store.space_identity()?;
         let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
-        let roles = roles(plan, &self.bindings, Some(&classes)).ok_or_else(invalid)?;
+        let policies = Vec::from_iter(plan.policies.values());
+        let roles = store
+            .read(|snapshot| {
+                let source = |hash| {
+                    let bytes = snapshot.plan_bytes(hash)?;
+                    Ok(bytes.and_then(|bytes| declared(hash, &bytes)))
+                };
+                policy_roles(snapshot, &mut classes, &policies, &self.bindings, source)
+            })?
+            .ok_or_else(invalid)?;
         // Compare authenticated role assignments after resolving all
         // arguments, independent of their order on the wire.
         for (&input, binding) in &self.bindings {
@@ -516,7 +530,7 @@ impl Inputs {
                 )
             {
                 let owner = store.read(|s| s.bindings(Id::from_bytes(edge.instance)))?;
-                if self::roles(plan, &owner, Some(&classes)).as_ref() != Some(&roles) {
+                if !same_roles(plan, &owner, &self.bindings, Some(&classes)) {
                     return Err(invalid());
                 }
             }
@@ -538,7 +552,7 @@ impl Inputs {
             })
             .map_err(refusal(ReasonClass::Invalid))?;
         let mut policy = BrowserPolicy::default();
-        bind_roles(plan, &self.bindings, &mut policy, &classes, actor).ok_or_else(invalid)?;
+        bind_roster(plan, &roles, &mut policy, &classes, actor).ok_or_else(invalid)?;
         // RULING-PENDING(IDENT-26) Collection inputs materialize as
         // rows. Preserve each declared restriction and add the floor to
         // both membership and values before their first publication.
@@ -655,14 +669,6 @@ pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
 /// The people that each role names, or `None` where a role has nobody or not
 /// everyone may read who has it. A name can have an author, as one that a person
 /// chose in a page does.
-pub(crate) fn roles(
-    plan: &ExecutablePlan,
-    bindings: &BTreeMap<InputId, Binding>,
-    labels: Option<&LabelStore>,
-) -> Option<BTreeMap<InputId, Vec<String>>> {
-    roles_with_references(plan, bindings, &References::new(), labels)
-}
-
 pub(crate) fn roles_with_references(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
@@ -747,6 +753,33 @@ pub(crate) fn policy_roles(
     }
     let labels = Some(&*labels);
     Ok(resolve_roles(used(), bindings, &references, labels))
+}
+
+/// Whether each role has the same people in two instances of a pattern, now and
+/// after a change of the lists. Two links do if they lead to the same field.
+fn same_roles(
+    plan: &ExecutablePlan,
+    first: &BTreeMap<InputId, Binding>,
+    second: &BTreeMap<InputId, Binding>,
+    labels: Option<&LabelStore>,
+) -> bool {
+    let field = |bindings: &BTreeMap<InputId, Binding>, input| match &bindings.get(input)?.source {
+        Source::Reference(link) => Some((link.instance, link.relation, link.row, link.field)),
+        _ => None,
+    };
+    let unlinked = |parameter: &&AtomParameter| {
+        let AtomParameter::Input { input } = parameter else {
+            return true;
+        };
+        let linked = field(first, input);
+        linked.is_none() || linked != field(second, input)
+    };
+    let people = |bindings| {
+        let parameters = parameters(plan).filter(unlinked);
+        resolve_roles(parameters, bindings, &References::new(), labels)
+    };
+    let first = people(first);
+    first.is_some() && first == people(second)
 }
 
 fn resolve_roles<'a>(
@@ -1008,17 +1041,6 @@ pub(crate) fn readable(
         .then_some(())
 }
 
-pub(super) fn bind_roles(
-    plan: &ExecutablePlan,
-    bindings: &BTreeMap<InputId, Binding>,
-    policy: &mut BrowserPolicy,
-    store: &LabelStore,
-    actor: PrincipalId,
-) -> Option<()> {
-    let roles = roles(plan, bindings, Some(store))?;
-    bind_roster(plan, &roles, policy, store, actor)
-}
-
 pub(crate) fn bind_roster(
     plan: &ExecutablePlan,
     roles: &BTreeMap<InputId, Vec<String>>,
@@ -1067,8 +1089,7 @@ pub(crate) fn collection_owner(
                 let owner = snapshot.bindings(source)?;
                 if snapshot.instance_label(source)?.unwrap_or(0) != 0
                     || owner.contains_key(&input)
-                    || inputs::roles(plan, &owner, labels)
-                        .is_none_or(|roles| Some(roles) != inputs::roles(plan, bindings, labels))
+                    || !inputs::same_roles(plan, &owner, bindings, labels)
                 {
                     return Err(commonfabric_core_store::binding::Error::Format(
                         "Changed collection authority",
