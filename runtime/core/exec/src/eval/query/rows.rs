@@ -81,6 +81,7 @@ impl Evaluator<'_> {
             omitted_fuel: 0,
             row_bytes: 0,
             unavailable: Vec::new(),
+            positions: Default::default(),
         };
         let list = self.world.rows.range(RowKey::start(steps.relation)..);
         let list = list.take_while(|(key, _)| key.relation == steps.relation);

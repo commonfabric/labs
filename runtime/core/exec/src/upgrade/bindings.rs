@@ -694,7 +694,13 @@ fn handle_fits(
             return expected.scope == Scope::PerSpace
                 && actual.scope == expected.scope
                 && expected.kind == actual.kind
-                && expected.fields.len() == actual.fields.len()
+                // The child does not see a field that only the list has. A
+                // required one needs a default (LIFE-12).
+                && actual.fields.iter().all(|(field, column)| {
+                    expected.fields.contains_key(field)
+                        || column.ty.optional
+                        || column.default.is_some()
+                })
                 && expected.fields.iter().all(|(&field, declared)| {
                     // The child reads the field in the scope of its own plan. A
                     // child whose plan already differs does not stop other updates.
