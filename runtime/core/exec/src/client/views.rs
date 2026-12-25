@@ -1,6 +1,7 @@
 //! Windowed, labeled view outputs kept separately from the handler image.
 
 use super::*;
+use crate::Traced as _;
 use crate::{
     Reference, RowKey,
     eval::{OutputRow, QueryOutput},
@@ -953,13 +954,13 @@ pub(super) fn restore_delta(
         }
     }
     for (&(id, window), rows) in image {
-        let types = columns(plan, id)?;
+        let types = columns(plan, id).tr()?;
         let key = (plan.views[&id].query, window);
         let prior = previous.and_then(|(_, delivered, edits)| {
             if sources.get(&key) != Some(&Some(id)) {
                 return None;
             }
-            let prior = delivered.get(&key)?;
+            let prior = delivered.get(&key).tr()?;
             let mut changed = Vec::new();
             if let Some(changes) = edits.get(&(id, window)) {
                 for change in changes {
@@ -979,7 +980,8 @@ pub(super) fn restore_delta(
             rows: Vec::new(),
             existence: labels
                 .intern(rows.existence.clone())
-                .map_err(|_| Refusal::Refused)?,
+                .map_err(|_| Refusal::Refused)
+                .tr()?,
             cursors: Default::default(),
         };
         for (i, row) in rows.rows.iter().enumerate() {
@@ -997,7 +999,7 @@ pub(super) fn restore_delta(
             }
             let mut fields = PlanTable::new();
             for (&key, field) in &row.fields {
-                let ty = types.get(&FieldId(key)).ok_or(Refusal::InvalidInput)?;
+                let ty = types.get(&FieldId(key)).ok_or(Refusal::InvalidInput).tr()?;
                 // Only the server may supply a display encoding. It cannot
                 // replace an event argument or a general reference column.
                 if let Some(Stored::Opaque(bytes)) = &field.value
@@ -1017,7 +1019,7 @@ pub(super) fn restore_delta(
                         })
                 {
                     let [label] = field.labels.as_slice() else {
-                        return Err(Refusal::InvalidInput);
+                        return Err(Refusal::InvalidInput).tr();
                     };
                     let shown = if bytes.is_empty() {
                         Value::Undefined
@@ -1028,31 +1030,36 @@ pub(super) fn restore_delta(
                         key,
                         Datum::new(
                             shown,
-                            labels.intern(label.clone()).map_err(|_| Refusal::Refused)?,
+                            labels
+                                .intern(label.clone())
+                                .map_err(|_| Refusal::Refused)
+                                .tr()?,
                         ),
                     );
                     continue;
                 }
-                let mut value = field.restore(plan, ty, labels)?;
+                let mut value = field.restore(plan, ty, labels).tr()?;
                 if field.wrapped
                     && let Value::Some(inner) = &*value.value
                 {
                     let label = labels
                         .join_ids(&value.label, &inner.label)
-                        .map_err(|_| Refusal::Refused)?;
+                        .map_err(|_| Refusal::Refused)
+                        .tr()?;
                     value = Datum::new((*inner.value).clone(), label);
                 }
                 fields.insert(key, value);
             }
             let label = labels
                 .intern(row.label.clone())
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| Refusal::Refused)
+                .tr()?;
             let record = Datum::new(Value::Record(fields), label);
             if types
                 .iter()
                 .any(|(key, ty)| !ty.optional && !row.fields.contains_key(&key.0))
             {
-                return Err(Refusal::InvalidInput);
+                return Err(Refusal::InvalidInput).tr();
             }
             output.rows.push(OutputRow {
                 id: row.id,
