@@ -567,6 +567,51 @@ fn type_identity_uses_the_verified_shape_across_separate_type_tables() {
     );
 }
 
+/// XSPACE-37. A stored reference says which instance or pattern it names. Each use of it
+/// checks the contract, so the next version can declare another one.
+#[test]
+fn a_stored_reference_can_have_another_contract_in_the_next_version() {
+    let interface = InterfaceId(8);
+    let instance = RefKind::Instance { interface };
+    let pattern = RefKind::PatternRef { interface };
+    let with = |kind: &RefKind, output: Option<&str>| {
+        let mut plan = plan();
+        let outputs = output.map(|output| {
+            let field = ContractField {
+                name: name(output),
+                ty: field(INT),
+            };
+            (ExportFieldId(9), field)
+        });
+        let contract = MinimumInterface {
+            inputs: Default::default(),
+            outputs: outputs.into_iter().collect(),
+            queries: Default::default(),
+            verbs: Default::default(),
+            allow_skip: false,
+        };
+        plan.interface.requires.insert(interface, contract);
+        plan.types.push(TypeDef::Reference { kind: kind.clone() });
+        stored(&mut plan, &[(F, field(TypeId(3)))]);
+        plan
+    };
+    let lock = lock(&[]);
+    for kind in [&instance, &pattern] {
+        for (before, after) in [(None, Some("title")), (Some("title"), Some("text"))] {
+            let (before, after) = (with(kind, before), with(kind, after));
+            assert_eq!(
+                compare(&before, &after, &lock, &lock).unwrap(),
+                UpgradePlan::default()
+            );
+        }
+    }
+    let (instance, pattern) = (with(&instance, None), with(&pattern, None));
+    assert_eq!(
+        compare(&instance, &pattern, &lock, &lock),
+        Err(IncompatibleTypeWithoutMigration(FIELD))
+    );
+}
+
 #[test]
 fn life_7_rejects_invalid_impure_mistyped_and_under_labeled_functions() {
     let a = plan();
