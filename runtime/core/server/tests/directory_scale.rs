@@ -1251,10 +1251,11 @@ fn a_damaged_journal_does_not_keep_the_data_of_a_deleted_space() {
 }
 
 /// The stop came after the data of a deleted space moved away and before its
-/// files were gone. The start finds them with its catalog and without one.
+/// files were gone. An earlier version of the server can have started since, so
+/// that the catalog does not mark the space.
 #[test]
 fn a_start_removes_the_moved_files_of_a_deleted_space() {
-    for import in [false, true] {
+    for marked in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let space = genesis(10, 1, 7).genesis;
@@ -1268,20 +1269,19 @@ fn a_start_removes_the_moved_files_of_a_deleted_space() {
             .join(format!(".tmp-{}", hex(&space.space_id)));
         fs::write(&records, br#""Deleted""#).unwrap();
         fs::rename(&data, &moved).unwrap();
-        let catalog = root.join("catalog.sqlite");
-        if import {
-            fs::remove_file(&catalog).unwrap();
-        } else {
-            rusqlite::Connection::open(&catalog)
-                .unwrap()
+        let catalog = rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap();
+        catalog.execute("DELETE FROM active", []).unwrap();
+        if marked {
+            catalog
                 .execute(
-                    "INSERT OR IGNORE INTO active(space_id,owner) VALUES(?,?)",
+                    "INSERT INTO active(space_id,owner) VALUES(?,?)",
                     [space.space_id, id(1)],
                 )
                 .unwrap();
         }
+        drop(catalog);
         drop(Directory::open(root, policy()).unwrap());
-        assert!(!moved.exists(), "import {import}");
+        assert!(!moved.exists(), "marked {marked}");
     }
 }
 

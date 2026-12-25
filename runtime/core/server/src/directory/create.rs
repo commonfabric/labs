@@ -1275,6 +1275,9 @@ impl Directory {
                 return Err("Invalid directory layout".into());
             }
         }
+        if let Err(error) = remove_moved(&root) {
+            crate::auth::log_error("Cannot remove the files of a deleted space", error);
+        }
         let catalog = Catalog::open(&root, records || data)?;
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
@@ -1691,7 +1694,7 @@ pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
     let path = layout::locate(&root.join("data"), id)?;
     let moved = moved_data(root, id);
     let tree = root.join("data");
-    // A stop can have left the files of an earlier removal.
+    // An earlier removal can have failed.
     if moved.try_exists()? {
         fs::remove_dir_all(&moved)?;
         File::open(&tree)?.sync_all()?;
@@ -1706,9 +1709,25 @@ pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
     Ok(())
 }
 
-/// Where the directory of a space is during its removal.
-pub(super) fn moved_data(root: &Path, id: SpaceId) -> PathBuf {
-    root.join("data").join(format!(".tmp-{}", hex(&id)))
+/// Begins the name of a space's directory during its removal. The walk over the
+/// spaces leaves such a name out.
+const MOVED: &str = ".tmp-";
+
+fn moved_data(root: &Path, id: SpaceId) -> PathBuf {
+    root.join("data").join(format!("{MOVED}{}", hex(&id)))
+}
+
+/// Finishes the removals that a stop interrupted.
+fn remove_moved(root: &Path) -> HostResult<()> {
+    let tree = root.join("data");
+    for entry in fs::read_dir(&tree)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(MOVED) {
+            fs::remove_dir_all(entry.path())?;
+            File::open(&tree)?.sync_all()?;
+        }
+    }
+    Ok(())
 }
 
 /// Rewinds the rows in `id`'s files under `root`, the server's root or one
@@ -3274,38 +3293,45 @@ async fn settlement_keeps_an_earlier_sorting_subscriber_with_its_hub() -> HostRe
 #[test]
 fn the_files_of_a_space_go_while_others_open_its_database() -> HostResult<()> {
     use commonfabric_core_store::binding::ParkedRead;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let id = [7; 32];
     let dir = tempfile::tempdir()?;
     fs::create_dir(dir.path().join("data"))?;
     let kept = dir.path().join("space.sqlite");
     Store::open(&kept)?.park()?;
+    ParkedRead::open(&kept)?;
     let data = layout::prepare(&dir.path().join("data"), id)?;
     let file = data.join("space.sqlite");
-    let done = AtomicBool::new(false);
+    let (done, opened) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let removals = || -> HostResult<()> {
+        for _ in 0..100 {
+            fs::create_dir(&data)?;
+            fs::copy(&kept, &file)?;
+            // Somebody reads the space when its removal begins.
+            let before = opened.load(Ordering::Relaxed);
+            while opened.load(Ordering::Relaxed) == before {
+                std::thread::yield_now();
+            }
+            remove_data(dir.path(), id)?;
+        }
+        Ok(())
+    };
     std::thread::scope(|scope| {
         for _ in 0..2 {
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
-                    let _ = ParkedRead::open(&file);
+                    let read = ParkedRead::open(&file);
+                    opened.fetch_add(usize::from(read.is_ok()), Ordering::Relaxed);
                 }
             });
         }
-        let removals = || -> HostResult<()> {
-            for _ in 0..200 {
-                fs::create_dir(&data)?;
-                fs::copy(&kept, &file)?;
-                std::thread::yield_now();
-                remove_data(dir.path(), id)?;
-                assert_eq!(fs::read_dir(data.parent().unwrap())?.count(), 0);
-                assert!(!moved_data(dir.path(), id).exists());
-            }
-            Ok(())
-        };
         let removed = removals();
         done.store(true, Ordering::Relaxed);
         removed
-    })
+    })?;
+    assert!(!data.exists());
+    assert!(!moved_data(dir.path(), id).exists());
+    Ok(())
 }
 
 #[test]
