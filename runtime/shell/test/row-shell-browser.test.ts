@@ -429,6 +429,32 @@ describe("a page without its first content", { ignore: unavailable }, () => {
     });
   });
 
+  it("uses the worker that it started early, and no second one, after its first connection is cut", async () => {
+    await exerciseInstance(draft, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      let workers = 0;
+      page.on("worker", () => workers++);
+      const { opened } = await cutConnections(page, [{ before: "welcome" }]);
+      const back = Promise.withResolvers<void>();
+      let discoveries = 0;
+      await page.route("**/.well-known/cf-server", async (route) => {
+        // The page itself needs the first one.
+        if (++discoveries === 2) await back.promise;
+        await route.continue();
+      });
+      await page.reload();
+      await page.getByText("Connection interrupted.").waitFor();
+      expect([opened.length, workers]).toEqual([1, 1]);
+      back.resolve();
+      await input.waitFor();
+      expect([opened.length, workers]).toEqual([2, 1]);
+      await input.pressSequentially("Milk");
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.locator('p:text-is("Milk")').waitFor();
+    });
+  });
+
   it("waits longer before each attempt while the server ends every session, and keeps saying so", async () => {
     await exerciseInstance(draft, async (page) => {
       const input = page.locator("cf-input input");
