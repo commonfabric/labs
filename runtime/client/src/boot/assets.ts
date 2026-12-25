@@ -51,7 +51,7 @@ async function bundle(entry: string, mapPath?: string): Promise<Bytes> {
     }
   }
   const code = source.slice(0, offset);
-  requireOldestWebKit("The program of " + entry, code);
+  await requireOldestWebKit("The program of " + entry, code);
   if (!mapPath) return new TextEncoder().encode(code);
   if (
     map.sources.some((path: string) =>

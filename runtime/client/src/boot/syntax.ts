@@ -1,7 +1,5 @@
 /** Refuses a program of a page that the oldest supported browser cannot read. */
 
-import { transformSync } from "esbuild";
-
 /**
  * The oldest WebKit that opens a page: the one of macOS 26.0 and iOS 26.0,
  * the oldest systems that the Weaver app installs on. Safari there is 26.0.
@@ -17,7 +15,9 @@ export const OLDEST_WEBKIT = "safari26.0";
  * That finds the syntax that esbuild knows. It says nothing about functions and
  * objects that the browser lacks, such as `Symbol.dispose`.
  */
-export function requireOldestWebKit(name: string, code: string) {
+export async function requireOldestWebKit(name: string, code: string) {
+  // deno-lint-ignore cf-imports/no-inline-module-import -- esbuild reads the environment when it is loaded, which a test that only imports this module may not do.
+  const { transformSync } = await import("esbuild");
   const lines = (target: string) =>
     transformSync(code, { target, format: "esm", logLevel: "silent" })
       .code.split("\n").map((line) => line.trim());

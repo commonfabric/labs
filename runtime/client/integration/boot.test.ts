@@ -202,22 +202,24 @@ describe("first screen", () => {
       await Deno.remove(dir, { recursive: true });
     }
   });
-  it("accepts what the oldest supported WebKit reads and names the rest", () => {
-    const refused = (code: string) => {
+  it("accepts what the oldest supported WebKit reads and names the rest", async () => {
+    const refused = async (code: string) => {
       try {
-        requireOldestWebKit("main.js", code);
+        await requireOldestWebKit("main.js", code);
       } catch (error) {
         return (error as Error).message;
       }
     };
-    expect(refused(
-      "export class A { static #n = 0; static { A.#n ??= 1; } at = this?.b; }",
-    )).toBeUndefined();
-    expect(refused("await fetch('/x'); export {};")).toBeUndefined();
-    expect(refused("const a = 1;\nclass A { accessor b = a; }")).toBe(
+    expect(
+      await refused(
+        "export class A { static #n = 0; static { A.#n ??= 1; } at = this?.b; }",
+      ),
+    ).toBeUndefined();
+    expect(await refused("await fetch('/x'); export {};")).toBeUndefined();
+    expect(await refused("const a = 1;\nclass A { accessor b = a; }")).toBe(
       "main.js has syntax that safari26.0 lacks: accessor b = a;",
     );
-    expect(refused("import defer * as x from './x.js'; x.y();"))
+    expect(await refused("import defer * as x from './x.js'; x.y();"))
       .toContain("Deferred imports");
   });
   it("checks every migrated control for replaced package imports", async () => {
