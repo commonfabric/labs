@@ -431,8 +431,17 @@ export class RowSession {
 
   /** Removes a settled invocation from memory and durable storage. */
   settle(outcome: EventOutcome) {
+    const before = this.#receipts.size ? this.pending : [];
     const saved = this.#store.settle(outcome);
     this.#notify(outcome);
+    // With an action that did not commit go the later ones that depend on it.
+    const left = new Set(this.pending.map((action) => action.clientEventId));
+    for (const { clientEventId } of before) {
+      if (clientEventId === outcome.clientEventId) continue;
+      if (left.has(clientEventId)) continue;
+      const reason = { class: "dependency" } as const;
+      this.#notify({ kind: "rejected", clientEventId, reason });
+    }
     this.flush();
     this.#changed();
     return saved;

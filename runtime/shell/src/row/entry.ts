@@ -23,7 +23,7 @@ import {
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
 import { parseAddressStrict } from "@commonfabric/client/address";
-import { binaryRecords } from "@commonfabric/client/host";
+import { binaryRecords, holdsWrites } from "@commonfabric/client/host";
 import {
   type Bytes,
   decodeClientMessage,
@@ -680,7 +680,12 @@ async function browserRuntime(
         () => document.querySelector(".row-shell") ?? document.body,
         report,
       );
-      const stopAsking = askBeforeLeaving(session, isConnected);
+      const stopAsking = askBeforeLeaving(
+        session,
+        () =>
+          isConnected() && !holdsWrites(primary.socket) &&
+          !primary.driver.holdsWrites,
+      );
       return () => {
         stopped = true;
         stopWaiting();

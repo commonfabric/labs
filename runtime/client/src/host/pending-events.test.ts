@@ -423,6 +423,44 @@ describe("pending-events", () => {
       queue.stopRecovery();
     });
 
+    it("asks a closed space again only after its delay, also for another change", async () => {
+      using time = new FakeTime();
+      const queue = new PendingEventsStore("server", "actor", "tab", storage());
+      const [one] = events();
+      for (const clientEventId of ["c1", "c2"]) {
+        const event = { ...one, dependencies: [], evidence: undefined };
+        queue.track({ ...event, clientEventId, space: "cc" }, "Edit");
+      }
+      queue.flush(() => true, Date.now());
+      const asked: string[] = [];
+      await queue.resume(
+        ({ clientEventId }) => {
+          asked.push(clientEventId);
+          // The server still runs the first change. Its space closes then.
+          return Promise.resolve(
+            clientEventId === "c1" && asked.length === 1
+              ? { kind: "admitted" }
+              : { kind: "busy", retryAfterMs: 60_000 },
+          );
+        },
+        () => {
+          throw new Error("Nothing has settled");
+        },
+        () => {},
+        (error) => {
+          throw error;
+        },
+      );
+      expect(asked).toEqual(["c1", "c2"]);
+      await time.tickAsync(59_999);
+      await time.runMicrotasks();
+      expect(asked).toHaveLength(2);
+      await time.tickAsync(1);
+      await time.runMicrotasks();
+      expect(asked).toHaveLength(3);
+      queue.stopRecovery();
+    });
+
     it("holds admitted events on reconnect and resumes the same bytes only after a conclusive miss", async () => {
       const { queue, event, open } = await restart(false);
       const lookup = (state: SettledState) =>
