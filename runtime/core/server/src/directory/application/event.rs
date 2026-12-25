@@ -12,7 +12,7 @@ use crate::{
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
-        routing::{Publication, RuleWriter},
+        routing::{NOBODY, Publication, RuleWriter},
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
@@ -53,8 +53,8 @@ use super::{
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
-pub(in crate::directory) use issues::RuleRetry;
-pub(super) use issues::{RuleKey, Settled};
+pub(super) use issues::Settled;
+pub(in crate::directory) use issues::{RuleKey, RuleRetry};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
@@ -4810,9 +4810,9 @@ impl Live {
                 .application
                 .directory
                 .upgrade()
-                .map(|d| d.catalog.rule_wakes(space, true))
+                .map(|d| d.catalog.causes_rules(space))
                 .transpose()?
-                .is_some_and(|ids| !ids.is_empty())
+                .unwrap_or_default()
         {
             replies.truncate(1);
             more = true;
@@ -4897,9 +4897,15 @@ impl Live {
             // first who may write of those who waited for it.
             let writes =
                 |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
-            let person = reply.causes.iter().find(writes).or(reply.causes.first());
-            let person = person.copied().unwrap_or(reply.request.principal);
-            self.application.response_writer = Some(RuleWriter::new(person, None));
+            let mut people = reply.causes.iter().filter(|&&person| person != NOBODY);
+            let first = people.clone().next();
+            let person = people.find(writes).or(first).copied();
+            let nobody = person.is_none() && !reply.causes.is_empty();
+            let person = person.unwrap_or(reply.request.principal);
+            self.application.response_writer = Some(match nobody {
+                true => RuleWriter::ended(person),
+                false => RuleWriter::new(person, None),
+            });
             let mut installed = reply.installation(&self, registry)?.ready();
             let lost = installed.is_none() && reply.target.owning_row.is_some();
             if lost {
@@ -5128,6 +5134,7 @@ fn refused_export_upload_leaves_no_classes() -> HostResult<()> {
         upload: Some(Box::new(Upload {
             id: [3; 32],
             received_at: 7,
+            from_address: false,
         })),
     };
     let shape =

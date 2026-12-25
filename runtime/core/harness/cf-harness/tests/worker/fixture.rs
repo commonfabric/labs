@@ -45,6 +45,11 @@ pub const RENEW: u32 = 2;
 pub const RESULT: u32 = 3;
 pub const PROGRESS: u32 = 4;
 pub const PROMPT: &str = "Order two loaves.";
+/// The reason that ends a request whose profile may not see its space.
+pub const PRIVATE_SPACE: &str = "Your agent did not run. Not everyone can read this space, and \
+    your agent's settings admit only what everyone can read. To let it work here, name yourself \
+    in the profile's `ceiling` and in the gateway's `service` label. The command `cf-harness \
+    config person` does both.";
 const INSTANCE: [u8; 32] = [9; 32];
 const SPACE: [u8; 32] = [8; 32];
 const PLAN: PlanHash = PlanHash([7; 32]);
@@ -193,7 +198,7 @@ impl Pattern {
             space: self.space.clone(),
         };
         worker.subscribe(self);
-        if self.trigger.is_some() {
+        if self.trigger.is_some() || !self.space.confidentiality.is_empty() {
             // Keep the subscription alive while the worker uses its
             // response-bound session for the result.
             let (ws, elevated, anchor) = self.open(signer);
