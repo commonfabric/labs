@@ -43,7 +43,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 37 | A plan from an older compiler is compiled again |  | session "updates-server-recompile" | | ☐ | | | ☐ | ☐ | after #11237; the owner first counts which compiler changes save work |
 | 38 | The rows of a short list go to the page |  | session "incremental-views" |  | ☐ |  |  | ☐ | ☐ | step 1 of the plan in #11304. A trial for patterns without confidential fields is dropped: the same bytes, rows and times on three showcases, and two of the benchmark's pages broke. The others wait for the ruling of REPLICA-10 |
 | 39 | A verb that a parent passes in can be predicted |  |  | | ☐ | | | ☐ | ☐ | not started; part of step 2 of #11304 |
-| 40 | The first view is drawn from the server's list of changes |  | Showcase confirmer | `claude/first-view-drawn-at-once` | ☐ | #11361 |  | ☐ | ☐ | CI green; first content of four showcases after about 130 to 270 ms instead of 230 to 560, with 35 to 50% more bytes; last review |
+| 40 | The first view is drawn from the server's list of changes |  | Showcase confirmer | `claude/first-view-drawn-at-once` | ☐ | #11361 |  | ☐ | ☐ | CI green; reviewed; opened again, the content of four showcases shows after 144 to 330 ms instead of 234 to 561, with a third to a half more bytes; one complete run is left |
 | 41 | The first message is smaller |  | Showcase confirmer | `claude/keep-plans` | ☐ | #11373 |  | ☐ | ☐ | building: a draft on top of #11361; the browser keeps plans, which are 71% of the largest first message; compression waits for an answer in the specification |
 | 42 | Unchanged views and parts are not computed again |  | Showcase confirmer (opening), session "rules-and-time" (rest) |  | ☐ |  |  | ☐ | ☐ | an opening with unchanged data reuses the finished view: designed, and being measured before it is built; saves 38 to 133 ms on three showcases |
 | 43 | A finished view is checked once |  |  | | ☐ | | | ☐ | ☐ | not started; CFC code |
@@ -60,9 +60,11 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 54 | The compiler refuses an element that no renderer has | | | | ☐ | | | ☐ | ☐ | not started; `cf-link-preview` is one, so the Remove button of Bookmarks cannot be reached with the mouse |
 | 55 | A page asks again when the server was too busy for its first view | | Showcase confirmer | `claude/busy-first-view` | ✅ | #11376 | `f471e5ced9` | ✅ | ✅ | merged as `038fd5155b`; the page stayed empty until a reload |
 | 56 | A page that opens slowly says that it is loading |  | Showcase confirmer | `claude/page-loading-sign` | ✅ | #11377 |  | ☐ | ✅ | merged as `eef11f290f`; still to be seen in Chrome |
-| 57 | A press leaves before the page is computed again | | Showcase confirmer | `claude/press-without-redraw` | ☐ | | | ☐ | ☐ | building; saves about 25 ms per press on large pages |
-| 58 | An answer does not send unchanged parts again | | Showcase confirmer | `claude/shell-reuses-unchanged-parts` | ☐ | | | ☐ | ☐ | building; a press on Two Sleeves receives 44 KB instead of 342 |
-| 59 | A page whose first connection breaks connects again | | Showcase confirmer | `claude/empty-page-reconnects` | ☐ | #11379 | | ☐ | ☐ | CI green; being joined with item 35 |
+| 57 | A press leaves before the page is computed again | | Showcase confirmer | `claude/press-without-redraw` | ☐ | #11384 | | ☐ | ☐ | a draft; saves about 25 ms per press on large pages |
+| 58 | An answer does not send unchanged parts again | | Showcase confirmer | `claude/shell-reuses-unchanged-parts` | ☐ | #11385 | | ☐ | ☐ | a draft; a press on Two Sleeves receives 44 KB instead of 342 |
+| 59 | A page whose first connection breaks connects again | | Showcase confirmer | `claude/empty-page-reconnects` | ☐ | #11379 | | ☐ | ☐ | joined with item 35; CI running |
+| 60 | An answer draws only the parts that changed | | Showcase confirmer | `claude/repaint-changed-parts` | ☐ | | | ☐ | ☐ | building; with twelve parts, a change of one computes two queries |
+| 61 | A style text is checked once | | Showcase confirmer | `claude/cheaper-style-check` | ☐ | #11387 | | ☐ | ☐ | a draft; the check was 19 of 48 ms of painting per press on Two Sleeves |
 
 Items 34 to 45 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
 [latency.md](latency.md).
@@ -1068,3 +1070,28 @@ with content does.
 
 **Done when** a page whose first connection is cut shows its content without a
 reload, and starts no second worker.
+
+### 60. An answer draws only the parts that changed
+
+**What happens now.** After each answer the browser reads, checks and draws
+every embedded part of the page again, also a part whose data is the same as
+before. On Two Sleeves an answer costs about 24 ms of painting for this reason.
+
+**What it should do.** The browser keeps the drawing of each part. It computes a
+part again if its data or its place changed, if something it uses to decide what
+the reader may see changed, or if a label or a date period ended since the last
+paint.
+
+**Done when** an answer that changes one part computes the page and that part,
+independent of the number of parts, and a part whose label ended disappears.
+
+### 61. A style text is checked once
+
+**What happens now.** Each paint checks every computed style text again. The
+server does the same when it composes embedded parts.
+
+**What it should do.** The core keeps a limited number of accepted texts and
+compares with them first. The check does not change.
+
+**Done when** a second paint of a page checks no style text that the first one
+accepted.
