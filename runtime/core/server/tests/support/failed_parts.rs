@@ -111,8 +111,9 @@ export const Page = pattern((s:PatternState<State>)=>({
 async fn an_older_browser_gets_an_empty_place_for_a_part_that_cannot_be_drawn() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let (mut owner, space) = setup(&server).await;
-    let lock = save_with(&mut owner, space, &page("", ADDED), 1, lineage(1)).await;
+    let source = page("", ADDED);
+    let modules = [("main.tsx", source.as_str())];
+    let (mut owner, lock, space) = save_first(&server, 1, 1, "main.tsx", &modules, true).await;
     // The part needs more than its limit until somebody writes the text.
     let content = r#"{`length ${"x".repeat(s.text==="empty" ? 20000000 : 4).length}`}"#;
     let part = adder("{text:string;secret:string}", content);
