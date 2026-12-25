@@ -2876,9 +2876,9 @@ impl Writer<'_> {
         Ok(!ready)
     }
 
-    /// Numbers a bounded batch of the rows that follow `after` in the order of
-    /// their identifiers, and returns the last of them. A row keeps a number
-    /// that it has. `space` leaves out the rows of a person or a session.
+    /// Numbers those of the next `rows` rows after `after`, in the order of
+    /// their identifiers, that have no number, and returns the last of them.
+    /// `space` leaves out the rows of a person or a session.
     pub fn number_text_rows(
         &self,
         relation: RelationKey,
@@ -2902,8 +2902,11 @@ impl Writer<'_> {
             };
             db.execute(
                 &format!(
-                    "INSERT OR IGNORE INTO search_rows(relation,id)
-                     SELECT ?, id FROM {table} WHERE id > ? AND id <= ? {own} ORDER BY id"
+                    "INSERT INTO search_rows(relation,id)
+                     SELECT ?1, id FROM {table} AS t WHERE id > ?2 AND id <= ?3 {own}
+                       AND NOT EXISTS (
+                         SELECT 1 FROM search_rows WHERE relation = ?1 AND id = t.id)
+                     ORDER BY id"
                 ),
                 params![relation.relation.0, after, last],
             )?;

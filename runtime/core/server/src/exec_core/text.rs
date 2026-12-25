@@ -239,16 +239,23 @@ fn fill(
     definition: &[u8],
 ) -> binding::Result<()> {
     let directory = site.index.id >= DIRECTORY_BASE;
-    let mut numbered = Vec::new();
-    while let Some(last) =
-        store.write(|w| w.number_text_rows(relation, &numbered, directory, 4096))?
-    {
-        numbered = last;
+    let (mut numbered, mut rows) = (Vec::new(), 4096);
+    loop {
+        // Identifiers are in no order, so between the numbers of a long list
+        // nearly each of them can change a page of its own.
+        match store.write(|w| w.number_text_rows(relation, &numbered, directory, rows)) {
+            Err(Error::WalBudgetExceeded) if rows > 1 => rows /= 2,
+            last => match last? {
+                Some(last) => numbered = last,
+                None => break,
+            },
+        }
     }
     let mut reader = store.reader()?;
     let mut batches = Batches::default();
-    let mut through = 0;
-    while let Some((last, rows)) = reader.read(|s| s.text_backfill(relation, through))? {
+    let range = reader.read(|s| s.text_number_range(relation))?;
+    let (mut through, end) = range.map_or((0, 0), |(first, end)| (first - 1, end));
+    while let Some((last, rows)) = reader.read(|s| s.text_backfill(relation, through, end))? {
         through = last;
         batches.write(store, &rows, |w, row| change(w, site, None, Some(row)))?;
     }
@@ -400,7 +407,7 @@ fn prepare(store: &mut Store, site: &Site, definition: &[u8]) -> binding::Result
 /// done its work for nothing, so the next ones keep the size that fitted.
 struct Batches {
     rows: usize,
-    /// The batches of this size that were written since it last changed.
+    /// The batches that were written since the size last changed.
     written: u32,
 }
 
@@ -1960,7 +1967,7 @@ pub(crate) mod tests {
     }
 
     /// A store whose rows arrived in another order than that of their
-    /// identifiers.
+    /// identifiers. Every fifth row belongs to a person.
     fn unindexed(path: &std::path::Path, plan: &ExecutablePlan, rows: u32) -> Store {
         let mut store = Store::open(path).unwrap();
         let relation = key(plan, REL);
@@ -1971,7 +1978,8 @@ pub(crate) mod tests {
                 for n in 0..rows {
                     let mut id = [0; 32];
                     id[..4].copy_from_slice(&n.wrapping_mul(0x9E37_79B1).to_be_bytes());
-                    let mut row = empty(id, [(n % 3) as u8; 32], 0, &indexes);
+                    let person = u32::from(n % 5 == 0);
+                    let mut row = empty(id, [(n % 3) as u8; 32], person, &indexes);
                     let value = format!("alpha w{} n{n}", n % 7);
                     row.fields
                         .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
@@ -2038,7 +2046,7 @@ pub(crate) mod tests {
             })
             .unwrap();
         let expected = entries(&path);
-        assert_eq!(expected[0].len(), 300);
+        assert_eq!(expected[0].len(), 240);
 
         // A server that stops leaves some of the numbers, or some entries.
         for (numbers, added) in [(0, 0), (100, 0), (300, 100)] {
@@ -2065,27 +2073,67 @@ pub(crate) mod tests {
         }
     }
 
+    /// Patterns number their relations on their own, so two lists can share a
+    /// relation number, and with it the order of the identifiers.
+    #[test]
+    fn rows_are_numbered_between_the_numbers_of_a_long_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let mut store = unindexed(&path, &plan, 4096);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO search_rows(relation, id)
+             WITH RECURSIVE other(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM other LIMIT 100000)
+             SELECT ?, randomblob(32) FROM other",
+            [REL.0],
+        )
+        .unwrap();
+        let before = store.wal_budget_rollbacks();
+        let hash = executable_hash(&plan).unwrap();
+        let sites =
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
+                .unwrap();
+        assert!(store.wal_budget_rollbacks() > before);
+        let site = &sites.sites[&plan.header.lineage][&QUERY];
+        let members: u32 = db
+            .query_row(
+                "SELECT count(*) FROM search_members WHERE idx = ?",
+                [site.index.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(members, (0..4096).filter(|n| n % 5 != 0).count() as u32);
+    }
+
     #[test]
     fn a_build_keeps_the_batch_size_that_fits_one_transaction() {
         let dir = tempfile::tempdir().unwrap();
         let plan = search_plan();
+        let mut store = unindexed(&dir.path().join("db"), &plan, 0);
         let relation = key(&plan, REL);
-        let definition = Layout::Directory.definition(
-            plan.header.lineage,
-            executable_hash(&plan).unwrap(),
-            QUERY,
-        );
-        let mut store = Store::open(dir.path().join("db")).unwrap();
-        let mut site = large_backfill(&mut store, &plan, 0);
+        let indexes = store.indexes(relation).unwrap();
+        let rows: Vec<Row> = (0..1024_u32)
+            .map(|n| {
+                let mut id = [0; 32];
+                id[..4].copy_from_slice(&n.to_be_bytes());
+                let mut row = empty(id, [0; 32], 0, &indexes);
+                let value = format!("{n:04}{}", "x".repeat(16 * 1024));
+                row.fields
+                    .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
+                row
+            })
+            .collect();
         let before = store.wal_budget_rollbacks();
-        build_directory_site(&mut store, relation, &mut site, &definition).unwrap();
+        Batches::default()
+            .write(&mut store, &rows, |w, row| w.upsert(relation, row))
+            .unwrap();
         let undone = store.wal_budget_rollbacks() - before;
-        // Halving finds the size once, and not again for each part of the rows.
-        assert!(
-            (1..=6).contains(&undone),
-            "{undone} transactions were undone"
-        );
-        assert_matches_scan(&store, &plan, &[(QUERY, site)].into(), Some(1000));
+        // Each row takes four pages or more, so at most 64 fit. Halving finds
+        // the size once, and not again for each half of the rows.
+        assert!((4..=6).contains(&undone), "{undone} were undone");
+        let stored = store.read(|s| s.scan_relation(relation)).unwrap();
+        assert_eq!(stored.len(), 1024);
     }
 
     #[test]
