@@ -55,7 +55,7 @@ rules and the commit.
 | Edits of collaborative text (`EDIT`) | yes | no | own code |
 | A handler whose result opens an instance (`opened_handlers`) | no | yes | no code for it |
 | A refresh of a control (`is_refresh`) | its pages | its pages | no |
-| An event formed under an earlier plan (`upgraded_plan`) | yes | yes | no |
+| An event formed under an earlier plan (`upgraded_plan`, which finds each argument by its name where both plans state names) | yes | yes | no |
 
 **Roles.** `page_role` asks for `writer` before it runs a handler that is not an
 exported verb, unless the handler only calls verbs and writes `PerSession` rows
