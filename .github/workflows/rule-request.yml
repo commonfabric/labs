@@ -17,12 +17,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [unit tests, places, clippy]
+        check: [agent chain]
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: cb2f250bf6856cef45a496cf2507a4af6c34601a
+          ref: f862f5bf265c4849205bb0c35d2e8acc39257fb1
           fetch-depth: 0
           persist-credentials: false
       - name: ♻️ Restore the runtime's Rust dependencies
@@ -41,6 +41,7 @@ jobs:
           case "$CHECK" in
             "new tests") t --lib -- asks_a_model an_answer_starts_an_agent ;;
             "unit tests") t --lib ;;
+            "agent chain") cargo test --locked -p cf-harness --test worker -- an_agent_works_on_its_own_results --nocapture ;;
             "places") t --test places ;;
             "engine") cargo test --locked -p commonfabric-core-exec && cargo clippy --locked -p commonfabric-core-exec --all-targets -- -D warnings ;;
             "engine lint") cargo clippy --locked -p commonfabric-core-exec --all-targets -- -D warnings ;;
