@@ -82,8 +82,11 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
             "const row = { size: 2, note: t, color: \"red\" }; s.text = size(row) + either(row) + either(null);",
         ),
         (
-            "const name = (n: number, t = n > 2 ? \"big\" : \"small\") => t;",
-            "s.text = name(i) + name(i, t);",
+            "type Kind = \"a\" | \"b\"; \
+             const name = (n: number, t = n > 2 ? \"big\" : \"small\") => t; \
+             const only = (kind: Kind) => kind === \"a\" ? 1 : 2; \
+             const both = (kind: Kind, other = kind) => only(kind) + only(other);",
+            "s.text = name(i) + name(i, t); s.size = both(\"a\") + both(\"a\", \"b\");",
         ),
         (
             "type Row = { size: number; note?: string };",

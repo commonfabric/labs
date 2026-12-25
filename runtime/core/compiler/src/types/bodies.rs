@@ -328,7 +328,13 @@ impl<'a> Checker<'a, '_> {
                 }
                 ty
             } else if let (None, Some(e)) = (context.get(i), &param.initializer) {
-                self.expr(e, None)?.broad()
+                let ty = self.expr(e, None)?.wide();
+                // A text that is written here does not limit the parameter to it.
+                if ty.string_enum() && written(e) {
+                    T::String
+                } else {
+                    ty
+                }
             } else {
                 context
                     .get(i)
@@ -927,6 +933,15 @@ fn single(ty: &Ty) -> bool {
         ty,
         T::Literal(_) | T::Numeric(_) | T::IntLiteral(_) | T::Boolean(_) | T::Undefined | T::Null
     )
+}
+
+/// Whether each value that `e` can give is a text that stands in it.
+fn written(e: &Expression) -> bool {
+    match e.get_inner_expression() {
+        Expression::StringLiteral(_) => true,
+        Expression::ConditionalExpression(c) => written(&c.consequent) && written(&c.alternate),
+        _ => false,
+    }
 }
 
 /// Whether the cases of a `switch` can name every value of the type. A string

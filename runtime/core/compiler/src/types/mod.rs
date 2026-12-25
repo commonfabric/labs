@@ -357,16 +357,6 @@ impl Ty {
             _ => self.clone(),
         }
     }
-    /// The type of a variable that starts with this value and that no type is
-    /// declared for. It admits every text where the value is one of several.
-    fn broad(&self) -> Self {
-        match self {
-            Self::Optional(value) => value.broad().optional(),
-            Self::Nullable(value) => Self::Nullable(value.broad().into()),
-            value if value.string_enum() => Self::String,
-            value => value.wide(),
-        }
-    }
     pub(crate) fn text_change() -> Self {
         Self::record([
             ("from", T::Number),
