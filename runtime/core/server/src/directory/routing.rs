@@ -16292,7 +16292,15 @@ export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
         let wall = RuleSpace::install(directory, peer, code, |_| {}).await?;
         let board = RuleSpace::install_seeded(directory, peer, 9, BOARD, |_| {}).await?;
         let shared = &directory.shared;
-        shared.turn(board.id).await?.slot.wake(shared, board.id)?;
+        let mut turn = shared.turn(board.id).await?;
+        turn.slot.wake(shared, board.id)?;
+        // A handler can store a value of another space in a list for everybody
+        // only if everybody may read that space.
+        board.edit(shared, &mut turn, |store| {
+            use commonfabric_core_exec::space_instance::Subject;
+            Ok(store.set_member(Subject::Everyone, Some(Role::Reader))?)
+        })?;
+        drop(turn);
         peer.ids.lock().unwrap().sent(board.id, board.instance);
         let reference = commonfabric_core_protocol::argument::Argument::ExternalInstance {
             space: board.id,
