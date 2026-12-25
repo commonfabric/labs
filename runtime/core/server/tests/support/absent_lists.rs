@@ -181,14 +181,14 @@ const CHOICE: &str = r#"
 import {handler,pattern,UI,type Confidential,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
 type Board = InstanceRef<{items:{title:string}[]}>;
-type State = {board?:Confidential<Board,Owner>; secret:Confidential<Default<number,0>,Owner>};
+type State = {kept:Default<string,"kept">; board?:Confidential<Board,Owner>; secret:Confidential<Default<number,0>,Owner>};
 const choose = handler<{secret:number},State>(({secret},s)=>{
     s.secret = secret;
     s.board = s.secret > 3 ? undefined : s.board;
 });
 const Page = pattern((s:PatternState<State>)=>({
     choose:choose(s),
-    [UI]:<main><p>kept</p><ul>{s.board?.items.map((x)=><li>{x.title}</li>)}</ul></main>
+    [UI]:<main><p>{s.kept}</p><ul>{s.board?.items.map((x)=><li>{x.title}</li>)}</ul></main>
 }));
 export default Page;
 "#;
@@ -258,7 +258,7 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
 }));
 "#;
     let mut wrong = vec![];
-    for rooted in [false, true] {
+    for (rooted, count) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
@@ -272,19 +272,17 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
         let title = text("My card");
         let named = ("board", Value::Ref(board.1));
         let fields = [("title", title), named];
-        for (n, count) in [(10, 1), (20, 2)] {
-            let card = instance(&mut owner, space, &card, n, &fields[..count]).await;
-            let field = [("card", Value::Ref(card.1))];
-            let app = instance(&mut owner, space, &host, n + 1, &field).await;
-            if rooted {
-                designate(&mut owner, app).await;
-            }
-            let reply = read(&server, 1, app, &host).await;
-            let reply = reply.encode().unwrap();
-            let seen = ["My card", "Ann"].map(|text| times(&reply, text).min(1));
-            if seen != [1, count - 1] {
-                wrong.push((rooted, count, seen));
-            }
+        let card = instance(&mut owner, space, &card, 10, &fields[..count]).await;
+        let field = [("card", Value::Ref(card.1))];
+        let app = instance(&mut owner, space, &host, 11, &field).await;
+        if rooted {
+            designate(&mut owner, app).await;
+        }
+        let reply = read(&server, 1, app, &host).await;
+        let reply = reply.encode().unwrap();
+        let seen = ["My card", "Ann"].map(|text| times(&reply, text).min(1));
+        if seen != [1, count - 1] {
+            wrong.push((rooted, count, seen));
         }
         server.stop().await;
     }
@@ -334,4 +332,33 @@ async fn temporary_required_in_a_part_with_a_tab_field() {
 #[tokio::test]
 async fn temporary_required_beside_an_editor() {
     required("", "<cf-code-editor $value={s.body}/>").await;
+}
+
+/// TEMPORARY: a text of an instance in a part beside a text editor.
+#[tokio::test]
+async fn temporary_text_beside_an_editor() {
+    let source = r#"
+import {pattern,UI,type Default,type InstanceRef,type PatternState,type Text} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{title:string}>;
+const Part = pattern((s:PatternState<{card:Card}>)=>({[UI]:<b>{s.card.title}</b>}));
+const Page = pattern((s:PatternState<{card:Card; body:Default<Text,"">}>)=>({
+    [UI]:<main><cf-code-editor $value={s.body}/><Part card={s.card}/></main>
+}));
+export default Page;
+"#;
+    const CARD: &str = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let near = pattern(&mut owner, space, CARD, 2).await;
+    let card = instance(&mut owner, space, &near, 3, &[("title", text("Ann"))]).await;
+    let page = pattern(&mut owner, space, source, 5).await;
+    let field = [("card", Value::Ref(card.1))];
+    let app = instance(&mut owner, space, &page, 6, &field).await;
+    let (_tab, render) = Tab::open(&server, "text", app, &page).await;
+    assert_eq!(times(&render, "Ann"), 1);
 }
