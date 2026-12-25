@@ -39,6 +39,23 @@ function coordinates(value: string): string[] | undefined {
   return values.every(coordinate) ? values : undefined;
 }
 
+/** Accepts up to eight calls in the notation of SVG, without units. */
+function transform(value: string) {
+  const calls = value.split(")");
+  const separators = /^[\t\n\f\r ,]+/;
+  return calls.pop()!.replace(separators, "") === "" &&
+    calls.length > 0 && calls.length <= 8 &&
+    calls.every((call) => {
+      const [, name, text] =
+        /^([a-z]+)\(([^(]*)$/.exec(call.replace(separators, "")) ?? [];
+      const count = coordinates(text ?? "")?.length;
+      return name === "rotate"
+        ? count === 1 || count === 3
+        : (name === "translate" || name === "scale") &&
+          (count === 1 || count === 2);
+    });
+}
+
 /**
  * Accepts geometry and paint with no CSS functions, and what names or hides
  * the drawing for assistive technology. The plan verifier accepts the same
@@ -55,6 +72,7 @@ const checks: ReadonlyMap<string, (value: string) => boolean> = new Map([
   ["opacity", unit],
   ["fill-opacity", unit],
   ["stroke-opacity", unit],
+  ["transform", transform],
   ["viewBox", (value) => coordinates(value)?.length === 4],
   ["points", (value) => {
     const count = coordinates(value)?.length ?? 0;
