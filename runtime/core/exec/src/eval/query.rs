@@ -2453,7 +2453,10 @@ impl Read<'_, '_> {
     }
 
     fn parameter(&mut self, id: ParameterId, params: &Params<'_>) -> Result<Datum, Refusal> {
-        let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
+        let (declaration, value) = params.get(&id).ok_or_else(|| {
+            super::types::trace_debug(&format!("no parameter {id:?}"));
+            Refusal::InvalidInput
+        })?;
         if self.evaluator.world.reasons.contains_key(&id) {
             return Err(Refusal::Refused);
         }
@@ -2543,7 +2546,10 @@ impl Read<'_, '_> {
         path: &[FieldId],
         params: &Params<'_>,
     ) -> Result<Datum, Refusal> {
-        let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
+        let (declaration, value) = params.get(&id).ok_or_else(|| {
+            super::types::trace_debug(&format!("no parameter {id:?}"));
+            Refusal::InvalidInput
+        })?;
         let mut ty = declaration.ty;
         let mut value = match self.evaluator.world.reasons.get(&id) {
             Some(reason) => reason.clone(),
@@ -3430,7 +3436,10 @@ impl Evaluator<'_> {
         labels: &mut LabelDictionary,
     ) -> Result<Datum, Refusal> {
         self.parameter_value(id, parameter, caller, labels)?
-            .ok_or(Refusal::InvalidInput)
+            .ok_or_else(|| {
+                super::types::trace_debug(&format!("no value for {parameter:?}"));
+                Refusal::InvalidInput
+            })
     }
 
     /// Resolves parameters in signature order. A label expression can

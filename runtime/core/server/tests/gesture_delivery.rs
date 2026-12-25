@@ -704,7 +704,7 @@ const Memo = pattern((s: PatternState<{ text: string; OWN }>) => ({
 export default pattern((s: PatternState<State>) => ({
   [UI]: <main><button onClick={add(s)}>Add</button><h2>Pear</h2><Memo text={s.note} /></main>,
 }));"#
-        .replace("OWNER", &socket::key(1).did().to_string());
+        .replace("OWNER", socket::key(1).did().as_ref());
     // The browser draws a part, and the server one that has a field of its own.
     for own in ["", "presses: PerSession<Default<number, 0>>;"] {
         let mut app = Harness::install(compile(&source.replace("OWN", own)), &[1, 2]).await;
