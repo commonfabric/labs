@@ -447,6 +447,7 @@ pub(super) struct Origins {
 impl Origins {
     pub(super) fn new(expected: &[Expected], page: u32) -> Self {
         let mut origins = Self::default();
+        let expected = &expected[..0];
         let mut seen = PlanSet::new();
         for was in expected {
             // The first one that is left is what this page expected.
