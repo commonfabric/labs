@@ -5981,9 +5981,11 @@ export const Book = pattern((s:PatternState<State>)=>({
         };
         let limit = std::time::Duration::from_secs(30);
         let change = parse_lenient(&format!("{page}/change"), None)?;
+        client.set_busy_retry(None);
         let reply = client
             .call(&change, json!({}), [77; 32], &mut |_| Ok(false))
             .await?;
+        client.set_busy_retry(Some(BusyRetry::default()));
         if fenced {
             assert_eq!(reply["status"], "committed", "{reply}");
             let gaps = tokio::time::timeout(limit, until(reader, "Changed")).await?;
@@ -5996,9 +5998,7 @@ export const Book = pattern((s:PatternState<State>)=>({
             // The press waits for the space. The page does not lose the title.
             assert_eq!(reply["status"], "busy", "{reply}");
             drop(closed);
-            let reply = client
-                .call(&change, json!({}), [77; 32], &mut |_| Ok(false))
-                .await?;
+            let reply = client.replay([77; 32]).await?;
             assert_eq!(reply["status"], "committed", "{reply}");
             let gaps = tokio::time::timeout(limit, until(reader, "Changed")).await?;
             assert_eq!(gaps, []);
