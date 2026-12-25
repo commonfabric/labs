@@ -865,13 +865,6 @@ impl Live {
         })
     }
 
-    /// Whether an event can meet an instance of another space: one that this
-    /// space has stored, or one that the person's Home names.
-    pub(in crate::directory) fn names_elsewhere(&self, plan: &ExecutablePlan) -> bool {
-        let mut reader = self.reader.borrow_mut();
-        reads_home(plan) || reader.read(|s| s.has_external_instances()).unwrap_or(true)
-    }
-
     /// Whether an event could not read other spaces at one state, and this
     /// server serves all of those spaces.
     pub(super) fn missed_local_sources(&self) -> bool {

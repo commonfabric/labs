@@ -872,7 +872,11 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         }
         let held = reads.reserved.contains_key(&target.space);
         let Some(turn) = reads.target(&directory, target.space) else {
-            return Ok(Err(reads.absence(&directory, &target)));
+            let reason = reads.absence(&directory, &target);
+            if !display && matches!(reason, UnavailableReason::Syncing) {
+                world.withheld.instance(handle, target.space);
+            }
+            return Ok(Err(reason));
         };
         let Some(remote) = turn.slot.live.as_ref() else {
             return refused;
@@ -947,7 +951,12 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                 refused
             }
             // Another source on the path is busy or shows a different cut.
-            _ if !ready => Ok(Err(UnavailableReason::Syncing)),
+            _ if !ready => {
+                if !display {
+                    world.withheld.instance(handle, target.space);
+                }
+                Ok(Err(UnavailableReason::Syncing))
+            }
             _ => Ok(Err(reads.absence(&directory, &target))),
         }
     }
@@ -1053,16 +1062,13 @@ pub(super) fn invocation(
                     .any(|r| matches!(r.principal, RulePrincipal::Writer { .. })))
     });
     // The queue settles every event it runs. The directory writer can leave
-    // one unsettled while it lacks an instance on another server, or in a space
-    // that is closed. It takes no event that depends on an earlier one.
+    // one unsettled while it lacks an instance on another server.
     let references = !installed.plan.interface.requires.is_empty()
-        && event.dependencies.is_empty()
-        && (live.application.homes.closed.any() && live.names_elsewhere(&installed.plan)
-            || live
-                .application
-                .directory
-                .upgrade()
-                .is_some_and(|directory| directory.remote.connected()))
+        && live
+            .application
+            .directory
+            .upgrade()
+            .is_some_and(|directory| directory.remote.connected())
         && live.has_presentation(peer, 0, instance, &installed);
     // The queue commits only the events of writers.
     let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer)
@@ -1298,6 +1304,7 @@ impl Live {
         policy: &CreationPolicy,
         permit: &mut Option<crate::interconnect::WritePermit>,
         refused: &mut Option<crate::interconnect::GateRefusal>,
+        repeats: &mut bool,
     ) -> HostResult<Self> {
         let id = self.core.space_id();
         let root = self.reader.borrow_mut().read(|s| s.root_instance())?;
@@ -1539,6 +1546,18 @@ impl Live {
                         },
                     );
                 }
+            }
+            let unread = engine.core.borrow().take_unread();
+            if let Some(space) = unread {
+                self.finish_links();
+                self.application.busy_sources.get_mut().insert(space);
+                let outcome =
+                    self.before_admission(peer, crate::protocol::ReasonClass::Unavailable);
+                *repeats = matches!(outcome, crate::protocol::Outcome::Busy { .. });
+                for reply in &mut replies {
+                    reply.kind = outcome.clone();
+                }
+                self.application.forget_reads();
             }
             self.release_frames(
                 replies.into_iter().map(|reply| (peer.as_ref(), reply)),
