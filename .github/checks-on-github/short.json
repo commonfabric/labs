@@ -1,8 +1,29 @@
 [
     {
         "pulls": [
-            11218
+            11307,
+            11161
         ],
+        "kinds": [
+            "previous deployment",
+            "rust 1/3",
+            "rust 2/3",
+            "rust 3/3",
+            "clippy",
+            "own checks"
+        ],
+        "previous": [
+            "ecdc203f2a"
+        ],
+        "extra": [
+            "patterns"
+        ]
+    },
+    {
+        "pulls": [
+            "11191-with-main"
+        ],
+        "commit": "ba89047a4bd292fefa881a5a9ee37fa6fe2bc7aa",
         "kinds": [
             "previous deployment",
             "rust 1/2",
