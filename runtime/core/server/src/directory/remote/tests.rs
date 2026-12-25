@@ -1330,6 +1330,33 @@ async fn a_view_tells_a_value_that_can_still_arrive_from_a_refused_one() -> Host
     Ok(())
 }
 
+/// A grant takes nothing from the access that the session has by itself.
+#[tokio::test]
+async fn a_session_with_a_limited_grant_reads_another_server_as_itself() -> HostResult<()> {
+    let host = Host::new(ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    let add = host.remote("addProfile", 1);
+    committed(host.settle(&mut client, add).await?);
+    let user = |principal| Atom::User(did(principal));
+    let own = user(&client.peer.session.principal.0);
+    let ends = vec![Atom::Expires(crate::lifecycle::now() / 1000 + 3600)];
+    for (readers, expected) in [
+        (vec![own, user(&[9; 32])], "Ada"),
+        (vec![user(&[9; 32])], "unavailable"),
+    ] {
+        host.peers.answer(ready(ExportImage {
+            audience: Label {
+                confidentiality: vec![readers, ends.clone()],
+                ..Default::default()
+            },
+            ..profile("Ada", 1)
+        }));
+        let mut viewer = host.open_session(AuthorityCase::ReadsPublicFor(9, ELSEWHERE));
+        assert_eq!(host.subscribe(&mut viewer, "names").await?, [expected]);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_view_tells_a_closed_space_from_one_that_nothing_shows_to_exist() -> HostResult<()> {
     let host = Host::new(ready(profile("Ada", 1))).await?;

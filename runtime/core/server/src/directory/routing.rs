@@ -407,10 +407,9 @@ impl Peer {
     }
 
     /// Whether a page with this clearance shows what the readers of another space
-    /// share, whose label is `audience`. A session that reads the space for a person
-    /// (IDENT-24) needs a page that may show the person's values, and a grant whose
-    /// bound holds them. For any other page it reads the space as its own profile.
-    /// The label can also have an expiry, and the page decides about that.
+    /// share, whose label is `audience`. The clearance has the person whom the session
+    /// reads for (IDENT-24) if the page may show the person's values, with the limit of
+    /// the grant. For any other page the session reads the space as its own profile.
     pub(super) fn shares(
         &self,
         audience: &commonfabric_core_kernel::Label,
@@ -420,8 +419,7 @@ impl Peer {
         let own = Atom::User(crate::auth::did(&self.session.principal.0));
         let clauses = &audience.confidentiality;
         clauses.iter().all(|readers| readers.contains(&own))
-            || (!self.verified.has_read_grant() || self.verified.admits_read_label(audience))
-                && FactoredLabel::try_from(audience.clone()).is_ok_and(|label| page.allows(&label))
+            || FactoredLabel::try_from(audience.clone()).is_ok_and(|label| page.allows(&label))
     }
 
     pub(super) fn authenticated(&self) -> bool {
@@ -6580,7 +6578,9 @@ pub(super) mod tests {
             scope,
             client: None,
         };
-        let grant = if let AuthorityCase::ReadsFor(issuer, space) = case {
+        let grant = if let AuthorityCase::ReadsFor(issuer, space)
+        | AuthorityCase::ReadsPublicFor(issuer, space) = case
+        {
             use commonfabric_core_identity::{ReadDelegation, ReadsFor, Role};
             let start = crate::lifecycle::now() / 1000 * 1000;
             let grant = ReadDelegation::issue(
@@ -6593,7 +6593,7 @@ pub(super) mod tests {
                     role: Role::Reader,
                     further: false,
                     verbs: Covered::Only(vec![]),
-                    reads: None,
+                    reads: matches!(case, AuthorityCase::ReadsPublicFor(..)).then(Vec::new),
                 },
                 start,
                 Some(start + 60000),
@@ -18745,6 +18745,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Direct,
         Agent,
         ReadsFor(u8, SpaceId),
+        /// The same with a limit that names nobody.
+        ReadsPublicFor(u8, SpaceId),
         Delegate,
         DelegateWriter,
         /// A session that covers one verb.
