@@ -177,19 +177,20 @@ export const Page = pattern((s:PatternState<State>)=>({[UI]:<main>
 
 /// A main page with a public text and one that only the owner may read.
 const MAIN_PAGE: &str = r#"
-import {handler,pattern,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+import {handler,pattern,type Confidential,type Default,type PatternState,type Verb} from "@commonfabric/pattern-language";
 type Own = Confidential<Default<string,"nothing">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>;
 type State = {open:Default<string,"nothing">; own:Own};
+type Output = {open:string; own:Own; write:Verb<{value:string}>; keep:Verb<{value:string}>};
 const write = handler<{value:string},State>(({value},s)=>{s.open=value;});
 const keep = handler<{value:string},State>(({value},s)=>{s.own=value;});
-export const Page = pattern((s:PatternState<State>)=>({
+export const Page = pattern<State,Output>((s:PatternState<State>)=>({
     open:s.open, own:s.own, write:write(s), keep:keep(s)
 }));
 "#;
 
 const PLAIN: &str = r#"
-import {pattern,UI} from "@commonfabric/pattern-language";
-export const Page = pattern(()=>({[UI]:<p>{"plain page"}</p>}));
+import {pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((_s:PatternState<{hits:Default<number,0>}>)=>({[UI]:<p>{"plain page"}</p>}));
 "#;
 
 /// Saves the main page and names one of its instances as the root.
