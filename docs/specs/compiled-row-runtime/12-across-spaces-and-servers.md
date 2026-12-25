@@ -647,7 +647,9 @@ computed is not part of the contract, and neither is the order of the rows.
 
 - **XSPACE-37.** A binding is checked against the contract when it is made
   and when either plan is upgraded. An export that does not satisfy what the
-  consumer's plan expects fails the binding. If a provider passes on the
+  consumer's plan expects fails the binding. The order of an exported list
+  is not part of the contract. An upgrade may change it, and a consumer that
+  needs an order sorts the rows itself. If a provider passes on the
   exports of an input ([LANG-61](02-pattern-language.md)) that leads out of
   the space, or that the check cannot follow for another reason, an upgrade
   is checked against what the provider declares for that input. A verb whose
@@ -659,10 +661,7 @@ computed is not part of the contract, and neither is the order of the rows.
   role for the verb gets the same refusal as before the upgrade. The save, and
   a check of it, have a notice for each binding of an input in the same space,
   which names both patterns and the verb. There is no notice for a caller in
-  another space, for a reference in a row, or for a save on a branch. An
-  upgrade may change the order of a view's rows. Its consumers then read the
-  rows in the new order. A consumer that needs an order sorts the rows
-  itself.
+  another space, for a reference in a row, or for a save on a branch.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
