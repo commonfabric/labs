@@ -449,10 +449,18 @@ impl Core {
                 let reason = read.byte()?;
                 // Not-found has distinct codes for directory and subscription requests.
                 let busy = reason == 1;
-                if busy {
-                    read.u32()?;
-                } else if reason != 0 && reason != 2 + u8::from(sub != 0) {
-                    return Err(Error::Encoding);
+                match reason {
+                    0 | 5 => {}
+                    1 => {
+                        read.u32()?;
+                    }
+                    // The host shows the limit and its value.
+                    4 => {
+                        read.byte()?;
+                        read.u64()?;
+                    }
+                    _ if reason == 2 + u8::from(sub != 0) => {}
+                    _ => return Err(Error::Encoding),
                 }
                 read.finish_message()?;
                 self.browser
@@ -1855,6 +1863,22 @@ mod tests {
             core.deliver(&request),
             b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0"
         );
+    }
+
+    /// A mounted view can be refused at a limit, or for a plan that the server
+    /// cannot run. The host says which.
+    #[test]
+    fn a_refusal_with_a_reason_removes_the_view() {
+        for (reason, detail) in [(4, vec![1, 0, 0, 0, 1, 0, 0, 0, 0]), (5, vec![])] {
+            let mut request = b"CRAB\x01\x06".to_vec();
+            request.extend((21 + detail.len() as u32).to_le_bytes());
+            request.extend(1u64.to_le_bytes());
+            request.extend([7, 0, 0, 0, 1, 0, 0, 0, reason]);
+            request.extend(&detail);
+            request.extend([0; 4]);
+            let reply = Core::default().deliver(&request);
+            assert_eq!(reply, b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0");
+        }
     }
 
     #[test]

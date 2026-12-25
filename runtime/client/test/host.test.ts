@@ -2818,6 +2818,7 @@ describe("host", () => {
       expect(f.text()).toBe("confirmed");
       f.scheduler.advance(1_000);
       const refused = f.transport.subscriptions()[1]!;
+      f.stage([{ kind: "Unmount", instance: 1 }]);
       f.transport.receive({
         kind: "refusal",
         seq: 3n,

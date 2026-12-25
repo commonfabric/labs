@@ -279,7 +279,8 @@ export async function mountPattern(
         // Reconciled events carry only a rollback marker in the render
         // stream. Their caller-visible reason arrives in the receipt.
         onRefused: ({ event, reason }) => {
-          if (event === undefined) refused(reason);
+          // The message about a limit says more than the uniform one.
+          if (event === undefined && !limited.isConnected) refused(reason);
         },
       },
       entryCounter: {

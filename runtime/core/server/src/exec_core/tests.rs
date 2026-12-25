@@ -702,7 +702,7 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
         vec![],
         &changed,
         &mut worlds,
-        &mut vec![],
+        &mut BatchDelivery::default(),
     )?;
     assert_eq!(frame.deltas.len(), 1);
     assert_eq!(count(&core), 2);
