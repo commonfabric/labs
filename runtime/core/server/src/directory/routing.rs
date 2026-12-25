@@ -18733,7 +18733,7 @@ export const Page=pattern((s:PatternState<State>)=>({make:make(s),lend:lend(s)})
         let mut turn = shared.turn(owner.id).await.unwrap();
         owner.act(shared, &mut turn, (1, &peer), "make", None)?;
         let live = turn.slot.live.as_mut().unwrap();
-        let instances = live.core.instances(peer.session.principal)?;
+        let instances = live.core.instances(peer.session.principal).unwrap();
         let mut made = instances
             .iter()
             .map(|view| view.instance_id)
