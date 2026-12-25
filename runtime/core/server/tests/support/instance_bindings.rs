@@ -1528,10 +1528,10 @@ export const Page = pattern((s:PatternState<State>)=>({
     assert_value(&before, text("first"));
     let call = unit_event(&mut owner, app, "two", 4).await;
     let reply = invoke(&mut owner, call).await;
-    assert!(
-        matches!(reply.outcomes[0].kind, Outcome::Refused { .. }),
-        "{reply:?}"
-    );
+    let Outcome::Refused { reason } = &reply.outcomes[0].kind else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(reason.class(), ReasonClass::Policy);
     assert_eq!(ids(&rows(&mut owner, app, names, None).await), ids(&before));
     server.stop().await;
     let data = sharded_path(&dir.path().join("directory/data"), space.0);

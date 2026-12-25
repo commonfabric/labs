@@ -199,8 +199,9 @@ An event can create one instance, and it must be an event that someone sends:
 from a control on the page, or by calling the verb. When `once` or the response
 to a web request runs the handler, the event is refused with `policy`, and none
 of its changes are saved. A handler can create one in several places, such as
-the two branches of an `if`. An event that reaches more than one of them is
-refused, and none of its changes are saved.
+the two branches of an `if`. If it creates them through a `PatternRef`, give the
+constant in each place its own name. An event that reaches more than one of
+these places is refused with `policy`, and none of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
