@@ -494,9 +494,8 @@ impl Machine<'_, '_, '_> {
                     (Value::Undefined, _) => true,
                     _ => {
                         vm.charge(1)?;
-                        let mut args = captures.to_vec();
-                        args.push(Slot::of(a.clone()));
-                        args.push(Slot::of(b.clone()));
+                        let mut args = vec![Slot::of(a.clone()), Slot::of(b.clone())];
+                        args.extend_from_slice(captures);
                         let result = vm.nested_call(compare, args, calls, None)?;
                         vm.operand(&result.label)?;
                         vm.branch_on()?;
