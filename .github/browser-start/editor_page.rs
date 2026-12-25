@@ -28,23 +28,22 @@ export const Page = pattern((s:PatternState<State>)=>({
         let kind = message.split(['(', ' ', '{']).next().unwrap().to_owned();
         format!("{kind}{:?}", words.collect::<Vec<_>>())
     };
-    // Whether the type of the wrapper's input lists the field that the page reads.
+    async fn browse(server: &Server) -> Socket {
+        socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await
+    }
     let mut cases = vec![];
-    for kind in ["listed", "not listed", "not listed, private"] {
-        for asks in [false, true] {
-            for before in [true, false] {
-                cases.push((kind, asks, before));
-            }
+    for kind in ["card", "wrapper"] {
+        for when in ["at creation", "before open", "after open"] {
+            cases.push((kind, false, when));
         }
     }
     for editing in [true, false] {
-        for &(kind, asks, before) in &cases {
+        for &(kind, asks, when) in &cases {
             let (dir, server, mut owner, [near, ..]) = three_spaces().await;
             let cards = pattern(&mut owner, near, provider, 1).await;
             let mut card = instance(&mut owner, near, &cards, 2, &[("title", text("first"))]).await;
-            {
-                let listed = if kind == "listed" { "{title:string;name:string}" } else { "{title:string}" };
-                let source = probe_wrapping(listed, kind.ends_with("private"));
+            if kind == "wrapper" {
+                let source = probe_wrapping("{title:string;name:string}", false);
                 let wrapper = pattern(&mut owner, near, &source, 5).await;
                 let named = [("card", Value::Ref(card.1))];
                 card = instance(&mut owner, near, &wrapper, 6, &named).await;
@@ -54,25 +53,27 @@ export const Page = pattern((s:PatternState<State>)=>({
                 .replace("EDITOR", if editing { editor } else { "" })
                 .replace("ASKS", if asks { " asks:asks(s)," } else { "" });
             let page = pattern(&mut owner, near, &source, 3).await;
-            let app = instance(&mut owner, near, &page, 4, &[]).await;
-            if before {
+            let named = [("card", Value::Ref(card.1))];
+            let bound = if when == "at creation" { &named[..] } else { &[] };
+            let app = instance(&mut owner, near, &page, 4, bound).await;
+            if when == "before open" {
                 call_connect(&server, dir.path(), near, app, card).await;
             }
-            let mut tab = server.connect(1).await;
+            let mut tab = browse(&server).await;
             let view = page.views.active["entry#Page.[UI]"];
             let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
             let mut seen = vec![shown(&reply)];
-            if !before {
+            if when == "after open" {
                 call_connect(&server, dir.path(), near, app, card).await;
             }
             let quiet = std::time::Duration::from_secs(5);
             while let Ok(message) = tokio::time::timeout(quiet, socket::receive(&mut tab)).await {
                 seen.push(shown(&message));
             }
-            let mut again = server.connect(1).await;
+            let mut again = browse(&server).await;
             let reply = open_view(&mut again, subscription(app.0, app.1, view)).await;
             println!(
-                "PROBE editor={editing} {kind}, handler reads it={asks}, connected before open={before} | {} | opened again {}",
+                "PROBE editor={editing} {kind}, connected {when} | {} | opened again {}",
                 seen.join(" "),
                 shown(&reply)
             );
