@@ -124,6 +124,8 @@ impl Leaves {
 pub(crate) struct Member {
     pub hash: PlanHash,
     pub world: World,
+    /// The labels, session and display ceiling of the instance, if it has labels
+    /// of its own. Otherwise its values use the label dictionary of the page.
     pub context: Option<(
         LabelDictionary,
         commonfabric_core_exec::cfc::Session,

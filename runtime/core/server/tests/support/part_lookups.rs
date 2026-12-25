@@ -662,12 +662,15 @@ export default Page;"
 
     let editor = "<cf-code-editor $value={s.note}/>";
     let all = "<i>{`all ${members().length}`}</i>";
+    let part = "<Count name=\"part\"/>";
     let mut failed = vec![];
     for (n, content) in [
         String::new(),
         all.into(),
+        part.into(),
         editor.into(),
         [editor, all].concat(),
+        [editor, part].concat(),
     ]
     .into_iter()
     .enumerate()
@@ -686,10 +689,12 @@ export default Page;"
             .collect();
         let app = instance(&mut owner, space, &lock, n + 1, &bound).await;
         let (_, painted) = Tab::open(&server, "Page", app, &lock).await;
-        let texts = ["shown 2 1", "shown 3 1", "shown 5 1", "shown 6 1", "all 1"];
+        let texts = ["shown 2 1", "shown 3 1", "shown 5 1", "shown 6 1"];
         let shows = texts.map(|text| paints(&painted, text));
-        if shows != [true, true, true, true, content.contains(all)] {
-            failed.push((content, shows));
+        let own = [(all, "all 1"), (part, "part 1")];
+        let own = own.map(|(source, text)| paints(&painted, text) == content.contains(source));
+        if shows != [true; 4] || own != [true; 2] {
+            failed.push((content, shows, own));
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
