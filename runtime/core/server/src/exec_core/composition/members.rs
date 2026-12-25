@@ -3,7 +3,7 @@
 use super::*;
 use crate::{directory::application::passed_on, exec_core::diagnostics};
 use commonfabric_core_exec::availability::Reason;
-use commonfabric_core_exec::eval::member::{self, FailedRead, Rows};
+use commonfabric_core_exec::eval::member::{self, FailedRead, Member, Rows};
 use commonfabric_core_exec::runtime::{ListingOmission, Staged, WithheldSource};
 use commonfabric_core_kernel::{Label, TimedLabel};
 use commonfabric_core_verify::{MemberResult, StoredRow, Translation};
@@ -31,6 +31,9 @@ pub enum Unreadable {
     Refused(TimedLabel),
     /// The label of the reason. The value can still arrive.
     Syncing(TimedLabel),
+    /// The provider lacks the value, or has it with another type than its reader
+    /// asks for. No label decides this, and waiting does not change it (VIEW-80).
+    Missing(TimedLabel),
     /// The space whose values an evaluation that can decide a commit may not
     /// read. This says nothing about the member itself.
     Withheld(WithheldSource),
@@ -66,6 +69,7 @@ pub(crate) fn transfer_export(
         }),
         Err(Unreadable::Refused(reason)) => Err(Unreadable::Refused(transfer(reason)?)),
         Err(Unreadable::Syncing(reason)) => Err(Unreadable::Syncing(transfer(reason)?)),
+        Err(Unreadable::Missing(reason)) => Err(Unreadable::Missing(transfer(reason)?)),
         Err(Unreadable::Withheld(source)) => Err(Unreadable::Withheld(source)),
     })
 }
@@ -355,13 +359,18 @@ impl Frame {
         if site.selected.is_none() {
             world.member_queries.remove(&key);
         }
-        use commonfabric_core_exec::eval::member::Member;
+        // A person without access does not learn whether the provider fits.
+        if !site.role.can_read() {
+            return Err("Unavailable instance".into());
+        }
         let mut queries = Vec::new();
-        // A call of a method, or a read of a list, that the provider does not give
-        // finds no source and is refused.
+        let mut missing = Vec::new();
         for (id, contract) in site.methods(reader) {
             if reader.member_query(contract, &provider.plan).is_some() {
                 queries.push(Member::Method(id));
+            } else {
+                diagnostics::ungiven(reader.hash(), self.hash, Member::Method(id));
+                missing.push(id);
             }
         }
         for (id, field) in site.windows(reader) {
@@ -404,6 +413,14 @@ impl Frame {
                 }
             },
         )?;
+        if !missing.is_empty() {
+            let sources = world.member_queries.entry(key).or_default();
+            for id in missing {
+                let reason = Value::Reason(UnavailableReason::Error);
+                let reason = Datum::new(reason, audience.clone());
+                sources.insert(Member::Method(id), Err(reason));
+            }
+        }
         if !queries.is_empty() {
             let plan = source_plan();
             if plan.plan().hash() != self.hash {
@@ -419,7 +436,7 @@ impl Frame {
             ));
             let sources = world.member_queries.entry(key).or_default();
             for id in queries {
-                sources.insert(id, source.clone());
+                sources.insert(id, Ok(source.clone()));
             }
         }
         Ok(())
@@ -464,6 +481,12 @@ impl Frame {
         if !role.can_read() {
             return Err("Unavailable instance".into());
         }
+        // An instance that passes on the values of others does not declare them. The
+        // reader may not be allowed to see where they come from.
+        let missing = |audience: &TimedLabel| match provider.interface.delegate {
+            Some(_) => Unreadable::Refused(audience.clone()),
+            None => Unreadable::Missing(audience.clone()),
+        };
         let mut projected = Vec::new();
         let mut received = Vec::new();
         let mut windows = Vec::new();
@@ -526,8 +549,8 @@ impl Frame {
                 .iter()
                 .find(|(_, out)| out.name.accepts(&required.name));
             let value = if !fits {
-                diagnostics::ungiven(reader.hash(), provider.hash(), field);
-                Err(Unreadable::Refused(audience.clone()))
+                diagnostics::ungiven(reader.hash(), provider.hash(), Member::Window(field));
+                Err(missing(&audience))
             } else if let Some((view, output)) = output {
                 let column = output
                     .fields
@@ -568,7 +591,7 @@ impl Frame {
                 } else {
                     // The instance has a value of another type, so an optional field
                     // is not absent.
-                    Err(Unreadable::Refused(audience.clone()))
+                    Err(missing(&audience))
                 }
             } else if is_optional {
                 Ok(Datum::new(Value::Undefined, audience.clone()))
@@ -590,6 +613,9 @@ impl Frame {
                 }
                 Err(Unreadable::Syncing(reason)) => {
                     Err(Unreadable::Syncing(labels.join_ids(&audience, &reason)?))
+                }
+                Err(Unreadable::Missing(reason)) => {
+                    Err(Unreadable::Missing(labels.join_ids(&audience, &reason)?))
                 }
                 value => value,
             };
@@ -637,6 +663,11 @@ impl Frame {
                 }
                 Err(Unreadable::Syncing(reason)) => {
                     let missing = Datum::new(Value::Reason(UnavailableReason::Syncing), reason);
+                    world.member_unavailable.insert(slot, missing);
+                    world.member_values.remove(&slot);
+                }
+                Err(Unreadable::Missing(reason)) => {
+                    let missing = Datum::new(Value::Reason(UnavailableReason::Error), reason);
                     world.member_unavailable.insert(slot, missing);
                     world.member_values.remove(&slot);
                 }

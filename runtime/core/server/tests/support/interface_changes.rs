@@ -43,14 +43,17 @@ fn asking(shown: &str) -> String {
         .replace("c.card?.title", "c.card?.note")
 }
 
-/// Asks for the note of each card too, and gives the notes in an export of their
-/// own. The page does not read them: one unreadable value takes its whole page
-/// away today (VIEW-82).
+/// Asks for the note of each card too, shows it on the page, and gives the notes in
+/// an export of their own.
 fn with_notes() -> String {
     let cards = "cards:s.cards.map(c=>({text:c.card?.title ?? \"none\"})),";
     let notes = "notes:s.cards.map(c=>({text:c.card?.note ?? \"none\"})),";
+    let shown = "<i>{c.card?.title}</i>";
+    let note = "<span>{c.card===undefined ? null : isUnavailable(c.card.note) ? \"no note\" : c.card.note}</span>";
     PAGE.replace("title:string;[UI]", "title:string;note:string;[UI]")
+        .replace("{handler,", "{handler,isUnavailable,")
         .replace(cards, &format!("{cards}{notes}"))
+        .replace(shown, &format!("{shown}{note}<em>{{c.card?.note}}</em>"))
 }
 
 struct Room {
@@ -196,13 +199,15 @@ async fn a_stored_instance_can_give_less_than_its_page_asks() {
     assert_eq!(room.page(["Ann", "Bob"]).await, [2, 2]);
     assert!(room.save(&with_notes()).await);
     assert_eq!(room.read("cards", titles).await, [1, 1, 1]);
-    assert_eq!(room.page(["Ann", "Bob"]).await, [2, 2]);
+    // The note of the first card has its name too, and is on the page twice.
+    assert_eq!(room.page(["Ann", "Bob"]).await, [4, 2]);
+    assert_eq!(room.page(["note of Ann", "no note"]).await, [2, 2]);
     // A read of the list by itself has no place for a note that is missing.
     let notes = room.lock.views.active["entry#Page.notes"];
     assert_hidden(&mut room.owner, room.app, notes).await;
     room.add("Dan").await;
     assert_eq!(room.read("cards", ["Bob", "Dan"]).await, [1, 1]);
-    assert_eq!(room.page(["Bob", "Dan"]).await, [2, 2]);
+    assert_eq!(room.page(["Bob", "Dan"]).await, [2, 4]);
     assert!(room.save(PAGE).await);
     assert_eq!(room.page(["Ann", "Bob"]).await, [2, 2]);
 }
