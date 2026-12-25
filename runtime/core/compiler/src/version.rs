@@ -1,23 +1,15 @@
 //! The compiler's version, which the source record of each plan names
 //! (PLAN-96). It is no part of a plan or its hash.
 
-/// One line for each change after which the compiler can give another plan for
-/// the same source or refuse it, or the verifier can refuse an installed plan.
-/// Add the line for a change at the end. Two changes that are written at the
-/// same time then conflict in git, so each gets a version of its own.
+/// The changes of plans that have no file in `plan-changes/`. This list is
+/// closed. A new change adds a file there, as the folder's `README.md` says, so
+/// that two changes written at the same time do not conflict in git.
 ///
-/// Lines are only ever added. A revert keeps the line of the change it takes
-/// back and adds one, because stored plans can already name that version.
+/// No line is ever removed or changed. Stored plans name these versions, and a
+/// lower count would give a version out a second time.
 ///
 /// A server compiles the source of a refused plan again only if its compiler has
 /// a higher version than the one that made the plan (LIFE-99).
-///
-/// `deno task compare-row-plans` asks for a line where a pattern in this
-/// repository shows the change. That their plans stay the same does not show
-/// that every plan does, so when in doubt, add a line. Where a pattern shows a
-/// looser label, other writers, a retired number, a refusal or a plan that only
-/// one compiler makes, the line names these effects at its end, as in
-/// `[integrity relaxed, writers]`.
 const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",
@@ -53,23 +45,41 @@ const PLAN_CHANGES: &[&str] = &[
     "A handler can add to one list in several places.",
     "A plan states the names of the arguments of its verbs and of the verbs it calls.",
     "A handler can `push` to a list that it takes from its state by name.",
-];
+    "A function can end with an assignment, and with a call that gives no value.",
+    "An event arrow passes values that the event sends by their own names. [refused]",
+]; // Closed. Add a file to `plan-changes/` instead.
 
-/// The changes that installed patterns get without a save (LIFE-90). Each is a
-/// line of the list above, with what a plan from before it lacks.
+const _: () = assert!(
+    PLAN_CHANGES.len() == 36,
+    "`PLAN_CHANGES` is closed. Move your line to a file of its own, \
+     `runtime/core/compiler/plan-changes/<pull request number>.txt`."
+);
+
+/// The compiler's version: the number of changes in `PLAN_CHANGES` and in
+/// `plan-changes/`. A higher one is a later compiler.
+pub const VERSION: u32 = PLAN_CHANGES.len() as u32 + FILES;
+
+/// How many files `plan-changes/` holds, which `build.rs` counts.
+const FILES: u32 = match u32::from_str_radix(env!("PLAN_CHANGE_FILES"), 10) {
+    Ok(files) => files,
+    Err(_) => panic!("build.rs gives a number"),
+};
+
+/// The fixes that installed patterns get without a save (LIFE-90): the first
+/// version that has the fix, and what a plan from before it lacks.
 ///
 /// A server compiles the source of a running plan again if its compiler is
-/// older than the last of these lines (LIFE-99). That is one compile for each
-/// such pattern, and a page that is open loads again if its plan changes. So
-/// add a line here only if installed patterns show a wrong result without it,
+/// older than the last of these versions (LIFE-99). That is one compile for
+/// each such pattern, and a page that is open loads again if its plan changes.
+/// So add a fix here only if installed patterns show a wrong result without it,
 /// or if you measured on installed patterns that it saves enough work.
-const INSTALLED_FIXES: &[(&str, &str)] = &[(
-    "The compiler has a version.",
+///
+/// Add it in a change after the one that has the fix, because the version of a
+/// file in `plan-changes/` is only known once the file is on `main`.
+const INSTALLED_FIXES: &[(u32, &str)] = &[(
+    1,
     "Each row of a list repeats work whose result all rows share.",
 )];
-
-/// The compiler's version. A higher one is a later compiler.
-pub const VERSION: u32 = PLAN_CHANGES.len() as u32;
 
 /// Reads the version of a source record as a number. Returns `None` where it
 /// names no version of this compiler, as for a plan that came with a release.
@@ -93,9 +103,8 @@ pub fn is_older(version: &str, than: &str) -> bool {
 
 /// The first version whose plans have every fix in `INSTALLED_FIXES`.
 pub fn last_installed_fix() -> u32 {
-    let is_fix = |line: &&str| INSTALLED_FIXES.iter().any(|(fix, _)| fix == line);
-    let last = PLAN_CHANGES.iter().rposition(is_fix);
-    last.map_or(0, |line| line as u32 + 1)
+    let versions = INSTALLED_FIXES.iter().map(|&(version, _)| version);
+    versions.max().unwrap_or(0)
 }
 
 /// Returns true if an installed plan of this version lacks one of the fixes. A
@@ -109,10 +118,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_fix_for_installed_patterns_is_a_line_of_the_list() {
-        for (line, lacks) in INSTALLED_FIXES {
-            assert!(PLAN_CHANGES.contains(line), "{line}");
-            assert!(!lacks.is_empty(), "{line}");
+    fn each_fix_for_installed_patterns_names_a_version_and_what_it_repairs() {
+        for (version, lacks) in INSTALLED_FIXES {
+            assert!((1..=VERSION).contains(version), "{version}");
+            assert!(!lacks.is_empty(), "{version}");
         }
     }
 
