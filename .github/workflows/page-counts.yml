@@ -13,7 +13,7 @@ jobs:
   count:
     name: count ${{ matrix.version.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -45,18 +45,13 @@ jobs:
       - name: Count
         run: |
           mkdir -p "$RUNNER_TEMP/pages"
-          run() {
-            for i in $(seq 1 15); do
-              deno task bench-pages --iterations 1 --only budget-tracker \
-                --output "$RUNNER_TEMP/pages/$1-$i.json" > "$RUNNER_TEMP/pages/$1-$i.log" 2>&1 || true
-              deno eval 'const d=JSON.parse(Deno.readTextFileSync(Deno.args[0])).work["budget-tracker"];console.log(Deno.args[1],d.load.rows,...Object.entries(d.presses).map(([k,v])=>k+"="+v.rows+"/"+v.bytes+"/"+v.transactions))' \
-                "$RUNNER_TEMP/pages/$1-$i.json" "COUNT $1 $i"
-            done
-          }
-          run idle
-          for n in 1 2 3 4 5 6; do (while :; do :; done) & done
-          run busy
-          kill $(jobs -p)
+          (while sleep 1; do cp -f /tmp/bench-pages-*/work.jsonl "$RUNNER_TEMP/pages/work.jsonl" 2>/dev/null || true; done) &
+          deno task bench-pages --iterations 200 --only budget-tracker \
+            --output "$RUNNER_TEMP/pages/pages.json" || true
+          kill %1
+          wc -l "$RUNNER_TEMP/pages/work.jsonl"
+          jq -c '[.request,.rows_read,.hydration_rows,.pages_read,.writer.rows_read,.writer.syncs,.writer.transactions,.writer.bytes_written]' \
+            "$RUNNER_TEMP/pages/work.jsonl" | sort | uniq -c | sort -rn | sed 's/^/SHAPE /'
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
