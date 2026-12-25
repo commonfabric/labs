@@ -7,6 +7,31 @@ import { collapsibleStyles } from "./styles.ts";
 /** What takes the focus by itself, unless it is out of the Tab order. */
 const focusable = "a[href],button,input,select,textarea,summary,[tabindex]";
 
+/** What this element sets on a trigger while it is in the slot. */
+const marks = ["role", "aria-controls", "aria-disabled", "aria-expanded"];
+
+/**
+ * Returns whether a person can use a control below `root`, also in components.
+ * Adds each shadow root on the way to `roots`.
+ */
+function hasControl(root: Element | ShadowRoot, roots: Set<Node>): boolean {
+  let found = false;
+  const shadow = "shadowRoot" in root ? root.shadowRoot : null;
+  if (shadow) {
+    roots.add(shadow);
+    found = hasControl(shadow, roots);
+  }
+  for (const element of root.querySelectorAll("*")) {
+    found ||= element.matches(focusable) && !element.matches(":disabled") &&
+      !element.closest("[hidden]");
+    if (element.shadowRoot && hasControl(element.shadowRoot, roots)) {
+      found = true;
+    }
+    if (element.shadowRoot) roots.add(element.shadowRoot);
+  }
+  return found;
+}
+
 /**
  * CFCollapsible - Single collapsible section with trigger and content
  *
@@ -39,8 +64,13 @@ export class CFCollapsible extends BaseElement {
 
   private _triggerSlot: HTMLSlotElement | null = null;
   private _triggerWrapperEl: HTMLElement | null = null;
+
+  /** The triggers that have the attributes of a trigger. */
+  readonly #marked = new Set<HTMLElement>();
+
   /** The triggers that take the focus only because this element lets them. */
   readonly #tabStops = new Set<HTMLElement>();
+
   /** Reports a control that appears in a trigger or goes away. */
   readonly #changes = new MutationObserver(() => this.#findTabStops());
 
@@ -109,7 +139,11 @@ export class CFCollapsible extends BaseElement {
           <slot name="trigger" @slotchange="${this.handleSlotChange}"></slot>
           <div class="indicator" part="indicator" aria-hidden="true"></div>
         </div>
-        <div class="content-wrapper" part="content-wrapper">
+        <div
+          class="content-wrapper"
+          part="content-wrapper"
+          ?inert="${!this.open}"
+        >
           <div class="content" part="content">
             <div class="body"><slot></slot></div>
           </div>
@@ -137,39 +171,36 @@ export class CFCollapsible extends BaseElement {
   #findTabStops = (): void => {
     this.#changes.disconnect();
     const triggers = this.#triggerElements();
+    const roots = new Set<Node>(triggers);
     for (const trigger of triggers) {
+      this.#marked.add(trigger);
       const own = !this.#tabStops.has(trigger) && trigger.matches(focusable);
-      if (this.#hasControl(trigger) || own) this.#removeTabStop(trigger);
-      else this.#tabStops.add(trigger);
-    }
-    for (const trigger of this.#tabStops) {
-      if (!triggers.includes(trigger)) {
+      // A component whose own control is disabled is a disabled control.
+      const component = !!trigger.shadowRoot?.querySelector(focusable);
+      if (hasControl(trigger, roots) || component || own) {
         this.#removeTabStop(trigger);
-        for (const name of ["role", "aria-expanded", "aria-controls"]) {
-          trigger.removeAttribute(name);
-        }
-      }
+      } else this.#tabStops.add(trigger);
+    }
+    for (const trigger of this.#marked) {
+      if (triggers.includes(trigger)) continue;
+      this.#marked.delete(trigger);
+      this.#removeTabStop(trigger);
+      for (const name of marks) trigger.removeAttribute(name);
+      trigger.style.cursor = "";
     }
     this.updateTriggerAttributes();
+    // Last, so that it does not report the attributes set above.
+    for (const root of roots) {
+      this.#changes.observe(root, {
+        attributeFilter: ["disabled", "hidden", "href", "tabindex"],
+        childList: true,
+        subtree: true,
+      });
+    }
   };
 
   #removeTabStop(trigger: HTMLElement): void {
     if (this.#tabStops.delete(trigger)) trigger.removeAttribute("tabindex");
-  }
-
-  /** Looks for a control below `root`, also in components, and watches it. */
-  #hasControl(root: Element | ShadowRoot): boolean {
-    this.#changes.observe(root, { childList: true, subtree: true });
-    let found = false;
-    const shadow = "shadowRoot" in root ? root.shadowRoot : null;
-    if (shadow) found = this.#hasControl(shadow);
-    for (const element of root.querySelectorAll("*")) {
-      if (element.matches(focusable)) found = true;
-      if (element.shadowRoot && this.#hasControl(element.shadowRoot)) {
-        found = true;
-      }
-    }
-    return found;
   }
 
   private updateTriggerAttributes(): void {
@@ -209,7 +240,7 @@ export class CFCollapsible extends BaseElement {
     if (
       event.defaultPrevented || this.disabled ||
       !(target instanceof HTMLElement) || !this.#tabStops.has(target) ||
-      !["Enter", " "].includes(event.key)
+      !["Enter", " ", "Spacebar"].includes(event.key)
     ) return;
     event.preventDefault();
     // A held key presses once.

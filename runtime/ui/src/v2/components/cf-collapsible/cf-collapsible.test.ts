@@ -161,7 +161,8 @@ describe("CFCollapsible", () => {
       expect(element.open).toBe(true);
       expect(press({ key: "Enter", repeat: true })).toBe(true);
       expect(element.open).toBe(true);
-      expect(press({ key: " " })).toBe(true);
+      // Old browsers name the Space key "Spacebar".
+      expect(press({ key: "Spacebar" })).toBe(true);
       expect(element.open).toBe(false);
       expect(press({ key: "a" })).toBe(false);
     });
@@ -203,14 +204,50 @@ describe("CFCollapsible", () => {
     }
 
     it("takes back what it gave a text that leaves the slot", async () => {
-      const { element, trigger } = await mountText();
+      const { element, trigger } = await mountText({ disabled: true });
       trigger.removeAttribute("slot");
       part(element, 'slot[name="trigger"]').dispatchEvent(
         new Event("slotchange"),
       );
-      for (const name of ["tabindex", "role", "aria-expanded"]) {
-        expect(trigger.hasAttribute(name)).toBe(false);
+      expect(trigger.getAttributeNames().filter((n) => n !== "style"))
+        .toEqual([]);
+      expect(trigger.style.cursor).toBe("");
+    });
+
+    it("follows a control that is disabled or hidden and usable again", async () => {
+      const { trigger } = await mountText();
+      const control = document.createElement("button");
+      trigger.append(control);
+      await settle();
+      expect(trigger.hasAttribute("tabindex")).toBe(false);
+      for (const name of ["disabled", "hidden"]) {
+        control.toggleAttribute(name, true);
+        await settle();
+        expect(trigger.tabIndex).toBe(0);
+        control.toggleAttribute(name, false);
+        await settle();
+        expect(trigger.hasAttribute("tabindex")).toBe(false);
       }
+    });
+
+    it("adds no Tab stop to a component whose own control is disabled", async () => {
+      const element = new CFCollapsible();
+      const trigger = document.createElement("div");
+      trigger.slot = "trigger";
+      trigger.attachShadow({ mode: "open" }).innerHTML =
+        "<button disabled></button>";
+      element.append(trigger);
+      await mount(element);
+      expect(trigger.hasAttribute("tabindex")).toBe(false);
+    });
+
+    it("makes closed content inert", async () => {
+      const { element } = await mountText();
+      const content = part(element, ".content-wrapper");
+      expect(content.hasAttribute("inert")).toBe(true);
+      element.open = true;
+      await element.updateComplete;
+      expect(content.hasAttribute("inert")).toBe(false);
     });
 
     it("follows the trigger again after it returns to the page", async () => {

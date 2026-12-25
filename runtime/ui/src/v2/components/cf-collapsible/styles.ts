@@ -32,13 +32,6 @@ export const collapsibleStyles = `
   .content {
     min-height: 0;
     overflow: hidden;
-    /* Nothing in closed content takes the focus or is read aloud. */
-    visibility: hidden;
-    transition: visibility var(--cf-theme-animation-duration, 150ms);
-  }
-
-  .collapsible.open .content {
-    visibility: visible;
   }
 
   .body {
