@@ -440,8 +440,9 @@ states what a committed outcome and a refusal carry:
   A `subscribe` that is refused with a bound is not lost. The client removes
   what the view showed, says which limit was reached, and keeps the
   subscription. The server keeps it too, as one of the session's
-  subscriptions, until the session ends, the client sends `unsubscribe`, or
-  the person may no longer read the space. When a commit changes, adds, or
+  subscriptions, until the session ends, the client sends `unsubscribe`, a
+  new view of a session without a free subscription takes its place, or the
+  person may no longer read the space. When a commit changes, adds, or
   removes a row of the view's own pattern that this person may read
   completely, the server sends one `busy` that names the refused
   `subscribe`, and the client subscribes again after the stated time of one
