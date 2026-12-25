@@ -277,23 +277,23 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
 #[tokio::test]
 async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
     fn source(field: &str, value: &str, note: &str, chosen: &str) -> String {
-        let own = "; chosen?:Line";
+        let own = "; chosen:Default<{line:Line}[],[]>";
         let first = format!(r#"[{{text:"first", rank:7{value}}}]"#);
         let mut source = page_with(field, value, own, &first);
         let views = format!(
-            r#"chosen:s.chosen === undefined ? "none" : {chosen},
+            r#"chosen:s.chosen.map(one=>({{note:{chosen}}})),
     noted:s.lines.map(line=>({{text:line.text, note:{note}}})), whole:s.lines, [UI]"#
         );
         for (at, with) in [
             ("{handler,", "{handler,isUnavailable,"),
             (
                 "whole:Line[]; ",
-                "whole:Line[]; chosen:string; noted:{text:string; note:string}[]; ",
+                "whole:Line[]; chosen:{note:string}[]; noted:{text:string; note:string}[]; ",
             ),
             ("whole:s.lines, [UI]", &views),
             (
                 "line.rank = line.rank + 1;",
-                "{ line.rank = line.rank + 1; s.chosen = line; }",
+                "{ line.rank = line.rank + 1; s.chosen.push({line}); }",
             ),
         ] {
             assert_eq!(source.matches(at).count(), 1, "{at}");
@@ -306,7 +306,7 @@ async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
         "; note:string",
         r#", note:"n""#,
         &guarded("line.note"),
-        &guarded("s.chosen.note"),
+        &guarded("one.line.note"),
     );
     let mut older = Older::new(&earlier).await;
     older.shows("noted", text("n")).await;
