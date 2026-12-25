@@ -18,9 +18,9 @@ use commonfabric_core_store::{
     events::PrincipalId,
     instances::Labeled,
     log::{
-        BatchRecord, BlobKind, EventOutcome, LoggedArgument, PlaneRecord, PriorFieldValue,
-        PriorRowState, RebuiltState, RefusalReason, RemoteBasisEntry, last_time, read_batch,
-        rebuild_at_batch,
+        BatchRecord, BlobKind, EventOutcome, LaterRights, LoggedArgument, PlaneRecord,
+        PriorFieldValue, PriorRowState, RebuiltState, RefusalReason, RemoteBasisEntry, last_time,
+        read_batch, rebuild_at_batch,
     },
     schema::{BlobRef, Index, RelationKey, Value},
     sequencer::{
@@ -1569,6 +1569,119 @@ fn render_rewinds_the_first_retained_change_without_reopening_trimmed_batches() 
         assert!(rebuild_at_positions(s, 0, 0, None, &[RELATION]).is_err());
         Ok(())
     })
+}
+
+/// A read goes on at its position while commits change rows that it has read.
+/// What decides who may see such a row is in the log, and the rest is not told.
+#[test]
+fn later_rights_name_each_new_label_of_a_row_that_was_there() -> Result<()> {
+    use commonfabric_core_store::log::trim_batch_log;
+
+    type Change = fn(&mut Row);
+    let labels = |classes: &[u32]| LaterRights {
+        classes: classes.iter().copied().collect(),
+        ..Default::default()
+    };
+    let moved = || LaterRights {
+        moved: true,
+        ..Default::default()
+    };
+    let cases: [(&str, Change, LaterRights); 14] = [
+        (
+            "a value",
+            |r| r.fields = [(1, Value::Int(7))].into(),
+            labels(&[]),
+        ),
+        ("declared", |r| r.labels.declared = 20, labels(&[20])),
+        ("derived", |r| r.labels.derived = 21, labels(&[21])),
+        ("existence", |r| r.labels.existence = 22, labels(&[22])),
+        ("link", |r| r.labels.link = 23, labels(&[23])),
+        ("integrity", |r| r.labels.integrity = 24, moved()),
+        (
+            "a field",
+            |r| r.field_labels = [(1, 25)].into(),
+            labels(&[25]),
+        ),
+        (
+            "another field",
+            |r| {
+                r.field_labels.insert(2, 26);
+            },
+            labels(&[26]),
+        ),
+        ("no field", |r| r.field_labels.clear(), moved()),
+        (
+            "an index",
+            |r| {
+                r.visibility.insert(ORDERED, 27);
+            },
+            labels(&[27]),
+        ),
+        (
+            "a reference",
+            |r| r.reference_labels.get_mut(&3).unwrap().link = 28,
+            labels(&[28]),
+        ),
+        (
+            "a supplier",
+            |r| r.reference_labels.get_mut(&3).unwrap().supplier = 29,
+            LaterRights {
+                moved: true,
+                ..labels(&[6])
+            },
+        ),
+        ("an owner", |r| r.owner = id(501), moved()),
+        (
+            "a time limit",
+            |r| r.expiry = Some(commonfabric_core_store::TimestampSecs(9)),
+            moved(),
+        ),
+    ];
+    for (name, change, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = installed(&dir.path().join("later"));
+        let mut seq = Sequencer::open(&mut store, BatchLimits::default())?;
+        let mut commit = |ingress, row: Option<Row>| {
+            seq.submit(
+                vec![event(ingress)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                    Ok(row.clone().map_or_else(accepted, put))
+                },
+                BatchOptions::default(),
+            )
+        };
+        commit(1, Some(row(1, 0, 1)))?;
+        let mut changed = row(1, 0, 2);
+        change(&mut changed);
+        let owner = changed.owner;
+        commit(2, Some(changed))?;
+        // A row that was not there cannot have been read.
+        let mut new = row(2, 0, 1);
+        new.labels.declared = 30;
+        new.owner = id(502);
+        commit(3, Some(new))?;
+        store.read(|snapshot| {
+            let mut later = LaterRights::new(1);
+            assert!(later.extend(snapshot, 0)?, "{name}");
+            let expected = LaterRights {
+                through: 3,
+                owners: [id(500), owner, id(502)].into(),
+                ..expected
+            };
+            assert_eq!(later, expected, "{name}");
+            assert!(later.extend(snapshot, 0)?, "{name}");
+            assert_eq!(later, expected, "{name}");
+            assert!(!LaterRights::new(4).extend(snapshot, 0)?, "{name}");
+            Ok(())
+        })?;
+        while trim_batch_log(&mut store, 3)? < 3 {}
+        store.read(|snapshot| {
+            assert!(!LaterRights::new(1).extend(snapshot, 0)?, "{name}");
+            assert!(LaterRights::new(2).extend(snapshot, 0)?, "{name}");
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]

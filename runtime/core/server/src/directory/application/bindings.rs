@@ -800,7 +800,7 @@ pub(super) fn restore_controls(
 }
 
 /// A live subscription owns the only strong reference to its controls.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Mounts(BTreeMap<Key, Weak<Mutex<Mounted>>>);
 
 impl Live {

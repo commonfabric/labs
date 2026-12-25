@@ -2,14 +2,37 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::any::Any;
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
-use super::{Error, Result};
+use super::{Error, Result, unwanted};
+
+/// How long a commit lets a read go on that it could end.
+const PATIENCE: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub(super) struct ReadGate {
     pub(super) combined: super::aggregate::Combined,
+    /// Shared with the copies of the store that are being read. They hold no
+    /// reference to the gate itself, which counts the open connections.
+    running: Arc<Running>,
+}
+
+impl std::ops::Deref for ReadGate {
+    type Target = Running;
+
+    fn deref(&self) -> &Running {
+        &self.running
+    }
+}
+
+/// The reads that run on the log of a space.
+#[derive(Default)]
+pub(super) struct Running {
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -19,10 +42,39 @@ struct State {
     paused: bool,
     closed: bool,
     running: usize,
+    /// Those of the running reads that a commit can end.
+    long: Vec<Long>,
     #[cfg(feature = "test-support")]
     waiter: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(feature = "test-support")]
     pause_timeout: Option<Duration>,
+}
+
+impl State {
+    /// Counts a read. The result is the flag that ends it, if it is `long`.
+    fn begin(&mut self, long: bool) -> Option<Arc<AtomicBool>> {
+        self.running += 1;
+        let ended = long.then(Arc::<AtomicBool>::default);
+        self.long.extend(ended.clone().map(|ended| Long {
+            since: Instant::now(),
+            ended,
+            waiting: Vec::new(),
+        }));
+        ended
+    }
+
+    fn timeout(&self, usual: Duration) -> Duration {
+        #[cfg(feature = "test-support")]
+        let usual = self.pause_timeout.unwrap_or(usual);
+        usual
+    }
+}
+
+struct Long {
+    since: Instant,
+    ended: Arc<AtomicBool>,
+    /// Dropped when the read has ended.
+    waiting: Vec<Arc<dyn Any + Send + Sync>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -33,17 +85,54 @@ impl super::Reader {
     }
 }
 
-pub(super) struct Request<'a>(&'a ReadGate);
+pub(super) struct Request<'a> {
+    gate: &'a Running,
+    /// Set once a commit wants the read to end, if it is one that can end.
+    pub(super) ended: Option<Arc<AtomicBool>>,
+}
 
-pub(super) struct Pause<'a>(&'a ReadGate);
+pub(super) struct Pause<'a>(&'a Running);
+
+/// A long read that is not bound to a call, for as long as a copy of the store
+/// is read.
+pub(super) struct Held {
+    running: Arc<Running>,
+    /// Set once a commit wants the read to end, or the space closes.
+    pub(super) ended: Arc<AtomicBool>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.running.leave(Some(&self.ended));
+    }
+}
 
 impl ReadGate {
+    /// Starts a long read that ends when the result drops. The caller holds the
+    /// writer, so that no commit and no other work on the log can have paused
+    /// the reads for longer than a moment. It fails if one has, and never waits.
+    pub(super) fn hold(&self) -> Result<Held> {
+        let mut state = self.state.lock().expect("read gate");
+        if state.paused || state.closed {
+            return Err(Error::CheckpointBusy);
+        }
+        let ended = state.begin(true).expect("long read");
+        Ok(Held {
+            running: self.running.clone(),
+            ended,
+        })
+    }
+}
+
+impl Running {
     #[cfg(feature = "test-support")]
     pub(super) fn notify_waiter(&self, blocked: impl FnOnce() + Send + 'static) {
         self.state.lock().expect("read gate").waiter = Some(Box::new(blocked));
     }
 
-    pub(super) fn enter(&self) -> Result<Request<'_>> {
+    /// Starts a read. A commit that needs the room in the log can end it if it
+    /// is `long`. A read inside of one that has to end does not start.
+    pub(super) fn enter(&self, long: bool) -> Result<Request<'_>> {
         let state = self.state.lock().expect("read gate");
         let mut state = self
             .changed
@@ -54,30 +143,129 @@ impl ReadGate {
                 {
                     signal();
                 }
-                state.paused && !state.closed
+                state.paused && !state.closed && !unwanted::is_unwanted()
             })
             .expect("read gate");
         if state.closed {
             return Err(Error::Format("The reader's space has closed"));
         }
-        state.running += 1;
-        Ok(Request(self))
+        if state.paused {
+            unwanted::check()?;
+        }
+        let ended = state.begin(long);
+        Ok(Request { gate: self, ended })
     }
 
-    pub(super) fn close(&self) {
-        self.state.lock().expect("read gate").closed = true;
+    fn leave(&self, ended: Option<&Arc<AtomicBool>>) {
+        let mut state = self.state.lock().expect("read gate");
+        state.running -= 1;
+        if state.running == 0 && state.paused {
+            self.changed.notify_all();
+        }
+        let Some(ended) = ended else {
+            return;
+        };
+        let own = state.long.iter().position(|l| Arc::ptr_eq(ended, &l.ended));
+        let own = own.map(|own| state.long.swap_remove(own));
+        drop(state);
+        // This tells those that wait for the read, without the lock.
+        drop(own);
+    }
+
+    /// Whether a read is running.
+    pub(super) fn is_read(&self) -> bool {
+        self.state.lock().expect("read gate").running != 0
+    }
+
+    /// Drops `done` when the long reads that run now have ended. Returns whether
+    /// there are any.
+    pub(super) fn after_long_reads(&self, done: Arc<dyn Any + Send + Sync>) -> bool {
+        let mut state = self.state.lock().expect("read gate");
+        for read in &mut state.long {
+            read.waiting.push(done.clone());
+        }
+        !state.long.is_empty()
+    }
+
+    /// Tells the long reads to end that have had their time, without waiting for
+    /// them.
+    pub(super) fn end_long_reads(&self) {
+        let state = self.state.lock().expect("read gate");
+        self.end_reads(&state, state.timeout(PATIENCE));
+    }
+
+    /// Fails if a long read is running, for work that would take the room in the
+    /// log from commits.
+    pub(super) fn require_no_long_read(&self) -> Result<()> {
+        if self.state.lock().expect("read gate").long.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::CheckpointBusy)
+        }
+    }
+
+    fn end_reads(&self, state: &State, patience: Duration) {
+        for read in &state.long {
+            if read.since.elapsed() >= patience {
+                read.ended.store(true, Ordering::Relaxed);
+            }
+        }
+        // One of them can wait at this gate for a second read to start.
         self.changed.notify_all();
     }
 
+    /// Keeps new reads from starting, unless one is running.
+    pub(super) fn pause_if_idle(&self) -> Option<Pause<'_>> {
+        let mut state = self.state.lock().expect("read gate");
+        if state.running != 0 {
+            return None;
+        }
+        state.paused = true;
+        Some(Pause(self))
+    }
+
+    /// Keeps new reads from starting, and waits a moment for those that run. For
+    /// work that can also be done later, so it neither waits for a long read nor
+    /// ends one.
+    pub(super) fn pause_briefly(&self) -> Result<Pause<'_>> {
+        let mut state = self.state.lock().expect("read gate");
+        if !state.long.is_empty() {
+            return Err(Error::CheckpointBusy);
+        }
+        state.paused = true;
+        let timeout = state.timeout(PATIENCE);
+        self.drain(state, timeout)
+    }
+
+    /// Keeps new reads from starting, and tells the long ones to end.
+    pub(super) fn close(&self) {
+        let mut state = self.state.lock().expect("read gate");
+        state.closed = true;
+        self.end_reads(&state, Duration::ZERO);
+    }
+
+    /// Keeps new reads from starting, and waits for those that run. The long
+    /// ones are told to end after a moment.
     pub(super) fn pause(&self) -> Result<Pause<'_>> {
         let mut state = self.state.lock().expect("read gate");
         state.paused = true;
         #[cfg(test)]
         self.changed.notify_all();
+        let timeout = state.timeout(Duration::from_secs(30));
+        if !state.long.is_empty() {
+            let patience = state.timeout(PATIENCE);
+            (state, _) = self
+                .changed
+                .wait_timeout_while(state, patience, |state| state.running != 0)
+                .expect("read gate");
+            self.end_reads(&state, Duration::ZERO);
+        }
+        self.drain(state, timeout)
+    }
+
+    /// Waits until no read is running. The caller has set `paused`.
+    fn drain<'a>(&'a self, state: MutexGuard<'a, State>, timeout: Duration) -> Result<Pause<'a>> {
         let pause = Pause(self);
-        let timeout = Duration::from_secs(30);
-        #[cfg(feature = "test-support")]
-        let timeout = state.pause_timeout.unwrap_or(timeout);
         let (state, _) = self
             .changed
             .wait_timeout_while(state, timeout, |state| state.running != 0)
@@ -108,11 +296,7 @@ impl ReadGate {
 
 impl Drop for Request<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().expect("read gate");
-        state.running -= 1;
-        if state.running == 0 && state.paused {
-            self.0.changed.notify_all();
-        }
+        self.gate.leave(self.ended.as_ref());
     }
 }
 

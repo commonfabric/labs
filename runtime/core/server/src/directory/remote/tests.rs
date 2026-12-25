@@ -851,6 +851,161 @@ async fn a_stalled_peer_holds_up_neither_other_sessions_nor_a_seal() -> HostResu
     Ok(())
 }
 
+/// A copy of the log can take seconds, and a person who saves meanwhile must
+/// not wait for it because somebody imports into the same space.
+#[tokio::test]
+async fn t_store_34_a_large_event_waits_for_the_log_without_the_turn() -> HostResult<()> {
+    use commonfabric_core_store::binding::COMMIT_PAGES;
+
+    let host = Host::new(RemoteLookup::Refused).await?;
+    let (mut importer, mut other) = (host.connect(), host.connect());
+    let mut late = host.connect();
+    let mut held = None;
+    let mut turn = host.directory.shared.turn(host.home).await?;
+    turn.slot.update(|mut live| {
+        let (mut store, resume) = live.core.pause_rows()?;
+        held = Some(store.hold_log_copies_for_test()?);
+        store.fill_wal_for_test(COMMIT_PAGES as u32)?;
+        live.core = resume(store)?;
+        Ok(live)
+    })?;
+    drop(turn);
+
+    let import = host.send(&importer, host.sign(&"a".repeat(40_000), 1));
+    let after = host.send(&importer, host.sign("after", 2));
+    let small = host.settle(&mut other, host.sign("small", 3));
+    let small = tokio::time::timeout(Duration::from_secs(10), small).await;
+    let position = committed(small.expect("a small event waited for the log")?);
+    assert!(!import.is_finished() && !after.is_finished());
+    assert!(importer.is_silent());
+
+    // The work in the background leaves the room in the log to such events.
+    let mut turn = host.directory.shared.turn(host.home).await?;
+    let live = turn.slot.live.as_mut().unwrap();
+    assert!(live.application.maintain(&mut live.core).is_err());
+    drop(turn);
+
+    // An event behind an earlier one that its sender repeats does not wait here.
+    let mut admission = Admission::default();
+    admission.aside = Some(Default::default());
+    late.peer.await_repeat(&admission, host.home, &[4; 32]);
+    let repeated = host.send(&late, host.sign(&"b".repeat(40_000), 5));
+    let repeated = tokio::time::timeout(Duration::from_secs(10), repeated).await;
+    repeated.expect("an event waited behind one that its sender repeats")??;
+    let (event, outcome) = late.outcome().await;
+    assert_eq!(event, [5; 32]);
+    assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+
+    drop(held);
+    for id in [1, 2] {
+        let (settled, outcome) = importer.outcome().await;
+        assert_eq!(settled, [id; 32]);
+        assert_eq!(committed(outcome), position + u64::from(id));
+    }
+    import.await??;
+    after.await??;
+    let turn = host.directory.shared.turn(host.home).await?;
+    assert!(
+        !turn
+            .slot
+            .live
+            .as_ref()
+            .unwrap()
+            .core
+            .store()
+            .log_is_full()?
+    );
+    Ok(())
+}
+
+/// The log cannot be emptied while somebody reads for long. A person who saves
+/// meanwhile must not wait because somebody else imports.
+#[tokio::test]
+async fn t_store_35_a_large_event_waits_for_a_long_read_without_the_turn() -> HostResult<()> {
+    use commonfabric_core_store::binding::COMMIT_PAGES;
+
+    let host = Host::new(RemoteLookup::Refused).await?;
+    let (mut importer, mut other) = (host.connect(), host.connect());
+    let mut turn = host.directory.shared.turn(host.home).await?;
+    let mut reader = turn.slot.live.as_ref().unwrap().core.store().reader()?;
+    reader.let_commits_end(true);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let read = std::thread::spawn(move || {
+        reader.read(|snapshot| {
+            snapshot.image_positions()?;
+            started.send(()).unwrap();
+            let _ = finished.recv();
+            Ok(())
+        })
+    });
+    ready.await?;
+    turn.slot.update(|mut live| {
+        let (mut store, resume) = live.core.pause_rows()?;
+        store.fill_wal_for_test(COMMIT_PAGES as u32)?;
+        live.core = resume(store)?;
+        Ok(live)
+    })?;
+    drop(turn);
+
+    let import = host.send(&importer, host.sign(&"a".repeat(40_000), 1));
+    let after = host.send(&importer, host.sign("after", 2));
+    let position = committed(host.settle(&mut other, host.sign("small", 3)).await?);
+    assert!(!import.is_finished() && !after.is_finished());
+    assert!(importer.is_silent());
+
+    // The work in the background leaves the room in the log to such events.
+    let mut turn = host.directory.shared.turn(host.home).await?;
+    let live = turn.slot.live.as_mut().unwrap();
+    assert!(live.application.maintain(&mut live.core).is_err());
+    drop(turn);
+
+    drop(finish);
+    assert!(read.join().unwrap().is_ok(), "a large event ended the read");
+    for id in [1, 2] {
+        let (settled, outcome) = importer.outcome().await;
+        assert_eq!(settled, [id; 32]);
+        assert_eq!(committed(outcome), position + u64::from(id));
+    }
+    import.await??;
+    after.await??;
+    Ok(())
+}
+
+/// A save waits only until the long read has noticed that it has to end.
+#[tokio::test]
+async fn t_store_35_a_save_ends_a_long_read_that_keeps_the_log_full() -> HostResult<()> {
+    use commonfabric_core_store::binding::{COMMIT_PAGES, Error};
+
+    let host = Host::new(RemoteLookup::Refused).await?;
+    let mut writer = host.connect();
+    let mut turn = host.directory.shared.turn(host.home).await?;
+    turn.slot.update(|mut live| {
+        let (mut store, resume) = live.core.pause_rows()?;
+        store.fill_wal_for_test(2 * COMMIT_PAGES as u32)?;
+        live.core = resume(store)?;
+        Ok(live)
+    })?;
+    let mut reader = turn.slot.live.as_ref().unwrap().core.store().reader()?;
+    drop(turn);
+    reader.let_commits_end(true);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let read = std::thread::spawn(move || {
+        reader.read(|snapshot| {
+            snapshot.image_positions()?;
+            started.send(()).unwrap();
+            while snapshot.image_positions().is_ok() {}
+            Ok(())
+        })
+    });
+    ready.await?;
+
+    committed(host.settle(&mut writer, host.sign("save", 1)).await?);
+    let ended = read.join().unwrap();
+    assert!(matches!(ended, Err(Error::ReadEnded)), "{ended:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_arriving_image_commits_the_event_once_and_updates_live_views() -> HostResult<()> {
     let mut host = Host::new(RemoteLookup::Pending).await?;
@@ -878,6 +1033,72 @@ async fn an_arriving_image_commits_the_event_once_and_updates_live_views() -> Ho
     host.peers.answer(ready(profile("Grace", 2)));
     assert_eq!(viewer.texts().await, ["Grace"]);
     assert!(writer.is_silent());
+    Ok(())
+}
+
+/// Eight events of a session can wait. Nothing that it sends after the ninth
+/// runs before the ninth.
+#[tokio::test]
+async fn an_event_past_those_that_wait_keeps_its_place() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let mut writer = host.connect();
+    let mut waiting = vec![host.send(&writer, host.remote("addProfile", 1))];
+    host.requests.recv().await.unwrap();
+    for id in 2..=8 {
+        waiting.push(host.send(&writer, host.sign("early", id)));
+    }
+    let ninth = host.settle(&mut writer, host.sign("late", 9)).await?;
+    assert!(matches!(ninth, Outcome::Busy { .. }), "{ninth:?}");
+
+    host.peers.answer(ready(profile("Ada", 1)));
+    let mut last = 0;
+    for id in 1..=8 {
+        let (settled, outcome) = writer.outcome().await;
+        assert_eq!(settled, [id; 32]);
+        let position = committed(outcome);
+        assert!(position > last);
+        last = position;
+    }
+    for sent in waiting {
+        sent.await??;
+    }
+    let tenth = host.settle(&mut writer, host.sign("late", 10)).await?;
+    assert!(matches!(tenth, Outcome::Busy { .. }), "{tenth:?}");
+    for id in [9, 10] {
+        committed(host.settle(&mut writer, host.sign("late", id)).await?);
+    }
+    Ok(())
+}
+
+/// An event that finds no room keeps the later ones behind it, also those that
+/// would have room.
+#[tokio::test]
+async fn a_smaller_event_does_not_pass_one_that_has_no_room() -> HostResult<()> {
+    let mut host = Host::new(RemoteLookup::Pending).await?;
+    let mut writer = host.connect();
+    let peer = Arc::get_mut(&mut writer.peer).unwrap();
+    peer.limits.max_queue_bytes = 20_000;
+    let first = host.send(&writer, host.remote("addProfile", 1));
+    host.requests.recv().await.unwrap();
+    // Each character takes two bytes. The first text fits only an empty queue.
+    let texts = [(2, "a".repeat(9_600)), (3, "small".to_owned())];
+    for (id, text) in &texts {
+        let outcome = host.settle(&mut writer, host.sign(text, *id)).await?;
+        assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+    }
+
+    host.peers.answer(ready(profile("Ada", 1)));
+    let (settled, outcome) = writer.outcome().await;
+    assert_eq!(settled, [1; 32]);
+    let position = committed(outcome);
+    first.await??;
+    for (id, text) in &texts {
+        // An event is answered in its turn, and counts against the queue until
+        // the end of that turn.
+        drop(host.directory.shared.turn(host.home).await?);
+        let outcome = host.settle(&mut writer, host.sign(text, *id)).await?;
+        assert_eq!(committed(outcome), position + u64::from(*id) - 1);
+    }
     Ok(())
 }
 

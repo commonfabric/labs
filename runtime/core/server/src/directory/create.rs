@@ -57,6 +57,11 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) single_response: bool,
+    /// Gives a view no time in the turn, so that each one that is read once is
+    /// evaluated outside it.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) reads_outside: bool,
     #[serde(skip)]
     pub composition: CompositionPolicy,
     #[serde(skip)]
@@ -179,6 +184,16 @@ impl CreationPolicy {
         crate::connectors::RESPONSE_SHARE
     }
 
+    /// The time that a view which is read once can hold the turn of its space
+    /// before it goes on outside it.
+    pub(super) fn view_share(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if self.reads_outside {
+            return std::time::Duration::ZERO;
+        }
+        crate::connectors::RESPONSE_SHARE
+    }
+
     pub(super) fn configure(&self, core: &mut SpaceInstance) {
         core.set_ingress_journal(record_bound);
         core.set_invitation_settings(space_instance::InvitationSettings {
@@ -212,6 +227,27 @@ impl Live {
             position: 1,
             subscribers: BTreeMap::new(),
         }
+    }
+
+    /// The space as it is now, for a read that goes on when the turn has ended.
+    /// The caller holds the turn. `readers` is how many connections the read can
+    /// use besides the store's own.
+    pub(super) fn reading_copy(
+        &self,
+        policy: &CreationPolicy,
+        time: u64,
+        readers: usize,
+    ) -> HostResult<(Self, commonfabric_core_store::binding::Copied)> {
+        let (store, copied) = self.core.store().reading_copy(time, readers)?;
+        let mut engine = super::application::Worker::engine(policy)?;
+        self.with_space_engine(|current| engine.open_copy(current, &store, self.core.space_id()))?;
+        let application = self.application.reading_copy(engine, &store, &copied)?;
+        let reader = store.reader()?;
+        let core = self.core.reading_copy(store);
+        let mut copy = Self::new(core, application, reader, self.instance, self.generation);
+        copy.journal_gap_gen = self.journal_gap_gen;
+        copy.position = self.position;
+        Ok((copy, copied))
     }
 
     fn park(self) -> HostResult<bool> {
@@ -300,7 +336,7 @@ impl SpaceSlot {
         let _turn = super::remote::Active::enter();
         let record = std::mem::replace(&mut self.record, Registration::Fenced);
         let live = self.live.take().expect("live directory entry");
-        let directory = live.application.directory.clone();
+        let directory = live.application.directory.downgrade();
         let id = live.core.space_id();
         match apply(*live) {
             Ok(mut live) => {
@@ -359,6 +395,8 @@ impl SpaceSlot {
             && !live.application.pending
             && !live.application.awaited()
             && live.active_subscriptions() == 0
+            // A read outside the turn goes on, and its answer comes back here.
+            && !live.core.store().is_read()
         {
             if !live.consumers.is_empty() {
                 catalog.replace_follows(id, &super::follow::index(live)?)?;
@@ -1010,6 +1048,8 @@ pub(crate) struct Shared {
     pub(super) tasks: tokio_util::task::TaskTracker,
     pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
+    /// Limits the copies of spaces that slow reads use.
+    pub(super) places: Arc<super::outside::Places>,
     /// Limits the threads that help requests to open spaces.
     pub(super) openers: tokio::sync::Semaphore,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
@@ -1380,6 +1420,7 @@ impl Directory {
             tasks: tokio_util::task::TaskTracker::new(),
             worlds,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
+            places: super::outside::Places::new(workers),
             openers: tokio::sync::Semaphore::new(workers),
             worker_timers: Default::default(),
             calling: Default::default(),
@@ -1944,7 +1985,19 @@ impl SpaceSlot {
         self.wake_for(directory, id, None)
     }
 
+    /// Opens the space if it is closed, which also runs the rules that wait
+    /// there. A view of another space can need it, and that view's reader can
+    /// leave.
     pub(super) fn wake_for(
+        &mut self,
+        directory: &Shared,
+        id: SpaceId,
+        inputs: Option<&BTreeSet<SpaceId>>,
+    ) -> HostResult<()> {
+        commonfabric_core_store::binding::work_to_end(|| self.wake_fully(directory, id, inputs))
+    }
+
+    fn wake_fully(
         &mut self,
         directory: &Shared,
         id: SpaceId,
@@ -2655,7 +2708,7 @@ impl Shared {
 
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
         self.clear_departed(id);
-        live.application.directory = self.weak.clone();
+        live.application.directory = super::application::Reach::new(self.weak.clone());
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;
@@ -3311,7 +3364,7 @@ async fn a_trim_waits_for_a_quiet_space_but_not_for_ever() -> HostResult<()> {
 #[tokio::test]
 async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult<()> {
     use commonfabric_core_store::{
-        binding::WAL_PAGE_BOUND,
+        binding::COMMIT_PAGES,
         events::reserved_bound,
         search::{Document, Index, RowKey},
     };
@@ -3335,8 +3388,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                 let (mut store, resume) = live.core.pause_rows()?;
                 let index = Index { id: 1, fields: 1 };
                 store.write(|w| w.create_text_index(index))?;
-                for position in 0_u64.. {
-                    assert!(position < WAL_PAGE_BOUND, "WAL did not reach high water");
+                for position in 0_u64..64 {
                     let key = RowKey {
                         relation: 1,
                         id: position.to_be_bytes().to_vec(),
@@ -3350,14 +3402,16 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                         fields: &["message".into()],
                         tested: &[],
                     };
-                    match store.write(|w| w.change_text_index(index, None, Some(&row))) {
-                        Err(StoreError::CheckpointBusy) => break,
-                        result => result?,
-                    }
+                    store.write(|w| w.change_text_index(index, None, Some(&row)))?;
                 }
                 assert!(store.text_maintenance_pending());
-                // Merge steps have the larger WAL limits of bulk commits.
-                store.fill_wal_for_test()?;
+                store.fill_wal_for_test(2 * COMMIT_PAGES as u32)?;
+                // The merge itself has to find the full log, and not a copy.
+                let (done, copied) = mpsc::channel();
+                store.copy_log(move |_| {
+                    let _ = done.send(());
+                })?;
+                copied.recv_timeout(Duration::from_secs(30))?;
                 live.core = resume(store)?;
                 Ok(live)
             })

@@ -752,7 +752,7 @@ mod tests {
                 created_at_position: 1,
                 is_root: false,
             };
-            space.admin.instances.insert(instance_id, view);
+            std::sync::Arc::make_mut(&mut space.admin.instances).insert(instance_id, view);
         }
         assert_eq!(space.anchor(lineage).unwrap(), Some(app));
     }

@@ -681,6 +681,16 @@ impl<const ORDERED: bool> Image<ORDERED> {
         }
     }
 
+    /// An image of its own with the relations that this one has loaded. What
+    /// either of them loads or changes later stays its own, and the memory of
+    /// the copy does not count toward the limit of this image.
+    pub fn reading_copy(&self) -> Self {
+        let mut copy = Self::new(self.sequenced.positions().clone());
+        copy.sequenced = self.sequenced.clone();
+        copy.reader = ImageReader::new(&copy.arena, copy.sequenced.clone());
+        copy
+    }
+
     /// Returns a handle for use on reader threads.
     pub fn reader(&self) -> ImageReader {
         self.reader.clone()

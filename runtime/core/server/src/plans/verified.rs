@@ -245,6 +245,19 @@ impl SpacePlans {
         }
     }
 
+    /// The same plans for a read on a copy of the space. The copy looks up the
+    /// roots and their imports itself, because their position belongs to one
+    /// connection.
+    pub(crate) fn reading_copy(&self) -> Self {
+        Self {
+            server: self.server.clone(),
+            space: self.space,
+            used: self.used.clone(),
+            refused: self.refused.clone(),
+            roots: Default::default(),
+        }
+    }
+
     fn held(&self, hash: PlanHash) -> Option<Arc<PlanAsset>> {
         let plan = self.used.borrow().get(&hash)?.upgrade()?;
         self.server.touch(&plan);

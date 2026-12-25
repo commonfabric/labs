@@ -209,6 +209,11 @@ pub(super) struct Hydration<'a, 'plan> {
     pub demand: &'a mut Demand,
 }
 
+/// How many threads load the rows of a plan's relations at most.
+pub(crate) fn loaders() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+}
+
 pub(super) fn promote_with(
     dependencies: &engine::Dependencies,
     image: &mut MemoryImage,
@@ -247,7 +252,7 @@ pub(super) fn promote_with(
         false
     };
     let width = if parallel {
-        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+        store.readers_for(loaders()).max(1)
     } else {
         1
     };
@@ -351,6 +356,7 @@ pub(super) fn promote_with(
                     let mut reader = store.relation_reader()?;
                     let tx = tx.clone();
                     let arena = &arena;
+                    let asked = binding::asked();
                     let visibility = plan.relations[&r].scope;
                     #[cfg(test)]
                     READER_THREADS.set(READER_THREADS.get() + 1);
@@ -360,21 +366,24 @@ pub(super) fn promote_with(
                         let refs = std::sync::Mutex::new(Vec::new());
                         #[cfg(test)]
                         let loader = std::thread::current().id();
-                        let loaded = reader.load_relation(
-                            arena,
-                            relation,
-                            &columns,
-                            |row| reuse(r, row),
-                            |batch| {
-                                #[cfg(test)]
-                                observe_decoder(&decoders, loader, &batch);
-                                collect_targets(&refs, &batch);
-                                if let Some(p) = principal {
-                                    let message = Batch::visible(r, visibility, p, batch);
-                                    let _ = tx.send(message);
-                                }
-                            },
-                        )?;
+                        let load = || {
+                            reader.load_relation(
+                                arena,
+                                relation,
+                                &columns,
+                                |row| reuse(r, row),
+                                |batch| {
+                                    #[cfg(test)]
+                                    observe_decoder(&decoders, loader, &batch);
+                                    collect_targets(&refs, &batch);
+                                    if let Some(p) = principal {
+                                        let message = Batch::visible(r, visibility, p, batch);
+                                        let _ = tx.send(message);
+                                    }
+                                },
+                            )
+                        };
+                        let loaded = asked.during(load)?;
                         Ok::<_, binding::Error>((
                             relation,
                             loaded,

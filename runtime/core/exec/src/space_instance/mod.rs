@@ -145,6 +145,33 @@ impl SpaceInstance {
         Ok(space)
     }
 
+    /// The space as it is now, for a read on `store`, which is a copy of this
+    /// space's store. What the space computes on demand is empty in it, because
+    /// a value from an earlier position must not reach the space.
+    pub fn reading_copy(&self, store: Store) -> Self {
+        Self {
+            store,
+            metadata: self.metadata,
+            founder: self.founder,
+            journal: None,
+            sender_role_enabled: self.sender_role_enabled,
+            position: self.position,
+            admin: self.admin.reading_copy(),
+            settings: self.settings.clone(),
+            changes: OnceLock::new(),
+            releases: OnceLock::new(),
+            last_change: self.last_change,
+            call: None,
+            signer: None,
+            fenced: self.fenced,
+        }
+    }
+
+    /// The saved plans of the space, to compare with those of a later moment.
+    pub fn code(&self) -> Code {
+        Code(self.admin.versions.clone())
+    }
+
     /// Returns the store for reads made under the directory's writer turn.
     pub fn store(&self) -> &Store {
         &self.store
