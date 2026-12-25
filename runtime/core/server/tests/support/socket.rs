@@ -394,14 +394,14 @@ pub(super) async fn connect_root(
     .await
 }
 
-pub(super) async fn subscription(
-    mut socket: Socket,
+/// Asks for the first rows of a page.
+pub(super) fn subscribe(
     space: Vec<u8>,
     instance: Vec<u8>,
     paint: bool,
     view: u32,
-) -> (Socket, FirstMessage) {
-    let request = ClientMessage::Subscribe(SubscribeMessage {
+) -> ClientMessage {
+    ClientMessage::Subscribe(SubscribeMessage {
         sub_id: 1,
         request_id: 42,
         space,
@@ -416,7 +416,17 @@ pub(super) async fn subscription(
         positions: None,
         include_changes: paint,
         session_values: vec![],
-    });
+    })
+}
+
+pub(super) async fn subscription(
+    mut socket: Socket,
+    space: Vec<u8>,
+    instance: Vec<u8>,
+    paint: bool,
+    view: u32,
+) -> (Socket, FirstMessage) {
+    let request = subscribe(space, instance, paint, view);
     let mut attempts = 0..100;
     let first = loop {
         socket

@@ -3,7 +3,7 @@
 
 use super::{
     press::{Press, SignedPage},
-    socket::signed_session,
+    socket::{receive, signed_session, subscribe},
     stock::{
         Deployment, address, call, connect, installed, make_home, request_queue::*, serve_work,
     },
@@ -14,10 +14,16 @@ use commonfabric_core_client::{Address, Client, Entity, Read, at, parse_lenient}
 use commonfabric_core_identity::{Delegation, Kind, Scope};
 use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::{CommandCapture, IntegrityAtom, Label};
+use commonfabric_core_protocol::{
+    interaction::{Failure, Reason},
+    protocol::ServerMessage,
+};
 use commonfabric_core_server::{directory::CreationPolicy, protocol::Outcome};
 use commonfabric_core_store::members::{Role, Subject};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value as Json, json};
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
 
 /// The fields that the press writes declare that it gives a command. The rule
 /// passes the stored text on.
@@ -415,7 +421,8 @@ async fn another_persons_press_gives_no_command() {
 }
 
 /// An agent acts with the access of its person, and it cannot press for them.
-/// Here it signs all that Ada's own page shows, with the number of the control.
+/// The server gives it no page, so it signs what Ada's own page shows, with the
+/// number of the control.
 #[tokio::test]
 async fn an_agent_cannot_press_a_control_for_its_person() {
     let mut bench = Bench::start(BAKERY).await;
@@ -433,6 +440,13 @@ async fn an_agent_cannot_press_a_control_for_its_person() {
     let chain = [link.unwrap().encode().unwrap()];
     let (mut socket, _, session) = signed_session(bench.serving.addr, 2, &chain).await;
     socket.instance = page.socket.instance;
+    let view = bench.plan.templates.values().next().unwrap().view.0;
+    let space = key(10).did().digest().to_vec();
+    let ask = subscribe(space, socket.instance.to_vec(), false, view);
+    let ask = Message::Binary(ask.encode().unwrap().into());
+    socket.send(ask).await.unwrap();
+    let reply = receive(&mut socket).await;
+    assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
     let mut agent = SignedPage {
         socket,
         session,
@@ -441,8 +455,15 @@ async fn an_agent_cannot_press_a_control_for_its_person() {
         space: page.space,
         clock_ms: 0,
     };
-    let refused = agent.press(bench.control(&[], None)).await;
-    assert!(matches!(refused, Outcome::Refused { .. }), "{refused:?}");
+    let press = agent.sign(bench.control(&[], None)).encode().unwrap();
+    agent
+        .socket
+        .send(Message::Binary(press.into()))
+        .await
+        .unwrap();
+    let reply = agent.socket.next().await.unwrap().unwrap().into_data();
+    let failure = Failure::decode(&reply).unwrap();
+    assert_eq!(failure.reason, Reason::StaleRender);
     let requests = bench.owner.read(&bench.requests, Read::default());
     assert!(prompts(&requests.await.unwrap()).is_empty());
 
