@@ -19,9 +19,7 @@ import {
 } from "@commonfabric/lib-shell/row";
 
 import { consumeDeviceLinkFragment } from "../lib/device-link.ts";
-import { startRowShell } from "./entry.ts";
-import { isPersonal, readLocation } from "./location.ts";
-import { localSpace } from "./membership.ts";
+import { openingSpace, startRowShell } from "./entry.ts";
 
 export {
   DeviceIdentity,
@@ -33,17 +31,6 @@ export {
   type PatternAssets,
   startRowShell,
 };
-
-/** Returns the space in the page's address. The personal page names none. */
-function openingSpace() {
-  const url = new URL(location.href);
-  try {
-    return isPersonal(url) ? undefined : localSpace(readLocation(url).address);
-  } catch {
-    // The page reports an invalid address when it opens it.
-    return undefined;
-  }
-}
 
 const script = document.querySelector<
   HTMLScriptElement & {
@@ -77,7 +64,7 @@ if (script?.src === import.meta.url) {
       new URL(location.origin),
       { worker, wasm },
       link.kind === "absent",
-      openingSpace(),
+      openingSpace(new URL(location.href)),
     );
   }
   await startRowShell(

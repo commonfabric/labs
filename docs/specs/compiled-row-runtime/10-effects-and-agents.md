@@ -392,7 +392,13 @@ leaves from a handler's commit.
   then carries no more than the ceiling admits (IDENT-26), so a run under a
   ceiling cannot read what would make its result unreadable where the ceiling
   says it must be readable. With no ceiling stated, the result and the
-  progress carry the label of what the run read. An input reaches the run as a
+  progress carry the label of what the run read. Where not everyone may read
+  the request's space, the prompt and the inputs carry the label of what that
+  space governs (D38). A stated ceiling then admits what the space governs
+  too, the harness reads the request in a session bounded by the requester,
+  and what the run writes back needs no label for what the space already
+  governs. A profile whose ceiling does not admit that label fails the
+  request before the first model request. An input reaches the run as a
   handle ([AGENT-37](26-agent-harness.md)), and the run reads through it as
   the requester does. A tool the request names that the harness does not offer
   fails the run before its first model request. No part of the prompt is a
@@ -683,9 +689,9 @@ and the server treats its events as it treats any session's.
   The requests that wait for an answer come first in the view, the oldest
   first, and then the others, the latest first. A page of the space instance
   ends early where the values of its rows would exceed 4 MiB together, and says
-  that there are more. A page begins after the row that its reader names. If
-  that row has ended or was removed since, the page can leave out rows, and the
-  reader starts again with the first page.
+  that there are more. If a request ends while a reader goes through the pages,
+  its row moves, and the pages after it can leave out rows. A reader that needs
+  all of them starts again with the first page.
 
   What a harness writes has the label that the request declared for its answer.
   A session whose read limits exceed that label writes nothing. A run without a
@@ -707,6 +713,13 @@ and the server treats its events as it treats any session's.
 
   An outcome that tells the state of a request is `Undisclosed` (CALL-16) for a
   session that may not read the state, whether the step committed or not.
+
+  A session whose bound on reads does not admit the space
+  ([IDENT-17](22-identity-and-delegation.md#acting-for-a-principal)) does not
+  have the view. It can still send the verbs, because a harness writes a public
+  answer through a session with a public bound. Each outcome is `Undisclosed`
+  for it, and it gets `not-found` in place of `policy` and `budget`. Another
+  session of the harness, which reads for the person, looks up the outcome.
 
 ### Results that are large
 

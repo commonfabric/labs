@@ -443,16 +443,7 @@ export class RowClientHost {
       ...options.renderer,
       onReviewPress: (target) => this.#reviewPress(target),
       onReview: (target) => this.#review(target),
-      onEvent: (event, current) =>
-        this.#submit(
-          event,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          current,
-        ),
+      onEvent: (event, current) => this.submit(event, undefined, current),
       onGuest: (event, signal) =>
         new Promise((resolve) => {
           const close = () => resolve({ kind: "fault" });
@@ -986,9 +977,26 @@ export class RowClientHost {
     });
   }
 
-  /** Enters the core once for a gesture and applies its result on return. */
-  submit(event: RenderEvent, evidence?: Bytes): void {
-    this.#submit(event, evidence);
+  /**
+   * Enters the core once for a gesture and applies its result on return. The
+   * events of the renderer's `onEvent` pass here, so a subclass can override
+   * this method to see each of them. `current` is called at most once, when the
+   * event's turn comes. If it returns false, the event is dropped.
+   */
+  submit(
+    event: RenderEvent,
+    evidence?: Bytes,
+    current?: () => boolean,
+  ): void {
+    this.#submit(
+      event,
+      evidence,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      current,
+    );
   }
 
   /**
