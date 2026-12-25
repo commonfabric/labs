@@ -216,7 +216,7 @@ fn a_waiting_turn_does_not_stop_the_publication_at_startup() {
     use crate::interconnect::{GateRefusal, GateTable, InterconnectGate, WritePermit};
     use futures_util::future::BoxFuture;
     use std::{
-        future::{Future, pending},
+        future::pending,
         sync::{Arc, Mutex},
         task::{Context, Waker},
     };
