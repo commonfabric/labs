@@ -17,9 +17,7 @@ use commonfabric_core_abi::{
     resolve::ResolvedMessage,
     space::{CreateResult, Created, reviewed_verb},
 };
-use commonfabric_core_exec::space_instance::{
-    BranchView, PublishedRoles, Role, SPACE_VERBS, Session, SpaceVerbId,
-};
+use commonfabric_core_exec::space_instance::{BranchView, Role, SPACE_VERBS, Session, SpaceVerbId};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -372,25 +370,22 @@ impl Peer {
         SpaceAccess::new(self.direct_read(live), self.reader(live).is_some())
     }
 
-    /// The same, for the roles at a published position of `space`. The last argument
-    /// tells whether the page may show what the person reads there, as in
-    /// [`Self::shares`]. The caller has checked that the session is active.
+    /// The same, where `role` knows the roles in `space` and the space is not
+    /// open. The caller has checked that the session is active.
     pub(super) fn access_by(
         &self,
         space: &SpaceId,
-        roles: &PublishedRoles,
-        shared: bool,
+        role: impl Fn(PrincipalId) -> Option<Role>,
     ) -> Option<SpaceAccess> {
-        let own = roles
-            .role(self.session.principal)
-            .map(|role| role.min(self.verified.cap()))
-            .filter(|_| self.verified.admits_published(roles));
-        let person = self.verified.reader(space).filter(|_| shared);
-        let for_person = person
-            .and_then(|person| roles.role(person))
-            .is_some_and(Role::can_read)
-            && self.verified.admits_read_published(roles);
-        SpaceAccess::new(own, for_person)
+        let person = self.verified.reader(space).and_then(&role);
+        let reads = person.is_some_and(Role::can_read) && self.verified.admits_read_roles(&role);
+        SpaceAccess::new(self.own_role(role), reads)
+    }
+
+    /// The role of [`Self::direct_read`] in a space that is not open.
+    pub(super) fn own_role(&self, role: impl Fn(PrincipalId) -> Option<Role>) -> Option<Role> {
+        let own = role(self.session.principal)?.min(self.verified.cap());
+        self.verified.admits_roles(role).then_some(own)
     }
 
     /// How a page with this clearance reads another space, whose readers have the

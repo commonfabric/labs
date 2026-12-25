@@ -1860,6 +1860,100 @@ export const Notes=pattern((s:PatternState<State>)=>({add:add(s),notes:s.notes.m
     server.stop().await;
 }
 
+/// A verb can send an event to the instance that an input names. Whether the
+/// input names one, and whether that instance is there, is data of the space.
+#[tokio::test]
+async fn a_bound_below_the_spaces_readers_hides_where_a_verb_sends_its_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type Verb,UI}
+    from "@commonfabric/pattern-language";
+interface Counter {n:number;put:Verb<{by:number}>}
+type CountState={n:Default<number,0>};
+const put=handler<{by:number},CountState>(({by},s)=>{s.n=s.n+by;});
+export const Count=pattern<CountState,Counter>((s:PatternState<CountState>)=>({
+    n:s.n,put:put(s),[UI]:<p>{s.n}</p>
+}));
+type State={count?:InstanceRef<Counter>};
+const start=handler<void,State>((_,s)=>{
+    const count: InstanceRef<Counter> = Count({n:0});
+    s.count=count;
+});
+const add=handler<void,State>((_,{count})=>{
+    if (count===undefined) throw new Error("Not started.");
+    count.put({by:1});
+});
+export const Board=pattern((s:PatternState<State>)=>({
+    n:s.count?.n??0,start:start(s),add:add(s)
+}));
+"#;
+    let (frame, _, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let path = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+    let instances = || -> std::collections::BTreeSet<[u8; 32]> {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let mut query = db.prepare("SELECT id FROM instances").unwrap();
+        let ids = query.query_map([], |row| row.get(0)).unwrap();
+        ids.map(Result::unwrap).collect()
+    };
+    let before = instances();
+    let mut owner = server.connect(1).await;
+    let add = unit_event(&mut owner, app, "add", 0).await;
+    let call = |n: u8| EventMessage {
+        client_event_id: vec![n; 32],
+        ..add.clone()
+    };
+    let hidden = async |server: &Server, n: u8| {
+        let mut open = stated(server, 1, &[]).await;
+        let frame = invoke(&mut open, call(n)).await;
+        assert!(
+            matches!(receipt(&frame).disposition, Disposition::Undisclosed),
+            "{frame:?}"
+        );
+    };
+
+    hidden(&server, 20).await;
+    invoke_unit(&mut owner, app, "start", 21).await;
+    hidden(&server, 22).await;
+    assert_eq!(result(&invoke(&mut owner, call(23)).await), &Value::Unit);
+    let made: Vec<_> = instances().difference(&before).copied().collect();
+    let [counter] = made[..] else {
+        panic!("{made:?}")
+    };
+    server.stop().await;
+
+    // Only person 2 may know of the counter now.
+    {
+        let mut store = Store::open(&path).unwrap();
+        let label = Label {
+            confidentiality: vec![vec![Atom::User(did(&id(2)))]],
+            ..Default::default()
+        };
+        let class = LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| tx.intern_class(label))
+            .unwrap();
+        let counter = commonfabric_core_ir::identity::Id::from_bytes(counter);
+        store.write(|w| w.label_instance(counter, class)).unwrap();
+    }
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    // The session learns the instance's address again before it names it.
+    unit_event(&mut owner, app, "add", 0).await;
+    assert!(not_found(&invoke(&mut owner, call(24)).await));
+    hidden(&server, 25).await;
+    server.stop().await;
+}
+
 /// A file is fetched over HTTP through a view the session was sent. The fetch
 /// tests the session's bound again.
 #[tokio::test]

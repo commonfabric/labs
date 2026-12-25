@@ -476,7 +476,8 @@ to enter on a device, and IDENT-10 alone would let them link none.
   missing one gets. The event reads its own instance and what the
   space's main page offers with the access of its person, and any other
   instance only within the bound. The verbs of the space instance need a
-  bound that names the session's own principal.
+  bound that names the session's own principal, except those for requests
+  ([EFFECT-85](10-effects-and-agents.md)).
   Every row or instance the event passes still has to have been sent to
   the session (CLIENT-18).
 - **IDENT-26.** When an `acts-for` session states a bound on reads in

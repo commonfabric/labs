@@ -651,4 +651,96 @@ mod tests {
         );
         assert!(outcome(LabeledOutcome::default(), &ceiling, false, None).is_err());
     }
+
+    fn answered(json: Value, save: bool) -> Result<ToolOutcome> {
+        let reply = LabeledOutcome {
+            json,
+            ..Default::default()
+        };
+        outcome(reply, &Label::default(), save, None)
+    }
+
+    #[test]
+    fn a_saved_lineage_is_a_resource_that_can_be_forgotten() {
+        let saved = json!({"status":"committed","lineage":"0404","lock":"{}","revision":2,"diagnostics":[]});
+        let out = answered(saved, true).unwrap();
+        assert_eq!(out.disposition, Disposition::Ok);
+        assert_eq!(out.resources[0].kind, "lineage");
+        assert_eq!(out.resources[0].locator, "0404");
+        assert_eq!(out.view.unwrap().fields.unwrap()["revision"], 2);
+        assert!(answered(json!({"status":"committed"}), true).is_err());
+    }
+
+    #[test]
+    fn minted_rows_reach_the_model_as_handles() {
+        let rows = [crate::tests::row(10, 3), crate::tests::row(10, 4)].map(|r| r.to_string());
+        let out = answered(
+            json!({"status":"committed","result":"done","minted":rows}),
+            false,
+        )
+        .unwrap();
+        let minted: Vec<_> = out.referents.iter().map(|r| r.identity.as_str()).collect();
+        assert_eq!(minted, rows.each_ref().map(String::as_str));
+        let view = out.view.unwrap();
+        assert_eq!(view.field_referents[1].pointer, "/minted/1");
+        assert_eq!(
+            view.fields,
+            Some(json!({"result":"done","minted":[null,null]}))
+        );
+    }
+
+    #[test]
+    fn a_rejected_call_says_whether_other_arguments_could_succeed() {
+        let rejected =
+            |class: &str| json!({"status":"rejected","class":class,"detail":"No such bread"});
+        for (class, expected) in [("invalid", true), ("not-found", true), ("policy", false)] {
+            let out = answered(rejected(class), false).unwrap();
+            let Disposition::Failed { correctable, .. } = out.disposition else {
+                panic!("{class}: {:?}", out.disposition)
+            };
+            assert_eq!(correctable, expected, "{class}");
+            let fields = out.view.unwrap().fields;
+            assert_eq!(fields, Some(json!("No such bread")));
+        }
+        let save = answered(rejected("invalid"), true).unwrap();
+        assert!(matches!(save.disposition, Disposition::Refused { .. }));
+        assert!(answered(json!({"status":"rejected"}), false).is_err());
+        for (status, expected) in [
+            ("fault", Class::fault()),
+            ("plan-changed", Class::plan_changed()),
+        ] {
+            let out = answered(json!({"status":status}), false).unwrap();
+            assert!(
+                matches!(out.disposition, Disposition::Failed { class, .. } if class == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_names_both_the_lock_and_the_revision_it_replaces() {
+        let input = |lock: Value, revision: Value| {
+            let modules = json!({"/main.tsx":"export {}"});
+            json!({"entry":"/main.tsx","modules":modules,"lock":lock,"revision":revision})
+        };
+        let first = save(&input(Value::Null, Value::Null), [1; 32]).unwrap();
+        assert!(matches!(first.condition, Condition::First));
+        assert!(!first.update_lock);
+        let update = save(&input(json!("{}"), json!(3)), [1; 32]).unwrap();
+        assert!(matches!(update.condition, Condition::Revision(3)));
+        assert!(update.update_lock);
+        assert_eq!(update.bundle.lock.as_deref(), Some(&b"{}"[..]));
+        assert!(save(&input(json!("{}"), Value::Null), [1; 32]).is_err());
+        assert!(save(&input(Value::Null, json!(3)), [1; 32]).is_err());
+        assert!(save(&json!({"modules":{}}), [1; 32]).is_err());
+    }
+
+    #[test]
+    fn t_tool_18_only_a_lost_connection_leaves_a_call_in_doubt() {
+        let ended = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert!(lost(&ended));
+        assert!(lost(&ClientError::Timeout));
+        assert!(lost(&ClientError::Unreachable("restart".into())));
+        assert!(!lost(&ClientError::Unreachable("expired".into())));
+        assert!(!lost(&ClientError::NotFound("bread".into())));
+    }
 }

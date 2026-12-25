@@ -267,7 +267,11 @@ declares one.
   equal, because the key follows from the computed value. If a row changed
   between them, the request that is sent is for the current value, which is
   the one the consumer reads next. A request whose key already has a response
-  row is not sent.
+  row is not sent. The rows include the members of other instances. If another
+  space that the request reads is in use or sealed for a move at that moment,
+  the request waits for the next interval, and its value reads as pending until
+  then. A request that reads an instance on another server is not supported yet.
+  It is not sent, and its value stays pending.
 - **EFFECT-29.** The rule has a budget per call site and label class: fuel,
   requests per interval, and what the sink charges. A request over budget is
   not issued in that interval. A viewer reads an error that says so, and the
@@ -709,6 +713,13 @@ and the server treats its events as it treats any session's.
 
   An outcome that tells the state of a request is `Undisclosed` (CALL-16) for a
   session that may not read the state, whether the step committed or not.
+
+  A session whose bound on reads does not admit the space
+  ([IDENT-17](22-identity-and-delegation.md#acting-for-a-principal)) does not
+  have the view. It can still send the verbs, because a harness writes a public
+  answer through a session with a public bound. Each outcome is `Undisclosed`
+  for it, and it gets `not-found` in place of `policy` and `budget`. Another
+  session of the harness, which reads for the person, looks up the outcome.
 
 ### Results that are large
 

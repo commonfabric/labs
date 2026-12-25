@@ -571,7 +571,7 @@ impl Live {
         // read uses. A session that may not read here itself reads for another
         // person, and only with the access of that person.
         let access = peer.access(self);
-        let reads = access.is_some_and(|role| role.can_read());
+        let reads = peer.direct_read(self).is_some_and(|role| role.can_read());
         let reader = || peer.reader(self).filter(|_| branch.is_none());
         let person = (!reads).then(reader).flatten();
         let direct = person.is_none() && access.is_some();

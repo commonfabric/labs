@@ -56,7 +56,7 @@ pub(super) async fn connect(
 
 /// A client that reads as the issuer and writes with a public bound, as the
 /// harness does in a space that not everyone can read.
-async fn writes_openly(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8) -> Client {
+pub(super) async fn writes_openly(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8) -> Client {
     let mut client = connect(dir, addr, signer, issuer, &[issuer]).await;
     let writer = connect(dir, addr, signer, issuer, &[]).await;
     client.submit_through(Some(writer)).unwrap();

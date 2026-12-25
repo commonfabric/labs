@@ -719,7 +719,7 @@ impl Worker {
                 self.ceiling.clone()
             }
         };
-        // A request whose profile is not listed only ends. No model sees it.
+        // The ceiling of the run's own profile decides what its model may see.
         if profile.is_some() && !can_write(&self.governed.0, &own.0) {
             if row.task.is_none() {
                 return Err(PRIVATE_QUEUE.into());
