@@ -1742,8 +1742,8 @@ interface State {
 }
 
 /**
- * The least and the most characters of a part. The longest text that a field
- * can hold has 27 parts of the least size.
+ * The least and the most UTF-16 code units of a part. The longest text that a
+ * field can hold has 27 parts of the least size.
  */
 const LEAST = 40_000;
 const MOST = 50_000;
@@ -1804,7 +1804,8 @@ export default pattern((s: PatternState<State>) => {
   refused, `reading.error` is `budget`, and what the others stored stays. It is
   not tried again, so the page would say "Read 640000 of 900000 characters" for
   ever if it did not show the error. Choose the least size of a part so that
-  the longest text needs fewer than 32. A text has at most 1,048,576 characters.
+  the longest text needs fewer than 32. A text has at most 1,048,576 UTF-16 code
+  units, the unit that `length` counts: an emoji counts as two or more.
 - **A part ends after a space or a line end.** Otherwise it could cut a link,
   and half of the link would be stored. Where the last 10,000 characters of a
   part have neither, the handler throws, and `reading.error` is `handler`.
@@ -1873,8 +1874,10 @@ export default pattern((s: PatternState<State>) => {
 
 Each `once` sends at most 64 events in a second. If more pages arrive, the rest
 goes on by itself in the next seconds. After a page that failed, `answer.error`
-stays until the request changes. If a page names itself or an earlier one as the
-next, the import ends there, because `once` sends one event for each key.
+stays until the request is sent again: when it changes, when the time in
+`freshness_interval_ms` has passed if you set it, or after the server has removed
+the stored answer. If a page names itself or an earlier one as the next, the
+import ends there, because `once` sends one event for each key.
 
 ## Name requests, searches and pattern references
 

@@ -15891,8 +15891,11 @@ export const Pages=pattern((s:PatternState<State>)=>{
         turn.slot.wake(shared, space.id)?;
 
         let words = "word ".repeat(1_990);
-        let text = format!("{words}https://example.org/a\n").repeat(106);
-        let text = Argument::Text(text[..1_048_576].into());
+        let last = "https://example.org/z";
+        let mut text = format!("{words}https://example.org/a\n").repeat(106);
+        text.truncate(1_048_576 - last.len());
+        text.push_str(last);
+        let text = Argument::Text(text.as_str().into());
         space.submit_with(shared, &mut turn, (1, &peer), "load", Some(text))?;
         shared.deliver(turn);
         shared.tasks.close();
@@ -15901,8 +15904,8 @@ export const Pages=pattern((s:PatternState<State>)=>{
         let turn = shared.turn(space.id).await.unwrap();
         let store = turn.slot.live.as_ref().unwrap().core.store();
         let links = store.read(|s| s.scan_relation(space.relation("url")))?;
-        // The text has 105 whole lines.
-        assert_eq!(links.len(), 105);
+        // The text has 105 whole lines, and a link in its last characters.
+        assert_eq!(links.len(), 106);
         Ok(())
     }
 

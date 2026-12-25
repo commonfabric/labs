@@ -26,8 +26,8 @@ interface State {
 }
 
 /**
- * The least and the most characters of a part. The longest text that a field
- * can hold has 27 parts of the least size.
+ * The least and the most UTF-16 code units of a part. The longest text that a
+ * field can hold has 27 parts of the least size.
  */
 const LEAST = 40_000;
 const MOST = 50_000;

@@ -1254,7 +1254,8 @@ fn an_operation_on_a_part_of_a_text_costs_what_it_reads() {
             arguments: (0..types.len() as u32).map(v).collect(),
             regex: None,
         };
-        let result = body.add(operation, Some(TEXT));
+        let shape = if name == "indexOf" { NUMBER } else { TEXT };
+        let result = body.add(operation, Some(shape));
         let body = function(body.finish(ret(result.0)), &[], FunctionKind::Pure);
         plan.functions.push(body);
         let environment = Environment {
