@@ -59,6 +59,7 @@ import {
   guestChannel,
   hostChannel,
   interfaceView,
+  mountAddress,
   type RecoveryPeer,
   RowSession,
   signGenesis,
@@ -642,6 +643,40 @@ describe("Compiled-row shell", () => {
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
   });
 
+  it("rejects a mount that cannot open, and does not call that a lost connection", async () => {
+    const { server, device, socket, listening } = await handshake();
+    const connections: boolean[] = [];
+    const drawn = ["Loading"];
+    const element = (isConnected: boolean) =>
+      ({
+        isConnected,
+        replaceChildren: () => drawn.splice(0),
+      }) as unknown as HTMLElement;
+    const options = {
+      deployment: server,
+      device,
+      assets: { worker: "/worker.js", wasm: "/core.wasm" },
+      onConnectionChange: (connected: boolean) => connections.push(connected),
+    };
+    const address = "cf://" + origin.host + "/" + device.principal;
+    await expect(
+      mountAddress(
+        element(true),
+        "cf://other.invalid/" + device.principal,
+        options,
+      ),
+    ).rejects.toThrow("The address is not on this deployment");
+    await expect(mountAddress(element(false), address, options)).rejects
+      .toThrow("The element is not in a page");
+    expect(drawn).toEqual(["Loading"]);
+    const opening = mountAddress(element(true), address, options);
+    await listening;
+    socket.close();
+    await expect(opening).rejects.toThrow(DeviceHandshakeInterrupted);
+    expect(drawn).toEqual([]);
+    expect(connections).toEqual([]);
+  });
+
   it("rejects a device welcome that arrives before the challenge", async () => {
     const { server, device, socket, listening, deliver } = await handshake();
     const pending = connectDevice(
@@ -723,6 +758,40 @@ describe("Compiled-row shell", () => {
       ]
     ) expect(await port.receive(message)).toEqual({ kind: "refused" });
     expect(went).toEqual([]);
+  });
+
+  it("asks the device for one delegation, with the proof and its challenge", async () => {
+    const asked: unknown[] = [];
+    const statement = new Uint8Array([9]);
+    const device = {
+      delegate(proof: unknown) {
+        asked.push(proof);
+        return Promise.resolve(statement);
+      },
+    } as unknown as DeviceIdentity;
+    const origin = "https://host.invalid";
+    const port = hostChannel(origin, {
+      navigate() {},
+      device,
+      prompt: () => Promise.reject(new Error("no prompt")),
+      record: () => Promise.resolve(),
+      lifetimeMs: 1000n,
+    });
+    const proof = {
+      space: "did:key:z6MkSpace",
+      key: new Uint8Array([1]),
+      signature: new Uint8Array([2]),
+    };
+    const message = { kind: "delegate", ...proof };
+    expect(await port.receive(message)).toEqual({
+      kind: "delegation",
+      statement,
+    });
+    const { challenge } = port;
+    expect(asked).toEqual([{ origin, challenge, ...proof, lifetimeMs: 1000n }]);
+    // The challenge is used, so the same proof does not count again.
+    expect(await port.receive(message)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(1);
   });
 
   it("locates a guest holder on the page's origin only where one is named", () => {

@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod clearance;
+mod command;
 pub mod decisions;
 mod denied;
 pub mod dictionary;
@@ -32,6 +33,7 @@ pub mod text;
 pub mod trusted;
 
 pub use clearance::Clearance;
+pub use command::CommandCapture;
 pub use decisions::{
     atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
     join_labels, make_principal,
@@ -198,6 +200,9 @@ pub enum IntegrityAtom {
     /// RULING-PENDING(LABEL-101) Provenance for one prompt invocation.
     #[cfg(not(target_arch = "wasm32"))]
     PromptSlotInfluence(Box<PromptSlotInfluence>),
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/169
+    /// A person gave exactly this text by a press.
+    PromptSlotBound(Box<CommandCapture>),
 }
 
 impl IntegrityAtom {
@@ -205,6 +210,12 @@ impl IntegrityAtom {
     /// belongs to one value: a computed or replaced value does not inherit it.
     pub fn is_authorship(&self) -> bool {
         matches!(self, Self::AuthoredBy { .. } | Self::AuthoredFor { .. })
+    }
+
+    /// Whether the claim is about exactly this value, so that an unchanged copy
+    /// keeps it and a computed or replaced value does not inherit it.
+    pub fn is_of_one_value(&self) -> bool {
+        self.is_authorship() || matches!(self, Self::PromptSlotBound(_))
     }
 }
 

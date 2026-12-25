@@ -263,6 +263,13 @@ interface Subscription {
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
   positions?: Positions;
+
+  /**
+   * The plans that the core held at the last baseline of this view. Of the
+   * view's own pattern, only the version that it shows is one of them.
+   */
+  heldPlanHashes?: readonly string[];
+
   /** The answered request that a server names when it ends the open view. */
   opened?: number;
   render?: { seq: bigint; labels: ReviewLabels };
@@ -2227,6 +2234,7 @@ export class RowClientHost {
           }
           this.#renderer.validateReviewPresses();
           sub.positions = message.positions;
+          sub.heldPlanHashes = this.#heldPlanHashes;
           sub.includeChanges = false;
           if (
             !live && epoch === this.#recoveryEpoch &&
@@ -2509,7 +2517,7 @@ export class RowClientHost {
         // Changes alone would leave them there.
         positions: sub.sessionValues ? undefined : positions,
         includeChanges: sub.includeChanges,
-        heldPlanHashes: this.#heldPlanHashes,
+        heldPlanHashes: sub.heldPlanHashes ?? this.#heldPlanHashes,
         sessionValues: sub.sessionValues,
         // Values that the core did not return have none.
         provenance: sub.sessionValues?.length ? sub.provenance : undefined,
