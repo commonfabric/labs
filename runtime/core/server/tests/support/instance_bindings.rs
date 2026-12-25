@@ -2743,7 +2743,7 @@ export const Page = pattern((s:PatternState<Lines>)=>({add:add(s), count:s.lines
         panic!("{fork:?}")
     };
     let branch = u64::from_le_bytes(fork.as_slice().try_into().unwrap());
-    let roster = lock.exports.active["input:entry#Page.team"];
+    let roster = first.exports.active["input:entry#Page.team"];
     let other_team = team(&[1, 5]).1;
     bind_input(&mut owner, space, branched.1, roster, 9, other_team).await;
     let press = unit_event(&mut owner, branched, "add", 8).await;
@@ -9900,7 +9900,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         commit(&mut owner, space, next(), writer).await;
     }
     let lock = pattern(&mut owner, near, note, next()).await;
-    let roster = lock.exports.active["input:entry#Page.team"];
+    let roster = first.exports.active["input:entry#Page.team"];
     let mut leads = vec![];
     for (name, closed) in [("an open note", false), ("a closed note", true)] {
         let bound = [
