@@ -6288,6 +6288,8 @@ mod cross_space_verbs;
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/named_readers.rs"]
+mod named_readers;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/plan_loads.rs"]
@@ -7208,7 +7210,6 @@ export const Requests = pattern((s: PatternState<State>) => {{
         // request a new key, so that it runs again.
         let mut lock = lock.replace(first.0, second.0);
         for revision in [1, 2, 3] {
-            eprintln!("space {n}, before revision {revision}");
             let request = match revision {
                 3 => second.1.replace("});", "}, \"again\");"),
                 _ => second.1.to_owned(),
@@ -7243,7 +7244,6 @@ export const Requests = pattern((s: PatternState<State>) => {{
             invoke_unit(&mut owner, app, "hide", 8 + revision as u8).await;
             until_shown(&mut owner, app, state, done()).await;
         }
-        eprintln!("space {n}, after the last revision");
         // The new run has a row of its own, with the label of its own input.
         let mut reader = server.connect(3).await;
         if second == secret {

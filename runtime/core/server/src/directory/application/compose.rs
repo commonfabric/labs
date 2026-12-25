@@ -1504,8 +1504,9 @@ impl Live {
             projection
         } else {
             let labels = &mut LabelDictionary::new();
-            live.execution()
-                .composed(peer, &target, true, labels, &trail)?
+            let mut execution = live.execution();
+            execution.capture = Some(Capture::Member);
+            execution.composed(peer, &target, true, labels, &trail)?
         };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
@@ -2196,6 +2197,7 @@ impl Live {
             let provider = Program::load(self, &target)?;
             let pd = provider.declaration();
             let mut execution = self.execution();
+            execution.capture = Some(Capture::Member);
             execution.render_positions = current.historical.as_ref().map(|render| render.positions);
             let nested = trail.enter(*id.as_bytes()).and_then(|trail| {
                 execution.composed(peer, &target, true, &mut current.labels, &trail)

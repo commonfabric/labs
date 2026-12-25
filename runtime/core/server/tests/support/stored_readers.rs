@@ -140,7 +140,7 @@ async fn a_value_in_a_private_place_belongs_to_the_person_who_stored_it() {
             (AGENT, [true, true, false]),
             (BEN, [false, false, true]),
         ] {
-            let reviews = found(&server, page, who, "[UI]", words).await;
+            let reviews = found(&server, page, who, "[UI]/list/0", words).await;
             assert_eq!(reviews, expected, "{who}");
             let wish = found(&server, page, who, "wish", ["Spelt bread"]).await;
             assert_eq!(wish, [matches!(who, ADA | AGENT)], "{who}");
@@ -186,7 +186,7 @@ async fn a_value_given_at_the_installation_belongs_to_the_installer() {
         // The wish withholds only itself. Ben uses the rest of the instance.
         let review = ["Very stale", "Still stale"][n];
         send(&server, app, BEN, "add", review, 30 + n as u8).await;
-        let reviews = found(&server, page, BEN, "[UI]", [review]).await;
+        let reviews = found(&server, page, BEN, "[UI]/list/0", [review]).await;
         assert_eq!(reviews, [true], "{review}");
     }
     server.stop().await;
