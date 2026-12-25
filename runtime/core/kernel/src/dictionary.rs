@@ -338,6 +338,29 @@ impl LabelDictionary {
         self.restrict(value, observation, true)
     }
 
+    /// Takes away the integrity that `other` lacks, as a join does, but adds none
+    /// of its confidentiality.
+    pub fn shared_integrity(
+        &mut self,
+        label: &TimedLabel,
+        other: &TimedLabel,
+    ) -> Result<TimedLabel, KernelFault> {
+        self.resolve(other)?;
+        if self.resolve(label)?.integrity().is_empty() {
+            return Ok(label.clone());
+        }
+        let joined = self.join_ids(label, other)?;
+        let integrity = self.resolve(&joined)?.integrity().to_vec();
+        let original = self.resolve(label)?;
+        self.intern(FactoredLabel::new(
+            crate::Label {
+                confidentiality: original.confidentiality().to_vec(),
+                integrity,
+            },
+            original.exchange_units().to_vec(),
+        )?)
+    }
+
     /// Adds the label that a plan declares for the place of an unchanged value.
     /// It depends on no data, so the value keeps all its integrity.
     pub fn declare(
@@ -680,6 +703,36 @@ mod tests {
         assert!(labels.is_public(&value));
     }
 
+    #[test]
+    fn a_container_keeps_the_evidence_of_what_is_added_and_none_of_its_readers() {
+        use crate::IntegrityAtom::PolicyCertified;
+        let mut labels = LabelDictionary::new();
+        let certified = |policy: &str| PolicyCertified {
+            policy_id: policy.into(),
+            enforcer: None,
+        };
+        let both = certified("both");
+        let list = Label {
+            integrity: vec![both.clone(), certified("list")],
+            ..readers(&[Atom::User("did:alice".into())])
+        };
+        let list = labels.intern(list).unwrap();
+        let added = Label {
+            integrity: vec![both.clone(), certified("added")],
+            ..readers(&[Atom::User("did:bob".into())])
+        };
+        let added = labels.intern(added).unwrap();
+
+        let kept = labels.shared_integrity(&list, &added).unwrap();
+        let readers = labels.resolve(&list).unwrap().confidentiality().to_vec();
+        let kept = labels.resolve(&kept).unwrap();
+        assert_eq!(kept.confidentiality(), readers);
+        assert_eq!(kept.integrity(), [both]);
+
+        let public = labels.public();
+        assert_eq!(labels.shared_integrity(&public, &added), Ok(public));
+    }
+
     fn readers(facts: &[Atom]) -> Label {
         Label {
             confidentiality: vec![facts.to_vec()],
@@ -747,6 +800,8 @@ mod tests {
             assert_eq!(dictionary.resolve(&unknown), Err(fault));
             assert_eq!(dictionary.join_ids(&unknown, &public), Err(fault));
             assert_eq!(dictionary.join_ids(&public, &unknown), Err(fault));
+            assert_eq!(dictionary.shared_integrity(&unknown, &public), Err(fault));
+            assert_eq!(dictionary.shared_integrity(&public, &unknown), Err(fault));
             assert_eq!(dictionary.can_write_ids(&unknown, &public), Err(fault));
             assert_eq!(dictionary.can_write_ids(&public, &unknown), Err(fault));
             assert_eq!(dictionary.equivalent_ids(&unknown, &unknown), Err(fault));
