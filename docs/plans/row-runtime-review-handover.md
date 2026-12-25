@@ -1,0 +1,176 @@
+# Handover: review of the row runtime
+
+State of 25 December 2026, 16:00 (UTC-5). This file is for whoever continues the
+review. It lives only on the branch `claude/final-sweep` and is not meant for
+`main`. Check every state below against GitHub before you act on it.
+
+## Where things stand
+
+- All five stages of the review are finished. The final report was sent to the
+  owner.
+- What goes on is the repair work. Other sessions write the repairs. The review
+  session reads them, keeps the list of findings, and merges what is ready.
+- `main` was at 7894844834. The last merge by this session was #11508
+  (cb4bea1018). Its checks on `main` had no failure at 15:57, with 11 jobs still
+  running. Look at them first: the step "uses the Home profile for FabriChat and
+  Lunch Poll and clears a submitted draft" had been red on `main` and should pass
+  now.
+- This session's background tasks are stopped. Ten sessions that were working on
+  the runtime were asked to save their state and stop. None had confirmed when
+  this was written.
+
+### Files on the owner's machine that are not in Git
+
+They are in the worktree `row-runtime-review-strategy-413f72`, under
+`tmp/row-review/`:
+
+- `REPORT.md`: the final report.
+- `rows/*.jsonl` and `checks.json`: the list of findings. `python3
+  build_ledger.py` checks and counts them. `checks.json` wins over the rows, so
+  change both.
+- Counts: 659 open, 421 fixed, 83 partial, 68 moot, 29 wrong, 14 by design, 4
+  unclear, 2 declined. By severity: 54 high, 312 medium, 353 low.
+- The next free numbers are SIDE-553 and SHOW-69.
+
+Keep the list and the report out of public places. A few findings are to stay out
+of public text until they are repaired; the rows say which.
+
+## Questions that wait for the owner
+
+1. May commonfabric/specs#158 be merged? It says that pressing a declared button
+   releases what the button showed. The recommendation is yes. The repair for
+   private drafts that are stored as public (SIDE-34) depends on it.
+2. May an agent comment on mathpirate's commonfabric/specs#64 and
+   commonfabric/specs#50 with the owner's decisions about default values, and say
+   that an agent wrote it? Or does the owner tell mathpirate?
+3. May the session that protects the device key download WebKit build 2413 from
+   Playwright's server (size unknown) and install it on the owner's machine? The
+   device-key test of #11468 needs it. If not, #11468 stays open.
+
+Later the owner has to type one line in the session "Removing an instance can
+lock its whole space", once #11200 is on `main`: "Yes, run the complete server
+tests, Clippy and the previous-deployment check for #11140 on GitHub yourself, on
+the final version once #11176 and #11200 have merged." (#11176 is closed, because
+#11200 contains it.)
+
+## What the owner decided
+
+- Merge a pull request where it looks done, was self-reviewed, and all comments
+  are addressed. This covers the owner's own pull requests.
+- No pull request in commonfabric/specs merges without the owner's yes.
+- All eleven permissions on the decisions page are given, with the recommended
+  option and its conditions.
+- Performance comes first. Loads should take less than 0.3 s and presses should
+  feel instant. Reading only the needed rows comes before new caches.
+- `docs/development/runtime-layers.md` holds the ruling on layers. Spaces and
+  servers are not security boundaries, and a refusal needs a label, missing
+  evidence or a stated limit.
+- In a long list, a press may show at once on some rows and wait for the server
+  on others.
+- A text field that only its author may write shows the pattern's default text
+  with an open field. A row with another person's field left at its default is
+  stored with "nobody yet". Both are written into commonfabric/specs#176.
+- Nothing deployed is production. Do not search for damaged data.
+
+## Rules for merging
+
+- **#11200 first.** Until it is on `main`, merge nothing that changes the server.
+  The coordinating session ("Row-runtime transition research plan") merges it. Its
+  head fab8142e23 needed only the result of its browser files.
+- #11168 was to follow #11200, or to merge alone at 16:30 if #11200 was not in.
+  Nobody has that reminder any more.
+- A change to the server, the evaluator or the plan needs a complete run and
+  Clippy for the changed crates, on a head that contains 2e8148cf4d (#11424).
+  Look up the run on GitHub. Do not rely on a message about it.
+- A change of browser TypeScript alone needs green CI with its new tests in the
+  log. It needs no complete run.
+- Before each merge, check for conflicts, and read what `main` changed in the same
+  files since the merge base.
+- A change with a new plan form may land from 26 December: #11343, #11165, #11236.
+  The published server has to be 42d6fba577 or later.
+- #11322 waits until a browser module with #11464 is published.
+- Nobody may roll the server back past 31261e72ff until a version with 3da5b2b063
+  is published.
+- The compressed browser module may have at most 655,360 bytes. #11144 was at
+  652,455.
+- Do not merge these until the coordinating session names the result of the joined
+  "servers" job: #11364, #11365, #11359, #11251, #11156, #11266, #11320, #11362,
+  #11374, #11191.
+
+## Pull requests that were read and agreed
+
+### Ready, or nearly
+
+| Pull request | Head | What is missing |
+| --- | --- | --- |
+| #11210 | fd78d000cc | Its browser run passed (51841481963, reported by the coordinating session). One look first: #11508 changed `row-client-host.ts`, `pending.ts` and `renderer.ts` after its base. If both change the same function, take `main` in and run `row-assets` and `reviewed-press` again. If not, merge. |
+| #11518 | 820bcfc666 | Out of draft, green CI with the client tests, comments answered. Repairs SIDE-547. |
+| #11499 | read at def105446d | Its own session merges it. The head is now 6ba97156d7, which was not read. |
+
+### After #11200
+
+| Pull request | Head | What is missing |
+| --- | --- | --- |
+| #11168 | b3d8c0a6b5 | Nothing else. Goes before #11482. |
+| #11163 | 12e881b749 | Nothing else. |
+| #11483 | c23fec18f2 | Out of draft, green CI, complete run, Clippy for `exec` and `server`. Repairs the leak SIDE-551, so it comes early. |
+| #11186, #11250, #11297 | 940324082d, e597b7dd51, c85287c159 | The ordered complete run. Merge them directly after one another. #11332 and #11328 follow. |
+| #11175 | 01c50db42f | Green CI, coverage, complete run. |
+| #11400, #11402, #11511 | abc7d5b32e, cf79ea0799, 75265775d0 | One joint complete run with Clippy for `store`, `exec`, `ir` and `server`, the check with the previous deployment in both directions, and a comparison of the plans of all entries. |
+| #11393 | 0973c35907 | A complete run, joined with #11387 and #11389, and an answer on the fuel credit: if the server refuses an event for which the browser counts one credit too few, repair that first. Lands before #11470. |
+| #11387, #11389 | 71a3715096, 741c1cd78e | The joined run with #11393. |
+| #11470 | dc4b0a93fd | #11393 first, then `main` merged in; figures in the description; out of draft; complete run with `CF_CHECK_LOADS=1`; Clippy for `kernel`, `exec` and `server`; module size. |
+| #11408 | a88c551aa4 | A complete run. |
+| #11448 | 709f864b76 | `main` merged in, complete run with `CF_CHECK_LOADS=1`, Clippy for `store` and `server`, the way back to 31261e72ff, one thread to resolve. |
+| #11409, #11367 | 45cdf7717d, 12c32f3a87 | Out of draft, green CI, complete run. |
+| #11490 | read at eb2b73bed4 | The head is now 757ef02439: read the difference. Out of draft, CI, complete run, figures for 100 and 10,000 rows. |
+| #11407 | 1c3020fa96 | Clippy, complete run, `row-entry` and `controls.browser`. |
+| #11294 | read at a38a65236b | The head is now 2bb5383d53: read the difference. Complete run with `CF_CHECK_LOADS=1`. |
+
+### Not ready
+
+- **#11373** (16dd7a8978), half read. The Rust part shows no fault: the server
+  leaves the bytes of known plans out in the last step, after access was decided
+  and the delivery was recorded. Still to read: the browser part, above all
+  `runtime/client/src/host/kept-plans.ts`. Its author asks whether three points
+  are a tradeoff for the owner:
+  1. Plans with private source text stay in the browser's storage.
+  2. A false server at the same address learns the hashes of kept plans.
+  3. After an older build signs somebody in or out, the earlier person's plans can
+     stay in storage for longer.
+
+  It also needs a complete run with Clippy and the check with the previous
+  deployment in both directions.
+- **#11243** (e005db55e3) repairs SIDE-552. Do not merge it before #11480 is in,
+  and before "import-basics" has answered whether #11243 alone would store a
+  private value as public. Four questions went to its author:
+  1. Which rules take the branch of `rule_events` without a `peer`, and do they
+     need the root?
+  2. Does a rule run again when only the value on the main page changes?
+  3. Is a rule tried again after a busy space?
+  4. Does a rule that writes what the main page offers come to an end?
+- **#11480** (9f28d2a914) repairs SIDE-525. Its server test moves to the pull
+  request that attaches the root.
+- **#11510**: the stop still happens if a space is free at the first computation
+  and busy at the second.
+- **#11166**, **#11270**, **#11144**, **#11204**, **#11192**: wait for a new head
+  from their sessions.
+
+## Serious open findings that a test on `main` proves
+
+| Number | What a person notices | Repair |
+| --- | --- | --- |
+| SIDE-551 | A pattern can look up a row by a private value, in a column that can be empty, and publish whether it found one. | #11483 |
+| SIDE-443 | Somebody whom a handler takes off the list of a role can still read and press as that role on an open page. Somebody whom it adds sees nothing. | #11283, #11326 and `claude/role-list-edited`, not read yet. Two more test cases were asked for, so that the role is checked and not only the age of the drawing. |
+| SIDE-552 (medium) | A rule never finds what the main page of its space offers, and nobody sees an error. | #11243, after #11480 |
+
+The list of findings has the other 52 entries of high severity, with their owners.
+
+## Next steps, in order
+
+1. Look at the checks of `main` with #11508, and at #11200.
+2. Merge #11210 after the look described above, then #11518 when it is ready.
+3. After #11200: #11168, #11163, #11483, then the chain for SIDE-443.
+4. Read the browser part of #11373 and answer its author.
+5. Continue with the table "After #11200". After each merge, delete the build
+   folders of the worktree it was built in, once nothing runs from them.
