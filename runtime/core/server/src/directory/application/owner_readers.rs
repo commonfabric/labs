@@ -187,7 +187,9 @@ impl OwnerReaders {
                 readers.providers.insert(link.instance);
                 if let Some(role) = inputs::reference(snapshot, labels, binding, version, |_| true)?
                 {
-                    readers.expiry = readers.expiry.into_iter().chain(role.expiry).min();
+                    // A role that has ended tells nothing about the others.
+                    let end = role.expiry.filter(|&end| end >= time as i64);
+                    readers.expiry = readers.expiry.into_iter().chain(end).min();
                     references.insert(*input, role);
                 }
             }
