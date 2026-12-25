@@ -1326,6 +1326,7 @@ async fn call_through_a_lost_writer(recorded: bool) -> Result<()> {
             minted: vec![],
         },
         observation: None,
+        not_kept: Default::default(),
     };
     let respond = async {
         let mut peer = accept_with_writer(&listener, &server, &person).await?;
