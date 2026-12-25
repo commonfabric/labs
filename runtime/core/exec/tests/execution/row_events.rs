@@ -175,6 +175,69 @@ fn the_answer_of_once_has_the_labels_of_the_values_in_its_key() {
     }
 }
 
+/// Compares the answer before the event was sent with the answer after it
+/// (LABEL-80).
+#[test]
+fn sending_an_event_does_not_change_the_label_of_the_answer() {
+    let mut differences = vec![];
+    for (record, then, now) in [
+        // Everything is public, or the key or the event is private.
+        (
+            r#"sent: once(send, { note: "x" }, "k").pending"#,
+            PUBLIC,
+            PUBLIC,
+        ),
+        (
+            r#"sent: once(send, { note: "x" }, s.prompt).pending"#,
+            private(),
+            private(),
+        ),
+        (
+            r#"sent: once(send, { note: s.prompt }, "k").pending"#,
+            private(),
+            private(),
+        ),
+        // The event was private when it was sent. The prompt is public now.
+        (
+            r#"sent: once(send, { note: s.prompt }, "k").pending"#,
+            private(),
+            PUBLIC,
+        ),
+        // The pattern reads a private value that the event does not depend on.
+        (
+            r#"sent: once(send, { note: "x" }, "k").pending, other: `${s.prompt}!`"#,
+            private(),
+            private(),
+        ),
+    ] {
+        let mut tasks = Tasks::new(&format!("{{ send, {record} }}"));
+        set_prompt(&mut tasks, then);
+        let sent = send(&mut tasks).unwrap();
+        let [event] = sent.events.as_slice() else {
+            panic!("expected one event: {record}")
+        };
+        set_prompt(&mut tasks, now);
+        let before = tasks.first_value();
+        let marker = RowKey {
+            relation: RelationId(sending_rule(&tasks).0),
+            id: event.marker,
+        };
+        let row = Row {
+            existence: event.value.label.clone(),
+            fields: Default::default(),
+        };
+        tasks.world.partitions.insert(marker.clone(), vec![1]);
+        tasks.world.rows.insert(marker, row);
+        let after = tasks.first_value();
+        assert_eq!(*before.value, Value::Bool(true), "{record}");
+        assert_eq!(before.value, after.value, "{record}");
+        if before.label != after.label {
+            differences.push(record);
+        }
+    }
+    assert_eq!(differences, [""; 0]);
+}
+
 #[test]
 fn a_row_the_writer_may_not_read_stops_only_its_own_event() {
     let mut tasks = Tasks::new(EACH);

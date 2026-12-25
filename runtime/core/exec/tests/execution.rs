@@ -438,6 +438,147 @@ fn withheld_group_contributions_produce_the_same_refusal() {
     }
 }
 
+/// The compiler makes no such plan. A plan can group by a record that it does
+/// not read, and which rows share a group still depends on what is in it.
+#[test]
+fn a_group_has_the_labels_of_the_values_in_its_key() {
+    use commonfabric_core_exec::{eval::OutputRow, runtime::QueryOrder};
+    let mut plan = fixture();
+    let author = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [(KEY.0, field(INT))].into(),
+        },
+    );
+    let note = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [(KEY.0, field(author))].into(),
+        },
+    );
+    let notes = plan_type(&mut plan, TypeDef::Array { element: note });
+    let group = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: [(KEY, field(author)), (COUNT, field(INT))].into(),
+        },
+    );
+    let input = InputId(0);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            wish: None,
+            scope: None,
+            ty: notes,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let mut by = PureBody::new(vec![note]);
+    let value = by.add(
+        author,
+        Operation::RecordGet {
+            record: ValueId(0),
+            field: KEY.0,
+        },
+    );
+    let by = by.finish(&mut plan, author, value);
+    let count = Aggregate {
+        kind: AggregateKind::Count,
+        value: None,
+        predicate: None,
+        empty: None,
+    };
+    let query = QueryId(1);
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type: note,
+                    operator: Operator::Input {
+                        input,
+                        arguments: Default::default(),
+                    },
+                },
+                QueryNode {
+                    row_type: group,
+                    operator: Operator::Group {
+                        from: edge(0, note),
+                        key: by,
+                        aggregates: [(COUNT, count)].into(),
+                        site: SiteId([35; 32]),
+                    },
+                },
+            ],
+            output: edge(1, group),
+            inputs: [ViewInput::Binding { input }].into(),
+            identity: ElementIdentity::Untraced,
+            ..point_query()
+        },
+    );
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let reader = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[5; 32]);
+    let world = world(&labels);
+    let authority = Default::default();
+    let public = labels.public();
+    let mut owned_by = |user: &str| {
+        let label = Label {
+            confidentiality: vec![vec![Atom::User(user.into())]],
+            ..Default::default()
+        };
+        labels.intern(label).unwrap()
+    };
+    let (own, other) = (owned_by("reader"), owned_by("other"));
+    let record = |value: Datum| Datum::new(Value::Record([(KEY.0, value)].into()), public.clone());
+    for (label, authors, counts) in [
+        (&public, [7, 7], vec![2]),
+        (&own, [7, 7], vec![2]),
+        (&own, [7, 8], vec![1, 1]),
+        // Nobody learns whether two values are equal that they may not read.
+        (&other, [7, 7], vec![]),
+        (&other, [7, 8], vec![]),
+    ] {
+        let rows = authors.iter().enumerate().map(|(i, &author)| {
+            let id = key(&identity, i as u64).id;
+            OutputRow {
+                id,
+                order: std::rc::Rc::new(QueryOrder::Ordinal(i as u64)),
+                record: record(record(Datum::new(Value::Int(author), label.clone()))),
+            }
+        });
+        let bindings = [(input, rows.collect())].into();
+        let evaluator =
+            Evaluator::new(&verified, &world, &reader, &identity, &bindings, &authority);
+        let result = evaluator.query(query, &[], &mut labels, 65_536, &mut Default::default());
+        if counts.is_empty() {
+            assert!(matches!(result, Err(Refusal::Refused)), "{authors:?}");
+            continue;
+        }
+        let output = result.unwrap();
+        let mut found: Vec<_> = output
+            .rows
+            .iter()
+            .map(|row| {
+                assert_eq!(row.record.label, *label, "{authors:?}");
+                let count = row.field(COUNT).unwrap();
+                assert_eq!(count.label, *label, "{authors:?}");
+                let Value::Int(count) = *count.value else {
+                    panic!("expected a count");
+                };
+                count
+            })
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, counts, "{authors:?}");
+        assert_eq!(output.existence, *label, "{authors:?}");
+    }
+}
+
 #[test]
 fn branching_on_withheld_data_cannot_expose_outcome_writes_or_fuel() {
     let mut labels = LabelDictionary::new();
