@@ -3150,8 +3150,17 @@ mod recovery {
             let store = live.core.into_store()?;
             let root = store.read(|s| s.root_instance())?;
             let (actor, limits) = (peer.session.principal, peer.limits.clone());
-            let (mut engine, store) =
-                Engine::open(store, shared, root, actor, limits, live.generation, None)?;
+            let plans = &live.application.plans;
+            let (mut engine, store) = Engine::open(
+                store,
+                shared,
+                root,
+                actor,
+                limits,
+                live.generation,
+                None,
+                plans,
+            )?;
             // The engine expects its queue and panics without it.
             engine.paused = None;
             live.engine = Some(engine);
@@ -3167,6 +3176,7 @@ mod recovery {
         let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("Engine turn failed"), "{lines:?}");
+        assert!(shared.failed_deliveries.lock().unwrap().is_empty());
 
         let mut turn = shared.turn(id).await.unwrap();
         drop(caller);

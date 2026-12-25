@@ -1232,9 +1232,13 @@ enum HeldRetry {
     At(u64),
 }
 
-/// How long a delivery of effects that failed waits before it goes on, unless
-/// the space is used earlier.
-const REDELIVERY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a delivery of effects waits after it failed `failures` times in a
+/// row, unless the space is used earlier: five seconds, and twice as long after
+/// each further failure, to at most five minutes.
+fn redelivery(failures: u32) -> std::time::Duration {
+    let doubled = 5 << failures.saturating_sub(1).min(6);
+    std::time::Duration::from_secs(doubled).min(std::time::Duration::from_secs(300))
+}
 
 fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
     use commonfabric_core_store::binding::Error;
@@ -3791,6 +3795,7 @@ impl Shared {
             };
             let error = match shared.drain(turn, permit).await {
                 Ok(notices) => {
+                    shared.failed_deliveries.lock().unwrap().remove(&id);
                     // The space's next delivery finds a notice that is left.
                     if let Err(error) = shared.send_notices(id, notices).await {
                         crate::auth::log_error("Directory notice delivery failed", error);
@@ -3807,6 +3812,7 @@ impl Shared {
             // other, an engine panic for one, the space stays in use and has
             // work left.
             let Some(mut turn) = shared.turn_once_admitted(id).await else {
+                shared.failed_deliveries.lock().unwrap().remove(&id);
                 return;
             };
             let slot = &mut turn.slot;
@@ -3818,7 +3824,13 @@ impl Shared {
             }
             slot.delivering = None;
             slot.delivery = None;
-            let delay = REDELIVERY.as_millis() as i64;
+            let failures = {
+                let mut failed = shared.failed_deliveries.lock().unwrap();
+                let failures = failed.entry(id).or_default();
+                *failures = failures.saturating_add(1);
+                *failures
+            };
+            let delay = redelivery(failures).as_millis() as i64;
             shared.schedule_worker(id, Some(crate::lifecycle::now() as i64 + delay));
         };
         self.tasks
@@ -6449,6 +6461,12 @@ pub(super) mod tests {
     use commonfabric_core_exec::space_instance::{Genesis, SpaceInstance};
     use commonfabric_core_identity::SigningKey;
     use commonfabric_core_store::binding::Store;
+
+    #[test]
+    fn a_delivery_that_keeps_failing_waits_longer_each_time() {
+        let waits = [1, 2, 3, 6, 7, 40].map(|failures| redelivery(failures).as_secs());
+        assert_eq!(waits, [5, 10, 20, 160, 300, 300]);
+    }
 
     pub(in crate::directory) fn connect(
         host: &Deployment,
