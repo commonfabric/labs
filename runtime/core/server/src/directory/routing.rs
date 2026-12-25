@@ -4463,6 +4463,10 @@ impl Shared {
                 ClientMessage::Unsubscribe(m) => peer.engine && queued(m.sub_id),
                 _ => false,
             };
+            if peer.engine && matches!(message, ClientMessage::Subscribe(_)) {
+                let path = if session { "queue engine" } else { "directory" };
+                eprintln!("PATH {path}");
+            }
             if session {
                 if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
                     peer.refuse(&request);

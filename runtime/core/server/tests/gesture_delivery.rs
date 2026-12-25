@@ -5182,6 +5182,52 @@ async fn a_returned_tab_value_preserves_newer_typing() {
     app.shutdown().await;
 }
 
+/// CLIENT-41: the browser composes a page with a part that keeps a field of its
+/// own. The server sends it nothing of the instances that such a page shows, so
+/// their places say that. The part and the button work.
+#[tokio::test]
+async fn a_page_with_a_form_stays_beside_the_instances_that_it_shows() {
+    const NOTES: &str = r#"
+import { handler, pattern, UI, type Default, type InstanceRef, type PatternState, type PerSession } from "@commonfabric/pattern-language";
+interface Shown { title: string }
+interface Marks { marks: Default<number, 0> }
+export const Note = pattern((s: PatternState<Marks>) => ({ title: "Note", [UI]: <p>{s.marks}</p> }));
+interface Draft { draft: PerSession<Default<string, "Nothing typed">> }
+const Form = pattern((s: PatternState<Draft>) => ({ [UI]: <i>{s.draft}</i> }));
+interface State { count: Default<number, 0>; notes: Default<{ note: InstanceRef<Shown> }[], []> }
+const make = handler<void, State>((_, s) => {
+  const note: InstanceRef<Shown> = Note({});
+  s.notes.push({ note });
+  s.count += 1;
+});
+export default pattern((s: PatternState<State>) => ({ make: make(s), [UI]: <div>
+  <h1>{s.count}</h1><Form/><button type="button" onClick={make(s)}>Make</button>
+  {s.notes.map(({ note }) => <section>{note}</section>)}
+</div> }));
+"#;
+    let compiled = compile(NOTES);
+    let lock = compiled.updated_lock.clone();
+    let app = Harness::install(compiled, &[1, 2]).await;
+    // The handler makes the instance from the saved source. The server starts
+    // again, so that the pages open after it was saved.
+    socket::save_pattern(app.addr, installed::id(7), &lock, 1, NOTES).await;
+    let mut app = app.restart(compile(NOTES), &[1, 2]).await;
+    let shows = |view: &View, count: usize| {
+        view.one("h1").text == count.to_string()
+            && view.one("i").text == "Nothing typed"
+            && texts(view, "section") == vec!["This item is not available."; count]
+    };
+    for count in 1..3 {
+        app.fire(0, click("Make")).await;
+        for viewer in 0..2 {
+            app.wait(viewer, |view| shows(view, count)).await;
+        }
+    }
+    app.reload(1).await;
+    assert!(shows(app.view(1), 2));
+    app.shutdown().await;
+}
+
 /// A press can add rows to one list in several places. The answer brings all of
 /// them to each page at once.
 #[tokio::test]

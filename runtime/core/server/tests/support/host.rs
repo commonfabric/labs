@@ -272,7 +272,7 @@ impl Host {
             auth,
             dir.path().join("directory"),
             CreationPolicy {
-                creators: [(did(&id(OWNER)), 5)].into(),
+                creators: [(did(&id(OWNER)), 100)].into(),
                 ..Default::default()
             },
             commonfabric_core_server::compile::CompileConfig {

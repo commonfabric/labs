@@ -260,6 +260,19 @@ impl Session {
         found.unwrap_or_else(|| panic!("No export {name}: {:?}", self.shape))
     }
 
+    /// Acts on another instance of the same space from now on.
+    #[allow(dead_code)]
+    pub async fn act_on(&mut self, installed: &Installed) {
+        let describe = Describe {
+            request_id: 4,
+            space: installed.space(),
+            instance: installed.row(),
+        };
+        self.send(describe.encode().unwrap()).await;
+        self.shape = Described::decode(&self.receive().await).expect("a description");
+        self.instance = installed.row();
+    }
+
     /// Sends client event `n`, which calls the verb `verb` with the fields of
     /// `arguments`.
     pub async fn call(&mut self, verb: &str, arguments: Vec<(&str, Argument)>, n: u8) {
