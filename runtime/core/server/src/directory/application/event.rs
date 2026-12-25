@@ -3908,6 +3908,14 @@ impl Execution<'_> {
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
+        let written: std::collections::BTreeSet<_> = run
+            .changes
+            .iter()
+            .filter_map(|entry| match &entry.change {
+                Change::Set(key, field, _) => Some((key, *field)),
+                _ => None,
+            })
+            .collect();
         let mut indexes = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -4066,6 +4074,16 @@ impl Execution<'_> {
                     let existence = stored.labels.existence;
                     let stored = (&mut stored.fields, &mut stored.field_labels);
                     columns::share((field, def), stored, default, existence, kept);
+                    continue;
+                }
+                if !written.contains(&(&k, field))
+                    && client::has_optional_reference(plan, &def.fields[&field].ty)
+                    && let Some(value) = before.remove(&field.0)
+                {
+                    stored.fields.insert(field.0, value);
+                    if let Some(&label) = before_labels.get(&field.0) {
+                        stored.field_labels.insert(field.0, label);
+                    }
                     continue;
                 }
                 stored.field_labels.insert(
