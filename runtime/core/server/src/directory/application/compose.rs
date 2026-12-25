@@ -1775,6 +1775,46 @@ impl<T> Kept<T> {
 
 type KeptInstances<T> = RefCell<BTreeMap<Space, Vec<Kept<T>>>>;
 
+/// Results whose labels are in the same dictionary.
+struct Results<T> {
+    by_instance: KeptInstances<T>,
+    /// The size of these results.
+    bytes: std::cell::Cell<usize>,
+    /// The size of all results that the read keeps now.
+    total: std::rc::Rc<std::cell::Cell<usize>>,
+    /// Whether one did not fit. A later one can hold that one, so none is kept.
+    closed: std::cell::Cell<bool>,
+}
+
+impl<T> Results<T> {
+    fn new(total: std::rc::Rc<std::cell::Cell<usize>>) -> Self {
+        Self {
+            by_instance: Default::default(),
+            bytes: Default::default(),
+            total,
+            closed: Default::default(),
+        }
+    }
+
+    /// Counts the size of another result. Returns whether it may be kept.
+    fn hold(&self, bytes: usize) -> bool {
+        let total = self.total.get().saturating_add(bytes);
+        if self.closed.get() || total > MAX_KEPT_BYTES {
+            self.closed.set(true);
+            return false;
+        }
+        self.total.set(total);
+        self.bytes.set(self.bytes.get() + bytes);
+        true
+    }
+}
+
+impl<T> Drop for Results<T> {
+    fn drop(&mut self) {
+        self.total.set(self.total.get() - self.bytes.get());
+    }
+}
+
 /// The levels from the root of a page to the instance being read or drawn. An
 /// application is on the level below its page and belongs to the same instance.
 #[derive(Clone)]
@@ -1784,9 +1824,7 @@ pub(crate) struct Trail {
     crossed: bool,
     indirect: std::rc::Rc<std::cell::Cell<usize>>,
     /// Compositions whose labels are in the dictionary of this read.
-    kept: std::rc::Rc<KeptInstances<std::rc::Rc<Composed>>>,
-    /// The size of all results that this read has kept.
-    bytes: std::rc::Rc<std::cell::Cell<usize>>,
+    kept: std::rc::Rc<Results<std::rc::Rc<Composed>>>,
     /// What each composition that has not ended yet has met so far, with the
     /// number of levels to its instance.
     reaches: std::rc::Rc<RefCell<Vec<(usize, Reach)>>>,
@@ -1800,8 +1838,7 @@ impl Trail {
             levels: vec![],
             crossed: false,
             indirect: Default::default(),
-            kept: Default::default(),
-            bytes: Default::default(),
+            kept: std::rc::Rc::new(Results::new(Default::default())),
             reaches: Default::default(),
         }
     }
@@ -1818,7 +1855,7 @@ impl Trail {
         Self {
             levels: vec![instance],
             indirect: self.indirect.clone(),
-            bytes: self.bytes.clone(),
+            kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
             ..Self::outside()
         }
     }
@@ -1853,7 +1890,7 @@ impl Trail {
     /// The same path for a composition whose labels are in another dictionary.
     fn apart(&self) -> Self {
         Self {
-            kept: Default::default(),
+            kept: std::rc::Rc::new(Results::new(self.kept.total.clone())),
             ..self.clone()
         }
     }
@@ -1875,16 +1912,6 @@ impl Trail {
             outer.height = outer.height.max(self.levels.len() + reach.height - depth);
             outer.full |= reach.full;
         });
-    }
-
-    /// Counts the size of another kept result. Returns whether the read may keep it.
-    fn hold(&self, bytes: usize) -> bool {
-        let total = self.bytes.get().saturating_add(bytes);
-        let fits = total <= MAX_KEPT_BYTES;
-        if fits {
-            self.bytes.set(total);
-        }
-        fits
     }
 
     /// Returns the result for the instance at the end of this path, and calls
@@ -1946,17 +1973,17 @@ impl Trail {
     fn count(&self) -> Option<()> {
         if self.crossed || self.depth() > 0 {
             let count = self.indirect.get();
+            self.indirect.set(count.saturating_add(1));
             if count >= MAX_INDIRECT {
                 return None;
             }
-            self.indirect.set(count + 1);
         }
         Some(())
     }
 
-    /// Whether the count can have left an instance out.
+    /// Whether the count has left an instance out.
     fn full(&self) -> bool {
-        self.indirect.get() >= MAX_INDIRECT
+        self.indirect.get() > MAX_INDIRECT
     }
 
     /// Goes to an application of the same instance.
@@ -1992,8 +2019,8 @@ impl Execution<'_> {
         // A frame that has read a withheld member withholds all that is read of
         // it later.
         let usable = |c: &std::rc::Rc<Composed>| c.frame.world.withheld.read().is_none();
-        let fits = |c: &std::rc::Rc<Composed>| below.hold(c.bytes);
-        below.once(trail, &below.kept, usable, fits, || {
+        let fits = |c: &std::rc::Rc<Composed>| below.kept.hold(c.bytes);
+        below.once(trail, &below.kept.by_instance, usable, fits, || {
             let mut current = self.composed(peer, installed, true, labels, &below)?;
             let frame = current.frame(installed.hash);
             *labels = current.labels;
@@ -2078,11 +2105,43 @@ fn a_read_keeps_a_result_only_if_it_fits() {
         assert_eq!(found, Some(expected));
     }
 
-    // Everything that belongs to the read counts together.
-    assert!(trail.hold(MAX_KEPT_BYTES - 1));
-    assert!(!trail.apart().hold(2));
-    assert!(trail.restart([2; 32]).hold(1));
-    assert!(!trail.hold(1));
+    // Everything that belongs to the read counts together, for as long as it is
+    // kept.
+    let next = trail.restart([2; 32]);
+    assert!(trail.kept.hold(MAX_KEPT_BYTES - 2));
+    assert!(next.kept.hold(1));
+    assert!(trail.apart().kept.hold(1));
+    assert!(trail.apart().kept.hold(1));
+    drop(next);
+    assert!(trail.kept.hold(2));
+
+    // What comes after a result that did not fit can hold that result.
+    let next = trail.apart();
+    assert!(!next.kept.hold(1));
+    drop(trail);
+    assert_eq!(next.kept.total.get(), 0);
+    assert!(!next.kept.hold(1));
+    assert!(next.apart().kept.hold(1));
+}
+
+#[test]
+fn a_read_keeps_a_result_that_is_whole_at_the_last_count() {
+    let trail = Trail::new([0; 32]).enter([1; 32]).unwrap();
+    let kept = KeptInstances::default();
+    let next = trail.follow([2; 32]).unwrap();
+    trail.indirect.set(MAX_INDIRECT - 1);
+    for _ in 0..2 {
+        let found = next.once(&trail, &kept, |_| true, |_| true, || Some(2));
+        assert_eq!(found, Some(2));
+    }
+
+    // Instance 3 cannot read instance 4 here, but another path may.
+    let next = trail.follow([3; 32]).unwrap();
+    trail.indirect.set(MAX_INDIRECT - 1);
+    let compose = || Some(next.enter([4; 32]).map_or(0, |_| 4));
+    let found = next.once(&trail, &kept, |_| true, |_| true, compose);
+    assert_eq!(found, Some(0));
+    assert!(!kept.borrow().contains_key(&[3; 32]));
 }
 
 /// Reads instance 0 of instances that refer to each other as `edges` say. The
@@ -2173,8 +2232,9 @@ fn a_trail_starts_outside_and_counts_on_in_another_space() {
     away.indirect.set(MAX_INDIRECT - 1);
     assert!(!away.full());
     assert!(away.enter([1; 32]).is_some());
-    assert!(away.full());
+    assert!(!away.full());
     assert!(away.enter([1; 32]).is_none());
+    assert!(away.full());
     assert!(away.leave([3; 32]).is_none());
 }
 

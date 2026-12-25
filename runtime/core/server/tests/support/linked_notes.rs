@@ -2,7 +2,7 @@
 //! between them doubles with each note.
 
 use super::{
-    instance_bindings::{instance, invoke_when_free, pattern, text},
+    instance_bindings::{instance, invoke_when_free, items, pattern, text},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -57,16 +57,19 @@ impl Notes {
     /// Opens the page of a note, and returns its rows with the number of
     /// instances that the server composed for it.
     async fn open(&self, server: &Server, note: usize) -> (Vec<u8>, usize) {
-        let app = self.apps[note];
-        let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
-        let view = self.lock.views.active["entry#Page.[UI]"];
-        let before = COMPOSITIONS.load(Relaxed);
-        let reply = exchange(&mut tab, subscription(app.0, app.1, view)).await;
-        let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
-            panic!("{reply:?}")
-        };
-        (first.rows, COMPOSITIONS.load(Relaxed) - before)
+        open(server, self.apps[note], &self.lock).await
     }
+}
+
+async fn open(server: &Server, app: Space, lock: &PlanLock) -> (Vec<u8>, usize) {
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let before = COMPOSITIONS.load(Relaxed);
+    let reply = exchange(&mut tab, subscription(app.0, app.1, view)).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
+        panic!("{reply:?}")
+    };
+    (first.rows, COMPOSITIONS.load(Relaxed) - before)
 }
 
 #[tokio::test]
@@ -122,6 +125,80 @@ async fn a_cycle_is_cut_for_the_path_that_it_is_on_and_for_no_other() {
     for shown in ["note 2 -+", "note 3 "] {
         assert_value(&rows, text(shown));
     }
+    server.stop().await;
+}
+
+/// Two instances read one shelf through different interfaces, and each takes
+/// another list from it. The shelf itself takes the lists from two other
+/// instances. It is composed once, and each reader gets the list that it names.
+#[tokio::test]
+async fn readers_of_one_instance_get_the_lists_that_their_interfaces_name() {
+    const BOX: &str = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+type Item = {title:string};
+export const Page = pattern((s:PatternState<{items:Item[]}>)=>({items:s.items.map(({title})=>({title}))}));
+"#;
+    const SHELF: &str = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Item = {title:string};
+type Box = InstanceRef<{items:Item[]}>;
+export const Page = pattern(({one,two}:PatternState<{one:Box;two:Box}>)=>({
+    first:one.items.map(({title})=>({title:`first ${title}`})),
+    second:two.items.map(({title})=>({title:`second ${title}`}))
+}));
+"#;
+    const READER: &str = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Item = {title:string};
+export const Page = pattern(({shelf}:PatternState<{shelf:InstanceRef<{LIST:Item[]}>}>)=>({
+    shown:`LIST list: ${shelf.LIST.map(i=>i.title).join(",")}`
+}));
+"#;
+    const PAGE: &str = r#"
+import {pattern,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Reader = InstanceRef<{shown:string}>;
+export const Page = pattern(({left,right}:PatternState<{left:Reader;right:Reader}>)=>({
+    [UI]:<div><p>{left.shown}</p><p>{right.shown}</p></div>
+}));
+"#;
+    // The counter belongs to the process.
+    if !plan_loads::alone() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, BOX, 1).await;
+    let mut boxes = vec![];
+    for (n, title) in [(2, "apple"), (3, "pear")] {
+        let rows = [("items", items(&lock, title))];
+        boxes.push(instance(&mut owner, space, &lock, n, &rows).await);
+    }
+    let shelf = pattern(&mut owner, space, SHELF, 4).await;
+    let boxes = [
+        ("one", Value::Ref(boxes[0].1)),
+        ("two", Value::Ref(boxes[1].1)),
+    ];
+    let shelf = instance(&mut owner, space, &shelf, 5, &boxes).await;
+    let shelf = [("shelf", Value::Ref(shelf.1))];
+    let mut readers = vec![];
+    for (n, list) in [(6, "first"), (8, "second")] {
+        let source = READER.replace("LIST", list);
+        let lock = pattern(&mut owner, space, &source, n).await;
+        readers.push(instance(&mut owner, space, &lock, n + 1, &shelf).await);
+    }
+    let page = pattern(&mut owner, space, PAGE, 10).await;
+    let readers = [
+        ("left", Value::Ref(readers[0].1)),
+        ("right", Value::Ref(readers[1].1)),
+    ];
+    let app = instance(&mut owner, space, &page, 11, &readers).await;
+    let (rows, composed) = open(&server, app, &page).await;
+    for shown in ["first list: first apple", "second list: second pear"] {
+        assert_value(&rows, text(shown));
+    }
+    // Two readers, the shelf and two boxes. The page itself is not counted.
+    assert_eq!(composed, 5);
     server.stop().await;
 }
 

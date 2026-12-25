@@ -120,7 +120,7 @@ pub(super) async fn invoke_when_free(owner: &mut Socket, request: EventMessage) 
     }
 }
 
-fn items(lock: &PlanLock, title: &str) -> Value {
+pub(super) fn items(lock: &PlanLock, title: &str) -> Value {
     let relation = lock.relations.active["entry#Page.items"];
     let field = lock.fields[&relation].active["title"];
     Value::Array(vec![Some(Value::Record([(field, text(title))].into()))])
