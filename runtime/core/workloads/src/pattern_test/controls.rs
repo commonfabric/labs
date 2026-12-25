@@ -690,7 +690,9 @@ impl Runner<'_> {
         };
         let supplier = self.supplier(actor)?;
         let (view, projection) = self.control_projection(actor, index)?;
-        let plan = self.instances[index].plan.verified();
+        // A press can send several events, so the runner stays free for them.
+        let installed = self.instances[index].plan.clone();
+        let plan = installed.verified();
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
         let mut found = tree
             .controls
