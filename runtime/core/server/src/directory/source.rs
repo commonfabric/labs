@@ -275,7 +275,6 @@ impl Reply<'_> {
     }
 
     /// Names the field whose stored rows keep a plan from being installed.
-    /// Adds to a loosened label why no plan but the installed one judged it.
     fn plan_refusal(
         &mut self,
         reason: SaveRefusal,
@@ -307,6 +306,7 @@ impl Reply<'_> {
         )
     }
 
+    /// Adds to a loosened label why no plan but the installed one judged it.
     fn save_refusal(
         &mut self,
         reason: SaveRefusal,
