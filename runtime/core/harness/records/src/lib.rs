@@ -147,12 +147,12 @@ records!(
     ExportParams = 1,
     ExportResult = 1,
     // Events and notices.
-    Event = 6,
+    Event = 7,
     SentEvent = 5,
     Notice = 1,
     // The records of a session.
     Snapshot = 8,
-    TerminalReport = 2,
+    TerminalReport = 3,
     Failure = 2,
     HandleTable = 2,
     UsageLedger = 2,
@@ -165,7 +165,7 @@ records!(
     // Tools and the external tools protocol.
     ToolDescriptor = 2,
     CallContext = 1,
-    ToolOutcome = 5,
+    ToolOutcome = 6,
     Health = 1,
     ToolList = 4,
     CallRequest = 4,
