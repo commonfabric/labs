@@ -10,11 +10,20 @@ import { element } from "./controls.ts";
  */
 export function showMessage(text: string) {
   const message = element("p", text);
+  // A message that comes again moves to the end.
+  const append = (place: Element) => {
+    for (const shown of [...place.children]) {
+      if (shown.localName === "p" && shown.textContent === text) shown.remove();
+    }
+    place.append(message);
+  };
   const nav = document.body.querySelector(
     ".row-shell:not(:has(~ .row-interruption)) > nav",
   );
-  if (!nav) return document.body.append(message);
-  let messages = document.body.querySelector(".row-messages > [role=alert]");
+  if (!nav) return append(document.body);
+  let messages = document.body.querySelector(
+    ".row-shell > .row-messages > [role=alert]",
+  );
   if (!messages) {
     messages = element("div");
     messages.setAttribute("role", "alert");
@@ -25,10 +34,6 @@ export function showMessage(text: string) {
     box.append(messages, dismiss);
     nav.after(box);
   }
-  // A message that comes again moves to the end.
-  for (const shown of messages.children) {
-    if (shown.textContent === text) shown.remove();
-  }
-  messages.append(message);
+  append(messages);
   messages.scrollTop = messages.scrollHeight;
 }

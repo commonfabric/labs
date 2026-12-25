@@ -23,6 +23,10 @@ class Node {
 
   constructor(readonly tag: string) {}
 
+  get localName() {
+    return this.tag;
+  }
+
   setAttribute(name: string, value: string) {
     this.attributes.set(name, value);
   }
@@ -71,7 +75,7 @@ describe("messages", () => {
       if (selector === ".row-shell:not(:has(~ .row-interruption)) > nav") {
         return inBody && body.children.at(-1) === page ? nav : null;
       }
-      if (selector === ".row-messages > [role=alert]") {
+      if (selector === ".row-shell > .row-messages > [role=alert]") {
         return (inBody && box()?.children[0]) || null;
       }
       throw new Error("Unexpected selector " + selector);
@@ -123,6 +127,7 @@ describe("messages", () => {
 
   it("are the text of a window that shows no page", () => {
     page.remove();
+    showMessage("Could not reconnect.");
     showMessage("Could not reconnect.");
 
     expect(body.children.map((n) => [n.tag, n.textContent])).toEqual([
