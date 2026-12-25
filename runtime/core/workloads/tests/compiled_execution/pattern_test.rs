@@ -653,16 +653,16 @@ export const check=test("key",t=>{
         r#"import {pattern,generateText,type PatternState,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
 type State={secret:Private<string>};
-export default pattern((s:PatternState<State>):{error:Private<string>}=>{
+export default pattern((s:PatternState<State>):{answer:Private<string>}=>{
     const a=generateText({prompt:"run",key:s.secret});
-    return {error:a.error ?? ""};
+    return {answer:a.result ?? ""};
 });"#,
         r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
 import P from "./main.tsx";
 export const check=test("private key",t=>{
  const a=t.owner("ada");
  const p=P({secret:"private"});
- return [mock("model",{ok:"never sent"}),a.sees(p.error,"Denied"),wait(1),a.sees(p.error,"Denied")];
+ return [mock("model",{ok:"answered"}),a.sees(p.answer,""),wait(1),a.sees(p.answer,"answered")];
 });"#,
         1,
         None,
