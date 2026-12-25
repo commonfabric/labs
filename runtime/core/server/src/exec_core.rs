@@ -263,6 +263,12 @@ pub struct BrowserBindings {
     session_change: Option<(SessionId, Option<[u8; 32]>)>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
+    /// The rows that the values of the tab name which each event carries or
+    /// writes.
+    session_named: BTreeMap<
+        commonfabric_core_store::events::IngressId,
+        BTreeMap<FieldUse, BTreeSet<[u8; 32]>>,
+    >,
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
     /// Invocation sites whose outcomes have delivery requirements.
     guarded_outcomes: BTreeSet<[u8; 32]>,
@@ -507,6 +513,7 @@ impl BrowserBindings {
             sessions: Default::default(),
             session_change: None,
             session_edits: Default::default(),
+            session_named: Default::default(),
             session_results: Default::default(),
             guarded_outcomes: Default::default(),
             reviewed: Default::default(),
@@ -1386,6 +1393,10 @@ impl BrowserBindings {
                 return decline(ReasonClass::Invalid);
             }
         }
+        let named = demand::named_rows(plan, &values);
+        if !named.is_empty() {
+            self.session_named.insert(request.ingress(), named);
+        }
         let (loaded, activated) = (&projection.loaded, &projection.activated);
         let gone = checked(client::settle_session_inputs(
             world,
@@ -1516,6 +1527,27 @@ impl BrowserBindings {
                             .insert(input, packed);
                     }
                 }
+            }
+            // A page that the browser evaluates keeps no values here. The rows
+            // that they name are still needed.
+            let written = run.changes.iter().filter_map(|entry| match &entry.change {
+                Change::Set(key, field, value)
+                    if plan.relations[&key.relation].scope == Scope::PerSession
+                        && *key
+                            == client::session_key(
+                                policy.instance,
+                                key.relation,
+                                policy.partition,
+                            ) =>
+                {
+                    Some(((key.clone(), *field), value.clone()))
+                }
+                _ => None,
+            });
+            let named = demand::named_rows(plan, &written.collect());
+            if !named.is_empty() {
+                let all = self.session_named.entry(request.ingress()).or_default();
+                all.extend(named);
             }
             let returned = client::session_values(
                 plan,
@@ -1768,6 +1800,7 @@ impl BrowserBindings {
         demand.request_id = request.request_id;
         demand.parameters.clone_from(&request.parameters);
         demand.role_revision = self.publication.role_revision;
+        demand.loaded = self.loaded;
         let batch = read.sequencer.durable().batch;
         let resumed = crate::directory::application::resumed_controls(
             plan,
@@ -1789,6 +1822,7 @@ impl BrowserBindings {
             {
                 // A sibling subscription can hold a newer value.
                 demand.controls.extend(other.controls.clone());
+                demand.carried.extend(other.carried.clone());
                 if other.subscription.plan == demand.subscription.plan {
                     demand.waiting.clone_from(&other.waiting);
                 }
@@ -1932,10 +1966,12 @@ impl BrowserBindings {
             &rows,
         )?;
         if self.names_removed(actor) {
+            let knows = self.knows(actor, &session, &policy, read.labels)?;
             policy.removed = demand.removed(
                 image.sequenced(),
                 plan,
                 &self.reader(actor.principal, policy.instance),
+                knows,
                 rows.iter().chain(&support),
             )?;
         }
@@ -2094,6 +2130,27 @@ impl BrowserBindings {
         session.is_some_and(|session| session.removed_rows)
     }
 
+    /// Whether a session may know of a row, by the label class of the row's
+    /// existence.
+    fn knows<'a>(
+        &'a self,
+        actor: ActingSession,
+        session: &BrowserSession,
+        policy: &BrowserPolicy,
+        labels: &'a LabelStore,
+    ) -> HostResult<impl Fn(u32) -> bool + use<'a>> {
+        let (reader, _) = checked(policy.session(session, 0, labels.dictionary()))?;
+        let clearance = reader.clearance().clone();
+        Ok(move |class| {
+            class == 0
+                || cursor::resolved_class(labels, class).is_some_and(|l| clearance.allows(l))
+                    && self
+                        .roots
+                        .check_local(actor, labels, std::iter::once(class))
+                        .is_ok()
+        })
+    }
+
     /// Work on a detached recipient. The sequencer cannot advance while a
     /// worker borrows the committed head and its clearance inputs.
     #[allow(clippy::too_many_arguments)]
@@ -2221,10 +2278,48 @@ impl BrowserBindings {
                     });
                     // An event can bring a value of the tab and change no row.
                     let named = self.names_removed(peer.actor);
-                    let moved = moved || named && demand.chosen != demand.chosen(plan);
+                    let loaded = std::mem::replace(&mut demand.loaded, self.loaded) != self.loaded;
+                    let mut moved =
+                        moved || named && (loaded || demand.chosen != demand.chosen(plan));
+                    // What the person may read can change without a change of a
+                    // row. While it stays the same, so do the answers.
+                    let rights = (named && !demand.targets.is_empty()).then(|| demand::Rights {
+                        policy: client::BrowserPolicy {
+                            time: 0,
+                            ..policy.clone()
+                        },
+                        grants: labels.grant_revision(),
+                        roles: self.publication.role_revision,
+                    });
+                    let same = rights.as_ref() == demand.rights.as_deref()
+                        && !self.roots.has_read_grant(peer.actor);
+                    demand.rights = rights.map(Box::new);
+                    if named && !moved && !same {
+                        let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
+                        let gone: BTreeSet<_> = shown.removed.iter().map(Id::as_bytes).collect();
+                        if !gone.is_empty() || !demand.chosen.is_empty() {
+                            let knows = self.knows(peer.actor, &peer.session, &policy, labels)?;
+                            for id in demand.chosen.iter().chain(gone.iter().copied()) {
+                                let found = demand.finds(root, plan, &viewer, &knows, id)?;
+                                moved |= found == gone.contains(id);
+                            }
+                        }
+                    }
                     if !demand.targets.is_empty() && !moved {
                         let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
                         policy.removed.clone_from(&shown.removed);
+                        if named && cursor::check_loads() {
+                            let relations = demand.relations.iter().copied();
+                            let rows = world::rows(root, plan, viewer.clone(), relations)?;
+                            let support = demand.support(root, plan, viewer.clone(), &rows)?;
+                            let rows = rows.iter().chain(&support);
+                            let knows = self.knows(peer.actor, &peer.session, &policy, labels)?;
+                            assert_eq!(
+                                demand.removed(root, plan, &viewer, knows, rows)?,
+                                policy.removed,
+                                "The list of removed rows changed with no change of a row"
+                            );
+                        }
                     } else if !demand.targets.is_empty() {
                         let rows = world::rows(
                             root,
@@ -2235,7 +2330,8 @@ impl BrowserBindings {
                         let support = demand.support(root, plan, viewer.clone(), &rows)?;
                         if named {
                             let rows = rows.iter().chain(&support);
-                            policy.removed = demand.removed(root, plan, &viewer, rows)?;
+                            let knows = self.knows(peer.actor, &peer.session, &policy, labels)?;
+                            policy.removed = demand.removed(root, plan, &viewer, knows, rows)?;
                         }
                         let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
                         for old in peer
@@ -2274,26 +2370,44 @@ impl BrowserBindings {
                     demand.cache.park();
                 }
                 let mut reset = removed.then_some(Reset::Retire);
-                if !demand.remote.is_empty() {
+                let read = projection::Read {
+                    roots: &self.roots,
+                    sites: &self.sites,
+                    assets: &self.assets,
+                    host: self,
+                    root,
+                    actor: peer.actor,
+                    session: &peer.session,
+                    labels,
+                    policy: &policy,
+                    identity: self.identity.as_ref().ok_or("Missing identity")?,
+                    revisions: &self.revisions,
+                    reshaped: &self.reshaped,
+                    store,
+                };
+                let settles = demand.projected_only
+                    && frame
+                        .settlements
+                        .iter()
+                        .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
+                let silent = edits.is_empty() && !settles && !returned.contains_key(&sub);
+                // The rows beside the views come with a projection, and a
+                // delta of the page has to name them.
+                let kept = request.is_none()
+                    && !unavailable
+                    && !role_changed
+                    && demand.withdrawn.is_none()
+                    && peer.recipient.policy_position(sub) == Some(policy.position)
+                    && (silent || demand.released_relations().next().is_none())
+                    && read.unchanged(&verified, demand, peer.recipient.views(sub));
+                if kept && silent {
+                    continue;
+                }
+                if !demand.remote.is_empty() && !kept {
                     let projected = if unavailable {
                         Err(projection::UnavailableProjection.into())
                     } else {
-                        projection::Read {
-                            roots: &self.roots,
-                            sites: &self.sites,
-                            assets: &self.assets,
-                            host: self,
-                            root,
-                            actor: peer.actor,
-                            session: &peer.session,
-                            labels,
-                            policy: &policy,
-                            identity: self.identity.as_ref().ok_or("Missing identity")?,
-                            revisions: &self.revisions,
-                            reshaped: &self.reshaped,
-                            store,
-                        }
-                        .project(&verified, demand, worlds)
+                        read.project(&verified, demand, worlds)
                     };
                     let (current, applied, mounts) = match projected {
                         // Withdraw the old values, keeping the demand live so a
@@ -2391,11 +2505,6 @@ impl BrowserBindings {
                     })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;
-                let settling_projection = demand.projected_only
-                    && frame
-                        .settlements
-                        .iter()
-                        .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
                 // A browser without a result replays the handler.
                 let mut session = returned.remove(&sub).unwrap_or_default();
                 if unavailable {
@@ -2430,7 +2539,7 @@ impl BrowserBindings {
                     && edits.is_empty()
                     && session.is_empty()
                     && !projections.contains_key(&sub)
-                    && !settling_projection
+                    && !settles
                     && demand.applied == policy.members
                 {
                     continue;
@@ -2560,6 +2669,12 @@ impl BrowserBindings {
                         &**error,
                     );
                 }
+            }
+        }
+        if result.is_err() {
+            // The browser may not have what was computed.
+            for demand in peer.demand.values_mut() {
+                demand.read = None;
             }
         }
         if result.is_err()
@@ -3271,7 +3386,7 @@ impl Bindings for BrowserBindings {
                     self.peers.remove(&actor.id);
                 }
                 diagnostics::subscription(&request, "subscribe", &*error);
-                ViewReply::Refusal(Refusal::Refused)
+                ViewReply::Refusal(diagnostics::refusal(&*error))
             }
         })
     }
@@ -3287,7 +3402,7 @@ impl Bindings for BrowserBindings {
         let Ok(delivery_time) = policy_time(read.sequencer) else {
             return Ok(ViewReply::Refusal(Refusal::Refused));
         };
-        let Ok(delivery) = self.refresh(
+        let delivery = match self.refresh(
             actor.id,
             read.sequencer,
             read.labels,
@@ -3297,8 +3412,9 @@ impl Bindings for BrowserBindings {
             &[],
             read.worlds,
             &mut Vec::new(),
-        ) else {
-            return Ok(ViewReply::Refusal(Refusal::Refused));
+        ) {
+            Ok(delivery) => delivery,
+            Err(error) => return Ok(ViewReply::Refusal(diagnostics::refusal(&*error))),
         };
         let demand = self
             .peers
@@ -3435,6 +3551,7 @@ impl BrowserBindings {
             id
         });
         let mut session_edits = std::mem::take(&mut self.session_edits);
+        let mut session_named = std::mem::take(&mut self.session_named);
         let mut session_results = std::mem::take(&mut self.session_results);
         let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
         let mut submitted = events.iter();
@@ -3475,13 +3592,18 @@ impl BrowserBindings {
                             confirmed: row.id,
                         })
                         .collect();
-                    if let Some(edits) = session_edits.remove(&ingress) {
-                        for demand in peer
-                            .demand
-                            .values_mut()
-                            .filter(|d| d.subscription.instance == request.target.instance)
-                        {
-                            demand.commit_controls(report.durable.batch, &edits, None);
+                    let edits = session_edits.remove(&ingress);
+                    let named = session_named.remove(&ingress);
+                    for demand in peer
+                        .demand
+                        .values_mut()
+                        .filter(|d| d.subscription.instance == request.target.instance)
+                    {
+                        if let Some(edits) = &edits {
+                            demand.commit_controls(report.durable.batch, edits, None);
+                        }
+                        if let Some(named) = &named {
+                            demand.carried.extend(named.clone());
                         }
                     }
                     let plan = self.assets.entries[&version].installed.verified();
@@ -5334,7 +5456,9 @@ fn check_delivery(
             })
     };
     let requirements = policies.get(&target).copied().unwrap_or_default();
-    if !permits(requirements.disposition)
+    // An outcome with no label is governed by the space (D38, CALL-16).
+    if !authority.is_none_or(|authority| authority.admits_space(roles))
+        || !permits(requirements.disposition)
         || snapshot.instance_label(instance)?.is_some_and(|class| {
             !labels
                 .label(class)

@@ -1197,7 +1197,12 @@ impl Runner<'_> {
                             }
                             for (&field, v) in &current.fields {
                                 // The stored value stays (DATA-15).
-                                if !written.contains(&(&k, field)) && row.has_stored(field.0) {
+                                if !written.contains(&(&k, field))
+                                    && row.has_stored(
+                                        field.0,
+                                        plan.relations[&k.relation].fields[&field].ty.optional,
+                                    )
+                                {
                                     continue;
                                 }
                                 let ty = plan.relations[&k.relation].fields[&field].ty.ty;

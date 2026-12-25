@@ -1,6 +1,7 @@
 //! Determines which stored relations a mounted view and its gestures use.
 
 use super::*;
+use commonfabric_core_exec::{Datum, Reference};
 
 pub(super) struct Demand {
     pub subscription: BrowserSubscription,
@@ -38,6 +39,14 @@ pub(super) struct Demand {
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     /// The rows that the tab's values named when `removed` last ran.
     pub chosen: BTreeSet<[u8; 32]>,
+    /// The rows that the values of the tab named which its last events carried
+    /// or wrote.
+    /// The tab can copy a reference without an event (CLIENT-52).
+    pub carried: BTreeMap<FieldUse, BTreeSet<[u8; 32]>>,
+    /// What the person could read when `removed` last held for the page.
+    pub rights: Option<Box<Rights>>,
+    /// The batch of the image that `removed` last looked at.
+    pub loaded: u64,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     pub viewer_role: Option<Role>,
@@ -50,6 +59,8 @@ pub(super) struct Demand {
     /// projection are current.
     pub expiry: ProviderExpiry,
     pub leaves: mounts::Leaves,
+    /// What the last projection read. `None` if something else can change it.
+    pub read: Option<Box<projection::Basis>>,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
     >,
@@ -189,6 +200,15 @@ pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
 }
 
 impl Demand {
+    /// The relations of which the browser gets rows beside the finished views.
+    pub fn released_relations(&self) -> impl Iterator<Item = RelationId> {
+        let editors = self.projected_editors.values();
+        self.prediction
+            .iter()
+            .copied()
+            .chain(editors.map(|editor| editor.field.relation))
+    }
+
     /// Hydrate response rows for the server-side join, keeping them out of
     /// the relations released to the browser.
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
@@ -724,6 +744,9 @@ impl Demand {
             withdrawn: None,
             controls: Default::default(),
             chosen: Default::default(),
+            carried: Default::default(),
+            rights: None,
+            loaded: 0,
             waiting: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
@@ -733,6 +756,7 @@ impl Demand {
             targets_read: Default::default(),
             expiry: Default::default(),
             leaves: Default::default(),
+            read: None,
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
             subscription,
             request_id: 0,
@@ -906,17 +930,46 @@ impl Demand {
         let controls = self.controls.iter();
         let optional = controls.filter(|(field, _)| can_be_absent(plan, field));
         let named = optional.flat_map(|(_, (_, value))| value.references.keys());
-        named.copied().collect()
+        let carried = self.carried.values().flatten();
+        named.chain(carried).copied().collect()
+    }
+
+    /// Whether this reader finds the row `id` through a reference.
+    pub fn finds(
+        &self,
+        root: &image::Root,
+        plan: &ExecutablePlan,
+        reader: &Reader,
+        knows: &impl Fn(u32) -> bool,
+        id: &[u8; 32],
+    ) -> HostResult<bool> {
+        for &relation in self.targets.iter().chain(&self.relations) {
+            let source = root
+                .relation(key(plan, relation))
+                .ok_or("Missing support relation")?;
+            let row = source.slot(id).and_then(|slot| source.row_header(slot));
+            if row.is_some_and(|row| {
+                reader.visible(plan, relation, &row) && knows(row.labels.existence)
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The rows that optional references in `rows` and in the values of the
     /// tab name and that this reader does not find. Only the browser evaluates
     /// some views, and it lacks a row for other reasons too.
+    ///
+    /// A tab can name any row. So a row that the reader may not know of is among
+    /// them, like one that is not there (DATA-15). `knows` decides that from the
+    /// label class of a row's existence.
     pub fn removed<'a>(
         &mut self,
         root: &image::Root,
         plan: &ExecutablePlan,
         reader: &Reader,
+        knows: impl Fn(u32) -> bool,
         rows: impl IntoIterator<Item = &'a ConfirmedRow>,
     ) -> HostResult<Vec<Id>> {
         if self.targets.is_empty() {
@@ -934,20 +987,49 @@ impl Demand {
         }
         let mut removed = vec![];
         for id in named {
-            let mut found = false;
-            for &relation in self.targets.iter().chain(&self.relations) {
-                let source = root
-                    .relation(key(plan, relation))
-                    .ok_or("Missing support relation")?;
-                let row = source.slot(&id).and_then(|slot| source.row(slot));
-                found |= row.is_some_and(|row| reader.visible(plan, relation, &row));
-            }
-            if !found {
+            if !self.finds(root, plan, reader, &knows, &id)? {
                 removed.push(Id::from_bytes(id));
             }
         }
         Ok(removed)
     }
+}
+
+/// What decides, beside the row itself, whether a reader may know of a row. The
+/// time is not part of it, because no reader gets a row whose label has a deadline
+/// at present. If such rows become readable, the first deadline belongs in here.
+#[derive(PartialEq)]
+pub struct Rights {
+    /// With the time 0 and no removed rows.
+    pub policy: BrowserPolicy,
+    pub grants: (usize, usize),
+    pub roles: u64,
+}
+
+/// The rows that optional references in the values of a tab name.
+pub(super) fn named_rows(
+    plan: &ExecutablePlan,
+    values: &client::SessionFields,
+) -> BTreeMap<FieldUse, BTreeSet<[u8; 32]>> {
+    fn collect(value: &Datum, ids: &mut BTreeSet<[u8; 32]>) {
+        if let Value::Reference(Reference::Row(row)) = &*value.value {
+            ids.insert(*row.id.as_bytes());
+        }
+        value.children().for_each(|child| collect(child, ids));
+    }
+    let mut named = BTreeMap::new();
+    for ((row, field), value) in values {
+        let field = FieldUse {
+            relation: row.relation,
+            field: *field,
+        };
+        if can_be_absent(plan, &field) {
+            let mut ids = BTreeSet::new();
+            collect(value, &mut ids);
+            named.insert(field, ids);
+        }
+    }
+    named
 }
 
 /// Whether an optional reference to a row can be in the field.

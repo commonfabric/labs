@@ -84,10 +84,11 @@ impl Row {
         self.reference_labels.retain(|id, _| unknown(id));
     }
 
-    /// Whether the row has stored this field, also as absent. It has not if an
-    /// update of the pattern added the field after the last write.
-    pub fn has_stored(&self, field: u32) -> bool {
-        self.fields.contains_key(&field) || self.field_labels.contains_key(&field)
+    /// Whether the row has stored this field, also an `optional` one as absent.
+    /// It has not if an update of the pattern added the field after the last
+    /// write. A required field without a value has only a label (STORE-23).
+    pub fn has_stored(&self, field: u32, optional: bool) -> bool {
+        self.fields.contains_key(&field) || optional && self.field_labels.contains_key(&field)
     }
 
     /// STORE-73 includes only existence and the fields that decide this key.
@@ -1362,7 +1363,7 @@ fn write_values(
     schema.accepts_columns(row).map_err(Error::Format)?;
     let mut fields = Cow::Borrowed(&row.fields);
     schema
-        .normalize_values(&mut fields)
+        .normalize_values(&mut fields, &row.field_labels)
         .map_err(Error::Format)?;
     let packed = fields
         .iter()

@@ -191,13 +191,13 @@ A _reference_ is a value that names something. There are seven kinds:
   it removed. An event keeps the stored value and label of each field that it
   does not write, whether or not it could read the field.
 
-  A browser cannot tell by itself which rows are gone. For the views that it
-  evaluates, the server names the rows that optional references in the values
-  of the page lead to and that this reader does not find, if the session
-  understands `removed-rows` (CONN-5). A handler that
-  reads and writes only `PerSession` fields sends nothing (CLIENT-52), so the
-  server does not learn of a reference that it copied. The tab still finds
-  that reference until it stores another value there or loads again.
+  A browser cannot tell by itself which rows are gone. For the views that
+  it evaluates, the server names the rows that optional references in the
+  values of the page lead to and that this reader does not find, if the
+  session understands `removed-rows` (CONN-5). A handler that reads and
+  writes only `PerSession` fields sends nothing (CLIENT-52), so the server
+  learns of a reference that it copied from the next event that carries
+  it. Until then the tab still finds that reference.
 
   Nothing in a reference says which collection held a row that is gone, so
   a missing row can also be one that this reader may not know of. The field
@@ -608,17 +608,21 @@ name.
   state rows name that instance, the site, and the pattern, and removing
   the instance removes them (DATA-80).
 - **DATA-78.** All instances of a pattern in a space run one version of its
-  plan (D20), the version that space holds. A pattern reference whose hash
-  names a later version than the space holds makes no instance there until
-  the space is upgraded
+  plan (D20), the version that space holds. Instances of a pattern that the
+  space's source no longer has keep the version that they ran (LIFE-56). A
+  pattern reference whose hash names a later version than the space holds
+  makes no instance there until the space is upgraded
   ([Lifecycle and migration](13-lifecycle-and-migration.md)). Where the
   lineage has a follow, the attempt is an occasion to look for that
   release
   ([FOLLOW-16](25-releases-and-following.md#learning-of-a-release)). A
   reference that names an earlier version makes an instance of the
-  version the space holds. An upgrade that removes or changes the type of
-  an input some stored pattern reference binds is refused, as LIFE-12
-  refuses any upgrade that would break stored state.
+  version the space holds. An upgrade can remove a pattern that a stored
+  pattern reference names, or remove or change an input that it binds. The
+  upgrade is not refused for that. The reference stays stored and equal to
+  itself, but it makes no instance, and a site that applies it shows
+  nothing. The other fields of the row that holds it, and the other rows,
+  are not affected.
 
 - **DATA-79.** A verb reference names a verb of an instance, or a handler
   with its state bound. It holds the instance, the handler, and a
