@@ -429,7 +429,7 @@ async function withPatterns(
                   expect(JSON.parse(new TextDecoder().decode(result.stdout)))
                     .toMatchObject({
                       status: "rejected",
-                      class: "policy",
+                      class: "role",
                     });
                 },
               };
@@ -1358,7 +1358,7 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
           "root",
           JSON.stringify({
             root: source,
-            titleInput: inputId("title"),
+            titleInput: inputId("firstTitle"),
             directInput: inputId("direct"),
           }),
         );
