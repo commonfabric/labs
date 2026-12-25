@@ -579,6 +579,23 @@ impl<'a> Lower<'a, '_> {
                     .ok_or_else(|| f.fail("unknown child input"))?,
             );
             let field = &app.inputs[&name];
+            if schema::requires_own_claim(field)
+                && matches!(field.ty.present(), Ty::Array(..))
+                && let ArgumentValue::Expression(e) = arg
+                && self.makes_list(&f.file, e)
+            {
+                return Err(self.plan_error(
+                    &f.file,
+                    e.span(),
+                    format!(
+                        "`{name}` requires integrity that belongs to one value, such as its \
+                         author, and a list that a view makes has none. Pass a stored list, or \
+                         let the pattern take one value and show it for each: \
+                         `{{list.map((item) => <Pattern {name}={{item}} />)}}`. A value that the \
+                         view computes has no author either.",
+                    ),
+                ));
+            }
             if matches!(field.ty, Ty::Verb(_))
                 && let ArgumentValue::Expression(e) = arg
                 && let Some(handler) = self.verb(f, e)?
@@ -729,5 +746,35 @@ impl<'a> Lower<'a, '_> {
         );
         p.nodes += 1;
         Ok(TemplateNode::Application { sub_plan, bindings })
+    }
+
+    /// Whether the expression always gives a list that the view makes. A stored
+    /// list or the list of another instance can be one of several results, and
+    /// then the answer is no.
+    fn makes_list(&self, file: &str, list: &Expression<'a>) -> bool {
+        match self.list_initializer(file, list) {
+            Expression::ArrayExpression(_) => true,
+            Expression::ConditionalExpression(c) => {
+                self.makes_list(file, &c.consequent) && self.makes_list(file, &c.alternate)
+            }
+            Expression::CallExpression(call) => matches!(
+                self.graph.operation(file, call),
+                Ok(Ty::Method(list, name)) if matches!(&**list, Ty::Array(..))
+                    && matches!(
+                        name.as_str(),
+                        "concat"
+                            | "filter"
+                            | "flat"
+                            | "flatMap"
+                            | "map"
+                            | "slice"
+                            | "toReversed"
+                            | "toSorted"
+                            | "toSpliced"
+                            | "with"
+                    )
+            ),
+            _ => false,
+        }
     }
 }

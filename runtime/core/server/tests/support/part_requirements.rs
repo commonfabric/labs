@@ -166,3 +166,82 @@ export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>
         }
     }
 }
+
+/// Shows what a part that takes `input` gets from a page that shows `given`. `mine`
+/// has an author, `sealed`, `kept` and the condition `open` are certified, and
+/// `plain` has no integrity.
+async fn part_with(input: &str, shown: &str, given: &str, texts: &[&str]) -> Vec<bool> {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = format!(
+        r#"{SHARED}
+import {{type AddIntegrity}} from "@commonfabric/pattern-language";
+type Review = readonly [{{type:"https://commonfabric.org/cfc/atom/PolicyCertified";policy:"review"}}];
+const Part = pattern((s:PatternState<{{{input}}}>)=>({{[UI]:<p>{{`has ${{{shown}}}`}}</p>}}));
+type State = {{
+    mine:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof write>>;
+    sealed:AddIntegrity<Default<string,"">,"review">;
+    kept:AddIntegrity<Default<string[],[]>,"review">;
+    open:AddIntegrity<Default<boolean,false>,"review">;
+    plain:Default<string,"plain">;
+}};
+const write = handler<{{text:string}},Pick<State,"mine"|"sealed"|"kept"|"open">>(({{text}},s)=>{{
+    s.mine=text; s.sealed="sealed"; s.kept=["one","two"]; s.open=true;
+}});
+export const Page = pattern((s:PatternState<State>)=>({{
+    write:write(s),
+    [UI]:<main><b>page</b>{given}</main>
+}}));
+export default Page;"#
+    );
+    let lock = save_with(&mut owner, space, &source, 1, lineage(1)).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    call(&mut owner, app, "write", 3, text("text", "written")).await;
+    let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
+    texts.iter().map(|text| paints(&shown, text)).collect()
+}
+
+/// A list that the view makes carries no certificate, also where each text in
+/// it has one, because the existence of the page's row has none. The rule for a
+/// list with a text that is not certified is LABEL-90.
+#[tokio::test]
+async fn a_required_list_is_shown_only_if_the_whole_list_is_certified() {
+    for (input, given, expected) in [
+        ("string[]", "s.open ? [s.plain] : []", true),
+        ("RequiresIntegrity<string[],Review>", "s.kept", true),
+        ("RequiresIntegrity<string,Review>[]", "s.kept", true),
+        ("RequiresIntegrity<string[],Review>", "[s.sealed]", false),
+        (
+            "RequiresIntegrity<string[],Review>",
+            "[s.sealed,s.plain]",
+            false,
+        ),
+        (
+            "RequiresIntegrity<string,Review>[]",
+            "[s.sealed,s.plain]",
+            false,
+        ),
+    ] {
+        let input = format!("texts:{input}");
+        let given = format!("<Part texts={{{given}}}/>");
+        let shown = part_with(&input, r#"s.texts.join(",")"#, &given, &["page", "has "]).await;
+        assert_eq!(shown, [true, expected], "{input} {given}");
+    }
+}
+
+/// A page that shows one part for each text leaves out only those whose text
+/// lacks the claim.
+#[tokio::test]
+async fn a_part_for_each_text_needs_the_integrity_of_its_own_text() {
+    for (claim, with, shown) in [
+        ("Author", "s.mine", "has written"),
+        ("Review", "s.sealed", "has sealed"),
+    ] {
+        let given = format!("{{[{with},s.plain].map(text=><Part text={{text}}/>)}}");
+        let texts = ["page", shown, "has plain"];
+        let input = format!("text:RequiresIntegrity<string,{claim}>");
+        let shown = part_with(&input, "s.text", &given, &texts).await;
+        assert_eq!(shown, [true, true, false], "{claim}");
+    }
+}
