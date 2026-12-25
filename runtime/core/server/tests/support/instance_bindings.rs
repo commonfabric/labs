@@ -10244,8 +10244,10 @@ export const Page = pattern((s:PatternState<State>)=>({
 async fn probe_a_method_that_reads_a_private_field() {
     for n in 0..16 {
         let run = probe_291(n & 1 != 0, n & 2 != 0, n & 4 != 0, n & 8 != 0);
-        if let Err(e) = tokio::spawn(run).await {
-            println!("PROBE291 case {n}: {e:?}");
+        let run = std::panic::AssertUnwindSafe(run);
+        if let Err(e) = futures_util::FutureExt::catch_unwind(run).await {
+            let text = e.downcast_ref::<String>().cloned().unwrap_or_default();
+            println!("PROBE291 case {n}: panic {text}");
         }
     }
 }
