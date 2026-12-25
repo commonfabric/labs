@@ -123,7 +123,9 @@ async fn an_open_page_with_a_text_editor_shows_the_instance_that_a_handler_sets(
     for (card, step, title) in [
         (Some(desk.ann), "one", Some("Ann")),
         (Some(desk.ben), "two", Some("Ben")),
-        (None, "three", Some("no card")),
+        // The text without a card came with the first view, and a tab gets the
+        // fixed text of a template once.
+        (None, "three", None),
         (Some(desk.ann), "four", Some("Ann")),
     ] {
         desk.set(card, step).await;
