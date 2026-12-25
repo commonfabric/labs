@@ -1915,9 +1915,9 @@ export const Page = pattern((s:PatternState<State>)=>{
 });
 "#;
 
-/// A handler goes on without a text that its person may not read, also if a rule sends its
-/// event. The rule sees that the text is withheld, as the page does. Whether the main page
-/// stores a private text makes no difference to them.
+/// A handler and a rule go on without a text that their person may not read (DATA-93). The
+/// page can tell that it is withheld. Whether the main page stores a private text makes no
+/// difference to them.
 #[tokio::test]
 async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
     let dir = tempfile::tempdir().unwrap();
@@ -1930,7 +1930,7 @@ async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
     // At first the main page has no private text, and for the second instance it has two.
     for (n, app, open_text) in [(30, texts.app, "empty"), (40, second, "shared-2")] {
         let page = format!("open {open_text}");
-        let sent = format!("sent {open_text} withheld absent absent absent");
+        let sent = format!("sent {open_text} absent absent absent absent");
         let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
         let mut frame = open_view(&mut tab, subscription(app.0, app.1, view)).await;
         assert!(carries(&frame, &page), "{page}: {frame:?}");
@@ -1963,6 +1963,74 @@ async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
         }
     }
     server.stop().await;
+}
+
+/// Temporary: which results of a rule reach a page that is open.
+#[tokio::test]
+async fn results_of_a_rule_reach_an_open_page() {
+    const PAGE: &str = r#"
+import {handler,isUnavailable,once,pattern,type Default,type PatternState,type PerUser,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {WISHES
+    n:Default<number,0>;
+    sent:PerUser<Default<string,"nothing">>;
+};
+const keep = handler<{text:string},State>(({text},s)=>{ s.sent="sent "+text; COUNT });
+const bump = handler<{},State>((_,s)=>{ s.n=s.n+1; });
+export const Page = pattern((s:PatternState<State>)=>{
+    const send = keep(s);
+    const {pending} = once<PerUser<boolean>>(send, {text:TEXT});
+    return {
+        send, bump:bump(s),
+        [UI]:<ul><li>{`n ${s.n}`}</li><li>{pending ? "waits" : s.sent}</li>BUTTON</ul>
+    };
+});
+"#;
+    let mut report = vec![];
+    for (name, wishes, count, sent, button) in [
+        ("bare", "", "", r#""plain""#, ""),
+        ("shared", "", "s.n=s.n+1;", r#""plain""#, ""),
+        (
+            "button",
+            "",
+            "",
+            r#""plain""#,
+            "<button onClick={bump(s)}>Bump</button>",
+        ),
+        (
+            "wish",
+            r#"open?:Wish<string,"space","open">;"#,
+            "",
+            r#"(isUnavailable(s.open) ? "gone" : s.open ?? "none")"#,
+            "",
+        ),
+    ] {
+        let page = PAGE
+            .replace("WISHES", wishes)
+            .replace("COUNT", count)
+            .replace("TEXT", sent)
+            .replace("BUTTON", button);
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let texts = PrivateTexts::empty(&server, &page).await;
+        let mut owner = server.connect(1).await;
+        let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+        let first = open_view(&mut tab, texts.view()).await;
+        report.push(format!("{name}: first {:?}", texts_of(&first)));
+        for round in 0..2 {
+            let limit = std::time::Duration::from_secs(2);
+            while let Ok(next) = tokio::time::timeout(limit, socket::receive(&mut tab)).await {
+                report.push(format!("{name}: then {:?}", texts_of(&next)));
+            }
+            let again = open(&server, 2, texts.app, &texts.page).await;
+            report.push(format!("{name}: again {:?}", texts_of(&again)));
+            if round == 0 {
+                let bump = unit_event(&mut owner, texts.app, "bump", 90).await;
+                invoke(&mut owner, bump).await;
+            }
+        }
+        server.stop().await;
+    }
+    panic!("{report:#?}");
 }
 
 /// The handler gets the whole state, so its call carries the wish.
