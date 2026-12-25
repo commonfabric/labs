@@ -2588,7 +2588,8 @@ export class RowClientHost {
 
   /** How many pages old the oldest gesture is that the core has yet to get. */
   get #behind(): number {
-    return this.#page - Math.min(this.#page, ...this.#waiting);
+    const older = (page: number, other: number) => Math.min(page, other);
+    return this.#page - this.#waiting.reduce(older, this.#page);
   }
 
   /** Reserves the current frame so later deliveries share the next tick. */
