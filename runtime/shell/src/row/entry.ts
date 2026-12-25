@@ -112,16 +112,35 @@ export function matchesDelegation(
     revoked?.kind === "bool" && !revoked.value;
 }
 
+/** Whether Home lists the same delegation and has not revoked it. */
+async function homeHolds(
+  driver: DeviceConnection["driver"],
+  instance: string,
+  delegation: Bytes,
+) {
+  const api = await describeSettled(driver, instance);
+  for await (const { fields } of reviewRows(driver, api, instance, 14)) {
+    if (
+      matchesDelegation(delegation, fields.get(3)?.value, fields.get(4)?.value)
+    ) return true;
+  }
+  return false;
+}
+
 /**
  * Stores a delegation or its revocation in Home, waiting while Home is moving
- * or waking. Returns also if Home already holds the same delegation.
+ * or waking. Returns also if Home already holds the same delegation. With
+ * `repeated`, which says that an earlier page sent the delegation and may have
+ * lost the answer, it looks for the delegation in Home before it sends it.
  */
 export async function storeStatement(
   driver: DeviceConnection["driver"],
   instance: string,
   verb: Parameters<RecordStatement>[0],
   bytes: Bytes,
+  repeated = false,
 ) {
+  if (repeated && await homeHolds(driver, instance, bytes)) return;
   const outcome = await invokeSettled(
     driver,
     driver.event(
@@ -133,19 +152,13 @@ export async function storeStatement(
       { instance },
     ),
   );
-  // Navigation can lose a receipt after Home commits. The guard only
-  // confirms that the ID is taken, so check what Home actually stored.
+  // Another page can store the delegation first. The guard only confirms that
+  // the ID is taken, so check what Home actually stored.
   if (
-    verb === "record-delegation" && outcome.kind === "refused" &&
-    outcome.reason.class === "guard"
-  ) {
-    const api = await describeSettled(driver, instance);
-    for await (const { fields } of reviewRows(driver, api, instance, 14)) {
-      if (
-        matchesDelegation(bytes, fields.get(3)?.value, fields.get(4)?.value)
-      ) return;
-    }
-  }
+    verb === "record-delegation" && outcome.kind === "rejected" &&
+    outcome.reason.class === "guard" &&
+    await homeHolds(driver, instance, bytes)
+  ) return;
   committed(outcome);
 }
 
@@ -291,6 +304,8 @@ async function browserRuntime(
   // overlap when a new connection closes at once.
   const recovering = new Set<symbol>();
   const statementKey = "cf.row.delegation." + server.identity;
+  // The delegation that a page has begun to send to Home.
+  const sentKey = statementKey + ".sent";
   const statements = binaryRecords();
   const legacy = localStorage.getItem(statementKey);
   if (legacy !== null) {
@@ -599,6 +614,7 @@ async function browserRuntime(
     target: typeof rootDevice,
     verb: Parameters<RecordStatement>[0],
     bytes: Bytes,
+    repeated = false,
   ) {
     const conn = target === device
       ? await connect(target.principal)
@@ -612,7 +628,7 @@ async function browserRuntime(
           ? ensurePersonalRoot(server, conn)
           : undefined,
       ]);
-      await storeStatement(driver, instance, verb, bytes);
+      await storeStatement(driver, instance, verb, bytes, repeated);
     } finally {
       if (owned) conn.socket.close();
     }
@@ -625,15 +641,32 @@ async function browserRuntime(
   /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {
     if (statement instanceof Uint8Array) {
-      await record("record-delegation", statement.slice());
+      let repeated = false;
       try {
-        await statements.update(
-          statementKey,
-          (current) =>
-            current instanceof Uint8Array && sameStatement(current, statement)
-              ? undefined
-              : current,
-        );
+        await statements.update(sentKey, (sent) => {
+          repeated = sent instanceof Uint8Array &&
+            sameStatement(sent, statement);
+          return statement;
+        });
+      } catch {
+        // Without the note, a later page only sends the delegation again.
+      }
+      await recordFor(
+        rootDevice,
+        "record-delegation",
+        statement.slice(),
+        repeated,
+      );
+      try {
+        for (const key of [statementKey, sentKey]) {
+          await statements.update(
+            key,
+            (current) =>
+              current instanceof Uint8Array && sameStatement(current, statement)
+                ? undefined
+                : current,
+          );
+        }
       } catch {
         return true;
       }
