@@ -10340,3 +10340,49 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+// Prints what a page shows that reads a member without the integrity that the
+// page requires, and does not ask first.
+#[tokio::test]
+async fn measure_a_page_that_reads_an_unreviewed_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let board = r#"
+import {pattern,handler,type AddIntegrity,type Default,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+type State={score:WriteAuthorizedBy<AddIntegrity<Default<number,3>,"review">,typeof review>};
+const review=handler<{},State>((_,s)=>{s.score=5;});
+export const Page=pattern((s:PatternState<State>)=>({review:review(s), score:s.score}));
+"#;
+    let reader = r#"
+import {pattern,type Default,type InstanceRef,type PatternState,type RequiresIntegrity,UI} from "@commonfabric/pattern-language";
+type State={board:InstanceRef<{score:RequiresIntegrity<number,["review"]>}>;title:Default<string,"the rest">};
+export const Page=pattern((s:PatternState<State>)=>({
+    [UI]:<main><b>{s.title}</b><p>{`score ${s.board.score}`}</p></main>
+}));
+"#;
+    let lock = pattern(&mut owner, space, board, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let page = pattern(&mut owner, space, reader, 3).await;
+    let inputs = [("board", Value::Ref(board.1))];
+    let app = instance(&mut owner, space, &page, 4, &inputs).await;
+    for state in ["not reviewed", "reviewed"] {
+        if state == "reviewed" {
+            invoke_unit(&mut owner, board, "review", 5).await;
+        }
+        let reply = open(&server, 1, app, &page).await;
+        let sent = reply.encode().unwrap();
+        let shows = |text| super::part_lookups::paints(&sent, text);
+        let opens = matches!(reply, ServerMessage::First(_));
+        eprintln!(
+            "PAGE {state}: opens {opens}, the rest {}, score 3 {}, score 5 {}",
+            shows("the rest"),
+            shows("score 3"),
+            shows("score 5")
+        );
+        if !opens {
+            eprintln!("PAGE {state}: {reply:?}");
+        }
+    }
+    server.stop().await;
+}
