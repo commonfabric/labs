@@ -475,11 +475,16 @@ const act =",
             assert_eq!(texts(app.view(0), "p"), ["0", shown]);
         }
 
-        // The first of these answers changes what the page shows. Then the page
-        // names a note of somebody else twice, one that never existed, and the
-        // first one after its removal.
+        // The page names in turn a note of somebody else and one that never
+        // existed, so that every press names another note than the one before. The
+        // first of these answers changes what the page shows. The other person
+        // removes the note before the fifth press.
         let mut answers = vec![];
-        for (step, named) in [theirs, theirs, theirs, [7; 32], theirs].iter().enumerate() {
+        let never = [7; 32];
+        for (step, named) in [theirs, never, theirs, never, theirs, never]
+            .iter()
+            .enumerate()
+        {
             if step == 4 {
                 committed(&app.fire(1, click("Forget")).await);
             }
@@ -492,7 +497,14 @@ const act =",
             assert_eq!(texts(app.view(1), "p"), ["0", "no note"]);
             assert_eq!(texts(app.view(0), "em"), ["none"]);
             let answer = settled.answer.unwrap();
-            let deltas = answer.deltas.into_iter().map(|delta| delta.delta);
+            // An answer may repeat the identifier that the press named.
+            let deltas = answer.deltas.into_iter().map(|delta| {
+                let mut delta = delta.delta;
+                while let Some(at) = delta.windows(32).position(|bytes| bytes == named) {
+                    delta[at..at + 32].fill(0);
+                }
+                delta
+            });
             let deltas: Vec<Vec<u8>> = deltas.collect();
             // The table has a count, the number of the page, two revisions and the
             // time in seconds, which can pass between two presses.
