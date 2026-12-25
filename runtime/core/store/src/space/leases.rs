@@ -570,7 +570,7 @@ mod tests {
         assert_eq!(store.read(|s| s.leases(PERSON)).unwrap(), []);
         let left = store.db().query(
             "SELECT length(payload),instr(response,'done') FROM outbox
-             JOIN outbox_responses ON request_id=idempotency_key",
+             JOIN outbox_responses r ON r.request_id=idempotency_key",
             [],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         );

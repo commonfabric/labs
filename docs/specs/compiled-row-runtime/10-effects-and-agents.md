@@ -964,6 +964,8 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
 - **T-EFFECT-25. One harness of the person carries out a request.** A space has a
   leased request of Ada. Ada reads it as waiting, with its prompt. Ben, who can
   write in the space, and Ben's harness see no row, and their verbs are refused.
+  So are those of a harness that may read Ada's private values, because the
+  pattern declared the answer public.
   Two harnesses of Ada race for it. Only the holder of the lease can renew,
   report and settle. After the lease ends, the other one claims the request, and
   the first can do nothing more. Ada reads the milestone and the result. A lease
@@ -971,9 +973,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   has the answer.
 - **T-EFFECT-26. A delegation limits what a harness sees and does.** The answer of
   a request is private to Ada. A harness that may read only public values sees
-  the prompt, and neither the state nor the result, and its verbs are refused. A
-  session whose delegation names no verb reads the state and claims nothing. A
-  harness that may read Ada's values settles the request.
+  the prompt, and neither the state nor the result. A session whose delegation
+  names no verb reads the state and claims nothing. A harness that may read
+  Ada's values settles the request.
 - **T-EFFECT-27. A canceled request takes no result.** Ada cancels a request that
   a harness holds. The harness can neither settle nor claim it, and the view
   shows it as canceled.

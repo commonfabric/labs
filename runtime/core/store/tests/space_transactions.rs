@@ -726,18 +726,19 @@ fn a_copy_replays_each_step_of_a_lease_from_the_history() {
                 .unwrap();
         }
         let admission = fresh(&mut store, OWNER, 28, batch as u8);
-        let options = BatchOptions {
-            coarse_time_ms: 10 * batch as i64,
-            ..Default::default()
+        // A step has the time of its event.
+        let call = SpaceEvent {
+            now_ms: 100 + 10 * batch as i64,
+            ..event(&admission)
         };
         Sequencer::open(&mut store, BatchLimits::default())
             .unwrap()
             .submit_space(
-                &event(&admission),
+                &call,
                 EventOverlay::new(EventOutcome::Accepted(vec![])),
-                options,
+                BatchOptions::default(),
                 |tx| {
-                    assert!(tx.step_lease(REQUEST, step)?);
+                    assert!(tx.step_lease(REQUEST, step)?, "step {batch}");
                     Ok(Value::Bool(true).into())
                 },
             )

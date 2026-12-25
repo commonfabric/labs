@@ -10,6 +10,7 @@ use commonfabric_core_identity::{Covered, Scope};
 use commonfabric_core_server::directory::CreationPolicy;
 use commonfabric_core_store::{
     binding::Store,
+    events::PrincipalId,
     members::{Role, Subject},
 };
 use serde_json::{Value as Json, json};
@@ -17,7 +18,7 @@ use tokio::time::{Duration, sleep};
 
 /// A pattern that asks an agent once it has a wish.
 const SHOP: &str = r#"
-import { agent, handler, pattern, type Default, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+import { agent, handler, pattern, type Default, type MaxConfidentiality, type PatternState } from "@commonfabric/pattern-language";
 interface State { wish: Default<string, "">; }
 const ask = handler<{ text: string }, State>(({ text }, s) => { s.wish = text; });
 export const Work = pattern((s: PatternState<State>) => {
@@ -67,9 +68,8 @@ impl Asked {
         drop(outbox);
         let mut store = Store::open(&file).unwrap();
         store.write(|w| w.open_lease(id)).unwrap();
-        store
-            .set_member(Subject::Everyone, Some(Role::Reader))
-            .unwrap();
+        let other = Subject::Principal(PrincipalId(installed::id(4)));
+        store.set_member(other, Some(Role::Writer)).unwrap();
         drop(store);
         let policy = CreationPolicy::default();
         let serving = serve_work(root, &plan, queue, &[], policy).await;
@@ -143,6 +143,7 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
 
     // Another writer of the space and their harness see and change nothing.
     let mut other = asked.worker(4, 4, &[]).await;
+    make_home(&mut other).await;
     let mut theirs = asked.worker(2, 4, &[]).await;
     for client in [&mut other, &mut theirs] {
         assert_eq!(asked.seen(client).await, None);
@@ -150,6 +151,11 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
             assert!(!asked.send(client, verb, json!({})).await, "{verb}");
         }
     }
+
+    // The pattern declared the answer public, so a harness that may read the
+    // person's own values writes nothing.
+    let mut private = asked.worker(5, 1, &[1]).await;
+    assert!(!asked.send(&mut private, "claim-request", json!({})).await);
 
     let mut first = asked.worker(2, 1, &[]).await;
     let mut second = asked.worker(3, 1, &[]).await;
@@ -185,7 +191,7 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
     assert!(!asked.send(&mut owner, "cancel-request", json!({})).await);
     // The pattern does not have its answer.
     assert!(!asked.send(&mut owner, "remove-request", json!({})).await);
-    drop((owner, other, theirs, first, second));
+    drop((owner, other, theirs, private, first, second));
     stop(asked.serving).await;
 }
 
@@ -193,11 +199,14 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
 /// values sees the prompt, and neither the state nor the result.
 #[tokio::test]
 async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
-    let source = SHOP.replace(
-        "agent<{ answer: string }>",
-        "agent<PerUser<{ answer: string }>>",
+    let person = key(1).did().to_string();
+    let answer = format!(
+        r#"agent<MaxConfidentiality<{{ answer: string }}, readonly [
+            {{ type: "https://commonfabric.org/cfc/atom/User"; subject: "{person}" }}]>>"#
     );
-    assert_ne!(source, SHOP);
+    let source = SHOP
+        .replace("agent<{ answer: string }>", &answer)
+        .replace(", ceiling: []", "");
     let mut asked = Asked::new(&source).await;
     let mut public = asked.worker(2, 1, &[]).await;
     let seen = asked.seen(&public).await.unwrap();
@@ -227,7 +236,6 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     assert_eq!(asked.seen(&owner).await.unwrap()["result"], "\"for me\"");
     let seen = asked.seen(&public).await.unwrap();
     assert!(seen.get("result").is_none(), "{seen}");
-    assert!(!asked.send(&mut public, "cancel-request", json!({})).await);
     drop((owner, private, public, reader));
     stop(asked.serving).await;
 }

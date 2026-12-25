@@ -384,7 +384,7 @@ pub(super) async fn make_home(client: &mut Client) {
     let lock = &HOME_ROOT.compiled.updated_lock;
     let slot = lock.principal_input("owner").unwrap();
     let base = client.home_address().unwrap();
-    let owner = key(1).did().to_string();
+    let owner = client.principal().to_string();
     let bindings = json!({slot.to_string():owner});
     instantiate(client, &base, &lock.lineage, bindings, 28).await;
 }
