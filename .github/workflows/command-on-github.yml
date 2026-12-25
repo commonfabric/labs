@@ -23,7 +23,7 @@ jobs:
       - name: 🗺️ Read the list
         id: list
         run: |
-          grep -E '^(COMMIT|COMMAND)=' .github/checks-on-github/command.env >> "$GITHUB_OUTPUT"
+          grep -E '^(COMMIT|COMMAND|PREPARE)=' .github/checks-on-github/command.env >> "$GITHUB_OUTPUT"
           cp -R .github/checks-on-github "$RUNNER_TEMP/checks"
 
       - name: 📥 Check out the commit
@@ -43,7 +43,9 @@ jobs:
         timeout-minutes: 10
         uses: ./.github/actions/deno-install
 
+      # Most Rust tests need no browser and none of the other tools.
       - name: 🔧 Prepare the runner for every kind of test
+        if: steps.list.outputs.PREPARE == 'yes'
         timeout-minutes: 30
         run: deno run -A --no-check --config deno.jsonc "$RUNNER_TEMP/checks/runner.ts"
 
