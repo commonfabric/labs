@@ -159,8 +159,10 @@ no second way to write.
   changes during the read, or cannot be read at the moment, is answered
   `busy`. The session's later events in the event's own space are then
   answered `busy` too, until the session sends the event again, and for at
-  most five seconds after its latest `busy`. Merges and events on a branch
-  do not take turns in this order.
+  most five seconds after its latest `busy`. An event reads an instance that
+  its page looks up or refers to only if its handler reads a field of the
+  instance or calls it. Merges and events on a branch do not take turns in
+  this order.
 - **SERVER-22.** A turn takes every queued event up to the batch caps of
   SERVER-2, admitting or deferring an `event` that carries a `sealed_burst`
   as an atomic two-event pair (CLIENT-115, CALL-2).

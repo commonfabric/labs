@@ -328,7 +328,9 @@ over authenticated peer connections as follows:
   space has at most sixty-four. Past any of these bounds, or when the peer
   cannot be reached, the event is refused as unavailable with nothing
   recorded, and the client can send the same event again. A refusal by the
-  other server reads as `NotFound` (XSPACE-56). A handler can store, pass,
+  other server reads as `NotFound` (XSPACE-56). An instance that a lookup
+  found is needed only by a handler that reads or calls it, and one that the
+  other server refuses reads as `refused` there. A handler can store, pass,
   and compare a reference to the instance. It is refused as unavailable,
   again with nothing recorded, when it reads a value of the instance,
   because a commit that depends on that value needs the fence of XSPACE-33.
