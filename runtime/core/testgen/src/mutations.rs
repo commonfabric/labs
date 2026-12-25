@@ -73,7 +73,9 @@ pub fn reasons() -> BTreeSet<String> {
         .expect("the declaration's end")
         .0
         .lines()
-        .filter_map(|line| line.trim().split(['(', ',']).next())
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .filter_map(|line| line.split(['(', ',']).next())
         .map(str::to_owned)
         .collect()
 }

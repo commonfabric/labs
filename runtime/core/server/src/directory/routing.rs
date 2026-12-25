@@ -3960,6 +3960,10 @@ impl Shared {
                         shared.finish_sources(&mut live)?;
                         Ok(live)
                     })?;
+                    let live = destination.slot.live.as_ref();
+                    if live.is_some_and(|live| live.application.pending) {
+                        shared.deliver(destination);
+                    }
                 }
                 Ok((notice, delivered))
             })
