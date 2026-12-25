@@ -91,6 +91,19 @@ export const Profile = pattern<State,Output>((s: PatternState<State>) => ({
 }));
 "#;
 
+/// A text that only the helpers read.
+const PARTY: &str = r#"
+import {pattern, handler, type PatternState, type Principal, type Default, type Confidential,
+    type UserRole, type Verb} from "@commonfabric/pattern-language";
+type Helpers = readonly [UserRole<"helpers">];
+type State = {helpers: Principal[]; plan: Confidential<Default<string,"">, Helpers>};
+const write = handler<void,State>((_,s)=>{s.plan="a surprise";});
+type Output = {write: Verb<void>; plan: Confidential<string, Helpers>};
+export const Party = pattern<State,Output>((s: PatternState<State>) => ({
+    write: write(s), plan: s.plan
+}));
+"#;
+
 /// Exports of which two fail until `fill` runs, one from a private value.
 const FAILING: &str = r#"
 import {pattern, handler, type PatternState, type Default, type Confidential, type Verb}
@@ -415,15 +428,25 @@ impl Host {
     /// Creates a space that holds an instance of `source`. Its events use the
     /// identifiers from `n` to `n + 2`.
     async fn install(&self, client: &mut Client, n: u8, source: &str) -> Installed {
+        self.install_with(client, n, source, json!({})).await.0
+    }
+
+    /// Returns the lock of the instance's plan too.
+    async fn install_with(
+        &self,
+        client: &mut Client,
+        n: u8,
+        source: &str,
+        bindings: Json,
+    ) -> (Installed, Json) {
         let created = client.create(false, None, [n; 32]).await.unwrap();
         let base = parse_lenient(created["space_instance"].as_str().unwrap(), None).unwrap();
         let saved = self.save(client, &base, n + 1, source).await;
-        let args = json!({"lineage": saved["lineage"], "bindings": {}, "root": false});
+        let args = json!({"lineage": saved["lineage"], "bindings": bindings, "root": false});
         let reply = call(client, &format!("{base}/instantiate"), args, n + 2).await;
-        Installed {
-            instance: parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap(),
-            base,
-        }
+        let instance = parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap();
+        let lock = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+        (Installed { base, instance }, lock)
     }
 
     async fn save(&self, client: &mut Client, base: &Address, n: u8, source: &str) -> Json {
@@ -1426,5 +1449,38 @@ async fn a_deeper_source_appears_once_it_admits_the_viewer() {
 
     grant(&mut owner, &profile, READER, 32).await;
     assert_eq!(text(&peer.settled("title").await, "title"), "Ada");
+    host.stop().await;
+}
+
+/// Another server shows a value of a role without people to nobody, and shows it
+/// to who comes into the list later, with what was written before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_of_a_role_appears_once_the_list_has_the_viewer() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let nobody = json!({"helpers": []});
+    let (party, lock) = host.install_with(&mut owner, 10, PARTY, nobody).await;
+    call(
+        &mut owner,
+        &format!("{}/write", party.instance),
+        json!({}),
+        20,
+    )
+    .await;
+    grant(&mut owner, &party, READER, 21).await;
+
+    let mut peer = host.open(READER, party.space()).await;
+    peer.watch(1, &party, ["plan"]).await;
+    let refused = peer.settled("plan").await;
+    let shown = refused.fields.get("plan").and_then(|f| f.value.as_ref());
+    assert_eq!(shown, None);
+
+    let args = json!({
+        "instance": hex::encode(party.row()),
+        "input": lock["exports"]["active"]["input:entry#Party.helpers"],
+        "binding": [did(&id(READER))],
+    });
+    call(&mut owner, &format!("{}/bind", party.base), args, 22).await;
+    assert_eq!(text(&peer.settled("plan").await, "plan"), "a surprise");
     host.stop().await;
 }

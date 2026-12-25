@@ -879,6 +879,8 @@ mod tests {
         for clause in [&[4][..], &[3], &[]] {
             assert_eq!(resolve(&[clause]), Err(Refusal::Refused), "{clause:?}");
         }
+        // A session, a grant and a delegation name a person by a DID.
+        assert!(commonfabric_core_identity::parse_mldsa65_did(NOBODY).is_err());
         // The kernel admits no session, not even one that reads for alice.
         let label = commonfabric_core_kernel::Label {
             confidentiality: vec![nobody],

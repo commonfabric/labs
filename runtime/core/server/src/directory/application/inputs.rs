@@ -576,6 +576,13 @@ impl Inputs {
             }
         }
         let stamp = |id| raised.get(&id).copied().unwrap_or(id);
+        // Who has a role can change. A read adds the readers that the role has
+        // then, so the row does not keep those that it has now.
+        let declared = |id: PolicyId| {
+            let role = policy_parameters([&plan.policies[&id]].into_iter())
+                .any(|p| matches!(p, AtomParameter::Input { .. }));
+            stamp(if role { 0 } else { policy.bindings[&id] })
+        };
         let mut rows = vec![];
         for (&relation, seeds) in &self.collections {
             let key = RelationKey {
@@ -584,7 +591,7 @@ impl Inputs {
             };
             let indexes = store.indexes(key)?;
             let rel = &plan.relations[&relation];
-            let label = stamp(rel.policies.existence.map_or(0, |p| policy.bindings[&p]));
+            let label = rel.policies.existence.map_or(stamp(0), declared);
             for (i, fields) in seeds.iter().enumerate() {
                 let mut row = initial_occurrence(
                     &identity,
@@ -597,7 +604,7 @@ impl Inputs {
                 );
                 for (&id, column) in &rel.fields {
                     if let Some(p) = column.floor.or(rel.policies.declared_floor) {
-                        row.field_labels.insert(id.0, stamp(policy.bindings[&p]));
+                        row.field_labels.insert(id.0, declared(p));
                     } else if self.floor.is_some() {
                         row.field_labels.insert(id.0, stamp(0));
                     }

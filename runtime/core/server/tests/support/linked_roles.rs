@@ -218,3 +218,75 @@ async fn a_linked_role_without_readable_people_opens_nothing() {
     }
     server.stop().await;
 }
+
+/// Two lists of people, a value that each protects, and rows that the instance
+/// gets when it is made.
+const JOINED: &str = r#"
+import {pattern, UI, type Confidential, type Default, type PatternState, type Principal,
+    type UserRole} from "@commonfabric/pattern-language";
+type Item = {name: Confidential<string, readonly [UserRole<"title">]>};
+type State = {
+    title: Principal[];
+    editors: Principal[];
+    note: Confidential<string, readonly [UserRole<"title">]>;
+    plan: Confidential<string, readonly [UserRole<"editors">]>;
+    items: Default<Item[], []>;
+};
+export const Page = pattern((s: PatternState<State>) => ({
+    note: s.note, both: s.note + s.plan, items: s.items, [UI]: <p>{s.items.length}</p>
+}));
+"#;
+
+/// A person in one of two lists reads nothing that both protect, also if both
+/// were without people. Rows that the instance got when it was made open to
+/// who comes into the list later, as every other value does.
+#[tokio::test]
+async fn a_value_of_two_roles_opens_only_to_who_is_in_both_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = start(&server).await;
+    let page = pattern(&mut ana, space, JOINED, 40).await;
+    let name = {
+        let relation = page.relations.active["entry#Page.items"];
+        page.fields[&relation].active["name"]
+    };
+    let rows = Value::Array(vec![Some(Value::Record(
+        [(name, text("given name"))].into(),
+    ))]);
+    let given = [
+        ("title", people(&[])),
+        ("editors", people(&[])),
+        ("note", text("the note")),
+        ("plan", text(" and the plan")),
+        ("items", rows),
+    ];
+    let app = instance(&mut ana, space, &page, 41, &given).await;
+    let input = |name: &str| page.exports.active[&format!("input:entry#Page.{name}")];
+    let steps: [(_, &[u8], &[u8], &[u8]); 5] = [
+        ("title", &[], &[], &[]),
+        ("title", &[BEN], &[BEN], &[]),
+        ("editors", &[CARL], &[BEN], &[]),
+        ("editors", &[BEN, CARL], &[BEN], &[BEN]),
+        ("title", &[CARL], &[CARL], &[CARL]),
+    ];
+    for (n, (list, now, title, both)) in (50..).zip(steps) {
+        bind_input(&mut ana, space, app.1, input(list), n, people(now)).await;
+        for who in [ANA, BEN, CARL] {
+            let mut reader = server.connect(who).await;
+            for (view, needle, allowed) in [
+                ("note", "the note", title),
+                ("items", "given name", title),
+                ("both", "and the plan", both),
+            ] {
+                let view = page.views.active[&format!("entry#Page.{view}")];
+                let shown = read_bytes(&mut reader, app, view, vec![], None).await;
+                assert_eq!(
+                    holds(&shown, needle),
+                    allowed.contains(&who),
+                    "{who} {needle} at {n}"
+                );
+            }
+        }
+    }
+    server.stop().await;
+}
