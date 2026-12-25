@@ -3,7 +3,9 @@
 
 use super::{
     cross_space_verbs::{holds, refused},
-    instance_bindings::{designate, fork_now, instance, open, pattern, text},
+    instance_bindings::{
+        designate, fork_now, instance, open, pattern, save_as, space_for_root, text,
+    },
     *,
 };
 
@@ -57,11 +59,15 @@ fn pair(first: &str, second: u8) -> String {
 /// A space where every person of the tests can write.
 async fn space_for_all(server: &Server) -> (Socket, Space) {
     let (mut ana, space) = setup(server).await;
+    admit_all(&mut ana, space).await;
+    (ana, space)
+}
+
+async fn admit_all(ana: &mut Socket, space: Space) {
     for member in 2..=OUTSIDER {
         let grant = SpaceVerb::Grant(person(member), Role::Writer);
-        commit(&mut ana, space, 10 + member, grant).await;
+        commit(ana, space, 10 + member, grant).await;
     }
-    (ana, space)
 }
 
 /// The label of a pair is new to the space in each case, because the second
@@ -124,8 +130,9 @@ async fn one_of_two_named_readers_writes_before_anyone_opens_the_page() {
     server.stop().await;
 }
 
-/// The other person of the pair and somebody who is not in it call first. The
-/// kernel refuses the one who is not in it, and not a label that is missing.
+/// The other person of the pair and somebody who is not in it call first. Who is
+/// not in it does not learn why the call failed, because the reason shows
+/// something about the private count.
 #[tokio::test]
 async fn each_person_is_judged_by_the_label_and_not_by_an_opened_page() {
     let dir = tempfile::tempdir().unwrap();
@@ -138,8 +145,10 @@ async fn each_person_is_judged_by_the_label_and_not_by_an_opened_page() {
     let mut outsider = server.connect(OUTSIDER).await;
     let event = unit_event(&mut outsider, app, "readAndPush", 32).await;
     let reply = invoke(&mut outsider, event).await;
-    let class = refused(&reply.outcomes[0].kind);
-    assert_eq!(class, Some(ReasonClass::Policy), "{reply:?}");
+    let Outcome::Receipt(receipt) = &reply.outcomes[0].kind else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(receipt.disposition, Disposition::Undisclosed);
 
     let mut second = server.connect(2).await;
     invoke_unit(&mut second, app, "readAndPush", 33).await;
@@ -250,12 +259,14 @@ export const Page = pattern((s: PatternState<State>) => ({
     for passes_on in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
-        let (mut ana, space) = space_for_all(&server).await;
-        let lock = pattern(&mut ana, space, &board(), 30).await;
+        let mut ana = server.connect(ANA).await;
+        let space = space_for_root(&mut ana).await;
+        admit_all(&mut ana, space).await;
+        let lock = save_as(&mut ana, space, &board(), 30, !passes_on).await;
         let name = [("name", text("Board"))];
         let mut root = instance(&mut ana, space, &lock, 31, &name).await;
         if passes_on {
-            let lock = pattern(&mut ana, space, PASSING, 32).await;
+            let lock = save_as(&mut ana, space, PASSING, 32, true).await;
             let input = [("board", Value::Ref(root.1))];
             root = instance(&mut ana, space, &lock, 33, &input).await;
         }
