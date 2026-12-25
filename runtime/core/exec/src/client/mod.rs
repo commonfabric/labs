@@ -2536,15 +2536,13 @@ impl BrowserCore {
                                 from.checked_div_euclid(period) != time.checked_div_euclid(period)
                             })
                     };
+                    // `delivery_policy` replaced the delivered revisions.
+                    policy.position = snapshot.policy.position;
                     let evidence = projected::Evidence {
-                        // `delivery_policy` replaced the delivered revisions.
-                        basis: projected::Basis::new(
-                            browser.clone(),
-                            BrowserPolicy {
-                                position: snapshot.policy.position,
-                                ..policy
-                            },
-                        ),
+                        basis: projected::Basis {
+                            session: browser.clone(),
+                            policy,
+                        },
                         time,
                         ended_since: &ended_since,
                     };

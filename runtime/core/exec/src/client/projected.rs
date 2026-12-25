@@ -360,25 +360,51 @@ struct Entry {
 
 /// What a paint of a part depends on, besides the part's own delivery and its
 /// place. The plans are immutable.
-#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Basis {
-    session: BrowserSession,
-    policy: BrowserPolicy,
+    pub session: BrowserSession,
+    pub policy: BrowserPolicy,
 }
 
-impl Basis {
+impl PartialEq for Basis {
     /// Leaves out the parts themselves and the time, which [`Evidence`]
-    /// compares. The position stays: it moves when a policy or a grant does.
-    pub fn new(session: BrowserSession, policy: BrowserPolicy) -> Self {
-        Self {
-            session,
-            policy: BrowserPolicy {
-                time: 0,
-                mounts: None,
-                undrawn: vec![],
-                ..policy
-            },
-        }
+    /// compares. The position counts: it moves when a policy or a grant does.
+    fn eq(&self, other: &Self) -> bool {
+        // Each field has its name here, so that a new one does not compile
+        // until it is compared or left out.
+        let Self { session, policy } = self;
+        let BrowserPolicy {
+            space_members,
+            viewer_role,
+            policy_space,
+            mounts: _,
+            undrawn: _,
+            instance,
+            targets,
+            inputs,
+            children,
+            members,
+            position,
+            time: _,
+            partition,
+            access,
+            bindings,
+            floors,
+        } = policy;
+        let new = &other.policy;
+        *session == other.session
+            && *position == new.position
+            && *partition == new.partition
+            && *instance == new.instance
+            && *policy_space == new.policy_space
+            && *viewer_role == new.viewer_role
+            && *space_members == new.space_members
+            && *access == new.access
+            && *bindings == new.bindings
+            && *floors == new.floors
+            && *targets == new.targets
+            && *inputs == new.inputs
+            && *children == new.children
+            && *members == new.members
     }
 }
 
