@@ -367,7 +367,7 @@ impl Page {
     }
 }
 
-/// A page in the first viewer's browser.
+/// A page in the browser of a viewer, the first person if no other is named.
 pub(super) struct Tab {
     socket: Socket,
     browser: commonfabric_core_abi::Core,
@@ -381,8 +381,19 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
+        Self::open_as(server, 1, page, app, lock).await
+    }
+
+    /// Opens a page as `viewer` and returns what it paints first.
+    pub(super) async fn open_as(
+        server: &Server,
+        viewer: u8,
+        page: &str,
+        app: Space,
+        lock: &PlanLock,
+    ) -> (Self, Vec<u8>) {
         let url = format!("ws://{}/ws", server.addr);
-        let socket = socket::authenticate_url(url, 1).await;
+        let socket = socket::authenticate_url(url, viewer).await;
         Self::show(socket, page, app, lock).await
     }
 
@@ -417,7 +428,7 @@ impl Tab {
     }
 
     /// Waits until the open page has painted each text.
-    async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
+    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
         while !texts.is_empty() {
             let update = self.socket.next();
             let Ok(message) = timeout(std::time::Duration::from_secs(20), update).await else {
