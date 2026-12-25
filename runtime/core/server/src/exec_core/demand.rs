@@ -189,28 +189,30 @@ pub enum Finished {
     TextContract,
 }
 
-/// Lists the reasons that apply to a page of `plan`.
+/// Lists the reasons that apply to a page of `plan`. Each is examined only when
+/// the caller asks for it.
 pub(super) fn finished(
     plan: &ExecutablePlan,
     project_children: bool,
     directory: bool,
 ) -> impl Iterator<Item = Finished> {
-    [
-        (
-            Finished::ReviewedWriter,
-            !plan.interface.reviewed_writers.is_empty(),
-        ),
-        (Finished::Parts, project_children),
-        (Finished::NotRoot, directory),
-        (Finished::Private, columns::private(plan)),
-        (Finished::Destination, checked_destinations(plan)),
-        (
-            Finished::TextContract,
-            !plan.interface.text_contracts.is_empty(),
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(reason, applies)| applies.then_some(reason))
+    let applies = move |reason: &Finished| match reason {
+        Finished::ReviewedWriter => !plan.interface.reviewed_writers.is_empty(),
+        Finished::Parts => project_children,
+        Finished::NotRoot => directory,
+        Finished::Private => columns::private(plan),
+        Finished::Destination => checked_destinations(plan),
+        Finished::TextContract => !plan.interface.text_contracts.is_empty(),
+    };
+    let reasons = [
+        Finished::ReviewedWriter,
+        Finished::Parts,
+        Finished::NotRoot,
+        Finished::Private,
+        Finished::Destination,
+        Finished::TextContract,
+    ];
+    reasons.into_iter().filter(applies)
 }
 
 /// The directory resolves membership, checked destinations and the endpoints of
