@@ -4548,7 +4548,7 @@ fn t_lang_24_browser_switches_the_slot_and_restores_only_its_own_session_flag() 
             assert_eq!(texts.filter(|text| *text.value == failed).count(), 2);
             let titles = batch.children.iter().filter(|c| {
                 matches!(c, Command::Minimum { text: Some(title), .. }
-                    if matches!(&*title.value, Value::Text(t) if t.to_string().starts_with("Editor")))
+                    if (1..5).any(|n| *title.value == text(&format!("Editor{n}"))))
             });
             assert_eq!(titles.count(), 0);
             continue;

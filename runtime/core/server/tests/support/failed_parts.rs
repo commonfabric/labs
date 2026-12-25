@@ -57,9 +57,11 @@ async fn a_part_that_cannot_be_drawn_leaves_the_rest_of_the_page() {
         for text in ["first title", "beside", "around", "one", "two"] {
             assert_eq!(times(&first, text), 1, "{page}: {text}");
         }
-        // `Stored` stands alone, in `Around` and in both rows, and `Writer`
-        // stands once.
-        assert_eq!(times(&first, UNAVAILABLE), 5, "{page}");
+        // `Stored` stands alone, in `Around` and in both rows. Only the server
+        // can draw `Writer`.
+        let drawn = usize::from(page.contains("cards"));
+        assert_eq!(times(&first, "count "), drawn, "{page}: {first:?}");
+        assert_eq!(times(&first, UNAVAILABLE), 5 - drawn, "{page}: {first:?}");
         // The page follows a change, and an unchanged text is not sent again.
         let title = vec![("title", Argument::Text("second title".into()))];
         call(&mut owner, app, "rename", 90 + n as u8, title).await;
