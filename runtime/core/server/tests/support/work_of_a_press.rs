@@ -7,7 +7,7 @@
 //! `work_of_a_press.json` holds the accepted growth of each press. A press whose
 //! growth is not 0 also has a reason there.
 
-use std::{collections::BTreeMap, env, process::Command};
+use std::{collections::BTreeMap, env, process::Command, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
