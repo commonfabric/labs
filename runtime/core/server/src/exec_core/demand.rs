@@ -39,7 +39,8 @@ pub(super) struct Demand {
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
     pub targets_read: BTreeSet<Target>,
-    /// Whether the page or one of its parts shows a value of another instance.
+    /// Whether the page or one of its parts shows a value of another instance, which
+    /// can read further ones for it.
     pub shows_exports: bool,
     /// The same, for a page that itself reads the instances which its rows
     /// name. A page with a place for an instance that it cannot draw does not.
@@ -650,6 +651,8 @@ impl Demand {
         // a part keeps a field. The values of other instances are missing there.
         let reads_exports = shows_in_page && !shows_items && (!shows_members || project_children);
         let reads_members = reads_exports || reads_in_parts;
+        let shows_exports =
+            shows_in_page || shows_in_parts || shows_declared_instance(plan, &mounted, policy);
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.
         let projected_only = !plan.interface.reviewed_writers.is_empty()
@@ -742,7 +745,7 @@ impl Demand {
             links: Default::default(),
             bindings: Default::default(),
             targets_read: Default::default(),
-            shows_exports: shows_in_page || shows_in_parts,
+            shows_exports,
             reads_members,
             nested: 0,
             path: Vec::new(),
@@ -759,6 +762,24 @@ impl Demand {
             },
         })
     }
+}
+
+/// Whether a page shows a field of an instance that one of its inputs declares.
+/// Such a field is an input of the page too, and it has no stored column.
+fn shows_declared_instance(
+    plan: &ExecutablePlan,
+    mounted: &BTreeSet<ViewId>,
+    policy: &BrowserPolicy,
+) -> bool {
+    provider::declares_instances(plan)
+        && dependencies(plan, mounted.iter().map(|&view| ViewInput::View { view }))
+            .iter()
+            .any(|dependency| match dependency {
+                ViewInput::Binding { input } | ViewInput::BindingRelation { input, .. } => {
+                    plan.inputs[input].wish.is_none() && !policy.inputs.contains_key(input)
+                }
+                _ => false,
+            })
 }
 
 /// The parts that a page draws at `places` and the parts that those draw. Each has

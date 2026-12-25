@@ -7940,9 +7940,10 @@ async fn a_root_reads_the_own_field_of_a_wrapper_whose_instance_is_elsewhere() {
     .await;
 }
 
-// The contract has no field that could be marked as unavailable.
+// A page cannot ask whether a method is unavailable. For a person who may not read
+// what it reads, the view fails as a whole, with and without a text editor.
 #[tokio::test]
-async fn a_page_with_a_text_editor_shows_that_a_method_is_unavailable() {
+async fn a_page_with_a_text_editor_withholds_a_method_as_any_other_page_does() {
     let dir = tempfile::tempdir().unwrap();
     let link = field_reference(dir.path(), alice(), None).await;
     let source = r#"
@@ -7956,12 +7957,21 @@ export const Page = pattern((s:PatternState<State>)=>({
         :isUnavailable(s.card.marked({mark:"marked"}))?"gone":s.card.marked({mark:"marked"})}</p></div>
 }));
 "#;
+    let plain = source
+        .replace("<cf-code-editor $value={s.body}/>", "")
+        .replace("body:Default<Text,\"\">", "");
+    assert!(!plain.contains("Text,\""));
     let mut owner = link.server.connect(1).await;
-    let page = pattern(&mut owner, link.target, source, 15).await;
-    let app = instance(&mut owner, link.target, &page, 16, &[]).await;
-    call_connect(&link.server, dir.path(), link.target, app, link.consumer).await;
-    for (viewer, expected) in [(1, "marked"), (2, "gone")] {
-        shows(open(&link.server, viewer, app, &page).await, expected);
+    for (n, source) in [(15, plain.as_str()), (17, source)] {
+        let page = pattern(&mut owner, link.target, source, n).await;
+        let app = instance(&mut owner, link.target, &page, n + 1, &[]).await;
+        call_connect(&link.server, dir.path(), link.target, app, link.consumer).await;
+        shows(open(&link.server, 1, app, &page).await, "marked");
+        let withheld = open(&link.server, 2, app, &page).await;
+        assert!(
+            matches!(withheld, ServerMessage::Refusal(_)),
+            "{withheld:?}"
+        );
     }
     link.server.stop().await;
 }
