@@ -420,20 +420,20 @@ impl Live {
         handler: u32,
         receipt: &mut call::Outcome,
     ) -> HostResult<()> {
-        if !peer
+        let mut label = commonfabric_core_kernel::Label::default();
+        if super::requests::is_verb(handler) {
+            // Every value of a request has a label of its own.
+            match super::requests::observed(self, peer, &receipt.disposition)? {
+                Some(observed) => label = observed,
+                None => receipt.disposition = call::Disposition::Undisclosed,
+            }
+        } else if !peer
             .verified
             .admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
                 self.core.store().members(),
             ))
         {
             receipt.disposition = call::Disposition::Undisclosed;
-        }
-        let mut label = commonfabric_core_kernel::Label::default();
-        if super::requests::is_verb(handler) {
-            match super::requests::observed(self, peer, &receipt.disposition)? {
-                Some(observed) => label = observed,
-                None => receipt.disposition = call::Disposition::Undisclosed,
-            }
         }
         if handler == SpaceVerbId::Instantiate as u32
             && let call::Disposition::Committed {
