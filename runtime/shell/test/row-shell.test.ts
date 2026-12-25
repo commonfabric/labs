@@ -24,6 +24,7 @@ import {
   invitationKey,
   joseToBeSigned,
   jws,
+  readSpaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -637,6 +638,49 @@ describe("empty()", () => {
     expect(await offered([{ name: "lineages" }])).toEqual([
       "Set root " + "07".repeat(32),
     ]);
+  });
+
+  it("sets the installed pattern as root and opens the space again", async () => {
+    using page = browser();
+    let opened = 0;
+    Object.assign(page.location, { reload: () => opened++ });
+    const lineage = { kind: "bytes", value: new Uint8Array(32).fill(7) };
+    const calls: { verb: number; fields: Map<number, unknown> }[] = [];
+    const outcomes = ["refused", "committed"];
+    const driver = {
+      describe: () => Promise.resolve({ exports: [{ name: "lineages" }] }),
+      read: (view: number) =>
+        Promise.resolve({
+          edits: [{
+            kind: "update",
+            fields: new Map([[view === 2 ? 2 : 1, { value: lineage }]]),
+          }],
+        }),
+      call: (verb: number, args: Bytes) => {
+        calls.push({ verb, fields: readSpaceArguments(args) });
+        return Promise.resolve({ kind: outcomes.shift() });
+      },
+    };
+    const panel = new Control();
+    await empty(
+      panel as unknown as HTMLElement,
+      driver as unknown as Parameters<typeof empty>[1],
+      "space",
+    );
+    const [button, status] = panel.children.slice(-2);
+    await button.onclick!({ isTrusted: true });
+    expect(status.textContent).toBe("Space action refused");
+    expect(opened).toBe(0);
+    await button.onclick!({ isTrusted: true });
+    expect(status.textContent).toBe("");
+    expect(opened).toBe(1);
+    expect(calls.map(({ verb }) => verb)).toEqual([
+      spaceVerbs.instantiate,
+      spaceVerbs.instantiate,
+    ]);
+    // The new instance becomes the root of the space.
+    expect(calls[1].fields.get(1)).toEqual(lineage);
+    expect(calls[1].fields.get(3)).toEqual({ kind: "bool", value: true });
   });
 });
 
