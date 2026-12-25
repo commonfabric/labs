@@ -41,6 +41,7 @@ const graded = (body:string):string => {
 };
 const topicOf = (n:Note):string|undefined => named(n.title)==="beta"?undefined:n.topic;
 export default pattern((s:PatternState<State>,{viewer})=>({
+lessons:s.lessons.length,
 SEARCHES
 }));
 "#;
@@ -262,9 +263,8 @@ impl Fixture {
         assert!(sites.keys().eq(&indexed));
         let relation = sites.values().next().unwrap().relation;
         let lessons = client::optional_targets(&plan.verified(), relation);
-        let [lessons] = lessons.into_iter().collect::<Vec<_>>()[..] else {
-            panic!("a note refers to one list")
-        };
+        assert_eq!(lessons.len(), 1, "the lists that a note refers to");
+        let lessons = lessons.into_iter().next().unwrap();
         for site in sites.values() {
             assert_eq!(site.relation, relation);
             store

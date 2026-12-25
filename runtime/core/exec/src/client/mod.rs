@@ -31,8 +31,6 @@ use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use image::optional_references;
 pub use image::{
     ConfirmedRow, Gone, MissingTarget, Replaced, RowEdit, SessionValue, Targets, decode_field,
     decode_rows, encode_field, encode_result, materialize, materialize_with,

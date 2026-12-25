@@ -406,13 +406,12 @@ impl Referring {
         {
             return previous.clone();
         }
+        let now = |key: &&RowKey| world.rows.get(*key).is_some_and(refers);
         let rows = if let Some(previous) = previous {
             let kept = previous.rows.iter().filter(|key| !changed.contains(*key));
-            let now = |key: &&RowKey| world.rows.get(*key).is_some_and(refers);
             kept.chain(changed.iter().filter(now)).cloned().collect()
         } else {
-            let rows = world.rows.iter().filter(|(_, row)| refers(row));
-            rows.map(|(key, _)| key.clone()).collect()
+            world.rows.keys().filter(now).cloned().collect()
         };
         Self {
             removed: previous.map_or_else(|| Rc::new(removed.to_vec()), |p| p.removed.clone()),
@@ -1356,7 +1355,7 @@ fn homes(
 }
 
 /// The row types that an optional reference in a value of a field can name.
-pub(crate) fn optional_references(plan: &ExecutablePlan, field: &FieldType) -> Vec<TypeId> {
+fn optional_references(plan: &ExecutablePlan, field: &FieldType) -> Vec<TypeId> {
     let mut pending = vec![(field.ty, field.optional)];
     let mut seen = PlanKeys::new();
     let mut found = vec![];

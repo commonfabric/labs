@@ -2248,15 +2248,15 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     let kept = app.fire(1, click("Keep")).await;
     assert!(kept.submission.event.is_none());
     app.fire(1, click("Next")).await;
-    // The server learns of the copy with the next event that reads it. Until
-    // then the tab goes on showing it.
+    // The server does not know of the copy, so the tab goes on showing it. A
+    // handler that reads it finds nothing.
     app.fire(0, click("Remove")).await;
     assert_eq!(texts(&app, 0), [chosen, none, none]);
     assert_eq!(texts(&app, 1), [chosen, none, chosen]);
     assert_eq!(app.view(1).one("strong").text, chosen);
     app.fire(1, click("Ask")).await;
     assert_eq!(app.view(1).one("span").text, "1");
-    assert_eq!(app.view(1).one("strong").text, none);
+    assert_eq!(app.view(1).one("strong").text, chosen);
 
     app.fire(0, click("Remove")).await;
     assert_eq!(texts(&app, 1), [none; 3]);
