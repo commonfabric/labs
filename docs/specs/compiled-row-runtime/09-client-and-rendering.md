@@ -1051,7 +1051,9 @@ the server and in the browser.
   - `cf-input` and `cf-textarea` show a `value` that not everyone may read only
     if it is a `PerUser` or `PerSession` text field, and their one edit handler
     writes the text to that same field and does nothing else. Otherwise they
-    stay blank. The compiler refuses such a control if its `value` is a private
+    stay blank, and so does a control whose field holds no text yet. A blank
+    control gets the same empty public value in each case, and the rest of the
+    page stays. The compiler refuses such a control if its `value` is a private
     field of the pattern's state, with or without a literal for an empty one,
     and none of its conditional handlers meets this rule. It accepts a value
     that it cannot trace to one field.

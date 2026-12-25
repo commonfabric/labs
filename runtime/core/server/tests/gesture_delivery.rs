@@ -5024,3 +5024,97 @@ export default pattern((s: PatternState<State>) => ({
     assert_eq!(texts(app.view(1), "p"), shown);
     app.shutdown().await;
 }
+
+/// A page with one private text of `SCOPE`, which its control shows as `VALUE`.
+const PRIVATE_DRAFT: &str = r#"
+import { type Confidential, type CurrentPrincipal, type Default, generateText, handler, pattern, type PatternState, type SCOPE, UI } from "@commonfabric/pattern-language";
+type Mine = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+interface State {
+  draft: SCOPE<Confidential<string, Mine> | undefined>;
+  title: Default<string, "Notes">;
+  turns: Default<number, 0>;
+}
+const edit = handler<{ detail: { value: string } }, Pick<State, "draft">>(
+  ({ detail }, s) => { s.draft = detail.value; }
+);
+const clear = handler<void, Pick<State, "draft">>((_, s) => { s.draft = undefined; });
+const next = handler<void, Pick<State, "turns">>((_, s) => { s.turns = s.turns + 1; });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <cf-input value={VALUE} oncf-input={edit(s)} />
+  <button onClick={clear(s)}>Clear</button><button onClick={next(s)}>Next</button>
+  <p>{s.title}</p>ANSWER
+</main> }));"#;
+
+/// A text control shows its own private field only while that field holds a
+/// text. Before the first letter, and after a handler removed the text, the
+/// control is empty and the rest of the page stays. The directory serves the
+/// page that asks a model, the engine serves the other one.
+#[tokio::test]
+async fn a_control_whose_private_text_is_absent_is_empty() {
+    let answer = r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#;
+    for scope in ["PerSession", "PerUser"] {
+        for value in ["s.draft", r#"s.draft ?? """#] {
+            for answer in ["", answer] {
+                let form = format!("{scope} {value} {answer}");
+                let source = PRIVATE_DRAFT
+                    .replace("SCOPE", scope)
+                    .replace("VALUE", value);
+                let plan = compile(&source.replace("ANSWER", answer));
+                let mut app = Harness::install(plan, &[1, 2]).await;
+                let shown = |app: &Harness, viewer: usize| {
+                    let page = app.view(viewer);
+                    assert!(!page.refused, "{form}");
+                    assert_eq!(page.one("p").text, "Notes", "{form}");
+                    page.one("cf-input").value.clone()
+                };
+                assert_eq!(shown(&app, 0), "", "{form}");
+                let other = format!("{:?}", app.view(1));
+                app.fire(0, edit("Milk")).await;
+                assert_eq!(shown(&app, 0), "Milk", "{form}");
+                app.fire(1, click("Next")).await;
+                app.reload(1).await;
+                assert_eq!(format!("{:?}", app.view(1)), other, "{form}");
+                assert!(!app.receives(2, "Milk").await, "{form}");
+                app.reload(0).await;
+                let kept = if scope == "PerUser" { "Milk" } else { "" };
+                assert_eq!(shown(&app, 0), kept, "{form}");
+                app.fire(0, click("Clear")).await;
+                assert_eq!(shown(&app, 0), "", "{form}");
+                app.reload(0).await;
+                assert_eq!(shown(&app, 0), "", "{form}");
+                app.shutdown().await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_typed_private_text_is_stored_with_the_label_of_its_field() {
+    use commonfabric_core_kernel::Atom;
+    use commonfabric_core_store::{binding::Store, labels::LabelStore, schema::Value as Stored};
+
+    let source = PRIVATE_DRAFT.replace("SCOPE", "PerUser");
+    let source = source.replace("VALUE", "s.draft").replace("ANSWER", "");
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    app.fire(0, edit("Milk")).await;
+    let dir = app.stop().await;
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let mut stored = Vec::new();
+    for relation in store.read(|s| Ok(s.relations())).unwrap() {
+        for row in store.read(|s| s.scan_relation(relation)).unwrap() {
+            for (field, value) in &row.fields {
+                if *value == Stored::Text("Milk".into()) {
+                    let label = labels.class_shape(row.field_labels[field]).unwrap();
+                    stored.push((row.owner, label.confidentiality().to_vec()));
+                }
+            }
+        }
+    }
+    let [(owner, readers)] = stored.as_slice() else {
+        panic!("{stored:?}")
+    };
+    assert_eq!(*owner, installed::id(1));
+    let person = commonfabric_core_server::auth::did(owner);
+    assert_eq!(*readers, [vec![Atom::User(person)]]);
+}

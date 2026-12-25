@@ -563,7 +563,7 @@ fn pack_output(
     }
     // The host sees only the property name in its scalar value pre-check.
     // Intersect all template destinations here, while the tags are available.
-    let mut restricted = PlanTable::new();
+    let mut restricted = PlanTable::<_, Vec<_>>::new();
     let mut display_only = PlanSet::new();
     for (&template_id, template) in plan.templates.iter().filter(|(_, t)| t.view == id) {
         let mut targets = None;
@@ -579,10 +579,12 @@ fn pack_output(
             if matches!(&hole.sink,SinkClass::ComponentProperty{property} if commonfabric_core_verify::emptied_property(property.index_key()))
                 && matches!(plan.types[hole.ty.0 as usize], TypeDef::Array { .. })
             {
-                restricted.insert(hole.field, (template_id, *key));
+                restricted
+                    .entry(hole.field)
+                    .or_default()
+                    .push((template_id, *key));
             }
             if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
-                && plan.text_editor(template_id, *key).is_none()
                 && !targets
                     .get_or_insert_with(|| render::hole_targets(&template.root))
                     .get(key)
@@ -593,7 +595,10 @@ fn pack_output(
                     ty = value;
                 }
                 if plan.types[ty.0 as usize] == TypeDef::String {
-                    restricted.insert(hole.field, (template_id, *key));
+                    restricted
+                        .entry(hole.field)
+                        .or_default()
+                        .push((template_id, *key));
                 }
             }
         }
@@ -628,11 +633,14 @@ fn pack_output(
                     continue;
                 }
                 let blank;
-                let datum = if let Some(&(template, hole)) = restricted.get(&FieldId(id))
-                    && render::Target::default()
+                let mut shown = true;
+                for &(template, hole) in restricted.get(&FieldId(id)).into_iter().flatten() {
+                    let target = render::Target::default();
+                    shown &= target
                         .display(template, hole, datum, evaluator, display, labels)?
-                        .is_none()
-                {
+                        .is_some();
+                }
+                let datum = if !shown {
                     let value = if ty.optional
                         || matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
                     {
