@@ -2594,15 +2594,21 @@ impl<'a> Lower<'a, '_> {
         if let Expression::ConditionalExpression(branch) = source.get_inner_expression() {
             let ids = [0, 1]
                 .map(|i| TemplateId(self.lock.templates.active[&format!("{path}/{i}/region")]));
-            return self.branch_template(f, p, &branch.test, ids, |this, inner, arm, i| {
-                this.list_arm(
-                    inner,
-                    arm,
-                    c,
-                    [&branch.alternate, &branch.consequent][i],
-                    &format!("{path}/{i}"),
-                )
-            });
+            return self.branch_template(
+                f,
+                p,
+                (&branch.test, false),
+                ids,
+                |this, inner, arm, i, _| {
+                    this.list_arm(
+                        inner,
+                        arm,
+                        c,
+                        [&branch.alternate, &branch.consequent][i],
+                        &format!("{path}/{i}"),
+                    )
+                },
+            );
         }
         let view = ViewId(self.lock.views.active[path]);
         let template = TemplateId(self.lock.templates.active[path]);
