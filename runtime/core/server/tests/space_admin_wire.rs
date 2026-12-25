@@ -5526,7 +5526,16 @@ async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_one
         .encode()
         .unwrap()
     };
-    let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+    // The first question makes the server trim, which happens after the answer. Until
+    // then the server still finds the old outcome.
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let old = loop {
+        let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+        if !matches!(old.state, SettledState::Found(_)) {
+            break old;
+        }
+        assert!(std::time::Instant::now() < limit, "The server did not trim");
+    };
     assert!(
         matches!(old.state,SettledState::NotRecorded{trimmed_before_ms} if trimmed_before_ms>ancient),
         "{old:?}"
