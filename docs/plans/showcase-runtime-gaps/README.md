@@ -37,6 +37,21 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 30 | A page shows that a call of `once` is done | SHOW-47 | being given to the session that changes `once` | | ☐ | | | ☐ | ☐ | not for the builder; asked on 24 December; found while SHOW-18 was run again |
 | 31 | A copy button with private text of another space does not take the page away | SHOW-48 | Showcase builder | | ☐ | | | ☐ | ☐ | with item 29; the builder finds out whether 1.5 or 3.5 of the layering plans repairs it |
 | 32 | A page that got too large says so, and can be repaired | SIDE-167 | fix session "pages" | | ☐ | | | ☐ | ☐ | not for the builder; that session takes it after its current repair |
+| 34 | The shell does not write the address before the content |  | Showcase confirmer | | ☐ | | | ☐ | ☐ | not started; TypeScript only, taken next |
+| 35 | Socket, key storage and worker start at once |  |  | | ☐ | | | ☐ | ☐ | not started; with labs#11134 |
+| 36 | Old history is trimmed after the answer |  |  | | ☐ | | | ☐ | ☐ | not started; small |
+| 37 | A plan from an older compiler is compiled again |  |  | | ☐ | | | ☐ | ☐ | not started; extends draft #11237 |
+| 38 | The rows of a short list go to the page |  |  | | ☐ | | | ☐ | ☐ | not started; step 1 of the plan in #11304; the largest effect on presses; waits for the ruling of REPLICA-10 |
+| 39 | A verb that a parent passes in can be predicted |  |  | | ☐ | | | ☐ | ☐ | not started; part of step 2 of #11304 |
+| 40 | The first view is drawn from the server's list of changes |  |  | | ☐ | | | ☐ | ☐ | not started |
+| 41 | The first message is smaller |  |  | | ☐ | | | ☐ | ☐ | not started; compression waits for an answer in the specification |
+| 42 | Unchanged views and parts are not computed again |  |  | | ☐ | | | ☐ | ☐ | not started; largest effect on the server; count the parts first |
+| 43 | A finished view is checked once |  |  | | ☐ | | | ☐ | ☐ | not started; CFC code |
+| 44 | A first opening does not open spaces one after another |  |  | | ☐ | | | ☐ | ☐ | not started |
+| 45 | The shell asks once for what it needs after the content |  |  | | ☐ | | | ☐ | ☐ | not started |
+
+Items 34 to 45 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
+[latency.md](latency.md).
 
 ### Items that already have an owner
 

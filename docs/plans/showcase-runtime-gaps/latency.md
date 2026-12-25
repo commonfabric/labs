@@ -1,0 +1,185 @@
+# Open a page within 300 ms, and show a press at once
+
+Berni's goal of 25 December: a page of any showcase opens in less than 0.3 s, and every press feels instant. Neither is so
+today. This file has the measurements, the causes, and the items 34 to 45 that repair them. Their status is in the table of
+the [README](README.md).
+
+`deno task bench-pages` (labs#11324) measures both. It also counts bytes, rows, transactions and syncs, which are the same on
+a busy machine, and it records whether a press waits for the server. **Every item ends with new accepted counts** in
+`runtime/client/bench/pages.work.json`, so that the gain cannot be lost unnoticed.
+
+## Measured
+
+`main` at `e9e0837d5d`, 14 showcase patterns with their real data, in Chrome on a Mac with a load of 85 to 200. So the
+times are too high, and the counts are right.
+
+| | Goal | Range of the medians |
+| - | - | - |
+| Open again, content drawn | 300 ms | 300 to 1,350 ms |
+| First opening after a start of the server | 300 ms | 370 to 7,500 ms |
+| Press, first change | 50 ms | 5 to 39 ms where one part of the page changes at once, 83 to 762 ms elsewhere |
+| Press, last change | 50 ms | 17 to 25 ms for "What if?", 83 to 916 ms elsewhere |
+| Server's processor time for a press | 1.5 ms | 7 to 150 ms |
+
+Of 44 presses, one is complete before the server answers ("What if?" in Nine Assumptions).
+
+## Why a press waits
+
+- **32 of 44:** the handler changes only this tab or this person's session, and the browser runs it at once. But for an
+  instance that is not the root of its space, the server sends finished views without rows (`|| directory` in
+  `core/server/src/exec_core/demand.rs:612`). The browser has nothing to compute the page from, and waits.
+- **4 (all of bar-42):** the button is in a child pattern and calls a verb of the parent. The compiler never predicts that
+  (`core/compiler/src/lower/view.rs:646`).
+- **7:** the handler reads or writes rows of a list, or needs a wish or a review.
+- **1:** the handler is predicted, but nothing is drawn from it.
+
+While it waits, the server computes the whole view again, whatever changed. That is 26% to 75% of its work for a press.
+
+## Why a page opens late
+
+Two Sleeves, opened again. The first number is the best of ten and stands for a quiet machine.
+
+| ms after the navigation | best | median | waits for |
+| - | -: | -: | - |
+| Script runs | 24 | 37 | cached file |
+| Key storage open | 56 | 77 | check of a signature |
+| Socket created | 155 | 310 | key storage |
+| Server's challenge received | 228 | 577 | `history.replaceState`, which stops Chrome's network process |
+| Worker ready | 333 | 703 | description of the page |
+| First view received | 462 | 1,149 | server, 744 KB without compression |
+| Content drawn | 630 | 1,346 | worker, which computes the page again |
+
+## Items
+
+Ordered by effect for the effort. Paths are relative to `runtime/`. Items 34 to 37 are small and depend on nothing.
+
+### 34. The shell does not write the address before the content
+
+**Fault.** `history.replaceState` makes Chrome ask macOS for camera and microphone permission, and the browser's next request
+waits. On an empty page a socket opens in 2 to 8 ms without the call and in 86 to 109 ms after it.
+**Build.** Skip the call when it changes nothing. Otherwise make it after the first view is drawn. The calls:
+`shell/src/row/update-controller.ts:95`, `shell/src/row/location.ts:91`, and perhaps `entry.ts:353` and `:369`. The id of a tab
+still survives a reload.
+**Expected,** from a trial with a changed page: 40 to 165 ms less in the best of ten loads.
+**Confirm.** No call before the first view. After a reload the tab keeps its choices. Back and forward work.
+
+### 35. Socket, key storage and worker start at once
+
+**Fault.** They wait for one another: `lib-shell/src/row/connection.ts:48`, `client/src/host/records.ts:23`,
+`lib-shell/src/row/mount.ts:177`.
+**Build.** Start all three with the script. The proof of the person's key is sent only after the server's signature is
+verified. labs#11134 changes the same start code. Also find out why Chrome compiles the WebAssembly anew in each load.
+**Expected,** from the same trial together with item 34: the best loads of bar-42, Shadow Line and Two Sleeves are complete at
+214 to 306 ms.
+**Confirm.** The worker and the socket are requested before the description of the page arrives. A server with a wrong
+signature gets no proof.
+
+### 36. Old history is trimmed after the answer, not before the event
+
+**Fault.** Each event first trims up to two batches of outcomes older than 24 hours (`retain_outcomes`,
+`core/server/src/directory/routing.rs:4230`). A press that only changes a session value then makes 5 to 8 transactions, each
+with a sync. Without old history it makes none.
+**Build.** Trim after the reply or when the space is idle, in one transaction. The 24 hours for a retry, the pins of branches
+and of the outbox, and the bound of the WAL stay. A space that is always busy must still make progress.
+**Confirm.** With old history, a session press makes 0 transactions and 0 syncs, and a press that stores something makes 1
+and 1.
+
+### 37. A plan from an older compiler is compiled again
+
+**Fault.** A stored pattern does not profit from a better compiler. The same source, saved again, needs 65% fewer
+instructions for a press in Nine Assumptions, 18% fewer in Two Sleeves and 14% fewer in One Paragraph.
+**Build.** labs#11237 (draft) compiles refused and outdated plans again, but says "No plan is replaced for its age alone".
+Extend it: compile again in the background when the compiler is newer, with the same checks as an update.
+**Until then,** save the showcase patterns again after each update of the server.
+**Confirm.** After an update of the server, a press needs as much work as in a fresh installation.
+
+### 38. The rows of a short list go to the page
+
+**Fault.** The cause of 32 of the 44 presses above.
+**Build.** Step 1 of labs#11304, and before its other steps. That plan says that step 1 alone shows a person nothing new. From
+reading the code, it completes these 32 presses, because their handlers run in the browser already. **Check that first** with
+the reduced patterns `r1`, `r2` and `r3` in `cases/38-short-lists`.
+**Waits for** the open ruling of REPLICA-10: may the server change from rows to finished views when somebody adds a row that
+the person may not read?
+**Confirm.** `r1`, `r2` and `r3` change before the first message arrives. Two states that differ only in a hidden value give the
+same bytes.
+
+### 39. A verb that a parent passes in can be predicted
+
+**Fault.** The 4 presses of bar-42. Also, if one child gets a whole list, all children of the page become finished views
+(`passes_collection`, `core/server/src/exec_core/demand.rs:138`).
+**Build.** The compiler's test for a handler of the tab also applies to a handler that arrives as a verb. Only the children that
+need it become finished views. Part of step 2 of labs#11304.
+**Take care:** labs#10821 (draft) seems to turn every child of such a page into a finished view. That would remove the one
+arrangement that is instant today, `r4` and `r11`.
+**Confirm.** `r9` and `r10` change before the answer. bar-42 needs item 38 too.
+
+### 40. The first view is drawn from the server's list of changes
+
+**Fault.** `core/server/src/session/first_view.rs:118` sends `include_changes: false`, although CLIENT-59 specifies the list. So
+the page waits until the worker has compiled its module and computed everything again.
+**Build.** Send the list, accept it in `client/src/driver/engine.ts:154`, and allow it when the page holds plans
+(`core/server/src/directory/application/bindings.rs`, near line 1844). The checks of labels on a first view stay. A press waits
+for the worker.
+**Expected.** 80 to 120 ms, less after item 35. **Confirm.** The content is drawn without a reply of the worker.
+
+### 41. The first message is smaller
+
+**Fault.** 744 KB in Two Sleeves, 354 KB in bar-42, without compression. Gzip makes them 90 KB and 73 KB. The child views of Two
+Sleeves hold 2,413 strings, of which 108 are different. A page that has the plans gets them again.
+**Build.** Send each string once, let the client name the plans that it holds, and compress. At 15 Mbit/s compression alone
+saves 150 to 350 ms.
+**Take care:** when private data is compressed together with text that somebody else controls, the size can tell something about
+the private data. This needs an answer in the specification before compression is built. The other two parts do not.
+**Confirm.** Below 100 KB for each showcase.
+
+### 42. Unchanged views and parts are not computed again
+
+**Fault.** Each press and each opening computes the whole page. Of the work for a press, the page's own view, its parts and
+their mounting take 75% in Line 4, 70% in bar-42, 59% in Nine Assumptions, 54% in Two Sleeves, 28% in Snowed at Christmas and
+26% in One Paragraph.
+**Build.** Keep the result of each view and part, with what it read: plan, positions of the inputs, session fields, clearance,
+policy and time. Use it again for the next press, and for the next opening by the same reader. Code: `core/server/src/exec_core/window.rs:433`
+and `:652`, `mounts.rs`, `core/exec/src/eval/invalidation.rs`. The result equals a full computation (VIEW-55), and lists keep
+their form, which is why #10948 was reverted.
+**First** count how many parts really change for each press. The percentages above are the most that this can save.
+**Confirm.** The count of computed parts for each press follows the change and not the size of the page.
+
+### 43. A finished view is checked once
+
+**Fault.** Three passes check the same view (`core/exec/src/client/views.rs:1084` and `:1133`, `release.rs:250`, `projected.rs:186`).
+They take 7% to 36% of the work for a press.
+**Build.** One pass. Each byte that is sent still passes a check against the reader's present clearance. This is CFC code, so
+`docs/development/cfc-spec-correspondence.md` applies.
+**Confirm.** One check for each frame, and the existing tests of leaks.
+
+### 44. A first opening does not open spaces one after another
+
+**Fault.** After a start of the server, and probably after 30 s without a visitor, a page opens each space that it needs in turn.
+Cuttings takes 6.7 s for this in a deployment with 36 spaces, bar-42 2.5 s with 19. 62% to 79% is the opening of the stores
+(SQLite, schema, `directory/restore.rs:75`), and in Cuttings 27% is the check of plans (`plans/verified.rs`).
+**Build.** Open them at the same time, check a plan once for all spaces, and skip the restore record after a clean stop.
+Revocations are still read.
+**Confirm.** Cuttings opens within 1 s after a start of the server. The number of opened stores is counted.
+
+### 45. The shell asks once for what it needs after the content
+
+**Fault.** After the content, the shell makes two resolves, two describes and five subscribes, mostly one after another
+(`shell/src/row/panels.ts:393`, `entry.ts:685`). With a round trip of 30 ms that is 200 ms.
+**Build.** One exchange. **Confirm.** At most two round trips after the content.
+
+## What is enough for the goal
+
+Computed, not measured:
+
+- **Server on the same machine:** items 34, 35 and 40 bring most pages below 300 ms. Two Sleeves also needs item 42.
+- **Server at 30 ms and 15 Mbit/s:** with items 34, 35, 40, 41 and 42, 250 to 350 ms.
+- **Presses:** items 38 and 39 complete 36 of the 44 before the answer. The other steps of labs#11304 cover most of the rest. A
+  press that needs a review waits by design and shows that it waits (#11262).
+- **Server's work for a press:** even with all items, the large pages probably miss 1.5 ms. Cheaper single evaluations are the
+  subject of #11307 and #11214.
+
+## For authors until then
+
+A part that depends on a choice reacts at once if it is a child pattern that gets plain values and the session value, if its
+button is bound in the parent, and if no child gets a whole list. Tested only with the reduced patterns `r4` and `r11`.
