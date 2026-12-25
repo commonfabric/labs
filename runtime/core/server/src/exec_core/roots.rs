@@ -1217,6 +1217,12 @@ impl Roots {
         self.designate(actor, plan, world)
     }
 
+    /// What the Homes that a page of this session can read offer now.
+    pub(super) fn home_offers(&self, actor: ActingSession) -> [Option<Arc<Snapshot>>; 2] {
+        let person = self.sessions.get(&actor.id).and_then(Verified::read_home);
+        [Some(actor.principal), person].map(|id| self.homes.get(id?.0))
+    }
+
     /// Attaches the roots that a part reads. Parameters that the page has bound
     /// stay as they are.
     fn designate(
