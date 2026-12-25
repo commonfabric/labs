@@ -127,7 +127,7 @@ index a2327fba865..9996b6d0320 100644
          self.count += 1;
          self.last = Some(now);
 diff --git a/runtime/core/server/src/directory/routing.rs b/runtime/core/server/src/directory/routing.rs
-index bcba26859e6..0cc1564dd9a 100644
+index bcba26859e6..efd856146f7 100644
 --- a/runtime/core/server/src/directory/routing.rs
 +++ b/runtime/core/server/src/directory/routing.rs
 @@ -103,7 +103,8 @@ fn next_frame(now: tokio::time::Instant) -> tokio::time::Instant {
@@ -224,7 +224,7 @@ index bcba26859e6..0cc1564dd9a 100644
      }
  
      /// Delivers a space's pending effects once the gate admits the space.
-@@ -17697,10 +17701,121 @@ export const Relay=pattern((s:PatternState<State>)=>{
+@@ -17697,10 +17701,116 @@ export const Relay=pattern((s:PatternState<State>)=>{
          retry_beside_a_sealed_board(true).await
      }
  
@@ -232,8 +232,7 @@ index bcba26859e6..0cc1564dd9a 100644
 -    /// effect of a later event waits until the space is opened again.
 +    /// The space with the rule cannot be opened when the board changes. Nothing
 +    /// else happens in either of them afterwards.
-     #[tokio::test]
--    async fn a_run_that_cannot_read_the_queue_holds_back_the_effects() -> HostResult<()> {
++    #[tokio::test]
 +    async fn a_rule_runs_again_after_its_space_could_not_be_opened() -> HostResult<()> {
 +        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
 +        let (_lease, peer, _output) = connect(&host);
@@ -256,14 +255,9 @@ index bcba26859e6..0cc1564dd9a 100644
 +        // While the rule waits, nothing else does: not the effects of its space,
 +        // and nobody who needs a turn or a worker. The space stays closed.
 +        assert!(!shared.failed_effects.lock().unwrap().contains(&watcher.id));
-+        assert!(
-+            !shared
-+                .registry
-+                .lock()
-+                .unwrap()
-+                .slots
-+                .contains_key(&watcher.id)
-+        );
++        let turn = shared.free_turn(watcher.id).expect("a free turn");
++        assert!(turn.slot.live.is_none());
++        drop(turn);
 +        assert!(shared.free_turn(board.id).is_some());
 +        let workers = crate::launch::directory_workers()?.div_ceil(2);
 +        assert_eq!(shared.rule_runs.available_permits(), workers);
@@ -305,7 +299,8 @@ index bcba26859e6..0cc1564dd9a 100644
 +    }
 +
 +    /// Two rules read the board, and the query of the first one always fails.
-+    #[tokio::test]
+     #[tokio::test]
+-    async fn a_run_that_cannot_read_the_queue_holds_back_the_effects() -> HostResult<()> {
 +    async fn a_rule_that_always_fails_does_not_stop_the_others() -> HostResult<()> {
 +        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
 +        let (_lease, peer, _output) = connect(&host);
@@ -349,7 +344,7 @@ index bcba26859e6..0cc1564dd9a 100644
          let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
          let (_lease, peer, _output) = connect(&host);
          let dir = tempfile::tempdir()?;
-@@ -17724,11 +17839,9 @@ export const Relay=pattern((s:PatternState<State>)=>{
+@@ -17724,11 +17834,9 @@ export const Relay=pattern((s:PatternState<State>)=>{
          let key = (watcher, board.id);
          let attempt = runs::Attempt::after(key, vec![cause(7), cause(8)], Some(8));
          let settled = shared.settle_run(&attempt, Refreshed::Done);
@@ -364,7 +359,7 @@ index bcba26859e6..0cc1564dd9a 100644
  
          shared
              .hold_fences
-@@ -17746,29 +17859,6 @@ export const Relay=pattern((s:PatternState<State>)=>{
+@@ -17746,29 +17854,6 @@ export const Relay=pattern((s:PatternState<State>)=>{
          Ok(())
      }
  
