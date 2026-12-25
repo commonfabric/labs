@@ -160,7 +160,10 @@ pub(crate) fn check_bound(
     if matches(plan, ty, value, 0, &mut nodes, world, isolated) {
         Ok(())
     } else {
-        Err(Refusal::InvalidInput)
+        Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        })
     }
 }
 

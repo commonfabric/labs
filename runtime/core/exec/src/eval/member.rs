@@ -20,11 +20,20 @@ struct Window<'a> {
 
 impl<'a> Window<'a> {
     fn new(args: &'a [Datum]) -> Result<Self, Refusal> {
-        let (bound, rest) = args.split_first().ok_or(Refusal::InvalidInput)?;
+        let (bound, rest) = args.split_first().ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        })?;
         let Value::Int(n) = *bound.value else {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         };
-        let count = usize::try_from(n).map_err(|_| Refusal::InvalidInput)?;
+        let count = usize::try_from(n).map_err(|_| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        })?;
         if count > commonfabric_core_oplib::collections::MAX_ELEMENTS {
             return Err(Refusal::Limit);
         }
@@ -32,14 +41,25 @@ impl<'a> Window<'a> {
             [] => None,
             [column, key] => {
                 let (Value::Int(column), Value::Text(key)) = (&*column.value, &*key.value) else {
-                    return Err(Refusal::InvalidInput);
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
                 };
                 Some((
-                    u32::try_from(*column).map_err(|_| Refusal::InvalidInput)?,
+                    u32::try_from(*column).map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    })?,
                     key,
                 ))
             }
-            _ => return Err(Refusal::InvalidInput),
+            _ => {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
+            }
         };
         Ok(Self { count, filter })
     }
@@ -60,7 +80,10 @@ impl<'a> Window<'a> {
         };
         *membership = join(labels, membership, &item.label)?;
         let Value::Record(fields) = &*item.value else {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         };
         let column = match shape {
             Translation::Copy => column,
@@ -71,17 +94,33 @@ impl<'a> Window<'a> {
                 mapping
                     .iter()
                     .find(|c| c.target == column)
-                    .ok_or(Refusal::InvalidInput)?
+                    .ok_or_else(|| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    })?
                     .source
             }
-            _ => return Err(Refusal::InvalidInput),
+            _ => {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
+            }
         };
-        let field = fields.get(&column).ok_or(Refusal::InvalidInput)?;
+        let field = fields.get(&column).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        })?;
         *membership = join(labels, membership, &field.label)?;
         let value = match &*field.value {
             Value::Text(value) => value,
             Value::Reason(reason) => return Ok(Err(*reason)),
-            _ => return Err(Refusal::InvalidInput),
+            _ => {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
+            }
         };
         *remaining = remaining
             .checked_sub(1 + (value.index_key().len() + needle.index_key().len()) as u64)
@@ -138,9 +177,10 @@ impl FailedRead {
     fn beside(self, labels: &mut LabelDictionary, audience: &TimedLabel) -> Self {
         let read = self.label.and_then(|label| {
             let label = label.unwrap_or_else(|| labels.public());
-            labels
-                .join_ids(&label, audience)
-                .map_err(|_| Refusal::Refused)
+            labels.join_ids(&label, audience).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })
         });
         Self::after(self.refusal, read)
     }
@@ -239,7 +279,10 @@ fn join(
     a: &TimedLabel,
     b: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
-    labels.join_ids(a, b).map_err(|_| Refusal::Refused)
+    labels.join_ids(a, b).map_err(|_| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Refused
+    })
 }
 
 /// Whether the reader gets a new value, with fields selected from this one. Of a
@@ -272,7 +315,10 @@ fn read(
 }
 
 fn read_label(value: &Datum, labels: &mut LabelDictionary) -> Result<TimedLabel, Refusal> {
-    value.joined_label(labels).map_err(|_| Refusal::Refused)
+    value.joined_label(labels).map_err(|_| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Refused
+    })
 }
 
 fn translate(
@@ -315,7 +361,10 @@ fn translate(
             tag: *tag,
             payload: translate(
                 payload,
-                cases.get(tag).ok_or(Refusal::InvalidInput)?,
+                cases.get(tag).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                })?,
                 labels,
                 remaining,
             )?,
@@ -346,16 +395,27 @@ fn translate(
                     None if column.optional => {
                         *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
                     }
-                    None => return Err(Refusal::Missing),
+                    None => {
+                        return Err({
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::Missing
+                        });
+                    }
                 }
             }
             Value::Record(result)
         }
-        _ => return Err(Refusal::InvalidInput),
+        _ => {
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
+        }
     };
-    let label = labels
-        .without_authorship(&value.label)
-        .map_err(|_| Refusal::Refused)?;
+    let label = labels.without_authorship(&value.label).map_err(|_| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Refused
+    })?;
     Ok(Datum::new(data, label))
 }
 
@@ -384,7 +444,10 @@ pub fn column(
     remaining: &mut u64,
 ) -> Result<Datum, Refusal> {
     if shape.sequence {
-        return Err(Refusal::InvalidInput);
+        return Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        });
     }
     let value = translate(value, &shape.value, labels, remaining)?;
     Ok(wrap(shape, value))
@@ -419,7 +482,10 @@ fn window_result(
         .and_then(|()| selection.finish(shape, window.is_some(), floor, labels));
     result.map_err(|refusal| {
         let label = join_nested_labels(selection.membership, &selection.values, labels);
-        let label = label.map_err(|_| Refusal::Refused);
+        let label = label.map_err(|_| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        });
         let label = label.and_then(|label| match floor {
             Some(floor) => join(labels, &label, floor),
             None => Ok(label),
@@ -476,7 +542,10 @@ impl Selection {
         }
         match self.values.as_slice() {
             [value] => Ok(value.clone()),
-            _ => Err(Refusal::InvalidInput),
+            _ => Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            }),
         }
     }
 
@@ -527,12 +596,20 @@ impl Selection {
                         if let Some(second) = output.rows.get(1) {
                             self.observe(&second.record.label, labels)?;
                         }
-                        return Err(Refusal::InvalidInput);
+                        return Err({
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::InvalidInput
+                        });
                     };
                     let element = match &shape.value {
                         Translation::Array(element) => &**element,
                         Translation::Copy => &Translation::Copy,
-                        _ => return Err(Refusal::InvalidInput),
+                        _ => {
+                            return Err({
+                                eprintln!("REF {}:{}", file!(), line!());
+                                Refusal::InvalidInput
+                            });
+                        }
                     };
                     for item in items {
                         *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
@@ -735,7 +812,10 @@ impl QuerySource {
                         .filter(|_| reader.isolated && refusal != Refusal::Limit);
                     // A query without a label failed to join one.
                     let label = failed.as_ref().map(|value| value.label.clone());
-                    let label = label.or(observed).ok_or(Refusal::Refused);
+                    let label = label.or(observed).ok_or_else(|| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    });
                     let label = label.and_then(|label| match floor {
                         Some(floor) => join(dictionary, &label, floor),
                         None => Ok(label),
@@ -781,9 +861,15 @@ impl QuerySource {
         } else {
             let (mut value, bytes) = evaluate(argument, labels)
                 .map_err(|failed| failed.beside(labels, &self.audience))?;
-            value.label = labels
-                .observe(&value.label, &self.audience)
-                .map_err(|_| FailedRead::after(Refusal::Refused, Err(Refusal::Refused)))?;
+            value.label = labels.observe(&value.label, &self.audience).map_err(|_| {
+                FailedRead::after(
+                    Refusal::Refused,
+                    Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    }),
+                )
+            })?;
             (value, bytes, false)
         };
         if cfc::readable(&value, reader.session.clearance(), labels) != Ok(true) {
@@ -827,9 +913,21 @@ mod tests {
             assert_eq!(failed.refusal, Refusal::Limit);
             assert_eq!(failed.label, Ok(Some(audience.clone())));
         }
-        let unknown = FailedRead::after(Refusal::Refused, Err(Refusal::Refused));
+        let unknown = FailedRead::after(
+            Refusal::Refused,
+            Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            }),
+        );
         let unknown = unknown.beside(&mut labels, &audience);
-        assert_eq!(unknown.label, Err(Refusal::Refused));
+        assert_eq!(
+            unknown.label,
+            Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })
+        );
     }
 
     #[test]
@@ -1085,7 +1183,13 @@ mod tests {
         for (given, expected) in [
             (case(0, Value::Null), Ok(case(0, Value::Null))),
             (case(1, wide.clone()), Ok(case(1, record(&[(0, 7)])))),
-            (case(2, wide), Err(Refusal::InvalidInput)),
+            (
+                case(2, wide),
+                Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                }),
+            ),
         ] {
             let result = translate(&given, &shape, &mut labels, &mut 20);
             assert_eq!(result, expected);

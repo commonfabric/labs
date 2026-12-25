@@ -395,7 +395,10 @@ pub fn returned(
         return Ok(None);
     };
     let ty = member(plan, output, 2)?;
-    let value = run.result.as_ref().map_err(|_| Refusal::InvalidInput)?;
+    let value = run.result.as_ref().map_err(|_| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::InvalidInput
+    })?;
     let handler = &plan.handlers[&definition.handler];
     // The result of a call that names no type is a boolean. It reads `true` when
     // the handler returned something else. A handler that never returns a boolean
@@ -407,7 +410,10 @@ pub fn returned(
     let (result, label) = if untyped && !includes_bool(plan, handler.result) {
         (Some(Stored::Bool(true)), labels.public())
     } else {
-        let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
+        let label = native::disclosure(value, labels).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        })?;
         let unit = matches!(plan.types[ty.0 as usize], TypeDef::Unit);
         let mut content = value;
         while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*content.value {
@@ -421,9 +427,10 @@ pub fn returned(
         };
         (stored, label)
     };
-    let label = labels
-        .join_ids(&label, &run.branch_label)
-        .map_err(|_| Refusal::Refused)?;
+    let label = labels.join_ids(&label, &run.branch_label).map_err(|_| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Refused
+    })?;
     Ok(Some((result, label)))
 }
 
@@ -438,7 +445,10 @@ pub fn answer(
 ) -> Result<(), Refusal> {
     let ty = member(plan, output, 3)?;
     let Some(Stored::Record(value)) = row.fields.get_mut(&11) else {
-        return Err(Refusal::InvalidInput);
+        return Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        });
     };
     let label = LabelDictionary::new().public();
     let decoded = answer.and_then(|bytes| {
@@ -461,7 +471,10 @@ fn member(plan: &ExecutablePlan, output: TypeId, field: u32) -> Result<TypeId, R
         TypeDef::Record { fields } => fields.get(&field).map(|f| f.ty),
         _ => None,
     }
-    .ok_or(Refusal::InvalidInput)
+    .ok_or_else(|| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::InvalidInput
+    })
 }
 
 #[cfg(test)]

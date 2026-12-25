@@ -184,7 +184,10 @@ impl Binding<'_> {
         labels: &mut LabelDictionary,
     ) -> Result<(), Refusal> {
         if world.rows.contains_key(&local) {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         let refusal = Unavailable {
             reason: Reason::Refused,
@@ -536,7 +539,10 @@ fn class_label(
         return Ok(local.public());
     }
     translate(
-        labels.label(class).ok_or(Refusal::Refused)?,
+        labels.label(class).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        })?,
         labels.dictionary(),
         local,
     )
@@ -565,13 +571,19 @@ impl Projection<'_> {
         let label = self
             .labels
             .row_label(self.snapshot, self.relation, row, pos)
-            .map_err(|_| Refusal::Refused)?;
+            .map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
         let source = self.labels.dictionary();
-        if !self
-            .clearance
-            .allows(source.resolve(&label).map_err(|_| Refusal::Refused)?)
-        {
-            return Err(Refusal::Refused);
+        if !self.clearance.allows(source.resolve(&label).map_err(|_| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        })?) {
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         translate(&label, source, self.reader)
     }
@@ -632,8 +644,14 @@ impl Projection<'_> {
                 required,
                 self.labels.position(),
             );
-            if !clearance.allows(self.reader.resolve(&label).map_err(|_| Refusal::Refused)?) {
-                return Err(Refusal::Refused);
+            if !clearance.allows(self.reader.resolve(&label).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?) {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
             // Each slot gets a separate handle even when two deadlines share a class.
             let slot = u32::try_from(classes.len() + 1).map_err(|_| Refusal::Limit)?;
@@ -659,12 +677,23 @@ impl Projection<'_> {
             &self.reader.public(),
             &references,
         )?;
-        let mut decoded = world.rows.pop_first().ok_or(Refusal::Refused)?.1.fields;
+        let mut decoded = world
+            .rows
+            .pop_first()
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?
+            .1
+            .fields;
         let fields = binding
             .fields
             .iter()
             .map(|(&local, &remote)| {
-                let mut value = decoded.remove(&remote).ok_or(Refusal::Refused)?;
+                let mut value = decoded.remove(&remote).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?;
                 let ty = &plan.relations[&relation].fields[&remote].ty;
                 let projected = cfc::project_field(
                     self.policy,
@@ -676,14 +705,14 @@ impl Projection<'_> {
                 // A policy floor constrains disclosure. The original field
                 // remains the sole source of authorship evidence.
                 if projected.label != value.label {
-                    let conf = self
-                        .reader
-                        .resolve(&projected.label)
-                        .map_err(|_| Refusal::Refused)?;
-                    let actual = self
-                        .reader
-                        .resolve(&value.label)
-                        .map_err(|_| Refusal::Refused)?;
+                    let conf = self.reader.resolve(&projected.label).map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    })?;
+                    let actual = self.reader.resolve(&value.label).map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    })?;
                     let label = commonfabric_core_kernel::FactoredLabel::new(
                         commonfabric_core_kernel::Label {
                             confidentiality: conf.confidentiality().to_vec(),
@@ -691,8 +720,14 @@ impl Projection<'_> {
                         },
                         conf.exchange_units().to_vec(),
                     )
-                    .map_err(|_| Refusal::Refused)?;
-                    value.label = self.reader.intern(label).map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    })?;
+                    value.label = self.reader.intern(label).map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    })?;
                 }
                 if (!binding.shape.fields[&remote].optional
                     && matches!(*value.value, Value::Undefined))

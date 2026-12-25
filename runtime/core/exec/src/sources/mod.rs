@@ -33,7 +33,10 @@ impl Access<'_> {
         if cfc::readable(value, self.session.clearance(), self.labels) == Ok(true) {
             Ok(())
         } else {
-            Err(Refusal::Refused)
+            Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })
         }
     }
 
@@ -46,22 +49,30 @@ impl Access<'_> {
     fn observe(&mut self, link: &Datum) -> Result<(Option<Datum>, TimedLabel), Refusal> {
         self.check(link)?;
         let Value::Reference(Reference::Field { row, field, .. }) = &*link.value else {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         };
-        let definition = self
-            .plan
-            .relations
-            .get(&row.relation)
-            .ok_or(Refusal::Missing)?;
+        let definition = self.plan.relations.get(&row.relation).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         if definition.scope != commonfabric_core_ir::plan::Scope::PerSpace
             && self.world.partitions.get(row).map(Vec::as_slice) != Some(self.session.partition())
         {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         let ty = &definition
             .fields
             .get(field)
-            .ok_or(Refusal::InvalidInput)?
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            })?
             .ty;
         let mut observation = cfc::row_membership(self.world, row, self.labels)?;
         let data = match self.world.references.get(row) {
@@ -77,27 +88,36 @@ impl Access<'_> {
                 .rows
                 .get(source)
                 .and_then(|r| r.fields.get(column))
-                .ok_or(Refusal::Refused)?;
+                .ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?;
             observation = self
                 .labels
                 .join_ids(&observation, &text.label)
-                .map_err(|_| Refusal::Refused)?;
+                .map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?;
         }
         for label in std::iter::once(&link.label)
             .chain(data.map(|r| &r.existence))
             .chain(self.world.tombstones.get(row))
         {
-            observation = self
-                .labels
-                .join_ids(&observation, label)
-                .map_err(|_| Refusal::Refused)?;
+            observation = self.labels.join_ids(&observation, label).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
         }
         if self
             .labels
             .can_access_id(self.session.clearance(), &observation)
             != Ok(true)
         {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         let Some(data) = data else {
             return Ok((None, observation));
@@ -110,28 +130,39 @@ impl Access<'_> {
             self.labels,
         )?;
         if let Some((source, column)) = self.world.positions.get(&(row.clone(), *field)) {
-            let relation = self
-                .plan
-                .relations
-                .get(&source.relation)
-                .ok_or(Refusal::Refused)?;
+            let relation = self.plan.relations.get(&source.relation).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
             if relation.scope != commonfabric_core_ir::plan::Scope::PerSpace
                 && self.world.partitions.get(source).map(Vec::as_slice)
                     != Some(self.session.partition())
             {
-                return Err(Refusal::Refused);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
             let membership = cfc::row_membership(self.world, source, self.labels)?;
             observation = cfc::join(self.labels, &observation, &membership)?;
-            let text = self.world.rows.get(source).ok_or(Refusal::Refused)?;
-            let source_value = text.fields.get(column).ok_or(Refusal::Refused)?;
+            let text = self.world.rows.get(source).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
+            let source_value = text.fields.get(column).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
             for label in [
                 &text.existence,
                 &source_value.label,
                 self.world
                     .field_labels
                     .get(&(source.relation, *column))
-                    .ok_or(Refusal::Refused)?,
+                    .ok_or_else(|| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    })?,
             ] {
                 observation = cfc::join(self.labels, &observation, label)?;
             }
@@ -144,7 +175,10 @@ impl Access<'_> {
     /// Resolves a bound source without conflating a missing source with empty data.
     pub fn binding(&mut self, source: Option<&Datum>) -> Outcome<Option<Datum>> {
         let result = source
-            .ok_or(Refusal::Missing)
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })
             .and_then(|link| self.dereference(link));
         result.map_err(|fault| self.unavailable(fault))
     }
@@ -166,7 +200,10 @@ impl Access<'_> {
         let mut remaining = vec![value];
         while let Some(item) = remaining.pop() {
             if self.labels.can_write_ids(&item.label, ceiling) != Ok(true) {
-                return Err(Refusal::Refused);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
             remaining.extend(item.children());
         }
@@ -195,7 +232,10 @@ pub fn recursive<T>(
         }
         let rows = lookup(&frontier)?;
         if rows.len() > frontier.len() {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         frontier.clear();
         for (value, links) in rows {
@@ -246,7 +286,15 @@ pub fn plan(
 ) -> Result<BTreeMap<FieldId, Origin>, Refusal> {
     fields
         .iter()
-        .map(|(&local, remote)| Ok((local, *columns.get(remote).ok_or(Refusal::Missing)?)))
+        .map(|(&local, remote)| {
+            Ok((
+                local,
+                *columns.get(remote).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?,
+            ))
+        })
         .collect()
 }
 
@@ -299,7 +347,10 @@ impl Window<'_, '_> {
             }),
             self.access.labels.public(),
         );
-        self.access.dereference(&link)?.ok_or(Refusal::Missing)
+        self.access.dereference(&link)?.ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })
     }
 
     fn follow(&mut self, link: &Datum) -> Result<Datum, Refusal> {
@@ -315,7 +366,10 @@ impl Columns for Window<'_, '_> {
 
     fn computed(&mut self, field: FieldId, rows: &[Id]) -> Outcome<Vec<Datum>> {
         self.project(rows, |reader, id| {
-            let value = reader.computed.get(&(id, field)).ok_or(Refusal::Missing)?;
+            let value = reader.computed.get(&(id, field)).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?;
             reader.access.check(value)?;
             Ok(value.clone())
         })

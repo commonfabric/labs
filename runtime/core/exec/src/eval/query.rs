@@ -61,7 +61,10 @@ pub struct OutputRow {
 impl OutputRow {
     /// Looks up a projected column.
     pub fn field(&self, field: FieldId) -> Result<&Datum, Refusal> {
-        self.fields()?.get(&field.0).ok_or(Refusal::Missing)
+        self.fields()?.get(&field.0).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })
     }
 
     /// The columns of the result row.
@@ -73,7 +76,10 @@ impl OutputRow {
 pub(super) fn record(value: &Datum) -> Result<&PlanTable<u32, Datum>, Refusal> {
     match &*value.value {
         Value::Record(fields) => Ok(fields),
-        _ => Err(Refusal::InvalidInput),
+        _ => Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        }),
     }
 }
 
@@ -213,7 +219,10 @@ pub(super) fn evaluate(
     {
         *read.counts = before;
         if evaluator.mounted.is_some_and(|m| m.page_bound.is_some()) {
-            return Err(Refusal::Missing);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            });
         }
         return evaluate(
             &Evaluator {
@@ -467,11 +476,10 @@ impl Read<'_, '_> {
         let clearance = self.evaluator.session.clearance();
         self.depend(label)?;
         // RULING-PENDING(LABEL-92)
-        if !self
-            .labels
-            .can_access_id(clearance, label)
-            .map_err(|_| Refusal::Refused)?
-        {
+        if !self.labels.can_access_id(clearance, label).map_err(|_| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        })? {
             self.counts.clearance_denied = true;
             return Err(cfc::Cause::Clearance.refused());
         }
@@ -479,9 +487,10 @@ impl Read<'_, '_> {
     }
 
     fn value(&mut self, value: &Datum) -> Result<(), Refusal> {
-        if !cfc::readable(value, self.evaluator.session.clearance(), self.labels)
-            .map_err(|_| Refusal::Refused)?
-        {
+        if !cfc::readable(value, self.evaluator.session.clearance(), self.labels).map_err(|_| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        })? {
             self.counts.clearance_denied = true;
             return Err(cfc::Cause::Clearance.refused());
         }
@@ -586,7 +595,10 @@ impl Read<'_, '_> {
         };
         let params: Params = crate::table(params);
         if caller.next().is_some() {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         let unguarded = |input: &&Unavailable| {
             !query
@@ -623,7 +635,10 @@ impl Read<'_, '_> {
                 };
                 self.counts.waiting = self.unavailable.iter().filter(unguarded).all(waits);
             }
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         Ok((params, mask))
     }
@@ -1007,12 +1022,10 @@ impl Read<'_, '_> {
     }
 
     fn graph(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
-        let query = self
-            .evaluator
-            .plan()
-            .queries
-            .get(&id)
-            .ok_or(Refusal::Missing)?;
+        let query = self.evaluator.plan().queries.get(&id).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
 
         let (params, _mask) = self.parameters(id, query, arguments)?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1060,7 +1073,10 @@ impl Read<'_, '_> {
             results.push(vec![]);
             let prepared = self
                 .select(source, site, id, &params, None)?
-                .ok_or(Refusal::Missing)?;
+                .ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?;
             results.push(self.search_hits(&prepared, query)?);
             self.share();
         }
@@ -1130,7 +1146,10 @@ impl Read<'_, '_> {
             .is_some_and(|m| m.page_bound.is_some())
         {
             // A partial world is valid only for the proven candidate list.
-            return Err(Refusal::Missing);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            });
         }
         #[cfg(not(target_arch = "wasm32"))]
         if results.is_empty()
@@ -1197,10 +1216,16 @@ impl Read<'_, '_> {
                 #[cfg(not(target_arch = "wasm32"))]
                 if i == 2 && sliced {
                     let mut rows = std::mem::take(&mut results[1]);
-                    let spec = postings::slice(query).ok_or(Refusal::InvalidInput)?;
+                    let spec = postings::slice(query).ok_or_else(|| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    })?;
                     for row in &mut rows {
                         row.order = self.window_order(spec, row.id, row.order.clone(), &|_| {
-                            Err(Refusal::InvalidInput)
+                            Err({
+                                eprintln!("REF {}:{}", file!(), line!());
+                                Refusal::InvalidInput
+                            })
                         })?;
                     }
                     self.charge(rows.len())?;
@@ -1273,23 +1298,38 @@ impl Read<'_, '_> {
         let mut cursors = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
         if !mask.fields.is_empty() {
-            for row in results.last_mut().ok_or(Refusal::InvalidInput)? {
+            for row in results.last_mut().ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            })? {
                 let Value::Record(fields) = Rc::make_mut(&mut row.record.value) else {
-                    return Err(Refusal::InvalidInput);
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
                 };
                 for key in &mask.fields {
                     fields.insert(*key, Datum::new(Value::Undefined, self.labels.public()));
                 }
             }
         }
-        let rows = results.pop().ok_or(Refusal::InvalidInput)?;
+        let rows = results.pop().ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        })?;
         if let Operator::Window { spec, .. } = &query.nodes[end].operator {
             for row in &rows {
                 let QueryOrder::Tuple { keys, .. } = &*row.order else {
-                    return Err(Refusal::InvalidInput);
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
                 };
                 let [fields @ .., input_order, _] = keys.as_slice() else {
-                    return Err(Refusal::InvalidInput);
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
                 };
                 let mut values = PlanTable::new();
                 for (key, part) in spec.order.iter().zip(fields) {
@@ -1415,9 +1455,10 @@ impl Read<'_, '_> {
                             vec![row.record.clone(), output[i].record.clone()],
                         )?;
                         self.observe(&result.label)?;
-                        if crate::runtime::numeric::as_number(&result.value)
-                            .map_err(|_| Refusal::InvalidInput)?
-                            < 0.
+                        if crate::runtime::numeric::as_number(&result.value).map_err(|_| {
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::InvalidInput
+                        })? < 0.
                         {
                             output[i].record = row.record.clone();
                         }
@@ -1442,9 +1483,10 @@ impl Read<'_, '_> {
                         _ => {
                             let result = read.function(*compare, vec![a.clone(), b.clone()])?;
                             read.observe(&result.label)?;
-                            crate::runtime::numeric::as_number(&result.value)
-                                .map_err(|_| Refusal::InvalidInput)?
-                                > 0.0
+                            crate::runtime::numeric::as_number(&result.value).map_err(|_| {
+                                eprintln!("REF {}:{}", file!(), line!());
+                                Refusal::InvalidInput
+                            })? > 0.0
                         }
                     })
                 })?;
@@ -1474,7 +1516,10 @@ impl Read<'_, '_> {
                         target.as_ref().map(|d| d.value.as_ref()),
                         self.labels,
                     )
-                    .map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    })?;
                 self.observe(&list.label)?;
                 self.charge(list.rows.len())?;
                 let mut rows = vec![];
@@ -1520,12 +1565,16 @@ impl Read<'_, '_> {
                                 .world
                                 .member_values
                                 .get(&(*handle, *interface, Some(*field)))
-                                .ok_or(Refusal::Refused)?;
+                                .ok_or_else(|| {
+                                    eprintln!("REF {}:{}", file!(), line!());
+                                    Refusal::Refused
+                                })?;
                             let mut value = array.clone();
-                            value.label = self
-                                .labels
-                                .observe(&array.label, mark)
-                                .map_err(|_| Refusal::Refused)?;
+                            value.label =
+                                self.labels.observe(&array.label, mark).map_err(|_| {
+                                    eprintln!("REF {}:{}", file!(), line!());
+                                    Refusal::Refused
+                                })?;
                             named = value;
                             (*handle, &named, true)
                         }
@@ -1535,7 +1584,10 @@ impl Read<'_, '_> {
                     self.known(array)?;
                     let declaration = &self.evaluator.plan.inputs[input];
                     if !self.meets_integrity(declaration.requires_integrity, array)? {
-                        return Err(Refusal::Refused);
+                        return Err({
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::Refused
+                        });
                     }
                     // The optional discriminator controls whether there can be rows.
                     let array = if matches!(
@@ -1546,7 +1598,12 @@ impl Read<'_, '_> {
                         match &*array.value {
                             Value::Some(value) => value,
                             Value::Undefined => return Ok(vec![]),
-                            _ => return Err(Refusal::InvalidInput),
+                            _ => {
+                                return Err({
+                                    eprintln!("REF {}:{}", file!(), line!());
+                                    Refusal::InvalidInput
+                                });
+                            }
                         }
                     } else {
                         array
@@ -1558,7 +1615,10 @@ impl Read<'_, '_> {
                         array,
                         member,
                     )
-                    .ok_or(Refusal::InvalidInput)?;
+                    .ok_or_else(|| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    })?;
                     return self.bound_output(output);
                 }
                 if arguments.is_empty() && self.evaluator.bindings.contains_key(input) {
@@ -1580,7 +1640,10 @@ impl Read<'_, '_> {
                     self.value(&value)?;
                     values.insert(*id, value);
                 }
-                let provider = self.evaluator.query_bindings.ok_or(Refusal::Missing)?;
+                let provider = self.evaluator.query_bindings.ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?;
                 self.bound_output(provider.input(*input, &values)?)
             }
             Operator::PointRead {
@@ -1608,7 +1671,10 @@ impl Read<'_, '_> {
                     CollectionSource::Binding { input } => self.binding(*input)?,
                     CollectionSource::Query { query } => self.query(*query, &[])?.0,
                     CollectionSource::Field { field } => {
-                        let provider = self.evaluator.query_bindings.ok_or(Refusal::Missing)?;
+                        let provider = self.evaluator.query_bindings.ok_or_else(|| {
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::Missing
+                        })?;
                         self.bound_output(provider.collection_point(field, &key)?)?
                     }
                     CollectionSource::Relation { .. } => unreachable!("direct point read"),
@@ -1736,7 +1802,10 @@ impl Read<'_, '_> {
             Operator::PerRow { from, .. }
             | Operator::PerRowRef { from, .. }
             | Operator::Members { from, .. } => {
-                let provider = self.evaluator.query_bindings.ok_or(Refusal::Missing)?;
+                let provider = self.evaluator.query_bindings.ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?;
                 self.bound_output(provider.project(&node.operator, rows(from))?)
             }
         }
@@ -1897,7 +1966,10 @@ impl Read<'_, '_> {
     fn array_items<'a>(&mut self, result: &'a Datum) -> Result<&'a [Datum], Refusal> {
         self.observe(&result.label)?;
         let Value::Array(items) = &*result.value else {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         };
         self.charge(items.len())?;
         Ok(items)
@@ -1928,7 +2000,12 @@ impl Read<'_, '_> {
             match *result.value {
                 Value::Bool(false) => return Ok(None),
                 Value::Bool(true) => row.record.clone(),
-                _ => return Err(Refusal::InvalidInput),
+                _ => {
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
+                }
             }
         } else {
             result
@@ -1988,7 +2065,10 @@ impl Read<'_, '_> {
                 let plan = self.evaluator.plan();
                 let ty = plan.functions[function.0 as usize].body.parameters[args.len()];
                 let TypeDef::Array { element } = plan.types[ty.0 as usize] else {
-                    return Err(Refusal::InvalidInput);
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
                 };
                 if rows.len() >= super::types::MAX_INPUT_NODES {
                     return Err(self.bound(Limit::Rows, super::types::MAX_INPUT_NODES as u64));
@@ -2053,9 +2133,15 @@ impl Read<'_, '_> {
         let values = handed.0.take();
         for argument in shared {
             let QueryArgument::Shared { field, .. } = argument else {
-                return Err(Refusal::InvalidInput);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
             };
-            let value = values.get(*field as usize).ok_or(Refusal::InvalidInput)?;
+            let value = values.get(*field as usize).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            })?;
             let (value, rows) = value.clone();
             inputs.scans.extend(rows.map(|rows| (args.len(), rows)));
             // The verifier fixed the type that this function returns.
@@ -2072,11 +2158,10 @@ impl Read<'_, '_> {
     }
 
     fn binding(&mut self, input: InputId) -> Result<Rows, Refusal> {
-        let rows = self
-            .evaluator
-            .bindings
-            .get(&input)
-            .ok_or(Refusal::Missing)?;
+        let rows = self.evaluator.bindings.get(&input).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         self.observe_rows(rows)?;
         Ok(rows.clone())
     }
@@ -2100,7 +2185,10 @@ impl Read<'_, '_> {
         let label = world
             .field_labels
             .get(&(field.relation, field.field))
-            .ok_or(Refusal::Refused)?;
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
         self.observe(label)?;
         let mut rows = Vec::new();
         let viewer = self
@@ -2177,14 +2265,20 @@ impl Read<'_, '_> {
     ) -> Result<Rows, Refusal> {
         if skip {
             if !self.evaluator.plan().relations[&relation].allow_skip {
-                return Err(Refusal::Refused);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
             self.observe(
                 self.evaluator
                     .world
                     .existence
                     .get(&relation)
-                    .ok_or(Refusal::Refused)?,
+                    .ok_or_else(|| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    })?,
             )?;
         } else {
             self.existence(relation)?;
@@ -2213,7 +2307,10 @@ impl Read<'_, '_> {
                             self.evaluator.session.clearance(),
                             self.labels,
                         )
-                        .map_err(|_| Refusal::Refused)? =>
+                        .map_err(|_| {
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::Refused
+                        })? =>
                     {
                         self.push_row(&mut output, item)?;
                     }
@@ -2226,14 +2323,23 @@ impl Read<'_, '_> {
                         {
                             self.counts.unavailable = None;
                             self.observation = before;
-                            self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
+                            self.evaluator.audit.ok_or_else(|| {
+                                eprintln!("REF {}:{}", file!(), line!());
+                                Refusal::Refused
+                            })?(key)?;
                         } else {
-                            return Err(Refusal::Refused);
+                            return Err({
+                                eprintln!("REF {}:{}", file!(), line!());
+                                Refusal::Refused
+                            });
                         }
                     }
                     Ok(_) | Err(Refusal::Refused) => {
                         self.observation = before;
-                        self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
+                        self.evaluator.audit.ok_or_else(|| {
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::Refused
+                        })?(key)?;
                     }
                     Err(error) => return Err(error),
                 }
@@ -2290,7 +2396,10 @@ impl Read<'_, '_> {
             .plan()
             .relations
             .get(&key.relation)
-            .ok_or(Refusal::InvalidInput)?;
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            })?;
         let mut fields = PlanTable::new();
         for (field, column) in &definition.fields {
             self.charge(1)?;
@@ -2303,10 +2412,18 @@ impl Read<'_, '_> {
             let value = if lost {
                 let slot = (key.relation, *field);
                 let label = self.evaluator.world.field_labels.get(&slot);
-                let mut label = label.ok_or(Refusal::Refused)?.clone();
+                let mut label = label
+                    .ok_or_else(|| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    })?
+                    .clone();
                 if let Some(absence) = stored {
                     let joined = self.labels.join_ids(&label, &absence.label);
-                    label = joined.map_err(|_| Refusal::Refused)?;
+                    label = joined.map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    })?;
                 }
                 Datum::new(Value::Reason(UnavailableReason::Error), label)
             } else {
@@ -2322,11 +2439,18 @@ impl Read<'_, '_> {
             // read. Neither the field's label nor its state is observed, nor
             // that the row lacks it.
             if self.evaluator.isolated
-                && !cfc::readable(&value, self.evaluator.session.clearance(), self.labels)
-                    .map_err(|_| Refusal::Refused)?
+                && !cfc::readable(&value, self.evaluator.session.clearance(), self.labels).map_err(
+                    |_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    },
+                )?
             {
                 let withheld = cfc::withheld(&self.shared, self.evaluator.session, self.labels)
-                    .map_err(|_| Refusal::Refused)?;
+                    .map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    })?;
                 fields.insert(field.0, withheld);
                 continue;
             }
@@ -2356,7 +2480,10 @@ impl Read<'_, '_> {
             fields.insert(field.0, value);
         }
         if self.counts.unavailable.is_some() {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         if let Some(trace) = &mut self.counts.observations {
             for (field, value) in &fields {
@@ -2398,7 +2525,10 @@ impl Read<'_, '_> {
             trace.rows.insert(key.clone());
         }
         if relation.is_some_and(|rel| rel != key.relation) {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         let label = cfc::row_membership(self.evaluator.world, key, self.labels)?;
         self.observe(&label)?;
@@ -2432,19 +2562,26 @@ impl Read<'_, '_> {
                 let value = self.parameter(*id, params)?;
                 self.function(*function, vec![value])
             }
-            QueryArgument::Column { .. } | QueryArgument::Shared { .. } => {
-                Err(Refusal::InvalidInput)
-            }
+            QueryArgument::Column { .. } | QueryArgument::Shared { .. } => Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            }),
         }
     }
 
     fn parameter(&mut self, id: ParameterId, params: &Params<'_>) -> Result<Datum, Refusal> {
-        let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
+        let (declaration, value) = params.get(&id).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        })?;
         let failed = self.goes_on_without(declaration, value);
         if self.evaluator.world.reasons.contains_key(&id)
             || !failed && !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
         {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         Ok(value.clone())
     }
@@ -2474,7 +2611,10 @@ impl Read<'_, '_> {
             .plan()
             .inputs
             .get(&input)
-            .ok_or(Refusal::InvalidInput)?
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            })?
             .requires_integrity)
     }
 
@@ -2491,11 +2631,17 @@ impl Read<'_, '_> {
             .world
             .integrity
             .get(&requirement)
-            .ok_or(Refusal::Refused)?;
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
         self.observe(&value.label)?;
         self.labels
             .satisfies_integrity_id(floor, &value.label)
-            .map_err(|_| Refusal::Refused)
+            .map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })
     }
 
     fn guarded_integrity(
@@ -2520,7 +2666,10 @@ impl Read<'_, '_> {
         path: &[FieldId],
         params: &Params<'_>,
     ) -> Result<Datum, Refusal> {
-        let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
+        let (declaration, value) = params.get(&id).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        })?;
         let mut ty = declaration.ty;
         let mut value = match self.evaluator.world.reasons.get(&id) {
             Some(reason) => reason.clone(),
@@ -2544,12 +2693,20 @@ impl Read<'_, '_> {
                 Some(TypeDef::Record { fields }) => fields.get(&field.0),
                 _ => None,
             }
-            .ok_or(Refusal::InvalidInput)?;
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            })?;
             ty = declared.ty;
             value = match fields.get(&field.0) {
                 Some(value) => value.clone(),
                 None if declared.optional => Datum::new(Value::Undefined, value.label),
-                None => return Err(Refusal::InvalidInput),
+                None => {
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
+                }
             };
             if let Value::Some(child) = &*value.value {
                 self.observe(&value.label)?;
@@ -2651,9 +2808,15 @@ impl Read<'_, '_> {
             let reason = value.reason().unwrap_or(UnavailableReason::Error);
             self.counts.unavailable = Some(crate::availability::Unavailable {
                 reason: reason.into(),
-                label: label.map_err(|_| Refusal::Refused)?,
+                label: label.map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?,
             });
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         Ok(())
     }
@@ -2681,7 +2844,10 @@ impl Read<'_, '_> {
             }
         } else {
             let plan = self.evaluator.plan();
-            let query = &plan.queries[self.queries.last().ok_or(Refusal::Refused)?];
+            let query = &plan.queries[self.queries.last().ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?];
             let parameters = &plan.functions[id.0 as usize].body.parameters;
             scoped = self.evaluator.world.clone();
             scoped.reasons.clear();
@@ -2689,26 +2855,38 @@ impl Read<'_, '_> {
                 if !query.guards.iter().any(|g| {
                     g.consumer == id && g.parameter == input.parameter && g.path == input.path
                 }) {
-                    return Err(Refusal::Refused);
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    });
                 }
                 let mut slots = parameters
                     .iter()
                     .enumerate()
                     .filter(|(_, ty)| **ty == input.ty);
-                let (index, _) = slots.next().ok_or(Refusal::Refused)?;
+                let (index, _) = slots.next().ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?;
                 if slots.next().is_some()
                     || scoped
                         .reasons
                         .insert(ParameterId(index as u32), input.reason.clone())
                         .is_some()
                 {
-                    return Err(Refusal::Refused);
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    });
                 }
             }
             for reason in scoped.reasons.values() {
-                if !cfc::readable(reason, self.evaluator.session.clearance(), self.labels)
-                    .map_err(|_| Refusal::Refused)?
-                {
+                if !cfc::readable(reason, self.evaluator.session.clearance(), self.labels).map_err(
+                    |_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    },
+                )? {
                     self.counts.clearance_denied = true;
                     return Err(cfc::Cause::Clearance.refused());
                 }
@@ -2762,7 +2940,10 @@ impl Read<'_, '_> {
         }
         match *value.value {
             Value::Bool(result) => Ok(result),
-            _ => Err(Refusal::InvalidInput),
+            _ => Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            }),
         }
     }
 
@@ -2791,7 +2972,10 @@ impl Read<'_, '_> {
         let Some(key) = key else {
             return Ok(false);
         };
-        self.evaluator.audit.ok_or(Refusal::Refused)?(&key)?;
+        self.evaluator.audit.ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        })?(&key)?;
         Ok(true)
     }
 
@@ -2935,17 +3119,23 @@ impl Read<'_, '_> {
                 self.value(&value)?;
                 let token = match &*value.value {
                     Value::Bytes(token) | Value::Opaque(token) => token,
-                    _ => return Err(Refusal::InvalidInput),
+                    _ => {
+                        return Err({
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::InvalidInput
+                        });
+                    }
                 };
-                let cursor = self
-                    .evaluator
-                    .world
-                    .cursors
-                    .get(token)
-                    .ok_or(Refusal::Refused)?;
+                let cursor = self.evaluator.world.cursors.get(token).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?;
                 let position =
                     self.window_order(spec, cursor.id, cursor.input_order.clone(), &|field| {
-                        cursor.fields.get(&field).cloned().ok_or(Refusal::Refused)
+                        cursor.fields.get(&field).cloned().ok_or_else(|| {
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::Refused
+                        })
                     })?;
                 let mut start = 0;
                 let mut end = sorted.len();
@@ -2985,7 +3175,10 @@ impl Read<'_, '_> {
             }
             value => value,
         };
-        crate::runtime::numeric::index(value).map_err(|_| Refusal::InvalidInput)
+        crate::runtime::numeric::index(value).map_err(|_| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        })
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -3316,7 +3509,10 @@ fn row_key(datum: &Datum) -> Result<&RowKey, Refusal> {
     match &*datum.value {
         Value::Reference(Reference::Row(row)) => Ok(row),
         Value::Some(value) => row_key(value),
-        _ => Err(Refusal::InvalidInput),
+        _ => Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        }),
     }
 }
 
@@ -3328,10 +3524,16 @@ pub(super) fn size(value: &Datum) -> Result<usize, Refusal> {
             if value.is_finite() && value >= 0.0 && value.fract() == 0.0 {
                 Ok(value.min(f64::from(u32::MAX)) as usize)
             } else {
-                Err(Refusal::InvalidInput)
+                Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                })
             }
         }
-        _ => Err(Refusal::InvalidInput),
+        _ => Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        }),
     }
 }
 
@@ -3348,7 +3550,12 @@ fn columns(plan: &ExecutablePlan, ty: TypeId) -> Result<PlanTable<u32, TypeId>, 
                 columns.insert(id, ty.ty);
             }
         }
-        _ => return Err(Refusal::InvalidInput),
+        _ => {
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
+        }
     }
     Ok(columns)
 }
@@ -3406,7 +3613,10 @@ impl Evaluator<'_> {
         labels: &mut LabelDictionary,
     ) -> Result<Datum, Refusal> {
         self.parameter_value(id, parameter, caller, labels)?
-            .ok_or(Refusal::InvalidInput)
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            })
     }
 
     /// Resolves parameters in signature order. A label expression can
@@ -3555,7 +3765,10 @@ impl Evaluator<'_> {
         let mut read = self.window_read(output, labels, fuel, counters);
         let (_, count) = read.window_bounds(window, &params, None)?;
         if output.rows.len() > count {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         Ok(Some(output))
     }
@@ -3622,7 +3835,10 @@ fn numeric_key(
     }
     crate::runtime::numeric::as_number(&value.value)
         .map(Some)
-        .map_err(|_| Refusal::InvalidInput)
+        .map_err(|_| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        })
 }
 
 fn numeric_order(a: Option<f64>, b: Option<f64>, direction: &Direction) -> Ordering {

@@ -32,26 +32,46 @@ pub fn integrity_floor(
     let terms = match expr {
         Expr::Atom { .. } => std::slice::from_ref(expr),
         Expr::All { terms } if !terms.is_empty() => terms.as_slice(),
-        _ => return Err(Refusal::Refused),
+        _ => {
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
+        }
     };
     let text = |value: &ir::Text| match std::str::from_utf8(value.index_key()) {
         Ok(text) if !text.is_empty() => Ok(text.to_owned()),
-        _ => Err(Refusal::Refused),
+        _ => Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        }),
     };
     let mut floor = Vec::with_capacity(terms.len());
     for term in terms {
         let Expr::Atom { atom } = unwrap_singleton(term) else {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         };
         let [parameter] = atom.parameters.as_slice() else {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         };
         if !atom.guards.is_empty() || !atom.evidence.is_empty() {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         if atom.kind == atom_kind::POLICY_CERTIFIED {
             let AtomParameter::Text { value } = parameter else {
-                return Err(Refusal::Refused);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             };
             floor.push(IntegrityPattern::PolicyCertified {
                 policy_id: Some(text(value)?),
@@ -64,7 +84,12 @@ pub fn integrity_floor(
                 value: ir::ContextValue::Principal,
             } => name.to_owned(),
             AtomParameter::Principal { value } => text(value)?,
-            _ => return Err(Refusal::Refused),
+            _ => {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
+            }
         };
         floor.push(match atom.kind {
             atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal { subject },
@@ -73,7 +98,12 @@ pub fn integrity_floor(
                 message_id: None,
             },
             atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: subject },
-            _ => return Err(Refusal::Refused),
+            _ => {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
+            }
         });
     }
     Ok(floor)

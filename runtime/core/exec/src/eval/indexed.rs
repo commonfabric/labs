@@ -130,7 +130,10 @@ impl WindowRead<'_> {
                     },
                     after,
                 )
-                .map_err(|_| Refusal::InvalidInput),
+                .map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                }),
             #[cfg(not(target_arch = "wasm32"))]
             Source::Sqlite(snapshot, relation) => snapshot
                 .ordered_page(
@@ -144,7 +147,10 @@ impl WindowRead<'_> {
                     },
                     after,
                 )
-                .map_err(|_| Refusal::InvalidInput)
+                .map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                })
                 .map(|rows| {
                     rows.into_iter()
                         .map(|(key, cursor, row)| (key, cursor, row.into()))
@@ -197,7 +203,10 @@ impl WindowRead<'_> {
             let (class, stream) = &mut streams[i];
             let (key, cursor, row) = stream.next().expect("heap holds stream heads");
             if row.visibility.get(&self.index) != Some(class) {
-                return Err(Refusal::Refused);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
             if row.expiry.is_none_or(|t| t >= self.now) {
                 if skipped < self.offset {
@@ -252,7 +261,10 @@ impl WindowRead<'_> {
     ) -> Result<Tracked, Refusal> {
         use super::invalidation::{Interest, Range, Stream};
         if self.reverse || self.after.is_some() || !self.prefix.is_empty() {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         let relation = source.relation();
         let input = commonfabric_core_ir::plan::ViewInput::Relation {
@@ -260,7 +272,10 @@ impl WindowRead<'_> {
         };
         let Selection { rows, cursor, end } = self.merge(source, classes)?;
         if rows.iter().any(|row| row.partition != partition) {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         let mut interests = vec![];
         let mut ranges = vec![];
@@ -438,7 +453,10 @@ impl EqualitySeek {
         now: i64,
     ) -> Result<Vec<Row>, Refusal> {
         if source.relation() != self.relation {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         let prefix = [Some(value)];
         let mut read = WindowRead::new(self.index, u32::MAX as usize);
@@ -466,7 +484,10 @@ impl Evaluator<'_> {
         budget: u64,
         counters: &mut EvalCounters,
     ) -> Result<Option<QueryOutput>, Refusal> {
-        let query = self.plan.queries.get(&id).ok_or(Refusal::Missing)?;
+        let query = self.plan.queries.get(&id).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         #[cfg(not(target_arch = "wasm32"))]
         if self.instance_scoped {
             return Ok(None);
@@ -526,7 +547,10 @@ impl Evaluator<'_> {
         }
         let key = access.source.relation();
         if key.lineage != self.plan.header.lineage || key.relation != *relation {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         let direct = definition.indexes.iter().find_map(|(&id, i)| {
             matches!(i, IndexDef::Ordered { keys } if *keys == spec.order
@@ -548,10 +572,10 @@ impl Evaluator<'_> {
             let Some(target) = snapshot.grouped_count(key, index.0, field.0) else {
                 return Ok(None);
             };
-            if snapshot
-                .aggregate_has_expiries(target)
-                .map_err(|_| Refusal::Missing)?
-            {
+            if snapshot.aggregate_has_expiries(target).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })? {
                 return Ok(None);
             }
             (index, Some((snapshot, target)))
@@ -564,31 +588,48 @@ impl Evaluator<'_> {
         let Some(index) = direct else { return Ok(None) };
         let mut observation = crate::cfc::membership(self.world, *relation, labels)?;
         let now = self.session.event_time();
-        let nonempty = match access.source {
-            Source::Loaded(image) => image
-                .live_classes(Index::Declared(index.0), now)
-                .map_err(|_| Refusal::InvalidInput)?,
-            #[cfg(not(target_arch = "wasm32"))]
-            Source::Sqlite(snapshot, key) => snapshot
-                .live_classes(key, Index::Declared(index.0), now)
-                .map_err(|_| Refusal::InvalidInput)?,
-        };
+        let nonempty =
+            match access.source {
+                Source::Loaded(image) => image
+                    .live_classes(Index::Declared(index.0), now)
+                    .map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    })?,
+                #[cfg(not(target_arch = "wasm32"))]
+                Source::Sqlite(snapshot, key) => snapshot
+                    .live_classes(key, Index::Declared(index.0), now)
+                    .map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    })?,
+            };
         for class in &nonempty {
-            let label = access.classes.get(class).ok_or(Refusal::Refused)?;
+            let label = access.classes.get(class).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
             if !labels
                 .can_access_id(self.session.clearance(), label)
-                .map_err(|_| Refusal::Refused)?
+                .map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?
             {
                 // A class covers the whole row. Only the scan can tell a view
                 // which of the fields its reader may not read.
                 if self.isolated {
                     return Ok(None);
                 }
-                return Err(Refusal::Refused);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
-            observation = labels
-                .join_ids(&observation, label)
-                .map_err(|_| Refusal::Refused)?;
+            observation = labels.join_ids(&observation, label).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
         }
         let mut read = WindowRead::new(
             Index::Declared(index.0),
@@ -1128,7 +1169,15 @@ impl Evaluator<'_> {
         budget: u64,
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
-        let id = self.plan.views.get(&view).ok_or(Refusal::Missing)?.query;
+        let id = self
+            .plan
+            .views
+            .get(&view)
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?
+            .query;
         let reader = self.as_view();
         // A directory world contains just the instance's rows. Even when no
         // index qualified, global access would broaden that selection.

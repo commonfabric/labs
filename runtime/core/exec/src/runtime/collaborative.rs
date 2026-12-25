@@ -131,12 +131,18 @@ impl World {
         (key, field): Address,
     ) -> Result<Datum, crate::Refusal> {
         use crate::{Refusal, cfc};
-        let row = self.rows.get(&key).ok_or(Refusal::Missing)?;
+        let row = self.rows.get(&key).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         let def = plan
             .relations
             .get(&key.relation)
             .and_then(|r| r.fields.get(&field))
-            .ok_or(Refusal::Missing)?;
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?;
         let mut value = cfc::project_field(
             self,
             (key.relation, field),

@@ -16,7 +16,15 @@ impl Evaluator<'_> {
         budget: u64,
         counts: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
-        let query = self.plan.views.get(&view).ok_or(Refusal::Missing)?.query;
+        let query = self
+            .plan
+            .views
+            .get(&view)
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?
+            .query;
         evaluate(
             &Evaluator {
                 slice_view: Some(query),
@@ -129,17 +137,19 @@ impl Read<'_, '_> {
         for source in sources {
             let index = source.node.0 as usize;
             let Operator::Scan { relation } = query.nodes[index].operator else {
-                return Err(Refusal::InvalidInput);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
             };
             let label = cfc::membership(self.evaluator.world, relation, self.labels)?;
-            let denied = !self
-                .labels
-                .can_access_id(clearance, &label)
-                .map_err(|_| Refusal::Refused)?
-                || !self
-                    .labels
-                    .can_access_id(display, &label)
-                    .map_err(|_| Refusal::Refused)?;
+            let denied = !self.labels.can_access_id(clearance, &label).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })? || !self.labels.can_access_id(display, &label).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
             if denied {
                 mask.scans.push(index);
             }
@@ -147,9 +157,13 @@ impl Read<'_, '_> {
         }
         let mut denied = std::collections::BTreeSet::new();
         for (id, (param, datum)) in params {
-            if !cfc::readable(datum, clearance, self.labels).map_err(|_| Refusal::Refused)?
-                || !cfc::readable(datum, display, self.labels).map_err(|_| Refusal::Refused)?
-            {
+            if !cfc::readable(datum, clearance, self.labels).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })? || !cfc::readable(datum, display, self.labels).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })? {
                 denied.insert(*id);
                 // These placeholders stay within the function. The checked
                 // projection erases every affected field before windowing.
@@ -169,13 +183,21 @@ impl Read<'_, '_> {
                                 .relations
                                 .iter()
                                 .find(|(_, def)| def.row_type == row_type)
-                                .ok_or(Refusal::InvalidInput)?;
+                                .ok_or_else(|| {
+                                    eprintln!("REF {}:{}", file!(), line!());
+                                    Refusal::InvalidInput
+                                })?;
                             Value::Reference(Reference::Row(RowKey {
                                 relation,
                                 id: Id::from_bytes([0; 32]),
                             }))
                         }
-                        _ => return Err(Refusal::Refused),
+                        _ => {
+                            return Err({
+                                eprintln!("REF {}:{}", file!(), line!());
+                                Refusal::Refused
+                            });
+                        }
                     },
                     self.labels.public(),
                 );
@@ -188,14 +210,22 @@ impl Read<'_, '_> {
             hidden.push(match arg {
                 QueryArgument::Parameter { id } => denied.contains(id),
                 QueryArgument::Constant { .. } => false,
-                _ => return Err(Refusal::Refused),
+                _ => {
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    });
+                }
             });
         }
         let body = &plan.functions[function.0 as usize].body;
         self.charge(body.instructions.len())?;
         mask.fields = masked_fields(body, hidden)?;
         if mask.fields.iter().any(|id| !holes.contains(id)) {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         Ok(mask)
     }
@@ -206,10 +236,16 @@ impl Read<'_, '_> {
 fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusal> {
     use Operation::*;
     if hidden.len() != body.parameters.len() {
-        return Err(Refusal::InvalidInput);
+        return Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        });
     }
     let [prefix @ .., record, array] = body.instructions.as_slice() else {
-        return Err(Refusal::Refused);
+        return Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        });
     };
     for instr in prefix {
         let denied = |id: &ValueId| hidden.get(id.0 as usize).copied().unwrap_or(true);
@@ -232,10 +268,18 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusa
             | Convert { value, .. }
             | ArrayLen { array: value }
             | Not { value } => denied(value),
-            _ => return Err(Refusal::Refused),
+            _ => {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
+            }
         };
         if instr.result.is_none() {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         hidden.push(affected);
     }
@@ -250,7 +294,10 @@ fn masked_fields(body: &Block, mut hidden: Vec<bool>) -> Result<Vec<u32>, Refusa
             .map(|e| e.field)
             .collect());
     }
-    Err(Refusal::Refused)
+    Err({
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Refused
+    })
 }
 
 // A record that rows receive as their last shared value. The compiler puts

@@ -261,7 +261,15 @@ fn decode(
                 relation: source.relation,
                 id: Id::from_bytes(row.id),
             };
-            return Ok(world.rows.get(&key).ok_or(Refusal::Missing)?.fields[&source.field].clone());
+            return Ok(world
+                .rows
+                .get(&key)
+                .ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?
+                .fields[&source.field]
+                .clone());
         }
     };
     Ok(Datum::new(value, label.clone()))

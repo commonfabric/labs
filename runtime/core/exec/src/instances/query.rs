@@ -42,11 +42,17 @@ where
         input: InputId,
         parameters: &BTreeMap<ParameterId, Datum>,
     ) -> Result<QueryOutput, Refusal> {
-        let binding = self.bindings.get(&input).ok_or(Refusal::Missing)?;
+        let binding = self.bindings.get(&input).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         let mut args = binding.parameters.clone();
         for (&key, value) in parameters {
             if args.insert(key, value.clone()).is_some() {
-                return Err(Refusal::InvalidInput);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
             }
         }
         (self.execute)(binding, &args)
@@ -58,13 +64,19 @@ where
         reference: &Datum,
     ) -> Result<QueryOutput, Refusal> {
         self.projections
-            .ok_or(Refusal::Missing)?
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?
             .collection_point(field, reference)
     }
 
     fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal> {
         self.projections
-            .ok_or(Refusal::Missing)?
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?
             .project(operator, rows)
     }
 }
@@ -90,11 +102,10 @@ impl RangeSource<'_> {
         fields: &FieldMap,
         labels: &mut LabelDictionary,
     ) -> Result<QueryOutput, Refusal> {
-        let definition = self
-            .plan
-            .relations
-            .get(&self.relation)
-            .ok_or(Refusal::Missing)?;
+        let definition = self.plan.relations.get(&self.relation).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         let relation = match self.access.source {
             crate::eval::indexed::Source::Loaded(image) => image.relation_key(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -106,13 +117,22 @@ impl RangeSource<'_> {
             || self.keys.is_empty()
             || parameters.len() != self.keys.len()
         {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         let Index::Declared(index) = self.index else {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         };
         let Some(IndexDef::Ordered { keys }) = definition.indexes.get(&SearchIndexId(index)) else {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         };
         if keys.len() < self.keys.len()
             || self
@@ -123,22 +143,38 @@ impl RangeSource<'_> {
                 .len()
                 != self.keys.len()
         {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         let mut existence = cfc::membership(self.world, self.relation, labels)?;
         let mut prefix = Vec::new();
         for ((id, ty), key) in self.keys.iter().zip(keys) {
             let OrderColumn::Field { field } = key.column else {
-                return Err(Refusal::InvalidInput);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
             };
             if definition.fields.get(&field).map(|f| f.ty.ty) != Some(*ty) {
-                return Err(Refusal::InvalidInput);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
             }
-            let argument = parameters.get(id).ok_or(Refusal::InvalidInput)?;
-            if !cfc::readable(argument, self.session.clearance(), labels)
-                .map_err(|_| Refusal::Refused)?
-            {
-                return Err(Refusal::Refused);
+            let argument = parameters.get(id).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            })?;
+            if !cfc::readable(argument, self.session.clearance(), labels).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })? {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
             let mut pending = vec![argument];
             while let Some(part) = pending.pop() {
@@ -152,9 +188,15 @@ impl RangeSource<'_> {
         }
         if !labels
             .can_access_id(self.session.clearance(), &existence)
-            .map_err(|_| Refusal::Refused)?
+            .map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?
         {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         let mut read = WindowRead::new(self.index, self.limit as usize);
         read.now = self.session.event_time();
@@ -196,14 +238,17 @@ impl RangeSource<'_> {
         )?;
         let mut rows = Vec::with_capacity(keys.len());
         for key in keys {
-            let row = world.rows.get(&key).ok_or(Refusal::Missing)?;
+            let row = world.rows.get(&key).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?;
             let label = join(labels, &existence, &row.existence)?;
             let mut projected = BTreeMap::new();
             for (&local, &remote) in fields {
-                let field = definition
-                    .fields
-                    .get(&remote)
-                    .ok_or(Refusal::InvalidInput)?;
+                let field = definition.fields.get(&remote).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                })?;
                 let value = cfc::project_field(
                     self.world,
                     (self.relation, remote),
@@ -214,10 +259,14 @@ impl RangeSource<'_> {
                 projected.insert(local.0, value);
             }
             let record = Datum::new(Value::Record(projected), label);
-            if !cfc::readable(&record, self.session.clearance(), labels)
-                .map_err(|_| Refusal::Refused)?
-            {
-                return Err(Refusal::Refused);
+            if !cfc::readable(&record, self.session.clearance(), labels).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })? {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
             rows.push(OutputRow {
                 id: key.id,
@@ -238,5 +287,8 @@ fn join(
     a: &TimedLabel,
     b: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
-    labels.join_ids(a, b).map_err(|_| Refusal::Refused)
+    labels.join_ids(a, b).map_err(|_| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Refused
+    })
 }

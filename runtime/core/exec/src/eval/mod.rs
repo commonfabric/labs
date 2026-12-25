@@ -42,7 +42,10 @@ fn require_available(input: &Datum, labels: &mut LabelDictionary) -> Result<(), 
         .map_err(crate::availability::TraversalError::refusal)?
         .is_some()
     {
-        return Err(Refusal::Refused);
+        return Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        });
     }
     Ok(())
 }
@@ -308,13 +311,19 @@ impl<'a> Evaluator<'a> {
                         .is_some_and(|rows| !rows.is_empty())
             })
         {
-            return Err(Refusal::Missing);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            });
         }
         let caller = self
             .plan
             .queries
             .get(&query)
-            .ok_or(Refusal::Missing)?
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?
             .parameters
             .iter()
             .filter(|p| p.source == ParameterSource::Caller)
@@ -418,19 +427,25 @@ impl<'a> Evaluator<'a> {
                 .policies
                 .and_then(|labels| labels.get(policy))
                 .cloned()
-                .ok_or(Refusal::Refused),
+                .ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                }),
             LabelExpr::Field { field } => self
                 .world
                 .field_labels
                 .get(&(field.relation, field.field))
                 .cloned()
-                .ok_or(Refusal::Refused),
-            LabelExpr::Existence { relation } => self
-                .world
-                .existence
-                .get(relation)
-                .cloned()
-                .ok_or(Refusal::Refused),
+                .ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                }),
+            LabelExpr::Existence { relation } => {
+                self.world.existence.get(relation).cloned().ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })
+            }
             LabelExpr::Context { value } => match value {
                 ContextValue::Principal | ContextValue::SessionKey => {
                     Ok(self.session.principal_label())
@@ -441,19 +456,34 @@ impl<'a> Evaluator<'a> {
                     .context
                     .get(value)
                     .map(|value| value.label.clone())
-                    .ok_or(Refusal::Refused),
+                    .ok_or_else(|| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    }),
             },
             LabelExpr::Param { parameter } => {
-                let query = query.ok_or(Refusal::Refused)?;
-                let definition = self.plan().queries.get(&query).ok_or(Refusal::Refused)?;
+                let query = query.ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?;
+                let definition = self.plan().queries.get(&query).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?;
                 let mut caller = args.iter();
                 for param in &definition.parameters {
                     let value = self.parameter_value(query, param, &mut caller, labels)?;
                     if param.id == *parameter {
-                        return value.map(|value| value.label).ok_or(Refusal::Refused);
+                        return value.map(|value| value.label).ok_or_else(|| {
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::Refused
+                        });
                     }
                 }
-                Err(Refusal::Refused)
+                Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })
             }
             LabelExpr::Join { terms } => {
                 let mut result = None;
@@ -478,15 +508,27 @@ impl<'a> Evaluator<'a> {
     ) -> Result<(), Refusal> {
         for guard in guards {
             if !self.in_scope(&guard.row) {
-                return Err(Refusal::Refused);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
-            let seen = versions.get(&guard.row).ok_or(Refusal::Refused)?;
+            let seen = versions.get(&guard.row).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
             if !labels
                 .can_access_id(self.session.clearance(), &seen.label)
-                .map_err(|_| Refusal::Refused)?
+                .map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?
                 || seen.version != guard.expected
             {
-                return Err(Refusal::Refused);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
         }
         Ok(())
@@ -517,7 +559,10 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Run, Refusal> {
         let run = self.predict_handler(handler, args, ingress, labels, budget)?;
         if run.result.is_err() {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         Ok(run)
     }
@@ -544,7 +589,10 @@ impl<'a> Evaluator<'a> {
         labels: &mut LabelDictionary,
         budget: u64,
     ) -> Result<(Run, Option<FunctionId>), Refusal> {
-        let definition = self.plan().handlers.get(&handler).ok_or(Refusal::Missing)?;
+        let definition = self.plan().handlers.get(&handler).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         for input in args
             .iter()
             .chain(definition.state.values().filter_map(|id| {
@@ -559,7 +607,10 @@ impl<'a> Evaluator<'a> {
             .keys()
             .any(|param| self.world.reasons.contains_key(param))
         {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         if let Some(policy) = definition
             .exported_verb
@@ -572,7 +623,10 @@ impl<'a> Evaluator<'a> {
                 .ok_or_else(|| cfc::Cause::Policy.refused())?;
             if !labels
                 .can_access_id(self.session.clearance(), label)
-                .map_err(|_| Refusal::Refused)?
+                .map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?
             {
                 return Err(cfc::Cause::Policy.refused());
             }
@@ -585,16 +639,29 @@ impl<'a> Evaluator<'a> {
         self.check_arguments(definition.function, &args)?;
         // Every dispatch path observes the event floor on the unchanged field.
         if let Some(floors) = self.plan().interface.event_floors.get(&handler) {
-            let event = args.first_mut().ok_or(Refusal::InvalidInput)?;
+            let event = args.first_mut().ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            })?;
             let Value::Record(fields) = std::rc::Rc::make_mut(&mut event.value) else {
-                return Err(Refusal::InvalidInput);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
             };
             for (field, policy) in floors {
-                let value = fields.get_mut(&field.0).ok_or(Refusal::InvalidInput)?;
-                let floor = self.world.policies.get(policy).ok_or(Refusal::Refused)?;
-                value.label = labels
-                    .declare(&value.label, floor)
-                    .map_err(|_| Refusal::Refused)?;
+                let value = fields.get_mut(&field.0).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                })?;
+                let floor = self.world.policies.get(policy).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?;
+                value.label = labels.declare(&value.label, floor).map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?;
             }
         }
         let mut world = self.world.clone();
@@ -603,13 +670,19 @@ impl<'a> Evaluator<'a> {
                 if !self.in_scope(key)
                     || self.plan.relations[&key.relation].scope != Scope::PerSession
                 {
-                    return Err(Refusal::InvalidInput);
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
                 }
                 require_available(value, labels)?;
                 world
                     .rows
                     .get_mut(key)
-                    .ok_or(Refusal::Missing)?
+                    .ok_or_else(|| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Missing
+                    })?
                     .fields
                     .insert(*field, value.clone());
             }
@@ -662,11 +735,18 @@ impl<'a> Evaluator<'a> {
         }
         if let Some(source) = shared {
             self.record_reuse(source);
-            let result = run.result.as_ref().map_err(|_| Refusal::Refused)?;
-            if !crate::cfc::readable(result, self.session.clearance(), labels)
-                .map_err(|_| Refusal::Refused)?
-            {
-                return Err(Refusal::Refused);
+            let result = run.result.as_ref().map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
+            if !crate::cfc::readable(result, self.session.clearance(), labels).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })? {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
         } else {
             crate::cfc::event_admitted(&run, self.session.clearance(), labels)?;
@@ -733,9 +813,15 @@ impl<'a> Evaluator<'a> {
             .plan()
             .functions
             .get(function.0 as usize)
-            .ok_or(Refusal::Missing)?;
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?;
         if definition.kind != FunctionKind::Pure {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         let contextual;
         let world = if definition.effects.context.is_empty() {
@@ -768,9 +854,15 @@ impl<'a> Evaluator<'a> {
             .plan()
             .functions
             .get(function.0 as usize)
-            .ok_or(Refusal::Missing)?;
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?;
         if function.body.parameters.len() != args.len() {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         function
             .body
@@ -829,17 +921,32 @@ impl<'a> Evaluator<'a> {
 
     /// Resolves a declared instance input against the current overlay.
     pub fn input(&self, id: InputId, labels: &mut LabelDictionary) -> Result<Datum, Refusal> {
-        let def = self.plan.inputs.get(&id).ok_or(Refusal::Missing)?;
+        let def = self.plan.inputs.get(&id).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         self.world.withheld.read_input(&id);
         let Some((row, field)) = self.world.inputs.get(&id) else {
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             if def.wish.is_some() {
-                return self.wish(id, labels).map_err(|_| Refusal::Refused);
+                return self.wish(id, labels).map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
-            return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
+            return self.constant(
+                def.default.ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?,
+                labels,
+            );
         };
         if !self.in_scope(row) {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         let data = self.world.rows.get(row);
         let mut binding = cfc::row_membership(self.world, row, labels)?;
@@ -862,7 +969,10 @@ impl<'a> Evaluator<'a> {
                 binding,
             ));
         }
-        let data = data.ok_or(Refusal::Missing)?;
+        let data = data.ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         if let InputKind::Reference { writes, .. } = &def.kind
             && !matches!(
                 self.plan.types[def.ty.0 as usize],
@@ -888,7 +998,10 @@ impl<'a> Evaluator<'a> {
             .world
             .field_labels
             .get(&(row.relation, *field))
-            .ok_or(Refusal::Refused)?;
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
         let value = data.fields.get(field);
         let value = self
             .session_inputs
@@ -930,8 +1043,18 @@ impl<'a> Evaluator<'a> {
             Value::Array(_) => return Ok(input),
             Value::Some(list) => list.clone(),
             Value::Undefined => Datum::new(Value::Array(vec![]), input.label.clone()),
-            Value::Reason(_) => return Err(Refusal::Refused),
-            _ => return Err(Refusal::InvalidInput),
+            Value::Reason(_) => {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
+            }
+            _ => {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
+            }
         };
         list.label = cfc::observe(labels, &list.label, &input.label)?;
         Ok(list)
@@ -944,7 +1067,10 @@ impl<'a> Evaluator<'a> {
 
     fn constant_with_label(&self, id: ConstantId, label: &TimedLabel) -> Result<Datum, Refusal> {
         let Some(Constant::Value { value, .. }) = self.plan().constants.get(id.0 as usize) else {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         };
         Ok(constant_datum(value, label))
     }

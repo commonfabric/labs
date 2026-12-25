@@ -47,7 +47,10 @@ impl<T> Change<T> {
             Image::After => &mut self.after,
         };
         if slot.is_some() {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         *slot = Some(value);
         Ok(())
@@ -207,7 +210,10 @@ impl<T: Clone + PartialEq> Union<T> {
             record(Image::Before, &occurrences)?;
             for (branch, change) in changes {
                 if occurrences.remove(&branch) != change.before {
-                    return Err(Refusal::InvalidInput);
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
                 }
                 if let Some(value) = change.after {
                     occurrences.insert(branch, value);
@@ -287,7 +293,10 @@ pub fn inner_join<I: JoinIndex, U>(
         let mut changed_left = BTreeSet::new();
         for row in left.iter().filter_map(|change| change.at(image)) {
             if !changed_left.insert(row.id) {
-                return Err(Refusal::InvalidInput);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
             }
             for other in indexes.matching_right(image, &row.value)? {
                 emit(row, &other)?;

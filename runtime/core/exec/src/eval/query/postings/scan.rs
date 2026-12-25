@@ -47,7 +47,10 @@ impl<'a> Candidates<'a> {
             let number = source
                 .snapshot
                 .text_number(row.key.relation.0, row.key.id.as_bytes())
-                .map_err(|_| Refusal::Missing)?
+                .map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?
                 .unwrap_or(u64::MAX);
             self.recent.insert((number, row.key), row);
             if self.recent.len() > SEARCH_SCORE_LIMIT {
@@ -256,7 +259,10 @@ impl Read<'_, '_> {
             )?;
             self.value(&value)?;
             let Value::Text(t) = &*value.value else {
-                return Err(Refusal::InvalidInput);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
             };
             fields.push(t.clone());
         }

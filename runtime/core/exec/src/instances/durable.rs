@@ -30,13 +30,19 @@ impl Contract {
     pub fn bind(&self, source: Source, exports: &Shape) -> Result<Binding, Refusal> {
         let fields = match (self, &source) {
             (Self::Value(kind), Source::Value(value)) if *kind != Kind::Ref => {
-                key::encode(*kind, Some(&value.value), false).map_err(|_| Refusal::InvalidInput)?;
+                key::encode(*kind, Some(&value.value), false).map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                })?;
                 BTreeMap::new()
             }
             (Self::Reference(required), Source::Reference(link)) => {
                 let fields = required.bind(exports)?;
                 if !fields.values().any(|field| field.0 == link.field) {
-                    return Err(Refusal::InvalidInput);
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
                 }
                 fields
             }
@@ -46,13 +52,23 @@ impl Contract {
                     let kind = available
                         .parameters
                         .remove(&ParameterId(key))
-                        .ok_or(Refusal::InvalidInput)?;
-                    key::encode(kind, Some(&value.value), false)
-                        .map_err(|_| Refusal::InvalidInput)?;
+                        .ok_or_else(|| {
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::InvalidInput
+                        })?;
+                    key::encode(kind, Some(&value.value), false).map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    })?;
                 }
                 required.bind(&available)?
             }
-            _ => return Err(Refusal::InvalidInput),
+            _ => {
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
+            }
         };
         Ok(Binding {
             source,
@@ -73,7 +89,10 @@ pub fn plan_query(
         parameters,
     } = &binding.source
     else {
-        return Err(Refusal::InvalidInput);
+        return Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        });
     };
     Ok(BoundQuery {
         target_instance: Id::from_bytes(*target_instance),
@@ -119,9 +138,15 @@ impl Pattern {
 
     /// Binds one open input, preserving the supplier of a reference.
     pub fn bind(&mut self, input: InputId, source: Source, exports: &Shape) -> Result<(), Refusal> {
-        let contract = self.required.get(&input).ok_or(Refusal::InvalidInput)?;
+        let contract = self.required.get(&input).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        })?;
         if self.bindings.contains_key(&input) {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         self.bindings.insert(input, contract.bind(source, exports)?);
         Ok(())
@@ -329,19 +354,32 @@ pub fn field_reference(
     labels: &mut LabelDictionary,
 ) -> Result<Datum, Refusal> {
     if link.instance != *instance.as_bytes() {
-        return Err(Refusal::Missing);
+        return Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        });
     }
-    let label = classes.get(&link.label).ok_or(Refusal::Refused)?;
-    let supplier = classes.get(&link.supplier).ok_or(Refusal::Refused)?;
+    let label = classes.get(&link.label).ok_or_else(|| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Refused
+    })?;
+    let supplier = classes.get(&link.supplier).ok_or_else(|| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Refused
+    })?;
     if link.writable
         && let Some(floor) = write_floor
         && labels.satisfies_integrity_id(floor, supplier) != Ok(true)
     {
-        return Err(Refusal::Refused);
+        return Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        });
     }
-    let label = labels
-        .join_ids(label, supplier)
-        .map_err(|_| Refusal::Refused)?;
+    let label = labels.join_ids(label, supplier).map_err(|_| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Refused
+    })?;
     Ok(Datum::new(
         crate::Value::Reference(crate::Reference::Field {
             row: crate::RowKey {

@@ -53,15 +53,27 @@ impl QueryBindings for Context {
         args: &PlanTable<ParameterId, Datum>,
     ) -> Result<QueryOutput, Refusal> {
         if !args.is_empty() {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
-        self.arrays.get(&id).cloned().ok_or(Refusal::Missing)
+        self.arrays.get(&id).cloned().ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })
     }
     fn collection_point(&self, _: &FieldUse, _: &Datum) -> Result<QueryOutput, Refusal> {
-        Err(Refusal::Missing)
+        Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })
     }
     fn project(&self, _: &Operator, _: &[OutputRow]) -> Result<QueryOutput, Refusal> {
-        Err(Refusal::Missing)
+        Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })
     }
 }
 
@@ -271,7 +283,10 @@ impl Trees {
         commands: impl Iterator<Item = Command>,
         out: &mut Vec<Command>,
     ) -> Result<(), Refusal> {
-        let tree = self.trees.get_mut(&id).ok_or(Refusal::Missing)?;
+        let tree = self.trees.get_mut(&id).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         for mut command in commands {
             let mount = match &command {
                 Command::MountSlot { instance, .. }
@@ -287,7 +302,10 @@ impl Trees {
                 tree.ids.insert(local, CHILD | self.next);
             }
             let id = |id: &mut u32| -> Result<(), Refusal> {
-                *id = *tree.ids.get(id).ok_or(Refusal::Missing)?;
+                *id = *tree.ids.get(id).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?;
                 Ok(())
             };
             match &mut command {
@@ -306,7 +324,10 @@ impl Trees {
                     } => {
                         id(instance)?;
                         let Parent::ListItem(list) = parent else {
-                            return Err(Refusal::InvalidInput);
+                            return Err({
+                                eprintln!("REF {}:{}", file!(), line!());
+                                Refusal::InvalidInput
+                            });
                         };
                         id(explicit(&mut list.instance))?;
                     }
@@ -396,9 +417,10 @@ fn member_text(
             && let Some(mut text) = field(FieldId(export.0))
         {
             for source in [existence, &value.label] {
-                text.label = labels
-                    .join_ids(source, &text.label)
-                    .map_err(|_| Refusal::Refused)?;
+                text.label = labels.join_ids(source, &text.label).map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?;
             }
             minimum.push(((*interface, *id), (export, text)));
             break;
@@ -462,8 +484,14 @@ impl<'a> Library<'a> {
         }
         let mut members = crate::runtime::RowTable::default();
         for (key, row) in image.values().flat_map(|o| &o.members) {
-            let hash = policy.members.get(&key.id).ok_or(Refusal::Missing)?;
-            let installed = core.plans.get(hash).ok_or(Refusal::Missing)?;
+            let hash = policy.members.get(&key.id).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?;
+            let installed = core.plans.get(hash).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?;
             let verified = installed.verified();
             members.insert(
                 key.clone(),
@@ -489,9 +517,10 @@ impl<'a> Library<'a> {
                 continue;
             }
             let membership = crate::cfc::row_membership(evaluator.world, key, labels)?;
-            let existence = labels
-                .join_ids(&membership, &row.existence)
-                .map_err(|_| Refusal::Refused)?;
+            let existence = labels.join_ids(&membership, &row.existence).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
             let mut fields = PlanTable::new();
             for (&field, value) in &row.fields {
                 let ty = &parent.relations[&key.relation].fields[&field].ty;
@@ -517,7 +546,10 @@ impl<'a> Library<'a> {
             for &(view, slot) in image.keys() {
                 let def = &parent.views[&view];
                 let TypeDef::Row { fields } = &parent.types[def.row_type.0 as usize] else {
-                    return Err(Refusal::InvalidInput);
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
                 };
                 let Some(output) = delivered.get(&(def.query, slot)) else {
                     continue;
@@ -525,9 +557,18 @@ impl<'a> Library<'a> {
                 for row in &output.rows {
                     let label = labels
                         .join_ids(&output.existence, &row.record.label)
-                        .map_err(|_| Refusal::Refused)?;
+                        .map_err(|_| {
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::Refused
+                        })?;
                     for (&id, value) in row.fields()? {
-                        let ty = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?.ty;
+                        let ty = fields
+                            .get(&FieldId(id))
+                            .ok_or_else(|| {
+                                eprintln!("REF {}:{}", file!(), line!());
+                                Refusal::InvalidInput
+                            })?
+                            .ty;
                         member_text(parent, labels, &mut minimum, &label, ty, value, &|id| {
                             row.field(id).ok().cloned()
                         })?;
@@ -571,9 +612,15 @@ impl<'a> Library<'a> {
                 .provides
                 .contains_key(&interface)
         });
-        let hash = *matches.next().ok_or(Refusal::Missing)?;
+        let hash = *matches.next().ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         if matches.next().is_some() {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         Ok(hash)
     }
@@ -597,7 +644,10 @@ impl render::Snapshot for Library<'_> {
         self.minimum
             .get(&(interface, instance))
             .cloned()
-            .ok_or(Refusal::Missing)
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })
     }
     fn child(
         &self,
@@ -653,7 +703,10 @@ impl render::Snapshot for Library<'_> {
                 (hash, id)
             }
         };
-        let installed = self.plans.get(&hash).ok_or(Refusal::Missing)?;
+        let installed = self.plans.get(&hash).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         let verified = installed.verified();
         let plan = verified.executable();
         let view = plan
@@ -666,7 +719,14 @@ impl render::Snapshot for Library<'_> {
                 })
             })
             .unwrap_or(ViewId(0));
-        let mut world = self.bases.get(&hash).ok_or(Refusal::Missing)?.clone()?;
+        let mut world = self
+            .bases
+            .get(&hash)
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?
+            .clone()?;
         // Copy only reachable rows, never the whole parent window per mount.
         let mut pending = Vec::with_capacity(inputs.len());
         for value in inputs.values() {
@@ -681,7 +741,14 @@ impl render::Snapshot for Library<'_> {
                 && relation.scope == Scope::PerSpace
             {
                 for (&id, field) in &row.fields {
-                    let ty = &relation.fields.get(&id).ok_or(Refusal::InvalidInput)?.ty;
+                    let ty = &relation
+                        .fields
+                        .get(&id)
+                        .ok_or_else(|| {
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::InvalidInput
+                        })?
+                        .ty;
                     // A field can be withheld from this reader (VIEW-83), and the
                     // row can lack a value, which fails only where it is used.
                     if !(ty.optional && *field.value == Value::Undefined) {
@@ -704,12 +771,18 @@ impl render::Snapshot for Library<'_> {
                 if inputs.contains_key(&input) {
                     continue;
                 }
-                let def = plan
-                    .relations
-                    .get(&field.relation)
-                    .ok_or(Refusal::Missing)?;
-                let column = def.fields.get(&field.field).ok_or(Refusal::Missing)?;
-                let declared = plan.inputs.get(&input).ok_or(Refusal::Missing)?;
+                let def = plan.relations.get(&field.relation).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?;
+                let column = def.fields.get(&field.field).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?;
+                let declared = plan.inputs.get(&input).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?;
                 // A read of an optional column gives a value that can be absent.
                 let same = if column.ty.optional {
                     let read = &plan.types[declared.ty.0 as usize];
@@ -743,12 +816,18 @@ impl render::Snapshot for Library<'_> {
                         }),
                     );
                 }
-                let current = world.rows.get_mut(&row).ok_or(Refusal::Missing)?;
+                let current = world.rows.get_mut(&row).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?;
                 if live.is_none()
                     && let Some(c) = column.default
                 {
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
-                        return Err(Refusal::InvalidInput);
+                        return Err({
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::InvalidInput
+                        });
                     };
                     let label = &world.field_labels[&(field.relation, field.field)];
                     current

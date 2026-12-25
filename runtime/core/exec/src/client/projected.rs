@@ -144,7 +144,10 @@ pub(crate) fn slot_text(
         .as_view()
         .query(def.query, &[], labels, BUDGET, counters)?;
     let [row] = output.rows.as_slice() else {
-        return Err(Refusal::Missing);
+        return Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        });
     };
     let mut text = row.field(field)?.clone();
     for value in [&output.existence, &row.record.label] {
@@ -155,7 +158,10 @@ pub(crate) fn slot_text(
             .map_err(|_| Refusal::Refused)?
         || !crate::cfc::sink_allowed(&SinkClass::Text, false, &text, eval.world, display, labels)?
     {
-        return Err(Refusal::Refused);
+        return Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        });
     }
     Ok(text)
 }
@@ -247,7 +253,10 @@ fn hidden_region(
     counters: &mut EvalCounters,
 ) -> Result<bool, Refusal> {
     let plan = eval.plan();
-    let (_, parameters) = eval.delivered.ok_or(Refusal::Missing)?;
+    let (_, parameters) = eval.delivered.ok_or_else(|| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Missing
+    })?;
     let query = plan.views[&plan.templates[&template].view].query;
     let confirmed = confirmed.and_then(|rows| rows.get(&(query, row.id)));
     let mut outside_window = false;
@@ -340,7 +349,10 @@ fn hidden_region(
         }
     }
     if outside_window {
-        return Err(Refusal::Refused);
+        return Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        });
     }
     Ok(false)
 }
@@ -483,13 +495,28 @@ impl Windows {
             } else {
                 mounts[..index]
                     .get(m.parent as usize - 1)
-                    .ok_or(Refusal::Missing)?
+                    .ok_or_else(|| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Missing
+                    })?
                     .plan
             };
-            let host = plans.get(&host_plan).ok_or(Refusal::Missing)?.verified();
-            let definition = host.templates.get(&m.template).ok_or(Refusal::Missing)?;
+            let host = plans
+                .get(&host_plan)
+                .ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?
+                .verified();
+            let definition = host.templates.get(&m.template).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?;
             let slots = sites(&definition.root);
-            let site = slots.get(m.slot as usize).ok_or(Refusal::Missing)?;
+            let site = slots.get(m.slot as usize).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?;
             // Check the declared site even when its owner or an ancestor is hidden.
             let (interface, reference) = match site {
                 TemplateNode::Application { sub_plan, .. } => match host.sub_plans[sub_plan].target
@@ -498,17 +525,36 @@ impl Windows {
                         let Some(Binding::Column { field }) =
                             host.interface.ref_sites.get(sub_plan)
                         else {
-                            return Err(Refusal::Refused);
+                            return Err({
+                                eprintln!("REF {}:{}", file!(), line!());
+                                Refusal::Refused
+                            });
                         };
                         (Some(interface), Some(*field))
                     }
                     SubPlanTarget::Plan { hash } if hash == m.plan => (None, None),
-                    _ => return Err(Refusal::Refused),
+                    _ => {
+                        return Err({
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::Refused
+                        });
+                    }
                 },
                 TemplateNode::MemberView { interface, .. } => (Some(*interface), None),
-                _ => return Err(Refusal::InvalidInput),
+                _ => {
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
+                }
             };
-            let child = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
+            let child = plans
+                .get(&m.plan)
+                .ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?
+                .verified();
             if interface.is_some_and(|id| {
                 if matches!(site, TemplateNode::MemberView { .. }) {
                     !host.accepts_mount(id, &child)
@@ -516,16 +562,23 @@ impl Windows {
                     !host.accepts_slot(id, &child)
                 }
             }) {
-                return Err(Refusal::Refused);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
             let scalar = if let TemplateNode::Application { sub_plan, .. } = site
                 && host.interface.ref_outputs.contains_key(sub_plan)
             {
-                let (view, field) = host
-                    .slot_output(*sub_plan, &child)
-                    .ok_or(Refusal::Missing)?;
+                let (view, field) = host.slot_output(*sub_plan, &child).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?;
                 if view != m.view {
-                    return Err(Refusal::InvalidInput);
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
                 }
                 Some(field)
             } else {
@@ -586,7 +639,10 @@ impl Windows {
                         continue 'mount;
                     }
                 }
-                return Err(Refusal::Missing);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                });
             };
             let fields = row.fields()?;
             // A withheld reference leaves its slot empty.
@@ -613,7 +669,12 @@ impl Windows {
                         match &*reference.value {
                             Value::Reference(crate::Reference::Pattern { .. }) => {}
                             Value::Undefined => continue,
-                            _ => return Err(Refusal::InvalidInput),
+                            _ => {
+                                return Err({
+                                    eprintln!("REF {}:{}", file!(), line!());
+                                    Refusal::InvalidInput
+                                });
+                            }
                         }
                     }
                     let mut captures = site.bindings.clone();
@@ -658,14 +719,22 @@ impl Windows {
                         continue;
                     };
                     if self::member(value) != Some(m.instance) {
-                        return Err(Refusal::Refused);
+                        return Err({
+                            eprintln!("REF {}:{}", file!(), line!());
+                            Refusal::Refused
+                        });
                     }
                     ChildKey::Member {
                         interface: *interface,
                         instance: m.instance,
                     }
                 }
-                _ => return Err(Refusal::InvalidInput),
+                _ => {
+                    return Err({
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::InvalidInput
+                    });
+                }
             };
             let mut image = views::Image::new();
             views::apply(&mut image, &m.changes)?;
@@ -765,21 +834,34 @@ impl Windows {
                 (0, root.plan)
             } else {
                 let index = place.parent as usize - 1;
-                let Some(entry) = *rendered.get(index).ok_or(Refusal::Missing)? else {
+                let Some(entry) = *rendered.get(index).ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?
+                else {
                     continue;
                 };
                 (self.entries[entry].id, self.entries[entry].plan)
             };
-            let host = plans.get(&host).ok_or(Refusal::Missing)?.verified();
-            let definition = host
-                .templates
-                .get(&place.template)
-                .ok_or(Refusal::Missing)?;
+            let host = plans
+                .get(&host)
+                .ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Missing
+                })?
+                .verified();
+            let definition = host.templates.get(&place.template).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?;
             let slots = sites(&definition.root);
             let Some(TemplateNode::MemberView { member: hole, .. }) =
                 slots.get(place.slot as usize)
             else {
-                return Err(Refusal::InvalidInput);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                });
             };
             let field = definition.holes[hole].field;
             let owner = self.addresses.iter().find(|(p, addr)| {

@@ -54,8 +54,18 @@ pub fn translate(
     from: &LabelDictionary,
     to: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    to.intern(from.resolve(label).map_err(|_| Refusal::Refused)?.clone())
-        .map_err(|_| Refusal::Refused)
+    to.intern(
+        from.resolve(label)
+            .map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?
+            .clone(),
+    )
+    .map_err(|_| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Refused
+    })
 }
 
 /// Whether no part of a value has a label that limits who can read it.
@@ -119,7 +129,10 @@ pub fn transfer_observing(
         }
         let mut label = translate(&value.label, from, to)?;
         if audience != &to.public() {
-            label = to.observe(&label, audience).map_err(|_| Refusal::Refused)?;
+            label = to.observe(&label, audience).map_err(|_| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })?;
         }
         let result = Datum::new(data, label);
         // An opaque occurrence can follow the record. A cursor with provider

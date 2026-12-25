@@ -101,7 +101,10 @@ impl SessionResult {
                 .get(&slot.relation)
                 .filter(|def| def.scope == Scope::PerSession && !def.presence())
                 .and_then(|def| def.fields.get(&slot.field))
-                .ok_or(Refusal::InvalidInput)?;
+                .ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::InvalidInput
+                })?;
             let value = value.restore(plan, &field.ty, labels)?;
             let key = session_key(owner, slot.relation, partition);
             edits.push(Staged {

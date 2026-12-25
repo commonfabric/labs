@@ -106,7 +106,10 @@ impl SubscriptionManager {
         fuel: u64,
     ) -> Result<Delivery, Refusal> {
         if self.entries.contains_key(&id) {
-            return Err(Refusal::InvalidInput);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            });
         }
         let mut entry = Entry {
             request,
@@ -145,9 +148,10 @@ impl SubscriptionManager {
             bindings: query_bindings,
             policies,
         } = snapshot;
-        labels
-            .advance_positions(position)
-            .map_err(|_| Refusal::Refused)?;
+        labels.advance_positions(position).map_err(|_| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        })?;
         let mut frame = Frame::new(labels, counters, fuel);
         let mut renderer = self.renderer.clone();
         let mut pending = BTreeMap::new();
@@ -193,7 +197,10 @@ impl SubscriptionManager {
         session: Session,
         display: Clearance,
     ) -> Result<(), Refusal> {
-        let entry = self.entries.get_mut(&id).ok_or(Refusal::Missing)?;
+        let entry = self.entries.get_mut(&id).ok_or_else(|| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Missing
+        })?;
         entry.request.session = session;
         entry.request.display = display;
         Ok(())
@@ -203,7 +210,10 @@ impl SubscriptionManager {
     pub fn window(&mut self, id: u32, window: ViewWindow) -> Result<(), Refusal> {
         self.entries
             .get_mut(&id)
-            .ok_or(Refusal::Missing)?
+            .ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?
             .request
             .window = window;
         Ok(())
@@ -466,7 +476,10 @@ impl<'a> Frame<'a> {
         if self.allowed(evaluator.session.clearance(), display, &label)? {
             Ok(())
         } else {
-            Err(Refusal::Refused)
+            Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            })
         }
     }
 
@@ -476,14 +489,13 @@ impl<'a> Frame<'a> {
         display: &Clearance,
         label: &commonfabric_core_kernel::TimedLabel,
     ) -> Result<bool, Refusal> {
-        let allowed = self
-            .labels
-            .can_access_id(viewer, label)
-            .map_err(|_| Refusal::Refused)?
-            && self
-                .labels
-                .can_access_id(display, label)
-                .map_err(|_| Refusal::Refused)?;
+        let allowed = self.labels.can_access_id(viewer, label).map_err(|_| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        })? && self.labels.can_access_id(display, label).map_err(|_| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        })?;
         if !allowed {
             cfc::Cause::Clearance.refused();
         }
@@ -500,14 +512,20 @@ impl<'a> Frame<'a> {
         view: &ViewDef,
     ) -> Result<Vec<OutputRow>, Refusal> {
         if !self.allowed(viewer, display, &output.existence)? {
-            return Err(Refusal::Refused);
+            return Err({
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Refused
+            });
         }
         let start = if let Some(after) = window.after {
             output
                 .rows
                 .iter()
                 .position(|row| row.id == after)
-                .ok_or(Refusal::Refused)?
+                .ok_or_else(|| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?
                 + 1
         } else {
             0
@@ -524,7 +542,10 @@ impl<'a> Frame<'a> {
             .take(window.count.map_or(usize::MAX, |n| n as usize))
         {
             if !self.allowed(viewer, display, &row.record.label)? {
-                return Err(Refusal::Refused);
+                return Err({
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                });
             }
             if *row.record.value == Value::Undefined {
                 rows.push(row.clone());
@@ -533,9 +554,13 @@ impl<'a> Frame<'a> {
             // Keep the original record when every field survives the sink checks.
             let mut filtered = None;
             for (&id, value) in row.fields()? {
-                if cfc::readable(value, viewer, self.labels).map_err(|_| Refusal::Refused)?
-                    && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
-                {
+                if cfc::readable(value, viewer, self.labels).map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })? && cfc::readable(value, display, self.labels).map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })? {
                     // Each place checks the value again before it shows it. The row
                     // loses a value only if no place of the view may show it.
                     let mut shown = None;
@@ -566,8 +591,11 @@ impl<'a> Frame<'a> {
                 }
                 // The row stays and says that this value is withheld (VIEW-83).
                 let place = &row.record.label;
-                let withheld = cfc::withheld(place, evaluator.session, self.labels)
-                    .map_err(|_| Refusal::Refused)?;
+                let withheld =
+                    cfc::withheld(place, evaluator.session, self.labels).map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    })?;
                 let fields = row.fields()?;
                 filtered
                     .get_or_insert_with(|| fields.clone())
@@ -673,7 +701,10 @@ fn evaluate(
     previous: Option<&Mounted>,
 ) -> Result<(Vec<OutputRow>, render::Scene), Refusal> {
     let plan = evaluator.plan();
-    let view = plan.views.get(&request.view).ok_or(Refusal::Missing)?;
+    let view = plan.views.get(&request.view).ok_or_else(|| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Missing
+    })?;
     frame.check_view(evaluator, view, &request.parameters, &request.display)?;
     let output = frame.query(evaluator, view.query, &request.parameters)?;
     let rows = frame.project(
@@ -692,7 +723,10 @@ fn evaluate(
         &rows,
         previous,
         &mut |view, window| {
-            let view = plan.views.get(&view).ok_or(Refusal::Missing)?;
+            let view = plan.views.get(&view).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::Missing
+            })?;
             let frame = &mut **frame.borrow_mut();
             let args = if plan.queries[&view.query]
                 .parameters
@@ -770,7 +804,10 @@ fn diff_rows(previous: &[OutputRow], next: &[OutputRow]) -> Result<Vec<Delta>, R
     let before: BTreeMap<_, _> = previous.iter().map(|row| (row.id, row)).collect();
     let after: BTreeMap<_, _> = next.iter().map(|row| (row.id, row)).collect();
     if before.len() != previous.len() || after.len() != next.len() {
-        return Err(Refusal::InvalidInput);
+        return Err({
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::InvalidInput
+        });
     }
     let mut changes = Vec::new();
     let mut order = Vec::new();
@@ -784,10 +821,10 @@ fn diff_rows(previous: &[OutputRow], next: &[OutputRow]) -> Result<Vec<Delta>, R
     let mut anchor = None;
     for row in next.iter().rev() {
         if let Some(old) = before.get(&row.id) {
-            let position = order
-                .iter()
-                .position(|id| *id == row.id)
-                .ok_or(Refusal::InvalidInput)?;
+            let position = order.iter().position(|id| *id == row.id).ok_or_else(|| {
+                eprintln!("REF {}:{}", file!(), line!());
+                Refusal::InvalidInput
+            })?;
             if order.get(position + 1).copied() != anchor {
                 order.remove(position);
                 let at = anchor

@@ -29,7 +29,10 @@ pub(crate) fn sink_at(
     display: &Clearance,
     labels: &mut LabelDictionary,
 ) -> Result<bool, Refusal> {
-    if !super::readable(datum, display, labels).map_err(|_| Refusal::Refused)? {
+    if !super::readable(datum, display, labels).map_err(|_| {
+        eprintln!("REF {}:{}", file!(), line!());
+        Refusal::Refused
+    })? {
         return Ok(false);
     }
     let string = match &*datum.value {
@@ -66,9 +69,10 @@ pub(crate) fn sink_at(
                 return Ok(false);
             };
             if (string.is_none() && !failed)
-                || !labels
-                    .can_access_id(display, ceiling)
-                    .map_err(|_| Refusal::Refused)?
+                || !labels.can_access_id(display, ceiling).map_err(|_| {
+                    eprintln!("REF {}:{}", file!(), line!());
+                    Refusal::Refused
+                })?
             {
                 return Ok(false);
             }
@@ -76,7 +80,10 @@ pub(crate) fn sink_at(
                 && !failed
                 && !labels
                     .satisfies_integrity_id(floor, &datum.label)
-                    .map_err(|_| Refusal::Refused)?
+                    .map_err(|_| {
+                        eprintln!("REF {}:{}", file!(), line!());
+                        Refusal::Refused
+                    })?
             {
                 return Ok(false);
             }
@@ -170,10 +177,10 @@ pub(crate) fn sink_at(
         ceiling: &commonfabric_core_kernel::TimedLabel,
         labels: &mut LabelDictionary,
     ) -> Result<bool, Refusal> {
-        if !labels
-            .can_write_ids(&value.label, ceiling)
-            .map_err(|_| Refusal::Refused)?
-        {
+        if !labels.can_write_ids(&value.label, ceiling).map_err(|_| {
+            eprintln!("REF {}:{}", file!(), line!());
+            Refusal::Refused
+        })? {
             return Ok(false);
         }
         for child in value.children() {
