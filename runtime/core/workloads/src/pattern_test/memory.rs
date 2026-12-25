@@ -105,7 +105,13 @@ impl Initial {
         } = self;
         let identity = store.space_identity()?;
         let mut seeds = Vec::new();
-        for (input, Collection { relation, rows }) in collections {
+        for (input, list) in collections {
+            let Collection {
+                relation,
+                rows,
+                existence,
+                fields: labels,
+            } = list;
             let key = RelationKey {
                 lineage: plan.header.lineage,
                 relation,
@@ -138,17 +144,17 @@ impl Initial {
                         labels: binding::RowLabels {
                             declared: public,
                             derived: public,
-                            existence: public,
+                            existence,
                             link: public,
                             integrity: public,
                         },
-                        field_labels: fields.keys().map(|&id| (id, public)).collect(),
+                        field_labels: fields.keys().map(|id| (*id, labels[id])).collect(),
                         fields,
                         reference_labels: Map::new(),
                         visibility: indexes
                             .iter()
                             .cloned()
-                            .map(|index| (index, public))
+                            .map(|index| (index, existence))
                             .collect(),
                     },
                 ));

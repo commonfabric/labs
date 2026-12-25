@@ -11,7 +11,7 @@ const AGENT: u8 = 3;
 const BEN: u8 = 4;
 
 const BAKERY: &str = r#"
-import {handler, listWithSkip, pattern, type AllowListingSkip, type AnyOf, type Confidential,
+import {handler, listWithSkip, pattern, UI, type AllowListingSkip, type AnyOf, type Confidential,
     type CurrentPrincipal, type Default, type PatternState, type Principal,
     type UserRole} from "@commonfabric/pattern-language";
 type Person = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
@@ -20,7 +20,7 @@ interface State {
     baker: Principal;
     reviews: AllowListingSkip<Confidential<Default<Review[], []>,
         readonly [AnyOf<readonly [Person, UserRole<"baker">]>]>>;
-    wish: Confidential<Default<string, "nothing">, readonly [Person]>;
+    wish: Confidential<Default<string, "Nothing yet">, readonly [Person]>;
     visits: Default<number, 0>;
 }
 const add = handler<Review, State>(({text}, s) => {
@@ -34,8 +34,8 @@ const ask = handler<Review, State>(({text}, s) => {
 const visit = handler<Review, State>((_, s) => { s.visits = s.visits + 1; });
 export const Page = pattern((s: PatternState<State>) => ({
     add: add(s), ask: ask(s), visit: visit(s),
-    reviews: listWithSkip(s.reviews).map(review => ({text: review.text})),
-    wish: "wish: " + s.wish,
+    [UI]: <ul>{listWithSkip(s.reviews).map(review => <li>{review.text}</li>)}</ul>,
+    wish: s.wish,
     visits: s.visits + 0
 }));
 "#;
@@ -84,7 +84,7 @@ async fn send(server: &Server, app: Space, who: u8, verb: &str, words: &str, non
     );
 }
 
-/// Which of `words` this reader gets of an export. A reader who may not have
+/// Which of `words` this reader gets with an export. A reader who may not have
 /// the export gets none.
 async fn found<const N: usize>(
     server: &Server,
@@ -95,11 +95,15 @@ async fn found<const N: usize>(
 ) -> [bool; N] {
     let mut socket = session(server, who).await;
     let view = lock.views.active[&format!("entry#Page.{export}")];
-    match read(&mut socket, app, view, vec![], None).await {
-        ServerMessage::First(first) => words.map(|word| contains_value(&first.rows, text(word))),
-        ServerMessage::Refusal(_) => [false; N],
+    let reply = read_bytes(&mut socket, app, view, vec![], None).await;
+    match ServerMessage::decode(&reply).unwrap() {
+        ServerMessage::First(_) | ServerMessage::Refusal(_) => {}
         reply => panic!("{who} {export}: {reply:?}"),
     }
+    words.map(|word| {
+        let word = word.as_bytes();
+        reply.windows(word.len()).any(|bytes| bytes == word)
+    })
 }
 
 #[tokio::test]
@@ -118,29 +122,29 @@ async fn a_value_in_a_private_place_belongs_to_the_person_who_stored_it() {
 
     let page = (app, &lock);
     // Nobody stored the default of the pattern, so everybody reads it.
-    let nothing = ["wish: nothing"];
+    let nothing = ["Nothing yet"];
     assert_eq!(found(&server, page, BEN, "wish", nothing).await, [true]);
 
-    send(&server, app, ADA, "add", "Dry", 30).await;
+    send(&server, app, ADA, "add", "Too dry", 30).await;
     send(&server, app, AGENT, "add", "Crumbly", 31).await;
-    send(&server, app, BEN, "add", "Stale", 32).await;
-    send(&server, app, ADA, "ask", "Rye", 33).await;
-    send(&server, app, AGENT, "ask", "Spelt", 34).await;
+    send(&server, app, BEN, "add", "Very stale", 32).await;
+    send(&server, app, ADA, "ask", "Rye bread", 33).await;
+    send(&server, app, AGENT, "ask", "Spelt bread", 34).await;
     // Ben writes the row that holds the wish, and does not touch the wish.
     send(&server, app, BEN, "visit", "", 35).await;
 
     // The labels are stored, so a restart changes nothing.
     for _ in 0..2 {
-        let words = ["Dry", "Crumbly", "Stale"];
+        let words = ["Too dry", "Crumbly", "Very stale"];
         for (who, expected) in [
             (BAKER, [true, true, true]),
             (ADA, [true, true, false]),
             (AGENT, [true, true, false]),
             (BEN, [false, false, true]),
         ] {
-            let reviews = found(&server, page, who, "reviews", words).await;
+            let reviews = found(&server, page, who, "[UI]", words).await;
             assert_eq!(reviews, expected, "{who}");
-            let wish = found(&server, page, who, "wish", ["wish: Spelt"]).await;
+            let wish = found(&server, page, who, "wish", ["Spelt bread"]).await;
             assert_eq!(wish, [matches!(who, ADA | AGENT)], "{who}");
         }
         server.stop().await;
@@ -148,9 +152,9 @@ async fn a_value_in_a_private_place_belongs_to_the_person_who_stored_it() {
     }
 
     // Whoever writes a field last has it.
-    send(&server, app, BEN, "ask", "Oat", 36).await;
+    send(&server, app, BEN, "ask", "Oat bread", 36).await;
     for (who, expected) in [(BEN, true), (ADA, false)] {
-        let wish = found(&server, page, who, "wish", ["wish: Oat"]).await;
+        let wish = found(&server, page, who, "wish", ["Oat bread"]).await;
         assert_eq!(wish, [expected], "{who}");
     }
     server.stop().await;
@@ -172,7 +176,7 @@ async fn a_value_given_at_the_installation_belongs_to_the_installer() {
     let app = instance(&mut baker, space, &lock, 21, &given).await;
     drop(baker);
     for (who, expected) in [(BAKER, true), (BEN, false)] {
-        let wish = found(&server, (app, &lock), who, "wish", ["wish: A new oven"]).await;
+        let wish = found(&server, (app, &lock), who, "wish", ["A new oven"]).await;
         assert_eq!(wish, [expected], "{who}");
     }
     server.stop().await;

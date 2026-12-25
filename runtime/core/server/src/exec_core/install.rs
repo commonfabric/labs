@@ -1257,9 +1257,6 @@ pub(crate) fn initial_state(
         let Source::Value(value) = &binding.source else {
             return Err("Expected scalar input".into());
         };
-        if value.label != 0 {
-            return Err("Expected public root binding".into());
-        }
         let ty = &plan.types[plan.inputs[id].ty.0 as usize];
         let (is_principal, encoded) = match ty {
             TypeDef::Principal => {
@@ -1331,7 +1328,19 @@ pub(crate) fn initial_state(
         let key = key(plan, relation);
         host.indexes.insert(key, store.indexes(key)?);
     }
-    let rows = host.initial_rows(plan, &state, &labels)?;
+    let mut rows = host.initial_rows(plan, &state, &labels)?;
+    for (id, binding) in bindings {
+        let (Some(place), Source::Value(value)) = (policy.inputs.get(id), &binding.source) else {
+            continue;
+        };
+        let mut rows = rows.iter_mut();
+        if value.label != 0
+            && let Some((_, row)) = rows.find(|((key, _), _)| key.relation == place.relation)
+        {
+            row.field_labels.insert(place.field.0, value.label);
+            index_classes(row, &plan.relations[&place.relation], &labels)?;
+        }
+    }
     Ok(commonfabric_core_exec::space_instance::InitialState {
         external: Vec::new(),
         members: descriptor.members.keys().copied().map(InputId).collect(),

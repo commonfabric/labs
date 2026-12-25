@@ -3,10 +3,14 @@
 use super::*;
 
 use commonfabric_core_identity::{SigningKey, derive_child_seed, verify_signature};
-use commonfabric_core_kernel::trusted::{Evidence, SessionCrypto, Values};
+use commonfabric_core_kernel::{
+    Label,
+    trusted::{Evidence, SessionCrypto, Values},
+};
 use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan},
     instances::{Binding, Labeled, Source},
+    labels::LabelStore,
     schema::{Value as Stored, outcome::Disposition},
 };
 use commonfabric_core_verify::upgrade::{LockScope, LockSnapshot};
@@ -21,6 +25,40 @@ mod memory;
 enum Setup {
     Standalone(Box<SpaceInstance>),
     Sequenced(Box<Store>),
+}
+
+impl Setup {
+    /// Records the class of a label that a first value or row has.
+    fn class(&mut self, label: Label) -> Result<u32> {
+        match self {
+            Self::Standalone(space) => space.admin_class(label).map_err(debug),
+            Self::Sequenced(store) => LabelStore::open(store)
+                .map_err(debug)?
+                .write(store, |tx| tx.intern_class(label))
+                .map_err(debug),
+        }
+    }
+}
+
+/// The label of what the installer gives for a place: the readers that it
+/// declares through the acting person (LABEL-130).
+fn installed_label(
+    plan: &ExecutablePlan,
+    (relation, field): (RelationId, Option<FieldId>),
+    installer: &str,
+    bindings: &Map<InputId, Binding>,
+) -> Result<Label> {
+    let mut label = Label::default();
+    for policy in plan.stored_readers(relation, field) {
+        let role = |input| match bindings.get(&input).map(|binding| &binding.source) {
+            Some(Source::Value(value)) => execution::role_members(&value.value),
+            _ => Err("missing role value".into()),
+        };
+        let readers = execution::dynamic_readers(&plan.policies[&policy], installer, role)?;
+        let readers = readers.into_iter().flat_map(|label| label.confidentiality);
+        label.confidentiality.extend(readers);
+    }
+    Ok(label)
 }
 
 pub(super) struct Actor {
@@ -168,7 +206,7 @@ pub(super) fn open<'a>(
         created_at_ms: START,
     };
     let mut store = seeded_store(path, &derive_child_seed(&seed, "store"))?;
-    let public = commonfabric_core_store::labels::LabelStore::open(&store)
+    let public = LabelStore::open(&store)
         .map_err(debug)?
         .write(&mut store, |tx| tx.intern_class(Default::default()))
         .map_err(debug)?;
@@ -313,6 +351,36 @@ pub(super) fn open<'a>(
                 },
             );
         }
+        let installer = founder.key.did().to_string();
+        let state = format!("{root_name}/PerSpace");
+        if let Some(&state) = source.names[&ScopeName::Relation].get(&state) {
+            for (name, &field) in &source.names[&ScopeName::Field(state)] {
+                let place = (RelationId(state), Some(FieldId(field)));
+                let label = installed_label(root, place, &installer, &bindings)?;
+                let input = &format!("input:{root_name}.{name}");
+                let input = InputId(source.names[&ScopeName::Export][input]);
+                if !label.confidentiality.is_empty()
+                    && let Some(binding) = bindings.get_mut(&input)
+                    && let Source::Value(value) = &mut binding.source
+                {
+                    value.label = space.class(label)?;
+                }
+            }
+        }
+        for list in collections.values_mut() {
+            let mut class = |field| {
+                let place = (list.relation, field);
+                let label = installed_label(root, place, &installer, &bindings)?;
+                match label.confidentiality.as_slice() {
+                    [] => Ok(public),
+                    _ => space.class(label),
+                }
+            };
+            list.existence = class(None)?;
+            for (&field, label) in &mut list.fields {
+                *label = class(Some(FieldId(field)))?;
+            }
+        }
         // A stored collection needs its rows in the creation transaction.
         // An absent optional has no storage tag for the scalar binding API.
         let sparse = root.inputs.iter().any(|(id, slot)| {
@@ -443,6 +511,9 @@ struct Initial {
 struct Collection {
     relation: RelationId,
     rows: Vec<Map<u32, Stored>>,
+    /// The label classes of the existence and of each field of a row.
+    existence: u32,
+    fields: Map<u32, u32>,
 }
 
 impl Collection {
@@ -486,7 +557,12 @@ impl Collection {
             }
             rows.push(data);
         }
-        Ok(Self { relation, rows })
+        Ok(Self {
+            relation,
+            rows,
+            existence: 0,
+            fields: def.fields.keys().map(|field| (field.0, 0)).collect(),
+        })
     }
 }
 

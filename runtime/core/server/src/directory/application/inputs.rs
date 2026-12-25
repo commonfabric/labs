@@ -624,6 +624,79 @@ impl Inputs {
     }
 }
 
+/// Adds the readers that each of `places` declares through `actor`, who gives
+/// the values of a new instance.
+pub(super) fn keep_readers(
+    store: &mut Store,
+    plan: &ExecutablePlan,
+    places: &BTreeMap<InputId, FieldUse>,
+    bindings: &mut BTreeMap<InputId, Binding>,
+    actor: PrincipalId,
+) -> Result<()> {
+    for (input, place) in places {
+        let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
+        let readers = stored_readers(plan, None, place, actor, || {
+            roles(plan, bindings, Some(&classes))
+        })?;
+        let class = match bindings.get_mut(input).map(|binding| &mut binding.source) {
+            Some(Source::Value(value)) => &mut value.label,
+            _ => continue,
+        };
+        let given = classes.class_shape(*class).ok_or_else(invalid)?;
+        let mut confidentiality = given.confidentiality().to_vec();
+        confidentiality.extend(readers.confidentiality);
+        let label = commonfabric_core_kernel::Label {
+            confidentiality,
+            integrity: given.integrity().to_vec(),
+        };
+        let label = FactoredLabel::new(label, given.exchange_units().to_vec());
+        let label = label.map_err(|_| invalid())?;
+        *class = classes
+            .write(store, |tx| tx.intern_class_shape(&label))
+            .map_err(refusal(ReasonClass::Policy))?;
+    }
+    Ok(())
+}
+
+/// The readers that a value keeps in `place` if `actor` stores it (LABEL-130).
+/// `space` binds the policies of a module. `roles` is asked only for a place
+/// that declares such readers.
+pub(in crate::directory) fn stored_readers(
+    plan: &ExecutablePlan,
+    space: Option<[u8; 32]>,
+    place: &FieldUse,
+    actor: PrincipalId,
+    roles: impl FnOnce() -> Option<BTreeMap<InputId, Vec<String>>>,
+) -> Result<commonfabric_core_kernel::Label> {
+    let mut label = commonfabric_core_kernel::Label::default();
+    let mut policies = plan
+        .stored_readers(place.relation, Some(place.field))
+        .peekable();
+    if policies.peek().is_none() {
+        return Ok(label);
+    }
+    let roles = roles().ok_or_else(invalid)?;
+    let name = did(&actor.0);
+    for policy in policies {
+        let declared = &plan.policies[&policy];
+        let readers = match space {
+            Some(space) if roles.is_empty() => commonfabric_core_exec::cfc::space_readers(
+                plan,
+                &declared.confidentiality,
+                &name,
+                space,
+            )
+            .map_err(|_| invalid())?,
+            _ => {
+                let audience = exec_core::audience(declared, &name, &roles);
+                audience.map_err(|_| invalid())?.confidentiality
+            }
+        };
+        label.confidentiality.extend(readers);
+    }
+    Ok(label)
+}
+
 fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
     plan.policies
         .values()

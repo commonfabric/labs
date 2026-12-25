@@ -12,12 +12,13 @@ use commonfabric_core_kernel::TimedLabel;
 const ACTOR: &str = "alice";
 
 const SOURCE: &str = r#"import {handler, pattern, type Confidential, type CurrentPrincipal,
-  type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+  type Default, type PatternState, type PerUser, type Text} from "@commonfabric/pattern-language";
 type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
 type Team = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "team"}];
 interface Entry { size: number; done: Default<boolean, false>; hint?: Confidential<number, Own> }
 type State = {
   own: Confidential<number, Own>;
+  note: Confidential<Default<Text, "">, Own>;
   open: number;
   team: Confidential<number, Team>;
   mine: PerUser<Confidential<number, Own>>;
@@ -53,9 +54,14 @@ struct Stored {
     rows: Vec<(Readers, BTreeMap<String, Readers>)>,
 }
 
-/// Runs `body` as Alice in both machines. The field `own` holds a value with
-/// the label `earlier`.
+/// What `body` stores if it is admitted. The fields `own` and `note` hold
+/// values with the label `earlier`.
 fn store(body: &str, earlier: Label) -> Stored {
+    run(body, earlier).unwrap_or_else(|| panic!("{body} is refused"))
+}
+
+/// Runs `body` as Alice in both machines. Returns nothing if both refuse it.
+fn run(body: &str, earlier: Label) -> Option<Stored> {
     let compiled = compile_pattern(&SOURCE.replace("BODY", body));
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let verified = verify_plan(&plan).unwrap();
@@ -106,8 +112,14 @@ fn store(body: &str, earlier: Label) -> Stored {
             let [Some(state), Some(input)] = inputs else {
                 continue;
             };
-            let label = if name == "own" { &previous } else { &public };
-            let value = Value::Number(Number::new(1.));
+            let label = match name.as_str() {
+                "own" | "note" => &previous,
+                _ => &public,
+            };
+            let value = match name.as_str() {
+                "note" => Value::Text("Rye".into()),
+                _ => Value::Number(Number::new(1.)),
+            };
             fields.insert(FieldId(field), Datum::new(value, label.clone()));
             for id in [state, input] {
                 world
@@ -173,10 +185,9 @@ fn store(body: &str, earlier: Label) -> Stored {
         65_536,
     )
     .unwrap();
-    expected.result.unwrap();
-    let run = evaluator
-        .run_handler(handler, args, 1, &mut labels, 65_536)
-        .unwrap();
+    let run = evaluator.run_handler(handler, args, 1, &mut labels, 65_536);
+    assert_eq!(run.is_err(), expected.result.is_err(), "{body}");
+    let run = run.ok()?;
 
     let readers = |label: &TimedLabel| labels.resolve(label).unwrap().confidentiality().to_vec();
     let name = |relation: &RelationId, field: &FieldId| {
@@ -211,7 +222,7 @@ fn store(body: &str, earlier: Label) -> Stored {
             changes => panic!("{body}: {changes:?}"),
         }
     }
-    stored
+    Some(stored)
 }
 
 #[test]
@@ -259,4 +270,32 @@ fn a_private_write_does_not_limit_a_shared_write_beside_it() {
             assert_eq!(stored.fields["open"], everyone(), "{body} {earlier}");
         }
     }
+}
+
+/// Alice replaces a value without a look at it. What she reads before that
+/// counts as it does for each write.
+#[test]
+fn what_a_handler_reads_of_a_private_place_still_limits_its_writes() {
+    let body = "s.own = s.own + value;";
+    assert_eq!(store(body, user(ACTOR)).fields["own"], only(ACTOR));
+    assert!(run(body, user("bob")).is_none());
+
+    // The shared value would tell everybody about the private one.
+    for body in [
+        "s.own = s.own + value; s.open = value;",
+        "s.open = s.own;",
+        "if (s.own > 0) s.open = value;",
+    ] {
+        assert!(run(body, user(ACTOR)).is_none(), "{body}");
+    }
+}
+
+/// An edit holds the length of the text before it, and the field keeps the
+/// history of its text.
+#[test]
+fn a_private_text_is_written_only_by_a_person_who_may_read_it() {
+    let body = "s.note = 'Oat';";
+    assert_eq!(store(body, Label::default()).fields["note"], only(ACTOR));
+    assert_eq!(store(body, user(ACTOR)).fields["note"], only(ACTOR));
+    assert!(run(body, user("bob")).is_none());
 }

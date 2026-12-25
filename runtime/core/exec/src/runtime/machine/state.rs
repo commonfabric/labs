@@ -1115,6 +1115,7 @@ impl Machine<'_, '_, '_> {
         // Prior field labels bound the observation of atomic admission.
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
+                && !self.plan.replaces_unseen(key.relation, *field)
                 && let Some(previous) = previous_field_label(self.snapshot, key, *field)
                     .cloned()
                     .or_else(|| {
@@ -1194,11 +1195,13 @@ impl Machine<'_, '_, '_> {
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(Failure::write_refused(&entry.site));
                 }
+                self.keep_readers(key.relation, Some(*field), &mut value.label)?;
             } else {
                 self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
                 Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
+                self.keep_readers(key.relation, None, &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
                     self.join_write(self.branch.clone().as_ref(), value)?;
                     self.stamp_field(&entry.site, value)?;
@@ -1209,6 +1212,7 @@ impl Machine<'_, '_, '_> {
                         &value.label,
                         &entry.site,
                     )?;
+                    self.keep_readers(key.relation, Some(*field), &mut value.label)?;
                 }
             }
         }
@@ -1223,6 +1227,26 @@ impl Machine<'_, '_, '_> {
             }
         }
         self.overlay.staged = changes;
+        Ok(())
+    }
+
+    /// Adds the readers that the place declares through the acting person.
+    /// Admission comes first, so they do not limit the event's other writes.
+    fn keep_readers(
+        &mut self,
+        relation: RelationId,
+        field: Option<FieldId>,
+        label: &mut TimedLabel,
+    ) -> Step<()> {
+        for policy in self.plan.stored_readers(relation, field) {
+            let readers = self
+                .environment
+                .world
+                .policies
+                .get(&policy)
+                .ok_or_else(Failure::policy_unavailable)?;
+            *label = self.labels.declare(label, readers)?;
+        }
         Ok(())
     }
 
