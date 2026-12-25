@@ -168,6 +168,12 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// The source of the parameters, whose defaults the function computes, and
+    /// of the body.
+    pub fn span(self) -> Span {
+        Span::new(self.params.span.start, self.body.span.end)
+    }
+
     /// The value of the `return` that ends the body, also inside a block.
     pub fn last_returned(self) -> Option<&'a Expression<'a>> {
         let mut statements = &self.body.statements;
@@ -178,6 +184,34 @@ impl<'a> Body<'a> {
             Statement::ReturnStatement(st) => st.argument.as_ref(),
             _ => self.returned(),
         }
+    }
+
+    /// Every value that the body can return, and the number of statements in it.
+    pub fn results(self) -> (Vec<&'a Expression<'a>>, usize) {
+        let mut found = vec![];
+        let mut count = 0;
+        let mut rest: Vec<&'a Statement<'a>> = self.body.statements.iter().collect();
+        while let Some(statement) = rest.pop() {
+            count += 1;
+            match statement {
+                Statement::ExpressionStatement(st) if self.expression => found.push(&st.expression),
+                Statement::ReturnStatement(st) => found.extend(&st.argument),
+                Statement::BlockStatement(st) => rest.extend(&st.body),
+                Statement::IfStatement(st) => {
+                    rest.push(&st.consequent);
+                    rest.extend(&st.alternate);
+                }
+                Statement::SwitchStatement(st) => {
+                    rest.extend(st.cases.iter().flat_map(|case| &case.consequent))
+                }
+                Statement::ForStatement(st) => rest.push(&st.body),
+                Statement::ForOfStatement(st) => rest.push(&st.body),
+                Statement::WhileStatement(st) => rest.push(&st.body),
+                Statement::DoWhileStatement(st) => rest.push(&st.body),
+                _ => {}
+            }
+        }
+        (found, count)
     }
 
     /// The value of a body that has only an expression or ends in a `return`.
@@ -265,7 +299,7 @@ impl<'a> Graph<'a, '_> {
                 // handlers can still be explained as standalone declarations.
                 continue;
             };
-            let mut pending = vec![(file, body.body.span)];
+            let mut pending = vec![(file, body.span())];
             while let Some((file, span)) = pending.pop() {
                 let source = &self.sources[file.as_str()];
                 for (_, symbol) in source.refs.range(span.start..span.end) {
@@ -358,7 +392,7 @@ impl<'a> Graph<'a, '_> {
             if !visited.insert(state.clone()) {
                 continue;
             }
-            let span = body.body.span;
+            let span = body.span();
             let source = &self.sources[file.as_str()];
             for (_, (owner, name)) in self
                 .facts
@@ -436,7 +470,7 @@ impl<'a> Graph<'a, '_> {
                 if let Some(f) = self.helper(&k)
                     && seen.insert(k.clone())
                 {
-                    todo.push((file.clone(), f.body.span))
+                    todo.push((file.clone(), f.span()))
                 }
                 free.insert(k);
             }

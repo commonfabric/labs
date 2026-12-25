@@ -12629,6 +12629,9 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
 #[path = "lowering/arrays.rs"]
 mod arrays;
 
+#[path = "lowering/parameters.rs"]
+mod parameters;
+
 #[path = "lowering/matches.rs"]
 mod matches;
 

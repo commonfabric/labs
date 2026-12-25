@@ -1193,7 +1193,11 @@ impl<'a> Checker<'a, '_> {
             if let Some(w) = target {
                 self.require(&t, w, el.span())?
             }
-            types.push(t.wide());
+            let ty = match t {
+                T::Optional(item) => item.wide().optional(),
+                t => t.wide(),
+            };
+            types.push((ty, el.as_expression().map(in_place).unwrap_or_default()));
         }
         if let Some(T::Tuple(ts)) = expected {
             if ts.len() != types.len() {
@@ -1208,10 +1212,14 @@ impl<'a> Checker<'a, '_> {
         let mut t = ts
             .next()
             .ok_or_else(|| self.bad(a.span, "write an element type for the empty array"))?;
-        for x in ts {
-            t = self.join(t, x, a.span)?
+        for (ty, written) in ts {
+            // Entries of one type are the common case.
+            if t.0 != ty {
+                t.0 = self.join_values((t.0, &t.1), (ty, &written), a.span)?;
+            }
+            t.1 = both(t.1, written);
         }
-        Ok(t.array())
+        Ok(t.0.array())
     }
     fn equality_overlap(&mut self, l: &Ty, r: &Ty) -> Result<bool> {
         for (value, other) in [(l, r), (r, l)] {
@@ -1562,7 +1570,10 @@ impl<'a> Checker<'a, '_> {
                 if op == "??" {
                     match a {
                         T::Undefined => b,
-                        T::Optional(value) => c.join((*value).clone(), b, s)?,
+                        T::Optional(value) => {
+                            let left = (&l.left, (*value).clone());
+                            c.one_of(left, (&l.right, b), expected, s)?
+                        }
                         // The fallback is never used.
                         value => value,
                     }
@@ -1586,7 +1597,7 @@ impl<'a> Checker<'a, '_> {
                     match a.present() {
                         // The left side is never truthy.
                         T::Undefined | T::Null => b,
-                        value => c.join(value, b, s)?,
+                        value => c.one_of((&l.left, value), (&l.right, b), expected, s)?,
                     }
                 } else {
                     c.join(a.wide(), b.wide(), s)?
@@ -1619,25 +1630,7 @@ impl<'a> Checker<'a, '_> {
                     None => c.expr(&x.consequent, Some(&b))?,
                 };
                 c.session_guard = guard;
-                // Preserve optional members when the other arm supplies
-                // only the required fields of a wider record.
-                if let (T::Record(left), T::Record(right)) = (&a, &b)
-                    && left.len() > right.len()
-                    && c.assignable(&b, &a)?
-                    && c.assignable(&a, &b)?
-                {
-                    return Ok(a);
-                }
-                // Two records can differ in a field that the declared type
-                // allows both to have, such as one that can be `null`.
-                match (c.join(a.clone(), b.clone(), s), expected) {
-                    (Err(_), Some(declared))
-                        if c.assignable(&a, declared)? && c.assignable(&b, declared)? =>
-                    {
-                        declared.clone()
-                    }
-                    (joined, _) => joined?,
-                }
+                c.one_of((&x.consequent, a), (&x.alternate, b), expected, s)?
             }
             AssignmentExpression(a) => {
                 let left = a

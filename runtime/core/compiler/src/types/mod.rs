@@ -238,7 +238,7 @@ impl Ty {
     fn array(self) -> Self {
         Self::Array(self.into(), Mode::Mutable)
     }
-    fn optional(self) -> Self {
+    pub(crate) fn optional(self) -> Self {
         if matches!(self, Self::Optional(_) | Self::Undefined) {
             self
         } else {
@@ -1096,6 +1096,143 @@ pub(crate) fn check<'a>(
     }
     Ok(c.facts)
 }
+/// The expressions that write a value in place. None are given for a value that
+/// comes from somewhere else, such as a variable or a call.
+type Written<'e, 'a> = Vec<&'e Expression<'a>>;
+
+/// The expressions of which `e` gives one. `null` and `undefined` count too.
+fn in_place<'e, 'a>(e: &'e Expression<'a>) -> Written<'e, 'a> {
+    let mut found = vec![];
+    let mut open = vec![e];
+    while let Some(e) = open.pop() {
+        match e.get_inner_expression() {
+            Expression::ConditionalExpression(c) => open.extend([&c.consequent, &c.alternate]),
+            e => found.push(e),
+        }
+    }
+    found
+}
+
+/// The expressions that write one of two values in place.
+fn both<'e, 'a>(mut some: Written<'e, 'a>, others: Written<'e, 'a>) -> Written<'e, 'a> {
+    if some.is_empty() || others.is_empty() {
+        return vec![];
+    }
+    some.extend(others);
+    some
+}
+
+/// Whether `e` writes `null` or `undefined`.
+fn writes_nothing(e: &Expression) -> bool {
+    match e {
+        Expression::NullLiteral(_) => true,
+        Expression::Identifier(id) => id.name == "undefined",
+        _ => false,
+    }
+}
+
+/// Whether each record that the expressions give is written there.
+fn writes_record(written: &[&Expression]) -> bool {
+    let mut values = written.iter().filter(|e| !writes_nothing(e)).peekable();
+    values.peek().is_some() && values.all(|e| matches!(e, Expression::ObjectExpression(_)))
+}
+
+/// What each of the expressions, which write records, writes for the field
+/// `name`.
+fn field_of<'e, 'a>(records: &[&'e Expression<'a>], name: &str) -> Written<'e, 'a> {
+    let mut found = vec![];
+    for &record in records.iter().filter(|e| !writes_nothing(e)) {
+        let Expression::ObjectExpression(record) = record else {
+            return vec![];
+        };
+        let last = record.properties.iter().rev().find(|p| match p {
+            ObjectPropertyKind::ObjectProperty(p) => p.key.static_name().is_some_and(|n| n == name),
+            ObjectPropertyKind::SpreadProperty(_) => true,
+        });
+        let Some(ObjectPropertyKind::ObjectProperty(property)) = last else {
+            return vec![];
+        };
+        found.extend(in_place(&property.value));
+    }
+    found
+}
+
+/// What each of the expressions, which write lists, writes for the item at
+/// `place`, or for all items.
+fn items_of<'e, 'a>(lists: &[&'e Expression<'a>], place: Option<usize>) -> Written<'e, 'a> {
+    let mut found = vec![];
+    for &list in lists.iter().filter(|e| !writes_nothing(e)) {
+        let Expression::ArrayExpression(list) = list else {
+            return vec![];
+        };
+        for (n, item) in list.elements.iter().enumerate() {
+            let Some(item) = item.as_expression() else {
+                return vec![];
+            };
+            if place.is_none_or(|place| place == n) {
+                found.extend(in_place(item));
+            }
+        }
+    }
+    found
+}
+
+/// Whether `all` names a field, at any depth, that a value of type `some` could
+/// have although `some` does not name it. TypeScript knows that a record lacks
+/// the field if the record is written in place. One of the two types is
+/// assignable to the other.
+fn leaves_out(some: &Ty, all: &Ty, given: &[&Expression]) -> bool {
+    let (some, all) = (some.present(), all.present());
+    if some == all {
+        return false;
+    }
+    match (&some, &all) {
+        (T::Row(..), T::Row(..)) => false,
+        (T::Array(some, _), T::Array(all, _)) => leaves_out(some, all, &items_of(given, None)),
+        (T::Tuple(some), T::Tuple(all)) => {
+            let mut items = some.iter().zip(all.iter()).enumerate();
+            items.any(|(n, (some, all))| leaves_out(some, all, &items_of(given, Some(n))))
+        }
+        (T::Record(some) | T::Row(_, some), T::Record(all) | T::Row(_, all)) => {
+            let absent = writes_record(given);
+            all.iter().any(|(name, field)| match some.get(name) {
+                None => !absent,
+                Some(own) if own.ty == field.ty => false,
+                Some(own) => leaves_out(&own.ty, &field.ty, &field_of(given, name)),
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `joined` leaves out a field of `declared`, at any depth, that `value`
+/// has.
+fn loses(joined: &Ty, declared: &Ty, value: &Ty) -> bool {
+    match (joined.present(), declared.present(), value.present()) {
+        (T::Array(joined, _), T::Array(declared, _), T::Array(value, _)) => {
+            loses(&joined, &declared, &value)
+        }
+        (T::Tuple(joined), T::Tuple(declared), T::Tuple(value)) => joined
+            .iter()
+            .zip(declared.iter().zip(value.iter()))
+            .any(|(joined, (declared, value))| loses(joined, declared, value)),
+        (joined, declared, value) => {
+            let (Some(joined), Some(declared), Some(value)) =
+                (joined.fields(), declared.fields(), value.fields())
+            else {
+                return false;
+            };
+            declared
+                .iter()
+                .any(|(name, field)| match (joined.get(name), value.get(name)) {
+                    (None, Some(_)) => true,
+                    (Some(joined), Some(value)) => loses(&joined.ty, &field.ty, &value.ty),
+                    _ => false,
+                })
+        }
+    }
+}
+
 impl<'a> Checker<'a, '_> {
     fn source(&self) -> &Source<'a> {
         &self.sources[self.file.as_str()]
@@ -1142,12 +1279,17 @@ impl<'a> Checker<'a, '_> {
         self.source().symbol(&self.file, id)
     }
     fn origin(&self, id: &IdentifierReference) -> Option<Origin> {
-        let (file, s) = self.symbol(id)?;
+        self.origin_in(&self.file, id)
+    }
+    /// What the name `id` in the module `file` stands for.
+    fn origin_in(&self, file: &str, id: &IdentifierReference) -> Option<Origin> {
+        let source = &self.sources[file];
+        let (file, s) = source.symbol(file, id)?;
         Some(
-            self.source()
+            source
                 .origins
                 .get(&s)
-                .filter(|o| !matches!(o, Origin::Other) && !self.source().decls.contains_key(&s))
+                .filter(|o| !matches!(o, Origin::Other) && !source.decls.contains_key(&s))
                 .cloned()
                 .unwrap_or(Origin::Local(file, s)),
         )
@@ -1242,7 +1384,12 @@ impl<'a> Checker<'a, '_> {
         if self.assignable(a, b)? {
             Ok(())
         } else {
-            let mut message = format!("{} is not assignable to {}", a.plan(), b.plan());
+            // Both can be absent, or only `b`, so that is not the reason.
+            let (value, target) = match b {
+                T::Optional(target) => (a.without_absence(), (**target).clone()),
+                _ => (a.clone(), b.clone()),
+            };
+            let mut message = format!("{} is not assignable to {}", value.plan(), target.plan());
             if let (T::Array(x, from), T::Array(y, to)) = (a, b)
                 && *to != Mode::Readonly
                 && self.assignable(x, y)?
@@ -1418,11 +1565,77 @@ impl<'a> Checker<'a, '_> {
             })
         })
     }
+    /// The type of an expression that gives the value of `left` or of `right`.
+    /// One of two records can leave out optional fields of the other, or of the
+    /// record that `expected` declares.
+    fn one_of(
+        &mut self,
+        (left, a): (&Expression<'a>, Ty),
+        (right, b): (&Expression<'a>, Ty),
+        expected: Option<&Ty>,
+        s: Span,
+    ) -> Result<Ty> {
+        let (wrote_a, wrote_b) = (in_place(left), in_place(right));
+        let joined = self.join_values((a.clone(), &wrote_a), (b.clone(), &wrote_b), s);
+        let Some(declared) = expected else {
+            return joined;
+        };
+        // Without a declared type, a field that only one record has is lost.
+        let reads_declared = match &joined {
+            Ok(joined) => {
+                matches!(joined, T::Record(_) | T::Array(..) | T::Tuple(_))
+                    && [&a, &b].iter().any(|value| loses(joined, declared, value))
+            }
+            // Two records can differ in a field that the declared type allows
+            // both to have, such as one that can be `null`.
+            Err(_) => true,
+        };
+        if reads_declared && self.assignable(&a, declared)? && self.assignable(&b, declared)? {
+            return Ok(match joined {
+                Ok(_) => declared.present(),
+                Err(_) => declared.clone(),
+            });
+        }
+        joined
+    }
+
     fn join(&mut self, a: Ty, b: Ty, s: Span) -> Result<Ty> {
-        if self.assignable(&a, &b)? {
+        self.join_values((a, &[]), (b, &[]), s)
+    }
+
+    /// The type of a value that has the type `a` or `b`. Each comes with the
+    /// expressions that write such a value in this place.
+    fn join_values(
+        &mut self,
+        (a, wrote_a): (Ty, &[&Expression<'a>]),
+        (b, wrote_b): (Ty, &[&Expression<'a>]),
+        s: Span,
+    ) -> Result<Ty> {
+        // If one of two records can leave out optional fields of the other,
+        // TypeScript takes the type with fewer fields. For a record that is
+        // written here it knows that the fields are absent, and takes the other.
+        let (x, y) = (a.present(), b.present());
+        for (all, some, written) in [(&x, &y, wrote_b), (&y, &x, wrote_a)] {
+            if let (T::Record(fields), T::Record(fewer)) = (all, some)
+                && fields.len() > fewer.len()
+                && self.assignable(some, all)?
+                && self.assignable(all, some)?
+            {
+                let joined = if writes_record(written) { all } else { some };
+                let ty = match a.admits_null() || b.admits_null() {
+                    true => T::Nullable(joined.clone().into()),
+                    false => joined.clone(),
+                };
+                let absent = a != a.without_absence() || b != b.without_absence();
+                return Ok(if absent { ty.optional() } else { ty });
+            }
+        }
+        // TypeScript reads no field through the joined type that one of the two
+        // leaves out.
+        if self.assignable(&a, &b)? && !leaves_out(&a, &b, wrote_a) {
             return Ok(b);
         }
-        if self.assignable(&b, &a)? {
+        if self.assignable(&b, &a)? && !leaves_out(&b, &a, wrote_b) {
             return Ok(a);
         }
         if a == T::Undefined {

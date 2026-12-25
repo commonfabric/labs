@@ -835,10 +835,41 @@ impl<'a> Lower<'a, '_> {
             f.slots.insert("$issueOwner".into(), row.clone());
         }
         for (param, value) in body.params.items.iter().zip(args) {
-            if param.initializer.is_some() || param.optional {
+            if param.optional {
                 return Err(f.fail("use fixed callback parameters"));
             }
-            self.bind_value(f, &param.pattern, value.clone())?;
+            let mut value = value.clone();
+            // As for the argument of a named function.
+            let place = (f.file.clone(), param.pattern.span().start);
+            if param.type_annotation.is_some()
+                && let Some(declared) = self.graph.facts.bindings.get(&place).cloned()
+            {
+                let declared = match param.initializer {
+                    Some(_) => declared.optional(),
+                    None => declared,
+                };
+                value = self.record_argument(f, value, &declared, None)?;
+            }
+            if let Some(default) = &param.initializer
+                && let TypeDef::Optional { value: ty } = self.plan.types[value.ty.0 as usize]
+            {
+                // The default can lack optional fields of the declared type.
+                let ty = match self.graph.facts.bindings.get(&place) {
+                    Some(declared)
+                        if param.type_annotation.is_some()
+                            && matches!(self.plan.types[ty.0 as usize], TypeDef::Record { .. }) =>
+                    {
+                        let declared = declared.clone();
+                        let declared = self.scalar(&declared)?;
+                        self.with_fields(&f.file, declared, ty, &[])?
+                    }
+                    _ => ty,
+                };
+                value = self.value_or(f, value, (ty, None), param.span, |this, inner| {
+                    this.expected(inner, default, ty)
+                })?;
+            }
+            self.bind_value(f, &param.pattern, value)?;
         }
         Ok(())
     }
@@ -882,6 +913,11 @@ impl<'a> Lower<'a, '_> {
                     .error(file, cb.span(), "PLAN-4", "expected a comparator"));
             }
         };
+        if let Some(param) = body.params.items.iter().find(|p| p.initializer.is_some()) {
+            let message = "A comparator cannot give a default. Test for `undefined` in its body, \
+                           as in `(a ?? 0) - (b ?? 0)`.";
+            return Err(self.graph.error(&module, param.span, "PLAN-61", message));
+        }
         let mut f = self.frame(&module, true);
         f.in_turn = true;
         let mut elements = function::Allocations::default();
@@ -985,8 +1021,8 @@ impl<'a> Lower<'a, '_> {
         index: usize,
         arguments: &[Argument],
     ) -> bool {
-        // A later argument must not mutate the relation between evaluation
-        // of the snapshot and entry into the helper.
+        // A later argument or a default must not mutate the relation between
+        // the evaluation of the snapshot and the lookup.
         fn read(e: &Expression) -> bool {
             match e.get_inner_expression() {
                 Expression::Identifier(_)
@@ -997,9 +1033,22 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             }
         }
+        fn taken(pattern: &BindingPattern) -> bool {
+            match pattern {
+                BindingPattern::BindingIdentifier(_) => true,
+                BindingPattern::AssignmentPattern(a) => read(&a.right) && taken(&a.left),
+                BindingPattern::ObjectPattern(o) => o.properties.iter().all(|p| taken(&p.value)),
+                BindingPattern::ArrayPattern(a) => a.elements.iter().flatten().all(taken),
+            }
+        }
         if !arguments[index + 1..]
             .iter()
             .all(|arg| arg.as_expression().is_some_and(read))
+            || !body
+                .params
+                .items
+                .iter()
+                .all(|param| param.initializer.as_deref().is_none_or(read) && taken(&param.pattern))
         {
             return false;
         }
@@ -1040,7 +1089,7 @@ impl<'a> Lower<'a, '_> {
         } {
             return false;
         }
-        let span = body.body.span;
+        let span = body.span();
         self.graph.sources[file]
             .refs
             .range(span.start..span.end)
@@ -2320,7 +2369,7 @@ impl<'a> Lower<'a, '_> {
             && !writes
             && let Expression::ArrowFunctionExpression(cb) = arg.get_inner_expression()
         {
-            let span = cb.body.span;
+            let span = Body::arrow(cb).span();
             let mut reads = Map::new();
             for (_, m) in self.graph.sources[f.file.as_str()]
                 .accesses

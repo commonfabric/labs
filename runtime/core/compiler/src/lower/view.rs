@@ -2374,13 +2374,13 @@ impl<'a> Lower<'a, '_> {
             if param.initializer.is_some() {
                 return Err(f.fail("use declared defaults"));
             }
-            f.bind(&param.pattern, Binding::State)?;
+            self.bind_fields(&mut f, &param.pattern, Binding::State)?;
         }
         if let Some(param) = body.params.items.get(1) {
             if param.initializer.is_some() {
                 return Err(f.fail("use the supplied pattern context"));
             }
-            f.bind(&param.pattern, Binding::Context)?;
+            self.bind_fields(&mut f, &param.pattern, Binding::Context)?;
         }
         // A role read implicitly uses the viewer. Compaction removes unused parameters.
         if body.params.items.len() > 1
