@@ -5597,7 +5597,8 @@ async fn connect_reply(
     let base = parse_lenient(&format!("cf://{}/{}", server.addr, did(&card.0)), None).unwrap();
     let named = at(&base, Entity::Row(card.1), vec![]).unwrap();
     let argument = serde_json::json!({"card":named.to_string()});
-    let event = std::array::from_fn(|i| app.1[i] ^ card.1[i]);
+    // Two instances can connect each other, so the order counts.
+    let event = std::array::from_fn(|i| app.1[i] ^ card.1[(i + 1) % 32]);
     verb_reply(server, dir, (space, app.1), "connect", argument, event).await
 }
 
@@ -5947,8 +5948,13 @@ export const Page = pattern((s:PatternState<State>)=>({
             ""
         };
         let page = pattern(&mut owner, near, &source.replace("EDITOR", editor), 6).await;
-        let app = instance(&mut owner, near, &page, 7, &[]).await;
-        call_connect(&server, dir.path(), near, app, middle).await;
+        // A page with a text editor reads another instance only through an input.
+        let bound = [("card", Value::Ref(middle.1))];
+        let bound = if editing { &bound[..] } else { &[] };
+        let app = instance(&mut owner, near, &page, 7, bound).await;
+        if !editing {
+            call_connect(&server, dir.path(), near, app, middle).await;
+        }
         for dropped in [false, true] {
             if dropped {
                 let without = note.replace(", name:s.title", "");
