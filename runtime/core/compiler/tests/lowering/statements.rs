@@ -563,12 +563,53 @@ fn the_type_of_a_result_covers_each_end_of_a_handler() {
     for body in [
         "if (s.gate) return 1; return s.out;",
         "if (s.gate) return { kind: 'a', n: 1 } as const; return { kind: 'b', text: s.out } as const;",
+        "if (s.gate) return { n: 1, kind: 'a' } as const; return { text: s.out, kind: 'b' } as const;",
     ] {
         let (ty, missing) = result(&handler(body));
         assert!(
             matches!(ty, TypeDef::Union { .. }) && !missing,
             "{body} {ty:?}"
         );
+    }
+}
+
+/// A result can have the type `1` for a field that the state declares as a number.
+/// That changes the order in which the checker lists the records of the union.
+#[test]
+fn a_result_numbers_its_records_as_the_state_does() {
+    for (a, b) in [("number", "string"), ("string", "number")] {
+        let value = |ty| if ty == "number" { "1" } else { "'x'" };
+        let source = format!(
+            "import {{ handler, pattern, type Default, type PatternState }} from '@commonfabric/pattern-language';
+type Step = {{ by: {a}; kind: 'a' }} | {{ by: {b}; kind: 'b'; more: string }};
+type State = {{ steps: Default<{{ step: Step }}[], []>; gate: Default<boolean, false> }};
+const add = handler<void, State>((_, s) => {{
+  const more = {{ more: 'm' }};
+  s.steps.push({{ step: {{ ...more, by: {}, kind: 'b' }} }});
+  if (s.gate) return {{ by: {}, kind: 'a' }} as const;
+  return {{ by: {}, kind: 'b', more: 'm' }} as const;
+}});
+export default pattern((s: PatternState<State>) => ({{ add: add(s), steps: s.steps.length }}));",
+            value(b),
+            value(a),
+            value(b),
+        );
+        let (_, plan) = accepted(&request(&source));
+        verify_plan(&plan).unwrap();
+        // The place of the record with three fields.
+        let longer = |ty: &TypeDef| {
+            let TypeDef::Union { cases } = ty else {
+                return None;
+            };
+            let mut cases = cases.iter();
+            cases.find_map(|(tag, case)| match &plan.types[case.0 as usize] {
+                TypeDef::Record { fields } if fields.len() == 3 => Some(*tag),
+                _ => None,
+            })
+        };
+        let places: Vec<_> = plan.types.iter().filter_map(longer).collect();
+        assert!(places.len() > 1, "{places:?}");
+        assert!(places.iter().all(|tag| *tag == places[0]), "{places:?}");
     }
 }
 

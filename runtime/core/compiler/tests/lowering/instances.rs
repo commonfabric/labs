@@ -205,6 +205,12 @@ export default pattern((s: PatternState<State>) => ({{ add: add(s), [UI]: <ul>{{
             "`title` does not have the type that this interface asks for: String is not \
              assignable to Number",
         ),
+        // The missing `note` is optional, so it is not the reason.
+        (
+            "note?: string; title: number",
+            "title: s.name",
+            "`title` does not have the type",
+        ),
     ] {
         let found = refused(&source(shown, output), "Type error");
         assert_eq!(found.line, 6, "{found:?}");
@@ -254,4 +260,15 @@ export default pattern((s: PatternState<State>) => ({{ set: set(s) }}));"#
         assert_eq!(found.line, 6, "{found:?}");
         assert!(found.message.contains(reason), "{found:?}");
     }
+    // The type of a reference that passes nothing can be `void`.
+    let nothing = source("", "count: Default<number, 0>").modules["main.tsx"].replace(
+        "PatternRef<{  }, { title: string }>",
+        "PatternRef<void, { title: number }>",
+    );
+    assert!(nothing.contains("PatternRef<void"), "{nothing}");
+    let found = refused(&request(&nothing), "Type error");
+    assert!(
+        found.message.contains("`title` does not have the type"),
+        "{found:?}"
+    );
 }
