@@ -69,7 +69,9 @@ and like the comparison it finds nothing to do on `main`.
 
 A pattern with the same plan in both commits is `unchanged`, and nothing is
 saved. A pattern is `unchecked`, with a warning, where the base commit does not
-have it or the changed server refuses to install the earlier plan.
+have it, or where the changed server would update the earlier plan but not
+install it. If the server cannot even read the earlier plan, the update is
+`refused`, as in a deployment.
 
 Two cases are not covered. A deployment can run a version from before the base
 commit, for example where its last releases failed. It then skips the versions

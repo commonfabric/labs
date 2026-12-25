@@ -4,7 +4,11 @@ import { join } from "@std/path";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { compilerPath } from "./check-row-patterns.ts";
-import { fault, results, urgentDifferences } from "./check-system-patterns.ts";
+import {
+  declaredDifferences,
+  fault,
+  results,
+} from "./check-system-patterns.ts";
 
 /** A pattern whose stored text has the type `note`. */
 const source = (note: string) => `
@@ -38,7 +42,7 @@ async function compared(earlier: string, later: string) {
       await Deno.writeTextFile(join(directories[at], "main.tsx"), text);
     }
     const compiler = await compilerPath();
-    return await urgentDifferences(directories, [compiler, compiler]);
+    return await declaredDifferences(directories, [compiler, compiler]);
   } finally {
     await Deno.remove(root, { recursive: true });
   }
@@ -95,8 +99,19 @@ test the_versions_of_the_base_commit_are_updated ... FAILED
     );
   });
 
-  it("finds nothing where the later version has no such difference", async () => {
-    expect(await compared(source("string"), source("number"))).toEqual([]);
+  it("finds a field whose type changed", async () => {
+    const differences = await compared(source("string"), source("number"));
+    expect(differences).toContainEqual({
+      at: "field entry#default/PerSpace.note",
+      kind: "stored data",
+      part: "field type",
+      plan: "entry#default",
+      urgent: false,
+    });
+  });
+
+  it("finds nothing between equal versions", async () => {
+    expect(await compared(source("string"), source("string"))).toEqual([]);
   });
 
   it("finds nothing where the later version does not compile", async () => {

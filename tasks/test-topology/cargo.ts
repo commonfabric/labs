@@ -409,6 +409,7 @@ function compilerInputs(built: Built): string[] {
 function systemPatternInputs(built: Built): string[] {
   return [
     ...compilerInputs(built),
+    `${CORE}/server/src/directory/source.rs`,
     `${CORE}/server/src/directory/system.rs`,
     `${CORE}/server/src/directory/system/`,
     `${CORE}/server/tests/system_update.rs`,

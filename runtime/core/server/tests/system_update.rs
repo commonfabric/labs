@@ -11,10 +11,14 @@ use commonfabric_core_compiler::{
     compile_in_process,
 };
 use commonfabric_core_identity::SigningKey;
-use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_ir::{
+    bundle::content_hash,
+    plan::{PlanHash, decode_executable},
+};
 use commonfabric_core_server::directory::system::{
     HOME_ROOT, PROPOSALS, Pattern, publish_at, published,
 };
+use commonfabric_core_verify::{PlanRejection, PlanSchema, REFUSED, UNDECLARED};
 
 /// The patterns that a start publishes, with their directories in
 /// `patterns/system/`.
@@ -166,6 +170,23 @@ fn an_update_names_only_the_pattern_that_was_refused() {
     assert!(reason.starts_with(expected), "{reason}");
 }
 
+/// A deployment can have a plan that this server would not install. The server
+/// updates it only where it still reads the declarations of that plan.
+#[test]
+fn an_update_from_a_plan_that_the_server_refuses_is_not_passed_over() {
+    let mut modules = PROPOSALS.request.modules.clone();
+    let source = modules.get_mut("main.tsx").unwrap();
+    *source = source.replace("Agent proposals", "Offers");
+    let earlier = version(&PROPOSALS, modules);
+    assert_eq!(update(&earlier, &PROPOSALS), "updated");
+    REFUSED.lock().unwrap().insert(earlier.hash());
+    let result = update(&earlier, &PROPOSALS);
+    assert!(result.starts_with("unchecked: "), "{result}");
+    UNDECLARED.lock().unwrap().insert(earlier.hash());
+    let result = update(&earlier, &PROPOSALS);
+    assert!(result.starts_with("refused: [unavailable] "), "{result}");
+}
+
 /// The task sets both variables. It reads the line that this prints for each
 /// pattern.
 #[test]
@@ -188,21 +209,34 @@ fn the_versions_of_the_base_commit_are_updated() {
     assert!(complete);
 }
 
+/// Checks the earlier plan as an update checks the installed one. This has
+/// fewer rules than an install, so a server can update a plan that it would not
+/// install any more.
+fn installed(earlier: &Pattern) -> Result<(), PlanRejection> {
+    let links = earlier.compiled.links.iter().map(|link| {
+        let plan = decode_executable(&link.plan_bytes).unwrap();
+        (PlanHash(link.plan_hash), plan)
+    });
+    let links: Vec<_> = links.collect();
+    PlanSchema::stored_bundle(&earlier.plan, earlier.hash(), &links).map(drop)
+}
+
 /// Updates a deployment that has the earlier version, and says what came of it.
 fn update(earlier: &Pattern, pattern: &Pattern) -> String {
-    if earlier.hash() == pattern.hash() {
-        return "unchanged".into();
-    }
     let root = tempfile::tempdir().unwrap();
     let key = SigningKey::generate().unwrap();
-    // A server replaces an installed plan that its verifier refuses, but a new
-    // deployment cannot get such a plan.
     if let Err(error) = publish_at(root.path(), &key, &[earlier]) {
-        return format!("unchecked: Cannot install the earlier version: {error}");
+        return match installed(earlier) {
+            Ok(()) => format!("unchecked: Cannot install the earlier version: {error}"),
+            Err(reason) => {
+                format!("refused: [unavailable] Cannot read the installed plan: {reason:?}")
+            }
+        };
     }
     let refused = publish_at(root.path(), &key, &[pattern]).unwrap();
     match refused.get(pattern.name()) {
         Some(reason) => format!("refused: {reason}"),
+        None if earlier.hash() == pattern.hash() => "unchanged".into(),
         None => "updated".into(),
     }
 }

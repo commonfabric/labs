@@ -82,11 +82,11 @@ export function fault(
 
 /**
  * Compiles the entry `main.tsx` of both directories, the later one with the
- * lock of the earlier one, and returns the differences to look at first.
- * Returns none where the later one does not compile with that lock. The
- * refusal then says why.
+ * lock of the earlier one, and returns the differences between their
+ * declarations, the urgent ones first. Returns none where the later one does
+ * not compile with that lock. The refusal then says why.
  */
-export async function urgentDifferences(
+export async function declaredDifferences(
   [earlier, later]: [string, string],
   [before, after]: [string, string],
 ): Promise<Difference[]> {
@@ -102,7 +102,8 @@ export async function urgentDifferences(
     const compared: { differences: Difference[] } = JSON.parse(
       await must(after, ["--compare", old, next]),
     );
-    return compared.differences.filter(({ urgent }) => urgent);
+    const declared = compared.differences.filter(({ kind }) => kind !== "code");
+    return declared.sort((a, b) => Number(b.urgent) - Number(a.urgent));
   } finally {
     await Deno.remove(temp, { recursive: true });
   }
@@ -164,7 +165,10 @@ async function main() {
       const directories = [tree, REPO_ROOT].map((root) =>
         join(root, SYSTEM, directory)
       ) as [string, string];
-      const differences = await urgentDifferences(directories, [before, after]);
+      const differences = await declaredDifferences(
+        directories,
+        [before, after],
+      );
       refused.push({ refusal: result, differences });
     }
   });

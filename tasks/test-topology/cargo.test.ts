@@ -89,6 +89,7 @@ describe("cargo", () => {
       for (
         const file of [
           "patterns/system/home/model.ts",
+          "runtime/core/server/src/directory/source.rs",
           "runtime/core/server/src/directory/system/publication.rs",
           "runtime/core/compiler/src/lib.rs",
         ]
