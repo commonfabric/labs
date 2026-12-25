@@ -4,6 +4,7 @@
 /** Trusted Direct Command Surface with a signed action for each protected write. */
 
 import {
+  type CommandByAction,
   type Default,
   handler,
   pattern,
@@ -33,13 +34,15 @@ export type TrustedDirectCommandSurfaceInput = {
   /** Direct command shown for review. */
   commandInput: Default<string, "">;
 
-  /** Snapshot committed by `captureCommand`. */
-  capturedCommand: TrustedActionWriteWithIntegrity<
+  /**
+   * Snapshot committed by `captureCommand`. An agent run that this press starts
+   * takes the text as the command of the person who pressed the button.
+   */
+  capturedCommand: CommandByAction<
     Default<string, "">,
     typeof captureTrustedDirectCommand,
     typeof CAPTURE_COMMAND_ACTION,
-    typeof TRUSTED_DIRECT_COMMAND_SURFACE,
-    [typeof TRUSTED_DIRECT_COMMAND_SURFACE]
+    typeof TRUSTED_DIRECT_COMMAND_SURFACE
   >;
 
   /** Snapshot committed by `prepareBrief`. */

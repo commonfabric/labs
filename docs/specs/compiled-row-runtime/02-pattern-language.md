@@ -451,6 +451,15 @@ states that the verb admits a principal whose role is `sender`, and
   a fifth argument, the ordered tuple of required certifications.
   `TrustedActionUiContract<T, "AddNote", "TastingRoom">` places the
   gesture condition on a field independently of its handler restrictions.
+  `CommandByAction<T, typeof h, "Ask", "Bakery">` is a `TrustedActionWrite`
+  whose press also gives a command: a text that the handler stores in this
+  field can start an agent run that may change something (LABEL-129). It takes
+  the same optional fifth argument. `T` is a text, or a list of rows with at
+  least one text field. Every other `T` is a compile error, because a stored
+  value has one label for everything in it (LABEL-90). Where a part of a prompt
+  is a field that a reviewed control writes without this declaration, the
+  compiler gives a notice. It also gives one for a control with this declaration
+  that has no text which could be the command (LABEL-129).
   A named review needs a single target. Use `TrustedActionWrite` to
   pair a collection row's field with a handler and its control.
   Under `WritePolicyAnyOf` each writer and its contract form one
@@ -1463,10 +1472,14 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   label allows. `agent<PerUser<Result>>` is in the user scope: each user has a
   run and a result of their own, done by their own harness, started by their
   own write or their first read. The request is evaluated then, and a later
-  change of it under the same key starts no second run. A request carries no
-  direct command, whoever wrote its words and whatever they say. The run
-  reads, reports progress and gives its result, and the request gives it no
-  authority to change anything ([AGENT-30](26-agent-harness.md)). A part whose
+  change of it under the same key starts no second run. A part of the prompt
+  is a direct command where the person the run is for gave exactly this text by
+  the press that started the run, in a field that declares it (LABEL-129). The
+  run may then change something ([AGENT-30](26-agent-harness.md)). No other text
+  is a command, whoever wrote its words and whatever they say, and the request
+  then gives the run no authority to change anything. The command is a part of
+  its own: a text that the pattern puts together from it and other words is
+  none. A part whose
   label names another person or an outside source reaches the model marked as
   quoted material, and every other part is context. An author who quotes
   somebody stores that person's words in a field that declares authorship,

@@ -1,7 +1,7 @@
 //! Runs the rules whose trigger query reads another space itself, after that
 //! space has published a change (SERVER-62). Its writers do not wait for them.
 use super::*;
-use crate::directory::fence::Faults;
+use crate::directory::{catalog::add_presses, fence::Faults};
 
 /// A watching space, and the space that has changed.
 type Key = (SpaceId, SpaceId);
@@ -166,6 +166,16 @@ impl Attempt {
         let live = live.replace_causes(&causes, &directory.policy)?;
         let depths = causes.iter().map(|cause| cause.depth);
         cause.depth = depths.fold(cause.depth, u32::min);
+        // The rules run once for all these changes. If the last one waits again,
+        // it stands for the others too.
+        let known = cause.writer.presses.len();
+        for earlier in &causes {
+            add_presses(&mut cause.writer.presses, &earlier.writer.presses);
+        }
+        if cause.writer.presses.len() > known {
+            let presses = &cause.writer.presses;
+            directory.catalog.keep_presses(cause.id, presses)?;
+        }
         let (id, depth) = (cause.id, cause.depth);
         let deferred = Arc::<Mutex<BTreeMap<_, _>>>::default();
         let turn = RuleTurn {

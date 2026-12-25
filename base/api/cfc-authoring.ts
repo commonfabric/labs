@@ -50,6 +50,7 @@ export type {
   CfcUserPattern,
   CfcUserSurfaceInputAtom,
   CfcVouchedChannelExternalIngestAtom,
+  CommandByAction,
   Confidential,
   CurrentPrincipal,
   ExactCopy,

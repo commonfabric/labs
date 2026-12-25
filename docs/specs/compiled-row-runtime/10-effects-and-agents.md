@@ -402,12 +402,17 @@ leaves from a handler's commit.
   prevent it. An input reaches the run as a
   handle ([AGENT-37](26-agent-harness.md)), and the run reads through it as
   the requester does. A tool the request names that the harness does not offer
-  fails the run before its first model request. No part of the prompt is a
-  direct command: a label's authorship states who wrote a value and not what
-  it was written for. A part whose label names another person or an outside
-  source is quoted material. Every other part is context, including one the
-  requester wrote and one an agent wrote for them (LABEL-108, LABEL-112). The
-  request gives its run no authority to change anything
+  fails the run before its first model request. A part is a direct command
+  where its label has the evidence that the requester gave this text by the
+  press that began the chain of this request (LABEL-129). Where one evaluation
+  answers several changes of another space (VIEW-95), the press that began any
+  of them counts. Authorship is not
+  enough: it states who wrote a value and not what it was written for. A part
+  whose label names another person or an outside source is quoted material, and
+  so is one that another person gave as a command. Every other part is context,
+  including one the requester wrote and one an agent wrote for them (LABEL-108,
+  LABEL-112).
+  Without a command the request gives its run no authority to change anything
   ([AGENT-30](26-agent-harness.md)). The
   result the run supplies is checked against the result's type and becomes the
   response row, and a run that fails or is canceled gives an error. A harness
@@ -610,8 +615,9 @@ and the server treats its events as it treats any session's.
   outbox request and inserts it once by request ID in a local instance of
   the engine's `HarnessRequests` pattern. The row bears the sink's integrity.
   A prompt taken directly from a person's authenticated event keeps that
-  person's authorship. Generated text gains no such witness. Neither is a
-  direct command to the run (RUN-15).
+  person's authorship. Generated text gains no such witness. Neither makes the
+  text a direct command to the run. Only the evidence of a press does
+  (LABEL-129, RUN-15), and only a request of `agent` carries it.
   The row's `requester` is the outbox principal in both cases. Workers
   follow `requests` in a session for the requester (RUN-15). A configured
   signing key can `claim` a pending row or one whose lease has expired.

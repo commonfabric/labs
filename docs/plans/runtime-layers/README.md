@@ -83,7 +83,6 @@ only a part of the change needs it.
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | open PRs | Land [labs#11075](https://github.com/commonfabric/labs/pull/11075), [labs#11033](https://github.com/commonfabric/labs/pull/11033) | review | specs#166 for the first | After labs#11075, an agent with the default profile opens nothing in a private space until its profile names the person |
-| 8.5 | A press gives a command: land [labs#11150](https://github.com/commonfabric/labs/pull/11150) | review | specs#169 | Until 3.3, a covered control gives one too |
 | 9.1 | Fifth place and list of failures |  |  |  |
 | 9.10 | Delete the unused old protocol |  |  | Check [fact 4](#check-these-when-building) first |
 | 15.1 + 11.1 | Text and markers out of date |  |  |  |
@@ -150,7 +149,7 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 12.7b, 12.7c, 12.7d | A sub-pattern writes a passed field; keeps state of its own; also in computed lists | 12.7a, branch `claude/child-session-state-66b773` |  | A trusted control inside such a part waits for 12.1 |
 | 15.3 | Requirements that contradict the guide | 15.1 |  |  |
 | 8.11 | Each part of a tool's result has its own label | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | Tools that state no parts have one label, as today |
-| 8.6 | No setting names who may give a command | 8.5, 3.3 | specs#169 | Fields that it removes stop a harness from starting, with their names |
+| 8.6 | No setting names who may give a command | 3.3 | specs#169 | Fields that it removes stop a harness from starting, with their names |
 
 One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 8.2. `protocol/src/interaction.rs`: 12.1, 8.2, 10.2.

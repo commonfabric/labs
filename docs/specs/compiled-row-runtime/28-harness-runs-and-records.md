@@ -250,20 +250,36 @@ and this section is built on its proposal.
      derived from the request's key and the harness's key, so two
      harnesses that act for one person send two events and one of them
      commits.
-  2. It opens a session whose idempotency key is the request's key, and
-     starts the turn the request holds. A request delivered twice opens
-     one session. The worker captures no command, so it presents no
-     evidence with a part, and a request holds no direct command
-     (AGENT-50). A part whose label names another person or an outside
-     source is quoted material, and every other part is context. The labels
-     that a request states for its parts count only in the server's own
-     request pattern, where the connector wrote them (EFFECT-62). In a queue
-     of another pattern, every part of such a request, its schema and the
-     names of its inputs are quoted material with the label that the engine
-     gives the field. The schema
-     of the result is the pattern's text. It is a part of the prompt with
-     the request's response label, and none of its words are in a message
-     with the instructions' authority (AGENT-15).
+  2. It opens a session whose idempotency key is the request's key, and starts
+     the turn the request holds. A request delivered twice opens one session.
+     A part is a direct command where its label holds the evidence of a press
+     (LABEL-129) with the requester as its subject and the digest of this
+     part's bytes. The worker then presents its own evidence with the part
+     (AGENT-50): its own name as the kernel, the subject and the surface of
+     the press, and as the capture a digest of its subject, surface and event.
+     This request's session accepts evidence for these surfaces and for no
+     others. Before the command the worker puts a part of its own with the
+     names of the control and its surface, quoted and cut to 80 characters
+     each. It says that the requester did not give the texts without such a
+     part before them, because the pattern that asks for the run can be another
+     one than the pattern with the control. The server leaves out the evidence of a press that did
+     not start this request (LABEL-129). The capture authorizes one turn, so
+     only one of two requests that the same press started holds a command. A
+     harness knows only the captures in its own store, so where one press
+     starts two requests, two harnesses that serve one person can each start a
+     turn with it. The same holds for one request where a second harness claims
+     it after the lease of the first one has ended: the turn of the second one
+     holds the command too, and a part of its prompt says that an earlier run
+     may have acted. A part whose label names another person or an outside
+     source, or holds another person's evidence, is quoted material, and every
+     other part is context. The labels that a request states for its parts count
+     only in the server's own request pattern, where the connector wrote them
+     (EFFECT-62). In a queue of another pattern, every part of such a request,
+     its schema and the names of its inputs are quoted material with the label
+     that the engine gives the field, and none is a command. The schema of the
+     result is the pattern's text. It is a part of the prompt with the request's
+     response label, and none of its words are in a message with the
+     instructions' authority (AGENT-15).
   3. It renews the claim's lease while the run is in flight. Each renewal
      is a verb whose guard admits only the claimant the row names. A
      harness whose renewal is refused, or whose renewal has not committed
@@ -605,6 +621,19 @@ Each test runs through
   provider is asked to cancel it, and an outcome it holds is recorded. Where the
   provider holds none, the record says that the effect is unknown, and so it
   does, without asking, where another worker has claimed the request since.
+- **T-RUN-18. A press gives a command.** A control with fixed words, one that
+  discloses a text, one that shows a disclosed value among its words and one
+  with a text field each start a run. The run makes a
+  changing call, also where the text goes through a list and a condition or
+  where the handler of a rule copies it. A second press of the same control
+  starts a second such run. The same pattern with an edited text, with a
+  part of what the control shows, with a field that does not declare a command,
+  with a request that a later event or the answer of the first run starts, with
+  a second request that the same press starts, and with a run for another person
+  makes no changing call. A command that one instance stores
+  and that a rule of another instance reads after a later event, in the same
+  space and in another space, is background for its run. The evidence arrives
+  unchanged at another server that reads the text.
 
 ## Interfaces to other modules
 

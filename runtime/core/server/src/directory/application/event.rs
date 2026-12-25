@@ -12,7 +12,8 @@ use crate::{
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
-        routing::{NOBODY, Publication, RuleWriter},
+        gesture::{TemplatePress, verify_gesture},
+        routing::{NOBODY, Publication, RuleWriter, press_id},
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
@@ -77,6 +78,8 @@ pub(super) enum Input<'a> {
         [u8; 32],
         &'a Datum,
         &'a commonfabric_core_kernel::LabelDictionary,
+        // The presses that began the chain.
+        &'a [String],
     ),
     Notice(&'a BTreeMap<u32, Value>),
     Member(RuleId, commonfabric_core_ir::identity::Id),
@@ -1529,6 +1532,7 @@ impl Live {
                         } else {
                             None
                         };
+                        let ingress = queued.ingress;
                         let mut report = match commit_batch(
                             engine.as_deref_mut(),
                             paired.clone(),
@@ -1567,6 +1571,8 @@ impl Live {
                                 &store,
                                 report.durable.batch,
                             )?;
+                            let press = press_id(self.application.space_id, ingress);
+                            self.application.pressed(&report.durable, &[press]);
                         }
                         let Some((_, EventOutcome::Invocation { receipt, .. })) =
                             std::mem::take(&mut report.outcomes).into_iter().last()
@@ -2509,7 +2515,7 @@ impl Execution<'_> {
                 }
                 (Some(peer), definition, required)
             }
-            Input::Issue(peer, _, _, _, _) => (
+            Input::Issue(peer, ..) => (
                 peer,
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
                 verb_role(plan, handler).max(Role::Writer),
@@ -2563,7 +2569,7 @@ impl Execution<'_> {
                     .ok_or(ReasonClass::Invalid)?;
                     Some(&supplied)
                 }
-                Input::Issue(peer, _, _, argument, _) if direct.is_some() || peer.is_none() => {
+                Input::Issue(peer, _, _, argument, ..) if direct.is_some() || peer.is_none() => {
                     Some(argument)
                 }
                 Input::Call(call) => Some(call.argument),
@@ -2764,16 +2770,21 @@ impl Execution<'_> {
                 None => settings.surface(installed.hash, definition.exported_verb?.0, None),
             });
             if surface.is_some() || target.is_some() || message.evidence.is_some() {
-                let approval = crate::directory::gesture::verify_gesture(
+                let approval = verify_gesture(
                     &mut self.reader.borrow_mut(),
                     peer,
                     message,
                     surface.as_ref(),
                     &mut caller,
                     target,
-                    template
-                        .as_ref()
-                        .map(|(action, t)| (t, action, installed.hash, handler, event.ingress)),
+                    template.as_ref().map(|(binding, state)| TemplatePress {
+                        state,
+                        binding,
+                        plan: installed.hash,
+                        handler,
+                        space: self.application.space_id,
+                        ingress: event.ingress,
+                    }),
                 );
                 let approval = approval
                     .map_err(|_| review_failure(peer, message))?
@@ -3204,7 +3215,7 @@ impl Execution<'_> {
                 evaluator.trigger = Some(&trigger);
                 argument
             }
-            Input::Issue(peer, id, _, arg, source) => {
+            Input::Issue(peer, id, _, arg, source, _) => {
                 let rule = &plan.rules[&id];
                 fuel = rule.budget.fuel;
                 let live = self.live.ok_or(ReasonClass::Policy)?;
@@ -3858,7 +3869,7 @@ impl Execution<'_> {
                         site: binding.site,
                         ordinal: *ordinal,
                         payload_bytes: if registry.is_harness(&sink.sink_id) {
-                            if let Input::Issue(_, rule, ..) = input
+                            if let Input::Issue(_, rule, .., presses) = input
                                 && rule.0 == id.0
                                 && matches!(
                                     plan.rules[&rule].principal,
@@ -3869,6 +3880,7 @@ impl Execution<'_> {
                                     payload,
                                     &labels,
                                     self.core.ok_or(ReasonClass::Invalid)?.space_id(),
+                                    presses,
                                     matches!(
                                         plan.rules[&rule].principal,
                                         RulePrincipal::Writer { ceiling: None, .. }

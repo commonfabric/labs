@@ -305,15 +305,24 @@ pub(super) async fn signed_view(
     signer: u8,
     view: u32,
 ) -> (Socket, commonfabric_core_protocol::interaction::Session) {
-    let (socket, token, session) = open_session(
-        format!("ws://{addr}/ws"),
-        signer,
-        browser(),
-        &[],
-        None,
-        vec!["base".into(), "d52".into(), "d52-compact".into()],
-    )
-    .await;
+    let (socket, session, _) = signed_page(addr, n, hash, signer, view).await;
+    (socket, session)
+}
+
+/// Opens a page in a session that signs its events, with the page's first rows.
+#[allow(dead_code)]
+pub(super) async fn signed_page(
+    addr: SocketAddr,
+    n: u8,
+    hash: PlanHash,
+    signer: u8,
+    view: u32,
+) -> (
+    Socket,
+    commonfabric_core_protocol::interaction::Session,
+    FirstMessage,
+) {
+    let (socket, token, session) = signed_session(addr, signer, &[]).await;
     let instance = lookup(
         addr,
         &format!("/spaces/{}", hex(&[n; 32])),
@@ -321,7 +330,7 @@ pub(super) async fn signed_view(
         token,
     )
     .await;
-    let (socket, _) = subscription(
+    let (socket, first) = subscription(
         socket,
         key(n).did().digest().to_vec(),
         instance.to_vec(),
@@ -329,7 +338,25 @@ pub(super) async fn signed_view(
         view,
     )
     .await;
-    (socket, session.unwrap())
+    (socket, session, first)
+}
+
+/// Opens a session that signs its events. Its key acts for the person who
+/// issued the first of the `delegations`, or for itself without any.
+#[allow(dead_code)]
+pub(super) async fn signed_session(
+    addr: SocketAddr,
+    signer: u8,
+    delegations: &[Vec<u8>],
+) -> (
+    Socket,
+    [u8; 32],
+    commonfabric_core_protocol::interaction::Session,
+) {
+    let understands = vec!["base".into(), "d52".into(), "d52-compact".into()];
+    let url = format!("ws://{addr}/ws");
+    let opened = open_session(url, signer, browser(), delegations, None, understands).await;
+    (opened.0, opened.1, opened.2.unwrap())
 }
 
 pub(super) async fn connect(
@@ -384,14 +411,14 @@ pub(super) async fn connect_root(
     .await
 }
 
-pub(super) async fn subscription(
-    mut socket: Socket,
+/// Asks for the first rows of a page.
+pub(super) fn subscribe(
     space: Vec<u8>,
     instance: Vec<u8>,
     paint: bool,
     view: u32,
-) -> (Socket, FirstMessage) {
-    let request = ClientMessage::Subscribe(SubscribeMessage {
+) -> ClientMessage {
+    ClientMessage::Subscribe(SubscribeMessage {
         sub_id: 1,
         request_id: 42,
         space,
@@ -406,7 +433,17 @@ pub(super) async fn subscription(
         positions: None,
         include_changes: paint,
         session_values: vec![],
-    });
+    })
+}
+
+pub(super) async fn subscription(
+    mut socket: Socket,
+    space: Vec<u8>,
+    instance: Vec<u8>,
+    paint: bool,
+    view: u32,
+) -> (Socket, FirstMessage) {
+    let request = subscribe(space, instance, paint, view);
     let mut attempts = 0..100;
     let first = loop {
         socket

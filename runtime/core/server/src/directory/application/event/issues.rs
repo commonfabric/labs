@@ -7,7 +7,7 @@ use crate::{
     directory::{
         catalog::{PendingRule, RuleCut},
         restore::{self, DeferredScan, Holder},
-        routing::{HeldBy, RuleWriter},
+        routing::{HeldBy, RuleWriter, press_id},
     },
     exec_core::reads_call,
 };
@@ -57,7 +57,7 @@ fn comparable(
 
 struct LocalScan {
     batch: u64,
-    /// Whose commit asked for the scan.
+    /// Whose commit asked for the scan, with the presses that began its chain.
     writer: RuleWriter,
     retained: Option<DeferredScan>,
     deferred: BTreeSet<Vec<u8>>,
@@ -310,6 +310,9 @@ impl Live {
                 retained,
                 deferred: Default::default(),
             };
+            let presses = self.core.store().chain_presses(batch)?.into_iter();
+            let presses = presses.map(|ingress| press_id(self.core.space_id(), ingress));
+            scan.writer.presses = presses.collect();
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
             let installed = match self.installed_plan(key, hash)? {
@@ -824,6 +827,9 @@ impl Live {
         let source = local.as_ref().map(|scan| scan.batch);
         let causer = local.as_ref().map(|scan| scan.writer.clone());
         let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.writer.clone()));
+        // A run that starts because a page is read has no press.
+        let presses = causer.as_ref().map(|writer| writer.presses.clone());
+        let presses = presses.unwrap_or_default();
         let mut retry = None;
         let plan = &installed.plan;
         let verified = plan.verified();
@@ -1179,7 +1185,7 @@ impl Live {
                         } else {
                             let execution = self.execution();
                             let prepared = execution.run(
-                                Input::Issue(peer, id, marker, &arg, &projected.labels),
+                                Input::Issue(peer, id, marker, &arg, &projected.labels, &presses),
                                 installed,
                                 instance,
                                 rule.handler,
@@ -1309,6 +1315,7 @@ impl Live {
                         let applied = report.outcomes.iter().any(|(_, o)| o.applied());
                         if applied {
                             crate::directory::restore::materialized_issue(store.path(), target)?;
+                            self.application.pressed(&report.durable, &presses);
                         }
                         self.application.pending |= !report.outbox.is_empty();
                         // A refusal counts, because the event of another call

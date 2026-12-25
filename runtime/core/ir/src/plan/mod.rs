@@ -891,6 +891,14 @@ pub struct InterfaceDef {
     pub commands: PlanMap<CommandControl, PlanKeys<FieldUse>>,
 }
 
+impl InterfaceDef {
+    /// Whether a press on this control leaves its evidence in this field.
+    pub fn commands_in(&self, control: &CommandControl, column: &FieldUse) -> bool {
+        let columns = self.commands.get(control);
+        columns.is_some_and(|columns| columns.contains(column))
+    }
+}
+
 impl MinimumInterface {
     /// The web presentation also has a query declaration, with no caller argument.
     pub fn has_member_queries(&self) -> bool {
@@ -935,6 +943,16 @@ pub fn is_plain_scalar(types: &[TypeDef], ty: TypeId) -> bool {
 }
 
 impl ExecutablePlan {
+    /// The policies that say who may write a field: its own, and the one of the
+    /// list that has it.
+    pub fn writer_policies(&self, column: &FieldUse) -> impl Iterator<Item = PolicyId> + use<> {
+        let relation = self.relations.get(&column.relation);
+        let field = relation.and_then(|relation| relation.fields.get(&column.field));
+        let own = field.and_then(|field| field.write_ceiling);
+        let rows = relation.and_then(|relation| relation.policies.authorized_writers);
+        own.into_iter().chain(rows)
+    }
+
     /// Whether a value of the type can itself be a text.
     pub fn is_text(&self, ty: TypeId) -> bool {
         let mut seen = PlanKeys::new();

@@ -11,6 +11,7 @@ import {
   type CfcPromptSlotBoundAtom,
   type CfcStamp,
   type CfcUserAtom,
+  type CommandByAction,
   type Confidential,
   type CurrentPrincipal,
   type Default,
@@ -359,6 +360,7 @@ type DraftRoom = {
     "AddNote",
     "Room"
   >;
+  asked: CommandByAction<string, typeof addNote, "AddNote", "Room">;
 };
 
 const addNote: (state: DraftRoom) => Verb<{ text: string }> = handler<
@@ -367,6 +369,7 @@ const addNote: (state: DraftRoom) => Verb<{ text: string }> = handler<
 >(
   ({ text }, room) => {
     room.notes.push({ text });
+    room.asked = text;
   },
 );
 

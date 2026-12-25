@@ -1375,3 +1375,236 @@ export default pattern((s: PatternState<{{ path: string }}>) => {{
         CompileResponse::Rejected(errors) if errors[0].rule == "PLAN-11"
     ));
 }
+
+/// A bakery whose button stores a text of the `declared` type.
+fn bakery(declared: &str, prompt: &str) -> String {
+    r#"import {UI,agent,handler,pattern,type CommandByAction,type Default,type PatternState,type TrustedActionWrite} from "@commonfabric/pattern-language";
+interface State {
+  order: DECLARED<Default<string,"">,typeof place,"Order","Bakery">;
+}
+const place=handler<void,State>((_,s)=>{s.order="Order bread";});
+export default pattern((s: PatternState<State>)=>{
+  const run=agent<{answer:string}>(s.order===""?undefined:{prompt:PROMPT});
+  return {pending:run.pending,[UI]:<main data-ui-pattern="Bakery" data-ui-event-integrity="Bakery">
+    <button data-ui-action="Order" onClick={place(s)}>Order bread</button></main>};
+});"#
+        .replace("DECLARED", declared)
+        .replace("PROMPT", prompt)
+}
+
+/// The same with the text in a row of a list.
+fn bakery_with_rows(declared: &str) -> String {
+    bakery(declared, "row.text")
+        .replace("order: ", "orders: ")
+        .replace(r#"Default<string,"">"#, "Default<Order[],[]>")
+        .replace(
+            "const place",
+            "interface Order { text: string; urgent: boolean }\nconst place",
+        )
+        .replace(
+            r#"s.order="Order bread""#,
+            r#"s.orders.push({text:"Order bread",urgent:true})"#,
+        )
+        .replace(r#"s.order===""?undefined"#, "row===undefined?undefined")
+        .replace("  const run", "  const row=s.orders.at(0);\n  const run")
+}
+
+/// What the compiler says about commands in a source that it accepts.
+fn notices(source: &str) -> Vec<String> {
+    let response = compile(source);
+    let CompileResponse::Analyzed {
+        diagnostics,
+        executable: Some(_),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let ours = diagnostics.into_iter().filter(|d| d.rule == "LABEL-129");
+    ours.map(|d| d.message).collect()
+}
+
+#[test]
+fn a_prompt_says_how_its_field_declares_a_command() {
+    let named = bakery("TrustedActionWrite", "command")
+        .replace("  const run", "  const command=s.order;\n  const run");
+    let listed = bakery("TrustedActionWrite", r#"["Use the tools.", s.order]"#);
+    for (source, field) in [
+        (bakery("TrustedActionWrite", "s.order"), "order"),
+        (listed, "order"),
+        // A constant that is another name for the field.
+        (named, "order"),
+        (bakery_with_rows("TrustedActionWrite"), "text"),
+    ] {
+        let declared = source.replace("TrustedActionWrite<", "CommandByAction<");
+        assert_eq!(notices(&declared), [""; 0]);
+        let [message] = &notices(&source)[..] else {
+            panic!("one notice for {field}")
+        };
+        let hint = format!("declare `{field}` with `CommandByAction`");
+        assert!(message.contains(&hint), "{message}");
+    }
+    // A text that the pattern puts together is no command in either case.
+    let composed = bakery("TrustedActionWrite", "`Please: ${s.order}`");
+    assert_eq!(notices(&composed), [""; 0]);
+    // Neither is a text inside a record, which is no field of its own.
+    let inside = bakery("TrustedActionWrite", "s.info.text").replace(
+        "interface State {",
+        "interface State { info: {text:string};",
+    );
+    assert_eq!(notices(&inside), [""; 0]);
+}
+
+#[test]
+fn a_plan_names_the_text_fields_in_which_a_press_gives_a_command() {
+    let commands = |source: &str| {
+        let compiled = accepted(source);
+        let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+        let name = |column: &FieldUse| {
+            let fields = &compiled.updated_lock.fields[&column.relation.0].active;
+            let mut names = fields.iter().filter(|(_, id)| **id == column.field.0);
+            names.next().unwrap().0.clone()
+        };
+        let mut found = Vec::new();
+        for (control, columns) in &plan.interface.commands {
+            let names = (control.action.clone(), control.surface.clone());
+            assert_eq!(names, ("Order".into(), "Bakery".into()));
+            found.extend(columns.iter().map(name));
+        }
+        found
+    };
+    assert_eq!(commands(&bakery("CommandByAction", "s.order")), ["order"]);
+    assert_eq!(commands(&bakery_with_rows("CommandByAction")), ["text"]);
+    let none = commands(&bakery("TrustedActionWrite", "s.order"));
+    assert_eq!(none, [""; 0]);
+    // The author can require more evidence of the page.
+    let more = bakery("CommandByAction", "s.order")
+        .replace(r#""Bakery">;"#, r#""Bakery",["Bakery","Reviewed"]>;"#)
+        .replace(r#"integrity="Bakery""#, r#"integrity="Bakery Reviewed""#);
+    assert_eq!(commands(&more), ["order"]);
+}
+
+/// A stored value has one label, so a text inside it has no claim of its own.
+#[test]
+fn a_command_needs_a_field_that_is_a_text() {
+    for (ty, value) in [
+        ("Default<string[],[]>", r#"["Order bread"]"#),
+        ("{text:string}|undefined", r#"{text:"Order bread"}"#),
+        ("Default<{urgent:boolean}[],[]>", "ROWS"),
+    ] {
+        let source = bakery("CommandByAction", r#""Bake.""#)
+            .replace(r#"Default<string,"">"#, ty)
+            .replace(r#"s.order="Order bread""#, &format!("s.order={value}"))
+            .replace("s.order=ROWS", "s.order.push({urgent:true})")
+            .replace(r#"s.order===""?undefined:"#, "");
+        let CompileResponse::Rejected(errors) = compile(&source) else {
+            panic!("{ty} is no text")
+        };
+        let message = &errors[0].message;
+        assert!(message.contains("`CommandByAction` on"), "{message}");
+    }
+}
+
+/// A name that the pattern computes identifies no control.
+#[test]
+fn a_declared_control_has_a_fixed_name() {
+    let source = bakery("CommandByAction", "s.order");
+    for (name, value) in [("data-ui-action", "Order"), ("data-ui-pattern", "Bakery")] {
+        let fixed = format!(r#"{name}="{value}""#);
+        let response = compile(&source.replace(&fixed, &format!("{name}={{s.order}}")));
+        let CompileResponse::Rejected(errors) = &response else {
+            panic!("{name}: {response:?}")
+        };
+        let hint = format!("write `{name}` as a quoted text");
+        assert!(errors[0].message.contains(&hint), "{errors:?}");
+    }
+    let response = compile(&source.replace(r#"action="Order""#, r#"action="Orders""#));
+    let CompileResponse::Rejected(errors) = &response else {
+        panic!("{response:?}")
+    };
+    let hint = "declares the control `Orders` on `Bakery`. The declared control is `Order` on";
+    assert!(errors[0].message.contains(hint), "{errors:?}");
+}
+
+/// Words beside a value that the control does not disclose are not all that the
+/// person saw. The name of the action counts only for a control without words.
+#[test]
+fn a_command_of_a_control_is_all_that_it_shows() {
+    let rye = "rye".to_owned();
+    for (control, undisclosed, disclosed) in [
+        ("Take bread", Some("Take bread"), Some("Take bread")),
+        (
+            "Take <b>rye</b> bread",
+            Some("Take rye bread"),
+            Some("Take rye bread"),
+        ),
+        ("{s.kind}", Some("Order"), Some("Order")),
+        ("Keep {s.kind}", None, Some("Keep rye")),
+        ("Take no {s.kind} <b>now</b>", None, Some("Take no rye now")),
+        (
+            "Take <cf-text tone=\"muted\">rye</cf-text>",
+            Some("Take rye"),
+            Some("Take rye"),
+        ),
+        ("Take <b slot=\"none\">no</b> bread", None, None),
+        ("Take <cf-chip label=\"rye\" />", None, None),
+        ("<cf-chip label=\"rye\" />", Some("Order"), Some("Order")),
+        ("", Some("Order"), Some("Order")),
+    ] {
+        let source = r#"import {UI,handler,pattern,type CommandByAction,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface State {
+  order: CommandByAction<Default<string,"">,typeof place,"Order","Bakery">;
+  kind: Default<string,"rye">;
+}
+const place=handler<void,State>((_,s)=>{s.order="Order bread";});
+export default pattern((s: PatternState<State>)=>({
+  [UI]:<main data-ui-pattern="Bakery" data-ui-event-integrity="Bakery">
+    <button data-ui-action="Order" onClick={place(s)}>CONTROL</button></main>
+}));"#;
+        let source = source.replace("CONTROL", control);
+        let compiled = accepted(&source);
+        let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+        let template = plan.templates.values().next().unwrap();
+        let (&node, _) = template.reviewed_sites().iter().next().unwrap();
+        let notices = notices(&source);
+        match (undisclosed, disclosed) {
+            (Some(_), _) => assert_eq!(notices, [""; 0], "{control}"),
+            (None, Some(_)) => assert!(notices[0].contains("List it, and"), "{notices:?}"),
+            (None, None) => assert!(notices[0].contains("words of its own"), "{notices:?}"),
+        }
+        for (value, words) in [(None, undisclosed), (Some(&rye), disclosed)] {
+            let shown = template.reviewed_words(node, &plan.constants, &|_| value.cloned());
+            assert_eq!(shown.as_deref(), words, "{control}");
+        }
+    }
+}
+
+/// The author names who may read an answer by inputs that are people.
+#[test]
+fn a_ceiling_names_the_people_of_principal_inputs() {
+    let source = |options: &str| {
+        bakery("TrustedActionWrite", &format!("s.order{options}"))
+            .replace("import {", "import {type Principal,")
+            .replace("interface State {", "interface State { owner: Principal;")
+    };
+    let policies = |options: &str| {
+        let compiled = accepted(&source(options));
+        let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+        plan.policies.len()
+    };
+    assert!(policies(",ceiling:[s.owner]") > policies(""));
+
+    let array = "Use an array of principal inputs for the response ceiling";
+    let input = "Expected a principal input";
+    for (ceiling, expected) in [
+        ("s.owner", array),
+        ("[s.order]", input),
+        (r#"["ada"]"#, input),
+    ] {
+        let response = compile(&source(&format!(",ceiling:{ceiling}")));
+        let CompileResponse::Rejected(errors) = &response else {
+            panic!("{ceiling}: {response:?}")
+        };
+        assert_eq!(errors[0].message, expected, "{ceiling}");
+    }
+}

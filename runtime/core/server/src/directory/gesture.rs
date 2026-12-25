@@ -1,16 +1,31 @@
 //! Trusted shell actions for installed templates and deployment surfaces.
 //! Reviews are session-local and die with the signing connection.
 
-use super::{Peer, create::Live};
-use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
+use super::{Peer, SpaceId, create::Live};
+use crate::{
+    auth::{did, hex},
+    lifecycle::now,
+    plans::ReviewCrypto,
+    protocol::EventMessage,
+};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
-use commonfabric_core_exec::{cfc::ReviewTarget, space_instance::SpaceVerbId};
+use commonfabric_core_exec::{
+    cfc::{GivenCommand, ReviewTarget},
+    space_instance::SpaceVerbId,
+};
 use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, VerbId, ViewId};
-use commonfabric_core_kernel::trusted::{
-    self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
+use commonfabric_core_kernel::{
+    CommandCapture,
+    trusted::{
+        self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction,
+        Values,
+    },
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
+
+/// The kind of program that checks a press, as the origin of its command.
+const COMMAND_KERNEL: &str = "commonfabric-server";
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
@@ -137,6 +152,7 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
             trusted_pattern: "Review".into(),
             required_event_integrity: vec!["Review".into()],
         },
+        words: None,
         disclosed: Default::default(),
         bindings: Default::default(),
         inputs: Default::default(),
@@ -631,6 +647,17 @@ pub(super) struct ApprovalEvidence {
     pub slice: Option<Vec<u8>>,
 }
 
+/// A press on a control of a template, and the event that carries it.
+#[derive(Clone, Copy)]
+pub(super) struct TemplatePress<'a> {
+    pub state: &'a super::application::TemplateAction,
+    pub binding: &'a TemplateReview,
+    pub plan: PlanHash,
+    pub handler: HandlerId,
+    pub space: SpaceId,
+    pub ingress: u64,
+}
+
 pub(super) fn verify_gesture(
     reader: &mut commonfabric_core_store::binding::Reader,
     peer: &Peer,
@@ -638,13 +665,7 @@ pub(super) fn verify_gesture(
     surface: Option<&EndorsedSurface>,
     session: &mut commonfabric_core_exec::cfc::Session,
     target: Option<ReviewTarget>,
-    template: Option<(
-        &super::application::TemplateAction,
-        &TemplateReview,
-        PlanHash,
-        HandlerId,
-        u64,
-    )>,
+    template: Option<TemplatePress<'_>>,
 ) -> Result<Option<ApprovalEvidence>, Refusal> {
     if m.evidence.is_none() && surface.is_none() && target.is_none() {
         return Ok(None);
@@ -665,7 +686,7 @@ pub(super) fn verify_gesture(
             None => Some(view.ok_or(Refusal::Missing)?),
         };
         let (signed, record, slice) =
-            confirmation(peer, m, template.map(|t| t.0), shown).ok_or(Refusal::Binding)?;
+            confirmation(peer, m, template.map(|t| t.state), shown).ok_or(Refusal::Binding)?;
         (
             signed,
             Some(ReviewNonce {
@@ -699,7 +720,7 @@ pub(super) fn verify_gesture(
         surface,
         position,
         arguments: &m.arguments,
-        template: template.map(|t| t.0),
+        template: template.map(|t| t.state),
     };
     let request = trusted::Request {
         session: &reviewer,
@@ -715,24 +736,24 @@ pub(super) fn verify_gesture(
         verified: tx.direct.as_ref().map(|_| &signed),
         principal: peer.session.session_signing_key,
     };
-    if let Some((state, binding, plan, handler, ingress)) = template {
+    if let Some(press) = template {
         session.verify_template(
             &crypto,
             &mut tx,
             request,
             commonfabric_core_exec::cfc::TemplateTarget {
-                plan,
-                handler,
-                ingress,
+                plan: press.plan,
+                handler: press.handler,
+                ingress: press.ingress,
                 instance: m
                     .instance
                     .as_slice()
                     .try_into()
                     .map_err(|_| Refusal::Target)?,
-                template: binding.template_hash,
-                node: binding.action_node,
-                owner: binding.owning_row,
-                contract: state.contract.clone(),
+                template: press.binding.template_hash,
+                node: press.binding.action_node,
+                owner: press.binding.owning_row,
+                contract: press.state.contract.clone(),
             },
             target,
         )?;
@@ -741,10 +762,37 @@ pub(super) fn verify_gesture(
     } else {
         trusted::commit(&crypto, &mut tx, request)?;
     }
-    Ok(Some(ApprovalEvidence {
-        id: crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?,
-        slice,
-    }))
+    let id = crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?;
+    // Only a confirmation has a slice: it proves that this session received the
+    // page with the texts. A review that the server's challenge starts proves
+    // no such thing, so it gives no command (LABEL-129).
+    if let (Some(_), Some(press)) = (&slice, template) {
+        let state = press.state;
+        let evidence: trusted::Evidence =
+            serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
+        // What the person typed, what the control disclosed, and its whole text.
+        let texts = evidence
+            .user_inputs
+            .into_values()
+            .chain(state.disclosed.values().cloned())
+            .chain(state.words.clone());
+        let capture = CommandCapture {
+            kernel_name: COMMAND_KERNEL.into(),
+            subject: did(&peer.session.principal.0),
+            surface: serde_json::json!([
+                state.contract.trusted_pattern,
+                state.contract.action,
+                hex(&press.plan.0),
+                hex(&press.binding.template_hash),
+                press.binding.action_node,
+            ])
+            .to_string(),
+            event_id: super::routing::press_id(press.space, press.ingress),
+            value_digest: [0; 32],
+        };
+        session.give_command(GivenCommand::new(&capture, texts));
+    }
+    Ok(Some(ApprovalEvidence { id, slice }))
 }
 
 struct Approval<'a> {
