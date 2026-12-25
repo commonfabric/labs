@@ -307,8 +307,9 @@ impl<A: Fn(&Json) -> bool> Search<A> {
                 placed.push((edit["at"].as_u64().ok_or("Missing row index")?, *id));
             }
         }
-        // A page can end before its count where the values are long.
-        if !window["more"].as_bool().ok_or("Missing continuation")? {
+        // A page can end before its count where the values are long. A message can
+        // leave the field out if no row follows.
+        if window["more"] != true {
             return Ok(ControlFlow::Break(None));
         }
         placed.sort();
