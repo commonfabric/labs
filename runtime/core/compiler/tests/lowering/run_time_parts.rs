@@ -4,6 +4,7 @@
 //! relies on the compiler to bind no rows of the page to such a part.
 
 use super::*;
+use commonfabric_core_ir::plan::Binding;
 
 /// A page whose view is `view` and whose handler has the statements `body`. The
 /// reference `s.kind` and the pattern `Part` take the inputs `given`.
