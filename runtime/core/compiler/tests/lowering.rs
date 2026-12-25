@@ -2270,6 +2270,9 @@ fn a_function_with_a_value_library_can_be_called_again() {
     let function = format!("const first=()=>{{ {} }};", sorted_by("3"));
     let handler =
         ["first();", "first();first();"].map(|calls| linked(&sorts(&[&*function, calls].concat())));
+    let by = "const by=(a:number,b:number)=>(b-a)*Scale({by:3}).result;";
+    let shared = ["s.first=s.ns.toSorted(by).at(0)??0;"; 2];
+    let comparator = [1, 2].map(|n| linked(&sorts(&[by, &shared[..n].concat()].concat())));
     let pattern = ["{one:first()}", "{one:first(),two:first()}"].map(|result| {
         linked(&request(&format!(
             r#"
@@ -2282,7 +2285,7 @@ export default pattern((s:PatternState<{{by:Default<number,1>}}>)=>{{
 "#
         )))
     });
-    for [one, two] in [handler, pattern] {
+    for [one, two] in [handler, comparator, pattern] {
         let [first, second] = [&one, &two].map(|(build, _)| {
             let sites = &build.updated_lock.derived_sites.active;
             let sites = sites.iter().filter(|(name, _)| name.contains("Scale"));
