@@ -932,7 +932,7 @@ impl Frame {
             ..
         } = provider
             .receiver(source, *interface, *verb)
-            .filter(|receiver| !receiver.renamed)
+            .filter(|receiver| receiver.fits)
             .ok_or("Incompatible verb")?;
         let sent =
             Arguments::required(&source.plan, *interface, *verb).ok_or("Missing contract")?;
@@ -980,14 +980,14 @@ pub struct Receiver<'a> {
     pub arguments: Arguments<'a>,
     pub export: &'a ExportVerb,
 
-    /// Whether the call has an argument that the verb does not name. Then the
-    /// verb cannot run until one of the two plans has the names of the other.
-    pub renamed: bool,
+    /// Whether the verb takes the arguments of the call and returns what the
+    /// caller expects. Otherwise one of the two patterns has changed.
+    pub fits: bool,
 }
 
 impl Declaration<'_> {
-    /// Finds the verb that a sender's contract names, if both plans agree on
-    /// its event and its result, or differ in the names of the arguments.
+    /// Finds the verb that a sender's contract names, and whether both plans
+    /// agree on its event and its result.
     pub fn receiver(
         &self,
         source: &Declaration,
@@ -1009,17 +1009,17 @@ impl Declaration<'_> {
             .filter(|(_, v)| v.name.accepts(&expected.name));
         let (&id, export) = candidates.next()?;
         let arguments = Arguments::exported(&self.plan, id)?;
-        let renamed = sent.renamed(&arguments);
-        let fits = candidates.next().is_none()
-            && export.caller_requirements.is_none()
-            && (renamed || self.accepts_event(arguments, source, sent))
+        if candidates.next().is_some() || export.caller_requirements.is_some() {
+            return None;
+        }
+        let fits = self.accepts_event(arguments, source, sent)
             && source
                 .plan
                 .accepts_export(expected.result, &self.plan, export.result);
-        fits.then_some(Receiver {
+        Some(Receiver {
             arguments,
             export,
-            renamed,
+            fits,
         })
     }
 

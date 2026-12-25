@@ -3469,7 +3469,7 @@ impl Execution<'_> {
             {
                 return Err(missing_role(role, peer.access(live)));
             }
-            if receiver.renamed {
+            if !receiver.fits {
                 return declined(Disposition::PlanChanged);
             }
             let (handler, argument) = frame

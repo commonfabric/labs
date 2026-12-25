@@ -12,6 +12,7 @@ use commonfabric_core_ir::{
     plan::{HandlerId, LineageId, RelationId},
 };
 use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_protocol::administration::LockEdit;
 use commonfabric_core_store::{binding::Store, labels::LabelStore, schema};
 
 const LIST: &str = r#"
@@ -810,7 +811,10 @@ import {pattern,handler,UI,type InstanceRef,type PatternState,type Verb} from "@
 type Board = {shown:string;transfer:Verb<{FROM:string;TO:string}>};
 type State = {board:InstanceRef<Board>};
 const send = handler<void,State>((_,s)=>{s.board.transfer({FROM:"Ann", TO:"Bob"});});
-export const Page = pattern((s:PatternState<State>)=>({send:send(s), [UI]:<p>{s.board.shown}</p>}));
+export const Page = pattern((s:PatternState<State>)=>({
+    send:send(s),
+    [UI]:<div><p>{s.board.shown}</p><button onClick={send(s)}>Send</button></div>
+}));
 "#
     .replace("FROM", names[0])
     .replace("TO", names[1])
@@ -853,13 +857,39 @@ impl Connected {
         reply(&mut self.owner, send).await
     }
 
+    /// Person 2 opens the page and presses its button.
+    async fn press(&mut self, n: u8) -> Outcome {
+        let mut press = unit_event(&mut self.owner, self.app, "send", n).await;
+        press.handler = self.page.handlers.active["entry#send"];
+        let url = format!("ws://{}/ws", self.server.addr);
+        let mut tab = socket::authenticate_url(url, 2).await;
+        let view = self.page.views.active["entry#Page.[UI]"];
+        open_view(&mut tab, subscription(self.app.0, self.app.1, view)).await;
+        reply(&mut tab, press).await
+    }
+
     async fn shows(&self, text: &str) {
         shows(open(&self.server, 1, self.app, &self.page).await, text);
     }
 
     /// Saves a new version of one of the two patterns. Returns the notices.
     async fn save(&mut self, lock: &PlanLock, source: &str, n: u8) -> Vec<Diagnostic> {
-        let saved = upgrade(&mut self.owner, self.target, source, lock, n, 1).await;
+        self.save_with(lock, source, n, vec![]).await
+    }
+
+    /// Saves a new version, and confirms `edits` of its lock.
+    async fn save_with(
+        &mut self,
+        lock: &PlanLock,
+        source: &str,
+        n: u8,
+        edits: Vec<LockEdit>,
+    ) -> Vec<Diagnostic> {
+        let options = Options {
+            edits,
+            ..options(n, Condition::ExpectedRevision(1))
+        };
+        let (saved, _) = upgrade_with(&mut self.owner, self.target, source, lock, options).await;
         let SaveResult::Accepted { diagnostics, .. } = saved else {
             panic!("{saved:?}")
         };
@@ -872,8 +902,12 @@ impl Connected {
 #[tokio::test]
 async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
     let mut connected = Connected::new(["from", "to"]).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut connected.owner, connected.target, 11, grant).await;
     assert_eq!(refused(&connected.send(5).await), None);
     connected.shows("Ann to Bob").await;
+    let hidden = connected.press(12).await;
+    assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
 
     let renamed = TRANSFERS
         .replace("{from:string;to:string}", "{receiver:string;sender:string}")
@@ -900,10 +934,25 @@ async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
     let called = connected.send(8).await;
     assert!(plan_changed(&called), "{called:?}");
     connected.shows("Ann to Bob").await;
+    // Somebody who may not call the verb does not learn that it changed.
+    let hidden = connected.press(13).await;
+    assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
 
+    // The lock numbers the verbs of another pattern under a hash of what the
+    // caller expects of it. The author confirms that the earlier numbers end.
     let page = connected.page.clone();
+    let expected = page.handlers.active.keys();
+    let retired = expected
+        .filter(|name| name.contains("interface:"))
+        .map(|name| LockEdit {
+            section: "handlers".into(),
+            name: name.clone(),
+            rename_to: None,
+        })
+        .collect();
     let caller = transferring(["sender", "receiver"]);
-    assert_eq!(connected.save(&page, &caller, 9).await, []);
+    let notices = connected.save_with(&page, &caller, 9, retired).await;
+    assert_eq!(notices, []);
     assert_eq!(refused(&connected.send(10).await), None);
     connected.shows("Ann sent to Bob").await;
     connected.server.stop().await;
@@ -922,6 +971,30 @@ async fn a_call_goes_on_when_its_verb_gets_an_optional_argument() {
     assert_eq!(connected.save(&board, &wider, 5).await, []);
     assert_eq!(refused(&connected.send(6).await), None);
     connected.shows("Ann to Bob 0").await;
+    connected.server.stop().await;
+}
+
+/// XSPACE-37. The new argument has the number and the type of the one that the
+/// caller names, and the verb still has that one under another number.
+#[tokio::test]
+async fn a_call_without_a_new_required_argument_fails() {
+    let mut connected = Connected::new(["from", "to"]).await;
+    let signed = TRANSFERS
+        .replace(
+            "{from:string;to:string}",
+            "{author:string;from:string;to?:string}",
+        )
+        .replace("({from,to},s)", "({author,from,to},s)")
+        .replace("${from} to ${to}", "${author}: ${from} to ${to ?? 0}");
+    let board = connected.board.clone();
+    let notices = connected.save(&board, &signed, 5).await;
+    assert!(
+        matches!(&notices[..], [notice] if notice.rule == "XSPACE-38"),
+        "{notices:?}"
+    );
+    let called = connected.send(6).await;
+    assert!(plan_changed(&called), "{called:?}");
+    connected.shows("none").await;
     connected.server.stop().await;
 }
 

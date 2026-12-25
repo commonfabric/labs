@@ -2049,7 +2049,12 @@ async fn a_call_into_another_space_finds_its_arguments_by_name() {
         .replace("{from:string;to:string}", "{receiver:string;sender:string}")
         .replace("({from,to},s)", "({receiver,sender},s)")
         .replace("${from} to ${to}", "${sender} to ${receiver}");
-    for (board, shown) in [(&wider, "Ann to Bob 0"), (&renamed, "none")] {
+    let required = TRANSFERS.replace("{from:string;", "{amount:number;from:string;");
+    for (board, shown) in [
+        (&wider, "Ann to Bob 0"),
+        (&renamed, "none"),
+        (&required, "none"),
+    ] {
         let mut spaces = Spaces::with(TRANSFERS, TRANSFERRING).await;
         let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
         spaces.restart(broken).await;

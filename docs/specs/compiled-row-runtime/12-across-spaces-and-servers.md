@@ -641,9 +641,10 @@ fields may carry.
   consumer's plan expects fails the binding. A verb whose arguments fit at an
   upgrade by their numbers alone, and not by name (XSPACE-38), does not stop
   the upgrade. The binding stays, and a call of that verb has the outcome
-  `plan-changed` until one of the two plans has the names of the other. A
-  caller without the role for the verb gets the same refusal as before the
-  upgrade. The save, and a check of it, have a notice for each binding of an
+  `plan-changed` until one of the two plans has the names of the other. A call
+  has the same outcome wherever its verb no longer takes its arguments or
+  returns what the caller expects. A caller without the role for the verb gets
+  the same refusal as before the upgrade. The save, and a check of it, have a notice for each binding of an
   input in the same space, which names both patterns and the verb. There is no
   notice for a caller in another space, for a reference in a row, or for a
   save on a branch.

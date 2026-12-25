@@ -1283,7 +1283,7 @@ impl Live {
         {
             return Ok((self, Delivered::refused(missing_role(required, role))));
         }
-        if receiver.renamed {
+        if !receiver.fits {
             let answer = Answer::unchanged(Disposition::PlanChanged);
             return Ok((self, Delivered::Answered(answer)));
         }
