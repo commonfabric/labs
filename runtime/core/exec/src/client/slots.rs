@@ -9,6 +9,7 @@ use crate::{
 };
 use commonfabric_core_ir::identity::{Cause, Partition, mint};
 use std::cell::{Cell, OnceCell};
+use std::sync::Arc;
 
 /// Root edits precede their slot commands. Both use the same template registry.
 #[derive(Default)]
@@ -152,7 +153,7 @@ impl Trees {
         &self,
         id: u32,
         gesture: &mut Gesture,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &PlanMap<PlanHash, Arc<InstalledPlan>>,
     ) -> Option<EventSource> {
         let tree = self.trees.get(&id)?;
         let target = explicit(&mut gesture.instance);
@@ -237,7 +238,7 @@ impl Trees {
         id: u32,
         subscriptions: &BrowserMounts,
         root: &Subscription,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &PlanMap<PlanHash, Arc<InstalledPlan>>,
         mounts: &[views::Mount],
         undrawn: &[views::Undrawn],
         confirmed: &views::Delivered,
@@ -347,7 +348,7 @@ pub(super) struct Paint<'a> {
 // contexts in stable pages and retain only the mounted ones after publication.
 type Page = OnceCell<Vec<OnceCell<Rc<Context>>>>;
 pub(super) struct Library<'a> {
-    plans: &'a PlanMap<PlanHash, Rc<InstalledPlan>>,
+    plans: &'a PlanMap<PlanHash, Arc<InstalledPlan>>,
     policy: &'a BrowserPolicy,
     request: &'a Subscription,
     identity: &'a SpaceIdentity,

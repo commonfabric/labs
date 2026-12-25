@@ -280,19 +280,8 @@ impl Core {
                     plans,
                 };
                 let classes = labels(label_bytes)?;
-                if let Some(changes) = changes {
-                    let mut verified = Writer::payload();
-                    render::batch(
-                        &mut verified,
-                        &first
-                            .initial_render_with_views(&classes, &support, projected.clone())
-                            .map_err(refusal)?,
-                    )?;
-                    if verified.finish() != changes {
-                        return Err(Error::Encoding);
-                    }
-                }
-                let adopt = sequence == 1 && changes.is_some();
+                // The host applies a change list only with the first delivery.
+                let adopted = changes.filter(|_| sequence == 1);
                 let time = first.policy.time;
                 // A host-local history reset retires rows and predictions before
                 // applying a baseline whose counters may have moved backward.
@@ -303,10 +292,18 @@ impl Core {
                     .first_with_views(first, support, classes, projected)
                     .map_err(refusal)?;
                 shown = Some(id);
-                if adopt {
-                    self.browser
+                if let Some(changes) = adopted {
+                    // The host has already drawn these changes. This render takes
+                    // their place, so it must not differ from them.
+                    let batch = self
+                        .browser
                         .tick_composed(time as f64 * 1000.)
                         .map_err(refusal)?;
+                    let mut rendered = Writer::payload();
+                    render::batch(&mut rendered, &batch)?;
+                    if rendered.finish() != changes {
+                        return Err(Error::Encoding);
+                    }
                 }
             }
             5 => {

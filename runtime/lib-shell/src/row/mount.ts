@@ -435,7 +435,7 @@ export function interfaceView(
     subId: 1,
     parameters: new Uint8Array(),
     window: { cursor: new Uint8Array(), count: 65536 },
-    includeChanges: false,
+    includeChanges: true,
   };
 }
 

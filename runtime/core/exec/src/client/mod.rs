@@ -1,6 +1,6 @@
 //! One authenticated browser session's confirmed and optimistic state.
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 
 use crate::runtime::{Change as RowChange, Limit, Staged};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
@@ -426,7 +426,7 @@ pub struct BrowserCore {
     local_models: local_model::Controls,
     labels: LabelDictionary,
     classes: PlanTable<u32, TimedLabel>,
-    plans: PlanMap<PlanHash, Rc<InstalledPlan>>,
+    plans: PlanMap<PlanHash, Arc<InstalledPlan>>,
     snapshots: PlanMap<u32, Snapshot>,
     presence: PlanMap<(u32, FieldUse), presence::Entries>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
@@ -471,7 +471,7 @@ impl BrowserCore {
 
     fn install_plans(
         &mut self,
-        plans: &mut PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &mut PlanMap<PlanHash, Arc<InstalledPlan>>,
         incoming: Vec<PlanBytes>,
     ) -> Result<(), Refusal> {
         let result = install_plans(plans, incoming);
@@ -2748,7 +2748,7 @@ fn advance(marks: &mut PlanMap<Vec<u8>, MemoPosition>, snapshot: &Snapshot) {
 }
 
 fn install_plans(
-    plans: &mut PlanMap<PlanHash, Rc<InstalledPlan>>,
+    plans: &mut PlanMap<PlanHash, Arc<InstalledPlan>>,
     incoming: Vec<PlanBytes>,
 ) -> Result<(), Refusal> {
     let mut missing = PlanMap::new();
@@ -2763,10 +2763,10 @@ fn install_plans(
     }
     while !incoming.is_empty() {
         let mut admitted = Vec::new();
-        let imports = crate::map_vec(plans.values(), Rc::as_ref);
+        let imports = crate::map_vec(plans.values(), Arc::as_ref);
         for (&hash, bytes) in &incoming {
             if let Ok(plan) = InstalledPlan::install_with_imports(bytes, hash, &imports) {
-                admitted.push((hash, Rc::new(plan)));
+                admitted.push((hash, Arc::new(plan)));
             }
         }
         if admitted.is_empty() {

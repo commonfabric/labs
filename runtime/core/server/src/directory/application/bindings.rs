@@ -1796,6 +1796,7 @@ impl Browser {
             let mut plans = vec![];
             let mut seen = BTreeSet::new();
             let mut pending = vec![(installed.hash, plan)];
+            let mut verified = vec![(installed.hash, installed.plan.installed.clone())];
             while let Some((hash, code)) = pending.pop() {
                 if !seen.insert(hash) {
                     continue;
@@ -1809,21 +1810,18 @@ impl Browser {
                 if !plan.sub_plans.is_empty() {
                     for link in code.sub_plans.values() {
                         if let SubPlanTarget::Plan { hash } = link.target {
-                            pending.push((
-                                hash,
-                                assets?
-                                    .entries
-                                    .get(&hash)?
-                                    .installed
-                                    .verified()
-                                    .executable(),
-                            ));
+                            let part = &assets?.entries.get(&hash)?.installed;
+                            verified.push((hash, part.clone()));
+                            pending.push((hash, part.verified().executable()));
                         }
                     }
                 }
             }
             for entry in extra {
                 if seen.insert(entry.hash) {
+                    if let Some(part) = assets.and_then(|a| a.entries.get(&entry.hash)) {
+                        verified.push((entry.hash, part.installed.clone()));
+                    }
                     plans.push(entry);
                 }
             }
@@ -1841,24 +1839,17 @@ impl Browser {
             // First paint is an optional cache of the client's render. The
             // checked baseline is still required if composition needs a mount
             // that has not yet been delivered on this connection.
-            let checked = if self.include_changes
-                && installed.branch.is_none()
-                && self.held.is_empty()
-            {
-                release
-                    .first_views(&first, &[], classes, true, image.clone())
-                    .or_else(|_| release.first_views(&first, &[], classes, false, image.clone()))
-            } else {
-                release.first_views(&first, &[], classes, false, image.clone())
-            }
-            .ok()?;
-            let ServerMessage::First(first) = ServerMessage::decode(
-                &commonfabric_core_abi::encode_first_for(&checked, &|label| {
+            let paint = self.include_changes && installed.branch.is_none() && self.held.is_empty();
+            let paint = paint.then_some(verified.as_slice());
+            let mut checked = release
+                .first_views(&first, &[], classes, paint, image.clone())
+                .ok()?;
+            let encoded = checked.encode_with(|checked| {
+                commonfabric_core_abi::encode_first_for(checked, &|label| {
                     peer.verified.redact(label.clone())
-                })?,
-            )
-            .ok()?
-            else {
+                })
+            })?;
+            let ServerMessage::First(first) = ServerMessage::decode(&encoded).ok()? else {
                 return None;
             };
             recipient.admit(&checked).ok()?;
@@ -3160,7 +3151,9 @@ export const Links=pattern((s:PatternState<State>)=>({
                 bytes: encode_executable(release.plan.executable()).unwrap(),
             }],
         };
-        let checked = release.first_views(&first, &[], &[], true, image).unwrap();
+        let checked = release
+            .first_views(&first, &[], &[], Some(&[]), image)
+            .unwrap();
         commonfabric_core_abi::encode_first(&checked).unwrap()
     }
 

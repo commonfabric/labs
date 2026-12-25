@@ -3,6 +3,7 @@
 //! slot, so repeated occurrences of one instance keep separate DOM nodes.
 
 use std::cell::OnceCell;
+use std::sync::Arc;
 
 use super::*;
 use crate::{
@@ -368,7 +369,7 @@ impl Windows {
     pub(super) fn event(
         &self,
         gesture: &Gesture,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &PlanMap<PlanHash, Arc<InstalledPlan>>,
         id: u32,
     ) -> Option<slots::EventSource> {
         let (key, node) = self.renderer.mounted(&gesture.instance)?;
@@ -432,7 +433,7 @@ impl Windows {
         id: u32,
         subscriptions: &BrowserMounts,
         root: &Subscription,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &PlanMap<PlanHash, Arc<InstalledPlan>>,
         mounts: &[views::Mount],
         undrawn: &[views::Undrawn],
         confirmed: &views::Delivered,
