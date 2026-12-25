@@ -223,5 +223,19 @@
     "refused": [
       "fill:red"
     ]
+  },
+  "href": {
+    "accepted": [],
+    "refused": [
+      "https://example.org/a.svg",
+      "#shape"
+    ]
+  },
+  "xlink:href": {
+    "accepted": [],
+    "refused": [
+      "https://example.org/a.svg",
+      "#shape"
+    ]
   }
 }

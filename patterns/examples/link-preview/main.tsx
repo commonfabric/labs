@@ -9,9 +9,9 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-/** Address shared by the editor and its preview. */
+/** Address shared by the editor and its link. */
 type Input = {
-  /** Destination shown on first opening the preview. */
+  /** Destination of the link before anybody edits it. */
   url: Default<string, "https://github.com">;
 };
 
@@ -19,7 +19,7 @@ const edit = handler<{ detail: { value: string } }, Input>((event, s) => {
   s.url = event.detail.value;
 });
 
-/** Keeps incomplete addresses out of the preview while the user types. */
+/** Keeps incomplete addresses out of the link while the user types. */
 function hasAddress(url: string) {
   const host = /^https:\/\/([a-z0-9-]+\.)+[a-z0-9-]+(:[0-9]+)?([/?#]\S*)?$/i
     .test(url);
@@ -27,7 +27,7 @@ function hasAddress(url: string) {
   return host || ipv6;
 }
 
-/** Shows a link preview and keeps the title in sync with the entered URL. */
+/** Shows a link and keeps the title in sync with the entered URL. */
 export const LinkPreview = pattern((s: PatternState<Input>) => ({
   name: `Link Preview: ${s.url}`,
   url: s.url,
@@ -40,8 +40,8 @@ export const LinkPreview = pattern((s: PatternState<Input>) => ({
         oncf-input={edit(s)}
       />
       {hasAddress(s.url)
-        ? <cf-link-preview url={s.url} />
-        : <p role="status">Enter a public HTTPS URL to preview the page.</p>}
+        ? <a href={s.url}>{s.url}</a>
+        : <p role="status">Enter an HTTPS URL to open the page.</p>}
     </cf-vstack>
   ),
 }));

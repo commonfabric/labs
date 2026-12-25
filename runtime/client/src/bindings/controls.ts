@@ -5,7 +5,7 @@ import { forwardActivation } from "@commonfabric/ui-handles";
 
 import { parseAddressStrict, readRowPath, rowPath } from "../address/mod.ts";
 import { didFromDigest, parseDid } from "@commonfabric/identity/peer";
-import { safeUrl, scalarText } from "../render/sinks.ts";
+import { scalarText } from "../render/sinks.ts";
 import {
   distinctPeople,
   type Face,
@@ -33,15 +33,6 @@ function field(value: unknown, key: string): string {
   if (!isPlainObject(value)) return "";
   const data = Object.getOwnPropertyDescriptor(value, key)?.value;
   return typeof data === "string" ? data : "";
-}
-
-/** Limits image sources to HTTPS or an absolute path on the current origin. */
-export function avatarSource(value: string) {
-  if (!safeUrl(value)) return;
-  if (value.startsWith("/")) return value;
-  if (!/^https:\/\/[^/]/i.test(value)) return;
-  const url = new URL(value);
-  if (!url.username && !url.password) return url.href;
 }
 
 /** Returns a same-deployment route for a row address or instance handle. */
@@ -547,17 +538,7 @@ export function registerRowControls() {
         );
         if (path) this.#badge.href = path;
       }
-      const initial = name[Symbol.iterator]().next().value ?? "?";
-      this.#avatar.textContent = initial;
-      const src = avatarSource(field(profile, "avatar"));
-      if (src && this.variant !== "chip") {
-        const image = document.createElement("img");
-        image.alt = "";
-        image.referrerPolicy = "no-referrer";
-        image.onerror = () => image.replaceWith(initial);
-        image.src = src;
-        this.#avatar.replaceChildren(image);
-      }
+      this.#avatar.textContent = name[Symbol.iterator]().next().value ?? "?";
     }
 
     /** Attributes that change profile content or navigation. */

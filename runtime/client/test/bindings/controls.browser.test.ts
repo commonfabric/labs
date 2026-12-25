@@ -93,6 +93,7 @@ describe("controls", { ignore: unitOnly }, () => {
     const { js } = await buildShell("src/bindings/mod.ts");
     await chrome(async (page) => {
       const errors: string[] = [];
+      const outside: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
       await page.context().grantPermissions([
         "clipboard-read",
@@ -100,7 +101,10 @@ describe("controls", { ignore: unitOnly }, () => {
       ], { origin });
       await page.route("**/*", (route) => {
         const url = new URL(route.request().url());
-        if (url.origin !== origin) return route.abort();
+        if (url.origin !== origin) {
+          outside.push(url.href);
+          return route.abort();
+        }
         if (url.pathname === "/controls.js") {
           return route.fulfill({
             contentType: "text/javascript",
@@ -166,6 +170,16 @@ describe("controls", { ignore: unitOnly }, () => {
       }, did);
       expect(await name.textContent()).toBe("<b>Guest</b>");
       expect(await badge.locator("b,img").count()).toBe(0);
+      // A profile from a pattern names no picture. Loading one would tell its
+      // site who looks at the page.
+      for (const avatar of ["https://tracker.example/face.png", "/face.png"]) {
+        await badge.evaluate((element, profile) => {
+          Reflect.set(element, "profile", profile);
+        }, { name: "Ada", avatar, did });
+        expect(await badge.locator(".avatar").innerText()).toBe("A");
+        expect(await badge.locator("img").count()).toBe(0);
+      }
+      expect(outside).toEqual([]);
       expect(await badge.locator("a").getAttribute("href")).toBe(
         rowPath(target, false, new URL(origin).host),
       );

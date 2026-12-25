@@ -6147,12 +6147,11 @@ fn component_properties_and_events_have_registered_types() {
         const upload=handler<{value:string},S>((e,s)=>{s.text=e.value;});
         export const App=pattern((s:PatternState<S>)=>({[UI]:<div>
             <cf-empty-state message={s.text}/>
-            <cf-link-preview url={s.text}/>
             <cf-message-input placeholder={s.text} appearance="rounded" oncf-send={send(s)}/>
             <cf-image-input buttonText={s.text} multiple maxSizeBytes={4000000} includeData showPreview={false} variant="secondary" oncf-change={upload(s)}/>
         </div>}));"#;
     let (_, plan) = accepted(&request(src));
-    for name in ["message", "url", "placeholder", "buttonText"] {
+    for name in ["message", "placeholder", "buttonText"] {
         let mut altered = plan.clone();
         let hole = altered.templates.values_mut().flat_map(|t| t.holes.values_mut())
             .find(|h| matches!(&h.sink, SinkClass::ComponentProperty {property} if property.index_key() == name.as_bytes()))
@@ -6160,14 +6159,16 @@ fn component_properties_and_events_have_registered_types() {
         hole.sink = SinkClass::Attribute;
         assert!(verify_plan(&altered).is_err(), "{name}");
     }
-    accepted(&request(
-        &src.replace("url={s.text}", r#"url="https://example.org/""#),
-    ));
-    let unsafe_url = src.replace("url={s.text}", r#"url="javascript:alert(1)""#);
-    assert!(matches!(
-        parity(&request(&unsafe_url)),
-        CompileResponse::Rejected(_)
-    ));
+    for removed in [
+        "<cf-link-preview url={s.text}/>",
+        "<cf-cfc-authorship $value={s.text} author={s.text} avatar={s.text}/>",
+    ] {
+        let src = src.replace("<cf-empty-state", &format!("{removed}<cf-empty-state"));
+        assert!(
+            matches!(parity(&request(&src)), CompileResponse::Rejected(_)),
+            "{removed}"
+        );
+    }
     for (old, bad) in [
         ("message={s.text}", "message={42}"),
         ("url={s.text}", "url={false}"),
@@ -9724,7 +9725,6 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
         ),
         ("trimmed(s.note)", "<cf-copy-button text={value} />"),
         ("s.note", "<Copy text={value} />"),
-        ("s.note", "<cf-link-preview url={value} />"),
         ("s.note", "<cf-button aria-label={value}>Go</cf-button>"),
         ("s.done", "<cf-checkbox checked={value} />"),
         ("s.note", "<cf-message-input value={value} />"),

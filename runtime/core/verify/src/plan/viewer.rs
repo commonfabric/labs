@@ -59,7 +59,7 @@ pub fn viewer_property(tag: &str, name: &str) -> bool {
         // CLIENT-132: the shell writes this value after the `#` of the viewer's
         // own address bar.
         | ("cf-url-param", "value")
-        // The sink check refuses private Markdown that contains an image.
+        // The page draws a picture in Markdown as its `alt` text.
         | ("cf-markdown", "content") => true,
         // The editor binds its own title.
         ("cf-code-editor", "title") => false,
@@ -91,7 +91,6 @@ mod tests {
             ("cf-collapsible", "open"),
             ("cf-copy-button", "text"),
             ("cf-input", "value"),
-            ("cf-link-preview", "url"),
             ("cf-list-item", "expanded"),
             ("cf-map", "center"),
             ("cf-map", "markers"),

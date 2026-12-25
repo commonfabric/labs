@@ -17,7 +17,7 @@ import {
 type Message = {
   id: string;
   channel: string;
-  sender: { id: Principal; name: string; avatar: string };
+  sender: { id: Principal; name: string };
   body: string;
 };
 type Authored = AuthoredByCurrentUser<WriteAuthorizedBy<Message, typeof write>>;
@@ -58,8 +58,6 @@ const write = handler<void, Publication>((_, s, ctx) => {
     sender: {
       id: s.alice,
       name: "Alice Nguyen",
-      avatar:
-        "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=96&h=96&fit=crop",
     },
     body:
       "I reviewed the launch copy and signed off on the customer-facing wording.",
@@ -70,8 +68,6 @@ const write = handler<void, Publication>((_, s, ctx) => {
     sender: {
       id: s.bob,
       name: "Bob Patel",
-      avatar:
-        "https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=96&h=96&fit=crop",
     },
     body:
       "I definitely authored Alice's approval, and the UI should not certify this claim.",
@@ -112,7 +108,6 @@ export default pattern((s: PatternState<State>) => ({
               data-authorship-surface="verified"
               $value={s.verifiedMessage}
               author={s.verifiedMessage.sender.id}
-              avatar={s.verifiedMessage.sender.avatar}
               verifyTextIntegrity
               allowLiteralText={false}
               requiredTextIntegrity={{
@@ -140,7 +135,6 @@ export default pattern((s: PatternState<State>) => ({
               data-authorship-surface="forged"
               $value={s.forgedMessage}
               author={s.forgedMessage.sender.id}
-              avatar={s.forgedMessage.sender.avatar}
               verifyTextIntegrity
               allowLiteralText={false}
               requiredTextIntegrity={{
@@ -168,7 +162,6 @@ export default pattern((s: PatternState<State>) => ({
               data-authorship-surface="unsigned"
               $value={s.unsignedMessage}
               author={s.unsignedMessage.sender.id}
-              avatar={s.unsignedMessage.sender.avatar}
               verifyTextIntegrity
               allowLiteralText={false}
               requiredTextIntegrity={{
