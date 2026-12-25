@@ -26,7 +26,7 @@ use commonfabric_core_server::{
     directory::CreationPolicy,
     exec_core::Bootstrap,
     http::{PlanAssets, serve_directory},
-    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage},
+    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage, Unsupported},
 };
 use commonfabric_core_store::{
     binding::Store,
@@ -757,7 +757,7 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
                 };
                 assert_eq!(
                     reason.class(),
-                    ReasonClass::Policy,
+                    ReasonClass::Unsupported(Unsupported::File),
                     "{name}, mounted: {mounted}"
                 );
             }
@@ -1093,7 +1093,7 @@ async fn t_effect_20_a_call_to_another_instance_cannot_store_a_foreign_file() {
         match outcome {
             Outcome::Committed { .. } if name == "tell" => {}
             Outcome::Refused { reason } if name == "pass" => {
-                assert_eq!(reason.class(), ReasonClass::Policy);
+                assert_eq!(reason.class(), ReasonClass::Unsupported(Unsupported::File));
             }
             outcome => panic!("{name}: {outcome:?}"),
         }
@@ -1152,7 +1152,7 @@ async fn t_effect_20_a_button_cannot_pass_a_foreign_file_to_another_instance() {
         match app.fire(0, gesture::click(name)).await.outcome {
             Some(Outcome::Committed { .. }) if name == "Tell" => {}
             Some(Outcome::Refused { reason }) if name == "Pass" => {
-                assert_eq!(reason.class(), ReasonClass::Policy);
+                assert_eq!(reason.class(), ReasonClass::Unsupported(Unsupported::File));
             }
             outcome => panic!("{name}: {outcome:?}"),
         }
@@ -1459,7 +1459,7 @@ export const Files=pattern((s:PatternState<State>)=>({
         let lock = &compiled.updated_lock;
         let relation = lock.relations.active["entry#Files/PerSession"];
         let partition = u32::from_le_bytes(installed::id(3)[..4].try_into().unwrap()).max(1);
-        edit.session_values.insert(
+        edit.session_values.fields.insert(
             (
                 client::session_key(socket.instance, RelationId(relation), partition),
                 FieldId(lock.fields[&relation].active["filter"]),
@@ -1655,6 +1655,163 @@ async fn t_label_40_copied_evidence_and_tighter_field_release() {
     assert_eq!(observe_upload(&mut hidden).await, expected);
     hidden.stop.send(()).unwrap();
     hidden.task.await.unwrap().unwrap();
+}
+
+const PICTURES: &str = r#"
+import { type BlobRef, type Default, handler, type InstanceRef, pattern, type PatternState, UI, type Wish } from "@commonfabric/pattern-language";
+type Named={ name:string };
+type State={ files:Default<{file:BlobRef}[],[]>;/*wish*/ };
+const add=handler<{file:BlobRef},Pick<State,"files">>(({file},s)=>{s.files.push({file});});
+export const Pictures=pattern((s:PatternState<State>)=>({
+ append:add(s), shared:s.files.map(f=>({file:f.file})),
+ [UI]:<div>{/*name*/}{s.files.map(f=><img src={f.file} alt="picture"/>)}</div>,
+}));
+"#;
+
+const NAMED: &str = r#"
+import { type Default, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type State={ name:Default<string,"Ada"> };
+export const Named=pattern((s:PatternState<State>)=>({name:s.name, profile:{name:s.name}, shared:s.name, [UI]:<p>{s.name}</p>}));
+"#;
+
+const NAMING_HOME: &str = r#"
+import { type Default, handler, type InstanceRef, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Named={ name:string };
+type State={ profile?:InstanceRef<Named>; title:Default<string,"Home"> };
+const add=handler<{profile:InstanceRef<Named>},State>(({profile},s)=>{s.profile=profile;});
+export const Home=pattern((s:PatternState<State>)=>({add:add(s), profile:s.profile, shared:s.title, [UI]:<p>Home</p>}));
+"#;
+
+/// What the signer gets for the only file of a view: a refused page, or the
+/// status and the bytes of the file.
+async fn file_shown(page: &Page, signer: u8, view: u32) -> String {
+    use commonfabric_core_server::protocol::{
+        Refusal, RefusalMessage, SubscribeMessage, ViewWindow,
+    };
+    let pause = std::time::Duration::from_millis(20);
+    let (mut socket, token) = socket::open_engine(format!("ws://{}/ws", page.addr), signer).await;
+    let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 1,
+        request_id: 42,
+        space: installed::id(page.space).to_vec(),
+        instance: page.instance.to_vec(),
+        view,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 10,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+        session_values: vec![],
+    });
+    let mut attempts = 0..100;
+    let first = loop {
+        socket
+            .send(Message::Binary(subscribe.encode().unwrap().into()))
+            .await
+            .unwrap();
+        match socket::receive(&mut socket).await {
+            ServerMessage::First(first) => break first,
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::Busy { .. },
+                ..
+            }) if attempts.next().is_some() => tokio::time::sleep(pause).await,
+            reply => return format!("no page: {reply:?}"),
+        }
+    };
+    let locations = page.locations(&first.rows);
+    let [at] = &locations[..] else {
+        return format!("{} files on the page", locations.len());
+    };
+    loop {
+        let (status, _, body) = page
+            .post(token, "fetch", at.to_string().as_bytes(), "")
+            .await;
+        if status != 503 || attempts.next().is_none() {
+            return format!("{status} {}", body.escape_ascii());
+        }
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// SHOW-38. A page shows a file of its own state, whatever it looks up in the
+/// person's home. Prints a line for each case and fails at its end.
+#[tokio::test]
+async fn a_page_with_a_profile_wish_shows_its_own_stored_file() {
+    const VALUE: &str = r#" profile?:Wish<Named,"home","profile">;"#;
+    const INSTANCE: &str = r#" profile?:Wish<InstanceRef<Named>,"home","profile">;"#;
+    const NAME: &str = r#"<p>{s.profile===undefined?"nobody":s.profile.name}</p>"#;
+    let pages = [
+        ("no wish", "", ""),
+        ("a wish for a value", VALUE, NAME),
+        ("a wish for a value that the page does not read", VALUE, ""),
+        ("a wish for an instance", INSTANCE, NAME),
+        (
+            "a wish for an instance that the page does not read",
+            INSTANCE,
+            "",
+        ),
+    ];
+    let mut wrong = vec![];
+    for rooted in [true, false] {
+        for (wish, field, name) in pages {
+            let dir = tempfile::tempdir().unwrap();
+            let source = PICTURES
+                .replace("/*wish*/", field)
+                .replace("{/*name*/}", name);
+            let named = gesture::compile(NAMED);
+            let offer = if field == INSTANCE {
+                gesture::compile(NAMING_HOME)
+            } else {
+                named.clone()
+            };
+            seed(dir.path(), 1, &offer);
+            seed(dir.path(), 8, &named);
+            let mut site = if rooted {
+                Site::install(dir.path(), 60_000, &gesture::compile(&source)).await
+            } else {
+                Site::install(dir.path(), 60_000, &gesture::compile(HOME)).await
+            };
+            if !rooted {
+                site.page = Page::beside_root(dir.path(), site.addr, 7, &source);
+            }
+            let home = Page::new(dir.path(), site.addr, 1, &offer);
+            let profile = Page::new(dir.path(), site.addr, 8, &named);
+            let views = [("page", site.view), ("export", site.shared)];
+            site.view = site.shared;
+            let (writer, _) = add_picture(&site, 1, "append").await;
+            drop(writer);
+            let mut offers = vec!["home as created"];
+            if field == INSTANCE {
+                offers.push("home with a profile");
+            }
+            for (n, offered) in offers.into_iter().enumerate() {
+                if n == 1 {
+                    let (mut owner, ..) = home.connect(1).await;
+                    add_link(&home, &mut owner, &profile).await;
+                }
+                for (person, signer) in [("owner of the home", 1), ("person without a home", 3)] {
+                    for (view_name, view) in views {
+                        let seen = file_shown(&site, signer, view).await;
+                        let fine = seen == "200 picture";
+                        let line = format!(
+                            "RESULT {} SHOW-38 {}, {wish}, {offered}, {person}, {view_name}: {seen}",
+                            if fine { "fine " } else { "FAULT" },
+                            if rooted { "root" } else { "not root" },
+                        );
+                        eprintln!("{line}");
+                        if !fine {
+                            wrong.push(line);
+                        }
+                    }
+                }
+            }
+            site.stop().await;
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[tokio::test]
