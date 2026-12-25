@@ -1882,7 +1882,10 @@ the calls of that pattern at the next event of its own and not at the press, so
 its run gets the text as background.
 
 If a control shows another person's words, the press turns them into the command
-of the person who pressed. Show the whole text beside the button.
+of the person who pressed. Show the whole text beside the button. A press does
+not prove that the button was visible, because styles or another element can
+cover it. Check in the handler who may do something, also if the page shows the
+button only to some people.
 
 ## Call an instance in another space
 

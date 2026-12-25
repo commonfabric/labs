@@ -375,10 +375,13 @@ Checks run in four places:
   with the role `direct-command`. The plan lists these fields for each control
   (`commands` in its interface section). The verifier requires that each is a
   text and that a reviewed press calls the handler, and the engine checks at
-  each write who may write the field. The evidence has the kind of the program
-  that checked the press as the kernel, the person as the subject, the control
-  as the surface, the event of the press as its space and its event number, and
-  the digest of the text.
+  each write who may write the field. When the event runs, the server evaluates
+  the page of this person again, and accepts only a control that its templates
+  then show. The evidence does not say that the person could see the control,
+  because styles or another element can cover it. The evidence has the kind of
+  the program that checked the press as the kernel, the person as the subject,
+  the control as the surface, the event of the press as its space and its event
+  number, and the digest of the text.
   The surface names the control by the names of its surface and its action, and
   by its plan, its template and its node. The evidence has no digest of what the
   control disclosed, because a reader of the text need not be a reader of every

@@ -3,6 +3,7 @@
 
 use super::{
     press::{Press, SignedPage},
+    socket::signed_session,
     stock::{
         Deployment, address, call, connect, installed, make_home, request_queue::*, serve_work,
     },
@@ -10,6 +11,7 @@ use super::{
     support::{LIMIT, World, calls, held, says},
 };
 use commonfabric_core_client::{Address, Client, Entity, Read, at, parse_lenient};
+use commonfabric_core_identity::{Delegation, Kind, Scope};
 use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::{CommandCapture, IntegrityAtom, Label};
 use commonfabric_core_server::{directory::CreationPolicy, protocol::Outcome};
@@ -412,6 +414,48 @@ async fn another_persons_press_gives_no_command() {
     ran.assert_no_command();
 }
 
+/// An agent acts with the access of its person, and it cannot press for them.
+/// Here it signs all that Ada's own page shows, with the number of the control.
+#[tokio::test]
+async fn an_agent_cannot_press_a_control_for_its_person() {
+    let mut bench = Bench::start(BAKERY).await;
+    let mut page = bench.open(1).await;
+    let now = commonfabric_core_client::now();
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        Scope::ALL,
+        now - 1000,
+        Some(now + 120_000),
+    );
+    let chain = [link.unwrap().encode().unwrap()];
+    let (mut socket, _, session) = signed_session(bench.serving.addr, 2, &chain).await;
+    socket.instance = page.socket.instance;
+    let mut agent = SignedPage {
+        socket,
+        session,
+        first: page.first.clone(),
+        signer: 2,
+        space: page.space,
+        clock_ms: 0,
+    };
+    let refused = agent.press(bench.control(&[], None)).await;
+    assert!(matches!(refused, Outcome::Refused { .. }), "{refused:?}");
+    let requests = bench.owner.read(&bench.requests, Read::default());
+    assert!(prompts(&requests.await.unwrap()).is_empty());
+
+    // The same press from the page of the person starts the run.
+    let pressed = page.press(bench.control(&[], None)).await;
+    assert!(matches!(pressed, Outcome::Committed { .. }), "{pressed:?}");
+    let run = bench.view("run");
+    let pending = bench.owner.read(&run, Read::default()).await.unwrap();
+    assert_eq!(fields(&pending)["1"], true, "{pending}");
+    drop((agent, page));
+    bench.stop().await;
+}
+
 /// Ada approves a wish in one pattern, which starts no run.
 const WISHES: &str = r#"
 import { handler, pattern, UI, type CommandByAction, type Default, type PatternState } from "@commonfabric/pattern-language";
@@ -655,19 +699,21 @@ impl Bench {
 
     /// Presses the one reviewed control of the page as `signer`.
     async fn press(&self, signer: u8, shown: &[&str], typed: Option<&str>) -> Outcome {
-        let template = self.plan.templates.values().next().unwrap();
-        self.open(signer)
-            .await
-            .press(Press {
-                plan: &self.plan,
-                hash: executable_hash(&self.plan).unwrap().0,
-                template,
-                node: 0,
-                shown,
-                typed,
-                sequence: 1,
-            })
-            .await
+        let mut page = self.open(signer).await;
+        page.press(self.control(shown, typed)).await
+    }
+
+    /// The first press on the one reviewed control.
+    fn control<'a>(&'a self, shown: &'a [&'a str], typed: Option<&'a str>) -> Press<'a> {
+        Press {
+            plan: &self.plan,
+            hash: executable_hash(&self.plan).unwrap().0,
+            template: self.plan.templates.values().next().unwrap(),
+            node: 0,
+            shown,
+            typed,
+            sequence: 1,
+        }
     }
 
     /// Waits until this run of the owner has ended.

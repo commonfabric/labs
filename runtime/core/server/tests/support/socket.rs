@@ -208,7 +208,7 @@ pub(super) async fn open_with_features(
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
 ) -> (Socket, [u8; 32]) {
-    let (socket, token, _) = open_session(url, signer, kind, reads_for, understands).await;
+    let (socket, token, _) = open_session(url, signer, kind, &[], reads_for, understands).await;
     (socket, token)
 }
 
@@ -216,6 +216,7 @@ async fn open_session(
     url: String,
     signer: u8,
     kind: ClientKind,
+    delegations: &[Vec<u8>],
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
 ) -> (
@@ -238,10 +239,10 @@ async fn open_session(
         panic!()
     };
     let Detached {
+        chain,
         grant: reads_for,
         keys,
-        ..
-    } = detach(&[], reads_for);
+    } = detach(delegations, reads_for);
     let reads_for = reads_for.as_deref();
     let open = Control::Open(Open {
         kind,
@@ -251,7 +252,7 @@ async fn open_session(
         keys,
         signing_key: key(signer).public_key().to_vec(),
         signature: open_proof(&key(signer), &nonce, &identity, &authority).unwrap(),
-        chain: vec![],
+        chain,
         scope: None,
         client: None,
     });
@@ -304,14 +305,7 @@ pub(super) async fn signed_page(
     commonfabric_core_protocol::interaction::Session,
     FirstMessage,
 ) {
-    let (socket, token, session) = open_session(
-        format!("ws://{addr}/ws"),
-        signer,
-        browser(),
-        None,
-        vec!["base".into(), "d52".into(), "d52-compact".into()],
-    )
-    .await;
+    let (socket, token, session) = signed_session(addr, signer, &[]).await;
     let instance = lookup(
         addr,
         &format!("/spaces/{}", hex(&[n; 32])),
@@ -327,7 +321,25 @@ pub(super) async fn signed_page(
         view,
     )
     .await;
-    (socket, session.unwrap(), first)
+    (socket, session, first)
+}
+
+/// Opens a session that signs its events. Its key acts for the person who
+/// issued the first of the `delegations`, or for itself without any.
+#[allow(dead_code)]
+pub(super) async fn signed_session(
+    addr: SocketAddr,
+    signer: u8,
+    delegations: &[Vec<u8>],
+) -> (
+    Socket,
+    [u8; 32],
+    commonfabric_core_protocol::interaction::Session,
+) {
+    let understands = vec!["base".into(), "d52".into(), "d52-compact".into()];
+    let url = format!("ws://{addr}/ws");
+    let opened = open_session(url, signer, browser(), delegations, None, understands).await;
+    (opened.0, opened.1, opened.2.unwrap())
 }
 
 pub(super) async fn connect(
