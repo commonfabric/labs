@@ -586,8 +586,19 @@ impl PlanSchema<'_> {
     /// A member mount may rely on the verified minimum of the wrapper's
     /// instance input. A local declaration still has to satisfy the slot.
     pub fn accepts_mount(&self, interface: InterfaceId, provider: &PlanSchema<'_>) -> bool {
+        let contract = self.interface.requires.get(&interface);
+        contract.is_some_and(|contract| self.accepts_inherited(contract, provider))
+    }
+
+    /// Checks a part of a slot against what a wrapper declares and the minimum of
+    /// the instance input whose members it passes on.
+    pub fn accepts_inherited(
+        &self,
+        contract: &MinimumInterface,
+        provider: &PlanSchema<'_>,
+    ) -> bool {
         let Some(input) = provider.interface.delegate else {
-            return self.accepts_slot(interface, provider);
+            return self.accepts_minimum(contract, provider);
         };
         let TypeDef::Reference {
             kind: RefKind::Instance {
@@ -597,11 +608,8 @@ impl PlanSchema<'_> {
         else {
             return false;
         };
-        let Some(required) = self.interface.requires.get(&interface) else {
-            return false;
-        };
         let minimum = &provider.interface.requires[&inherited];
-        self.slot_members(required, provider, Some(minimum))
+        self.slot_members(contract, provider, Some(minimum))
     }
 
     /// Check the portion of a slot supplied by a single declaring plan.

@@ -321,6 +321,23 @@ fn interface_extensions() -> [(Vec<u8>, Extend, usize); 15] {
             1,
         ),
         (
+            vec![0xf0, 1, 0, 1, b'x', 1, b'y', 1, 1, b'z', 1, 1, 1],
+            |interface| {
+                let column = FieldUse {
+                    relation: RELATION,
+                    field: FIELD,
+                };
+                let control = CommandControl {
+                    handler: HANDLER,
+                    action: "x".into(),
+                    surface: "y".into(),
+                    integrity: vec!["z".into()],
+                };
+                interface.commands.insert(control, PlanKeys::from([column]));
+            },
+            1,
+        ),
+        (
             vec![0xef, 1, 6, 1, 1, b'n', 1, 2, 1, 6, 1, 1, b'm'],
             |interface| {
                 interface.verb_arguments.insert(VerbId(6), vec!["n".into()]);

@@ -316,11 +316,12 @@ fn effects(summary: &EffectSummary) -> Vec<String> {
 pub(crate) fn describe_path<T>(
     store: &commonfabric_core_store::binding::Store,
     request: &Describe,
+    reader: &crate::resolve::PathReader,
     mut describe: impl FnMut(&Describe, &mut Names) -> Option<(Declared, Described)>,
     mut finish: impl FnMut(Described) -> Option<T>,
 ) -> Option<T> {
     Names::project(|names| {
-        let description = assemble(store, request, |m| describe(m, names))?;
+        let description = assemble(store, request, reader, |m| describe(m, names))?;
         if names.retry {
             return None;
         }
@@ -330,9 +331,12 @@ pub(crate) fn describe_path<T>(
 
 /// Merges the public declarations of authenticated providers. Mask names from
 /// the plan before filtering by role so a withheld verb still shadows its peer.
+/// A provider behind an input that the reader may not read is left out, as one
+/// that is not there.
 fn assemble(
     store: &commonfabric_core_store::binding::Store,
     request: &Describe,
+    reader: &crate::resolve::PathReader,
     mut describe: impl FnMut(&Describe) -> Option<(Declared, Described)>,
 ) -> Option<Described> {
     use commonfabric_core_abi::describe::ExportOrigin;
@@ -341,12 +345,16 @@ fn assemble(
     if plan.interface.delegate.is_none() {
         return Some(result);
     }
-    let mut path = crate::resolve::ExportPath::default();
+    let mut path = crate::resolve::ExportPath::new(reader);
     let mut origins = std::collections::BTreeMap::new();
     let mut reserved = std::collections::BTreeSet::new();
     let mut hash = result.plan_hash;
-    while let Some(instance) = path.next(store, current.instance, hash, &plan).ok()? {
+    while plan.interface.delegate.is_some() {
         let reservations = crate::resolve::lock::retained(store, hash, plan.header.lineage).ok()?;
+        let next = path.next(store, current.instance, hash, &plan);
+        let Some(instance) = next.ok()? else {
+            break;
+        };
         crate::resolve::lock::names(&plan, &reservations, |name, _, _, _| {
             reserved.insert(name.to_owned());
             Ok(())
