@@ -294,9 +294,9 @@ fn update(earlier: &Pattern, pattern: &Pattern) -> String {
     }
 }
 
-/// Uses an instance of the earlier version in a space that then follows the
-/// releases of this server. Returns what came of the update, and how many rows
-/// each relation had before it.
+/// Installs the earlier version as the browser does it for a new Home, uses the
+/// instance, and starts this server, whose releases the space follows. Returns
+/// what came of the update, and how many rows each relation had before it.
 fn follow(earlier: &Pattern, pattern: &Pattern) -> (String, BTreeMap<u32, usize>) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -313,16 +313,17 @@ fn follow(earlier: &Pattern, pattern: &Pattern) -> (String, BTreeMap<u32, usize>
         .as_str()
         .unwrap()
         .to_owned();
-    let follow = |s: &Server, space: &str, catalog: &str, mode: &str| {
-        let source = ["--source", catalog, "--publisher", &did(9)];
+    let follow = |mode: &str| {
+        let source = ["--source", &catalog, "--publisher", &did(9)];
         let settings = ["--mode", mode, "--hold-ms", "0", "--keep-source"];
         s.call(
             1,
-            &[&["follow", space, &lineage][..], &source, &settings].concat(),
+            &[&["follow", &space, &lineage][..], &source, &settings].concat(),
         );
     };
-    follow(&s, &space, &catalog, "review");
+    follow("review");
     s.call(1, &["apply", &space, &lineage, "1"]);
+    follow("auto");
     let owner = earlier.compiled.updated_lock.principal_input("owner");
     let bindings = owner.map_or(json!({}), |_| json!({"owner": did(1)}));
     let bindings = bindings.to_string();
@@ -362,7 +363,6 @@ fn follow(earlier: &Pattern, pattern: &Pattern) -> (String, BTreeMap<u32, usize>
 
     let s = Server::start(root, &cli);
     let [space, catalog, app] = [&space, &catalog, &app].map(|at| s.address(at));
-    follow(&s, &space, &catalog, "auto");
     s.command(1, &["wake-followers", &catalog, &lineage])
         .stderr(Stdio::null())
         .output()
