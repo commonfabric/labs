@@ -2247,7 +2247,8 @@ async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
         }
         let called = reply(&mut spaces.tab, event).await;
         let mut class = refused(&called);
-        // The log does not store that a session has ended.
+        // A reply from the log states `policy` for this class, see
+        // `ReasonClass::recorded`.
         if revoked && class == Some(ReasonClass::Policy) {
             class = Some(ReasonClass::ENDED);
         }
