@@ -818,7 +818,7 @@ mod tests {
             ]
             .into(),
         ));
-        let bytes = agent_bytes(&payload, &labels, [1; 32], true).unwrap();
+        let bytes = agent_bytes(&payload, &labels, [1; 32], true, 0).unwrap();
         let task = AgentPayload::decode(&bytes).unwrap();
         assert_eq!(task.parts[0].1.integrity, [author]);
     }
