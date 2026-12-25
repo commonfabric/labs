@@ -75,10 +75,9 @@ async fn a_verb_answers_alike_in_every_place() {
         read(Reader, "total", json!(0)),
         far_call(call(Writer, "add", by(2))),
         read(Reader, "total", json!(2)).while_away(UnavailableReason::Syncing),
-        // An instance beside the pattern refuses the call of an agent.
-        beside(far_call(call(Agent, "add", by(3))), "5.4a"),
+        far_call(call(Agent, "add", by(3))),
         read(Agent, "total", json!(5)),
-        // It also hides why the called handler failed.
+        // An instance beside the pattern hides why the called handler failed.
         beside(
             far_call(call(Writer, "add", by(13)).refused(ReasonClass::Handler)),
             "1.3",
@@ -106,7 +105,7 @@ async fn an_output_reads_alike_in_every_place() {
             "write",
             json!({ "notes": [{ "text": "one" }] }),
         )),
-        far_call(call(Agent, "write", more)).except(OneSpace, Refused(ReasonClass::Policy), "5.4a"),
+        far_call(call(Agent, "write", more)),
         // This exception does not report by itself that 9.8 has landed, because a
         // list that is still loading is refused too. Change 9.8 removes it by hand.
         read(Reader, "notes", json!(["one", "**two**", "three"])).except(
