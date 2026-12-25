@@ -451,14 +451,14 @@ impl<'a> Library<'a> {
             evidence
                 .bindings
                 .retain(|id, _| evaluator.plan().policies.get(id) == plan.policies.get(id));
-            evidence
-                .floors
-                .retain(|id, _| evaluator.plan().policies.get(id) == plan.policies.get(id));
             // An unmounted creation site can require policies supplied only by
             // a future instance. Retain its exact refusal for any attempted
             // mount, including it in provider ambiguity checks in the meantime.
-            let base = crate::cfc::resolve(plan, &evidence, &snapshot.classes, labels, &mut world)
-                .map(|_| world);
+            let base = evaluator.session.floors(plan).and_then(|floors| {
+                evidence.floors = floors;
+                crate::cfc::resolve(plan, &evidence, &snapshot.classes, labels, &mut world)?;
+                Ok(world)
+            });
             bases.insert(hash, base);
         }
         let mut members = crate::runtime::RowTable::default();

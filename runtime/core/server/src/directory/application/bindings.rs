@@ -1424,19 +1424,17 @@ impl Subscription {
             if browser && project {
                 // All mounted readers share one snapshot for this delivery. Only
                 // their checked windows travel in the parent browser policy.
-                let roster = std::cell::OnceCell::new();
+                let complete = std::cell::OnceCell::new();
                 let with_members = |labels: &LabelDictionary| {
-                    if !policy.space_members.is_empty() {
-                        return Some(&caller);
-                    }
-                    roster
-                        .get_or_init(|| {
+                    let complete = complete.get_or_init(|| {
+                        let mut policy = policy.clone();
+                        if policy.space_members.is_empty() {
                             let entries = projection.mount_members.as_ref()?.snapshot()?;
-                            let mut mounted = policy.clone();
-                            mounted.space_members = entries.into_iter().map(Into::into).collect();
-                            Some(mounted.session(session, 0, labels).ok()?.0)
-                        })
-                        .as_ref()
+                            policy.space_members = entries.into_iter().map(Into::into).collect();
+                        }
+                        Some(policy)
+                    });
+                    Some(complete.as_ref()?.session(session, 0, labels).ok()?.0)
                 };
                 let collected = windows.collect(
                     live,
@@ -1446,7 +1444,7 @@ impl Subscription {
                     &display,
                     &image,
                     labels,
-                    &with_members,
+                    &crate::exec_core::mounts::Roster::new(&with_members),
                 );
                 dependencies.append(&mut windows.dependencies);
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
