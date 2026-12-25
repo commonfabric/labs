@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   check:
-    name: server tests ${{ matrix.part }}
+    name: server tests of main ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -22,7 +22,7 @@ jobs:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 65a1e87ce4af93552d4377c99f3c541e0d4bfc96
+          ref: 8be9825287d1256e44fe4e50a93eaed226e3dc99
           fetch-depth: 0
           persist-credentials: false
       - name: ♻️ Restore the runtime's Rust dependencies
@@ -40,7 +40,7 @@ jobs:
           PART: ${{ matrix.part }}
           CF_CHECK_LOADS: "1"
         run: |
-          ulimit -n 65536
+          ulimit -n 65536; cargo fetch --locked
           options=()
           if [ "$PART" = lib ]; then
             options=(--lib)
