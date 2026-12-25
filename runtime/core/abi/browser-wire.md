@@ -411,7 +411,7 @@ numbers, and 2 session local.
 | Threw      | 11  | Text with the message of a handler that refused in the browser         |
 | Outdated   | 12  | Nothing. See below                                                     |
 | Baseline   | 13  | Nothing. The batch paints a new baseline of a view already on the page |
-| TextLost   | 14  | Nothing. See below                                                     |
+| TextLost   | 15  | Nothing. See below                                                     |
 
 An Outdated command answers a gesture that lacks evidence for what it would act
 on. Its element is gone, or stands for another row, template or view, or two new

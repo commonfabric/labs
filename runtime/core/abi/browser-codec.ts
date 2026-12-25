@@ -308,7 +308,7 @@ function change(read: FrameReader): Change {
       return { kind: "Refused", event: undefined, reason: changedReview };
     case 13:
       return { kind: "Baseline" };
-    case 14:
+    case 15:
       return { kind: "Refused", event: undefined, reason: textLost };
     default:
       throw new TypeError("Invalid render command tag");
