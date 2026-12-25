@@ -719,6 +719,7 @@ impl Release<'_> {
             &mut world,
             policy,
             plan,
+            None,
             viewer.clearance(),
             &mut dictionary,
         )?;

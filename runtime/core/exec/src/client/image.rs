@@ -377,6 +377,61 @@ pub(super) struct Decoded {
     rows: SnapshotTable<Row>,
     order: SnapshotTable<(u64, TimedLabel)>,
     partitions: RowTable<Vec<u8>>,
+    pub referring: Referring,
+}
+
+/// The rows of an image that name a row that the policy calls removed.
+#[derive(Clone, Default)]
+pub(super) struct Referring {
+    removed: Rc<Vec<Id>>,
+    rows: Rc<Vec<RowKey>>,
+}
+
+impl Referring {
+    /// Finds them in `world`. Only the rows in `changed` differ from the image
+    /// of `previous`.
+    fn new(
+        removed: &[Id],
+        world: &World,
+        previous: Option<&Self>,
+        changed: &PlanSet<RowKey>,
+    ) -> Self {
+        if removed.is_empty() {
+            return Self::default();
+        }
+        let refers = |row: &Row| row.fields.values().any(|value| names(value, removed));
+        let previous = previous.filter(|previous| *previous.removed == removed);
+        if let Some(previous) = previous
+            && changed.is_empty()
+        {
+            return previous.clone();
+        }
+        let rows = if let Some(previous) = previous {
+            let kept = previous.rows.iter().filter(|key| !changed.contains(*key));
+            let now = |key: &&RowKey| world.rows.get(*key).is_some_and(refers);
+            kept.chain(changed.iter().filter(now)).cloned().collect()
+        } else {
+            let rows = world.rows.iter().filter(|(_, row)| refers(row));
+            rows.map(|(key, _)| key.clone()).collect()
+        };
+        Self {
+            removed: previous.map_or_else(|| Rc::new(removed.to_vec()), |p| p.removed.clone()),
+            rows: Rc::new(rows),
+        }
+    }
+}
+
+/// Whether the value holds a reference to one of these rows, which ascend.
+fn names(value: &Datum, rows: &[Id]) -> bool {
+    match &*value.value {
+        Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) => {
+            rows.binary_search(&key.id).is_ok()
+        }
+        _ => {
+            let mut children = value.children();
+            children.any(|value| names(value, rows))
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -592,6 +647,11 @@ impl Refresh<'_> {
     ) -> Result<Decoded, Refusal> {
         let mut world = World::default();
         crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
+        let changed = self.rows.iter().map(|row| RowKey {
+            relation: row.relation,
+            id: parse_id(&row.row.id),
+        });
+        let changed = changed.collect();
         if let Some(previous) = self.previous {
             previous.copy_into(&mut world);
             for row in &self.rows {
@@ -619,7 +679,9 @@ impl Refresh<'_> {
                 missing: MissingTarget::Unknown,
             },
         )?;
+        let previous = self.previous.map(|previous| &previous.referring);
         let decoded = Decoded {
+            referring: Referring::new(&policy.removed, &world, previous, &changed),
             index: self.index,
             rows: world.rows.clone(),
             order: world.row_order.clone(),
@@ -811,10 +873,12 @@ pub fn settle_rows(
 
 /// Applies DATA-15 to an image of a browser, which cannot tell by itself which
 /// rows are gone. `policy` names those that a value of the page refers to.
+/// `referring` has the confirmed rows with such a value, if they are known.
 pub(super) fn settle_removed(
     world: &mut World,
     policy: &super::BrowserPolicy,
     plan: &ExecutablePlan,
+    referring: Option<&Referring>,
     reader: &commonfabric_core_kernel::Clearance,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
@@ -822,7 +886,24 @@ pub(super) fn settle_removed(
         return Ok(());
     }
     let held = |key: &RowKey| policy.removed.binary_search(&key.id).is_err();
-    let rows: Vec<_> = world.rows.keys().cloned().collect();
+    let rows: Vec<_> = if let Some(referring) = referring {
+        // A row can have expired since. The rows of the tab are not confirmed.
+        let confirmed = referring.rows.iter();
+        let mut rows: Vec<_> = confirmed
+            .filter(|key| world.rows.contains_key(*key))
+            .cloned()
+            .collect();
+        for (&relation, definition) in &plan.relations {
+            if definition.scope == Scope::PerSession {
+                let of_tab = world.rows.range(RowKey::start(relation)..);
+                let of_tab = of_tab.map(|(key, _)| key);
+                rows.extend(of_tab.take_while(|key| key.relation == relation).cloned());
+            }
+        }
+        rows
+    } else {
+        world.rows.keys().cloned().collect()
+    };
     for key in rows {
         settle_row(
             world,

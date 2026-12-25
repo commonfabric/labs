@@ -65,6 +65,12 @@ impl Site {
         self
     }
 
+    /// Whether removing a row can change what the search finds without a write
+    /// to a row that it searches. Such a search always scans.
+    pub fn follows_removals(&self) -> bool {
+        matches!(&self.texts, Texts::Functions(functions) if functions.removable)
+    }
+
     /// The columns that are searched as they are stored.
     pub fn columns(&self) -> &[FieldId] {
         match &self.texts {
@@ -77,7 +83,8 @@ impl Site {
     /// cannot inspect other rows or change which hits belong to the page.
     pub fn windowed(plan: &ExecutablePlan, query: &QueryDef) -> Option<Self> {
         Self::new(plan, query, 0).filter(|site| {
-            crate::eval::indexed::plain_columns(plan, &plan.relations[&site.relation])
+            !site.scan_only
+                && crate::eval::indexed::plain_columns(plan, &plan.relations[&site.relation])
                 && matches!(
                     plan.relations[&site.relation].source,
                     RelationSource::Stored
@@ -118,7 +125,7 @@ impl Site {
             (spec, target, ranked) = (search.spec.clone(), search.target, true);
             texts = Texts::Functions(Arc::new(Functions::new(plan, search)?));
         }
-        Some(Self {
+        let mut site = Self {
             relation,
             index: fts::Index { id, fields },
             scan_only: false,
@@ -128,8 +135,9 @@ impl Site {
             target: target.clone(),
             ranked,
             owners: BTreeSet::new(),
-        })
-        .filter(|site| site.index.fields != 0)
+        };
+        site.scan_only = site.follows_removals();
+        Some(site).filter(|site| site.index.fields != 0)
     }
 }
 
@@ -392,12 +400,6 @@ impl Read<'_, '_> {
                     audit_required: false,
                 },
             }));
-        }
-        if functions.is_some_and(|f| f.selects_absent(&parts, self.evaluator.world)) {
-            return match page {
-                Some(_) => Ok(None),
-                None => scan(self),
-            };
         }
         let owners: Vec<&[u8]> = match &page {
             Some(page) => vec![page.owner],

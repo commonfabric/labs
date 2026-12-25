@@ -52,10 +52,11 @@ pub(super) fn ready_sites<'a>(
     for (&id, site) in sites {
         let published =
             snapshot.text_site(&Layout::Root.definition(lineage, hash, id))? == Some(site.index.id);
+        let scan_only = !published || site.follows_removals();
         if !published && !snapshot.text_site_retired(site.index.id)? {
             ready.to_mut().remove(&id);
-        } else if site.scan_only == published {
-            ready.to_mut().get_mut(&id).unwrap().scan_only = !published;
+        } else if site.scan_only != scan_only {
+            ready.to_mut().get_mut(&id).unwrap().scan_only = scan_only;
         }
     }
     Ok(ready)
@@ -271,21 +272,9 @@ pub(super) fn install(
     }
     let mut searches = Vec::new();
     let mut numbers = BTreeSet::new();
-    let mut unserved = BTreeSet::new();
     for (&hash, asset) in assets.roots() {
         let plan = asset.installed.verified().executable();
         let lineage = plan.header.lineage;
-        if demand.is_none() {
-            // Another build can have kept an index for a query for which this
-            // one keeps none, and would find it out of date.
-            let published = store.read(|s| s.published_text_sites(&lineage.0))?;
-            let scanned = plan.queries.iter();
-            let scanned = scanned.filter(|(_, query)| Site::new(plan, query, 0).is_none());
-            let indexes = scanned.filter_map(|(&id, _)| {
-                published.get(&Layout::Directory.definition(lineage, hash, id))
-            });
-            unserved.extend(indexes.copied());
-        }
         if let Some(known) = sites.get_mut(&lineage)
             && let Cow::Owned(ready) = store.read(|s| ready_sites(s, lineage, hash, known))?
         {
@@ -373,9 +362,6 @@ pub(super) fn install(
     }
     if demand.is_none() {
         store.clear_removed_root_sites(&numbers)?;
-    }
-    for id in unserved {
-        store.clear_text_site(id)?;
     }
     Ok(())
 }

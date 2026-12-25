@@ -11,10 +11,7 @@ use commonfabric_core_exec::{
     client::{self, BrowserPolicy, ConfirmedRow},
     eval::{EvalCounters, Evaluator, OutputRow, postings::Postings},
 };
-use commonfabric_core_ir::{
-    identity::SpaceIdentity,
-    plan::{decode_hashed_executable, encode_executable},
-};
+use commonfabric_core_ir::{identity::SpaceIdentity, plan::decode_hashed_executable};
 use commonfabric_core_kernel::{
     Atom, Clearance, Label, LabelDictionary, TimedLabel, make_principal,
 };
@@ -542,36 +539,6 @@ fn t_search_15_a_filtered_search_is_indexed_when_its_rows_exist_already() {
         private: false,
     });
     assert!(found.found.len() > 4, "{:?} found", found.found);
-}
-
-/// A build that keeps an index for more queries can have served the space.
-#[test]
-fn opening_a_space_clears_an_index_that_no_search_uses() {
-    let mut fixture = Fixture::new();
-    let plan = fixture.plan.verified().executable().clone();
-    let hash = fixture.plan.verified().hash();
-    let lineage = plan.header.lineage;
-    // The search over a slice of the rows has no index.
-    let [_, scanned] = fixture.queries[0];
-    let definition = Layout::Directory.definition(lineage, hash, scanned);
-    let mut index = fixture.sites.values().next().unwrap().index;
-    let store = &mut fixture.store;
-    let ordinal = store.write(|w| w.directory_text_ordinal(&definition));
-    index.id = ordinal.unwrap();
-    let publish = |w: &Writer| {
-        w.prepare_text_site(index, &definition)?;
-        w.publish_text_site(index, &definition)
-    };
-    store.write(publish).unwrap();
-    let published = |store: &mut Store| store.read(|s| s.text_site(&definition)).unwrap();
-    assert_eq!(published(store), Some(index.id));
-
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("notes.plan");
-    std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
-    let assets = PlanAssets::load(&[file]).unwrap();
-    install(store, &assets, &mut Sites::new(), None).unwrap();
-    assert_eq!(published(store), None);
 }
 
 #[test]

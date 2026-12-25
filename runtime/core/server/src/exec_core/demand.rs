@@ -36,6 +36,8 @@ pub(super) struct Demand {
     pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
+    /// The rows that the tab's values named when `removed` last ran.
+    pub chosen: BTreeSet<[u8; 32]>,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     pub viewer_role: Option<Role>,
@@ -721,6 +723,7 @@ impl Demand {
             },
             withdrawn: None,
             controls: Default::default(),
+            chosen: Default::default(),
             waiting: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
@@ -898,11 +901,19 @@ impl Demand {
         Ok(result)
     }
 
+    /// The rows that optional references in the values of the tab name.
+    pub fn chosen(&self, plan: &ExecutablePlan) -> BTreeSet<[u8; 32]> {
+        let controls = self.controls.iter();
+        let optional = controls.filter(|(field, _)| can_be_absent(plan, field));
+        let named = optional.flat_map(|(_, (_, value))| value.references.keys());
+        named.copied().collect()
+    }
+
     /// The rows that optional references in `rows` and in the values of the
     /// tab name and that this reader does not find. Only the browser evaluates
     /// some views, and it lacks a row for other reasons too.
     pub fn removed<'a>(
-        &self,
+        &mut self,
         root: &image::Root,
         plan: &ExecutablePlan,
         reader: &Reader,
@@ -911,21 +922,14 @@ impl Demand {
         if self.targets.is_empty() {
             return Ok(vec![]);
         }
-        let optional = |relation: RelationId, field: FieldId| {
-            let ty = &plan.relations[&relation].fields[&field].ty;
-            client::optional_field_targets(plan, ty).next().is_some()
-        };
-        let mut named = BTreeSet::new();
+        self.chosen = self.chosen(plan);
+        let mut named = self.chosen.clone();
         for row in rows {
             for (&field, value) in &row.row.fields {
-                if optional(row.relation, FieldId(field)) {
+                let (relation, field) = (row.relation, FieldId(field));
+                if can_be_absent(plan, &FieldUse { relation, field }) {
                     collect(value, &mut named);
                 }
-            }
-        }
-        for (field, (_, value)) in &self.controls {
-            if optional(field.relation, field.field) {
-                named.extend(value.references.keys());
             }
         }
         let mut removed = vec![];
@@ -944,6 +948,12 @@ impl Demand {
         }
         Ok(removed)
     }
+}
+
+/// Whether an optional reference to a row can be in the field.
+fn can_be_absent(plan: &ExecutablePlan, field: &FieldUse) -> bool {
+    let ty = &plan.relations[&field.relation].fields[&field.field].ty;
+    client::optional_field_targets(plan, ty).next().is_some()
 }
 
 /// Resolves transitive query dependencies from verified input summaries.

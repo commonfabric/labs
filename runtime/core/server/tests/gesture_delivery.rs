@@ -2174,6 +2174,7 @@ type State = {
   shared?: Stop;
   own?: PerUser<Stop>;
   open?: PerSession<Stop>;
+  kept?: PerSession<Stop>;
   asked: Default<number, 0>;
 };
 const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
@@ -2183,9 +2184,13 @@ const choose = handler<void, State>((_, s) => {
   s.own = stop;
   s.open = stop;
 });
-const next = handler<void, State>((_, s) => { s.shared = s.stops.at(1); });
-const pick = handler<void, State>((_, s) => { s.open = s.shared; });
-const ask = handler<void, State>((_, s) => { s.asked += s.open === undefined ? 1 : 10; });
+const open = handler<void, State>((_, s) => { s.open = s.stops.at(0); });
+const keep = handler<void, State>((_, s) => { s.kept = s.open; });
+const next = handler<void, State>((_, s) => {
+  s.shared = s.stops.at(1);
+  s.open = s.stops.at(1);
+});
+const ask = handler<void, State>((_, s) => { s.asked += s.kept === undefined ? 1 : 10; });
 const remove = handler<void, State>((_, s) => {
   const stop = s.stops.at(0);
   if (stop !== undefined) s.stops.remove(stop);
@@ -2193,13 +2198,15 @@ const remove = handler<void, State>((_, s) => {
 export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <button onClick={add(s)}>Add</button>
   <button onClick={choose(s)}>Choose</button>
+  <button onClick={open(s)}>Open</button>
+  <button onClick={keep(s)}>Keep</button>
   <button onClick={next(s)}>Next</button>
-  <button onClick={pick(s)}>Pick</button>
   <button onClick={ask(s)}>Ask</button>
   <button onClick={remove(s)}>Remove</button>
   <b>{s.shared === undefined ? "none" : "chosen"}</b>
   <i>{s.own === undefined ? "none" : "chosen"}</i>
   <em>{s.open === undefined ? "none" : "chosen"}</em>
+  <strong>{s.kept === undefined ? "none" : "chosen"}</strong>
   <span>{s.asked}</span>
 </main> }));"#;
     let (none, chosen) = ("none", "chosen");
@@ -2228,26 +2235,78 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     // The other page got all of it without an event of its own.
     assert_eq!(texts(&app, 1), [chosen, none, none]);
 
-    // The tab copies a reference, and nothing is sent.
-    let picked = app.fire(1, click("Pick")).await;
-    assert!(picked.submission.event.is_none());
-    assert_eq!(texts(&app, 1), [chosen, none, chosen]);
-    // The server learns of the reference in the tab with the next event that
-    // reads it. Until then the tab goes on showing it.
-    app.fire(0, click("Next")).await;
+    // The page of an earlier build cannot read the names of the removed rows. It
+    // still shows the references to them, and its buttons work.
+    let older = app.join_older(2).await;
+    assert_eq!(texts(&app, older), [chosen, chosen, none]);
+
+    // The tab copies a reference from one of its values to another, and nothing
+    // is sent. The value that it copied then gets another row.
+    app.fire(1, click("Open")).await;
+    let kept = app.fire(1, click("Keep")).await;
+    assert!(kept.submission.event.is_none());
+    app.fire(1, click("Next")).await;
+    // The server learns of the copy with the next event that reads it. Until
+    // then the tab goes on showing it.
     app.fire(0, click("Remove")).await;
     assert_eq!(texts(&app, 0), [chosen, none, none]);
     assert_eq!(texts(&app, 1), [chosen, none, chosen]);
+    assert_eq!(app.view(1).one("strong").text, chosen);
     app.fire(1, click("Ask")).await;
     assert_eq!(app.view(1).one("span").text, "1");
-    assert_eq!(texts(&app, 1), [chosen, none, none]);
+    assert_eq!(app.view(1).one("strong").text, none);
 
-    // Pages that open after the removal show the same.
     app.fire(0, click("Remove")).await;
     assert_eq!(texts(&app, 1), [none; 3]);
+    assert_eq!(texts(&app, older), [chosen, chosen, none]);
+    app.fire(older, click("Ask")).await;
+    assert_eq!(app.view(older).one("span").text, "2");
+
+    // Pages that open after the removal show the same.
     let app = app.restart(compiled, &signers).await;
     for viewer in 0..2 {
         assert_eq!(texts(&app, viewer), [none; 3], "{viewer}");
+    }
+    app.shutdown().await;
+}
+
+/// Only the rows of another list name the removed row, and no value of the tab
+/// changes.
+#[tokio::test]
+async fn a_page_follows_whether_the_rows_of_a_list_still_refer_to_a_row() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, type PerSession, searchText, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+interface Link { stop?: Stop; note: string }
+type State = {
+  stops: Default<Stop[], []>;
+  links: Default<Link[], []>;
+  open?: PerSession<Stop>;
+};
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const link = handler<void, State>((_, s) => { s.links.push({ stop: s.stops.at(0), note: "boat" }); });
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={link(s)}>Link</button>
+  <button onClick={remove(s)}>Remove</button>
+  <b>{s.links.filter((l) => l.stop !== undefined).length}</b>
+  <i>{s.open === undefined ? "none" : "chosen"}</i>
+  <em>{searchText(s.links.filter((l) => l.stop !== undefined), "boat", { fields: (l) => [l.note] }).length}</em>
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    for (button, linked) in [("Add", "0"), ("Link", "1"), ("Link", "2"), ("Remove", "0")] {
+        let done = app.fire(0, click(button)).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+        for viewer in 0..2 {
+            let view = app.view(viewer);
+            assert!(!view.refused, "{button}, {viewer}");
+            assert_eq!(view.one("b").text, linked, "{button}, {viewer}");
+            assert_eq!(view.one("i").text, "none", "{button}, {viewer}");
+            assert_eq!(view.one("em").text, linked, "{button}, {viewer}");
+        }
     }
     app.shutdown().await;
 }

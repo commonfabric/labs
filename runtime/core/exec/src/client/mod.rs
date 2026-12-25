@@ -2237,6 +2237,7 @@ impl BrowserCore {
                 &mut world,
                 policy,
                 plan.executable(),
+                Some(&snapshot.decoded.referring),
                 reader,
                 &mut self.labels,
             )?;

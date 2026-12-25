@@ -726,6 +726,18 @@ impl Harness {
         Some((target, viewer.positions, &mut viewer.socket))
     }
 
+    /// Adds the page of a browser that loaded an earlier build. Returns its
+    /// number.
+    #[allow(dead_code)]
+    pub(super) async fn join_older(&mut self, signer: u8) -> usize {
+        let url = format!("ws://{}/ws", self.addr);
+        let understands = vec!["base".into()];
+        let session = open_with_features(url, signer, browser(), None, understands).await;
+        let (socket, first) = view_of(session, self.addr, SPACE, self.hash, false, self.root).await;
+        self.viewers.push(Viewer::start(socket, first, signer));
+        self.viewers.len() - 1
+    }
+
     /// Delivers frames to a viewer until its view passes `done`.
     #[allow(dead_code)]
     pub(super) async fn wait(&mut self, index: usize, done: impl Fn(&View) -> bool) {
