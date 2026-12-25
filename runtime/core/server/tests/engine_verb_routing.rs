@@ -3427,3 +3427,100 @@ async fn a_call_without_a_page_finds_no_list_of_a_tab() {
         assert_eq!(stored, [title]);
     }
 }
+
+/// Pages that show 20 rows of a long list, while a press searches all of it.
+#[tokio::test]
+async fn trial_a_press_that_loads_a_list_beside_open_pages() {
+    let source = r#"
+import {handler, pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
+interface State { rows: Default<{key:number; text:string}[], []> }
+const fill = handler<{from:number}, State>(({from}, s) => {
+  for (let i = 0; i < 1000; i += 1) s.rows.push({key:from + i, text:"Row"});
+});
+const change = handler<void, State>((_, s) => {
+  const row = s.rows.find(r => r.key === 7);
+  if (row !== undefined) row.text = row.text + " changed";
+});
+export const Inbox = pattern((s: PatternState<State>) => ({
+  fill: fill(s),
+  [UI]: <div>
+    <button onClick={change(s)}>Change</button>
+    {s.rows.slice(0, 20).map(r => <p>{r.text}</p>)}
+  </div>
+}));
+"#;
+    let memory = || {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let line = status.lines().find(|line| line.starts_with("VmRSS"));
+        line.unwrap_or("VmRSS ?").to_owned()
+    };
+    for pages in [1u8, 10, 100] {
+        let (dir, ..) = seed_board();
+        let (hash, lock, instance) = install_inbox_source(dir.path(), source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let mut writer = socket::authenticate(addr, 7, 1).await;
+        writer.instance = instance;
+        for part in 0..10u8 {
+            let mut fill = socket::browser_event(&writer, 7, hash, &[20 + part; 32]);
+            let from = Value::Number(Number::new(f64::from(part) * 1000.0));
+            fill.arguments.clear();
+            fill.arguments
+                .insert(0, Datum::new(from, LabelDictionary::new().public()));
+            fill.handler = HandlerId(lock.exports.active["verb:entry#Inbox.fill"]);
+            send(&mut writer, &fill).await;
+            let outcome = receipt(&mut writer, &fill).await;
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+        drop(writer);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let view = lock.views.active["entry#Inbox.[UI]"];
+        let start = std::time::Instant::now();
+        let mut tabs = vec![];
+        for page in 0..pages {
+            let reader = socket::authenticate(addr, 7, 1 + page % 2).await;
+            let space = installed::id(7).to_vec();
+            let (tab, _) =
+                socket::subscription(reader, space, instance.to_vec(), false, view).await;
+            tabs.push(tab);
+        }
+        println!(
+            "TRIAL {pages} pages: opened in {:?}, {}",
+            start.elapsed(),
+            memory()
+        );
+        let mut shown = "Row".to_owned();
+        for id in 9..14u8 {
+            shown.push_str(" changed");
+            let mut press = socket::browser_event(&tabs[0], 7, hash, &[id; 32]);
+            press.handler = HandlerId(lock.handlers.active["entry#change"]);
+            press.arguments.clear();
+            let start = std::time::Instant::now();
+            send(&mut tabs[0], &press).await;
+            let mut author = None;
+            for (page, tab) in tabs.iter_mut().enumerate() {
+                let frame = expect_frame(tab, &[1], (page == 0).then_some(id)).await;
+                assert!(contains(&frame.deltas[0].delta, &shown), "{frame:?}");
+                author.get_or_insert_with(|| start.elapsed());
+            }
+            println!(
+                "TRIAL {pages} pages, press {}: author {:?}, all {:?}, {}",
+                id - 8,
+                author.unwrap(),
+                start.elapsed(),
+                memory()
+            );
+        }
+        // Opened after the press has loaded the list.
+        let start = std::time::Instant::now();
+        let reader = socket::authenticate(addr, 7, 1).await;
+        let space = installed::id(7).to_vec();
+        socket::subscription(reader, space, instance.to_vec(), false, view).await;
+        println!("TRIAL {pages} pages, one more in {:?}", start.elapsed());
+        drop(tabs);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
