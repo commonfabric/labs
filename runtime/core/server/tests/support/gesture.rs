@@ -925,6 +925,16 @@ impl Harness {
     #[allow(dead_code)]
     pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) -> ServerMessage {
         let values = self.resumed_values(index);
+        self.reconnect_with(index, plans, values).await
+    }
+
+    /// Reconnects a page that brings these values of its tab.
+    pub async fn reconnect_with(
+        &mut self,
+        index: usize,
+        plans: Vec<[u8; 32]>,
+        values: Option<Vec<u8>>,
+    ) -> ServerMessage {
         if self.viewers[index].connected {
             self.disconnect(index).await;
         }

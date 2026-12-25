@@ -447,8 +447,9 @@ async fn a_name_does_not_tell_which_branch_ran() {
     app.shutdown().await;
 }
 
-/// A tab can put the name of any row into an event. The answer is the same for a
-/// row that its person may not know of and for one that is not there.
+/// A tab can put the name of any row into an event, and into the values that it
+/// brings to a new connection. The answer is the same for a row that its person
+/// may not know of and for one that is not there.
 #[tokio::test]
 async fn an_answer_does_not_tell_whether_a_named_row_exists() {
     let source = r#"
@@ -462,15 +463,18 @@ interface State {
   closed: Confidential<Default<Row[], []>, Owner>;
   report: Default<string, "">;
   chosen?: PerSession<Row>;
+  also?: PerSession<Row>;
 }
 const add = handler<void, State>((_, s) => { s.open.push({ name: "open" }); });
 const hide = handler<void, State>((_, s) => { s.closed.push({ name: "closed" }); });
-const choose = handler<{ row: Row }, State>(({ row }, s) => { s.chosen = row; });
-const report = handler<void, State>((_, s) => { s.report = s.chosen === undefined ? "none" : "chosen"; });
+const choose = handler<{ row: Row }, State>(({ row }, s) => { s.chosen = row; s.also = row; });
+const report = handler<void, State>((_, s) => {
+  s.report = s.chosen === undefined ? "none" : s.also === undefined ? "one" : "both";
+});
 export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <button onClick={add(s)}>Add</button><button onClick={hide(s)}>Hide</button>
   <button onClick={report(s)}>Report</button><p>{s.report}</p>
-  <b>{s.chosen === undefined ? "none" : "chosen"}</b>
+  <b>{s.chosen === undefined ? "none" : s.also === undefined ? "one" : "both"}</b>
   {s.open.map((row) => <div><button onClick={() => choose(s)({ row })}>Choose</button></div>)}
 </main> }));"#
         .replace("OWNER", &socket::key(1).did().to_string());
@@ -479,40 +483,68 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
         let name = format!("{}.{name}", compiled.root);
         compiled.updated_lock.relations.active[&name].to_le_bytes()
     };
-    let row = |list: &str, id: [u8; 32]| [&relation(list)[..], &id[..]].concat();
     let mut app = Harness::install(compiled.clone(), &[1, 2]).await;
     let open = created(&app.fire(0, click("Add")).await.outcome);
     let hidden = created(&app.fire(0, click("Hide")).await.outcome);
     app.fire(1, click("Choose")).await;
+    // Puts two other rows in the places of the one that the tab chose.
+    let row = |list: &str, id: [u8; 32]| [&relation(list)[..], &id[..]].concat();
+    let naming = |mut values: Vec<u8>, rows: [(&str, [u8; 32]); 2]| {
+        let own = row("open", open);
+        let places = values.windows(own.len()).enumerate();
+        let places = places.filter_map(|(at, part)| (part == own).then_some(at));
+        let places: Vec<_> = places.collect();
+        assert_eq!(places.len(), 2);
+        for (at, (list, id)) in places.into_iter().zip(rows) {
+            values[at..at + own.len()].copy_from_slice(&row(list, id));
+        }
+        values
+    };
+    let (never, other) = ([0x55; 32], [0x66; 32]);
+    // What the page gets: its size, and how often it names each row.
+    let told = |message: &ServerMessage, rows: [(&str, [u8; 32]); 2]| {
+        let bytes = message.encode().unwrap();
+        let times = |id| bytes.windows(32).filter(|part| *part == id).count();
+        (bytes.len(), rows.map(|(_, id)| times(id)))
+    };
+    let absent = [
+        [("closed", other), ("closed", never)],
+        [("closed", hidden), ("closed", never)],
+        [("closed", never), ("closed", hidden)],
+        [("open", never), ("closed", hidden)],
+        [("open", never), ("open", other)],
+    ];
     let mut answers = vec![];
-    for (list, id) in [
-        ("closed", hidden),
-        ("closed", [0x55; 32]),
-        ("open", [0x55; 32]),
-        ("open", open),
-    ] {
+    // The first press changes the report, so its answer has another size.
+    for rows in std::iter::once(absent[0]).chain(absent) {
         let mut press = app.submit(1, click("Report"));
         let values = &mut press.event.as_mut().unwrap().session_values;
-        let own = row("open", open);
-        let at = values.windows(own.len()).position(|part| part == own);
-        let at = at.expect("the row that the tab chose");
-        values.splice(at..at + own.len(), row(list, id));
+        *values = naming(std::mem::take(values), rows);
         let done = app.settle(press).await;
-        let outcome = match done.outcome {
-            Some(Outcome::Committed { .. }) => "committed".to_string(),
-            other => format!("{other:?}"),
-        };
-        let answer = ServerMessage::Frame(done.answer.unwrap()).encode().unwrap();
-        // The answer names the rows that the page has to treat as removed.
-        let named = answer.windows(32).any(|part| part == id);
-        answers.push((named, outcome, app.view(0).one("p").text.clone()));
+        let committed = matches!(done.outcome, Some(Outcome::Committed { .. }));
+        let answer = told(&ServerMessage::Frame(done.answer.unwrap()), rows);
+        answers.push((committed, answer, app.view(0).one("p").text.clone()));
     }
-    assert!(answers[0].0, "{answers:?}");
-    assert_eq!(answers[0], answers[1]);
-    assert_eq!(answers[0], answers[2]);
-    let present = (false, "committed".to_string(), "chosen".to_string());
-    assert_eq!(answers[3], present);
-    // The page itself still has the row that it chose.
-    assert_eq!(app.view(1).one("b").text, "chosen");
+    answers.remove(0);
+    assert!(!answers[0].1.1.contains(&0), "{answers:?}");
+    assert!(
+        answers.iter().all(|answer| *answer == answers[0]),
+        "{answers:?}"
+    );
+
+    let values = app.resumed_values(1).unwrap();
+    let mut pages = vec![];
+    for rows in absent {
+        let values = Some(naming(values.clone(), rows));
+        pages.push(told(&app.reconnect_with(1, vec![], values).await, rows));
+    }
+    assert!(!pages[0].1.contains(&0), "{pages:?}");
+    assert!(pages.iter().all(|page| *page == pages[0]), "{pages:?}");
+
+    // The page still has the row that it chose, and says so with its own values.
+    app.reconnect(1).await;
+    assert_eq!(app.view(1).one("b").text, "both");
+    app.fire(1, click("Report")).await;
+    assert_eq!(app.view(0).one("p").text, "both");
     app.shutdown().await;
 }
