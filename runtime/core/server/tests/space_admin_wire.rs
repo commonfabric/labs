@@ -2658,6 +2658,74 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}
     server.stop().await;
 }
 
+/// The server leaves out an open page that a commit cannot change. This page has
+/// no parts, and no row of it changes with the members of the space.
+#[tokio::test]
+async fn a_page_without_parts_follows_the_roles_of_its_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {members,myRole,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{notes:Default<{text:string}[],[]>}>) => ({
+    [UI]:<div>{myRole()==="writer"?"Writer":"Other"}<b>{members().length}</b>
+        <i>{s.notes.length===0?"No notes":"Notes"}</i>
+        {members().map(m=><p>{m.role==="reader"?"Guest":"Member"}</p>)}</div>
+}));
+"#;
+    let modules = [("main.tsx", source)];
+    let made = instantiate_bound_root(&server, "main.tsx", &modules, |_| Default::default());
+    let (frame, lock, target) = made.await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut owner = server.connect(1).await;
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut ana, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    let word = |text: &str| Value::text(&text.into());
+    let count = |members: f64| Value::Number(members.to_bits());
+    for value in [word("Writer"), word("Member"), count(2.0)] {
+        assert_value(&first.dictionaries.identifiers, value);
+    }
+    // The role of the viewer changes, and then that of somebody else. A frame
+    // has only the values that differ.
+    for (nonce, change, values) in [
+        (
+            11,
+            SpaceVerb::Grant(person(2), Role::Reader),
+            [word("Other"), word("Guest")],
+        ),
+        (
+            12,
+            SpaceVerb::Grant(person(2), Role::Writer),
+            [word("Writer"), word("Member")],
+        ),
+        (
+            13,
+            SpaceVerb::Grant(person(3), Role::Reader),
+            [count(3.0), word("Guest")],
+        ),
+        (
+            14,
+            SpaceVerb::Grant(person(3), Role::Writer),
+            [word("Member"), word("Member")],
+        ),
+        (15, SpaceVerb::Revoke(person(3)), [count(2.0), count(2.0)]),
+    ] {
+        commit(&mut owner, target, nonce, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut ana).await).unwrap();
+        assert!(ended.is_empty(), "{nonce}");
+        for value in values {
+            assert_value(&frame.dictionaries.identifiers, value);
+        }
+    }
+    commit(&mut owner, target, 16, SpaceVerb::Revoke(person(2))).await;
+    let (_, ended) = FrameMessage::decode_batch(&receive(&mut ana).await).unwrap();
+    assert_eq!(ended.len(), 1);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn live_presence_survives_mounted_membership_changes() {
     use commonfabric_core_abi::session::CoreSupport;
