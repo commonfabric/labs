@@ -1782,31 +1782,70 @@ impl Live {
         Ok(message)
     }
 
+    /// Whether an earlier attempt of the event has an outcome, which every
+    /// later attempt gets.
+    pub(in crate::directory) fn settled_event(
+        &self,
+        peer: &Peer,
+        m: &EventMessage,
+        branch: Option<u64>,
+    ) -> HostResult<bool> {
+        let actor = peer.session.principal;
+        let row = m.owning_row.as_deref().map(<[u8; 32]>::try_from);
+        let (Ok(instance), Ok(owning_row)) = (m.instance.as_slice().try_into(), row.transpose())
+        else {
+            return Ok(false);
+        };
+        let target = EventTarget {
+            instance,
+            handler: m.handler,
+            owning_row,
+        };
+        Ok(match branch {
+            Some(id) => {
+                let receipt = self
+                    .core
+                    .branch_receipt(actor, id, target, &m.client_event_id);
+                receipt.is_ok_and(|receipt| receipt.is_some())
+            }
+            None => {
+                let store = self.core.store();
+                let receipt = store.space_receipt(actor, target, &m.client_event_id)?;
+                receipt.is_some()
+            }
+        })
+    }
+
     /// Returns the outcome of an event that stopped before its admission.
     /// Both retry keys are still available then, so the client can send the
     /// event again, and `busy` asks it to. Only an admitted invocation can
     /// record an unavailable refusal.
     ///
-    /// Sending it again soon helps while a source is in use. It does not help
-    /// where this host cannot serve the source, or where no source is in use,
-    /// as for an argument that names an instance whose plan does not decode
-    /// (LIFE-98). The host has already waited for an image that is missing
-    /// (XSPACE-66).
+    /// Sending it again soon helps while a source is in use. While a source
+    /// cannot be opened, it helps after the host has tried again (SERVER-65).
+    /// It does not help where this host cannot serve the source, or where no
+    /// source is in use, as for an argument that names an instance whose plan
+    /// does not decode (LIFE-98). The host has already waited for an image that
+    /// is missing (XSPACE-66).
     pub(in crate::directory) fn before_admission(
         &self,
         peer: &Peer,
         class: ReasonClass,
     ) -> Outcome {
         let worker = &self.application;
+        let directory = worker.directory.upgrade();
+        let sources = worker.busy_sources.borrow();
         let return_soon = || {
-            worker.directory.upgrade().is_none_or(|directory| {
-                let sources = worker.busy_sources.borrow();
+            directory.as_ref().is_none_or(|directory| {
                 !sources.is_empty() && sources.iter().all(|&space| directory.returns(space))
             })
         };
         if class == ReasonClass::Unavailable && !worker.awaits_image() && return_soon() {
+            let closed = sources
+                .iter()
+                .filter_map(|&space| directory.as_ref()?.fenced_for_ms(space));
             Outcome::Busy {
-                retry_after_ms: peer.limits.retry_after_ms,
+                retry_after_ms: closed.max().unwrap_or(peer.limits.retry_after_ms),
             }
         } else {
             rejected(class)
@@ -2850,7 +2889,7 @@ impl Execution<'_> {
                                 || !edges.contains(&(id, interface))
                                 || labels.is_public(&audience)
                         })
-                        .ok_or(ReasonClass::NotFound)
+                        .ok_or_else(|| live.unprojected(target))
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
                         self.application.remote.borrow_mut().missing.clear();

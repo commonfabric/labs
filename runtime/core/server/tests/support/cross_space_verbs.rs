@@ -458,14 +458,21 @@ async fn read_rows(socket: &mut Socket, instance: Space, view: u32) -> Vec<u8> {
 async fn answered(socket: &mut Socket, instance: Space, view: u32) -> ServerMessage {
     loop {
         let reply = read(socket, instance, view, vec![], None).await;
-        let ServerMessage::Refusal(RefusalMessage {
-            reason: Refusal::Busy { retry_after_ms },
-            ..
-        }) = reply
-        else {
+        let Some(wait) = busy_for(&reply) else {
             return reply;
         };
-        tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// How long to wait before a request that the server answered with `busy`.
+fn busy_for(reply: &ServerMessage) -> Option<std::time::Duration> {
+    match reply {
+        ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::Busy { retry_after_ms },
+            ..
+        }) => Some(std::time::Duration::from_millis((*retry_after_ms).into())),
+        _ => None,
     }
 }
 
@@ -1178,8 +1185,8 @@ fn board_that_reads_homes() -> String {
         .replace("by===13", "s.alias===undefined")
 }
 
-/// Installs the Home of person 1.
-async fn install_home(spaces: &Spaces, source: &str) {
+/// Installs the Home of person 1, and returns the identifier of its space.
+async fn install_home(spaces: &Spaces, source: &str) -> [u8; 32] {
     let server = spaces.server.as_ref().unwrap();
     let modules = [("main.tsx", source)];
     install_instance(
@@ -1190,7 +1197,9 @@ async fn install_home(spaces: &Spaces, source: &str) {
         |_| Default::default(),
         true,
     )
-    .await;
+    .await
+    .2
+    .0
 }
 
 #[tokio::test]
@@ -1204,6 +1213,51 @@ async fn a_called_verb_reads_the_home_of_the_caller() {
     spaces.restart(|_| ()).await;
     let event = spaces.exported("addOne", []);
     let called = reply(&mut spaces.owner, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+/// A view that calls a [`board_that_reads_homes`], and the paths from and to
+/// which the database of the caller's Home was moved.
+async fn beside_a_closed_home() -> (Spaces, [std::path::PathBuf; 2]) {
+    let mut spaces = Spaces::with(&board_that_reads_homes(), VIEW).await;
+    let home = install_home(&spaces, HOME).await;
+    let file = spaces.file((home, Default::default()));
+    let aside = file.with_extension("aside");
+    let obstruct = |_: &Spaces| {
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+    };
+    spaces.restart(obstruct).await;
+    (spaces, [file, aside])
+}
+
+#[tokio::test]
+async fn a_called_verb_that_reads_no_home_runs_while_the_home_is_closed() {
+    let (mut spaces, _) = beside_a_closed_home().await;
+    let event = spaces.exported("reset", []);
+    let called = reply(&mut spaces.owner, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(100.0).await;
+    spaces.stop().await;
+}
+
+/// The call is delivered as soon as the Home opens again. The person need not
+/// call twice.
+#[tokio::test]
+async fn a_called_verb_waits_for_a_home_that_cannot_open() {
+    let (mut spaces, [file, aside]) = beside_a_closed_home().await;
+    let event = spaces.exported("addOne", []);
+    let called = {
+        let mut called = std::pin::pin!(reply(&mut spaces.owner, event));
+        let wait = std::time::Duration::from_millis(500);
+        let early = tokio::time::timeout(wait, &mut called).await;
+        assert!(early.is_err(), "{early:?}");
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        called.await
+    };
     assert_eq!(refused(&called), None, "{called:?}");
     spaces.count(1.0).await;
     spaces.stop().await;
@@ -2298,9 +2352,20 @@ async fn a_waiting_call_runs_when_a_request_opens_the_board() {
     let count = export(&spaces.board_shape, "n").id;
     exchange(&mut refused, subscription(space, instance, count)).await;
     fs::rename(&away, &file).unwrap();
+    // The board stays closed until the server tries to open it again. The call
+    // can then run before this session sees the board.
     let mut watcher = server.connect(1).await;
-    subscribe(&mut watcher, spaces.board, count).await;
-    receive(&mut watcher).await;
+    let shown = loop {
+        let request = subscription(space, instance, count);
+        let reply = exchange(&mut watcher, request).await;
+        match ServerMessage::decode(&reply).unwrap() {
+            ServerMessage::First(first) => break first.rows,
+            reply => tokio::time::sleep(busy_for(&reply).unwrap()).await,
+        }
+    };
+    if !contains_value(&shown, Value::Number(1.0_f64.to_bits())) {
+        receive(&mut watcher).await;
+    }
     spaces.count(1.0).await;
     spaces.stop().await;
 }

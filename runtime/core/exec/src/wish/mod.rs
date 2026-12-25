@@ -38,6 +38,8 @@ pub enum Unavailable {
     /// The reader may not read the offer.
     Withheld,
     Integrity,
+    /// This space, which has the root, cannot be opened now.
+    Closed([u8; 32]),
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +57,8 @@ enum Offers {
     Nothing,
     /// The reader may not read the space.
     Unread,
+    /// This space, which has the root, cannot be opened now, so nobody knows.
+    Closed([u8; 32]),
     From(Arc<dyn Root>),
 }
 
@@ -106,6 +110,19 @@ impl Sources {
     /// Leaves open what `space` offers, because the reader may not read it.
     pub fn unread(&mut self, space: [u8; 32]) {
         self.roots.insert(space, Offers::Unread);
+    }
+
+    /// Records that nobody knows what the root of `space` offers, because
+    /// `holder`, which has the root, cannot be opened now. A wish from it is not
+    /// absent. It waits.
+    pub fn close(&mut self, space: [u8; 32], holder: [u8; 32]) {
+        self.roots.insert(space, Offers::Closed(holder));
+    }
+
+    /// Whether a wish can have to wait for a space that cannot be opened now.
+    pub fn wait(&self) -> bool {
+        let mut offers = self.roots.values();
+        offers.any(|offers| matches!(offers, Offers::Closed(_)))
     }
 
     pub fn designate(&mut self, space: [u8; 32], root: Arc<dyn Root>) {
@@ -177,6 +194,7 @@ impl Evaluator<'_> {
             Some(Offers::From(root)) => root,
             Some(Offers::Nothing) => return Err(Unavailable::Root),
             Some(Offers::Unread) => return Err(Unavailable::Withheld),
+            Some(Offers::Closed(holder)) => return Err(Unavailable::Closed(*holder)),
             None if sources.absent.contains(&(self.plan.hash(), id)) => {
                 return Err(Unavailable::Export);
             }
@@ -387,6 +405,7 @@ impl Evaluator<'_> {
         let value = match self.wish(id, labels) {
             Ok(value) => return value,
             Err(Unavailable::Integrity) if optional => Value::Undefined,
+            Err(error) if self.waits_for(error) => Value::Reason(UnavailableReason::Syncing),
             // Only a mismatch between the two plans is an error (VIEW-79). It
             // depends on no stored value, so every other cause reads as
             // refused (VIEW-83).
@@ -396,6 +415,16 @@ impl Evaluator<'_> {
             }),
         };
         Datum::new(value, labels.public())
+    }
+
+    /// Whether a read failed only because a space cannot be opened now. The host
+    /// then runs an event that made the read later.
+    pub(crate) fn waits_for(&self, error: Unavailable) -> bool {
+        let Unavailable::Closed(holder) = error else {
+            return false;
+        };
+        self.world.withheld.record(Some(holder));
+        true
     }
 
     fn wish_integrity<'a>(

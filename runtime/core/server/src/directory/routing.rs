@@ -1204,7 +1204,8 @@ impl RuleCause {
     }
 }
 
-/// What caused the events that wait for their rule's allowance.
+/// What caused the events that wait for their rule's allowance, or for a Home
+/// that cannot be read.
 #[derive(Clone, Copy)]
 pub(super) enum HeldBy {
     /// The commit whose scan has this ingress. The scan is stored.
@@ -1230,9 +1231,11 @@ enum HeldRetry {
     /// The space is in use elsewhere.
     Busy,
     At(u64),
+    /// The scan is as it was stored, and is due again at this time.
+    Waits(u64),
 }
 
-fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(super) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
     use commonfabric_core_store::binding::Error;
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     let sqlite = match error.downcast_ref::<Error>() {
@@ -2261,7 +2264,9 @@ impl Shared {
             let Some(branch) = super::admin::merge_id(m) else {
                 return Ok(None);
             };
-            turn.slot.wake(self, id)?;
+            if turn.slot.wake(self, id).is_err() {
+                return Ok(None);
+            }
             let Some(live) = turn.slot.live.as_ref().filter(|l| m.instance == l.instance) else {
                 return Ok(None);
             };
@@ -2307,7 +2312,9 @@ impl Shared {
         {
             return Ok(None);
         }
-        turn.slot.wake(self, id)?;
+        if turn.slot.wake(self, id).is_err() {
+            return Ok(None);
+        }
         let Some(live) = turn.slot.live.as_mut() else {
             return Ok(None);
         };
@@ -2456,20 +2463,26 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         }
-        if slot.fenced() {
-            // An event that failed may have committed, and only the reopened
-            // space can tell. Its client repeats the event until then.
-            let wait = self.fenced_for_ms(id);
-            peer.defer_for(&request, wait.unwrap_or(peer.limits.retry_after_ms));
-            return Ok(());
-        }
-        if let Err(error) = slot.wake(self, id) {
+        if !slot.fenced()
+            && let Err(error) = slot.wake(self, id)
+            && !slot.fenced()
+        {
+            if retryable_wake(&*error) {
+                peer.defer(&request);
+                return Ok(());
+            }
             eprintln!(
                 "Directory wake failed for {}: {}",
                 crate::auth::redacted_space(&id),
                 crate::auth::scrub_log_text(&error.to_string())
             );
             return Err(error);
+        }
+        if let Some(wait) = slot.fenced_for_ms() {
+            // An event that failed may have committed, and only the reopened
+            // space can tell. Its client repeats the event until then.
+            peer.defer_for(&request, wait);
+            return Ok(());
         }
         let admission = if admission.deferred {
             let Some(admitted) = self.admit(peer, &mut request, false) else {
@@ -2524,6 +2537,8 @@ impl Shared {
                     || super::engine::any_provider(live, peer, instance, plan, reads_home)
             }) == Some(true)
         {
+            // How long a Home that this instance reads stays closed.
+            let mut closed_for = None;
             for source in [Some(peer.session.principal), peer.verified.read_home()]
                 .into_iter()
                 .flatten()
@@ -2532,6 +2547,7 @@ impl Shared {
                     if let Err(error) = self.load_home(source.0) {
                         if error.is::<crate::interconnect::GateRefusal>()
                             || error.is::<super::create::Unavailable>()
+                            || retryable_wake(&*error)
                         {
                             // `source.0` is the principal's Home space, not the
                             // space this routed stream serves: answer this
@@ -2548,10 +2564,24 @@ impl Shared {
                     if let Some(live) = slot.live.as_mut() {
                         live.application.watching.insert(source.0);
                     }
-                    let mut watchers = self.watchers.lock().unwrap();
                     let entry = ((id, peer.id), Arc::downgrade(peer));
-                    self.watch(&mut watchers, source.0, [entry].into());
+                    self.watch(&mut self.watchers.lock().unwrap(), source.0, [entry].into());
+                    closed_for = closed_for.max(self.home_closed_for_ms(source.0));
                 }
+            }
+            // A page shows what does not need the closed Home. An event that
+            // reads it runs once the Home has reopened.
+            if let Some(wait) = closed_for
+                && let Request::View(ClientMessage::Event(m), _) = &request
+                && let Some(live) = slot.live.as_ref()
+                && !live.settled_event(peer, m, extensions.branch)?
+                && live.inspect_plan(peer, instance, |_, plan| {
+                    super::application::event_reads_home(plan, m.handler)
+                }) == Some(true)
+            {
+                peer.await_repeat(&admission, id, &m.client_event_id);
+                peer.defer_for(&request, wait);
+                return Ok(());
             }
         }
         let recorded = super::work::kind(&request);
@@ -3698,7 +3728,10 @@ impl Shared {
                     turn.slot.wake_for(&directory, id, Some(&homes))
                 }
             {
-                crate::auth::log_error("Cannot wake dependent space", e);
+                // A fenced space logs its own failure.
+                if !turn.slot.fenced() {
+                    crate::auth::log_error("Cannot wake dependent space", e);
+                }
                 return Ok(Failed);
             }
             if cause.is_some() && turn.slot.live.is_none() {
@@ -3911,12 +3944,13 @@ impl Shared {
         for notice in notices {
             let home = notice.requester;
             // A notice that cannot be written stays in its outbox, and the
-            // space's next delivery finds it there.
+            // space's next delivery finds it there. A Home that cannot be opened
+            // logs why itself.
             let Ok(mut destination) = self.turn(home).await else {
                 continue;
             };
             let shared = self.clone();
-            let (notice, delivered) = tokio::task::spawn_blocking(move || -> HostResult<_> {
+            let written = tokio::task::spawn_blocking(move || -> HostResult<_> {
                 destination.slot.wake(&shared, home)?;
                 let mut delivered = true;
                 if destination.slot.home(home) && destination.slot.live.is_some() {
@@ -3928,7 +3962,10 @@ impl Shared {
                 }
                 Ok((notice, delivered))
             })
-            .await??;
+            .await?;
+            let Ok((notice, delivered)) = written else {
+                continue;
+            };
             if delivered {
                 let Ok(mut origin) = self.turn(id).await else {
                     break;
@@ -3999,7 +4036,8 @@ impl Shared {
         }
     }
 
-    /// Sends the events over their allowance at `at`, when it renews.
+    /// Tries at `at` to send the events that wait for their allowance or for a
+    /// Home.
     pub(super) fn schedule_issue(
         self: &Arc<Self>,
         id: SpaceId,
@@ -4026,7 +4064,7 @@ impl Shared {
                 let retry = tokio::task::spawn_blocking(move || {
                     let retry = host.send_held(&mut turn, id, held, &session, at);
                     // A read that follows this turn starts a timer of its own.
-                    if !matches!(retry, Ok(HeldRetry::Busy | HeldRetry::At(_))) {
+                    if matches!(retry, Ok(HeldRetry::Done) | Err(_)) {
                         held.release(&session);
                     }
                     let live = turn.slot.live.as_ref();
@@ -4041,6 +4079,11 @@ impl Shared {
                     Ok(Ok(HeldRetry::At(next))) => {
                         at = next;
                         delay = at.saturating_sub(crate::lifecycle::now());
+                    }
+                    // The stored deadline stays the scan identity. A space that
+                    // closes and opens meanwhile reads it from there.
+                    Ok(Ok(HeldRetry::Waits(next))) => {
+                        delay = next.saturating_sub(crate::lifecycle::now());
                     }
                     Ok(Ok(HeldRetry::Busy)) => {
                         // Keep the original deadline as the scan identity.
@@ -4079,6 +4122,10 @@ impl Shared {
             if retryable_wake(&*error) {
                 return Ok(HeldRetry::Busy);
             }
+            // The reopened space schedules its events again.
+            if turn.slot.fenced() {
+                return Ok(HeldRetry::Done);
+            }
             return Err(error);
         }
         let ingress = match (held, reader) {
@@ -4092,6 +4139,12 @@ impl Shared {
         let live = turn.slot.live.as_ref();
         if live.is_none_or(|l| l.application.issue_deadlines.get(&ingress) != Some(&at)) {
             return Ok(HeldRetry::Done);
+        }
+        // While a Home stays closed, a scan costs no evaluation and no write.
+        if let Some(live) = &turn.slot.live
+            && let Some(next) = live.scan_waits(ingress)?
+        {
+            return Ok(HeldRetry::Waits(next));
         }
         let _use = self.authority.read().expect("authority turn");
         turn.slot.update(|mut live| {
@@ -4738,7 +4791,17 @@ impl Shared {
                     let mut dictionaries = frame().dictionaries;
                     let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
                     else {
-                        if live.application.busy_sources.borrow().is_empty() {
+                        // A view that needs the closed Home for all that it
+                        // shows opens when the Home does.
+                        let homes = [Some(actor), peer.verified.read_home()];
+                        let mut homes = homes.into_iter().flatten().map(|home| home.0);
+                        if let Some(space) = demand.unread()
+                            && homes.any(|home| home == space)
+                        {
+                            let wait = self.home_closed_for_ms(space);
+                            peer.defer_for(&request, wait.unwrap_or(peer.limits.retry_after_ms));
+                            live.application.forget_reads();
+                        } else if live.application.busy_sources.borrow().is_empty() {
                             peer.refuse_bound(&request, demand.limit());
                         } else {
                             peer.busy(&request);
@@ -6544,12 +6607,22 @@ pub(super) mod tests {
         peer: &Peer,
         seed: u8,
     ) -> HostResult<(SpaceId, SpaceId)> {
+        create_rooted(directory, peer, seed, None)
+    }
+
+    /// Creates a space whose root can only be of the lineage `root`.
+    pub(in crate::directory) fn create_rooted(
+        directory: &super::super::Directory,
+        peer: &Peer,
+        seed: u8,
+        root: Option<commonfabric_core_ir::plan::LineageId>,
+    ) -> HostResult<(SpaceId, SpaceId)> {
         let key = SigningKey::from_seed(&[seed; 32]);
         let id = key.did().digest();
         let mut genesis = commonfabric_core_abi::space::Genesis {
             space_id: id,
             first_owner: peer.session.principal.0,
-            root: None,
+            root,
             created_at_ms: 0,
             space_key: vec![],
             signature: vec![],

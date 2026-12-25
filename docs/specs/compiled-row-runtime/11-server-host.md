@@ -350,8 +350,11 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   also writes the source and the lineage of each follow of the space, which
   an operator's command reads to wake the spaces that follow a publication
   ([FOLLOW-54](25-releases-and-following.md#learning-of-a-release)).
-- **SERVER-32.** A park and a wake are each all or nothing. A wake that
-  fails leaves the space parked, and a retry sees no partial state.
+- **SERVER-32.** A park and a wake are each all or nothing, and a retry sees
+  no partial state. A wake that fails because of the space itself, such as a
+  database file that cannot be opened, fences the space (SERVER-64). Where
+  something else holds the files for a moment, the space stays parked and the
+  request gets `busy`.
 - **SERVER-33.** `open_mark` is set before a space is opened and cleared
   after its park completes. At start, every space whose mark is set is
   opened, recovered, and has its `next_due` computed again, so a crash
@@ -420,7 +423,7 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 | A handler exhausts its fuel, traps, is refused, or makes a change that the writer running it does not support | The event gets its outcome, and the other events of its batch run. The host is not involved. |
 | The core panics during a space's turn | The panic is caught at the entry point. The space's memory is discarded and the space is reopened from its database, which holds the last commit because a batch writes in one transaction. The batch's events are run again one at a time. An event that panics again gets a `fault` outcome and is recorded as poisoned. |
 | The core panics during a read | The read gets a uniform `fault` result. The space is not reopened. |
-| A space's turn, its recovery, or its maintenance fails with an error, such as a full disk | The space is fenced: its files are closed and it serves nothing. The server reopens it from its files after a delay (SERVER-64), and its clients are told to repeat their requests (SERVER-65). |
+| A space cannot be opened, or its turn, its recovery, or its maintenance fails with an error, such as a full disk | The space is fenced: its files are closed and it serves nothing. The server reopens it from its files after a delay (SERVER-64), and its clients are told to repeat their requests (SERVER-65). |
 | SQLite reports corruption | The space is fenced until an operator repairs its files and restarts the server. The server's log names it as damaged. The server repairs nothing by itself. |
 | A space exceeds its memory budget | The core drops relations and parks views. If that is not enough, new loads get `busy`. A relation that would not fit in the budget by itself is never loaded, and an operator that needs a pass over it is refused as `budget` ([STORE-84](06-store-and-commit.md#the-memory-image)). |
 | An entry into the core runs past the bound its fuel implies | The watchdog records a defect with the request identifier. |
@@ -428,7 +431,22 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 | The compiler panics in the in-process mode | The panic is caught on the compile worker, with the same result. A stack overflow or an abort there ends the server process, which is why the mode is not the default (SERVER-50). |
 | The host meets an error it does not name | It is reported, with its request identifier, and the request fails. It is not caught and ignored. |
 
-- **SERVER-36.** A fault in one space changes nothing for another space.
+- **SERVER-36.** A fault in one space changes nothing for another space. A
+  session that asks for a fenced space keeps its connection and its other
+  spaces. If a space fails while a connection has a subscription there, that
+  connection closes, and the client connects again and gets its other spaces
+  back (SERVER-65). A page that shows a value of a fenced space shows the rest
+  of itself, and that value reads as syncing until the space reopens. A client
+  sends an event again later if its handler reads such a value, or if its
+  argument names an instance there: it gets `busy` with the delay of SERVER-65.
+  The other events run, in the order of SERVER-21. The same holds for what a
+  pattern wishes for from a fenced home (LANG-114). A subscription to a view
+  that can show nothing without that home gets `busy` too, and the client
+  subscribes again later. An event that already has an outcome gets it at once.
+  An event of a `once` call waits for a home that it reads, also while the
+  server parks its space or restarts (VIEW-95). A call from another space whose
+  verb reads the home of the person who made it waits, and continues when that
+  home has reopened. All of this is for a home on the same server.
 - **SERVER-64.** A fenced space reopens only through the recovery checks that
   a start of the server runs. If they fail, the space stays fenced. The first
   attempt comes 250 milliseconds after the failure. Each further failure
@@ -771,7 +789,17 @@ relies on are taken outside the code they measure:
   stays fenced, and one that SQLite reports as damaged is not tried again. A
   rule whose source failed after its commit fires once when the source has
   reopened, and a rule that waits for its budget keeps its principal when an
-  unrelated space reopens.
+  unrelated space reopens. A session asks for a space whose database file
+  cannot be opened. It is told to try again, and keeps its other spaces. Twenty
+  sessions that ask for it cause one attempt for each delay. A page that lists
+  a value of that space with others shows the others, and shows that value when
+  the space has reopened. A page offers to make something where the person's home
+  has none. While the home cannot be opened, the page offers nothing, the event
+  that would make it gets `busy`, and an event that does not read the home
+  commits. After the home has reopened, the same event finds what the home has
+  and makes nothing. An event of a `once` call that reads the home is sent then,
+  with nobody connected in between. A call from another space whose verb reads
+  the caller's home gets its outcome then too, without being sent again.
 
 ## Interfaces to other modules
 

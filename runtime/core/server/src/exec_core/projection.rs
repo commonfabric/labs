@@ -912,7 +912,8 @@ impl Read<'_> {
                         })
                 })
             {
-                return Err(Box::new(roots::WishRefused));
+                let waits = world.wishes.wait();
+                return Err(Box::new(roots::WishRefused { waits }));
             }
             if matches!(
                 walk,
