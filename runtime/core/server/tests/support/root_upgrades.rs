@@ -897,7 +897,7 @@ async fn a_home_keeps_its_bound_title_apart_from_a_private_collection() {
         confidentiality: vec![vec![Atom::User(did(&id(2)))]],
         ..Default::default()
     };
-    add_photo(dir.path(), home, hidden);
+    add_photo(dir.path(), home, hidden.clone());
     let server = Server::start(dir.path(), 99).await;
     let filled = owner.opens(&server, home, page[0].2).await;
     assert_eq!(opens(filled), [false; 2]);
@@ -914,14 +914,14 @@ async fn a_home_keeps_its_bound_title_apart_from_a_private_collection() {
         .check_all((dir.path(), server), home, (Reader::Limited, false))
         .await;
     let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
+    let mut session = server.connect(1).await;
     let source = ALBUM
         .replace(
             "type State = {",
             "type State = {note:Default<string,\"new note\">; ",
         )
         .replace("title:s.title,", "title:s.title, note:s.note,");
-    upgrade(&mut owner, home.0, source, &lock, &[], FIRST_SAVE).await;
+    upgrade(&mut session, home.0, source, &lock, &[], FIRST_SAVE).await;
     title
         .check_all((dir.path(), server), home, (Reader::Limited, false))
         .await;
@@ -929,8 +929,15 @@ async fn a_home_keeps_its_bound_title_apart_from_a_private_collection() {
     photo
         .check(&server, Reader::Limited, false, "After a save")
         .await;
-    photo
-        .check(&server, Reader::Person(1), true, "After a save")
+    photo.check(&server, owner, true, "After a save").await;
+    server.stop().await;
+
+    add_photo(dir.path(), home, hidden);
+    let server = Server::start(dir.path(), 99).await;
+    let filled = owner.opens(&server, home, page[0].2).await;
+    assert_eq!(opens(filled), [false; 2]);
+    title
+        .check(&server, owner, true, "Hidden after a save")
         .await;
     server.stop().await;
 }
