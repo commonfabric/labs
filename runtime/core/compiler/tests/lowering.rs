@@ -12043,6 +12043,29 @@ export const App = pattern((s: PatternState<{}>) => {
     assert!(d.message.contains("fetch()") && d.message.contains("handler"));
 }
 
+/// The lock names each `fetch` of a handler, and several handlers can call a
+/// function that is outside of them.
+#[test]
+fn a_function_outside_a_handler_cannot_call_fetch() {
+    let send = "const send = (text: string) => { fetch({ url: 'https://example.com/', method: 'POST', body: text }); };";
+    let source = |top: &str, inside: &str| {
+        request(&format!(
+            r#"import {{ fetch, handler, pattern, type PatternState }} from '@commonfabric/pattern-language';
+{top}
+const submit = handler<{{ text: string }}, {{}}>(({{ text }}) => {{ {inside} send(text); }});
+export default pattern((s: PatternState<{{}}>) => ({{ submit: submit(s) }}));"#
+        ))
+    };
+    let found = refused(&source(send, ""), "PLAN-61");
+    assert_eq!(found.line, 2, "{found:?}");
+    assert_eq!(
+        found.message,
+        "A function outside a handler cannot call `fetch`. Declare the function in the handler."
+    );
+    let (_, plan) = accepted(&source("", send));
+    assert_eq!(plan.effects.len(), 1);
+}
+
 #[test]
 fn diagnostic_locates_an_array_conversion_in_a_declaration() {
     let src = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
