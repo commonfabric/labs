@@ -2,12 +2,12 @@
 //! over, and that an instance stores (DATA-72).
 
 use super::{
-    instance_bindings::{instance, pattern, upgrade},
+    instance_bindings::{instance, pattern, save_next, upgrade},
     part_lookups::{Tab, call, send, times},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_protocol::argument::Argument;
+use commonfabric_core_protocol::{administration::LockEdit, argument::Argument};
 
 const TYPES: &str = r#"
 import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
@@ -239,9 +239,43 @@ impl Room {
 
     /// Saves a source of the room again, unless it does not fit the patterns that
     /// it is linked to. Keeps the lock and the revision of the last save.
-    async fn save(&mut self, source: &str, (lock, revision): &mut (PlanLock, u64)) -> bool {
-        let n = self.next();
-        match upgrade(&mut self.owner, self.space, source, lock, n, *revision).await {
+    async fn save(&mut self, source: &str, saved: &mut (PlanLock, u64)) -> bool {
+        self.save_without(source, saved, &[]).await
+    }
+
+    /// Saves a source that no longer has some of its patterns, although it has new
+    /// ones. The author confirms this for each name of theirs in the lock.
+    async fn save_without(
+        &mut self,
+        source: &str,
+        (lock, revision): &mut (PlanLock, u64),
+        removed: &[&str],
+    ) -> bool {
+        let sections = [
+            ("relations", &lock.relations),
+            ("derivedSites", &lock.derived_sites),
+            ("views", &lock.views),
+            ("templates", &lock.templates),
+            ("handlers", &lock.handlers),
+            ("exports", &lock.exports),
+        ];
+        let mut edits = vec![];
+        for (section, names) in sections {
+            // The compiler makes the names of an event's fields itself.
+            let names = names.active.keys().filter(|n| !n.starts_with("event:"));
+            for name in names.filter(|name| removed.iter().any(|part| name.contains(part))) {
+                edits.push(LockEdit {
+                    section: section.into(),
+                    name: name.clone(),
+                    rename_to: None,
+                });
+            }
+        }
+        let options = Options {
+            edits,
+            ..options(self.next(), Condition::ExpectedRevision(*revision))
+        };
+        match save_next(&mut self.owner, self.space, source, lock, options).await {
             SaveResult::Accepted { lock: next, .. } => {
                 *lock = PlanLock::parse(std::str::from_utf8(&next).unwrap()).unwrap();
                 *revision += 1;
@@ -703,13 +737,14 @@ async fn an_offer_from_before_an_unfit_change_cannot_be_opened() {
         ("Reply.bind({team})", second),
     ];
     // Without its banner, or with it.
-    for (change, shown) in [(renamed, 0), (another_input, 1)] {
+    let gone = ["entry#Banner", "entry#Reply"];
+    for (change, removed, shown) in [(renamed, &gone[..], 0), (another_input, &[], 1)] {
         let mut room = Room::new().await;
         let installer = room.installer(room.teams).await;
         room.offer(installer, "one", false).await;
         let offers = changed(&format!("{TYPES}{INSTALLER}"), change);
         let mut lock = (room.installer.clone(), 1);
-        assert!(room.save(&offers, &mut lock).await);
+        assert!(room.save_without(&offers, &mut lock, removed).await);
         assert_eq!(room.page(&["one", "Reds"]).await, [1, shown]);
         assert_eq!(room.try_open("one").await, Some(ReasonClass::Policy));
         room.offer(installer, "two", true).await;
