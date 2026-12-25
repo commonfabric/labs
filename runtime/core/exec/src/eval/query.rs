@@ -2465,9 +2465,7 @@ impl Read<'_, '_> {
             .get(&requirement)
             .ok_or(Refusal::Refused)?;
         self.observe(&value.label)?;
-        self.labels
-            .satisfies_integrity_id(floor, &value.label)
-            .map_err(|_| Refusal::Refused)
+        cfc::meets(self.labels, floor, value).map_err(|_| Refusal::Refused)
     }
 
     fn guarded_integrity(

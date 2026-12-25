@@ -473,7 +473,8 @@ impl Frame<'_> {
             self.clear(&address, old);
             return Ok(());
         }
-        // The page names this part, so its plan says which inputs it leaves out.
+        // The page's plan names this part, so an input without a binding is one that
+        // the page leaves out.
         if let Slot::Application(id, bindings) = slot
             && let sub = &evaluator.plan().sub_plans[id]
             && matches!(sub.target, SubPlanTarget::Plan { .. })
