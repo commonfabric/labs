@@ -390,7 +390,7 @@ async fn t_ident_8_a_public_session_answers_a_request_that_it_cannot_see() {
         vec!["requests".into()],
     )
     .unwrap();
-    let mut public = asked.worker(2, 1, &[]).await;
+    let public = asked.worker(2, 1, &[]).await;
     let hidden = public.read_named(&view, Read::default()).await;
     assert!(hidden.is_err(), "{hidden:?}");
     drop(public);
