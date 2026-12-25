@@ -431,7 +431,10 @@ verb of the board, as
 
 A handler can ask `isUnavailable` about a member first. In
 `state.total = isUnavailable(state.board.count) ? 0 : state.board.count`, a
-person without access stores `0`. If only some people may know the answer, for
+person without access stores `0`. So does everybody if the member's type
+requires evidence with `RequiresIntegrity` and its value does not carry it. The
+question answers the same on a page, and for a field of the pattern's own state.
+It does not say which evidence is missing. If only some people may know the answer, for
 example because the reference to the board is private, the handler can store what
 depends on it only in a field for these people.
 

@@ -516,12 +516,25 @@ impl Machine<'_, '_, '_> {
     /// integrity.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn check_use(&mut self, requirement: Option<PolicyId>, value: &Datum) -> Step<()> {
+        if self.meets_use(requirement, value)? {
+            Ok(())
+        } else {
+            Err(Failure::read_refused())
+        }
+    }
+
+    /// Whether an instruction can use a state input. The run then depends on
+    /// the label of the input, whatever the answer is.
+    pub(super) fn meets_use(&mut self, requirement: Option<PolicyId>, value: &Datum) -> Step<bool> {
+        if requirement.is_none() {
+            return Ok(true);
+        }
         // RULING-PENDING(LABEL-93) Absence is an observation too.
         self.branch_on()?;
         if matches!(*value.value, Value::Undefined) {
-            return Ok(());
+            return Ok(true);
         }
-        self.check_integrity(requirement, &value.label)
+        self.has_integrity(requirement, &value.label)
     }
 
     fn check_event_field(&mut self, field: &FieldType, value: Option<&Datum>) -> Step<()> {
@@ -594,14 +607,40 @@ impl Machine<'_, '_, '_> {
         requirement: Option<PolicyId>,
         label: &TimedLabel,
     ) -> Step<()> {
-        if let Some(requirement) = requirement {
-            self.operand(label)?;
-            self.branch_on()?;
-            if !self.meets_requirement(requirement, label)? {
-                return Err(Failure::read_refused());
-            }
+        if self.has_integrity(requirement, label)? {
+            Ok(())
+        } else {
+            Err(Failure::read_refused())
         }
-        Ok(())
+    }
+
+    /// Whether a value with this label has the integrity that a read requires.
+    /// The run then depends on the label, whatever the answer is.
+    pub(super) fn has_integrity(
+        &mut self,
+        requirement: Option<PolicyId>,
+        label: &TimedLabel,
+    ) -> Step<bool> {
+        let Some(requirement) = requirement else {
+            return Ok(true);
+        };
+        self.operand(label)?;
+        self.branch_on()?;
+        self.meets_requirement(requirement, label)
+    }
+
+    /// The integrity that a contract requires of a member.
+    pub(super) fn member_requirement(
+        &self,
+        interface: InterfaceId,
+        field: ExportFieldId,
+    ) -> Step<Option<PolicyId>> {
+        let contract = self.plan.interface.requires.get(&interface);
+        let output = contract.and_then(|contract| contract.outputs.get(&field));
+        Ok(output
+            .ok_or_else(Failure::invalid_plan)?
+            .ty
+            .requires_integrity)
     }
 
     fn principal(&mut self) -> Step<Text> {

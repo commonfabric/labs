@@ -595,13 +595,16 @@ impl Machine<'_, '_, '_> {
             } => {
                 if *op == LibraryOpId::UNAVAILABLE
                     && let [value] = arguments.as_slice()
-                    && let slot = frame.slot(*value)?
-                    && matches!(*self.peek(slot)?.value, Value::Reason(_))
                 {
-                    self.datum(slot)?;
-                    self.branch_on()?;
-                    self.charge(1)?;
-                    return self.immutable_result(Value::Bool(true));
+                    let slot = frame.slot(*value)?;
+                    let datum = self.peek(slot)?;
+                    // A handler cannot use an input that lacks its evidence.
+                    let usable = self.meets_use(slot.requires, &datum)?;
+                    if !usable || matches!(*datum.value, Value::Reason(_)) {
+                        self.branch_on()?;
+                        self.charge(1)?;
+                        return self.immutable_result(Value::Bool(true));
+                    }
                 }
                 if let Some(from) = BootstrapLibraryOp::elements_from(op.0) {
                     return self.choose_elements(frame, *op, from, arguments);
@@ -745,7 +748,7 @@ impl Machine<'_, '_, '_> {
                             .member_unavailable
                             .get(&member)
                             .ok_or_else(Failure::read_refused)?;
-                        let answer = match *status.value {
+                        let mut answer = match *status.value {
                             Value::Bool(missing) => missing && kind != LibraryOpId::MEMBER_SYNCING,
                             Value::Reason(UnavailableReason::Syncing) => true,
                             Value::Reason(_) => kind != LibraryOpId::MEMBER_SYNCING,
@@ -754,6 +757,15 @@ impl Machine<'_, '_, '_> {
                         let plain = world.plain_members.contains(&member);
                         self.overlay.reads.read_member(handle, plain);
                         self.use_label(&status.label)?;
+                        // A read refuses a value that lacks its evidence
+                        // (LABEL-93), so the question answers that it is not
+                        // available. The status has the label of the value.
+                        if kind == LibraryOpId::MEMBER_UNAVAILABLE
+                            && let Some(value) = world.member_values.get(&member)
+                        {
+                            let required = self.member_requirement(interface, field)?;
+                            answer |= !self.has_integrity(required, &value.label)?;
+                        }
                         let answer = Datum::new(Value::Bool(answer), status.label.clone());
                         return self.select(&answer);
                     }
@@ -776,14 +788,8 @@ impl Machine<'_, '_, '_> {
                     self.use_label(&value.label)?;
                     self.whole(&value)?;
                     if kind != LibraryOpId::MEMBER_VIEW {
-                        let output = &self
-                            .plan
-                            .interface
-                            .requires
-                            .get(&interface)
-                            .ok_or_else(Failure::invalid_plan)?
-                            .outputs[&field];
-                        self.check_integrity(output.ty.requires_integrity, &value.label)?;
+                        let required = self.member_requirement(interface, field)?;
+                        self.check_integrity(required, &value.label)?;
                     }
                     if kind == LibraryOpId::MEMBER_VALUE || kind == LibraryOpId::MEMBER_VIEW {
                         // Selection contributes confidentiality. The direct export

@@ -68,7 +68,10 @@ across viewers is in
   function, does not use it. What a function returns is used. A requirement
   on an input that no instruction of the run uses decides nothing, as CFC
   §8.10.3 says for inputs that are not consumed. This includes an input that
-  only an arm uses that the run does not take. A derived computation that
+  only an arm uses that the run does not take. A question whether such an
+  input or member is unavailable (LANG-92) does not use the value either. Its
+  answer is yes if the value lacks the integrity, carries the label of the
+  value, and does not say what is missing. A derived computation that
   requires integrity
   is not run either, and its result is unavailable and refused, which its
   consumers propagate (VIEW-80). Where declared labels already show that
