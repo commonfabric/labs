@@ -271,8 +271,16 @@ export const eventArrows = (
   note: Verb<{ round: number; text: string }>,
   tick: Verb<{ round: number; on: boolean }>,
   attach: Verb<{ round: number; files: { file: BlobRef; name: string }[] }>,
+  pin: Verb<{ x?: number; y?: number }>,
+  put: Verb<{ x: number }>,
 ) => (
-  <div>
+  <div onPointerMove={(e) => put({ x: e.x })}>
+    <button onClick={(e) => pin({ x: e.fractionX, y: e.fractionY })} />
+    <p onPointerDown={({ fractionX }) => pin({ x: fractionX, y: 0 })} />
+    <button
+      // @ts-expect-error A press with the keyboard has no place.
+      onClick={(e) => put({ x: e.fractionX })}
+    />
     <input onChange={(e) => note({ round: s.round, text: e.value })} />
     <input
       type="date"

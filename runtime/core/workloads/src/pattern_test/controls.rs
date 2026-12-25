@@ -742,7 +742,7 @@ impl Runner<'_> {
             .values()
             .any(|binding| matches!(binding.target, EventBindingTarget::Reviewed { .. }));
         if reviewed
-            && matches!(action, Activation::Press)
+            && matches!(action, Activation::Press(_))
             && let Some(attr) = attributes.get(&Text::from("disabled"))
         {
             let disabled = match attr {
@@ -755,7 +755,30 @@ impl Runner<'_> {
                 return Ok(Some(execution::refused(ReasonClass::Evidence)));
             }
         }
-        if let (Activation::Press, Some(presses), None) = (action, presses, review) {
+        // A pointer also goes down and up on a native element, at its place.
+        let pointed: Vec<_> = match action {
+            Activation::Press(Some([x, y])) if !tag.contains('-') && !reviewed => {
+                ["pointerdown", "pointerup", "click"]
+                    .into_iter()
+                    .filter_map(|event| events.get(&Text::from(event)))
+                    .map(|binding| PressEvent {
+                        binding,
+                        data: [
+                            ("fractionX".to_string(), json!(x)),
+                            ("fractionY".to_string(), json!(y)),
+                        ]
+                        .into(),
+                        kept: None,
+                    })
+                    .collect()
+            }
+            _ => vec![],
+        };
+        let presses = match presses {
+            None if !pointed.is_empty() => Some(&pointed),
+            presses => presses.as_ref(),
+        };
+        if let (Activation::Press(_), Some(presses), None) = (action, presses, review) {
             // Each event the press sends is its own gesture, as in the
             // browser. They read the row as the press found it, and the
             // first one refused ends the press.
@@ -790,10 +813,12 @@ impl Runner<'_> {
                                 next = json!(*state);
                                 &next
                             } else {
-                                press
-                                    .data
-                                    .get(&name)
-                                    .ok_or_else(|| format!("missing field {name}"))?
+                                match press.data.get(&name) {
+                                    Some(sent) => sent,
+                                    // As in the browser, the event has no such value.
+                                    None if fields[&id].optional => continue,
+                                    None => return Err(format!("missing field {name}")),
+                                }
                             };
                             value::datum(&plan, fields[&id].ty, v, &tree.public)?
                         }
@@ -883,7 +908,7 @@ impl Runner<'_> {
                     handler,
                     node,
                     discloses,
-                } if matches!(action, Activation::Press) => {
+                } if matches!(action, Activation::Press(_)) => {
                     let definition = &plan.templates[template];
                     let (_, contract) = definition
                         .reviewed_action(*node, &plan.constants)
@@ -926,7 +951,7 @@ impl Runner<'_> {
                     EventArgument::Column { field } => row.field(*field).map_err(debug)?.clone(),
                     EventArgument::Constant { value } => tree.constant(*value)?,
                     EventArgument::Payload { name } => {
-                        let v = match (&value, payload) {
+                        let sent = match (&value, payload) {
                             (Some(v), _) => Some(v),
                             (_, []) => self.staged.get(&(actor, index, Draft::Field(text(name)))),
                             (_, fields)
@@ -935,8 +960,12 @@ impl Runner<'_> {
                                 self.staged.get(&key)
                             }
                             _ => None,
-                        }
-                        .ok_or_else(|| format!("missing field {}", text(name)))?;
+                        };
+                        let v = match sent {
+                            Some(sent) => sent,
+                            None if fields[&id].optional => continue,
+                            None => return Err(format!("missing field {}", text(name))),
+                        };
                         value::datum(&plan, fields[&id].ty, v, &tree.public)?
                     }
                     _ => return Err("unresolved event argument".into()),

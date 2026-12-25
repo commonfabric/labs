@@ -171,6 +171,7 @@ impl<'a> Checker<'a, '_> {
             }
         }
         let mut unchanged = 0;
+        let mut sometimes = None;
         for value in arguments {
             let Some(path) = self.event_path(value, &names) else {
                 continue;
@@ -192,6 +193,9 @@ impl<'a> Checker<'a, '_> {
                 [inner] if name == "detail" && has_field(&field.ty, inner) => inner,
                 _ => return Err(self.event_unchanged(value.span())),
             };
+            if matches!(field.ty, T::Optional(_)) {
+                sometimes = Some(name.clone());
+            }
             let span = value.span();
             let place = (self.file.clone(), span.start, span.end);
             self.facts.event_values.insert(place, host.clone());
@@ -200,7 +204,20 @@ impl<'a> Checker<'a, '_> {
         if uses(self, arrow.body.span) != unchanged {
             return Err(self.event_unchanged(call.span));
         }
-        let (ty, _) = self.arrow(arrow, std::slice::from_ref(sent), None)?;
+        let (ty, _) = self
+            .arrow(arrow, std::slice::from_ref(sent), None)
+            .map_err(|mut error| {
+                if let Some(name) = sometimes
+                    && error.message.contains("Optional")
+                {
+                    error.message += &format!(
+                        ". The event does not always send `{name}`: a press with the keyboard \
+                         has no place. Take it in an optional field of the handler, such as \
+                         `x?: number`."
+                    );
+                }
+                error
+            })?;
         if matches!(&ty, T::Function(_, _, effect) if effect.has(Effect::SERVER)) {
             return Err(self.error(arrow.span, SERVER_ONLY));
         }
@@ -532,6 +549,8 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             if !tag.contains('-') {
+                special.insert("onPointerDown", "event");
+                special.insert("onPointerUp", "event");
                 for attr in &open.attributes {
                     let JSXAttributeItem::Attribute(a) = attr else {
                         continue;
@@ -1085,9 +1104,8 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
         ("textarea" | "select", "onInput" | "onChange") => {
             T::record([("value", T::String), ("type", T::String)])
         }
-        (_, "onPointerMove") if !tag.contains('-') => {
-            T::record([("x", T::Number), ("y", T::Number)])
-        }
+        (_, "onClick" | "onPointerDown" | "onPointerUp") if !tag.contains('-') => place_data([]),
+        (_, "onPointerMove") if !tag.contains('-') => place_data(["x", "y"]),
         ("cf-input" | "cf-textarea", "oncf-input" | "oncf-change" | "oncf-submit")
         | ("cf-select", "oncf-change" | "onChange")
         | ("cf-tabs" | "cf-image-input" | "cf-url-param", "oncf-change") => text_data(),
@@ -1149,6 +1167,18 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
         }
         _ => T::record([]),
     }
+}
+
+/// Where the person pointed, inside the element that has the handler. A press
+/// with the keyboard has no place. The element's size is left out, because it
+/// follows from the text that is shown there and would lose that text's label.
+fn place_data<const N: usize>(always: [&str; N]) -> Ty {
+    let sometimes = ["fractionX", "fractionY"].map(|name| (name, T::Number.optional()));
+    let fields = always.map(|name| (name, T::Number)).into_iter();
+    let fields = fields.chain(sometimes);
+    T::Record(Rc::new(
+        fields.map(|(k, t)| (k.into(), Field::new(t))).collect(),
+    ))
 }
 
 /// A compiled detail argument wraps the same scalar as a direct value.

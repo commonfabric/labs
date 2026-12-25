@@ -22,6 +22,8 @@ const PAGES = {
     `<button id="box" style="${BOX}rotate:40deg;scale:1.5 0.7;transform:skewY(10deg)">MARK</button>`,
   "a turned parent":
     `<div style="rotate:-20deg;scale:0.8"><p style="transform:rotate(50deg);margin:90px"><button id="box" style="${BOX}">MARK</button></p></div>`,
+  "an axis in the rotate property":
+    `<button id="box" style="${BOX}rotate:z 25deg">MARK</button>`,
   "a zoomed parent":
     `<div style="zoom:2"><button id="box" style="${BOX}transform:rotate(15deg)">MARK</button></div>`,
 };
@@ -52,10 +54,12 @@ describe("the place of a press", { ignore: unitOnly }, () => {
         const border = name.includes("border") ? 20 : 0;
         const x = (border + 0.25 * (300 - 2 * border)) / 300;
         const y = (border + 0.8 * (200 - 2 * border)) / 200;
-        expect([name, place.width, place.height]).toEqual([name, 300, 200]);
         // Within half a pixel of the page.
-        expect(Math.abs(place.fractionX - x) * 300).toBeLessThan(0.5);
-        expect(Math.abs(place.fractionY - y) * 200).toBeLessThan(0.5);
+        expect([
+          name,
+          Math.abs(place.fractionX - x) * 300 < 0.5,
+          Math.abs(place.fractionY - y) * 200 < 0.5,
+        ]).toEqual([name, true, true]);
       }
     });
   });

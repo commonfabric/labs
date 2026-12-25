@@ -5,17 +5,18 @@
  * the handler.
  */
 
-/** A place in an element, with the size that the element has in its page. */
+const PLACED = new Set(["click", "pointerdown", "pointermove", "pointerup"]);
+
+/**
+ * A place in an element. It says nothing about the element's size, which
+ * follows from the text that is shown there, and so can tell of a private one.
+ */
 export interface EventPlace {
   /** From 0 at the left edge to 1 at the right one. */
   readonly fractionX: number;
 
   /** From 0 at the top edge to 1 at the bottom one. */
   readonly fractionY: number;
-
-  /** In CSS pixels, before the element or the page around it is transformed. */
-  readonly width: number;
-  readonly height: number;
 }
 
 /**
@@ -28,7 +29,7 @@ export interface EventPlace {
  * test can send it to a page.
  */
 export function placeAt(
-  element: Element,
+  element: HTMLElement,
   clientX: number,
   clientY: number,
 ): EventPlace | undefined {
@@ -42,53 +43,32 @@ export function placeAt(
       m.b * c + m.d * d,
     ];
   };
-  let width: number;
-  let height: number;
-  const shape = element instanceof SVGGraphicsElement &&
-    element.ownerSVGElement !== null;
-  if (shape) {
-    const box = element.getBBox();
-    const drawn = element.getScreenCTM();
-    if (!drawn) return undefined;
-    around(drawn);
-    width = box.width * Math.hypot(a, b);
-    height = box.height * Math.hypot(c, d);
-    const [across, down] = [Math.hypot(a, b) || 1, Math.hypot(c, d) || 1];
-    [a, b, c, d] = [a / across, b / across, c / down, d / down];
-  } else {
-    const box = element instanceof HTMLElement
-      ? [element.offsetWidth, element.offsetHeight]
-      : [element.clientWidth, element.clientHeight];
-    [width, height] = [box[0]!, box[1]!];
-    // Slotted and shadow elements are drawn inside their slot and their host.
-    let at: Node | null = element;
-    while (at) {
-      if (at instanceof Element) {
-        const style = getComputedStyle(at);
-        // CSS applies `transform` first, then `scale`, then `rotate`.
-        const { transform, scale, rotate } = style;
-        if (transform !== "none") around(new DOMMatrixReadOnly(transform));
-        if (scale && scale !== "none") {
-          const [x, y = x] = scale.split(" ").map(Number);
-          around(new DOMMatrixReadOnly([x!, 0, 0, y!, 0, 0]));
-        }
-        if (rotate && rotate !== "none") {
-          around(
-            new DOMMatrixReadOnly(
-              rotate.includes(" ")
-                ? `rotate3d(${
-                  rotate.replace(/^x /, "1 0 0 ").replace(/^y /, "0 1 0 ")
-                    .replace(/^z /, "0 0 1 ").split(" ").join(",")
-                })`
-                : `rotate(${rotate})`,
-            ),
-          );
-        }
+  // Slotted and shadow elements are drawn inside their slot and their host.
+  let at: Node | null = element;
+  while (at) {
+    if (at instanceof Element) {
+      // CSS applies `transform` first, then `scale`, then `rotate`.
+      const { transform, scale, rotate } = getComputedStyle(at);
+      if (transform !== "none") around(new DOMMatrixReadOnly(transform));
+      if (scale && scale !== "none") {
+        const [x, y = x] = scale.split(" ").map(Number);
+        around(new DOMMatrixReadOnly([x!, 0, 0, y!, 0, 0]));
       }
-      at = (at instanceof Element ? at.assignedSlot : null) ?? at.parentNode ??
-        (at instanceof ShadowRoot ? at.host : null);
+      if (rotate && rotate !== "none") {
+        // One angle turns the element in the page, and an axis goes before it.
+        const axis = rotate.replace(/^x /, "1 0 0 ").replace(/^y /, "0 1 0 ")
+          .replace(/^z /, "0 0 1 ").split(" ").join(",");
+        around(
+          new DOMMatrixReadOnly(
+            axis.includes(",") ? `rotate3d(${axis})` : `rotate(${axis})`,
+          ),
+        );
+      }
     }
+    at = (at instanceof Element ? at.assignedSlot : null) ?? at.parentNode ??
+      (at instanceof ShadowRoot ? at.host : null);
   }
+  const { offsetWidth: width, offsetHeight: height } = element;
   const drawn = element.getBoundingClientRect();
   // CSS `zoom` changes the drawn size and is in none of the transforms.
   const expected = (Math.abs(a) + Math.abs(b)) * width +
@@ -101,11 +81,8 @@ export function placeAt(
   const fractionX = within((d * x - c * y) / area / width);
   const fractionY = within((a * y - b * x) / area / height);
   // A box without an area divides by zero.
-  if (Number.isNaN(fractionX) || Number.isNaN(fractionY) || !(expected > 0)) {
-    return undefined;
-  }
-  if (!(width > 0) || !(height > 0) || area === 0) return undefined;
-  return { fractionX, fractionY, width, height };
+  if (!(width > 0 && height > 0 && Math.abs(area) > 0)) return undefined;
+  return { fractionX, fractionY };
 }
 
 /**
@@ -131,4 +108,25 @@ export function hasPlace(event: Event): event is MouseEvent {
   const labels = target.labels as NodeList | null;
   return !labels?.length ||
     x >= left && x <= right && y >= top && y <= bottom;
+}
+
+/** The place of the event that was read last, for each of its fields. */
+let read:
+  | { element: unknown; event: Event; place: EventPlace | undefined }
+  | undefined;
+
+/** Where in `element` the person pointed. A DOM adapter has no layout. */
+export function eventPlace(
+  element: unknown,
+  event: Event,
+): EventPlace | undefined {
+  if (
+    !PLACED.has(event.type) || typeof HTMLElement === "undefined" ||
+    !(element instanceof HTMLElement) || !hasPlace(event)
+  ) return undefined;
+  if (read?.event !== event || read.element !== element) {
+    const place = placeAt(element, event.clientX, event.clientY);
+    read = { element, event, place };
+  }
+  return read.place;
 }

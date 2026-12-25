@@ -477,7 +477,11 @@ A template holds:
   rows. The host supplies only what a person entered through a component's
   handle. One event can carry arguments of both kinds. A value from the row
   keeps the label it has there, and gets no integrity from the gesture. No
-  closure from the pattern runs on the main thread.
+  closure from the pattern runs on the main thread. A press, release or move
+  of a pointer on a native element supplies its place as fractions of that
+  element's box. The host supplies no place for an activation without a
+  pointer, and the argument's optional field is then absent. It does not
+  supply the size of the element, which follows from the values shown there.
 - **CLIENT-134.** A template sets only the attributes listed for its
   element. Every element and component takes `class`, `id`, `role`, `slot`,
   `style`, `title`, `data-*` and `aria-*`, except `aria-activedescendant`,

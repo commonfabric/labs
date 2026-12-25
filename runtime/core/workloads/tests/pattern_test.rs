@@ -1277,6 +1277,43 @@ export const joined = test("joined", t => {
 }
 
 #[test]
+fn a_press_at_a_place_differs_from_one_with_the_keyboard() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = { log: Default<string, "">; pins: Default<number, 0> };
+const pin = handler<{ x?: number; y?: number }, State>((e, s) => {
+  s.log = e.x === undefined ? "no place" : `${e.x} ${e.y ?? 0}`;
+});
+const down = handler<{ fractionX?: number }, State>((e, s) => { s.pins = e.fractionX ?? 0; });
+export default pattern((s: PatternState<State>) => {
+  const put = pin(s);
+  return {
+    log: s.log,
+    pins: s.pins,
+    [UI]: <main>
+      <button aria-label="Map" onPointerDown={down(s)}
+        onClick={(e) => put({ x: e.fractionX, y: e.fractionY })} />
+    </main>,
+  };
+});"#;
+    let tests = r#"import {button, test} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const places = test("places", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Map"), { at: [0.25, 0.75] }),
+    ada.sees(page.log, "0.25 0.75"),
+    ada.sees(page.pins, 0.25),
+    ada.presses(button("Map")),
+    ada.sees(page.log, "no place"),
+    ada.sees(page.pins, 0.25),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
 fn array_inputs_render_in_order_and_the_pressed_item_supplies_its_argument() {
     let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 type State = { labels: Default<string[], []>; scores: number[]; chosen: Default<string, ""> };

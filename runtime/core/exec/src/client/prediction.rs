@@ -106,7 +106,12 @@ pub(super) fn arguments(
                 }
             }
             EventArgument::Payload { name } => {
-                let value = gesture.payload.get(name).ok_or(Refusal::Refused)?;
+                let value = match gesture.payload.get(name) {
+                    Some(value) => value,
+                    // A press with the keyboard has no place, for example.
+                    None if input.optional => continue,
+                    None => return Err(Refusal::Refused),
+                };
                 let supplied = supplier(labels)?;
                 let label = &supplied;
                 let wrap = |v| Datum::new(v, label.clone());

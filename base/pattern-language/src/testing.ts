@@ -168,8 +168,15 @@ interface Actor extends Principal {
   /** Sets a visible field's value. */
   fills(target: Selector, value: AtStep<string | number | boolean>): Step;
 
-  /** Activates a visible control through its binding. */
-  presses(target: Selector): Step;
+  /**
+   * Activates a visible control through its binding. With `at`, a pointer
+   * presses at that place in the control, from 0 to 1 across and down. Without
+   * it, the press has no place, as one with the keyboard.
+   */
+  presses(
+    target: Selector,
+    options?: { at: readonly [x: number, y: number] },
+  ): Step;
 
   /** Requires the control to be absent for this principal. */
   lacks(target: Selector): Step;

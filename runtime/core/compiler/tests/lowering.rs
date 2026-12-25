@@ -6414,6 +6414,52 @@ fn an_event_arrow_joins_what_the_event_sends_with_values_of_the_view() {
     }
 }
 
+#[test]
+fn a_press_sends_its_place_where_it_has_one() {
+    let source = r#"import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface State {round:Default<number,0>;x:Default<number,0>;}
+const pin=handler<{round:number;x?:number;y?:number},State>((e,s)=>{s.x=e.x??0.5;});
+const bound=handler<{fractionX?:number},State>((e,s)=>{s.x=e.fractionX??0.5;});
+const strict=handler<{round:number;x:number},State>((e,s)=>{s.x=e.x;});
+export default pattern((s:PatternState<State>)=>{
+  const a=pin(s);
+  const b=strict(s);
+  return {[UI]:<main>VIEW</main>};
+});"#;
+    let both = vec!["fractionX".to_owned(), "fractionY".to_owned()];
+    for event in ["onClick", "onPointerDown", "onPointerUp", "onPointerMove"] {
+        for tag in ["button", "div", "input", "a"] {
+            let view = format!(
+                "<{tag} {event}={{(e)=>a({{round:s.round,x:e.fractionX,y:e.fractionY}})}}/>"
+            );
+            let (_, plan) = accepted(&request(&source.replace("VIEW", &view)));
+            assert_eq!(event_arguments(&plan), (both.clone(), 1), "{view}");
+        }
+        let view = format!("<button {event}={{bound(s)}}/>");
+        let (_, plan) = accepted(&request(&source.replace("VIEW", &view)));
+        assert_eq!(event_arguments(&plan), (both[..1].to_vec(), 0), "{view}");
+        let view = format!("<button {event}={{(e)=>b({{round:s.round,x:e.fractionX}})}}/>");
+        refused_with(
+            &request(&source.replace("VIEW", &view)),
+            "such as `x?: number`",
+            &view,
+        );
+        // The size of an element follows from the text in it.
+        let view = format!("<button {event}={{(e)=>a({{round:s.round,x:e.width}})}}/>");
+        refused_with(
+            &request(&source.replace("VIEW", &view)),
+            "the event sends no width",
+            &view,
+        );
+    }
+    let view = "<cf-card onClick={(e)=>a({round:s.round,x:e.fractionX})}/>";
+    refused_with(
+        &request(&source.replace("VIEW", view)),
+        "sends no data",
+        view,
+    );
+}
+
 /// The form is for text that the person types. What the arrow takes from the
 /// event is that text, and other text has to be disclosed (LANG-122).
 #[test]
@@ -6485,7 +6531,7 @@ fn an_event_arrow_says_what_it_cannot_do() {
             "without a default",
         ),
         (
-            "<button onClick={(e)=>send({round:s.round,text:\"\"})}>Send</button>",
+            "<form onSubmit={(e)=>send({round:s.round,text:\"\"})}/>",
             "`oncf-send` of a `<cf-message-input>`",
         ),
         (
