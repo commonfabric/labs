@@ -3488,9 +3488,9 @@ export const Notes = pattern((s: PatternState<State>) => ({
     )
     .unwrap();
     installed::create(root, 7, &key(1), &plan);
-    // Half the WAL bound is available to one commit. On small stores, give
+    // One commit may write `COMMIT_PAGES`. On small stores, give
     // the argument log, row blob and search postings 8 MiB in this test space.
-    if commonfabric_core_store::binding::WAL_PAGE_BOUND / 2 * 4096 < 8 * 1024 * 1024 {
+    if i64::from(commonfabric_core_store::binding::COMMIT_PAGES) * 4096 < 8 * 1024 * 1024 {
         rusqlite::Connection::open(installed::path(root, 7))
             .unwrap()
             .execute_batch("PRAGMA journal_mode=DELETE; PRAGMA page_size=16384; VACUUM;")

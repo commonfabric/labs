@@ -727,6 +727,42 @@ describe("events", () => {
     });
   }
 
+  it("keeps newer text of a native field until its letters are answered", () => {
+    const events: RenderEvent[] = [];
+    const { root, renderer } = fixture({
+      onEvent: (event) => events.push(event),
+    });
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("input", [], [["value", { kind: "Hole", hole: 0 }]], [
+          ["input", binding("value")],
+        ]),
+        [{ kind: "ComponentProperty", property: "value" }],
+      ),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [field] = root.elements("input");
+    const edits = renderer.pendingEdits;
+    const unanswered = new Set<string>();
+    for (const text of ["a", "ab"]) {
+      field.value = text;
+      field.dispatch(new Event("input"));
+      edits.start(events.at(-1)!);
+      edits.sent(events.at(-1)!, text);
+      unanswered.add(text);
+    }
+    const answer = (id: string, value: string) => {
+      unanswered.delete(id);
+      expect(renderer.apply([setHole(1, 0, value)])).toEqual([]);
+      edits.settle((id) => unanswered.has(id));
+    };
+    answer("a", "a");
+    expect(field.value).toBe("ab");
+    answer("ab", "AB");
+    expect(field.value).toBe("AB");
+  });
+
   it("sends only declared handles from each instance of a shared template", () => {
     const events: RenderEvent[] = [];
     const { root, renderer } = fixture({
