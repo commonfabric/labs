@@ -1196,7 +1196,7 @@ impl Live {
                     label: argument_class,
                 }];
                 // A browser invocation retains its session captures for replay.
-                // The last argument in either form holds overlay candidate keys.
+                // The last argument in each form holds overlay candidate keys.
                 if let Some(ui) = ui {
                     let Some(label) = ui.supplied(self.core.store(), actor) else {
                         release(&mut self.application)?;
@@ -1388,56 +1388,74 @@ impl Live {
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
                         (self.core.into_store()?, rejected(ReasonClass::ENDED), false)
                     }
-                    (Ok((mut overlay, _, _)), Some((view, _))) => {
+                    (Ok((mut overlay, _, _)), Some((view, image))) => {
                         let id = view.branch_id;
                         // Contextual rows move into the branch log below. Session
                         // edits have already been removed from the overlay.
                         let writes_rows =
                             !overlay.upserts.is_empty() || !overlay.deletes.is_empty();
                         let mut queued = queued;
-                        if ui.is_some() {
-                            let edits = super::context::extract(&installed.plan, &mut overlay);
+                        let edits = super::context::extract(
+                            self.core.store(),
+                            &installed.plan,
+                            &image.edits,
+                            &mut overlay,
+                        )?;
+                        if ui.is_some() || !edits.is_empty() {
                             queued.arguments.push(LoggedArgument {
                                 value: crate::persistence::encode(&edits)?,
                                 label: 0,
                             });
                         }
-                        let candidates = overlay
-                            .upserts
-                            .iter()
-                            .map(|(key, row)| (row.owner, key.relation.0, row.id))
-                            .collect::<Vec<_>>();
+                        let written = overlay.upserts.iter();
+                        let written = written.map(|(key, row)| (row.owner, key.relation.0, row.id));
+                        // Nobody owns a row that is removed. Its key tells that the store
+                        // has the last write.
+                        let removed = overlay.deletes.iter();
+                        let removed = removed.map(|(key, id)| ([0; 32], key.relation.0, *id));
+                        let candidates = written.chain(removed).collect::<Vec<_>>();
                         queued.arguments.push(LoggedArgument {
                             value: crate::persistence::encode(&candidates)?,
                             label: 0,
                         });
-                        let committed = self.core.branch_event_with_signer(
-                            peer.session,
-                            id,
-                            queued,
-                            overlay,
-                            signed,
-                            peer.provenance(),
-                        );
-                        // A branch holds no row of a relation that declares
-                        // authorship or writers. The check precedes any write.
-                        // The server may not know the declarations of a row
-                        // (LIFE-100).
-                        let refused = match &committed {
-                            Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
-                                Some(ReasonClass::Unsupported(Unsupported::Branch))
-                            }
-                            Err(AdminError::History(
-                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
-                            )) => Some(ReasonClass::Unavailable),
-                            _ => None,
+                        let mut decision = overlay.commit_decision.clone();
+                        let provenance = peer.provenance();
+                        let mut record = |queued, overlay| {
+                            self.core.branch_event_with_signer(
+                                peer.session,
+                                id,
+                                queued,
+                                overlay,
+                                signed.clone(),
+                                provenance.clone(),
+                            )
                         };
-                        if let Some(class) = refused {
-                            release(&mut self.application)?;
-                            return Ok((self, Some(rejected(class)), None));
+                        let mut recorded = record(queued.clone(), overlay);
+                        if let Err(error) = &recorded
+                            && let Some(class) = unrecorded(error)
+                        {
+                            // The refusal can depend on what the handler read,
+                            // so it is delivered like any outcome (CALL-15).
+                            decision.refuse(match class {
+                                ReasonClass::Budget => RefusalReason::CommitPages,
+                                class => RefusalReason::class(class),
+                            });
+                            if !undisclosed(&decision) {
+                                crate::auth::log_error("Refused event on a branch", error);
+                            }
+                            recorded = record(queued, EventOverlay::new(decision));
                         }
+                        // Without the writes, only the branch can be at fault.
                         // The store can refuse a proposed overlay under live floors.
-                        let decision = committed.map_err(|_| "Branch commit failed")?;
+                        let decision = match recorded {
+                            Ok(decision) => decision,
+                            Err(error) => {
+                                let class = unrecorded(&error)
+                                    .ok_or_else(|| format!("Branch commit failed: {error}"))?;
+                                release(&mut self.application)?;
+                                return Ok((self, Some(rejected(class)), None));
+                            }
+                        };
                         let EventOutcome::Invocation { receipt, .. } = decision else {
                             return Err("Missing branch receipt".into());
                         };
@@ -4061,14 +4079,16 @@ impl Execution<'_> {
                 crate::describe::clearance_at(actor, &classes, event.admitted_at_seconds());
             let keys = changed
                 .iter()
-                .filter(|k| installed.ui.is_none() || !super::context::contextual(plan, k.relation))
-                .map(|k| (relation_key(k.relation), *k.id.as_bytes()));
+                .map(|k| (relation_key(k.relation), *k.id.as_bytes()))
+                .filter(|&(relation, id)| contextual.get(relation, id).is_none());
             let rows = self
                 .core
                 .ok_or(ReasonClass::Invalid)?
                 .branch_rows(actor, view.branch_id, &clearance, keys)
                 .map_err(|_| ReasonClass::NotFound)?;
-            contextual.extend(rows.into_iter().map(|(key, row)| ((key, row.id), row)));
+            for (key, row) in rows {
+                contextual.insert(key, row);
+            }
             Some(contextual)
         } else {
             None
@@ -4115,7 +4135,7 @@ impl Execution<'_> {
             let previous = if let Some(row) = prefix.and_then(|rows| rows.get(&(relation, id))) {
                 Some(row.clone())
             } else if let Some(rows) = &mut branch_rows {
-                rows.remove(&(relation, id))
+                rows.remove(relation, id)
             } else {
                 self.reader
                     .borrow_mut()
@@ -5797,6 +5817,50 @@ fn commit_batch(
         store.write(|w| w.retire_text_sites(0))?;
     }
     report
+}
+
+/// Why a branch did not take an event. Nothing of the event remains, and the
+/// space goes on. Returns nothing for a fault of the store.
+fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
+    let exceeded = |error: &binding::Error| {
+        matches!(error, binding::Error::WalBudgetExceeded).then_some(ReasonClass::Budget)
+    };
+    let history = match error {
+        AdminError::Refused(class) => return Some(*class),
+        AdminError::Save(refusal) => return Some(refusal.class()),
+        AdminError::Store(error) => return exceeded(error),
+        AdminError::History(error) => error,
+    };
+    match history {
+        // A branch holds no row of a relation that declares authorship or
+        // writers. The check precedes any write.
+        HistoryError::PolicyUnavailable(_) => Some(ReasonClass::Unsupported(Unsupported::Branch)),
+        HistoryError::PolicyLoosening(_)
+        | HistoryError::WriteDenied(_)
+        | HistoryError::Unauthorized(_)
+        | HistoryError::Floors(_) => Some(ReasonClass::Policy),
+        // The table lacks the field (STORE-23), or the server does not know
+        // the declarations of a row (LIFE-100).
+        HistoryError::Undeclared(_)
+        | HistoryError::Undecoded(_)
+        | HistoryError::AmbiguousPlan(_)
+        | HistoryError::InvalidBranch => Some(ReasonClass::Unavailable),
+        HistoryError::StaleBranch => Some(ReasonClass::NotFound),
+        HistoryError::Store(error) => exceeded(error),
+        HistoryError::Labels(_)
+        | HistoryError::OutsideHistory { .. }
+        | HistoryError::NoEventAtGenesis
+        | HistoryError::RecoveryRefused(_) => None,
+    }
+}
+
+/// Whether the sender may not learn what became of the event.
+fn undisclosed(decision: &EventOutcome) -> bool {
+    matches!(
+        decision,
+        EventOutcome::Invocation { receipt, .. }
+            if matches!(receipt.disposition, Disposition::Undisclosed)
+    )
 }
 
 impl super::Worker {

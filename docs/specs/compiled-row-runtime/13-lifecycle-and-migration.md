@@ -517,7 +517,13 @@ anything in this section.
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
   its own log. A read on a branch sees the base at that position and the
-  overlay. Its effects are recorded and do not send.
+  overlay. The overlay has a row as the last event of the branch that wrote it
+  left it. That stays so if a version saved on the branch changes the
+  declarations of the row's relation, or if the main line writes the row later.
+  Its effects are recorded and do not send.
+  If a branch cannot take what an event wrote, the branch records the event as
+  refused, and the space goes on. A merge runs it again, as it does every event
+  of the branch (LIFE-23).
 - **LIFE-22.** A branch consults the live grants and revocations. A change
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through

@@ -708,12 +708,23 @@ impl<'b> BranchReader<'b, '_> {
     /// plan can still withhold it or one of its values, which a projection
     /// decides. Only policies that no projection knows are checked here.
     pub fn get(&mut self, relation: RelationKey, id: &RowId) -> Result<Option<&'b Row>> {
-        let row = self.branch.lookup(relation, id);
+        let row = self.stored(relation, id);
         if let Some(row) = row {
-            self.policy
-                .check_raised(self.store, relation, row, self.clearance, self.actor)?;
+            self.check(relation, row)?;
         }
         Ok(row)
+    }
+
+    /// Returns the row without the check of [`Self::check`].
+    pub fn stored(&self, relation: RelationKey, id: &RowId) -> Option<&'b Row> {
+        self.branch.lookup(relation, id)
+    }
+
+    /// Checks a row, which the caller can hold outside the store, against the
+    /// policies that no projection knows.
+    pub fn check(&mut self, relation: RelationKey, row: &Row) -> Result<()> {
+        self.policy
+            .check_raised(self.store, relation, row, self.clearance, self.actor)
     }
 }
 

@@ -12,7 +12,7 @@ pub(crate) use demand::{Missing, Requests};
 pub(crate) mod inputs;
 mod layout;
 mod pattern;
-pub(super) use context::Edit;
+pub(super) use context::Edits;
 mod event;
 pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
@@ -903,13 +903,13 @@ impl Execution<'_> {
         // Headless verbs address the same storage as the mounted template.
         // Looking up its bindings here does not give the verb UI evidence.
         let root = if installed.ui.is_none()
-            && installed.branch.is_none()
             && let Some(core) = self.core
         {
             Some(Ui::load(core.store(), plan, installed.hash, instance)?).filter(Ui::configured)
         } else {
             None
         };
+        let mut branch_ui = None;
         let ui = installed.ui.as_ref().or(root.as_ref());
         let configured = ui.is_some_and(Ui::configured);
         let other_owners = if configured {
@@ -1106,7 +1106,7 @@ impl Execution<'_> {
         let mut borrowed = std::collections::BTreeSet::new();
         let mut member_branch = None;
         let mut branch_keys = None;
-        let mut contextual = context::Rows::new();
+        let mut contextual = context::Rows::default();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
         let mut pending_windows = Vec::new();
@@ -1135,47 +1135,58 @@ impl Execution<'_> {
             let branch =
                 commonfabric_core_store::history::Branch::open(core.store(), actor, view.branch_id)
                     .ok()?;
-            if installed.ui.is_some() {
-                context::public_base(&branch, core.store(), plan, &mut base, |k, r| {
-                    collect(k, r.into())
-                })?;
-            }
+            context::public_base(&branch, core.store(), plan, &mut base, |k, r| {
+                collect(k, r.into())
+            })?;
             let mut keys = base
                 .iter()
                 .flat_map(|(&key, rows)| rows.keys().map(move |&id| (key, id)))
                 .collect::<std::collections::BTreeSet<_>>();
-            if installed.ui.is_some() {
-                contextual = context::resolve(&branch, actor, installed, &store, base)?;
-                for (&(key, _), row) in &contextual {
-                    collect(key, row.clone().into());
-                }
-            }
-            keys.extend(image.candidates.iter().filter_map(|&(owner, number, id)| {
-                let relation = RelationId(number);
-                (plan.relations.contains_key(&relation) && owns(relation, owner)).then_some((
-                    RelationKey {
-                        lineage: plan.header.lineage,
-                        relation,
-                    },
-                    id,
-                ))
-            }));
+            let lineage = plan.header.lineage;
+            let candidates = image.candidates.iter();
+            let candidates = candidates.map(|&(owner, number, id)| (owner, RelationId(number), id));
+            let written = candidates.chain(image.edits.owned(lineage));
+            keys.extend(
+                written
+                    .filter(|&(owner, relation, _)| {
+                        plan.relations.contains_key(&relation) && owns(relation, owner)
+                    })
+                    .map(|(_, relation, id)| (RelationKey { lineage, relation }, id)),
+            );
             branch_keys = Some(keys.clone());
-            if installed.ui.is_some() {
-                keys.retain(|(key, _)| !context::contextual(plan, key.relation));
-            }
             let clearance = crate::describe::clearance_at(actor, &store, time);
             let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
-            for (key, id) in keys {
-                if let Some(row) = reader.get(key, &id).ok()? {
-                    collect(key, row.clone().into());
-                }
-            }
+            contextual = context::read(
+                core.store(),
+                &branch,
+                installed,
+                &store,
+                &mut reader,
+                keys,
+                |key, row| collect(key, row.into()),
+            )?;
             let bindings = core
                 .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
                 .ok()?;
             if configured && inputs::member_input(plan).is_some() {
                 member_branch = Some(branch);
+            }
+            // The installation describes the plan of the main line. The branch can
+            // have another one (LIFE-21).
+            if configured
+                && core.store().active_plan(plan.header.lineage).ok()? != Some(installed.hash)
+                && let Some(lock) = &installed.lock
+            {
+                let lock = PlanLock::parse(std::str::from_utf8(lock).ok()?).ok()?;
+                let id = Id::from_bytes(instance);
+                let inputs = crate::exec_core::install::branch_columns(
+                    core.store(),
+                    plan,
+                    &lock,
+                    id,
+                    &bindings,
+                );
+                branch_ui = Some(Ui::with_inputs(inputs.ok()?));
             }
             let position = view.event_count as u64;
             (
@@ -1542,7 +1553,7 @@ impl Execution<'_> {
         }
         if uses_roles {
             inputs::bind_roster(plan, &roles, &mut policy, &store, actor)?;
-        } else if let Some(ui) = ui {
+        } else if let Some(ui) = branch_ui.as_ref().or(ui) {
             ui.bind(plan, &mut policy, &store, actor)?;
         } else if inputs::uses_principal(plan)
             || plan.policies.values().any(|p| {

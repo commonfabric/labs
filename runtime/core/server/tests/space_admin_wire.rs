@@ -6625,6 +6625,8 @@ mod cross_space_verbs;
 
 #[path = "support/absent_instances.rs"]
 mod absent_instances;
+#[path = "support/branched_instances.rs"]
+mod branched_instances;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
 #[path = "support/instance_bindings.rs"]
