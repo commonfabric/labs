@@ -879,14 +879,15 @@ async fn t_search_5_an_upgrade_keeps_the_indexes_of_unchanged_searches() {
     check_indexes(&db, &[1, 1], &[1, 1]);
 }
 
-/// More rows than a search reads without its index.
+/// More rows than a search reads without its index, with texts so long that a page
+/// opens before the index is ready.
 const LARGE: &str = r#"
 import {pattern,handler,UI,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
 interface Item {title:string;body:string}
 interface State {items:Default<Item[],[]>; found:Default<{hits:number}[],[]>}
 const add=handler<{},State>((_,s)=>{ s.items.push({title:"alpha result",body:"needle"}); });
 const fill=handler<{},State>((_,s)=>{
-    for(let i=0;i<500;i++) s.items.push({title:"row",body:"other"});
+    for(let i=0;i<500;i++) s.items.push({title:"row",body:"other ".repeat(700)});
 });
 const look=handler<{},State>((_,s)=>{});
 export const List=pattern((s:PatternState<State>)=>({
