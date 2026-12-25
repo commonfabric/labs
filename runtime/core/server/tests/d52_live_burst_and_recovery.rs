@@ -825,15 +825,29 @@ async fn installing_saves_require_a_signed_invocation() {
 }
 
 async fn instantiate(owner: &mut Socket, target: Space, lock: &[u8]) -> [u8; 32] {
+    instantiate_with(owner, target, lock, &[]).await
+}
+
+/// Creates an instance and binds these inputs, by their names in the lock.
+async fn instantiate_with(
+    owner: &mut Socket,
+    target: Space,
+    lock: &[u8],
+    inputs: &[(String, call::Value)],
+) -> [u8; 32] {
     use call::Value;
     use commonfabric_core_abi::space::arguments;
     use commonfabric_core_compiler::PlanLock;
 
     let lock = PlanLock::parse(std::str::from_utf8(lock).unwrap()).unwrap();
+    let inputs = inputs
+        .iter()
+        .map(|(name, value)| (lock.exports.active[name], value.clone()))
+        .collect();
     let args = arguments(
         &[
             (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
-            (2, Value::Record(Default::default())),
+            (2, Value::Record(inputs)),
             (3, Value::Bool(false)),
         ]
         .into(),
@@ -2155,6 +2169,26 @@ async fn t_client_24_a_press_cannot_name_a_delivery_replaced_before_the_validity
     assert_eq!(reply.await.unwrap_err(), wire::Reason::StaleRender);
 }
 
+/// The page of a person whom a handler takes off the list of a role shows the
+/// same as before, so its view stays the latest one and has no end.
+#[tokio::test]
+async fn t_client_24_a_press_is_refused_after_a_handler_took_the_role_away() {
+    for validity_ms in [60_000, 1] {
+        let after = |meanwhile| {
+            press_template(Press {
+                source: FOR_A_ROLE,
+                validity_ms,
+                meanwhile,
+                ..Default::default()
+            })
+        };
+        let baker = after(&[]).await;
+        assert_committed(&baker.unwrap());
+        let removed = after(&[Meanwhile::Alone]).await;
+        assert_refused(&removed.unwrap(), ReasonClass::Policy);
+    }
+}
+
 /// A refused press is recorded with the state that its delivery showed.
 #[tokio::test]
 async fn t_client_24_an_old_delivery_is_not_rebuilt_for_the_record_of_a_refusal() {
@@ -2208,10 +2242,60 @@ enum Meanwhile {
 
     /// Gives the person who presses another role in the space.
     Role(Role),
+
+    /// Takes everybody but the owner off the list of `FOR_A_ROLE`.
+    Alone,
 }
+
+/// A page with one reviewed control.
+const REVIEWED: &str = r#"
+import { pattern, handler, UI, type PatternState, type Default, type TrustedActionWrite } from "@commonfabric/pattern-language";
+type State = {
+  title: Default<string, "Room">;
+  saved: TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">;
+};
+const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  s.saved = detail.value;
+});
+const rename = handler<{ title: string }, State>(({ title }, s) => {
+  s.title = title;
+});
+export default pattern((s: PatternState<State>) => ({
+  save: save(s), rename: rename(s), saved: s.saved,
+  [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} />{s.saved}</div>
+}));
+"#;
+
+/// The same page, but only the bakers may send its event. A handler can change
+/// who they are, and the page does not show it.
+const FOR_A_ROLE: &str = r#"
+import { pattern, handler, UI, type Confidential, type PatternState, type Default, type Principal, type TrustedActionWrite, type UserRole } from "@commonfabric/pattern-language";
+type State = {
+  bakers: Principal[];
+  title: Default<string, "Room">;
+  saved: TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">;
+};
+type Entered = Confidential<{ value: string }, readonly [UserRole<"bakers">]>;
+const save = handler<{ detail: Entered }, State>((_, s) => {
+  s.saved = "committed";
+});
+const rename = handler<{ title: string }, State>(({ title }, s) => {
+  s.title = title;
+});
+const alone = handler<void, State>((_, s, { issuer }) => {
+  s.bakers = [issuer];
+});
+export default pattern((s: PatternState<State>) => ({
+  save: save(s), rename: rename(s), alone: alone(s), saved: s.saved,
+  [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} />{s.saved}</div>
+}));
+"#;
 
 /// How a person presses a reviewed control.
 struct Press {
+    /// The page with the control.
+    source: &'static str,
+
     /// How far the clock of the device is ahead of the server's.
     clock_ms: i64,
 
@@ -2228,6 +2312,7 @@ struct Press {
 impl Default for Press {
     fn default() -> Self {
         Self {
+            source: REVIEWED,
             clock_ms: 0,
             validity_ms: 60_000,
             sends: "committed",
@@ -2257,26 +2342,9 @@ async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wir
         Binding, Review, discloses_digest, snapshot_digest,
     };
     use serde_json::json;
-    const REVIEWED: &str = r#"
-import { pattern, handler, UI, type PatternState, type Default, type TrustedActionWrite } from "@commonfabric/pattern-language";
-type State = {
-  title: Default<string, "Room">;
-  saved: TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">;
-};
-const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
-  s.saved = detail.value;
-});
-const rename = handler<{ title: string }, State>(({ title }, s) => {
-  s.title = title;
-});
-export default pattern((s: PatternState<State>) => ({
-  save: save(s), rename: rename(s), saved: s.saved,
-  [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} />{s.saved}</div>
-}));
-"#;
 
     let entry = "main.tsx".to_owned();
-    let modules = std::collections::BTreeMap::from([(entry.clone(), REVIEWED.to_owned())]);
+    let modules = std::collections::BTreeMap::from([(entry.clone(), press.source.to_owned())]);
     let CompileResponse::Analyzed {
         executable: Some(compiled),
         ..
@@ -2299,8 +2367,9 @@ export default pattern((s: PatternState<State>) => ({
         lock: Some(compiled.updated_lock.to_json().unwrap().into_bytes()),
     };
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    let verb =
-        |name| compiled.updated_lock.exports.active[&format!("verb:{}.{name}", compiled.root)];
+    let verb = |name: &str| {
+        compiled.updated_lock.exports.active[&format!("verb:{}.{name}", compiled.root)]
+    };
     let export = &plan.interface.verbs[&VerbId(verb("save"))];
     let template = plan.templates.values().next().unwrap();
     let template_hash = template_hash(template).unwrap();
@@ -2338,19 +2407,26 @@ export default pattern((s: PatternState<State>) => ({
             panic!("{response:?}")
         };
         assert_eq!(plan_hash, hash);
-        instantiate(&mut owner, target, &lock).await
+        let both = [1, 2].map(|n| Some(Value::text(&did(&id(n)).as_str().into())));
+        let bakers = format!("input:{}.bakers", compiled.root);
+        let inputs = match press.source {
+            FOR_A_ROLE => vec![(bakers, Value::Array(both.into()))],
+            _ => vec![],
+        };
+        instantiate_with(&mut owner, target, &lock, &inputs).await
     };
-    let rename = |n: u8, title: &str| EventMessage {
-        handler: verb("rename"),
+    let send = |n: u8, name: &str, values: &[(u32, Value)]| EventMessage {
+        handler: verb(name),
         instance: instance.to_vec(),
         ..event(
             target,
             n,
             SpaceVerbId::Grant,
-            arguments(&[(0, Value::text(&title.into()))].into()).unwrap(),
+            arguments(&values.iter().cloned().collect()).unwrap(),
             None,
         )
     };
+    let rename = |n: u8, title: &str| send(n, "rename", &[(0, Value::text(&title.into()))]);
     assert_committed(&invoke(&mut owner, rename(40, "Room")).await);
     let writer = SpaceVerb::Grant(person(2), Role::Writer);
     commit(&mut owner, target, 41, writer).await;
@@ -2386,6 +2462,9 @@ export default pattern((s: PatternState<State>) => ({
             }
             Meanwhile::Role(role) => {
                 commit(&mut owner, target, n, SpaceVerb::Grant(person(2), *role)).await;
+            }
+            Meanwhile::Alone => {
+                assert_committed(&invoke(&mut owner, send(n, "alone", &[])).await);
             }
         }
     }
@@ -2505,6 +2584,23 @@ export default pattern((s: PatternState<State>) => ({
             _ => reply = receive(&mut browser).await,
         }
     };
+    // Whatever the answer says, the page of the owner shows what was written.
+    let view = template.view.0;
+    let (_, shown) =
+        socket::subscription(owner, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let written: Vec<u8> = "committed"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let written = shown
+        .rows
+        .windows(written.len())
+        .any(|part| part == written);
+    let committed = answer.as_ref().is_ok_and(|frame| {
+        let first = frame.outcomes.first();
+        first.is_some_and(|outcome| matches!(outcome.kind, Outcome::Committed { .. }))
+    });
+    assert_eq!(written, committed, "{answer:?}");
     server.stop().await;
     answer
 }
