@@ -379,7 +379,7 @@ impl Peer {
     /// The role of [`Self::direct_read`] in a space that is not open.
     pub(super) fn own_role(&self, role: impl Fn(PrincipalId) -> Option<Role>) -> Option<Role> {
         let own = role(self.session.principal)?.min(self.verified.cap());
-        self.verified.admits_roles(role).then_some(own)
+        Some(own)
     }
 
     /// How a page with this clearance reads another space, whose readers have the
