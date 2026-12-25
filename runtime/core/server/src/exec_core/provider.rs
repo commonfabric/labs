@@ -1670,7 +1670,9 @@ impl Programs {
         self.0 = current
             .into_iter()
             .map(|(hash, lock)| {
-                let kept = before.remove(&hash).filter(|d| d.lock == lock && Arc::ptr_eq(&d.assets, assets));
+                let kept = before
+                    .remove(&hash)
+                    .filter(|d| d.lock == lock && Arc::ptr_eq(&d.assets, assets));
                 let declared = kept.unwrap_or_else(|| InstalledProgram {
                     assets: assets.clone(),
                     lock,

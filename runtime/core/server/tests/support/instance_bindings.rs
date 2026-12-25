@@ -46,33 +46,40 @@ pub(super) async fn save_as(
     n: u8,
     root: bool,
 ) -> PlanLock {
-    let (saved, _) = if root {
-        let bundle = SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), source.into())].into(),
-            lock: Some(
-                PlanLock::new(hex::encode([42; 32]))
-                    .unwrap()
-                    .to_json()
-                    .unwrap()
-                    .into_bytes(),
-            ),
-        };
-        save_message(
-            owner,
-            SourceMessage::SavePattern {
-                request_id: 4,
-                space: target.0.to_vec(),
-                expected_plan_hash: None,
-                lock_mode: LockMode::Update,
-                bundle,
-            },
-            options(n, Condition::First),
-        )
-        .await
-    } else {
-        save(owner, target, source, None, options(n, Condition::First)).await
+    if root {
+        let lock = PlanLock::new(hex::encode([42; 32])).unwrap();
+        return save_with(owner, target, source, n, lock).await;
+    }
+    let (saved, _) = save(owner, target, source, None, options(n, Condition::First)).await;
+    accepted(saved)
+}
+
+/// Saves a pattern with a lock of the author's choice.
+pub(super) async fn save_with(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    n: u8,
+    lock: PlanLock,
+) -> PlanLock {
+    let bundle = SourceBundle {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: Some(lock.to_json().unwrap().into_bytes()),
     };
+    let message = SourceMessage::SavePattern {
+        request_id: 4,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle,
+    };
+    let (saved, _) = save_message(owner, message, options(n, Condition::First)).await;
+    accepted(saved)
+}
+
+#[track_caller]
+fn accepted(saved: SaveResult) -> PlanLock {
     let SaveResult::Accepted { lock, .. } = saved else {
         panic!("{saved:?}")
     };
@@ -434,7 +441,9 @@ fn lineage(lock: &PlanLock) -> LineageId {
 
 pub(super) const LINKED_TITLE: &str = r#"
 import {pattern,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:Text}>)=>({title:s.title,[UI]: <p>{s.title}</p>}));
+export const Page = pattern((s:PatternState<{title:Text}>)=>({
+    title:s.title, marked:(q:{mark:string})=>q.mark, [UI]: <p>{s.title}</p>
+}));
 "#;
 
 async fn field_reference(
@@ -7877,6 +7886,99 @@ export const Page = pattern((s:PatternState<State>)=>({
         wrong.is_empty(),
         "(editor, wrapped, connected, first, again): {wrong:#?}"
     );
+}
+
+// The wrapper is the only instance of the page's space that the page leads to.
+#[tokio::test]
+async fn a_root_reads_the_own_field_of_a_wrapper_whose_instance_is_elsewhere() {
+    each_case("text editor", |rooted, editing| async move {
+        if !rooted && !editing {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = front_page(editing)
+            .replace("{title:string}", "{own:string}")
+            .replace("{s.shown.title}", "{s.shown.own}");
+        let mut front = Front::new(dir.path(), &source, NOTE, rooted, true).await;
+        let mut owner = front.server.connect(1).await;
+        let place = front.spaces[0];
+        let lock = pattern(&mut owner, place, PASSING, 30).await;
+        let note = text(&front.at(front.note, &[]).to_string());
+        let passing = instance(&mut owner, place, &lock, 31, &[("note", note)]).await;
+        front.show(front.app, passing, 20).await;
+        for viewer in [1, 2] {
+            shows(front.open(viewer).await, "own");
+        }
+    })
+    .await;
+}
+
+// The contract has no field that could be marked as unavailable.
+#[tokio::test]
+async fn a_page_with_a_text_editor_shows_that_a_method_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = field_reference(dir.path(), alice(), None).await;
+    let source = r#"
+import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{marked:(q:{mark:string})=>string}>;
+type State = {card?:Card;body:Default<Text,"">};
+const connect = handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+export const Page = pattern((s:PatternState<State>)=>({
+    connect:connect(s),
+    [UI]:<div><cf-code-editor $value={s.body}/><p>{s.card===undefined?"none"
+        :isUnavailable(s.card.marked({mark:"marked"}))?"gone":s.card.marked({mark:"marked"})}</p></div>
+}));
+"#;
+    let mut owner = link.server.connect(1).await;
+    let page = pattern(&mut owner, link.target, source, 15).await;
+    let app = instance(&mut owner, link.target, &page, 16, &[]).await;
+    call_connect(&link.server, dir.path(), link.target, app, link.consumer).await;
+    for (viewer, expected) in [(1, "marked"), (2, "gone")] {
+        shows(open(&link.server, viewer, app, &page).await, expected);
+    }
+    link.server.stop().await;
+}
+
+// The page opened before the space had a pattern with a value for each person.
+#[tokio::test]
+async fn an_open_page_shows_an_instance_of_a_pattern_that_was_saved_later() {
+    each_case("text editor", |rooted, editing| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut front = Front::new(dir.path(), &front_page(editing), NOTE, rooted, false).await;
+        front.show_note(20).await;
+        let (mut reader, first) = front.read(2).await;
+        assert_value(&first.rows, text("first"));
+        let personal = r#"
+import {pattern,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {title:string;mine:PerUser<Default<string,"mine">>};
+export const Page = pattern((s:PatternState<State>)=>({title:s.title+" "+s.mine}));
+"#;
+        let mut owner = front.server.connect(1).await;
+        let place = front.spaces[0];
+        let lock = pattern(&mut owner, place, personal, 30).await;
+        let later = instance(&mut owner, place, &lock, 31, &[("title", text("later"))]).await;
+        front.show(front.app, later, 21).await;
+        // The server may end the page instead, and the browser then opens it again.
+        let updated = async {
+            while let Some(Ok(Message::Binary(bytes))) = reader.next().await {
+                let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
+                    return false;
+                };
+                let mut deltas = frame.deltas.iter();
+                if deltas.any(|d| contains_value(&d.delta, text("later mine"))) {
+                    return true;
+                }
+            }
+            false
+        };
+        if !timeout(LIMIT, updated)
+            .await
+            .expect("neither shown nor ended")
+        {
+            shows(front.open(2).await, "later mine");
+        }
+    })
+    .await;
 }
 
 // The page's own positions do not move when the other instance changes.
