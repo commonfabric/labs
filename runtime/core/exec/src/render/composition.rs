@@ -242,7 +242,7 @@ struct Frame<'a> {
     output: ComposedBatch,
 }
 
-impl Frame<'_> {
+impl<'a> Frame<'a> {
     fn paint(
         &mut self,
         source: Source<'_>,
