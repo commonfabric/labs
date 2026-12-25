@@ -1669,7 +1669,10 @@ export const Page = pattern((s:PatternState<State>)=>({
     let mut other = server.connect(2).await;
     let event = unit_event(&mut other, app, "copy", 8).await;
     let reply = invoke(&mut other, event).await;
-    assert!(refused(&reply.replies[0].kind).is_some(), "{reply:?}");
+    let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(receipt.disposition, Disposition::Fault);
     invoke_unit(&mut other, app, "mark", 9).await;
     assert_eq!(paint(&server, 2).await, [0, 2, 0, 2, 0]);
     invoke_unit(&mut other, app, "copy", 10).await;
