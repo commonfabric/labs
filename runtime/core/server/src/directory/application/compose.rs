@@ -257,6 +257,10 @@ impl Worker {
             Entry::Occupied(entry) => {
                 let first = entry.get();
                 if first.basis != observation.basis || !first.cut.same(&observation.cut) {
+                    eprintln!(
+                        "COUNT537 another state, same position {}",
+                        first.basis == observation.basis
+                    );
                     self.disagree(provider, [&first.cut, &observation.cut]);
                     return None;
                 }
@@ -876,6 +880,7 @@ impl Live {
                 // unmounted) marks the source unavailable/busy rather than
                 // silently reading it as absent and committing wrong state.
                 Err(_) => {
+                    eprintln!("COUNT537 the turn is taken");
                     worker.busy_sources.borrow_mut().insert(space);
                     // An earlier read could still use it.
                     if let Some(blocked) = worker.blocked.borrow_mut().get_mut(&space) {
@@ -1118,6 +1123,7 @@ impl Live {
             }
             let remote = self.acquire_source(address.space)?;
             let live = remote.slot.live.as_deref()?;
+            eprintln!("COUNT537 an instance is computed");
             let result = self.project_provider(
                 peer,
                 host,
