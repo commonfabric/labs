@@ -82,7 +82,12 @@ impl Fixed {
             .iter()
             .map(|name| Atom::User((*name).into()))
             .collect();
-        let actor = Clearance::new(&make_principal(NOW, &facts), &[], MemoPosition::default());
+        let actor = Clearance::new(
+            &make_principal(NOW, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
         self.case.pair.catalog.actor = actor.clone();
         self.case.pair.catalog.viewer = actor;
     }

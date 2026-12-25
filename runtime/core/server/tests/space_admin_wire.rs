@@ -3979,7 +3979,7 @@ export const List = pattern((s: PatternState<State>) => ({
     assert_eq!(labels.class_shape(main.visibility[&index]), Some(&joined));
     let actor = PrincipalId(id(1));
     let reopened = Branch::open(&store, actor, branch).unwrap();
-    let clearance = Clearance::new(&make_principal(0, &[user(1)]), &[], labels.position());
+    let clearance = Clearance::new(&make_principal(0, &[user(1)]), &[], labels.position(), None);
     let saved = reopened
         .get(&store, actor, &clearance, relation, &row.id)
         .unwrap()

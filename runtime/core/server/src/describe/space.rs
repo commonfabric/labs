@@ -11,7 +11,7 @@ use crate::{
 };
 use commonfabric_core_exec::{client::ConfirmedRow, space_instance::following};
 use commonfabric_core_ir::identity::Id;
-use commonfabric_core_kernel::{Atom, Clearance, Label, make_principal};
+use commonfabric_core_kernel::{Atom, Clearance, Label, ReadLimit, make_principal};
 use commonfabric_core_store::{binding::Store, labels::LabelStore, schema::Value};
 use std::collections::BTreeMap;
 
@@ -27,21 +27,39 @@ pub struct ReferencedRow {
     pub fields: BTreeMap<u32, (Value, Label)>,
 }
 
-pub(crate) fn clearance(actor: PrincipalId, labels: &LabelStore) -> Clearance {
-    clearance_at(actor, labels, now() / 1000)
+/// What a person may read, within the limit of the session that reads as the person.
+/// `None` is for a session without a limit and for work that no session waits for.
+pub(crate) fn clearance(
+    actor: PrincipalId,
+    labels: &LabelStore,
+    limit: Option<&ReadLimit>,
+) -> Clearance {
+    clearance_at(actor, labels, now() / 1000, limit)
 }
 
-pub(crate) fn clearance_at(actor: PrincipalId, labels: &LabelStore, time: u64) -> Clearance {
+pub(crate) fn clearance_at(
+    actor: PrincipalId,
+    labels: &LabelStore,
+    time: u64,
+    limit: Option<&ReadLimit>,
+) -> Clearance {
     Clearance::new(
         &make_principal(time, &[Atom::User(did(&actor.0))]),
         &[],
         labels.position(),
+        limit,
     )
 }
 
-pub(crate) fn visible(store: &Store, actor: PrincipalId, labels: &LabelStore, id: Id) -> bool {
+pub(crate) fn visible(
+    store: &Store,
+    actor: PrincipalId,
+    labels: &LabelStore,
+    id: Id,
+    limit: Option<&ReadLimit>,
+) -> bool {
     store
-        .read_accounted(|s| Ok(visible_in(s, actor, labels, id)))
+        .read_accounted(|s| Ok(visible_in(s, actor, labels, id, limit)))
         .unwrap_or(false)
 }
 
@@ -50,13 +68,14 @@ pub(crate) fn visible_in(
     actor: PrincipalId,
     labels: &LabelStore,
     id: Id,
+    limit: Option<&ReadLimit>,
 ) -> bool {
     match snapshot.instance_label(id) {
         Ok(None) => true,
         Ok(Some(class)) => labels
             .label(class)
             .and_then(|l| labels.dictionary().resolve(l).ok())
-            .is_some_and(|l| clearance(actor, labels).allows(l)),
+            .is_some_and(|l| clearance(actor, labels, limit).allows(l)),
         Err(_) => false,
     }
 }
@@ -72,6 +91,9 @@ impl Resolver<'_> {
         mut may_receive: impl FnMut(PlanHash) -> bool,
     ) -> Option<Described> {
         let access = self.access(store)?;
+        let limit = self
+            .verified
+            .and_then(|verified| verified.limit_as(self.actor));
         if self.space != request.space || !ids.contains(self.space, request.instance) {
             return None;
         }
@@ -84,7 +106,13 @@ impl Resolver<'_> {
                 let instance = store.read(|s| s.instance(id)).ok()??;
                 if !may_receive(instance.plan)
                     || !self.active_owner(store, member.instance).ok()?
-                    || !visible(store, self.actor, &LabelStore::open(store).ok()?, id)
+                    || !visible(
+                        store,
+                        self.actor,
+                        &LabelStore::open(store).ok()?,
+                        id,
+                        limit.as_ref(),
+                    )
                 {
                     return None;
                 }

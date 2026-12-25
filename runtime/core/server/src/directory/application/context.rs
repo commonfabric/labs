@@ -153,7 +153,7 @@ pub(super) fn resolve(
             );
         }
     }
-    let clearance = crate::describe::clearance(actor, store);
+    let clearance = crate::describe::clearance(actor, store, None);
     let mut result = Rows::new();
     for (key, rows) in base {
         if !relations.contains(&key.relation) {

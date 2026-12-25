@@ -1174,7 +1174,7 @@ fn branch_reads_its_snapshot_but_obeys_live_revocation_and_merge_replays_in_orde
     submit(&mut store, event(hash, 1), writes([row(1, 10)]));
     let mut branch = Branch::fork(&mut store, WRITER, 1, 1).unwrap();
     submit(&mut store, event(hash, 2), writes([row(1, 20)]));
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     assert_eq!(
         branch
             .get(&store, WRITER, &public, KEY, &id(1))
@@ -1418,7 +1418,7 @@ fn two_children_share_one_field_across_edits_and_an_upgrade() {
             &mut labels,
         )
     };
-    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     let signed = Clearance::new(
         &make_principal(10, &[]),
         &[IntegrityPattern::AuthoredBy {
@@ -1426,6 +1426,7 @@ fn two_children_share_one_field_across_edits_and_an_upgrade() {
             message_id: None,
         }],
         Default::default(),
+        None,
     );
     let access = |space: &mut UpgradeSpace<'_>, link: &Link, edit: Option<(u64, i64)>| {
         let target = resolve(link, &public).unwrap();

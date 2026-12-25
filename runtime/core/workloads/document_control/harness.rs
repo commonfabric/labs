@@ -422,6 +422,7 @@ fn clearance(user: &str) -> Clearance {
         &make_principal(0, &[Atom::User(user.into())]),
         &[],
         Default::default(),
+        None,
     )
 }
 fn scalar(value: &Value) -> Scalar {

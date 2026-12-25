@@ -1823,7 +1823,7 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     policy(s.branches(READER));
     policy(s.branch(writer, 3));
     let id = s.branch(owner, 5).unwrap();
-    let clearance = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    let clearance = Clearance::new(&make_principal(10, &[]), &[], Default::default(), None);
     let read = |s: &SpaceInstance| {
         s.branch_row(READER, id, &clearance, REL, &[10; 32])
             .unwrap()

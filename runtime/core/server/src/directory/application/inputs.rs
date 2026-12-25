@@ -315,11 +315,13 @@ impl Inputs {
                 } else {
                     let Some(&id) = self.defaulted.get(&input) else {
                         // A scalar binding to a collection slot would leave
-                        // the instance unreadable even for an empty array.
-                        if collection_type(plan, def).is_some() {
-                            return Err(invalid());
-                        }
-                        return Ok(false);
+                        // the instance unreadable. An empty list needs none: the
+                        // slot starts without rows.
+                        return match (collection_type(plan, def), value) {
+                            (None, _) => Ok(false),
+                            (Some(_), Value::Array(items)) if items.is_empty() => Ok(true),
+                            _ => Err(invalid()),
+                        };
                     };
                     self.derived.insert(input);
                     id
@@ -833,9 +835,26 @@ impl Reference {
         label.try_into().ok()
     }
 
-    pub fn readable(&self, reader: &str, clearance: &Clearance, time: u64) -> bool {
-        self.expiry.is_none_or(|t| t >= time as i64)
-            && self.label(reader).is_some_and(|l| clearance.allows(&l))
+    /// Withholds the value from every reader of this snapshot, under a label that
+    /// nobody satisfies.
+    pub fn withhold(&mut self) -> Option<()> {
+        self.stored = nobody().try_into().ok()?;
+        self.rules.clear();
+        self.required = None;
+        Some(())
+    }
+
+    pub fn expired(&self, time: u64) -> bool {
+        self.expiry.is_some_and(|t| t < time as i64)
+    }
+
+    pub fn readable(
+        &self,
+        reader: &str,
+        admits: impl Fn(&FactoredLabel) -> bool,
+        time: u64,
+    ) -> bool {
+        !self.expired(time) && self.label(reader).is_some_and(|l| admits(&l))
     }
 
     fn has_evidence(&self, reader: &str) -> bool {
@@ -846,7 +865,7 @@ impl Reference {
             return false;
         };
         let nobody = make_principal(0, &[]);
-        let requirement = Clearance::new(&nobody, &floor, self.position);
+        let requirement = Clearance::new(&nobody, &floor, self.position, None);
         !floor.is_empty() && requirement.allows(&self.evidence)
     }
 
@@ -995,7 +1014,7 @@ pub(crate) fn apply_references(
 pub(crate) fn readable(
     binding: &Binding,
     labels: &LabelStore,
-    clearance: &commonfabric_core_kernel::Clearance,
+    admits: impl Fn(&FactoredLabel) -> bool,
 ) -> Option<()> {
     let class = match &binding.source {
         Source::Value(value) => value.label,
@@ -1003,9 +1022,7 @@ pub(crate) fn readable(
         Source::Verb(edge) => edge.target.label,
         _ => return None,
     };
-    clearance
-        .allows(labels.dictionary().resolve(labels.label(class)?).ok()?)
-        .then_some(())
+    admits(labels.dictionary().resolve(labels.label(class)?).ok()?).then_some(())
 }
 
 pub(super) fn bind_roles(

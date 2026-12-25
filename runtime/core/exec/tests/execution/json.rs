@@ -343,7 +343,7 @@ impl App {
 fn clearance(viewer: &str) -> Clearance {
     let person = [Atom::User(viewer.into())];
     let viewer = make_principal(0, &person);
-    Clearance::new(&viewer, &[], MemoPosition::default())
+    Clearance::new(&viewer, &[], MemoPosition::default(), None)
 }
 
 pub(super) fn text(value: &str) -> Value {

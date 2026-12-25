@@ -61,6 +61,8 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         // Whether the result only reaches viewers. A handler gets a remote
         // reference without its values.
         _display: bool,
+        // The levels from the page to the reader.
+        _trail: &Trail,
     ) -> HostResult<
         Result<
             (
@@ -90,7 +92,7 @@ pub use world::Worlds;
 use crate::{
     HostResult,
     auth::did,
-    directory::application::ProviderExpiry,
+    directory::application::{ProviderExpiry, Trail},
     http::PlanAssets,
     plans::verified::{Declared, SpacePlans, declared},
     protocol::{
@@ -119,7 +121,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, Label};
+use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, Label, ReadLimit};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::PrincipalId,
@@ -688,19 +690,28 @@ impl BrowserBindings {
         labels: &LabelStore,
         actor: ActingSession,
         time: i64,
+        limit: Option<&ReadLimit>,
     ) -> HostResult<BrowserPolicy> {
-        self.reader_policy(instance, plan, labels, actor, time)?
+        self.reader_policy(instance, plan, labels, actor, time, limit)?
             .ok_or_else(|| "Instance input unavailable".into())
     }
 
+    /// `limit` is that of the session that is shown the result. An event has none:
+    /// its handler reads what the person may read, and `check_delivery` applies the
+    /// limit to what the session is told.
     fn base_policy(
         &self,
         instance: [u8; 32],
         labels: &LabelStore,
         actor: ActingSession,
         time: i64,
+        limit: Option<&ReadLimit>,
     ) -> BrowserPolicy {
         BrowserPolicy {
+            access: commonfabric_core_exec::cfc::Access {
+                limit: limit.cloned(),
+                ..Default::default()
+            },
             viewer_role: role(actor.principal, &self.roots.roles),
             time: time.max(0) as u64 / 1000,
             position: labels.position(),
@@ -717,6 +728,7 @@ impl BrowserBindings {
         labels: &LabelStore,
         actor: ActingSession,
         time: i64,
+        limit: Option<&ReadLimit>,
     ) -> HostResult<Option<BrowserPolicy>> {
         let state = self
             .installations
@@ -724,11 +736,11 @@ impl BrowserBindings {
             .filter(|s| s.lineage == plan.header.lineage)
             .ok_or("Unknown instance")?;
         let name = subject(actor.principal);
-        let mut policy = self.base_policy(instance, labels, actor, time);
+        let mut policy = self.base_policy(instance, labels, actor, time, limit);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
-            let person = self.roots.reader(actor);
-            if !directory.readable(actor.principal, person, labels, policy.time) {
+            let admits = self.roots.admits(actor, labels, policy.time);
+            if !directory.readable(&name, admits, labels, policy.time) {
                 return Ok(None);
             }
             self.roots.check_shapes(
@@ -1089,6 +1101,7 @@ impl BrowserBindings {
                 labels,
                 actor,
                 request.admitted_at_ms(),
+                None,
             )?;
             let Some(demands) = self.event_demands(actor) else {
                 return decline(ReasonClass::NotFound);
@@ -1161,6 +1174,7 @@ impl BrowserBindings {
             labels,
             actor,
             request.admitted_at_ms(),
+            None,
         )?;
         let upload = worlds.uploads.remove(&request.ingress());
         let mut guard = worlds.project(
@@ -1171,6 +1185,7 @@ impl BrowserBindings {
             self.root.as_ref().ok_or("Missing image")?,
             Some(overlay),
         )?;
+        let trail = Trail::new(policy.instance);
         let direct = self.compose_inputs(
             &mut guard,
             actor,
@@ -1179,30 +1194,35 @@ impl BrowserBindings {
             labels,
             columns::Source::Overlay(overlay),
             &|id| {
-                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+                let snapshot = overlay.durable_snapshot();
+                crate::describe::visible_in(snapshot, actor.principal, labels, id, None)
             },
             None,
-            0,
+            &trail,
         )?;
         let projection = &mut *guard;
         self.roots
             .check_local(actor, labels, projection.classes.keys().copied())?;
         self.bind_local_roles(
             plan,
+            self.roots.access(actor),
             &policy,
             &browser(&self.connections, actor),
             projection,
             labels,
             columns::Source::Overlay(overlay),
             |id| {
-                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+                let snapshot = overlay.durable_snapshot();
+                crate::describe::visible_in(snapshot, actor.principal, labels, id, None)
             },
         )?;
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(actor, plan, world);
-        let (mut session, viewer) =
-            checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        let connection = browser(&self.connections, actor);
+        let (mut session, viewer) = checked(policy.session(&connection, 0, dictionary))?;
+        let limit = self.roots.limit(actor);
+        let viewer = checked(told(&policy, limit, &connection, dictionary))?.unwrap_or(viewer);
         if let Some(directory) = &self.installations[&policy.instance].selection.directory {
             session.bind_owner(subject(directory.creator).as_str().into());
         }
@@ -1310,6 +1330,7 @@ impl BrowserBindings {
             // The caller can pass a handle that only an unread wish resolves.
             &|_| true,
             None,
+            &trail,
         )?;
         // The sender has to look again before it acts on a row that the run of
         // an earlier event did not create where the sender expected it.
@@ -1739,6 +1760,7 @@ impl BrowserBindings {
             read.labels,
             actor,
             policy_time(read.sequencer)?,
+            self.roots.limit(actor).as_ref(),
         )?;
         let subscription = subscription(request, row)?;
         let mut demand = Demand::new(
@@ -2124,10 +2146,18 @@ impl BrowserBindings {
                 let root = self.root.as_ref().ok_or("Missing image")?;
                 let instance = demand.subscription.instance.as_slice().try_into()?;
                 let removed = !self.installations.contains_key(&instance);
+                let limit = self.roots.limit(peer.actor);
                 let policy = if removed {
                     None
                 } else {
-                    self.reader_policy(instance, plan, labels, peer.actor, delivery_time)?
+                    self.reader_policy(
+                        instance,
+                        plan,
+                        labels,
+                        peer.actor,
+                        delivery_time,
+                        limit.as_ref(),
+                    )?
                 };
                 let unavailable = policy.is_none();
                 let mut policy = match policy {
@@ -2140,8 +2170,13 @@ impl BrowserBindings {
                             .recipient
                             .policy(sub)
                             .ok_or("Missing previous policy")?;
-                        let mut empty =
-                            self.base_policy(instance, labels, peer.actor, delivery_time);
+                        let mut empty = self.base_policy(
+                            instance,
+                            labels,
+                            peer.actor,
+                            delivery_time,
+                            limit.as_ref(),
+                        );
                         demand.begin(empty.time);
                         empty.bindings.clone_from(&prior.bindings);
                         empty.floors.clone_from(&prior.floors);
@@ -2373,13 +2408,9 @@ impl BrowserBindings {
                         .wish
                         .as_ref()
                         .is_some_and(|w| w.source == WishSource::Space)
-                }) && self
-                    .roots
-                    .local
-                    .get(&peer.actor.principal.0)
-                    .is_some_and(|snapshot| {
-                        changed.iter().any(|(k, _)| k.lineage == snapshot.lineage())
-                    });
+                }) && self.roots.local_root(peer.actor).is_some_and(
+                    |snapshot| changed.iter().any(|(k, _)| k.lineage == snapshot.lineage()),
+                );
                 if request.is_none()
                     && !root_advanced
                     && !matches!(reset, Some(Reset::Retire))
@@ -2816,6 +2847,7 @@ impl Bindings for BrowserBindings {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis()
                 .try_into()?,
+            self.roots.limit(actor).as_ref(),
         )?;
         let demand = Demand::new(
             &self.assets,
@@ -3056,6 +3088,7 @@ impl Bindings for BrowserBindings {
             read.labels,
             actor,
             request.admitted_at_ms(),
+            None,
         )?;
         let projection = &mut *read.worlds.project(
             &verified,
@@ -4990,11 +5023,12 @@ impl Receipts {
             .map(|_| ())
     }
 
-    /// Filters a receipt for a person whose event ran without their session.
+    /// Filters a receipt for a person whose event ran without their session, or for
+    /// a limited session that made the event.
     pub(crate) fn deliver_to(
         &self,
         store: &Store,
-        actor: PrincipalId,
+        (actor, session): (PrincipalId, Option<&crate::lifecycle::chain::Verified>),
         target: &[u8],
         receipt: &mut call::Outcome,
     ) -> HostResult<()> {
@@ -5007,7 +5041,7 @@ impl Receipts {
                 Ok(check_delivery(
                     s,
                     &self.roles,
-                    (actor, None),
+                    (actor, session),
                     instance,
                     target,
                     &self.policies,
@@ -5171,17 +5205,33 @@ impl RowAccess<'_> {
                     .confidentiality,
             );
         }
-        let clearance = Clearance::new(&principal, &floor, labels.position());
+        let limit = self.authority.and_then(|a| a.limit_as(self.actor));
+        let clearance = Clearance::new(&principal, &floor, labels.position(), limit.as_ref());
         let shape = FactoredLabel::try_from(label.clone()).ok()?;
         let viewer = RowViewer {
             user: &name,
             clearance: &clearance,
         };
         let role = self.authority.map_or(self.role, |a| self.role.min(a.cap()));
-        (sender_may_read_row(role, viewer, &shape)
-            && self.authority.is_none_or(|a| a.admits_label(&label)))
-        .then_some(label)
+        sender_may_read_row(role, viewer, &shape).then_some(label)
     }
+}
+
+/// What a session with a limit is told of an event, whose handler reads all that the
+/// person may read (CALL-15, CALL-16). A session without a limit has none.
+pub(crate) fn told(
+    policy: &BrowserPolicy,
+    limit: Option<ReadLimit>,
+    session: &BrowserSession,
+    labels: &commonfabric_core_kernel::LabelDictionary,
+) -> Result<Option<commonfabric_core_kernel::Clearance>, commonfabric_core_exec::Refusal> {
+    if limit.is_none() {
+        return Ok(None);
+    }
+    let mut limited = policy.clone();
+    limited.access.limit = limit;
+    let (_, display) = limited.session(session, 0, labels)?;
+    Ok(Some(display))
 }
 
 /// Whether nothing can hide the outcome of an event from its sender when it is
@@ -5230,6 +5280,10 @@ fn check_delivery(
         }
     };
     let policy = BrowserPolicy {
+        access: commonfabric_core_exec::cfc::Access {
+            limit: authority.and_then(|authority| authority.limit_as(actor)),
+            ..Default::default()
+        },
         time: now,
         position: labels.position(),
         ..Default::default()
@@ -5255,12 +5309,6 @@ fn check_delivery(
             }
         }
         viewer.allows(label)
-            && authority.is_none_or(|authority| {
-                authority.admits_label(&Label {
-                    confidentiality: label.confidentiality().to_vec(),
-                    integrity: label.integrity().to_vec(),
-                })
-            })
     };
     let permits = |part: Observation| {
         let name = subject(actor);
@@ -5319,11 +5367,10 @@ fn check_delivery(
         && FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
             allows(&shape)
                 || authority.is_some_and(|authority| {
-                    authority.admits_label(&label)
-                        && authority.admits_read_label(&label)
-                        && authority.read_home().is_some_and(|person| {
-                            crate::describe::clearance(person, &labels).allows(&shape)
-                        })
+                    authority.read_home().is_some_and(|person| {
+                        let limit = authority.limit_as(person);
+                        crate::describe::clearance(person, &labels, limit.as_ref()).allows(&shape)
+                    })
                 })
         });
     let mut visible = |id: &[u8; 32]| -> HostResult<bool> {

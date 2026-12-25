@@ -220,6 +220,7 @@ mod tests {
             &make_principal(0, std::slice::from_ref(&reader)),
             &[],
             MemoPosition::default(),
+            None,
         );
         let secret = labels
             .intern(Label {
@@ -280,6 +281,7 @@ mod tests {
             &make_principal(0, std::slice::from_ref(&reader)),
             &[],
             MemoPosition::default(),
+            None,
         );
         let secret = labels
             .intern(Label {
@@ -328,6 +330,7 @@ mod tests {
             &make_principal(0, std::slice::from_ref(&reader)),
             &[],
             MemoPosition::default(),
+            None,
         );
         let public = labels.public();
         let private = labels

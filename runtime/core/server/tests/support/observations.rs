@@ -11,7 +11,7 @@ fn private() -> Label {
     }
 }
 
-fn agent_credentials() -> (Delegation, Scope) {
+pub(super) fn agent_credentials() -> (Delegation, Scope) {
     let start = now() - 1000;
     let link = Delegation::issue(
         &key(1),
@@ -1211,14 +1211,19 @@ export const Threads=pattern((s:PatternState<State>)=>({
 
 /// Lets the second person read `space` for the first.
 pub(super) fn read_grant(space: u8, restricted: bool) -> Vec<u8> {
+    read_grant_to(2, &[space], restricted)
+}
+
+/// Lets `reader` read `spaces` for the first person.
+pub(super) fn read_grant_to(reader: u8, spaces: &[u8], restricted: bool) -> Vec<u8> {
     use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor};
     ReadDelegation::issue(
         &key(1),
-        key(2).did().clone(),
+        key(reader).did().clone(),
         Some(key(99).did().clone()),
         ReadsFor,
         Scope {
-            spaces: Covered::Only(vec![key(space).did().clone()]),
+            spaces: Covered::Only(spaces.iter().map(|&n| key(n).did().clone()).collect()),
             role: Ceiling::Reader,
             further: false,
             verbs: Covered::Only(vec![]),
@@ -1517,11 +1522,10 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
         "{hidden:?}"
     );
     let count = unit_event(&mut bounded, app, "count", 10).await;
-    let denied = invoke(&mut bounded, count).await;
+    let hidden = invoke(&mut bounded, count).await;
     assert!(
-        matches!(&denied.replies[0].kind,
-        Outcome::Rejected { reason } if reason.class() == ReasonClass::NotFound),
-        "{denied:?}"
+        matches!(receipt(&hidden).disposition, Disposition::Undisclosed),
+        "{hidden:?}"
     );
     server.stop().await;
 }

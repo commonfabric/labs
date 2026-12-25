@@ -213,6 +213,10 @@ impl SourcePlan for commonfabric_core_verify::InstalledPlan {
     }
 }
 
+/// Where the queries of one instance are answered, or why this reader gets no answer,
+/// as in [`World::member_unavailable`].
+pub type QuerySources = PlanTable<Member, Result<Rc<QuerySource>, Datum>>;
+
 /// The provider's rows, identities and policy snapshot have the lifetime
 /// of this reader's projection. A new projection replaces the whole source.
 pub struct QuerySource {
@@ -1401,6 +1405,7 @@ export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
                 &make_principal(0, &[Atom::User("reader".into())]),
                 &[],
                 MemoPosition::default(),
+                None,
             ),
             vec![1],
             vec![],
@@ -1564,6 +1569,7 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
                 &make_principal(0, &[Atom::User("reader".into())]),
                 &[],
                 MemoPosition::default(),
+                None,
             ),
             vec![1],
             vec![],

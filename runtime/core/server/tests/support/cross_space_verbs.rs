@@ -1023,7 +1023,10 @@ async fn next(page: &mut Socket) -> ServerMessage {
 /// Sends messages of a page and gives the outcomes of the events among them.
 /// An event that is answered `busy` is sent again, as a client does, until it
 /// has another outcome. Then this gives nothing.
-async fn outcomes(page: &mut Socket, mut messages: Vec<ClientMessage>) -> Option<Vec<Outcome>> {
+pub(super) async fn outcomes(
+    page: &mut Socket,
+    mut messages: Vec<ClientMessage>,
+) -> Option<Vec<Outcome>> {
     let mut repeated = false;
     loop {
         for message in &messages {
@@ -1473,6 +1476,47 @@ async fn a_call_carries_data_stored_beside_the_view_with_its_label() {
         let called = spaces.verb(name, []).await;
         assert_eq!(refused(&called), None, "{name}: {called:?}");
         spaces.count(n).await;
+    }
+    spaces.stop().await;
+}
+
+/// Whether a verb changed something can tell what it read. A session whose limit does not
+/// admit that learns nothing about its call, and neither does the view that made it.
+#[tokio::test]
+async fn a_limited_session_learns_nothing_from_a_call_that_reads_beyond_its_limit() {
+    let start = BOARD.find("const add =").unwrap();
+    let end = BOARD.find("const reset =").unwrap();
+    let mut board = BOARD.replace("last?:Principal}", "last?:Principal;kept:Kept}");
+    let toggle = r#"type Kept = Confidential<Default<number,0>,readonly [
+    {type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}
+]>;
+const add = handler<{by:number},State>(({by},s)=>{
+    if (s.kept===0) {s.kept=by;} else {s.kept=0;}
+});
+"#;
+    board = board
+        .replace(&BOARD[start..end], &toggle.replace("OWNER", &did(&id(1))))
+        .replace("type Principal,", "type Principal,type Confidential,");
+    let mut spaces = Spaces::with(&board, VIEW).await;
+    let limit = Scope {
+        reads: Some(vec![key(2).did().clone()]),
+        ..Scope::ALL
+    };
+    let limit = Some(limit.encode().unwrap());
+    let server = spaces.server.as_ref().unwrap();
+    let (mut limited, _) = server.scoped(1, vec![], limit).await;
+    for on_board in [true, false] {
+        let mut call = || match on_board {
+            true => spaces.call(true, "add", vec![Argument::Number(Number::new(1.0))]),
+            false => spaces.exported("addOne", []),
+        };
+        let (first, second) = (call(), call());
+        let told = format!("{:?}", reply(&mut spaces.owner, first).await);
+        assert!(told.contains("Committed"), "{told}");
+        assert!(told.contains(&did(&id(1))), "{told}");
+        let told = format!("{:?}", reply(&mut limited, second).await);
+        assert!(told.contains("Undisclosed"), "{told}");
+        assert!(!told.contains(&did(&id(1))), "{told}");
     }
     spaces.stop().await;
 }

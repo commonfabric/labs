@@ -2525,11 +2525,13 @@ impl Execution<'_> {
                     .iter()
                     .flat_map(super::cursor::Named::window_relations)
                     .collect();
-                live.projection_of(peer, instance, installed, share, named, &windows, None)
+                live.projection_of(
+                    peer, instance, installed, share, named, &windows, None, None, false,
+                )
             }
             None => {
                 let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
-                self.project_with(actor, peer, instance, installed, false, labels, named)
+                self.project_with(actor, peer, instance, installed, false, labels, named, None)
             }
         }
         .ok_or(ReasonClass::NotFound)?;
@@ -2616,16 +2618,12 @@ impl Execution<'_> {
                 .bind(&mut world, &mut labels)
                 .ok_or(ReasonClass::Policy)?;
         }
-        if let Some(peer) = peer {
-            let changed = prefix.is_some_and(|rows| !rows.is_empty());
-            self.attach_root(
-                peer,
-                (instance, installed),
-                handler,
-                changed,
-                &mut world,
-                &mut labels,
-            )?;
+        // No read finds the rows that earlier events of this batch wrote.
+        let written = prefix
+            .is_some_and(|rows| !rows.is_empty())
+            .then_some(instance);
+        if let (Some(live), Some(peer)) = (self.live, peer) {
+            live.attach_root(peer, installed, handler, written, &mut world, &mut labels)?;
         }
         let binding = |id: EffectId| {
             registry
@@ -2652,6 +2650,12 @@ impl Execution<'_> {
             }
         }
         let (mut caller, display) = policy.session(&session, 0, &labels)?;
+        let limit = peer.and_then(|peer| match self.live {
+            Some(live) => peer.limit(live),
+            None => peer.verified.limit_as(peer.session.principal),
+        });
+        let told = crate::exec_core::told(&policy, limit.clone(), &session, &labels)?;
+        let display = told.unwrap_or(display);
         if let Some(creator) = self.core.and_then(|core| {
             core.instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
         }) {
@@ -2836,6 +2840,8 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
+                // An event can name the instance that it is sent to.
+                let trail = Trail::outside();
                 for &(id, interface) in edges.union(&wishes) {
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
@@ -2866,8 +2872,7 @@ impl Execution<'_> {
                             (id, interface, &mut audience),
                             target,
                             (&mut labels, &mut Default::default()),
-                            // An event can name the instance that it is sent to.
-                            &Trail::outside(),
+                            &trail,
                         )
                         // An argument does not say that its instance is protected.
                         // A handler could store it where others can read it.
@@ -3489,9 +3494,23 @@ impl Execution<'_> {
             let provider =
                 super::compose::Program::load(live, forwarded).ok_or(ReasonClass::Invalid)?;
             let destination = provider.declaration();
+            let principal = peer.session.principal;
             let mut recipient = live
                 .execution()
-                .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
+                .project_with(
+                    principal,
+                    Some(peer),
+                    id,
+                    forwarded,
+                    false,
+                    &mut labels,
+                    None,
+                    None,
+                )
+                .ok_or(ReasonClass::Policy)?;
+            let trail = Trail::new(id);
+            live.attach_exports(peer, forwarded, written, &mut recipient, &trail.root, None);
+            live.compose_handles(peer, forwarded, false, &mut recipient, &trail)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if let Input::Call(call) = input {
@@ -3568,6 +3587,8 @@ impl Execution<'_> {
                 .map_err(|_| ReasonClass::Policy)?;
             // The receiver's own policies protect what it stores.
             let (_, display) = recipient.policy.session(&session, 0, &labels)?;
+            let told = crate::exec_core::told(&recipient.policy, limit, &session, &labels)?;
+            let display = told.unwrap_or(display);
             let plan = &forwarded.plan;
             if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
                 return declined(disposition);
@@ -3937,7 +3958,7 @@ impl Execution<'_> {
         };
         let mut branch_rows = if let Some((view, _)) = &installed.branch {
             let clearance =
-                crate::describe::clearance_at(actor, &classes, event.admitted_at_seconds());
+                crate::describe::clearance_at(actor, &classes, event.admitted_at_seconds(), None);
             let keys = changed
                 .iter()
                 .filter(|k| installed.ui.is_none() || !super::context::contextual(plan, k.relation))
@@ -4576,7 +4597,7 @@ fn reads_instance(
     let classes = reader.read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))??;
     let shape = classes.class_shape(class).ok_or("Missing instance label")?;
     Ok(shape.exchange_units().is_empty()
-        && crate::describe::clearance(actor, &classes).allows(shape))
+        && crate::describe::clearance(actor, &classes, None).allows(shape))
 }
 
 /// The plan of an instance, where it still is the one that `hash` names. `lock`

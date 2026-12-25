@@ -297,7 +297,12 @@ mod alternatives {
             .transformed(&source, std::slice::from_ref(&source), &operation)
             .unwrap();
         for (facts, expected) in [(vec![], false), (vec![user], true)] {
-            let viewer = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+            let viewer = Clearance::new(
+                &make_principal(0, &facts),
+                &[],
+                MemoPosition::default(),
+                None,
+            );
             assert_eq!(labels.can_access_id(&viewer, &result), Ok(expected));
         }
     }

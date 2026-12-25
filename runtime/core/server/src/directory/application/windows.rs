@@ -30,6 +30,8 @@ pub(super) struct Windows {
     pub dependencies: std::collections::BTreeSet<[u8; 32]>,
     /// What the root of the space declares, by the name of the export.
     offers: BTreeMap<Text, Offer>,
+    /// What the parts have read of that root.
+    root: root::Readings,
     pub expiry: ProviderExpiry,
     time: u64,
     pub providers: BTreeMap<[u8; 32], PlanHash>,
@@ -89,22 +91,19 @@ struct DirectoryWindows<'a> {
 }
 
 impl DirectoryWindows<'_> {
-    /// Lets each optional wish of a part read as absent if the root of the space
-    /// does not declare it and the viewer may read the space. This route holds no
-    /// values of that root, so a wish stays unavailable if the root declares it.
+    /// Supplies what the root of the space exports to the wishes of a part, if the
+    /// viewer may read the space. An optional wish that the root does not declare
+    /// reads as absent.
     fn look_up_in_space(
         &mut self,
         part: &VerifiedPlan,
         open: &BTreeSet<InputId>,
         world: &mut World,
+        labels: &mut LabelDictionary,
     ) -> Option<()> {
         let (live, peer) = (self.live, self.peer);
         let readable = peer.read_access(live).is_some_and(|role| role.can_read());
-        if self.windows.branch.is_some()
-            || !peer.verified.unrestricted()
-            || peer.session.acts_for
-            || !readable
-        {
+        if self.windows.branch.is_some() || !readable {
             return Some(());
         }
         let core = &live.core;
@@ -134,6 +133,19 @@ impl DirectoryWindows<'_> {
                 Offer::Other => {}
             }
         }
+        let names = root::names(part.hash(), part, open.iter().copied(), world);
+        let windows = &mut *self.windows;
+        let limit = peer.limit(live);
+        live.read_exports(
+            peer,
+            names,
+            None,
+            world,
+            labels,
+            &windows.root,
+            limit.as_ref(),
+        )
+        .track(&mut windows.dependencies, &mut windows.expiry);
         Some(())
     }
 }
@@ -169,7 +181,10 @@ impl mounts::Source for DirectoryWindows<'_> {
         execution.member_asset = Some(asset);
         // Its values are those of its own page, whichever page draws it.
         let trail = trail.restart(*id.as_bytes());
-        let projection = execution.composed(peer, &installed, true, labels, &trail)?;
+        let projection = {
+            let limit = peer.limit(live);
+            execution.composed(peer, &installed, true, labels, &trail, limit.as_ref())?
+        };
         self.windows.dependencies.extend(projection.dependencies);
         self.windows.expiry.include(projection.provider_expiry);
         self.windows.add_origins(*id.as_bytes(), projection.origins);
@@ -204,6 +219,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()> {
         let (live, peer) = (self.live, self.peer);
         let actor = peer.session.principal;
@@ -221,7 +237,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         }
         let expiry = home.expiry(part, |id| open.contains(id), self.windows.time);
         self.windows.expiry.include(expiry);
-        self.look_up_in_space(part, open, world)?;
+        self.look_up_in_space(part, open, world, labels)?;
         let supplied = home
             .bind_selected(part, world, page.session, page.identity, labels, Some(open))
             .ok()?;
@@ -260,7 +276,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             labels,
             &mut self.windows.dependencies,
             // A part can show the page that it is on.
-            &Trail::outside(),
+            &trail.apart(),
         );
         *world = frame.world;
         self.windows.expiry.include(projected?);
@@ -495,8 +511,10 @@ impl Live {
         let mut execution = self.execution();
         execution.render_positions = Some(action.positions);
         let labels = &mut LabelDictionary::new();
-        let mut original =
-            execution.composed(peer, installed, true, labels, &Trail::new(instance))?;
+        let mut original = {
+            let (trail, limit) = (Trail::new(instance), peer.limit(self));
+            execution.composed(peer, installed, true, labels, &trail, limit.as_ref())?
+        };
         self.review_action(
             peer,
             instance,
@@ -543,9 +561,14 @@ impl Live {
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
                 let trail = Trail::new(instance);
-                fresh = self
-                    .execution()
-                    .composed(peer, &installed, true, dictionary, &trail)?;
+                fresh = self.execution().composed(
+                    peer,
+                    &installed,
+                    true,
+                    dictionary,
+                    &trail,
+                    peer.limit(self).as_ref(),
+                )?;
                 (&mut fresh, Some(dictionary))
             }
             Review::Shared(hash, projection) => {

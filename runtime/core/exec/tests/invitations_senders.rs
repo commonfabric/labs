@@ -910,6 +910,7 @@ fn clearance(user: &str) -> Clearance {
         &make_principal(10, &[Atom::User(user.into())]),
         &[],
         MemoPosition::default(),
+        None,
     )
 }
 

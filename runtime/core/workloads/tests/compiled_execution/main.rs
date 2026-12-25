@@ -62,7 +62,7 @@ fn counter_writes_render_and_confidential_events_cannot_write_public_state() {
     let session = Session::authenticated(
         "reader".into(),
         public.clone(),
-        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+        Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None),
         vec![],
         vec![],
         0,
@@ -373,6 +373,7 @@ impl Survey {
                         &make_principal(0, &[Atom::User("alice".into())]),
                         &required,
                         MemoPosition::default(),
+                        None,
                     ),
                 );
             }
@@ -466,6 +467,7 @@ impl Survey {
                 &make_principal(0, &[Atom::User(self.viewer.into())]),
                 &[],
                 MemoPosition::default(),
+                None,
             ),
             vec![1],
             vec![],
@@ -1211,6 +1213,7 @@ fn fabrichat_routes_thread_input_and_keeps_both_drafts_private() {
         &make_principal(0, &[Atom::User("bob".into())]),
         &[],
         MemoPosition::default(),
+        None,
     );
     for draft in [room, thread] {
         assert!(
@@ -2185,6 +2188,7 @@ fn only_reviewed_writers_can_post_edit_and_obliterate_the_same_body() {
                 &make_principal(0, &[Atom::User(actor.into())]),
                 &[],
                 MemoPosition::default(),
+                None,
             ),
             vec![1],
             vec![],

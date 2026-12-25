@@ -293,7 +293,7 @@ impl Mirror {
         }
         let image = self.image.as_ref().ok_or(Unavailable(Missing::Lease))?;
         let principal = make_principal((now + self.lease.skew_allowance_ms) / 1000, reader.facts);
-        let clearance = Clearance::new(&principal, &[], Default::default());
+        let clearance = Clearance::new(&principal, &[], Default::default(), None);
         if !clearance.allows(&image.labels) {
             return Err(Refusal);
         }
@@ -305,7 +305,7 @@ impl Mirror {
                 let Some(field) = row.fields.get(id) else {
                     continue;
                 };
-                let floor = Clearance::new(&principal, required, Default::default());
+                let floor = Clearance::new(&principal, required, Default::default(), None);
                 if !floor.allows(field.labels.first().ok_or(Refusal)?) {
                     return Err(Refusal);
                 }

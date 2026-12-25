@@ -507,7 +507,6 @@ impl Resolver<'_> {
             Box::new(|label, labels| {
                 FactoredLabel::try_from(label.clone())
                     .is_ok_and(|shape| self.clearance(labels).allows(&shape))
-                    && self.verified.is_none_or(|v| v.admits_label(label))
             }),
         )
     }
@@ -518,6 +517,9 @@ impl Resolver<'_> {
             &make_principal(crate::lifecycle::now() / 1000, &facts),
             &[],
             labels.position(),
+            self.verified
+                .and_then(|auth| auth.limit_as(self.actor))
+                .as_ref(),
         )
     }
 
@@ -551,14 +553,7 @@ impl Resolver<'_> {
             return Ok(false);
         };
         let shape = labels.dictionary().resolve(label)?;
-        Ok(shape.exchange_units().is_empty()
-            && self.clearance(&labels).allows(shape)
-            && self.verified.is_none_or(|authority| {
-                authority.admits_label(&Label {
-                    confidentiality: shape.confidentiality().to_vec(),
-                    integrity: shape.integrity().to_vec(),
-                })
-            }))
+        Ok(shape.exchange_units().is_empty() && self.clearance(&labels).allows(shape))
     }
 
     pub(crate) fn active_owner(&self, store: &Store, owner: Identifier) -> HostResult<bool> {

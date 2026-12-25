@@ -362,8 +362,9 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         e.rows = Some(fields(cols));
         exports.push(e);
     }
-    if direct && role.can_read() {
-        // Everybody has their own requests here, and only those.
+    if peer.access(live).is_some_and(Role::can_read) {
+        // Everybody has their own requests here, and only those. Each value of a
+        // request has its own label, so a session with any limit has the view.
         let (id, name, cols) = requests::VIEW;
         let mut view = export(id, name, ExportKind::View);
         view.rows = Some(fields(cols));
@@ -547,21 +548,16 @@ impl Live {
         &self,
         peer: &super::Peer,
         direct: bool,
-        label: &Label,
-        shape: &commonfabric_core_kernel::FactoredLabel,
+        label: &commonfabric_core_kernel::FactoredLabel,
         labels: &commonfabric_core_store::labels::LabelStore,
         branch: Option<u64>,
     ) -> bool {
-        let own =
-            || direct && crate::describe::clearance(peer.session.principal, labels).allows(shape);
-        let delegated = || {
-            branch.is_none()
-                && peer.reader(self).is_some_and(|person| {
-                    peer.verified.admits_read_label(label)
-                        && crate::describe::clearance(person, labels).allows(shape)
-                })
+        let allows = |person| {
+            let limit = peer.verified.limit_as(person);
+            crate::describe::clearance(person, labels, limit.as_ref()).allows(label)
         };
-        peer.verified.admits_label(label) && (own() || delegated())
+        direct && allows(peer.session.principal)
+            || branch.is_none() && peer.reader(self).is_some_and(allows)
     }
 
     /// The person of this session, who follows the delegated exports of an
@@ -585,7 +581,7 @@ impl Live {
                 label
                     .clone()
                     .try_into()
-                    .is_ok_and(|shape| self.admits(peer, direct, label, &shape, labels, branch))
+                    .is_ok_and(|shape| self.admits(peer, direct, &shape, labels, branch))
             }),
         )
         .with_plans(&self.application.plans)
@@ -615,9 +611,7 @@ impl Live {
                 confidentiality: l.confidentiality().to_vec(),
                 integrity: l.integrity().to_vec(),
             };
-            if !l.exchange_units().is_empty()
-                || !self.admits(peer, direct, &label, l, &labels, branch)
-            {
+            if !l.exchange_units().is_empty() || !self.admits(peer, direct, l, &labels, branch) {
                 return None;
             }
             label
@@ -869,7 +863,7 @@ impl Live {
                 Resolved::Found {
                     kind: Kind::Row | Kind::OwnedRow { .. } | Kind::Field { .. },
                     ..
-                } if !peer.verified.bounded() => return Some(resolved),
+                } => return Some(resolved),
                 Resolved::Found { entity, kind, .. } => {
                     let Some(p) = self.instance_plan(peer, *entity, None) else {
                         let row = self.withheld(peer, *entity, None)?;
@@ -1134,7 +1128,7 @@ impl Demand {
             });
         }
         let row = if m.view == crate::describe::ROW {
-            if branch.is_some() || peer.verified.bounded() {
+            if branch.is_some() {
                 return None;
             }
             let roles = commonfabric_core_exec::roles::SpaceRoles::new(live.core.store().members());
@@ -1157,16 +1151,7 @@ impl Demand {
                         actor: peer.reader(live)?,
                         ..resolver
                     };
-                    let row = resolver.read_row(store, runs, &ids, m, options)?;
-                    if !peer.verified.admits_read_label(&row.existence)
-                        || row
-                            .fields
-                            .values()
-                            .any(|(_, l)| !peer.verified.admits_read_label(l))
-                    {
-                        return None;
-                    }
-                    Some(row)
+                    Some(resolver.read_row(store, runs, &ids, m, options)?)
                 }
             }
         } else {
@@ -1228,6 +1213,8 @@ impl Demand {
         let actor = peer.session.principal;
         let access = if self.row.is_some() {
             peer.read_access(live)
+        } else if self.view == requests::VIEW.0 {
+            peer.access(live)
         } else {
             peer.direct_read(live)
         };
@@ -1255,13 +1242,7 @@ impl Demand {
             return None;
         }
         if let Some(mut row) = self.row.take() {
-            if delta
-                || !peer.verified.admits_label(&row.existence)
-                || row
-                    .fields
-                    .values()
-                    .any(|(_, l)| !peer.verified.admits_label(l))
-            {
+            if delta {
                 return None;
             }
             row.existence = peer.verified.redact(row.existence);
@@ -1710,14 +1691,14 @@ fn private_label(
     class: u32,
 ) -> Option<commonfabric_core_kernel::Label> {
     let shape = classes.class_shape(class)?;
-    let label = commonfabric_core_kernel::Label {
+    let person = peer.session.principal;
+    let limit = peer.verified.limit_as(person);
+    (shape.exchange_units().is_empty()
+        && crate::describe::clearance(person, classes, limit.as_ref()).allows(shape))
+    .then(|| commonfabric_core_kernel::Label {
         confidentiality: shape.confidentiality().to_vec(),
         ..Default::default()
-    };
-    (shape.exchange_units().is_empty()
-        && peer.verified.admits_label(&label)
-        && crate::describe::clearance(peer.session.principal, classes).allows(shape))
-    .then_some(label)
+    })
 }
 
 fn bytes<const N: usize>(id: [u8; N]) -> Option<Value> {

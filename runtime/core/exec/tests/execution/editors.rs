@@ -578,21 +578,30 @@ mod outside_links {
         arguments: &[Datum],
         labels: &mut LabelDictionary,
     ) -> views::Output {
+        packed_within(None, plan, data, arguments, labels)
+    }
+
+    /// The page of the owner, whose session states this limit.
+    fn packed_within(
+        limit: Option<commonfabric_core_kernel::ReadLimit>,
+        plan: &ExecutablePlan,
+        data: &World,
+        arguments: &[Datum],
+        labels: &mut LabelDictionary,
+    ) -> views::Output {
         let verified = verify_plan(plan).unwrap();
-        let (viewer, _) = BrowserPolicy {
+        let mut policy = BrowserPolicy {
             viewer_role: Some(commonfabric_core_store::schema::Role::Owner),
             partition: 1,
             ..Default::default()
-        }
-        .session(
-            &BrowserSession {
-                principal: "did:owner".into(),
-                id: vec![],
-            },
-            0,
-            labels,
-        )
-        .unwrap();
+        };
+        let session = BrowserSession {
+            principal: "did:owner".into(),
+            id: vec![],
+        };
+        let (viewer, _) = policy.session(&session, 0, labels).unwrap();
+        policy.access.limit = limit;
+        let (limited, _) = policy.session(&session, 0, labels).unwrap();
         let identity = SpaceIdentity::new(&[6; 32]);
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
@@ -606,7 +615,7 @@ mod outside_links {
                 &mut Default::default(),
             )
             .unwrap();
-        views::pack_window(&eval, viewer.clearance(), VIEW, &output, labels).unwrap()
+        views::pack_window(&eval, limited.clearance(), VIEW, &output, labels).unwrap()
     }
 
     fn check_release(plan: &ExecutablePlan, output: views::Output, expected: &str) {
@@ -744,20 +753,10 @@ mod outside_links {
             .fields
             .get_mut(&KEY)
             .unwrap()
-            .label = labels.intern(private.clone()).unwrap();
-        let output = packed(&plan, &data, &[], &mut labels);
-        let mut image = views::Image::from([((VIEW, 0), output)]);
-        views::release_links(&plan, "did:owner", &mut image, |_| unreachable!(), |_| true);
-        for (admitted, expected) in [(true, INPUT), (false, "")] {
-            views::withhold_outside_links(&plan, &mut image, |label| {
-                assert_eq!(label.confidentiality, private.confidentiality);
-                admitted
-            });
-            let field = &image[&(VIEW, 0)].rows[0].fields[&KEY.0];
-            assert_eq!(
-                field.value,
-                Some(Stored::Opaque(expected.as_bytes().to_vec()))
-            );
+            .label = labels.intern(private).unwrap();
+        for (limit, expected) in [(None, INPUT), (Some(vec![]), "")] {
+            let output = packed_within(limit, &plan, &data, &[], &mut labels);
+            check_release(&plan, output, expected);
         }
     }
 }

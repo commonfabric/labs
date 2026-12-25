@@ -159,6 +159,13 @@ impl Places {
         Some(self.mounts.len() as u32)
     }
 
+    /// Leaves a slot without a window.
+    fn leave(&mut self, place: views::Undrawn) {
+        if self.undrawn.len() < MAX_WINDOWS {
+            self.undrawn.push(place);
+        }
+    }
+
     /// Replaces what `policy` shows. A read without places clears both lists.
     pub fn deliver(places: Option<Self>, policy: &mut BrowserPolicy) {
         (policy.mounts, policy.undrawn) = match places {
@@ -224,6 +231,7 @@ pub(crate) trait Source {
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()>;
     fn observe(&mut self, id: [u8; 32]);
     fn membership(&mut self) {}
@@ -273,7 +281,8 @@ fn has_slots(plan: &ExecutablePlan) -> bool {
 }
 
 /// Collects the windows of every slot on the page. A member that cannot be
-/// drawn leaves its own slot without one. Any other failure ends the page.
+/// drawn, and a part where the trail ends, leaves its own slot without one. Any
+/// other failure ends the page.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect(
     source: &mut impl Source,
@@ -347,14 +356,12 @@ fn walk(
             let places = source.places();
             places.mounts.truncate(mounts);
             places.undrawn.truncate(undrawn);
-            if undrawn < MAX_WINDOWS {
-                places.undrawn.push(views::Undrawn {
-                    parent,
-                    template,
-                    row: row.id,
-                    slot: slot as u32,
-                });
-            }
+            places.leave(views::Undrawn {
+                parent,
+                template,
+                row: row.id,
+                slot: slot as u32,
+            });
         }
     }
     Some(())
@@ -379,7 +386,7 @@ fn mount(
     let host = eval.plan();
     let def = &host.templates[&template];
     let mut context = None;
-    let mut next = None;
+    let next;
     let mut looks_up = false;
     let mut member_parts = SharedParts::default();
     let mut unshared = None;
@@ -495,6 +502,16 @@ fn mount(
             {
                 return Some(());
             }
+            next = trail.application();
+            if next.is_none() {
+                source.places().leave(views::Undrawn {
+                    parent,
+                    template,
+                    row: row.id,
+                    slot: slot as u32,
+                });
+                return Some(());
+            }
             let open = lookups::open(&child, |id| {
                 captures.contains_key(id) || values.contains_key(id)
             })
@@ -509,7 +526,8 @@ fn mount(
                     } else {
                         let mut world = captured_world(eval.world, &Default::default());
                         own.enter(&mut world);
-                        match source.look_up(&child, open, eval, &mut world, labels) {
+                        match source.look_up(&child, open, eval, &mut world, labels, next.as_ref()?)
+                        {
                             None => Found::Failed,
                             Some(()) => {
                                 let session = if child.reads_space_members() {
@@ -703,9 +721,8 @@ fn mount(
     if verified.views[&view].template.is_none() || !has_slots(&verified) {
         return Some(());
     }
-    let trail = if member { next? } else { trail.application()? };
     walk(
-        source, &child, &sub, display, &image, labels, ordinal, &trail, roster, nested,
+        source, &child, &sub, display, &image, labels, ordinal, &next?, roster, nested,
     )
 }
 
@@ -1069,8 +1086,11 @@ impl Source for Windows<'_, '_> {
 
     fn member(&mut self, id: Id, _: &mut LabelDictionary, trail: &Trail) -> Option<Member> {
         let read = self.read;
-        let visible =
-            |id| crate::describe::visible(read.store, read.actor.principal, read.labels, id);
+        let visible = |id| {
+            let limit = read.policy.access.limit.as_ref();
+            read.roots
+                .sees(read.actor, read.store, read.labels, id, limit)
+        };
         if !visible(id) {
             return None;
         }
@@ -1084,6 +1104,7 @@ impl Source for Windows<'_, '_> {
                 read.labels,
                 read.actor,
                 read.policy.time.saturating_mul(1000).try_into().ok()?,
+                read.policy.access.limit.as_ref(),
             )
             .ok()?;
         let source = columns::Source::Store(read.store);
@@ -1108,7 +1129,7 @@ impl Source for Windows<'_, '_> {
                 source,
                 &visible,
                 Some(self.demand),
-                trail.depth(),
+                &trail.restart(*id.as_bytes()),
             )
             .ok()?;
         read.roots
@@ -1162,6 +1183,7 @@ impl Source for Windows<'_, '_> {
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()> {
         let read = self.read;
         let supplied = read
@@ -1204,6 +1226,7 @@ impl Source for Windows<'_, '_> {
                 .map(Arc::as_ref),
             &|id| Ok(read.store.read(|s| s.external_instance(id))?),
             Some((&mut self.demand.targets_read, &mut self.demand.expiry)),
+            trail,
         )
         .ok()?;
         Some(())
@@ -1306,6 +1329,7 @@ mod tests {
             _: &Evaluator,
             world: &mut World,
             _: &mut LabelDictionary,
+            _: &Trail,
         ) -> Option<()> {
             self.lookups += 1;
             let space = [2; 32];
@@ -1406,7 +1430,12 @@ export const Offer = pattern((_s:PatternState<{}>)=>({title:"Ada"}));
             world.rows.insert(key, row);
         }
         let facts = [Atom::User("viewer".into())];
-        let display = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+        let display = Clearance::new(
+            &make_principal(0, &facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        );
         let session =
             Session::authenticated("viewer".into(), public, display.clone(), vec![], vec![], 0);
         let identity = SpaceIdentity::new(&[2; 32]);
@@ -1520,7 +1549,12 @@ type Named = {text:string;name?:Wish<string,"space","title">};
     fn leaf_reuse_requires_the_same_authority_and_every_input_label() {
         let fact = Atom::User("viewer".into());
         let clearance = |time, facts: &[Atom]| {
-            Clearance::new(&make_principal(time, facts), &[], MemoPosition::default())
+            Clearance::new(
+                &make_principal(time, facts),
+                &[],
+                MemoPosition::default(),
+                None,
+            )
         };
         let viewer = clearance(9, std::slice::from_ref(&fact));
         let key = (TemplateId(1), Id::from_bytes([1; 32]), 0);

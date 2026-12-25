@@ -5,13 +5,16 @@ use std::sync::Arc;
 
 use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_abi::space::Genesis;
-use commonfabric_core_exec::roles::{Role, SpaceRoles, everyone_reads, role};
+use commonfabric_core_exec::{
+    cfc::{Granted, reader_fact},
+    roles::{Role, SpaceRoles, role},
+};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
     verify_chain, verify_cose, verify_sign1,
 };
-use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
+use commonfabric_core_kernel::{Atom, Label, ReadLimit, is_more_restrictive_cnf};
 use commonfabric_core_store::events::PrincipalId;
 
 use crate::{HostResult, protocol::ReasonClass};
@@ -848,28 +851,94 @@ impl Verified {
     /// with no label, which has no class for [`Self::admits_label`] to test
     /// (D38, IDENT-17). Every release from a space makes both tests.
     pub(crate) fn admits_space(&self, members: &SpaceRoles) -> bool {
-        Self::bound_admits_space(&self.authority.scope, self.access_principal(), members)
+        self.admits_roles(|id| role(id, members))
+    }
+
+    /// The same for a space that need not be open, whose roles `role` knows.
+    pub(crate) fn admits_roles(&self, role: impl Fn(PrincipalId) -> Option<Role>) -> bool {
+        Self::bound_admits_space(&self.authority.scope, self.access_principal(), role)
     }
 
     /// The same test under the bound of a read delegation.
     pub(crate) fn admits_read_space(&self, members: &SpaceRoles) -> bool {
+        self.admits_read_roles(|id| role(id, members))
+    }
+
+    /// The same for a space that need not be open, whose roles `role` knows.
+    pub(crate) fn admits_read_roles(&self, role: impl Fn(PrincipalId) -> Option<Role>) -> bool {
         self.read.as_ref().is_some_and(|(_, r)| {
             let person = PrincipalId(r.reads_for_principal.digest());
-            Self::bound_admits_space(&r.scope, person, members)
+            Self::bound_admits_space(&r.scope, person, role)
         })
     }
 
     // The space's label is one clause: its readers, and the viewer, who can be
     // a `sender` shown its own outcomes (SHARE-15). It flows to the bound when
     // everyone reads the space, or when the bound names one of those principals.
-    fn bound_admits_space(scope: &Scope, viewer: PrincipalId, members: &SpaceRoles) -> bool {
+    fn bound_admits_space(
+        scope: &Scope,
+        viewer: PrincipalId,
+        role: impl Fn(PrincipalId) -> Option<Role>,
+    ) -> bool {
         scope.reads.as_ref().is_none_or(|bound| {
-            everyone_reads(members)
+            // No key has this principal, so only an entry for everyone gives it a role.
+            role(PrincipalId([0; 32])).is_some_and(Role::can_read)
                 || bound.iter().any(|id| {
                     let id = PrincipalId(id.digest());
-                    id == viewer || role(id, members).is_some_and(Role::can_read)
+                    id == viewer || role(id).is_some_and(Role::can_read)
                 })
         })
+    }
+
+    /// The limit that the session states for what it reads in a space (IDENT-17):
+    /// what each person whom it names is there.
+    pub(crate) fn limit(&self, space: [u8; 32], members: &SpaceRoles) -> Option<ReadLimit> {
+        Self::named(&self.authority.scope, space, members)
+    }
+
+    /// The limit under which this session reads as `person`, who is its own person or
+    /// the one of its grant. It knows the persons by name only, which is all that a
+    /// label without a policy asks for.
+    pub(crate) fn limit_as(&self, person: PrincipalId) -> Option<ReadLimit> {
+        let scope = match &self.read {
+            Some((_, read))
+                if person != self.access_principal()
+                    && person == PrincipalId(read.reads_for_principal.digest()) =>
+            {
+                &read.scope
+            }
+            _ => &self.authority.scope,
+        };
+        let by_name = |person: &MlDsa65Did| {
+            let name = person.to_string();
+            vec![Atom::User(name.clone()), Atom::DisplayableToUser(name)]
+        };
+        Some(scope.reads.as_ref()?.iter().map(by_name).collect())
+    }
+
+    /// The person of this session's grant, with the limit of the grant (IDENT-24).
+    pub(crate) fn reading_as(
+        &self,
+        person: PrincipalId,
+        space: [u8; 32],
+        members: &SpaceRoles,
+    ) -> Granted {
+        let scope = self.read.as_ref().map(|(_, read)| &read.scope);
+        Granted {
+            person: Atom::User(crate::auth::did(&person.0)),
+            limit: scope.map_or(Some(vec![]), |scope| Self::named(scope, space, members)),
+        }
+    }
+
+    fn named(scope: &Scope, space: [u8; 32], members: &SpaceRoles) -> Option<ReadLimit> {
+        let facts = |person: &MlDsa65Did| {
+            let name = person.to_string();
+            let role = role(PrincipalId(person.digest()), members);
+            let member = reader_fact(space, &name, role);
+            let person = [Atom::User(name.clone()), Atom::DisplayableToUser(name)];
+            person.into_iter().chain(member).collect()
+        };
+        Some(scope.reads.as_ref()?.iter().map(facts).collect())
     }
 
     pub(crate) fn admits_label(&self, label: &Label) -> bool {

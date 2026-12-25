@@ -379,7 +379,7 @@ fn t_label_3_reopens_exact_atoms_clauses_and_row_label_components() {
         assert_eq!(labels.dictionary().resolve(&bound), Ok(&timed));
         for (now, allowed) in [(55, true), (56, false)] {
             let principal = make_principal(now, &decision_facts[2]);
-            let clearance = Clearance::new(&principal, &[], labels.position());
+            let clearance = Clearance::new(&principal, &[], labels.position(), None);
             assert_eq!(
                 clearance.allows(labels.dictionary().resolve(&bound).unwrap()),
                 allowed
@@ -411,7 +411,7 @@ fn t_label_3_reopens_exact_atoms_clauses_and_row_label_components() {
                     .flat_map(|now| decision_facts.iter().map(move |facts| (now, facts)))
                 {
                     let clearance =
-                        Clearance::new(&make_principal(now, facts), &[], Default::default());
+                        Clearance::new(&make_principal(now, facts), &[], Default::default(), None);
                     output.push(checker.can_access_id(&clearance, &joined).unwrap());
                 }
             }
@@ -533,8 +533,8 @@ fn decision_matrix(
                 || grant_for(2, "release")
                 || (grant_for(3, "release") && !labels.is_consumed(claim));
             let endorsed = grant_for(4, "endorse");
-            let access = Clearance::new(&principal, &[], labels.position());
-            let mut integrity = Clearance::new(&principal, &floor, labels.position());
+            let access = Clearance::new(&principal, &[], labels.position(), None);
+            let mut integrity = Clearance::new(&principal, &floor, labels.position(), None);
             if endorsed {
                 integrity = integrity.with_trust_closure(
                     [IntegrityDerivation {
@@ -810,7 +810,8 @@ fn store_12_commits_metadata_and_the_first_row_with_one_sync_and_rolls_back_both
             let handle = labels.label(saved.labels.existence).unwrap();
             let shape = labels.dictionary().resolve(handle).unwrap();
             let owner = [user("owner")];
-            let clearance = Clearance::new(&make_principal(15, &owner), &[], labels.position());
+            let clearance =
+                Clearance::new(&make_principal(15, &owner), &[], labels.position(), None);
             assert!(clearance.allows(shape));
             let source = fixture_declaration(&labels.policies()[&(LINEAGE, PolicyId(0))]);
             assert!(can_write(
@@ -1457,7 +1458,8 @@ fn reopens_independent_exchange_deadlines_with_the_same_class_id() {
                         for (now, allowed) in [(last_allowed, true), (last_allowed + 1, false)] {
                             let principal = make_principal(now, &facts);
                             assert_eq!(
-                                Clearance::new(&principal, &[], labels.position()).allows(resolved),
+                                Clearance::new(&principal, &[], labels.position(), None)
+                                    .allows(resolved),
                                 allowed
                             );
                         }
@@ -1874,7 +1876,7 @@ fn t_label_3_persists_the_kernel_join_used_by_a_row() {
                 let clearance =
                     [vec![user("left"), user("right")], vec![user("left")]].map(|facts| {
                         let principal = make_principal(0, &facts);
-                        Clearance::new(&principal, &[], labels.position())
+                        Clearance::new(&principal, &[], labels.position(), None)
                             .allows(labels.dictionary().resolve(&stored).unwrap())
                     });
                 Ok((row, flows, clearance))

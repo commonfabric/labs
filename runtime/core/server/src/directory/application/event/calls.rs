@@ -908,6 +908,7 @@ impl Live {
             false,
             &mut labels,
             Some(super::super::cursor::Named::rows(relations)),
+            None,
         )?;
         let column = match source {
             Source::Input(input) => state.policy.inputs.get(&input)?.clone(),
@@ -1179,8 +1180,16 @@ impl Live {
         if let Some((target, outcome)) =
             receipts.recorded(store, delivery.principal(), delivery.key)?
         {
+            let maker = delivery.maker();
+            if delivery.call.limited && maker.is_none() {
+                return Ok(Some(Answer {
+                    unknown: true,
+                    ..Answer::unchanged(Disposition::Undisclosed)
+                }));
+            }
+            let session = maker.as_deref().filter(|_| delivery.call.limited);
             return self
-                .answer(delivery.principal(), &target, outcome)
+                .answer((delivery.principal(), session), &target, outcome)
                 .map(Some);
         }
         let kept = AdmissionConfig::default().retry_window_ms;
@@ -1471,21 +1480,25 @@ impl Live {
         else {
             return Err("Missing call receipt".into());
         };
-        let answer = self.answer(actor, &target.encode(), *receipt)?;
+        let answer = self.answer((actor, session), &target.encode(), *receipt)?;
         Ok((self, Delivered::Answered(answer)))
     }
 
-    /// Reduces an outcome to what the person who made the call may learn.
+    /// Reduces an outcome to what the person who made the call may learn, or the
+    /// limited session that made it.
     fn answer(
         &self,
-        actor: PrincipalId,
+        (actor, session): (PrincipalId, Option<&Peer>),
         target: &[u8],
         mut receipt: call::Outcome,
     ) -> HostResult<Answer> {
         let observation = receipt.observation.as_ref().map(|o| o.label.clone());
-        self.application
-            .receipts
-            .deliver_to(self.core.store(), actor, target, &mut receipt)?;
+        self.application.receipts.deliver_to(
+            self.core.store(),
+            (actor, session.map(|peer| &peer.verified)),
+            target,
+            &mut receipt,
+        )?;
         // The label describes a result or a detail, so it goes only with one
         // that this space shows the person, as for a direct call.
         let shown = match &receipt.disposition {

@@ -30,7 +30,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    exec_core::Retry,
+    exec_core::{Retry, composition::SpaceAccess},
     http::socket::Request,
     interconnect::WritePermit,
     protocol::{
@@ -354,9 +354,69 @@ impl Peer {
         })
     }
 
+    /// The limit that the session states for what it is shown of a space.
+    pub(super) fn limit(&self, live: &Live) -> Option<commonfabric_core_kernel::ReadLimit> {
+        let members = commonfabric_core_exec::roles::SpaceRoles::new(live.core.store().members());
+        self.verified.limit(live.core.space_id(), &members)
+    }
+
     pub(super) fn read_access(&self, live: &Live) -> Option<Role> {
         self.direct_read(live)
             .max(self.reader(live).map(|_| Role::Reader))
+    }
+
+    /// How the session reads the space, if it may.
+    pub(super) fn space_access(&self, live: &Live) -> Option<SpaceAccess> {
+        SpaceAccess::new(self.direct_read(live), self.reader(live).is_some())
+    }
+
+    /// The same, where `role` knows the roles in `space` and the space is not
+    /// open. The caller has checked that the session is active.
+    pub(super) fn access_by(
+        &self,
+        space: &SpaceId,
+        role: impl Fn(PrincipalId) -> Option<Role>,
+    ) -> Option<SpaceAccess> {
+        let person = self.verified.reader(space).and_then(&role);
+        let reads = person.is_some_and(Role::can_read) && self.verified.admits_read_roles(&role);
+        SpaceAccess::new(self.own_role(role), reads)
+    }
+
+    /// The role of [`Self::direct_read`] in a space that is not open.
+    pub(super) fn own_role(&self, role: impl Fn(PrincipalId) -> Option<Role>) -> Option<Role> {
+        let own = role(self.session.principal)?.min(self.verified.cap());
+        self.verified.admits_roles(role).then_some(own)
+    }
+
+    /// How a page with this clearance reads another space, whose readers have the
+    /// label `audience`.
+    pub(super) fn access_for(
+        &self,
+        live: &Live,
+        audience: &commonfabric_core_kernel::Label,
+        page: &commonfabric_core_kernel::Clearance,
+    ) -> Option<SpaceAccess> {
+        if self.shares(audience, page) {
+            self.space_access(live)
+        } else {
+            SpaceAccess::new(self.direct_read(live), false)
+        }
+    }
+
+    /// Whether a page with this clearance shows what the readers of another space
+    /// share, whose label is `audience`. The clearance has the person whom the session
+    /// reads for (IDENT-24) if the page may show the person's values, with the limit of
+    /// the grant. For any other page the session reads the space as its own profile.
+    pub(super) fn shares(
+        &self,
+        audience: &commonfabric_core_kernel::Label,
+        page: &commonfabric_core_kernel::Clearance,
+    ) -> bool {
+        use commonfabric_core_kernel::{Atom, FactoredLabel};
+        let own = Atom::User(crate::auth::did(&self.session.principal.0));
+        let clauses = &audience.confidentiality;
+        clauses.iter().all(|readers| readers.contains(&own))
+            || FactoredLabel::try_from(audience.clone()).is_ok_and(|label| page.allows(&label))
     }
 
     pub(super) fn authenticated(&self) -> bool {
@@ -4205,7 +4265,23 @@ impl Shared {
         let id = live.core.space_id();
 
         let branch = extensions.branch;
+        // A session whose bound hides the space still has the person's own
+        // requests there. Their view and verbs belong to the space itself.
+        let of_requests = branch.is_none()
+            && match &request {
+                Request::Describe(m) => m.instance == live.instance,
+                Request::Resolve(_, Some(address)) => {
+                    address.entity() == Some(&commonfabric_core_address::Entity::SpaceInstance)
+                        && address.tokens().len() <= 1
+                }
+                Request::View(ClientMessage::Subscribe(m), _) => {
+                    m.instance == live.instance
+                        && m.view == commonfabric_core_exec::space_instance::requests::VIEW.0
+                }
+                _ => false,
+            };
         let membership = match &request {
+            _ if of_requests => peer.read_access(live).or(peer.access(live)),
             Request::Describe(_)
             | Request::Resolve(..)
             | Request::View(
@@ -6568,7 +6644,9 @@ pub(super) mod tests {
             scope,
             client: None,
         };
-        let grant = if let AuthorityCase::ReadsFor(issuer, space) = case {
+        let grant = if let AuthorityCase::ReadsFor(issuer, space)
+        | AuthorityCase::ReadsPublicFor(issuer, space) = case
+        {
             use commonfabric_core_identity::{ReadDelegation, ReadsFor, Role};
             let start = crate::lifecycle::now() / 1000 * 1000;
             let grant = ReadDelegation::issue(
@@ -6581,7 +6659,7 @@ pub(super) mod tests {
                     role: Role::Reader,
                     further: false,
                     verbs: Covered::Only(vec![]),
-                    reads: None,
+                    reads: matches!(case, AuthorityCase::ReadsPublicFor(..)).then(Vec::new),
                 },
                 start,
                 Some(start + 60000),
@@ -19003,6 +19081,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Direct,
         Agent,
         ReadsFor(u8, SpaceId),
+        /// The same with a limit that names nobody.
+        ReadsPublicFor(u8, SpaceId),
         Delegate,
         DelegateWriter,
         /// A session that covers one verb.

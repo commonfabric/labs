@@ -583,6 +583,7 @@ fn a_handler_requiring_author_integrity_refuses_a_write_from_the_response() {
             message_id: None,
         }],
         labels.position(),
+        None,
     );
     let allowed = |class| {
         labels

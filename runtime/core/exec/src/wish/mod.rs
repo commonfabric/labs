@@ -2,7 +2,7 @@
 
 use crate::{
     Datum, Refusal, Value, VerifiedPlan, World, cfc,
-    eval::{Evaluator, QueryOutput, types},
+    eval::{EvalCounters, Evaluator, QueryOutput, types},
 };
 pub use commonfabric_core_ir::identity::home_space;
 use commonfabric_core_ir::{
@@ -100,6 +100,11 @@ impl Sources {
     /// export. A host uses it when it checks the root without attaching it.
     pub fn no_export(&mut self, plan: PlanHash, input: InputId) {
         self.absent.insert((plan, input));
+    }
+
+    /// Whether a host has recorded that nothing answers this wish of a plan.
+    pub fn lacks_export(&self, plan: PlanHash, input: InputId) -> bool {
+        self.absent.contains(&(plan, input))
     }
 
     /// Records that the host binds this wish of a plan without a value,
@@ -256,6 +261,7 @@ impl Evaluator<'_> {
                 labels,
             )
             .map_err(|_| Unavailable::Refused)?;
+        let mut counters = EvalCounters::default();
         let mut output = Evaluator::new(
             &provider,
             &world,
@@ -269,9 +275,18 @@ impl Evaluator<'_> {
             &[],
             labels,
             1_048_576,
-            &mut Default::default(),
+            &mut counters,
         )
-        .map_err(|_| Unavailable::Refused)?;
+        .map_err(|_| {
+            // A query ends where it computes with a value that the reader may not
+            // read. A computation that fails or reaches a bound is another matter,
+            // and a handler must not take it for an offer that is not there.
+            if counters.clearance_denied {
+                Unavailable::Withheld
+            } else {
+                Unavailable::Refused
+            }
+        })?;
         // A browser reads what its server resolved and attaches no root.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(reader) = self.world.wishes.local

@@ -432,6 +432,7 @@ fn require_bob(plan: &mut ExecutablePlan, data: &mut World) {
                 subject: "Bob".into(),
             }],
             MemoPosition::default(),
+            None,
         ),
     );
 }
@@ -466,10 +467,10 @@ fn empty_wish_requires_evidence_for_existence() {
 /// Compiles a pattern whose `sent` output makes one `once` call, and
 /// evaluates its rule in a space with each of `roots`.
 #[cfg(not(target_arch = "wasm32"))]
-fn rule_outcomes(
+fn rule_outcomes<R: Root + 'static>(
     wishes: &str,
     sent: &str,
-    roots: Vec<Option<Arc<Source>>>,
+    roots: Vec<Option<Arc<R>>>,
 ) -> Vec<Result<usize, commonfabric_core_exec::issues::Failure>> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
@@ -508,7 +509,7 @@ fn rule_outcomes(
     let viewer = session(&labels, "Bob", 2);
     let identity = SpaceIdentity::new(&[7; 32]);
     let local = [7; 32];
-    let evaluate = |root: Option<Arc<Source>>| {
+    let evaluate = |root: Option<Arc<R>>| {
         let mut data = world(&labels);
         data.wishes.reset(local);
         match root {
@@ -810,4 +811,165 @@ fn a_withheld_offer_looks_the_same_whether_it_is_empty() {
     );
     let expected = ["unavailable", "unavailable", "Hello", "none"];
     assert_eq!(shown, expected.map(|text| Some(vec![text.into()])));
+}
+
+/// A root whose exports compute with a note that only Alice may read, and with a number
+/// that everybody may.
+#[cfg(not(target_arch = "wasm32"))]
+struct Computed {
+    plan: ExecutablePlan,
+    identity: SpaceIdentity,
+    note: &'static str,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Computed {
+    fn new(note: &'static str) -> Arc<Self> {
+        let compiled = compile_pattern(
+            r#"
+import {pattern, type Confidential, type Default, type PatternState} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "Alice" }];
+interface State { note: Confidential<Default<string, "">, Owner>; zero: Default<number, 0> }
+interface Offered {
+    same: Confidential<string, Owner>;
+    louder: Confidential<string, Owner>;
+    broken: string;
+    endless: string;
+}
+const count = (n: number) => {
+    let total = n;
+    for (let i = 0; i < 100000000; i++) total = total + i;
+    return `${total}`;
+};
+export const Page = pattern((s: PatternState<State>): Offered => ({
+    same: s.note,
+    louder: s.note + "!",
+    broken: `${1n / BigInt(s.zero)}`,
+    endless: count(s.zero),
+}));
+"#,
+        );
+        Arc::new(Self {
+            plan: decode_executable(&compiled.plan_bytes).unwrap(),
+            identity: SpaceIdentity::new(&[4; 32]),
+            note,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Root for Computed {
+    fn plan(&self) -> commonfabric_core_exec::VerifiedPlan<'_> {
+        verify_plan(&self.plan).unwrap()
+    }
+    fn identity(&self) -> &SpaceIdentity {
+        &self.identity
+    }
+    fn materialize(&self, _: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+        let private = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("Alice".into())]],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut data = world(labels);
+        for &policy in self.plan.policies.keys() {
+            data.policies.insert(policy, private.clone());
+        }
+        for (&id, query) in &self.plan.queries {
+            for parameter in &query.parameters {
+                let value = match self.plan.types[parameter.ty.0 as usize] {
+                    TypeDef::String => Datum::new(Value::Text(self.note.into()), private.clone()),
+                    TypeDef::Number => Datum::new(Value::Number(Number::new(0.)), labels.public()),
+                    ref ty => panic!("{ty:?}"),
+                };
+                data.query_parameters.insert((id, parameter.id), value);
+            }
+        }
+        Ok(data)
+    }
+}
+
+/// LANG-114: a handler goes on without an optional wish that its caller may not read, also
+/// where the root computes the offer. It learns nothing of what the root stores.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_handler_reads_a_computed_offer_that_is_withheld_as_absent() {
+    let compiled = compile_pattern(
+        r#"
+import { pattern, type PatternState, UI, type Wish } from "@commonfabric/pattern-language";
+interface State {
+    same?: Wish<string, "space", "same">;
+    louder?: Wish<string, "space", "louder">;
+    broken?: Wish<string, "space", "broken">;
+    endless?: Wish<string, "space", "endless">;
+    required: Wish<string, "space", "louder">;
+}
+export const Page = pattern((s: PatternState<State>) => ({
+    [UI]: <p>{s.same}{s.louder}{s.broken}{s.endless}{s.required}</p>,
+}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let verified = verify_plan(&plan).unwrap();
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let (bindings, authority) = Default::default();
+    let read = |reader: &str, note| {
+        let mut labels = LabelDictionary::new();
+        let viewer = session(&labels, reader, 2);
+        let mut data = world(&labels);
+        data.wishes.reset([7; 32]);
+        data.wishes.designate([7; 32], Computed::new(note));
+        let evaluator = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        let mut seen = vec![];
+        for (&id, input) in &plan.inputs {
+            let Some(wish) = &input.wish else { continue };
+            let name = String::from_utf8(wish.name.index_key().to_vec()).unwrap();
+            let optional = if evaluator.optional_wish(id) { "?" } else { "" };
+            let value = match evaluator.wish(id, &mut labels) {
+                Err(reason) => format!("{reason:?}"),
+                Ok(value) => {
+                    let public = value.label == labels.public();
+                    let value = match &*value.value {
+                        Value::Some(value) => value,
+                        _ => &value,
+                    };
+                    match &*value.value {
+                        Value::Undefined if public => "absent".into(),
+                        Value::Text(text) if !public => {
+                            String::from_utf8(text.index_key().to_vec()).unwrap()
+                        }
+                        value => panic!("{name}: {value:?}, public: {public}"),
+                    }
+                }
+            };
+            seen.push(format!("{name}{optional}: {value}"));
+        }
+        seen.sort();
+        seen
+    };
+    let failed = ["broken?: Refused", "endless?: Refused"];
+    for note in ["", "secret"] {
+        let withheld = ["louder: Withheld", "louder?: absent", "same?: absent"];
+        assert_eq!(read("Bob", note), [&failed[..], &withheld].concat());
+    }
+    let shown = ["louder: secret!", "louder?: secret!", "same?: secret"];
+    assert_eq!(read("Alice", "secret"), [&failed[..], &shown].concat());
+}
+
+/// A rule goes on like a handler, and stops where the computation of the offer failed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_rule_reads_a_computed_offer_that_is_withheld_as_absent() {
+    use commonfabric_core_exec::issues::Failure;
+
+    let failed = Err(Failure::Input(UnavailableReason::Refused));
+    for (name, expected) in [("louder", Ok(1)), ("broken", failed), ("endless", failed)] {
+        let outcomes = rule_outcomes(
+            &format!(r#"offer?: Wish<string, "space", "{name}">"#),
+            r#"once(send, { note: s.offer ?? "none" }).pending"#,
+            vec![Some(Computed::new("")), Some(Computed::new("secret"))],
+        );
+        assert_eq!(outcomes, [expected, expected], "{name}");
+    }
 }

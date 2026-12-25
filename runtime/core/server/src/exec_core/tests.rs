@@ -412,7 +412,7 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
         let verified = core.assets.root(hash).unwrap().installed.verified();
         let policy = core
             .bindings
-            .policy(*instance.as_bytes(), &plan, &labels, actor, 0)?;
+            .policy(*instance.as_bytes(), &plan, &labels, actor, 0, None)?;
         let mut worlds = Worlds::default();
         let image = core.image.as_ref().unwrap();
         let projection = worlds.project(

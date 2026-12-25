@@ -430,10 +430,18 @@ impl Live {
         }
         let mut label = commonfabric_core_kernel::Label::default();
         if super::requests::is_verb(handler) {
+            // Every value of a request has a label of its own.
             match super::requests::observed(self, peer, &receipt.disposition)? {
                 Some(observed) => label = observed,
                 None => receipt.disposition = call::Disposition::Undisclosed,
             }
+        } else if !peer
+            .verified
+            .admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                self.core.store().members(),
+            ))
+        {
+            receipt.disposition = call::Disposition::Undisclosed;
         }
         if handler == SpaceVerbId::Instantiate as u32
             && let call::Disposition::Committed {
@@ -446,16 +454,15 @@ impl Live {
                 let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())?;
                 let handle = classes.label(class).ok_or("Unknown existence class")?;
                 let shape = classes.dictionary().resolve(handle)?;
-                if !crate::describe::clearance(peer.session.principal, &classes).allows(shape)
+                let person = peer.session.principal;
+                let limit = peer.verified.limit_as(person);
+                if !crate::describe::clearance(person, &classes, limit.as_ref()).allows(shape)
                     || !shape.exchange_units().is_empty()
                 {
                     receipt.disposition = call::Disposition::Undisclosed;
                 }
                 label.confidentiality = shape.confidentiality().to_vec();
                 label.integrity = shape.integrity().to_vec();
-                if !peer.verified.admits_label(&label) {
-                    receipt.disposition = call::Disposition::Undisclosed;
-                }
             }
         }
         peer.verified.bind_observation(receipt, label);

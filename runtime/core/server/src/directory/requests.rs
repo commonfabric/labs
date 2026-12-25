@@ -195,25 +195,24 @@ fn written(request: &Request, floor: Option<&Label>, text: bool) -> Option<Label
 
 /// What one session may read.
 struct Reader<'a> {
-    peer: &'a Peer,
     classes: &'a LabelStore,
     clearance: Clearance,
 }
 
 impl<'a> Reader<'a> {
-    fn new(peer: &'a Peer, classes: &'a LabelStore) -> Self {
+    fn new(peer: &Peer, classes: &'a LabelStore) -> Self {
+        let person = peer.session.principal;
+        let limit = peer.verified.limit_as(person);
         Self {
-            peer,
             classes,
-            clearance: crate::describe::clearance(peer.session.principal, classes),
+            clearance: crate::describe::clearance(person, classes, limit.as_ref()),
         }
     }
 
     /// The label, if the session may read what bears it.
     fn readable(&self, shape: &FactoredLabel) -> Option<Label> {
         let label = plain(shape)?;
-        let admitted = self.clearance.allows(shape) && self.peer.verified.admits_label(&label);
-        admitted.then_some(label)
+        self.clearance.allows(shape).then_some(label)
     }
 
     fn stored(&self, class: LabelClassId) -> Option<Label> {

@@ -10,11 +10,17 @@ impl Binary for Policy {
             facts: Binary::read(input)?,
             display: Binary::read(input)?,
             required: Binary::read(input)?,
+            ..Default::default()
         }))
     }
+    /// A browser holds only rows that the session may read, so it needs no limit.
+    /// It reads them as the session's person and as the one of a grant.
     fn write(&self, out: &mut Writer) -> Result<()> {
-        self.0.facts.write(out)?;
-        self.0.display.write(out)?;
+        let granted = self.0.granted.iter().map(|granted| &granted.person);
+        for facts in [&self.0.facts, &self.0.display] {
+            let facts: Vec<_> = facts.iter().chain(granted.clone()).cloned().collect();
+            facts.write(out)?;
+        }
         self.0.required.write(out)
     }
 }

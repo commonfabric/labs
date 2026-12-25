@@ -291,7 +291,7 @@ impl Engine {
         Session::authenticated(
             viewer.name.into(),
             self.classes[&0].clone(),
-            Clearance::new(&make_principal(time as u64, &facts), &[], position),
+            Clearance::new(&make_principal(time as u64, &facts), &[], position, None),
             vec![],
             vec![],
             time,

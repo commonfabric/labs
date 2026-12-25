@@ -511,15 +511,19 @@ mod tests {
             (vec![user("reader")], true, false),
             (vec![user("reader"), user("author")], true, true),
         ] {
-            let clearance =
-                Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
+            let clearance = Clearance::new(
+                &make_principal(0, &facts),
+                &[],
+                MemoPosition::default(),
+                None,
+            );
             assert_eq!(may_read_text(&mut labels, &clearance, &field), can_read);
             assert_eq!(
                 may_read_text(&mut labels, &clearance, &offset),
                 can_see_offset
             );
         }
-        let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+        let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default(), None);
         assert!(!may_read_text(
             &mut LabelDictionary::new(),
             &clearance,

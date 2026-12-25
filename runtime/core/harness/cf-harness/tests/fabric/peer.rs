@@ -1016,7 +1016,8 @@ fn t_tool_5_16_terminal_replies_are_never_retried() {
         "{events:#?}"
     );
     assert!(body.contains("The action was taken. Its result is unavailable."));
-    assert!(body.contains("The action was received."));
+    assert!(body.contains("The action was received. Its outcome is not shown to you,"));
+    assert!(body.contains("Do not send it again."));
     assert_eq!(dispositions[2]["class"], "evidence");
     for (d, class) in dispositions[3..].iter().zip([
         "fault",

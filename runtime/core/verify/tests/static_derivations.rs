@@ -540,8 +540,14 @@ fn run(plan: &ExecutablePlan, bit: i64, membership: bool) -> (Vec<u8>, Vec<u8>) 
             },
         );
     }
-    let clearance =
-        |facts: &[Atom]| Clearance::new(&make_principal(0, facts), &[], MemoPosition::default());
+    let clearance = |facts: &[Atom]| {
+        Clearance::new(
+            &make_principal(0, facts),
+            &[],
+            MemoPosition::default(),
+            None,
+        )
+    };
     let reader = clearance(&[Atom::User("alice".into()), Atom::User("bob".into())]);
     let public = clearance(&[]);
     let env = Environment {

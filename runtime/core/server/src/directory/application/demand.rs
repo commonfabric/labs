@@ -794,7 +794,12 @@ impl Requests {
                     Sponsor {
                         site,
                         sink: effects.specs().get(&binding.sink_id)?.clone(),
-                        installer: crate::describe::clearance_at(installer, classes, policy.time),
+                        installer: crate::describe::clearance_at(
+                            installer,
+                            classes,
+                            policy.time,
+                            None,
+                        ),
                         can_write: can_write(installer),
                         budget: rule.budget.clone(),
                         clock: ProviderExpiry::clock(

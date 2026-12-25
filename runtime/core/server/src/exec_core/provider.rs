@@ -66,13 +66,15 @@ impl projection::Read<'_> {
             self.labels,
             self.actor,
             self.policy.time.saturating_mul(1000).try_into()?,
+            self.policy.access.limit.as_ref(),
         )?;
         if policy.instance != *member.instance.as_bytes()
-            || !crate::describe::visible(
+            || !self.roots.sees(
+                self.actor,
                 self.store,
-                self.actor.principal,
                 self.labels,
                 member.instance,
+                self.policy.access.limit.as_ref(),
             )
         {
             return Err("Member unavailable".into());
@@ -727,6 +729,7 @@ impl BrowserBindings {
     pub(super) fn bind_local_roles(
         &self,
         plan: &ExecutablePlan,
+        access: Option<composition::SpaceAccess>,
         policy: &BrowserPolicy,
         reader: &BrowserSession,
         projection: &mut world::Projection,
@@ -737,7 +740,7 @@ impl BrowserBindings {
         let Some(live) = &self.directory_instances else {
             return Ok(());
         };
-        let Some(role) = policy.viewer_role.filter(|r| r.can_read()) else {
+        let Some(access) = access else {
             return Ok(());
         };
         if !plan.reads_membership() || plan.interface.requires.is_empty() {
@@ -772,9 +775,10 @@ impl BrowserBindings {
         }
         for id in handles.into_iter().filter(|&id| visible(id)) {
             let existence = instance_existence(source, classes, id, labels)?;
-            world
-                .instance_roles
-                .insert(id, (reader.principal.as_str().into(), role, existence));
+            world.instance_roles.insert(
+                id,
+                (reader.principal.as_str().into(), access.role(), existence),
+            );
         }
         Ok(())
     }
@@ -910,10 +914,13 @@ impl BrowserBindings {
         };
         // A session with a read grant also reads what its other person may.
         let granted = self.roots.has_read_grant(actor);
+        let limit = self.roots.limit(actor);
+        let own = move |labels: &LabelStore| {
+            crate::describe::clearance_at(actor.principal, labels, time, limit.as_ref())
+        };
         let admits = move |label: &Label, labels: &LabelStore| {
             FactoredLabel::try_from(label.clone()).is_ok_and(|shape| {
-                (granted
-                    || crate::describe::clearance_at(actor.principal, labels, time).allows(&shape))
+                (granted || own(labels).allows(&shape))
                     && self
                         .roots
                         .check_shapes(actor, labels, std::iter::once(Some(&shape)))
@@ -930,8 +937,9 @@ impl BrowserBindings {
         }
     }
 
-    /// Follows authenticated input edges in the reader's image. The provider
-    /// gets its own policies and dictionary, including the accepted event prefix.
+    /// Follows the authenticated input edges of the last instance of `trail` in
+    /// the reader's image. The provider gets its own policies and dictionary,
+    /// including the accepted event prefix.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compose_inputs(
         &self,
@@ -943,7 +951,7 @@ impl BrowserBindings {
         source: columns::Source,
         visible: &dyn Fn(Id) -> bool,
         mut demand: Option<&mut Demand>,
-        depth: usize,
+        trail: &Trail,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut arguments = BTreeMap::new();
         if !self.has_instances(policy.instance) {
@@ -994,9 +1002,6 @@ impl BrowserBindings {
             if !parent.dictionary.can_access_id(caller.clearance(), &mark)? {
                 continue;
             }
-            if depth >= 12 {
-                return Err("Instance reference depth exceeded".into());
-            }
             // The readers of the instance's space or the label of its existence,
             // once they are known.
             let mut audience = parent.dictionary.public();
@@ -1022,6 +1027,7 @@ impl BrowserBindings {
                         interface,
                         &mut audience,
                         demand.is_some(),
+                        trail,
                     )?
                 } else {
                     Err(UnavailableReason::Refused)
@@ -1098,13 +1104,14 @@ impl BrowserBindings {
                 .get(&PlanHash(edge.provider))
                 .is_some_and(|p| p.declaration().plan.interface.delegate.is_some());
             let mut sources = BTreeMap::new();
-            let unavailable_field = |parent: &mut world::Projection, field, path| {
+            let unavailable_field = |parent: &mut world::Projection, field, path, reason| {
                 let slot = (id, interface, Some(field));
                 let audience = passed_on(&mut parent.dictionary, &audience, path)?;
-                parent.world.member_values.remove(&slot);
-                parent.world.member_unavailable.insert(
+                crate::directory::application::unavailable_member(
+                    &mut parent.world,
                     slot,
-                    Datum::new(commonfabric_core_exec::Value::Bool(true), audience),
+                    audience,
+                    reason,
                 );
                 HostResult::Ok(())
             };
@@ -1121,7 +1128,8 @@ impl BrowserBindings {
                     let name = String::from_utf16(&required.name.current.to_utf16())?;
                     let passed = self.field_provider(edge, &name, &reach)?;
                     let Some(owner) = passed.owner else {
-                        unavailable_field(parent, field, passed.label)?;
+                        let reason = UnavailableReason::Refused;
+                        unavailable_field(parent, field, passed.label, reason)?;
                         continue;
                     };
                     let (_, _, fields) =
@@ -1158,11 +1166,16 @@ impl BrowserBindings {
             }
             let mut supplied = BTreeMap::new();
             for (edge, path, selected) in sources.into_values() {
-                let unavailable = |parent: &mut world::Projection| {
+                let unavailable = |parent: &mut world::Projection, reason| {
                     if let Some(members) = &selected {
-                        for &field in &members.fields {
-                            unavailable_field(parent, field, path.clone())?;
-                        }
+                        let known = passed_on(&mut parent.dictionary, &audience, path.clone())?;
+                        crate::directory::application::unavailable_members(
+                            &mut parent.world,
+                            (id, interface),
+                            members,
+                            &known,
+                            reason,
+                        );
                     } else {
                         crate::directory::application::unavailable_instance(
                             &mut parent.world,
@@ -1170,7 +1183,7 @@ impl BrowserBindings {
                             id,
                             interface,
                             audience.clone(),
-                            UnavailableReason::Refused,
+                            reason,
                         );
                     }
                     HostResult::Ok(())
@@ -1183,7 +1196,11 @@ impl BrowserBindings {
                         && self.installations.contains_key(&edge.instance)
                         && visible(provider_id)
                 }) else {
-                    unavailable(parent)?;
+                    unavailable(parent, UnavailableReason::Refused)?;
+                    continue;
+                };
+                let Some(trail) = trail.enter(edge.instance) else {
+                    unavailable(parent, UnavailableReason::Error)?;
                     continue;
                 };
                 let plan = provider.declaration().plan;
@@ -1193,9 +1210,10 @@ impl BrowserBindings {
                     labels,
                     actor,
                     policy.time.saturating_mul(1000).try_into()?,
+                    policy.access.limit.as_ref(),
                 )?
                 else {
-                    unavailable(parent)?;
+                    unavailable(parent, UnavailableReason::Refused)?;
                     continue;
                 };
                 let mut guard = worlds.project(
@@ -1215,7 +1233,7 @@ impl BrowserBindings {
                     source,
                     visible,
                     demand.as_deref_mut(),
-                    depth + 1,
+                    &trail,
                 )?;
                 let source = &mut *guard;
                 self.roots
@@ -1240,7 +1258,7 @@ impl BrowserBindings {
                     // A refused wish withdraws this provider. Continue tracking
                     // siblings so the consumer can recover in any order.
                     if demand.is_some() && error.is::<roots::WishRefused>() {
-                        unavailable(parent)?;
+                        unavailable(parent, UnavailableReason::Refused)?;
                         continue;
                     }
                     return Err(error);
@@ -1259,7 +1277,7 @@ impl BrowserBindings {
                     selected,
                     audience: audience.clone(),
                     path: path.clone(),
-                    role: nested.viewer_role.ok_or("Missing reader role")?,
+                    access: self.roots.access(actor).ok_or("Missing read access")?,
                 };
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.
@@ -1447,6 +1465,7 @@ pub(super) fn resolve_external_handles(
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
     is_read: &dyn Fn(InputId) -> bool,
     read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
+    trail: &Trail,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     if plan.interface.requires.is_empty() {
@@ -1487,11 +1506,12 @@ pub(super) fn resolve_external_handles(
         &mut handles,
     ))?;
     project_handles(
-        verified, world, session, labels, handles, homes, resolver, external, read,
+        verified, world, session, labels, handles, homes, resolver, external, read, trail,
     )
 }
 
-/// Projects each instance that has no projection yet into the world of its reader.
+/// Projects each instance that has no projection yet into the world of its reader,
+/// which is on the last level of `trail`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_handles(
     verified: &VerifiedPlan,
@@ -1506,6 +1526,7 @@ pub(super) fn project_handles(
     )
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
     mut read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
+    trail: &Trail,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     let mut resolved = Vec::new();
@@ -1538,6 +1559,7 @@ pub(super) fn project_handles(
                     interface,
                     &mut audience,
                     read.is_some(),
+                    trail,
                 )?,
                 None => Err(UnavailableReason::Refused),
             };

@@ -117,7 +117,7 @@ only a part of the change needs it.
 | 12.7a | A sub-pattern that fails loses only its place |  |  |  |
 | 13.9 | An export may have fewer readers than its space |  |  | Whoever may not read it loses the whole page until 1.5 |
 | 10.1 | Draw a person, a role, a space | [labs#11033](https://github.com/commonfabric/labs/pull/11033) |  |  |
-| 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
+| 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | Built. Saving a pattern and reading its source with a limit wait for 8.2 |
 
 One after the other, because they edit the same file: `views.rs` and `links.rs`:
 1.5, then 12.2. `event.rs`: 6.1, then 1.1, then 11.3. `state.rs`:

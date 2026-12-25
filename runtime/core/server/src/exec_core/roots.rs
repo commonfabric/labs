@@ -5,6 +5,7 @@ use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
+use super::composition::SpaceAccess;
 use crate::lifecycle::chain::Verified;
 use std::sync::{Mutex, RwLock};
 
@@ -141,10 +142,7 @@ impl Homes {
         for principal in [Some(actor), person].into_iter().flatten() {
             if let Some(home) = self.get(principal.0) {
                 for label in home.classes.values() {
-                    if (principal == actor
-                        || auth.is_some_and(|auth| auth.admits_read_label(label)))
-                        && class(&labels, label.clone()).is_err()
-                    {
+                    if class(&labels, label.clone()).is_err() {
                         missing.push(label.clone());
                     }
                 }
@@ -177,8 +175,7 @@ impl Homes {
             .filter(|w| w.source == WishSource::Home)
             .any(|w| own.is_none_or(|s| !s.exports(&w.name)));
         let root = self.get(person.0)?;
-        (fallback && auth.admits_read_home() && root.admits(|l| auth.admits_read_label(l)))
-            .then_some((person, root))
+        (fallback && auth.admits_read_home()).then_some((person, root))
     }
 
     /// Designates the home that `plan` reads. `parts` holds what its parts look
@@ -233,8 +230,7 @@ impl Homes {
             };
         }
         if let Some(root) = own
-            && verified
-                .is_none_or(|v| v.owner_metadata() && root.admits(|label| v.admits_label(label)))
+            && verified.is_none_or(Verified::owner_metadata)
         {
             world.wishes.designate(address, root.clone());
             return WishInputs {
@@ -335,7 +331,7 @@ impl WishInputs {
         wish: &WishSpec,
     ) -> ([u8; 32], Option<&'a Arc<Snapshot>>) {
         match wish.source {
-            WishSource::Space => (roots.space, roots.local.get(&actor.principal.0)),
+            WishSource::Space => (roots.space, roots.local_root(actor)),
             WishSource::Home => {
                 let root = self.home(&wish.name);
                 let profile = self.profile.as_ref().map(|(_, profile)| profile);
@@ -712,22 +708,6 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    fn admits(&self, allows: impl Fn(&Label) -> bool) -> bool {
-        if let SnapshotRows::Resident { reader, .. } = &self.rows
-            && let Some(directory) = &reader.selection.directory
-            && !directory
-                .reference_labels(reader.principal)
-                .iter()
-                .all(|shape| {
-                    let label = shape.as_ref().and_then(|s| portable_shape(s).ok());
-                    label.is_some_and(|l| allows(&l))
-                })
-        {
-            return false;
-        }
-        self.classes.values().all(allows)
-    }
-
     /// Binds the dynamic Home to the same sequenced image as local readers.
     pub(super) fn dynamic(
         core: &commonfabric_core_exec::space_instance::SpaceInstance,
@@ -1085,6 +1065,53 @@ impl Roots {
             .then_some(person)
     }
 
+    /// How a session reads this space, if it may.
+    pub(super) fn access(&self, actor: ActingSession) -> Option<SpaceAccess> {
+        let auth = self.sessions.get(&actor.id);
+        let for_person = auth.is_some_and(|auth| auth.live(crate::lifecycle::now()).is_ok())
+            && self.reader(actor).is_some();
+        let own = role(actor.principal, &self.roles)
+            .filter(|_| auth.is_none_or(|auth| auth.admits_space(&self.roles)));
+        SpaceAccess::new(own, for_person)
+    }
+
+    /// The labels that the session's profile or the person whom it reads for may
+    /// read here (IDENT-24). It asks no limit: the values of an instance's inputs
+    /// keep their labels, and the limits apply to those.
+    pub(super) fn admits(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        time: u64,
+    ) -> impl Fn(&FactoredLabel) -> bool + use<> {
+        let readers = [Some(actor.principal), self.reader(actor)]
+            .into_iter()
+            .flatten();
+        let readers: Vec<_> = readers
+            .map(|reader| crate::describe::clearance_at(reader, labels, time, None))
+            .collect();
+        move |label| readers.iter().any(|reader| reader.allows(label))
+    }
+
+    /// Whether the session may know of an instance.
+    pub(super) fn sees(
+        &self,
+        actor: ActingSession,
+        store: &Store,
+        labels: &LabelStore,
+        instance: Id,
+        limit: Option<&ReadLimit>,
+    ) -> bool {
+        let visible = |reader, limit: Option<&ReadLimit>| {
+            crate::describe::visible(store, reader, labels, instance, limit)
+        };
+        visible(actor.principal, limit)
+            || self.reader(actor).is_some_and(|person| {
+                let auth = self.sessions.get(&actor.id);
+                visible(person, auth.and_then(|auth| auth.limit_as(person)).as_ref())
+            })
+    }
+
     /// The person whom a policy names as the current one: the actor, or the person
     /// that the session reads for if the actor may not read here.
     pub(super) fn current_person(&self, actor: ActingSession) -> PrincipalId {
@@ -1136,10 +1163,13 @@ impl Roots {
                 )
                 .map(|(p, _)| p)
         }) {
-            let fact = Atom::User(subject(person));
-            policy.access.facts.push(fact.clone());
-            policy.access.display.push(fact);
+            policy.access.granted = Some(auth.reading_as(person, self.space, &self.roles));
         }
+    }
+
+    /// The limit that the session states for what it reads here.
+    pub(super) fn limit(&self, actor: ActingSession) -> Option<ReadLimit> {
+        self.sessions.get(&actor.id)?.limit(self.space, &self.roles)
     }
 
     // A grant for the home must never enlarge access to the consumer's
@@ -1217,6 +1247,17 @@ impl Roots {
         self.designate(actor, plan, world)
     }
 
+    /// The main page of this space as the session reads it: with its own role, or
+    /// for the person who lets it read as that person (IDENT-24). A limit that the
+    /// readers of the space exceed leaves none (IDENT-17), as it does for a page.
+    pub(super) fn local_root(&self, actor: ActingSession) -> Option<&Arc<Snapshot>> {
+        let auth = self.sessions.get(&actor.id);
+        self.local
+            .get(&actor.principal.0)
+            .filter(|_| auth.is_none_or(|auth| auth.admits_space(&self.roles)))
+            .or_else(|| self.local.get(&self.reader(actor)?.0))
+    }
+
     /// Attaches the roots that a part reads. Parameters that the page has bound
     /// stay as they are.
     fn designate(
@@ -1226,7 +1267,8 @@ impl Roots {
         world: &mut World,
     ) -> WishInputs {
         world.wishes.reset(self.space);
-        if let Some(root) = self.local.get(&actor.principal.0) {
+        let local = self.local_root(actor).cloned();
+        if let Some(root) = &local {
             world.wishes.designate(self.space, root.clone());
         } else {
             world.wishes.no_root(self.space);
@@ -1238,7 +1280,7 @@ impl Roots {
             &[],
             world,
         );
-        inputs.local = self.local.get(&actor.principal.0).cloned();
+        inputs.local = local;
         inputs
     }
 
@@ -1517,6 +1559,7 @@ impl BrowserBindings {
                     principal,
                 },
                 0,
+                None,
             )?
             else {
                 continue;
@@ -1621,7 +1664,8 @@ pub(crate) fn check_local_labels(
     )
 }
 
-fn check_local_shapes<'a>(
+/// The same for labels that need no class.
+pub(crate) fn check_local_shapes<'a>(
     auth: &Verified,
     direct: Option<PrincipalId>,
     reader: Option<PrincipalId>,
@@ -1636,15 +1680,15 @@ fn check_local_shapes<'a>(
     if shapes.peek().is_none() {
         return Ok(());
     }
-    let direct = direct.map(|p| crate::describe::clearance_at(p, labels, time));
-    let delegated = reader.map(|p| crate::describe::clearance_at(p, labels, time));
+    let clearance = |person| {
+        let limit = auth.limit_as(person);
+        crate::describe::clearance_at(person, labels, time, limit.as_ref())
+    };
+    let readers = [direct, reader].map(|person| person.map(clearance));
     for shape in shapes {
         let shape = shape.ok_or("Missing label class")?;
-        let label = portable_shape(shape)?;
-        let own = direct.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_label(&label);
-        let via_person =
-            delegated.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_read_label(&label);
-        if !own && !via_person {
+        portable_shape(shape)?;
+        if !readers.iter().flatten().any(|reader| reader.allows(shape)) {
             return Err("Read outside delegation scope".into());
         }
     }
