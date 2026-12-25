@@ -29,7 +29,7 @@ pub struct FirstRows {
 
 #[derive(Default)]
 struct Derived {
-    source: Option<(RelationKey, [u8; 32], Index, Index)>,
+    source: Option<(RelationKey, [u8; 32], Index, Index, u32)>,
     epoch: Option<u64>,
     time: i64,
     position: u64,
@@ -327,6 +327,7 @@ impl Read<'_> {
             *self.indexes.owner,
             self.indexes.grouped,
             self.indexes.ordered,
+            snapshot.layout_version()?,
         ));
         let epoch = snapshot.stable_epoch();
         let mut state = if let Some(mut state) = held.take()
