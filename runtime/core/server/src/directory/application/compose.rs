@@ -2170,9 +2170,10 @@ impl Live {
                 if let Some(address) = external {
                     self.application.cuts.borrow_mut().insert(address.space);
                 }
-                None
             }
+            None => {}
         }
+        Err(self.absence(external))
     }
 
     /// Projects the instances that wishes of `reader` return into its world.
@@ -2216,11 +2217,12 @@ impl Live {
                     (&mut *labels, &mut *dependencies),
                     trail,
                 );
-                if let Some(expiry) = self.available(external, projected) {
-                    expires.include(expiry);
-                } else {
-                    let reason = self.absence(external);
-                    unavailable_instance(&mut host.world, reader, id, interface, audience, reason);
+                match self.available(external, projected) {
+                    Ok(expiry) => expires.include(expiry),
+                    Err(reason) => {
+                        let world = &mut host.world;
+                        unavailable_instance(world, reader, id, interface, audience, reason);
+                    }
                 }
             }
         }
@@ -2372,18 +2374,12 @@ impl Live {
                         (&mut current.labels, &mut current.dependencies),
                         trail,
                     );
-                    if let Some(expiry) = self.available(external, projected) {
-                        current.provider_expiry.include(expiry);
-                    } else {
-                        let reason = self.absence(external);
-                        unavailable_instance(
-                            &mut host.world,
-                            &d.plan,
-                            id,
-                            interface,
-                            audience,
-                            reason,
-                        );
+                    match self.available(external, projected) {
+                        Ok(expiry) => current.provider_expiry.include(expiry),
+                        Err(reason) => {
+                            let world = &mut host.world;
+                            unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                        }
                     }
                     current.home_inputs.extend(
                         program
