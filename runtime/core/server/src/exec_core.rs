@@ -797,11 +797,12 @@ fn checked<T>(result: Result<T, commonfabric_core_exec::Refusal>) -> HostResult<
 }
 
 fn encode_first(
-    first: &CheckedFirst,
+    first: &mut CheckedFirst,
     expose: &dyn Fn(&Label) -> Label,
 ) -> HostResult<FirstMessage> {
-    let bytes =
-        commonfabric_core_abi::encode_first_for(first, expose).ok_or("Invalid first encoding")?;
+    let bytes = first
+        .encode_with(|first| commonfabric_core_abi::encode_first_for(first, expose))
+        .ok_or("Invalid first encoding")?;
     let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
         return Err("Expected first".into());
     };
@@ -1971,18 +1972,19 @@ impl BrowserBindings {
             session: &peer.session,
             policy: &policy,
         };
-        let checked_first = with_release_reader(reader.clone(), || {
-            release.first_views(
-                &first,
-                &support,
-                &classes,
-                request.include_changes,
-                projected,
-            )
+        let verified_plans = first
+            .plans
+            .iter()
+            .filter_map(|plan| Some((plan.hash, self.assets.entries.get(&plan.hash)?)))
+            .map(|(hash, asset)| (hash, asset.installed.clone()))
+            .collect::<Vec<_>>();
+        let paint = request.include_changes.then_some(verified_plans.as_slice());
+        let mut checked_first = with_release_reader(reader.clone(), || {
+            release.first_views(&first, &support, &classes, paint, projected)
         })
         .map_err(|error| Failure::new("first_views", error))?;
         let reply = encode_first(
-            &checked_first,
+            &mut checked_first,
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
         )?;
         checked(peer.recipient.admit(&checked_first))?;
@@ -2497,10 +2499,10 @@ impl BrowserBindings {
                         .into_iter()
                         .collect::<Vec<_>>();
                     let empty = demand.empty_views();
-                    let checked_first = checked(with_release_reader(reader.clone(), || {
-                        release.first_views(&first, &[], &bindings, false, empty)
+                    let mut checked_first = checked(with_release_reader(reader.clone(), || {
+                        release.first_views(&first, &[], &bindings, None, empty)
                     }))?;
-                    let reset = encode_first(&checked_first, &expose)?;
+                    let reset = encode_first(&mut checked_first, &expose)?;
                     match action {
                         Reset::Retire => replacements.push(reset),
                         Reset::Withdraw => {
