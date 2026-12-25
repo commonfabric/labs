@@ -285,6 +285,7 @@ export default pattern((s: PatternState<State>) => {
   return { sent: s.sent, [UI]: <main>
     <button onClick={add(s)}>Add</button>
     {s.orders.map((order) => <div>
+      <p>{order.name}</p>
       <button data-ui-pattern="Orders" data-ui-event-integrity="Orders" data-ui-action="Send"
         discloses={[order.name]} onClick={() => post({ code: order.code })}>Send</button>
     </div>)}
