@@ -115,7 +115,7 @@ pub(super) async fn instance(
 
 /// Sends an event again for as long as another turn holds a provider's space.
 /// The server says when.
-async fn invoke_when_free(owner: &mut Socket, request: EventMessage) -> FrameMessage {
+pub(super) async fn invoke_when_free(owner: &mut Socket, request: EventMessage) -> FrameMessage {
     loop {
         let reply = invoke(owner, request.clone()).await;
         let Outcome::Busy { retry_after_ms } = reply.outcomes[0].kind else {

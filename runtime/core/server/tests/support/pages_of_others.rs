@@ -3,7 +3,9 @@
 //! that is always there reaches the page like its own values, through the queue.
 
 use super::{
-    instance_bindings::{address, alice, field_reference, instance, open_view, pattern, text},
+    instance_bindings::{
+        address, alice, field_reference, instance, invoke_when_free, open_view, pattern, text,
+    },
     part_lookups::{paint, paints},
     *,
 };
@@ -107,14 +109,40 @@ struct Tab {
 
 impl Tab {
     async fn open(server: &Server, person: u8, app: Space, lock: &PlanLock) -> Self {
+        let socket = Self::connect(server, person).await;
+        Self::load(socket, person, app, lock, false).await
+    }
+
+    async fn connect(server: &Server, person: u8) -> Socket {
         // A connection of another kind gets rows, which the browser cannot read.
         let url = format!("ws://{}/ws", server.addr);
-        let (mut socket, _) = socket::open_with_reader(url, person, socket::browser(), None).await;
+        let kind = socket::browser();
+        socket::open_with_reader(url, person, kind, None).await.0
+    }
+
+    /// Opens a page on a connection. The server can add its drawing of the page.
+    async fn load(
+        mut socket: Socket,
+        person: u8,
+        app: Space,
+        lock: &PlanLock,
+        drawn: bool,
+    ) -> Self {
         let request = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
-        let first = open_view(&mut socket, request).await;
-        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        let Ok(ClientMessage::Subscribe(mut request)) = ClientMessage::decode(&request) else {
+            panic!("a subscription")
+        };
+        request.include_changes = drawn;
+        let request = ClientMessage::Subscribe(request).encode().unwrap();
+        let reply = open_view(&mut socket, request).await;
+        let ServerMessage::First(first) = &reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(first.changes.is_some(), drawn);
         let mut core = Core::default();
-        let painted = paint(&mut core, &first.encode().unwrap());
+        // The browser paints the drawing itself, and its core only the rest.
+        let mut painted = first.changes.clone().unwrap_or_default();
+        painted.extend(paint(&mut core, &reply.encode().unwrap()));
         Self {
             person,
             socket,
@@ -125,6 +153,12 @@ impl Tab {
 
     /// Waits until the page has painted a text, and forgets what it painted.
     async fn shows(&mut self, text: &str) {
+        self.painted(text).await;
+        self.painted.clear();
+    }
+
+    /// Waits until the page has painted a text.
+    async fn painted(&mut self, text: &str) {
         while !paints(&self.painted, text) {
             let limit = std::time::Duration::from_secs(20);
             let message = match timeout(limit, self.socket.next()).await {
@@ -142,7 +176,6 @@ impl Tab {
             };
             self.painted.extend(paint(&mut self.core, &message));
         }
-        self.painted.clear();
     }
 }
 
@@ -234,6 +267,42 @@ async fn a_personal_press_computes_only_the_pages_of_that_person() {
         .await
         .shows("mine 4")
         .await;
+    server.stop().await;
+}
+
+/// The first answer can hold the server's drawing of the page. Changes that come
+/// before, during and after that answer all reach the page.
+#[tokio::test]
+async fn a_page_that_opens_during_presses_shows_all_of_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let Poll {
+        mut owner,
+        app,
+        lock,
+        ..
+    } = poll(&server).await;
+    let mut other = server.connect(3).await;
+    let mut same = server.connect(4).await;
+    // The numbers have one digit, so that no text is a part of a later one.
+    for n in 1..=9 {
+        let page = Tab::connect(&server, 4).await;
+        let votes = unit_event(&mut owner, app, "vote", 10 + n).await;
+        let theirs = unit_event(&mut other, app, "count", 30 + n).await;
+        let own = unit_event(&mut same, app, "count", 50 + n).await;
+        let presses = async {
+            tokio::time::sleep(std::time::Duration::from_millis(u64::from(n - 1) * 2)).await;
+            let vote = invoke_when_free(&mut owner, votes).await;
+            let count = invoke_when_free(&mut other, theirs).await;
+            [vote, count, invoke_when_free(&mut same, own).await]
+        };
+        let (mut page, replies) = tokio::join!(Tab::load(page, 4, app, &lock, true), presses);
+        for reply in &replies {
+            assert_eq!(result(reply), &Value::Unit);
+        }
+        page.painted(&format!("{n} votes")).await;
+        page.painted(&format!("mine {n}")).await;
+    }
     server.stop().await;
 }
 
