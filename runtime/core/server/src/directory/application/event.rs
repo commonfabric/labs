@@ -3909,7 +3909,6 @@ impl Execution<'_> {
                 .map(|k| (relation_key(k.relation), *k.id.as_bytes()));
             let rows = self
                 .core
-                .ok_or(ReasonClass::Invalid)?
                 .branch_rows(actor, view.branch_id, &clearance, keys)
                 .map_err(|_| ReasonClass::NotFound)?;
             contextual.extend(rows.into_iter().map(|(key, row)| ((key, row.id), row)));

@@ -520,6 +520,26 @@ pub(crate) fn local_bindings(
     })
 }
 
+/// The columns that the inputs of the configured instance `owner` read under a
+/// plan that is not the installed one. `lock` and `bindings` are those of the
+/// branch that has the plan.
+pub(crate) fn branch_columns(
+    store: &Store,
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    owner: Id,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> HostResult<Vec<[u32; 3]>> {
+    let known = match store.installation(plan.header.lineage)? {
+        Some(bytes) => crate::persistence::decode::<Installation>(&bytes)?.members,
+        None => Default::default(),
+    };
+    let inputs = crate::directory::application::input_columns(plan, lock, bindings)
+        .ok_or("Invalid root columns on a branch")?;
+    let members = member_collections(plan, &inputs, &store.space_identity()?, owner, &known)?;
+    Ok(columns(&inputs, &members).collect())
+}
+
 /// Recovers the root bindings from the same durable installation as the plan.
 pub(crate) fn bindings(
     store: &Store,

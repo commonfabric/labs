@@ -56,6 +56,15 @@ impl Ui {
         })
     }
 
+    /// The state of a configured instance whose inputs read these columns.
+    pub(super) fn with_inputs(inputs: Vec<[u32; 3]>) -> Self {
+        Self {
+            inputs: Some(inputs),
+            edits: Default::default(),
+            returned: Default::default(),
+        }
+    }
+
     pub(super) fn supplied(&self, store: &Store, actor: PrincipalId) -> Option<u32> {
         let label = FactoredLabel::try_from(event::authored(actor)).ok()?;
         LabelStore::open(store).ok()?.find_class(&label)

@@ -3,7 +3,8 @@
 
 use super::{
     cross_space_verbs::{described, holds},
-    refused_plans::{App, Desk, PAGE},
+    part_lookups,
+    refused_plans::{App, Desk, PAGE, replace_on},
     *,
 };
 
@@ -259,6 +260,85 @@ async fn a_merge_knows_the_creator_of_an_instance() {
         merge(&mut desk, branch, 1).await;
         assert!(gets(&mut desk, app.address, "kept", None, "for the creator").await);
     }
+    desk.server.stop().await;
+}
+
+/// The installation of a root page describes its plan on the main line. A version that is
+/// saved on the branch has a field that this plan does not have.
+#[tokio::test]
+async fn an_event_writes_a_field_that_a_save_on_its_branch_added() {
+    let (mut desk, root) = Desk::rooted(LOOK).await;
+    let source = LOOK
+        .replace("type State = {", "type State = {level:Default<number,0>;")
+        .replace(
+            "export const Page",
+            "const raise = handler<void,State>((_,s)=>{s.level = s.level + 7;});\nexport const Page",
+        )
+        .replace("add:add(s),", "add:add(s), raise:raise(s), level:s.level,");
+    let branch = desk.branch().await;
+    let (saved, _) = replace_on(&mut desk, &root, &source, Some(branch)).await;
+    let SaveResult::Accepted {
+        plan_hash, lock, ..
+    } = saved
+    else {
+        panic!("{saved:?}")
+    };
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let mut raise = unit_event(&mut desk.owner, root.address, "add", desk.events + 1).await;
+    desk.next();
+    raise.handler = lock.exports.active["verb:entry#Page.raise"];
+    raise.plan = Some(plan_hash);
+    let raise = ClientMessage::Event(raise).encode_scoped(Some(branch));
+    let reply = exchange(&mut desk.owner, raise.unwrap()).await;
+    let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert_eq!(result(&reply), &Value::Unit);
+    let level = lock.views.active["entry#Page.level"];
+    for at in [Some(branch), None] {
+        if at.is_none() {
+            merge(&mut desk, branch, 2).await;
+        }
+        let read = rows(&mut desk.owner, root.address, level, at).await;
+        assert_value(&read, Value::Number(7f64.to_bits()));
+    }
+    desk.server.stop().await;
+}
+
+const GREET: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>; title?:Wish<string,"home","title">};
+const add = handler<void,State>((_,s)=>{s.items.push({title:s.title ?? "nobody"});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), count:s.items.length, titles:s.items.map(i=>i.title), [UI]:<p>{s.items.length}</p>
+}));
+"#;
+
+/// Person 3 presses on a branch, and their Home offers no title. Person 2 merges it with a
+/// session that reads for person 1, whose Home offers one.
+#[tokio::test]
+async fn a_merge_reads_nothing_that_only_the_merging_session_was_lent() {
+    let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let app = desk.install(GREET).await;
+    for owner in [2, 3] {
+        let grant = SpaceVerb::Grant(person(owner), Role::Owner);
+        let n = desk.next();
+        commit(&mut desk.owner, desk.space, n, grant).await;
+    }
+    part_lookups::home(&desk.server, &mut desk.owner).await;
+    let own = part_lookups::HOME.replace(" title:s.title,", "");
+    desk.owner = desk.server.connect(3).await;
+    let sources = [(3, own.as_str()), (13, part_lookups::PROFILE)];
+    part_lookups::offer(&desk.server, 3, &mut desk.owner, sources).await;
+    let branch = desk.branch().await;
+    press_on_branch(&mut desk, app.address, "add", branch).await;
+
+    let grant = observations::read_grant(1, false);
+    let url = format!("ws://{}/ws", desk.server.addr);
+    let kind = socket::browser();
+    desk.owner = socket::open_with_reader(url, 2, kind, Some(&grant)).await.0;
+    merge(&mut desk, branch, 1).await;
+    assert!(gets(&mut desk, app.address, "titles", None, "nobody").await);
+    assert!(!gets(&mut desk, app.address, "titles", None, "Ada").await);
     desk.server.stop().await;
 }
 

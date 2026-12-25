@@ -90,7 +90,13 @@ impl Execution<'_> {
             .filter(|provider| provider.existence == Default::default())
         else {
             let mut reader = live.reader.borrow_mut();
-            if let Some(Offer::NoRoot) = Offer::read(&mut reader, live, None, names[0]) {
+            if let Some(Offer::NoRoot) = Offer::read(
+                &mut reader,
+                &live.core,
+                &live.application.plans,
+                None,
+                names[0],
+            ) {
                 world.wishes.no_root(live.core.space_id());
             }
             return Ok(());

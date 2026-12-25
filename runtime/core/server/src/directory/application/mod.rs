@@ -889,6 +889,7 @@ impl Execution<'_> {
         };
         let ui = installed.ui.as_ref().or(root.as_ref());
         let configured = ui.is_some_and(Ui::configured);
+        let mut branch_ui = None;
         let other_owners = if configured {
             reader
                 .read(|s| s.instance_owners(plan.header.lineage))
@@ -1153,6 +1154,17 @@ impl Execution<'_> {
                 .ok()?;
             if configured && inputs::member_input(plan).is_some() {
                 member_branch = Some(branch);
+            }
+            // The installation describes the plan of the main line. The branch or a
+            // later save can have another one (LIFE-21).
+            if configured
+                && core.store().active_plan(plan.header.lineage).ok()? != Some(installed.hash)
+                && let Some(lock) = &installed.lock
+            {
+                let lock = PlanLock::parse(std::str::from_utf8(lock).ok()?).ok()?;
+                let id = Id::from_bytes(instance);
+                let inputs = install::branch_columns(core.store(), plan, &lock, id, &bindings);
+                branch_ui = Some(Ui::with_inputs(inputs.ok()?));
             }
             let position = view.event_count as u64;
             (
@@ -1515,7 +1527,7 @@ impl Execution<'_> {
         }
         if uses_roles {
             inputs::bind_roster(plan, &roles, &mut policy, &store, actor)?;
-        } else if let Some(ui) = ui {
+        } else if let Some(ui) = branch_ui.as_ref().or(ui) {
             ui.bind(plan, &mut policy, &store, actor)?;
         } else if inputs::uses_principal(plan)
             || plan.policies.values().any(|p| {
@@ -2021,9 +2033,17 @@ impl Execution<'_> {
                 }
             }
             let homes = &self.application.homes;
+            // Another owner's session can merge the events of this person. A Home
+            // that it was lent does not count for them.
+            let verified = peer
+                .filter(|p| {
+                    p.session.principal == actor
+                        || p.verified.unrestricted() && !p.verified.has_read_grant()
+                })
+                .map(|p| &p.verified);
             let fallback = homes.attach(
                 actor,
-                peer.map(|p| &p.verified),
+                verified,
                 plan,
                 &installed.plan.parts.lookups,
                 &mut world,

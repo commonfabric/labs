@@ -401,7 +401,7 @@ async fn replace(desk: &mut Desk, app: &App, source: &str) -> (SaveResult, Optio
     replace_on(desk, app, source, None).await
 }
 
-async fn replace_on(
+pub(super) async fn replace_on(
     desk: &mut Desk,
     app: &App,
     source: &str,
