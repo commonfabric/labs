@@ -41,7 +41,7 @@ mod text;
 mod view;
 use crate::LinkedPlan;
 use crate::types::matches::Group;
-use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
+use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
 use first_rows::{Columns, FirstRows};
 use function::{Binding, Frame, Value};
@@ -796,7 +796,15 @@ pub(crate) fn build(
         let (artifact, debug_frame, blank) = emit::with_debug(plan, debug, &imports, |verified| {
             blank_control(private_texts, verified)
         })
-        .map_err(|e| error("PLAN-7", format!("invalid executable: {e:?}")))?;
+        .map_err(|e| match e {
+            emit::EmitError::Invalid(PlanRejection::UndisclosedArgument) => error(
+                "LANG-122",
+                "a reviewed control sends a value that it does not disclose. Show the value in \
+                 the same template and list it in `discloses`, or send what the person entered"
+                    .into(),
+            ),
+            _ => error("PLAN-7", format!("invalid executable: {e:?}")),
+        })?;
         if let Some(blank) = blank {
             return Err(blank);
         }

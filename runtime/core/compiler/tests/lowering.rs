@@ -6512,12 +6512,12 @@ export default pattern((s:PatternState<State>)=>{
     accepted(&request(
         &source.replace("message:e.message", "message:s.title"),
     ));
-    assert!(matches!(
-        parity(&request(
-            &source.replace("message:e.message", "message:s.saved")
-        )),
-        CompileResponse::Rejected(_)
-    ));
+    let undisclosed = source.replace("message:e.message", "message:s.saved");
+    assert!(
+        refused(&request(&undisclosed), "LANG-122")
+            .message
+            .contains("does not disclose")
+    );
 }
 
 #[test]
@@ -6550,6 +6550,10 @@ fn an_event_arrow_says_what_it_cannot_do() {
         ),
         (
             "<cf-message-input oncf-send={(e)=>send(e)}/>",
+            "Name each field that the handler takes",
+        ),
+        (
+            "<cf-code-editor $value={s.body} oncf-selection-change={(e)=>place({round:s.round,x:e.detail})}/>",
             "Name each field that the handler takes",
         ),
         (
