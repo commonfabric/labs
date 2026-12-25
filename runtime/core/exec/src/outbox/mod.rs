@@ -332,6 +332,10 @@ impl OutboxCheck<'_> {
             .get(&request.sink_id)
             .filter(|sink| sink.sink_id == request.sink_id && sink.serves(&roles))
             .ok_or(gone)?;
+        // The service may have done what an earlier attempt asked for.
+        if request.state == State::Pending && request.attempt > 0 && !sink.idempotent {
+            return Err(Failure::Destination);
+        }
         let labels = current_labels(store).map_err(|_| Failure::Denied)?;
         let source = source_label(&labels, request.request_label).ok_or(Failure::Denied)?;
         if !sink.fits(&source) || sink.stamp(&source) != request.binding.response_label {

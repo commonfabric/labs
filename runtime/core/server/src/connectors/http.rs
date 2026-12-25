@@ -439,15 +439,31 @@ impl Endpoint {
 
     /// How many bytes at the end of `pending` may be the start of a credential,
     /// also with the escapes of JSON. An escape writes one byte of it with six, or
-    /// with a few more where a string is JSON again. The whole answer is checked
-    /// at its end, so a longer spelling is not stored either.
+    /// with more where a string is JSON again, because that doubles the
+    /// backslashes. From a run of `DEEPEST` backslashes on, no part of the answer
+    /// is shown before its end, when the whole of it is checked.
     fn withheld(&self, pending: &[u8]) -> usize {
-        const LONGEST_ESCAPE: usize = 8;
-        let longest = self.secrets.iter().map(Vec::len).max().unwrap_or(0);
-        let first = pending.len().saturating_sub(longest * LONGEST_ESCAPE);
-        (first..pending.len())
-            .find(|&at| self.starts_credential(&pending[at..]))
-            .map_or(0, |at| pending.len() - at)
+        const DEEPEST: usize = 32;
+        const LONGEST_ESCAPE: usize = DEEPEST + "u0000".len();
+        let Some(longest) = self.secrets.iter().map(Vec::len).max() else {
+            return 0;
+        };
+        let mut runs = pending.windows(DEEPEST);
+        let end = runs.position(|run| run.iter().all(|byte| *byte == b'\\'));
+        let end = end.unwrap_or(pending.len());
+        let first = end.saturating_sub(longest * LONGEST_ESCAPE);
+        // Any other byte stands for itself, and no credential begins with it.
+        let can_start = |byte: &u8| {
+            *byte == b'\\'
+                || self
+                    .secrets
+                    .iter()
+                    .any(|secret| secret.first() == Some(byte))
+        };
+        let start = (first..end)
+            .filter(|&at| can_start(&pending[at]))
+            .find(|&at| self.starts_credential(&pending[at..end]));
+        pending.len() - start.unwrap_or(end)
     }
 
     /// Whether the credential of this endpoint can continue where `part` ends.
@@ -868,6 +884,13 @@ mod tests {
         let credential = HeaderValue::from_static("Bearer token-1");
         config.headers.insert("authorization", credential);
         let endpoint = Endpoint::new(config).unwrap();
+        // A string of JSON in others, with every character as an escape.
+        let spelled = |backslashes: usize| {
+            let characters = "token".bytes();
+            let escapes = characters.map(|c| format!("{}u{c:04x}", r"\".repeat(backslashes)));
+            format!("a {}", escapes.collect::<String>())
+        };
+        let (deep, deeper) = (spelled(16), spelled(64));
         for (pending, shown) in [
             ("a tok", "a "),
             ("a token-2", "a token-2"),
@@ -879,6 +902,8 @@ mod tests {
             (r"a \", "a "),
             (r"a\nb", r"a\nb"),
             (r"a \u0062ok", r"a \u0062ok"),
+            (&deep, "a "),
+            (&deeper, "a "),
         ] {
             let withheld = endpoint.withheld(pending.as_bytes());
             assert_eq!(&pending[..pending.len() - withheld], shown, "{pending}");
