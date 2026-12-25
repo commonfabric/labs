@@ -2,10 +2,11 @@
 //! between them doubles with each note.
 
 use super::{
-    instance_bindings::{instance, pattern, text},
+    instance_bindings::{instance, invoke_when_free, pattern, text},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_protocol::argument::{Argument, encode_arguments};
 use commonfabric_core_server::directory::COMPOSITIONS;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -15,7 +16,7 @@ const NOTE: &str = r#"
 import {handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type PatternState,type RequiresOwner} from "@commonfabric/pattern-language";
 type Note = InstanceRef<{shown:string}>;
 type State = {title:string;notes:Default<{note:Note}[],[]>};
-const link = handler<RequiresOwner<{note:Note}>,State>(({note},s)=>{s.notes.push({note});});
+const link = handler<RequiresOwner<{notes:Note[]}>,State>(({notes},s)=>{for(const note of notes) s.notes.push({note});});
 export const Page = pattern((s:PatternState<State>)=>({
     link:link(s),
     shown:s.title+s.notes.map(n=>isUnavailable(n.note.shown)?"-":"+").join(""),
@@ -27,39 +28,30 @@ struct Notes {
     owner: Socket,
     lock: PlanLock,
     apps: Vec<Space>,
-    events: u64,
 }
 
 impl Notes {
-    async fn new(server: &Server, count: u8) -> Self {
+    async fn new(server: &Server, source: &str, count: u8) -> Self {
         let (mut owner, space) = setup(server).await;
-        let lock = pattern(&mut owner, space, NOTE, 1).await;
+        let lock = pattern(&mut owner, space, source, 1).await;
         let mut apps = vec![];
         for n in 0..count {
             let title = [("title", text(&format!("note {n} ")))];
             apps.push(instance(&mut owner, space, &lock, 10 + n, &title).await);
         }
-        Self {
-            owner,
-            lock,
-            apps,
-            events: 0,
-        }
+        Self { owner, lock, apps }
     }
 
-    async fn link(&mut self, from: usize, to: usize) {
+    async fn link(&mut self, from: usize, to: impl IntoIterator<Item = usize>) {
+        let notes = to.into_iter().map(|n| Argument::Handle(self.apps[n].1));
+        let notes = Argument::Array(notes.collect());
         let mut event = unit_event(&mut self.owner, self.apps[from], "link", 0).await;
-        self.events += 1;
-        event.client_event_id = [[0xee; 24].as_slice(), &self.events.to_le_bytes()].concat();
-        event.arguments = arguments(&[(1, Value::Ref(self.apps[to].1))].into()).unwrap();
-        loop {
-            let reply = invoke(&mut self.owner, event.clone()).await;
-            let Outcome::Busy { retry_after_ms } = reply.outcomes[0].kind else {
-                assert_eq!(result(&reply), &Value::Unit);
-                return;
-            };
-            tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
-        }
+        event.client_event_id = vec![100 + u8::try_from(from).unwrap(); 32];
+        event.arguments = encode_arguments(&[(0, notes)].into()).unwrap();
+        assert_eq!(
+            result(&invoke_when_free(&mut self.owner, event).await),
+            &Value::Unit
+        );
     }
 
     /// Opens the page of a note, and returns its rows with the number of
@@ -88,12 +80,10 @@ async fn a_page_composes_each_linked_instance_once_and_shows_them_all() {
     for count in [8, 14, 18, 24] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
-        let mut notes = Notes::new(&server, count).await;
+        let mut notes = Notes::new(&server, NOTE, count).await;
         let count = usize::from(count);
         for from in (0..count).rev() {
-            for to in from + 1..count {
-                notes.link(from, to).await;
-            }
+            notes.link(from, from + 1..count).await;
         }
         let (rows, composed) = notes.open(&server, 0).await;
         let other = |n: &usize| {
@@ -118,9 +108,9 @@ async fn a_page_composes_each_linked_instance_once_and_shows_them_all() {
 async fn a_cycle_is_cut_for_the_path_that_it_is_on_and_for_no_other() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let mut notes = Notes::new(&server, 4).await;
+    let mut notes = Notes::new(&server, NOTE, 4).await;
     // Notes 1 and 2 link to each other, and note 3 is linked by both.
-    for (from, to) in [(1, 2), (1, 3), (2, 1), (2, 3), (0, 1), (0, 2), (0, 3)] {
+    for (from, to) in [(1, vec![2, 3]), (2, vec![1, 3]), (0, vec![1, 2, 3])] {
         notes.link(from, to).await;
     }
     let (rows, _) = notes.open(&server, 0).await;
@@ -133,4 +123,100 @@ async fn a_cycle_is_cut_for_the_path_that_it_is_on_and_for_no_other() {
         assert_value(&rows, text(shown));
     }
     server.stop().await;
+}
+
+/// A page reads one note through an open reference and through one that only its
+/// owner may know of. What each path gives keeps the label of that path.
+#[tokio::test]
+async fn a_note_has_the_label_of_the_path_that_it_was_read_through() {
+    const TITLED: &str = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
+"#;
+    const LINK: &str = r#"
+import {pattern,type Confidential,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+export const Page = pattern(({note}:PatternState<{note:NOTE}>)=>({title:note.title}));
+"#;
+    const PAGE: &str = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Titled = InstanceRef<{title:string}>;
+type State = {open:Titled;hidden:Titled;log:Default<string,"empty">};
+const copyOpen = handler<void,State>((_,s)=>{s.log=s.open.title;});
+const copyHidden = handler<void,State>((_,s)=>{s.log=s.hidden.title;});
+export const Page = pattern((s:PatternState<State>)=>({
+    copyOpen:copyOpen(s), copyHidden:copyHidden(s),
+    openTitle:s.open.title, hiddenTitle:s.hidden.title, log:s.log
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let mut reader = server.connect(2).await;
+    commit(
+        &mut owner,
+        space,
+        1,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let titled = pattern(&mut owner, space, TITLED, 2).await;
+    let title = [("title", text("shared title"))];
+    let note = instance(&mut owner, space, &titled, 3, &title).await;
+    let link = LINK.replace("OWNER", &did(&id(1)));
+    let titled = "InstanceRef<{title:string}>";
+    let hidden = link.replace("NOTE", &format!("Confidential<{titled},Owner>"));
+    let open = pattern(&mut owner, space, &link.replace("NOTE", titled), 4).await;
+    let hidden = pattern(&mut owner, space, &hidden, 5).await;
+    let page = pattern(&mut owner, space, PAGE, 6).await;
+    let note = [("note", Value::Ref(note.1))];
+
+    // The server follows references in the order of their identifiers. Both
+    // orders have to come up, so that each path is the first one once.
+    let mut orders = std::collections::BTreeSet::new();
+    for n in (10..100).step_by(5) {
+        let first = instance(&mut owner, space, &open, n, &note).await;
+        let second = instance(&mut owner, space, &hidden, n + 1, &note).await;
+        if !orders.insert(first.1 < second.1) {
+            continue;
+        }
+        let links = [
+            ("open", Value::Ref(first.1)),
+            ("hidden", Value::Ref(second.1)),
+        ];
+        let app = instance(&mut owner, space, &page, n + 2, &links).await;
+        let view = |name: &str| page.views.active[&format!("entry#Page.{name}")];
+        for name in ["openTitle", "hiddenTitle"] {
+            let reply = read(&mut owner, app, view(name), vec![], None).await;
+            let ServerMessage::First(first) = reply else {
+                panic!("{name}: {reply:?}")
+            };
+            assert_value(&first.rows, text("shared title"));
+        }
+        let reply = read(&mut reader, app, view("openTitle"), vec![], None).await;
+        let ServerMessage::First(first) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_value(&first.rows, text("shared title"));
+        match read(&mut reader, app, view("hiddenTitle"), vec![], None).await {
+            ServerMessage::First(first) => {
+                assert!(!contains_value(&first.rows, text("shared title")));
+            }
+            reply => assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}"),
+        }
+
+        // Everybody can read the log.
+        let copy = unit_event(&mut owner, app, "copyHidden", n + 3).await;
+        let reply = invoke_when_free(&mut owner, copy).await;
+        let kind = &reply.outcomes[0].kind;
+        assert!(matches!(kind, Outcome::Refused { .. }), "{kind:?}");
+        let copy = unit_event(&mut owner, app, "copyOpen", n + 4).await;
+        let reply = invoke_when_free(&mut owner, copy).await;
+        assert_eq!(result(&reply), &Value::Unit);
+        if orders.len() == 2 {
+            server.stop().await;
+            return;
+        }
+    }
+    panic!("only one order in 18 attempts");
 }
