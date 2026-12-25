@@ -321,9 +321,9 @@ impl<'a> Pair<'a> {
                 self.note(kind, part, Some(at));
             }
         }
-        let writers = |policy: Option<&'a PolicyDef>| policy?.authorized_writers.as_ref();
-        if writers(old) != writers(new) {
-            let narrower = requires_writers(new, writers(old));
+        let [before, after] = [old, new].map(|p| p.and_then(|p| p.authorized_writers.as_ref()));
+        if before != after {
+            let narrower = requires_writers(new, before);
             self.writers(part, at, narrower);
         }
     }
