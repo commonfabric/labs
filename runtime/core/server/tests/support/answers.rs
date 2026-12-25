@@ -94,6 +94,9 @@ async fn open() -> HostResult<Opened> {
     };
     let journal = Journal(data.path().join("journal"));
     let mut client = Client::connect(&endpoint, Arc::new(credentials), journal, None).await?;
+    // Only the server of a person's home knows whether a delegation still holds.
+    let home = client.create(true, None, [9; 32]).await?;
+    assert_eq!(home["status"], "committed", "{home}");
     let created = client.create(false, None, [10; 32]).await?;
     let base = parse_lenient(created["space_instance"].as_str().unwrap(), None)?;
     let save = Save {
