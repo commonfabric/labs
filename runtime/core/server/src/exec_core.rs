@@ -263,7 +263,8 @@ pub struct BrowserBindings {
     session_change: Option<(SessionId, Option<[u8; 32]>)>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
-    /// The rows that the values of the tab name which each event carries.
+    /// The rows that the values of the tab name which each event carries or
+    /// writes.
     session_named: BTreeMap<
         commonfabric_core_store::events::IngressId,
         BTreeMap<FieldUse, BTreeSet<[u8; 32]>>,
@@ -1527,6 +1528,27 @@ impl BrowserBindings {
                     }
                 }
             }
+            // A page that the browser evaluates keeps no values here. The rows
+            // that they name are still needed.
+            let written = run.changes.iter().filter_map(|entry| match &entry.change {
+                Change::Set(key, field, value)
+                    if plan.relations[&key.relation].scope == Scope::PerSession
+                        && *key
+                            == client::session_key(
+                                policy.instance,
+                                key.relation,
+                                policy.partition,
+                            ) =>
+                {
+                    Some(((key.clone(), *field), value.clone()))
+                }
+                _ => None,
+            });
+            let named = demand::named_rows(plan, &written.collect());
+            if !named.is_empty() {
+                let all = self.session_named.entry(request.ingress()).or_default();
+                all.extend(named);
+            }
             let returned = client::session_values(
                 plan,
                 handler,
@@ -1800,6 +1822,7 @@ impl BrowserBindings {
             {
                 // A sibling subscription can hold a newer value.
                 demand.controls.extend(other.controls.clone());
+                demand.carried.extend(other.carried.clone());
                 if other.subscription.plan == demand.subscription.plan {
                     demand.waiting.clone_from(&other.waiting);
                 }

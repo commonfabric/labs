@@ -453,70 +453,65 @@ async fn a_name_does_not_tell_which_branch_ran() {
 #[tokio::test]
 async fn an_answer_does_not_tell_whether_a_named_row_exists() {
     let source = r#"
-import {
-  type Confidential, type Default, handler, pattern, type PatternState, type PerSession, UI,
-} from "@commonfabric/pattern-language";
-type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+import { type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
 interface Row { name: string }
 interface State {
-  open: Default<Row[], []>;
-  closed: Confidential<Default<Row[], []>, Owner>;
+  rows: PerUser<Default<Row[], []>>;
   report: Default<string, "">;
   chosen?: PerSession<Row>;
   also?: PerSession<Row>;
 }
-const add = handler<void, State>((_, s) => { s.open.push({ name: "open" }); });
-const hide = handler<void, State>((_, s) => { s.closed.push({ name: "closed" }); });
-const choose = handler<{ row: Row }, State>(({ row }, s) => { s.chosen = row; s.also = row; });
+const add = handler<void, State>((_, s) => { s.rows.push({ name: "row" }); });
+const choose = handler<void, State>((_, s) => {
+  const row = s.rows.at(0);
+  s.chosen = row;
+  s.also = row;
+});
 const report = handler<void, State>((_, s) => {
   s.report = s.chosen === undefined ? "none" : s.also === undefined ? "one" : "both";
 });
 export default pattern((s: PatternState<State>) => ({ [UI]: <main>
-  <button onClick={add(s)}>Add</button><button onClick={hide(s)}>Hide</button>
+  <button onClick={add(s)}>Add</button><button onClick={choose(s)}>Choose</button>
   <button onClick={report(s)}>Report</button><p>{s.report}</p>
   <b>{s.chosen === undefined ? "none" : s.also === undefined ? "one" : "both"}</b>
-  {s.open.map((row) => <div><button onClick={() => choose(s)({ row })}>Choose</button></div>)}
-</main> }));"#
-        .replace("OWNER", &socket::key(1).did().to_string());
-    let compiled = compile(&source);
-    let relation = |name: &str| {
-        let name = format!("{}.{name}", compiled.root);
-        compiled.updated_lock.relations.active[&name].to_le_bytes()
-    };
-    let mut app = Harness::install(compiled.clone(), &[1, 2]).await;
-    let open = created(&app.fire(0, click("Add")).await.outcome);
-    let hidden = created(&app.fire(0, click("Hide")).await.outcome);
+</main> }));"#;
+    let compiled = compile(source);
+    let name = format!("{}.rows", compiled.root);
+    let list = compiled.updated_lock.relations.active[&name].to_le_bytes();
+    let mut app = Harness::install(compiled, &[1, 2]).await;
+    let hidden = created(&app.fire(0, click("Add")).await.outcome);
+    let own = created(&app.fire(1, click("Add")).await.outcome);
     app.fire(1, click("Choose")).await;
     // Puts two other rows in the places of the one that the tab chose.
-    let row = |list: &str, id: [u8; 32]| [&relation(list)[..], &id[..]].concat();
-    let naming = |mut values: Vec<u8>, rows: [(&str, [u8; 32]); 2]| {
-        let own = row("open", open);
+    let row = |id: [u8; 32]| [&list[..], &id[..]].concat();
+    let naming = |mut values: Vec<u8>, rows: [[u8; 32]; 2]| {
+        let own = row(own);
         let places = values.windows(own.len()).enumerate();
         let places = places.filter_map(|(at, part)| (part == own).then_some(at));
         let places: Vec<_> = places.collect();
         assert_eq!(places.len(), 2);
-        for (at, (list, id)) in places.into_iter().zip(rows) {
-            values[at..at + own.len()].copy_from_slice(&row(list, id));
+        for (at, id) in places.into_iter().zip(rows) {
+            values[at..at + own.len()].copy_from_slice(&row(id));
         }
         values
     };
     let (never, other) = ([0x55; 32], [0x66; 32]);
     // What the page gets: its size, and how often it names each row.
-    let told = |message: &ServerMessage, rows: [(&str, [u8; 32]); 2]| {
+    let told = |message: &ServerMessage, rows: [[u8; 32]; 2]| {
         let bytes = message.encode().unwrap();
-        let times = |id| bytes.windows(32).filter(|part| *part == id).count();
-        (bytes.len(), rows.map(|(_, id)| times(id)))
+        let times = |id: [u8; 32]| bytes.windows(32).filter(|part| *part == id).count();
+        (bytes.len(), rows.map(times))
     };
+    // Each pair differs from the one before it, so each answer names its rows.
     let absent = [
-        [("closed", other), ("closed", never)],
-        [("closed", hidden), ("closed", never)],
-        [("closed", never), ("closed", hidden)],
-        [("open", never), ("closed", hidden)],
-        [("open", never), ("open", other)],
+        [other, never],
+        [hidden, never],
+        [other, hidden],
+        [never, other],
     ];
     let mut answers = vec![];
     // The first press changes the report, so its answer has another size.
-    for rows in std::iter::once(absent[0]).chain(absent) {
+    for rows in std::iter::once([never, [0x77; 32]]).chain(absent) {
         let mut press = app.submit(1, click("Report"));
         let values = &mut press.event.as_mut().unwrap().session_values;
         *values = naming(std::mem::take(values), rows);
@@ -531,6 +526,7 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
         answers.iter().all(|answer| *answer == answers[0]),
         "{answers:?}"
     );
+    assert_eq!(app.view(0).one("p").text, "none");
 
     let values = app.resumed_values(1).unwrap();
     let mut pages = vec![];

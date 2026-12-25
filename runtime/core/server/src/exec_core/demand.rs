@@ -39,7 +39,8 @@ pub(super) struct Demand {
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     /// The rows that the tab's values named when `removed` last ran.
     pub chosen: BTreeSet<[u8; 32]>,
-    /// The rows that the values of the tab named which its last events carried.
+    /// The rows that the values of the tab named which its last events carried
+    /// or wrote.
     /// The tab can copy a reference without an event (CLIENT-52).
     pub carried: BTreeMap<FieldUse, BTreeSet<[u8; 32]>>,
     /// What the person could read when `removed` last held for the page.
