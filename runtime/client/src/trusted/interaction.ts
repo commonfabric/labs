@@ -891,6 +891,7 @@ export function checkDelivery(
 
     /** Until when the action can commit (CLIENT-68). */
     validUntilMs: bigint;
+
     actsFor: boolean;
   },
   evidence: Review,

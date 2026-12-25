@@ -479,6 +479,11 @@ fn signed_slice(
         .then_some(slice)
 }
 
+/// Whether a press can still name its delivery (CLIENT-68).
+pub(super) fn is_valid(peer: &Peer, message: &EventMessage) -> bool {
+    rendered(peer, message).is_some()
+}
+
 /// Whether the state at the delivery that a refused press names is rebuilt for
 /// the record. A page can stand for hours, and history is walked back to its
 /// delivery on the space's own turn (CLIENT-68).

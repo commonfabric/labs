@@ -5180,8 +5180,13 @@ impl Live {
 // A signed review passed the socket's render check before admission.
 // Its delivery can expire while queued or while preparing the write.
 fn review_failure(peer: &Peer, message: &EventMessage) -> ReasonClass {
-    writer_refusal(true, peer.verified.render_deadline(message), now())
-        .unwrap_or(ReasonClass::Evidence)
+    if peer.verified.render_deadline(message).is_some()
+        && !crate::directory::gesture::is_valid(peer, message)
+    {
+        ReasonClass::StaleRender
+    } else {
+        ReasonClass::Evidence
+    }
 }
 
 fn invocation(

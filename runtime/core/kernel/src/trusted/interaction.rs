@@ -96,6 +96,7 @@ pub struct Delivery<'a> {
 
     /// Until when the action can commit (CLIENT-68).
     pub valid_until_ms: u64,
+
     pub acts_for: bool,
 }
 

@@ -2155,6 +2155,52 @@ async fn t_client_24_a_press_cannot_name_a_delivery_replaced_before_the_validity
     assert_eq!(reply.await.unwrap_err(), wire::Reason::StaleRender);
 }
 
+/// A refused press is recorded with the state that its delivery showed.
+#[tokio::test]
+async fn t_client_24_an_old_delivery_is_not_rebuilt_for_the_record_of_a_refusal() {
+    for (validity_ms, rebuilt) in [(60_000, true), (1, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = press_template_in(
+            dir.path(),
+            Press {
+                validity_ms,
+                meanwhile: &[Meanwhile::Role(Role::Reader)],
+                ..Default::default()
+            },
+        );
+        assert_refused(&reply.await.unwrap(), ReasonClass::NotFound);
+        let state = recorded_state(dir.path());
+        assert_eq!(!state.is_empty(), rebuilt, "{validity_ms}");
+        assert_eq!(state.windows(4).any(|part| part == b"Room"), rebuilt);
+    }
+}
+
+/// The state that the record of the press holds.
+fn recorded_state(dir: &Path) -> Vec<u8> {
+    use commonfabric_core_store::{binding::Store, log::read_batch};
+    let data = dir.join("directory/data");
+    let file =
+        commonfabric_core_server::directory::sharded_path(&data, id(10)).join("space.sqlite");
+    let batch: u64 = rusqlite::Connection::open(&file)
+        .unwrap()
+        .query_row(
+            "SELECT batch FROM events WHERE retry_key=?",
+            [[77u8; 32]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut store = Store::open(&file).unwrap();
+    let record = store
+        .read(|s| read_batch(s, s.image_positions()?.generation, batch))
+        .unwrap()
+        .unwrap();
+    store.park().unwrap();
+    let evidence = record.events[0].evidence.as_ref().unwrap();
+    let evidence = evidence.strip_prefix(b"CFRE\x01").unwrap();
+    let signed = u32::from_le_bytes(evidence[..4].try_into().unwrap()) as usize;
+    evidence[4 + signed..].to_vec()
+}
+
 /// What another person does between the delivery and the press.
 enum Meanwhile {
     /// Gives the disclosed title another text.
@@ -2189,6 +2235,12 @@ impl Default for Press {
 /// Presses a reviewed control once, as a member who is not the owner, and
 /// returns the server's answer.
 async fn press_template(press: Press) -> Result<FrameMessage, wire::Reason> {
+    let dir = tempfile::tempdir().unwrap();
+    press_template_in(dir.path(), press).await
+}
+
+/// Presses as `press_template` does, with the server's files in `dir`.
+async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wire::Reason> {
     use call::Value;
     use commonfabric_core_abi::{
         administration::{Condition, Options},
@@ -2201,7 +2253,6 @@ async fn press_template(press: Press) -> Result<FrameMessage, wire::Reason> {
         Binding, Review, discloses_digest, snapshot_digest,
     };
     use serde_json::json;
-    let dir = tempfile::tempdir().unwrap();
     const REVIEWED: &str = r#"
 import { pattern, handler, UI, type PatternState, type Default, type TrustedActionWrite } from "@commonfabric/pattern-language";
 type State = {
@@ -2251,12 +2302,12 @@ export default pattern((s: PatternState<State>) => ({
     let template_hash = template_hash(template).unwrap();
 
     let settings = json!({"creators":{did(&id(1)):2},"endorsed_plans":[hex::encode(hash)]});
-    fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
+    fs::write(dir.join("creation.json"), settings.to_string()).unwrap();
     let config = SessionConfig {
         render_validity_ms: press.validity_ms,
         ..Default::default()
     };
-    let server = Server::start_with(dir.path(), 99, config).await;
+    let server = Server::start_with(dir, 99, config).await;
     let (mut owner, target) = setup(&server).await;
     let instance: [u8; 32] = {
         let save = SourceMessage::SavePattern {
@@ -2314,7 +2365,6 @@ export default pattern((s: PatternState<State>) => ({
         positions["user"] = json!(user);
         rendered_positions.extend(user.to_le_bytes());
     }
-    let delivered = now();
     // An unrelated membership change advances the space without changing the title.
     let reader = SpaceVerb::Grant(person(3), Role::Reader);
     commit(&mut owner, target, 45, reader).await;
@@ -2337,7 +2387,7 @@ export default pattern((s: PatternState<State>) => ({
     }
     let changed = now();
     // With a validity of a minute the press comes at once.
-    while press.validity_ms < 1000 && now() <= changed.max(delivered) + press.validity_ms {
+    while press.validity_ms < 1000 && now() <= changed + press.validity_ms {
         tokio::task::yield_now().await;
     }
     let created = now().saturating_add_signed(press.clock_ms);

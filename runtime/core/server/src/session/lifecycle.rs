@@ -57,8 +57,11 @@ pub struct SessionConfig {
     pub builds: Vec<Build>,
     pub server_build: String,
     pub events_per_second: u32,
-    /// How long a press can name a delivery after the next one replaced it.
+
+    /// How long a press can name a delivery after the next one replaced it
+    /// (CLIENT-68), and how old an act on a space can be (SPACE-25).
     pub render_validity_ms: u64,
+
     /// Allow large signed test frames to finish verification in debug builds.
     #[cfg(feature = "measure")]
     pub seal_deadline_ms: u32,

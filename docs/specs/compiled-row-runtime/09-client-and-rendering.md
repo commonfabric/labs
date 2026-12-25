@@ -1263,19 +1263,18 @@ collaboration were compared against the real-time targets:
   (CALL-13, T-CALL-1). The shell then refreshes the subscription's confirmed
   state at a new `render_seq` and asks for a fresh gesture.
 
-  The age of a delivery does not show that anything changed. The server can
-  also fail to send a change, because the connection is gone or the session is
-  asleep, and the page then still shows a valid delivery. What the action
-  discloses and sends, and what the person may do, are therefore checked
-  against current state at commit (CLIENT-67, CLIENT-72).
+  The age of a delivery does not show that anything changed, and there can be a
+  change that the server has not sent yet. What the action discloses and sends,
+  and what the person may do, are therefore checked against current state at
+  commit (CLIENT-67, CLIENT-72).
 
-  No rule limits how long a press may be on its way. One that an open
-  connection held back still commits if nothing that it discloses or sends has
-  changed. If the person has meanwhile done the same on another device, it is
-  done twice. The control shows that its press has no answer yet. Over a new
-  connection the press is refused, because it names a delivery of another
-  session. CFC §6.4.4 limits the life of an intent, which the server makes and
-  consumes within one transaction.
+  A press may be on its way for as long as any other event (CALL-6). One that
+  an open connection held back still commits if nothing that it discloses or
+  sends has changed. If the person has meanwhile done the same on another
+  device, it is done twice. The control shows that its press has no answer
+  yet. Over a new connection the press is refused, because it names a delivery
+  of another session. CFC §6.4.4 limits the life of an intent, which the
+  server makes and consumes within one transaction.
 
   A refused action is recorded with the state that its delivery showed.
   Rebuilding the state after $B_{\text{render}}$ under STORE-31 reads only

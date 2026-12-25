@@ -707,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_keeps_only_the_deliveries_that_a_press_can_name() {
+    fn a_new_delivery_removes_those_that_a_press_can_no_longer_name() {
         let mut renders = Renders::default();
         subscribe(&mut renders);
         for (seq, at) in [(5, 1000), (6, 1010), (7, 1070), (8, 1071)] {
