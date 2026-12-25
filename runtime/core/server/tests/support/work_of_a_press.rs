@@ -520,10 +520,26 @@ async fn profile_a_press_on_a_mail_page() {
                     eprintln!("PROFILE press took {:?}", from.elapsed());
                 }
             }
-            let sampled = Command::new("sample")
-                .args([&std::process::id().to_string(), "10", "-file"])
-                .arg(env::temp_dir().join(format!("mark-{size}-{}.txt", !holds.is_empty())))
-                .spawn();
+            let process = std::process::id().to_string();
+            let file = env::temp_dir().join(format!("mark-{size}-{}", !holds.is_empty()));
+            let mut sampler = if cfg!(target_os = "linux") {
+                let mut perf = Command::new("perf");
+                perf.args(["record", "-F", "499", "--call-graph", "dwarf,16384", "-p"])
+                    .args([&process, "-o"])
+                    .arg(&file)
+                    .args(["--", "sleep", "10"]);
+                perf
+            } else {
+                let mut sample = Command::new("sample");
+                sample.args([&process, "10", "-file"]).arg(&file);
+                sample
+            };
+            let sampled = sampler.spawn();
+            eprintln!(
+                "PROFILE samples in {}: {:?}",
+                file.display(),
+                sampled.is_ok()
+            );
             let from = std::time::Instant::now();
             let mut presses = 0;
             eprintln!("PROFILE quiet");
