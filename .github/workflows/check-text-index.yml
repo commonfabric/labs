@@ -26,6 +26,7 @@ jobs:
           for side in base:ca9613eeaa0d6a7ac025ed562ba8af95988549ad second:36197e03b7d0b4279f6bf2483b24896634a951b6; do
             git checkout --detach "${side#*:}"
             python3 "$RUNNER_TEMP/measure/patch.py" runtime/core
+            python3 "$RUNNER_TEMP/measure/patch_merge.py" runtime/core
             if [ "${side%%:*}" = base ]; then
               sed -i 's/^pub const FORMAT: i64 = 5;/pub const FORMAT: i64 = 4;/' runtime/core/store/src/search/index.rs
               grep -q 'FORMAT: i64 = 4;' runtime/core/store/src/search/index.rs
@@ -38,4 +39,4 @@ jobs:
             git checkout -- runtime/core
           done
       - name: Measure
-        run: python3 "$RUNNER_TEMP/measure/index.py" "$RUNNER_TEMP/out" "$PWD/runtime/core/workloads/mail/main.ts" "$RUNNER_TEMP/stores"
+        run: python3 "$RUNNER_TEMP/measure/merges.py" "$RUNNER_TEMP/out" "$PWD/runtime/core/workloads/mail/main.ts" "$RUNNER_TEMP/stores"
