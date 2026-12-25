@@ -1330,17 +1330,20 @@ other pages show the instance.
 
 **Limitation for stored fields in a part.**
 A pattern that a page applies as an element, such as
-`<Rating recipe={recipe} />`, cannot store data there yet. This covers a
-`PerUser` or shared field that the part declares and the page does not pass. It
-also covers a handler of the part that writes such a field after the page passed
-it, as `<Rating stars={state.stars} />`. The place of the part then shows "This
-item is not available." and the rest of the page works. The place of a part that
-fails for another reason shows the same text. On a page that can show instances,
-a part whose handler writes a passed field is drawn, but its control changes
-nothing, and no message says so. A part can show a stored field that the page
-passes. Keep the field in the page, and put the control that writes it there
-too. A page can also show an [instance](#show-another-instances-view) of the
-pattern, which stores its own fields.
+`<Rating recipe={recipe} />`, can keep `PerSession` fields of its own. It cannot
+store other data yet. This covers a `PerUser` or shared field that the part declares and
+the page does not pass. It also covers a handler of the part that writes such a
+field after the page passed it, as `<Rating stars={state.stars} />`. The place
+of the part then shows "This item is not available." and the rest of the page
+works. The place of a part that fails for another reason shows the same text.
+One case still refuses the whole page: where the browser draws the parts, they
+share the limits of the page, and reaching one of these limits ends it. On a
+page that can show instances, a part whose handler writes a passed field is
+drawn, but its control changes nothing, and no message says so. A part can show
+a stored field that the page passes. Keep the field in the page, and put the
+control that writes it there too. A page can also show an
+[instance](#show-another-instances-view) of the pattern, which stores its own
+fields.
 
 **Browser limitation for wishes in a part.**
 A part that a page applies can declare a
@@ -1352,6 +1355,8 @@ not bind it. Unless something else on the page needs the server to compose it,
 the browser does. The browser cannot resolve a wish, so each wish that a part of
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
+A part whose own unbound field is `PerUser` or shared is not drawn at all, as
+the limitation above says.
 
 Declare the wish on the page and pass its value to the part to avoid this
 limitation.
