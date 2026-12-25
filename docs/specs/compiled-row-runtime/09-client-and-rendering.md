@@ -1113,21 +1113,24 @@ collaboration were compared against the real-time targets:
   confirm it. The text of the activated control itself is an input of the
   action, and not part of the slice unless a handler also receives its edits.
   An activation discloses the slice that the page showed at that moment,
-  whatever the person types next. If the newest delivery holds other values
-  and the answer to an earlier event can still confirm the slice, the
-  activation waits in the browser. An activation that repeats an unanswered one
-  of the same control with the same slice waits for that answer too. Later
-  gestures of the page wait behind it, except the edits of a shared text. The
-  page shows no result of an activation that waits, because closing the page
-  would lose it. As soon as a delivery holds the disclosed values, the shell
-  signs the evidence from that delivery. If no delivery can hold them any
-  longer, or if the connection breaks first, the activation is refused: nothing
-  is sent, and no confirmation surface opens. A disclosed field then shows what
-  the core made of the person's entry, so that another activation can succeed.
-  It keeps a text that the server refused, and one whose rows the view has yet
-  to receive. The message of a refusal stays until something that the person
-  did after it commits. A repeated activation ends without a message if the
-  first one removed the control or changed what it discloses.
+  whatever the person types next. If the newest delivery holds other values,
+  the activation waits in the browser while an event of the page is unanswered,
+  unless a disclosed field shows a text that no answer can confirm any longer.
+  An activation also waits for the answer to an unanswered one of the same
+  control that the person made directly before it, with the same slice and the
+  same input. Later gestures of the page wait behind it, except the edits of a
+  shared text. The page shows no result of an activation that waits, because
+  closing the page would lose it. As soon as a delivery holds the disclosed
+  values, the shell signs the evidence from that delivery. If the wait ends
+  without such a delivery, or if the connection breaks first, the activation is
+  refused: nothing is sent, and no confirmation surface opens. A disclosed
+  field then shows what the core made of the person's entry, so that another
+  activation can succeed. It keeps a text that the server refused. If an event
+  committed at positions that the view has not reached, its rows can still
+  come, and the field keeps the text at the first refusal. The message of a
+  refusal stays until something that the person did after it commits. A repeated
+  activation ends without a message if the control is gone after that answer
+  or discloses something else.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112

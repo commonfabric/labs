@@ -227,6 +227,9 @@ interface EnteredPress {
   readonly event: RenderEvent;
   readonly target: ReviewTarget;
 
+  /** Position of the last gesture that made this press. */
+  last: number;
+
   /** Identifier of the event that the core made for it. */
   id?: string;
 }
@@ -367,14 +370,8 @@ export class RowClientHost {
   /** The last direct press that entered the core. */
   #pressed?: EnteredPress;
 
-  /**
-   * Committed events whose rows a view has yet to receive. They follow later
-   * than the outcome while another space that the view reads is in use.
-   */
-  readonly #rowsDue = new Map<
-    string,
-    { readonly sub: Subscription; readonly positions: Positions }
-  >();
+  /** How many gestures the person made. */
+  #gestures = 0;
   #recoveryEpoch = 0;
   #awaitingRecoveryAnchor = false;
   readonly #reviews = new Map<
@@ -605,13 +602,17 @@ export class RowClientHost {
         this.#subscriptions.get(sub.view.subId) !== sub
       ) return "changed";
       const bindings: Binding[] = [];
+      let settled = false;
       for (const [name, column] of target.columns) {
         const [binding] = sub.render.labels.bindings({
           ...target,
           template: target.windowId,
           columns: new Map([[name, column]]),
         }, "confirmed") ?? [];
-        if (!binding) continue;
+        if (!binding) {
+          settled ||= target.settled(name);
+          continue;
+        }
         // A delivery can change the labels or provenance behind unchanged
         // text.
         const digest = snapshotDigest([binding]).toHex();
@@ -619,9 +620,10 @@ export class RowClientHost {
         digests.set(name, digest);
         bindings.push(binding);
       }
-      return bindings.length === target.columns.size
-        ? { seq: sub.render.seq, bindings }
-        : "unconfirmed";
+      if (bindings.length === target.columns.size) {
+        return { seq: sub.render.seq, bindings };
+      }
+      return settled ? "superseded" : "unconfirmed";
     };
   }
 
@@ -762,8 +764,7 @@ export class RowClientHost {
             );
           };
           const waits = () =>
-            this.#pending.pending && !target.settled() &&
-            disclosure() === "unconfirmed";
+            this.#pending.pending && disclosure() === "unconfirmed";
           this.#submit(
             event,
             { target, waits, sign },
@@ -776,9 +777,7 @@ export class RowClientHost {
         }
         if (!confirm || (direct && !render)) return;
         // The server would refuse a text that it does not have.
-        if (target.settled() && disclosure() === "unconfirmed") {
-          return this.#refusePress(target);
-        }
+        if (disclosure() === "superseded") return this.#refusePress(target);
         const confirmation = confirm(describe(positions, owningRow));
         // A draft refresh can still be delivering when the review opens.
         // Resolve against its published cut while keeping the original
@@ -931,16 +930,19 @@ export class RowClientHost {
     const epoch = this.#recoveryEpoch;
     const edits = this.#renderer.pendingEdits;
     const press = proof instanceof Uint8Array ? undefined : proof;
+    const order = ++this.#gestures;
     const earlier = this.#pressed;
-    const answered = !this.#awaits(earlier);
+    const answered = earlier?.id !== undefined && !this.#awaits(earlier);
     const madeAt = this.#clock.now();
-    // A person can press again before the answer to their first press, which
+    // A person can press twice before the answer to their first press, which
     // can change what both presses disclose, or remove the control.
     const repeated = () => {
       const first = this.#pressed;
       return first && press && !(first === earlier && answered) &&
+          first.last === order - 1 &&
           first.event.instance === event.instance &&
           first.event.bindingIndex === event.bindingIndex &&
+          deepEqual(first.event.payload, event.payload) &&
           deepEqual(first.target.disclosed, press.target.disclosed)
         ? first
         : undefined;
@@ -954,15 +956,20 @@ export class RowClientHost {
       if (press) {
         evidence = press.sign();
         const first = repeated();
-        const again = first && !this.#awaits(first);
+        const again = first?.id !== undefined && !this.#awaits(first);
         if (!evidence || (again && !mounted?.())) {
           edits.finish(event);
-          // The first press did what the person asked for. A person who left
-          // the view needs no message about its button.
-          if (again || !this.#subscriptions.size) return;
+          // The first press did what the person asked for, or its refusal
+          // has a message of its own.
+          if (first && again) {
+            first.last = order;
+            return;
+          }
+          // A person who left the view needs no message about its button.
+          if (!this.#subscriptions.size) return;
           return this.#refusePress(press.target);
         }
-        entered = { event, target: press.target };
+        entered = { event, target: press.target, last: order };
         this.#pressed = entered;
       }
       let bytes: Bytes;
@@ -1320,7 +1327,6 @@ export class RowClientHost {
     }
     this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
     // Each view starts again from a whole delivery.
-    this.#rowsDue.clear();
     if (!connected) {
       for (const editor of this.#editors) editor.disconnect();
       this.#cancelSources("Row session disconnected", true);
@@ -2117,9 +2123,13 @@ export class RowClientHost {
           const sub = this.#subscriptions.get(
             this.#pending.subscriptionOf(id) ?? 0,
           );
-          if (sub && sub.view.space === this.#pending.spaceFor(id)) {
-            this.#rowsDue.set(id, { sub, positions });
-          }
+          if (!sub || sub.view.space !== this.#pending.spaceFor(id)) continue;
+          this.#renderer.pendingEdits.committed(
+            id,
+            () =>
+              epoch !== this.#recoveryEpoch || !sub.positions ||
+              includes(sub.positions, positions),
+          );
         }
         const reloads = this.#pending.settle(
           message.outcomes,
@@ -2653,23 +2663,14 @@ export class RowClientHost {
   }
 
   /**
-   * Ends the wait of a text field for each gesture that has its answer and
-   * its rows, or that was canceled, once the core has nothing left to paint.
+   * Ends the wait of a text field for each gesture that has its answer, or
+   * that was canceled, once the core has nothing left to paint.
    */
   #settleEdits(): void {
     const edits = this.#renderer.pendingEdits;
-    if (this.#dirty) return;
-    for (const [id, { sub, positions }] of this.#rowsDue) {
-      if (
-        this.#subscriptions.get(sub.view.subId) !== sub ||
-        !sub.positions || includes(sub.positions, positions)
-      ) this.#rowsDue.delete(id);
-    }
-    if (!edits.open) return;
+    if (this.#dirty || !edits.open) return;
     try {
-      edits.settle((id) =>
-        this.#pending.hasTransmission(id) || this.#rowsDue.has(id)
-      );
+      edits.settle((id) => this.#pending.hasTransmission(id));
     } catch (error) {
       // The next job still has to run.
       this.#fail(error);

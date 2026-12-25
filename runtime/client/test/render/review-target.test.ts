@@ -163,10 +163,10 @@ function draft(tag: string, eventType: string, inList = false) {
 }
 
 /**
- * Mounts a field that is itself the reviewed control of its value. A handler
+ * Mounts a field whose reviewed `submits` event names its own value. A handler
  * receives its edits too if it is `reported`.
  */
-function ownText(reported: boolean) {
+function ownText(reported: boolean, submits = "cf-submit") {
   let target: ReviewTarget | undefined;
   const { root, renderer } = fixture({
     components: componentBindings,
@@ -188,7 +188,7 @@ function ownText(reported: boolean) {
           ["data-ui-action", { kind: "Constant", value: 1 }],
         ]),
         events: new Map([
-          ["cf-submit", {
+          [submits, {
             ...binding(),
             target: {
               kind: "Reviewed",
@@ -303,13 +303,15 @@ describe("ReviewTarget", () => {
   });
 
   describe("of a field that submits its own text", () => {
-    it("discloses the value that the text replaces", () => {
-      const { target, editor } = ownText(false);
-      expect(target.disclosed).toEqual({ 0: "Old title" });
-      expect(target.settled()).toBe(false);
-      target.showCurrent();
-      expect(editor.value).toBe("New title");
-    });
+    for (const submits of ["cf-submit", "cf-change"]) {
+      it(`discloses the value that the text of \`${submits}\` replaces`, () => {
+        const { target, editor } = ownText(false, submits);
+        expect(target.disclosed).toEqual({ 0: "Old title" });
+        expect(target.settled("0")).toBe(false);
+        target.showCurrent();
+        expect(editor.value).toBe("New title");
+      });
+    }
 
     it("discloses the text if a handler receives the edits too", () => {
       const { target } = ownText(true);
@@ -324,11 +326,11 @@ describe("ReviewTarget", () => {
       enter("Do not pay");
       const target = press();
       expect(target.disclosed).toEqual({ 0: "Do not pay" });
-      expect(target.settled()).toBe(true);
+      expect(target.settled("0")).toBe(true);
       target.showCurrent();
       expect(editor.value).toBe("Pay 10");
       expect(press().disclosed).toEqual({ 0: "Pay 10" });
-      expect(press().settled()).toBe(false);
+      expect(press().settled("0")).toBe(false);
     });
   });
 
@@ -336,20 +338,20 @@ describe("ReviewTarget", () => {
     for (const [tag, eventType] of fields) {
       it(`tells when the edits of a \`${tag}\` have their answers`, () => {
         const { type, show, answer, press } = draft(tag, eventType);
-        expect(press().settled()).toBe(false);
+        expect(press().settled("0")).toBe(false);
         const { id } = type("Hello");
-        expect(press().settled()).toBe(false);
+        expect(press().settled("0")).toBe(false);
         answer(id);
-        expect(press().settled()).toBe(true);
+        expect(press().settled("0")).toBe(true);
         show("Hello, all");
-        expect(press().settled()).toBe(false);
+        expect(press().settled("0")).toBe(false);
       });
     }
 
     it("is false while the field has yet to report its text", () => {
       const { enter, press } = draft("input", "change");
       enter("Hello");
-      expect(press().settled()).toBe(false);
+      expect(press().settled("0")).toBe(false);
     });
   });
 

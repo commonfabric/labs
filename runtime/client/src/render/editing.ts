@@ -33,6 +33,9 @@ interface Gesture {
 
   /** Whether the event did not take effect. */
   failed?: boolean;
+
+  /** Whether the core has what the event did, once the event took effect. */
+  delivered?: () => boolean;
 }
 
 /** One mounted control whose edits a handler receives. */
@@ -42,6 +45,9 @@ interface Control {
 
   /** Whether the component has yet to report its latest edit. */
   buffered: boolean;
+
+  /** Whether a handler receives the edits as such, and not as a press. */
+  reported: boolean;
 
   /** Unanswered gestures whose answers can bring an older text. */
   readonly open: Set<Gesture>;
@@ -95,9 +101,9 @@ export class PendingEdits {
     return this.#entered.has(node);
   }
 
-  /** Whether a handler receives the edits of a control. */
+  /** Whether a handler receives the edits of a control, and not as a press. */
   reported(node: DomNode): boolean {
-    return this.#controls.has(node);
+    return this.#controls.get(node)?.reported ?? false;
   }
 
   /**
@@ -112,22 +118,35 @@ export class PendingEdits {
   }
 
   /**
-   * Whether a followed control still shows what a person entered, although the
-   * core has made something else of it.
+   * Whether the text of a followed control gives way after a refused press,
+   * because the core has made something else of it. An answer can arrive
+   * before its rows, which can still bring the text. The first refusal after
+   * such an answer keeps it.
    */
-  superseded(node: DomNode): boolean {
-    return this.settled(node) && !this.#entered.get(node)?.failed;
+  yields(node: DomNode): boolean {
+    if (!this.settled(node)) return false;
+    const gesture = this.#entered.get(node);
+    if (!gesture) return true;
+    const { failed, delivered } = gesture;
+    gesture.delivered = undefined;
+    return !failed && (!delivered || delivered());
   }
 
-  /** Follows a control that reports its edits as `eventType`. */
+  /**
+   * Follows a control that reports its edits as `eventType`.
+   *
+   * @param reported Whether a handler receives them as edits.
+   */
   bind(
     element: DomElement,
     eventType: string,
     cleanups: (() => void)[],
+    reported: boolean,
   ): void {
     if (!reportsEntry(element, eventType)) return;
     const control: Control = this.#controls.get(element) ??
-      { edited: 0, buffered: false, open: new Set() };
+      { edited: 0, buffered: false, reported: false, open: new Set() };
+    control.reported ||= reported;
     this.#controls.set(element, control);
     cleanups.push(() => this.#controls.delete(element));
     if (eventType !== "cf-change") return;
@@ -181,6 +200,13 @@ export class PendingEdits {
   sent(event: RenderEvent, id: string): void {
     const gesture = this.#gestures.get(event);
     if (gesture) gesture.id = id;
+  }
+
+  /** Records that an event took effect, and how to tell that its rows came. */
+  committed(id: string, delivered: () => boolean): void {
+    for (const gesture of this.#entered.values()) {
+      if (gesture?.id === id) gesture.delivered = delivered;
+    }
   }
 
   /** Records that an event did not take effect. */

@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
+import { forwardActivation } from "@commonfabric/ui-handles";
 
 import {
   type Attribute,
@@ -16,6 +17,7 @@ import {
   FrameWriter,
   type Reason,
   RowClientHost,
+  type TemplateNode,
   type TemplateRegistration,
 } from "../../src/mod.ts";
 import type { RenderBatch, SubmitResult } from "../../src/host/core-codec.ts";
@@ -165,7 +167,7 @@ interface Held {
 }
 
 /** An event as the browser marks one that a person made. */
-function trusted(event: Event, target: DomElement): Event {
+function trusted(event: Event, target: DomElement | EventTarget): Event {
   return new Proxy(event, {
     get(source, name) {
       if (name === "isTrusted") return true;
@@ -189,6 +191,9 @@ interface PageOptions {
 
   /** The handler of the field writes to another space than the page's. */
   readonly elsewhere?: boolean;
+
+  /** The page also has a field that names what stands beside the first one. */
+  readonly withName?: boolean;
 }
 
 /**
@@ -199,7 +204,7 @@ interface PageOptions {
 async function page(
   discloses: readonly number[] = [0],
   reports: "change" | "input" = "input",
-  { inWorker, confirmed, withList, elsewhere }: PageOptions = {},
+  { inWorker, confirmed, withList, elsewhere, withName }: PageOptions = {},
 ) {
   const { document, root } = testDom();
   const globals = browser(confirmed ? undefined : document);
@@ -233,21 +238,30 @@ async function page(
       [0, { kind: "Payload", name: "value" }],
     ]),
   };
+  const surface: [string, Attribute][] = [
+    ["data-ui-pattern", constant(0)],
+    ["data-ui-event-integrity", constant(0)],
+    ["data-ui-action", constant(1)],
+  ];
+  const target = (node: number, discloses: readonly number[]) =>
+    ({
+      kind: "Reviewed",
+      handler: 1,
+      node,
+      templateHash: row,
+      discloses,
+    }) as const;
   const reviewed = (node: number, holes: readonly number[]) =>
-    element("button", [], [
-      ["data-ui-pattern", constant(0)],
-      ["data-ui-event-integrity", constant(0)],
-      ["data-ui-action", constant(1)],
-    ], [["click", {
-      ...binding(),
-      target: {
-        kind: "Reviewed",
-        handler: 1,
-        node,
-        templateHash: row,
-        discloses: holes,
-      },
-    }]]);
+    element("button", [], surface, [
+      ["click", { ...binding(), target: target(node, holes) }],
+    ]);
+  const name: TemplateNode = {
+    kind: "Component",
+    component: "cf-input",
+    properties: new Map(surface),
+    events: new Map([["cf-submit", { ...edit, target: target(7, [1]) }]]),
+    children: [],
+  };
   const constants = new Map([[0, "Letter"], [1, "Send"]]);
   let templates: TemplateRegistration[] = [{
     key: key(1, plan),
@@ -260,6 +274,7 @@ async function page(
         element("b", [{ kind: "Hole", hole: 1 }]),
         reviewed(3, discloses),
         ...withList ? [listNode] : [],
+        ...withName ? [name] : [],
       ],
     }, [{ kind: "ComponentProperty", property: "value" }, { kind: "Text" }]),
     constants,
@@ -511,8 +526,36 @@ async function page(
       field.dispatch(new Event("input"));
     },
 
+    /** Makes a gesture that has nothing to do with the field. */
+    unrelated() {
+      host.submit({
+        instance: 1,
+        bindingIndex: 0,
+        eventType: "click",
+        handles: {},
+        payload: { value: "Unrelated" },
+      });
+    },
+
     /** Leaves the field, which then reports `change`. */
     leave: () => field.dispatch(new Event("change")),
+
+    /** Enters a name, which is the input of a press that shows the old one. */
+    async enter(value: string) {
+      const [target] = root.elements("cf-input");
+      const component = Object.assign(new EventTarget(), {
+        dispatchEvent: (event: Event) => target.dispatch(event),
+      });
+      const down = Object.assign(new Event("keydown", { cancelable: true }), {
+        key: "Enter",
+        repeat: false,
+        isComposing: false,
+      });
+      const submit = new CustomEvent("cf-submit", { detail: { value } });
+      Object.defineProperty(submit, "currentTarget", { value: component });
+      forwardActivation(component, trusted(down, component), submit);
+      await settled();
+    },
 
     /**
      * Presses the button, or a later one of the page, with what happens before
@@ -829,6 +872,27 @@ describe("a press on a reviewed control", () => {
         f.expectSigned(f.sent[n], { 0: "Another" });
       });
 
+      it("ends the third in the same way", async () => {
+        await using f = await page();
+        const n = await twice(f);
+        await f.press();
+        f.deliver({ 0: "Another" }, [committed(n)]);
+        expect(f.sent).toHaveLength(n);
+        expect(f.refusals).toEqual([]);
+      });
+
+      it("is sent at once after another gesture between the two", async () => {
+        await using f = await page();
+        if (typed) f.type("Hello");
+        await f.press();
+        f.unrelated();
+        await f.press();
+        if (typed) f.deliver({ 0: "Hello" }, [committed(1)]);
+        const n = typed ? 4 : 3;
+        expect(f.sent).toHaveLength(n);
+        f.expectSigned(f.sent[n - 1], shown);
+      });
+
       it("is refused when the connection breaks before the answer", async () => {
         await using f = await page();
         const n = await twice(f);
@@ -841,6 +905,80 @@ describe("a press on a reviewed control", () => {
       });
     });
   }
+
+  it("waits for a first one that the worker has yet to answer", async () => {
+    await using f = await page([0], "input", { inWorker: true });
+    await Promise.all([f.press(), f.press()]);
+    f.paint();
+    await f.settled();
+    f.paint();
+    await f.settled();
+    expect(f.sent).toHaveLength(1);
+    f.deliver({ 0: "Another" }, [committed(1)]);
+    f.paint();
+    await f.settled();
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("does not wait for an earlier one that showed something else", async () => {
+    await using f = await page([1]);
+    await f.press();
+    f.deliver({ 1: "$20" });
+    await f.press();
+    expect(f.sent).toHaveLength(2);
+    f.expectSigned(f.sent[1], { 1: "$20" });
+  });
+
+  it("does not wait for an earlier one with another input", async () => {
+    await using f = await page([0], "input", { withName: true });
+    await f.enter("New");
+    await f.enter("Newer");
+    expect(f.sent).toHaveLength(2);
+    f.expectSigned(f.sent[1], { 1: "$10" });
+  });
+
+  it("follows that one when both waited", async () => {
+    await using f = await page([0], "input", { withName: true });
+    f.type("Hello");
+    f.predictions.push([setHole(1, 1, "$20")]);
+    f.unrelated();
+    f.paint();
+    await f.enter("New");
+    await f.enter("Newer");
+    expect(f.sent).toHaveLength(2);
+    f.deliver({ 1: "$20" }, [committed(1), committed(2)]);
+    expect(f.sent).toHaveLength(4);
+    f.expectSigned(f.sent[2], { 1: "$20" });
+    f.expectSigned(f.sent[3], { 1: "$20" });
+  });
+
+  it("ends without a message after an earlier one with the same input", async () => {
+    await using f = await page([0], "input", { withName: true });
+    await f.enter("New");
+    await f.enter("New");
+    f.deliver({ 1: "New" }, [committed(1)]);
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("waits for another value beside a text that is confirmed", async () => {
+    await using f = await page([0, 1]);
+    f.type("Pay");
+    f.deliver({ 0: "Pay" }, [committed(1)]);
+    f.type("Pay ");
+    f.type("Pay");
+    f.deliver({}, [committed(2), committed(3)]);
+    f.predictions.push([setHole(1, 1, "$20")]);
+    f.unrelated();
+    f.paint();
+    await f.press();
+    expect(f.sent).toHaveLength(4);
+    expect(f.refusals).toEqual([]);
+    f.deliver({ 1: "$20" }, [committed(4)]);
+    expect(f.refusals).toEqual([]);
+    f.expectSigned(f.sent[4], { 0: "Pay", 1: "$20" });
+  });
 
   it("does not wait for those of other controls with the same text", async () => {
     await using f = await page([0], "input", { withList: true });
@@ -855,6 +993,31 @@ describe("a press on a reviewed control", () => {
     f.expectSigned(f.sent[1], { 0: "Bob" });
     f.expectSigned(f.sent[2], { 0: "Bob" }, { inList: true });
     f.expectSigned(f.sent[3], { 0: "Bob" }, { inList: true });
+  });
+
+  it("goes before a letter that the core had yet to take", async () => {
+    await using f = await page([0], "input", { inWorker: true });
+    f.type("Hello");
+    await f.press();
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    f.type("Hello!");
+    for (let i = 0; i < 3; i++) {
+      await f.settled();
+      f.paint();
+    }
+    await f.settled();
+    expect(f.taken).toEqual(["Hello", "press", "Hello!"]);
+  });
+
+  it("is refused with a message directly after an answered one", async () => {
+    await using f = await page();
+    await f.press();
+    f.deliver({ 1: "$20" }, [committed(1)]);
+    const second = f.press();
+    f.deliver({ 0: "Goodbye" });
+    await second;
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toHaveLength(1);
   });
 
   it("is refused with a message although an answered one showed the same", async () => {
@@ -889,13 +1052,7 @@ describe("a press on a reviewed control", () => {
     await using f = await page();
     f.type("Hello");
     f.deliver({}, [committed(1)]);
-    f.host.submit({
-      instance: 1,
-      bindingIndex: 0,
-      eventType: "input",
-      handles: {},
-      payload: { value: "Unrelated" },
-    });
+    f.unrelated();
     await f.press();
     expect(f.refusals).toHaveLength(1);
     expect(f.field.value).toBe("");
@@ -917,6 +1074,33 @@ describe("a press on a reviewed control", () => {
         f.expectSigned(f.sent[1], { 0: "Hello" });
       });
     }
+
+    it("gives the text up at the second refusal", async () => {
+      await using f = await page();
+      f.type("Hello");
+      f.deliver({}, [committed(1, { space: 13n })]);
+      await f.press();
+      expect(f.field.value).toBe("Hello");
+      await f.press();
+      expect(f.refusals).toHaveLength(2);
+      expect(f.field.value).toBe("");
+      await f.press();
+      f.expectSigned(f.sent[1], { 0: "" });
+    });
+
+    it("shows what the core has after a later gesture", async () => {
+      await using f = await page();
+      f.type("Hello");
+      f.deliver({ 0: "Hello" }, [committed(1)]);
+      f.type("Hello!");
+      f.deliver({}, [committed(2, { space: 13n })]);
+      f.predictions.push([setHole(1, 0, "")]);
+      f.unrelated();
+      expect(f.field.value).toBe("");
+      f.change(setHole(1, 0, "Hello"));
+      f.deliver({}, [refused(3)]);
+      expect(f.field.value).toBe("Hello");
+    });
 
     it("gives the text up once they arrive without it", async () => {
       await using f = await page();

@@ -310,10 +310,10 @@ export interface ReviewTarget {
   form: boolean;
 
   /**
-   * Whether a disclosed field shows what a person entered, and no answer can
-   * still confirm it.
+   * Whether the field of a disclosed hole shows what a person entered, and no
+   * answer can still confirm it.
    */
-  settled: () => boolean;
+  settled: (hole: string) => boolean;
 
   /**
    * Writes the core's value into each disclosed field that still shows what a
@@ -934,7 +934,7 @@ export class Renderer {
         }));
         continue;
       }
-      this.#pendingEdits.bind(element, eventType, cleanups);
+      this.#pendingEdits.bind(element, eventType, cleanups, !review);
       let challenge: ((event: RenderEvent) => void) | undefined;
       const target = (onFocus: boolean) => {
         if (!review || this.#disposed || this.#applying) return;
@@ -964,8 +964,8 @@ export class Renderer {
           view,
           columns,
           cases,
-          settled: () =>
-            this.#entries(mounted, review.discloses, element)
+          settled: (hole: string) =>
+            this.#entries(mounted, [Number(hole)], element)
               .some(({ node }) => this.#pendingEdits.settled(node)),
           showCurrent: () =>
             this.#showCurrent(
@@ -1289,7 +1289,7 @@ export class Renderer {
   #showCurrent(writers: readonly HoleWriter[]): void {
     for (const writer of writers) {
       const { node, latest } = writer;
-      if (!this.#pendingEdits.superseded(node) || this.#isComposing(writer)) {
+      if (this.#isComposing(writer) || !this.#pendingEdits.yields(node)) {
         continue;
       }
       writer.write(latest);
