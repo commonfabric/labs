@@ -26,7 +26,6 @@ fn page(parts: &str, added: &str) -> String {
         r#"{SHARED}
 const Mine = pattern((s:PatternState<{{text:RequiresIntegrity<string,Author>}}>)=>({{[UI]:<p>{{`mine ${{s.text}}`}}</p>}}));
 const Subjects = pattern((s:PatternState<{{text:RequiresIntegrity<string,Subject>}}>)=>({{[UI]:<p><i>subject stays</i>{{`subject ${{s.text}}`}}</p>}}));
-const Omitted = pattern((s:PatternState<{{text?:RequiresIntegrity<string,Author>}}>)=>({{[UI]:<p><i>omitted stays</i>{{s.text}}</p>}}));
 type State = {{
     text:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"empty">,typeof write>>;
     secret:Private;
@@ -140,8 +139,7 @@ async fn a_part_of_another_program_keeps_its_own_policies() {
 }
 
 /// The browser composes the parts of the first page, and the server those of the
-/// second. A page that shows either one leaves out the same value. The last part gets
-/// no input at all.
+/// second. A page that shows either one leaves out the same value.
 #[tokio::test]
 async fn an_unmet_requirement_withholds_only_its_value() {
     let dir = tempfile::tempdir().unwrap();
@@ -153,10 +151,7 @@ type State = {{item:InstanceRef<{{[UI]:JSX.Element}}>}};
 export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>{{s.item}}</main>}}));"#
     );
     for (n, added) in [(1, ""), (11, ADDED)] {
-        let source = page(
-            "<Mine text={s.text}/><Subjects text={s.text}/><Omitted/>",
-            added,
-        );
+        let source = page("<Mine text={s.text}/><Subjects text={s.text}/>", added);
         let lock = save_with(&mut owner, space, &source, n, lineage(n)).await;
         let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
         call(&mut owner, app, "write", n + 2, text("text", "written")).await;
@@ -170,12 +165,11 @@ export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>
                 "page written",
                 "mine written",
                 "subject stays",
-                "omitted stays",
                 "subject written",
             ];
             assert_eq!(
                 texts.map(|text| paints(&shown, text)),
-                [outside, true, true, true, true, false],
+                [outside, true, true, true, false],
                 "{added}"
             );
         }

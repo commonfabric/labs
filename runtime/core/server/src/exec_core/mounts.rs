@@ -496,6 +496,7 @@ fn mount(
             let Some((mut values, relations)) =
                 captured(eval, &child, row, &captures, configured, labels)
             else {
+                eprintln!("DEBUG captured {:?}", site.target);
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
                     return Some(());
                 }
@@ -564,6 +565,7 @@ fn mount(
             let captured = (values, relations);
             let world = application(eval, (&part.found, own), &child, row.id, captured, labels);
             let Some(world) = world else {
+                eprintln!("DEBUG application {:?}", site.target);
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
                     return Some(());
                 }
@@ -700,7 +702,10 @@ fn mount(
         // What a part looks up is another instance's to choose, so the
         // same holds for any error of such a part.
         Err(_) if dynamic || looks_up => return Some(()),
-        Err(_) => return None,
+        Err(error) => {
+            eprintln!("DEBUG window {hash:?} {error:?}");
+            return None;
+        }
     };
     if let Some(((_, next), input)) = cache {
         next.remember(key, hash, view, input, &image);
