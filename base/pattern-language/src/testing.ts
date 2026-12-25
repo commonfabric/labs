@@ -173,7 +173,8 @@ interface Actor extends Principal {
 
   /**
    * Requires the control to be absent for this principal. It fails if a pattern
-   * that the page applies has the control, because a test does not draw it.
+   * that the page applies can show a control with this fixed name, because a test
+   * does not draw it. A name that such a pattern computes is not noticed.
    */
   lacks(target: Selector): Step;
 }

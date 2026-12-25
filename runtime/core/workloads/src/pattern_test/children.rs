@@ -58,7 +58,12 @@ impl Instance<'_> {
         let mut imports = self.children.imports.iter();
         let place = imports.position(|plan| plan.verified().hash() == hash)?;
         let root = &self.source.plans[place].root;
-        let name = root.rsplit('#').next().unwrap_or(root);
+        // A default export has no name of its own.
+        let name = match root.rsplit_once('#') {
+            Some((module, "default")) => module,
+            Some((_, name)) => name,
+            None => root,
+        };
         Some((name.into(), self.children.imports[place].verified()))
     }
 
