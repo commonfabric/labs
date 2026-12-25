@@ -122,11 +122,15 @@ function unavailable(message: string, refusal: RefusalMessage) {
 type Rows = Pick<ReturnType<typeof decodeRows>, "edits" | "hasMore">;
 type RowUpdate = Extract<Rows["edits"][number], { kind: "update" }>;
 
+/** How often a listing goes back without finding a new row before it fails. */
+const MAX_STEPS_BACK = 64;
+
 /**
  * Yields each row of a view of the space instance once, in the view's order.
  * `read` reads the page after the row whose ID it gets, or the first page. The
  * server refuses a page after a row that was removed since, so the reader then
- * goes back to an earlier row.
+ * goes back to an earlier row. If a row moves to another place meanwhile, the
+ * listing can leave out rows (READ-21).
  */
 export async function* pagedRows(
   read: (cursor: Bytes) => Promise<Rows>,
@@ -136,15 +140,17 @@ export async function* pagedRows(
   // How many rows the next pages can repeat because the reader went back.
   let repeats = 0;
   let step = 1;
+  let stepsBack = 0;
   while (true) {
     const last = path.at(-1);
     let rows: Rows;
     try {
       rows = await read(last ? Uint8Array.fromHex(last) : new Uint8Array());
     } catch (error) {
-      if (!last || !(error instanceof RowUnavailable) || error.code) {
-        throw error;
-      }
+      if (
+        !last || !(error instanceof RowUnavailable) || error.code ||
+        ++stepsBack > MAX_STEPS_BACK
+      ) throw error;
       repeats += path.splice(-step).length;
       step *= 2;
       continue;
@@ -163,6 +169,7 @@ export async function* pagedRows(
       path.push(id);
       if (!yielded.has(id)) {
         yielded.add(id);
+        stepsBack = 0;
         yield update;
       }
     }

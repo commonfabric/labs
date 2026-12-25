@@ -232,6 +232,9 @@ async fn verify_history(
     Ok(json!({"publisher":publisher.as_str(),"number":number}))
 }
 
+/// How often a search goes back without finding a new row before it fails.
+const MAX_STEPS_BACK: usize = 64;
+
 /// Searches a list of the space instance for a row of the lineage. `page` reads
 /// the rows after the one whose identifier it gets. The server refuses a page
 /// after a row that was removed since, so the search then goes on from an
@@ -248,11 +251,13 @@ async fn search_pages(
         _ => "1",
     };
     let mut path: Vec<Id> = vec![];
-    let mut back = 1;
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut back, mut steps_back) = (1, 0);
     loop {
         let after = path.last().copied();
         let window = match page(after).await {
-            Err(error) if after.is_some() && not_found(&*error) => {
+            Err(error) if after.is_some() && steps_back < MAX_STEPS_BACK && not_found(&*error) => {
+                steps_back += 1;
                 path.truncate(path.len().saturating_sub(back));
                 back *= 2;
                 continue;
@@ -284,7 +289,12 @@ async fn search_pages(
         if placed.last().is_none_or(|(_, id)| after == Some(*id)) {
             return Err("Repeated catalog cursor".into());
         }
-        path.extend(placed.into_iter().map(|(_, id)| id));
+        for (_, id) in placed {
+            path.push(id);
+            if seen.insert(id) {
+                steps_back = 0;
+            }
+        }
     }
 }
 
@@ -932,6 +942,37 @@ mod tests {
             assert_eq!(read, cursors, "{gone:?}");
         }
         assert!(search(9, &[4]).await.0.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_search_ends_if_the_pages_make_no_progress() {
+        let space = MlDsa65Did::from_digest(SOURCE);
+        let page = |entity: String| {
+            let address = format!("cf://example.com/{space}{entity}");
+            json!({"edits":[{"op":"place","at":0,"address":address}],"more":true})
+        };
+        let row = page(format!("/cfrow1:{}", hex::encode([1; 32])));
+        let accept = |_: &Json| true;
+
+        // The page after the only row is refused each time.
+        let mut reads = 0;
+        let refused = search_pages("instances", [9; 32], accept, async |after| {
+            reads += 1;
+            match after {
+                None => Ok(row.clone()),
+                Some(_) => Err(Failure(json!({"status":"not-found"})).into()),
+            }
+        });
+        assert!(not_found(&*refused.await.unwrap_err()));
+        assert!(reads < 200, "{reads}");
+
+        for (page, expected) in [
+            (row, "Repeated catalog cursor"),
+            (page(String::new()), "Invalid row address"),
+        ] {
+            let found = search_pages("instances", [9; 32], accept, async |_| Ok(page.clone()));
+            assert_eq!(found.await.unwrap_err().to_string(), expected);
+        }
     }
 
     #[tokio::test]

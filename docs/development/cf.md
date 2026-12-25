@@ -627,7 +627,8 @@ can be sent back unchanged. The Rust client returns such text as
   position, released row and reference addresses in `rows`, and hex ABI
   bytes in `projection`, `identifiers` and `labels`. `more` says whether the
   view has rows after the window, which `--after` with the last row's ID
-  reads. The `edits` array gives
+  reads. If that row was removed since, the read is refused, and `--after`
+  with an earlier row works. The `edits` array gives
   each row's canonical `address`, `view`, `slot`, and operation (`op`).
   A `place` sets the row's index in `at`, and a `remove` drops the row.
   An `update` carries decoded `fields` keyed by numeric field ID and a

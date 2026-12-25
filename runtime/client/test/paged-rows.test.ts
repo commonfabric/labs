@@ -12,22 +12,23 @@ function reader(
 ) {
   const cursors: number[] = [];
   const id = (n: number) => n.toString(16).padStart(64, "0");
-  const read = (cursor: Bytes) => {
+  // deno-lint-ignore require-await -- A refusal has to reject.
+  const read = async (cursor: Bytes) => {
     change?.(cursors.length);
     const after = cursor.length ? cursor[31] : 0;
     cursors.push(after);
     if (after && !rows.includes(after)) {
-      return Promise.reject(new RowUnavailable("View unavailable"));
+      throw new RowUnavailable("View unavailable");
     }
     const start = after ? rows.indexOf(after) + 1 : 0;
     const page = rows.slice(start, start + count);
-    return Promise.resolve({
+    return {
       hasMore: start + count < rows.length,
       edits: page.flatMap((n, at) => [
         { kind: "place" as const, id: id(n), at },
         { kind: "update" as const, id: id(n), fields: new Map() },
       ]),
-    });
+    };
   };
   const all = async () => {
     const ids: number[] = [];
@@ -67,6 +68,31 @@ describe("pagedRows()", () => {
       const rows = pagedRows(() => Promise.reject(error));
       await expect(rows.next()).rejects.toBe(error);
     }
+    // The server says with a code that it cannot run the plan of the view.
+    const error = new RowUnavailable("Unavailable", "unavailable");
+    const { all, cursors } = reader([1, 2], 1, (read) => {
+      if (read) throw error;
+    });
+    await expect(all()).rejects.toBe(error);
+    expect(cursors).toEqual([0]);
+  });
+
+  it("stops if the server lists a row and always refuses the page after it", async () => {
+    const error = new RowUnavailable("Gone");
+    const { all, cursors } = reader([1, 2], 1, (read) => {
+      if (read % 2) {
+        cursors.push(1);
+        throw error;
+      }
+    });
+    await expect(all()).rejects.toBe(error);
+    expect(cursors.length).toBeLessThan(200);
+  });
+
+  it("refuses a row that has a place and no fields", async () => {
+    const edits = [{ kind: "place" as const, id: "01", at: 0 }];
+    const rows = pagedRows(() => Promise.resolve({ hasMore: false, edits }));
+    await expect(rows.next()).rejects.toThrow("Missing row fields");
   });
 
   it("stops if a page says that there are more and repeats the last one", async () => {
