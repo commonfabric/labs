@@ -155,6 +155,19 @@ describe("cargoSuite()", () => {
       .toThrow("holds no unit core/none.rs");
   });
 
+  it("maps a change onto the units it is told the change reaches", () => {
+    const suite = suiteOf({
+      reachedBy: new Map([[WHOLE, ["core/sums/", "!core/sums/tests/*.rs"]]]),
+    });
+    const mapped = (file: string) => suite.unitsForChange?.(new Set([file]));
+    expect(mapped("core/sums/src/extra.rs")).toEqual([WHOLE]);
+    expect(mapped("core/sums/tests/other.rs")).toEqual([]);
+    expect(mapped("core/other/src/lib.rs")).toEqual([]);
+    expect(suiteOf().unitsForChange?.(new Set([LIB]))).toEqual([]);
+    expect(() => suiteOf({ reachedBy: new Map([["core/gone.rs", ["core/"]]]) }))
+      .toThrow("says what reaches core/gone.rs, which it does not run");
+  });
+
   it("says which of a target's files hold a test", () => {
     expect(suiteOf().filesHoldingTests?.(LIB)).toEqual([LIB]);
   });

@@ -75,7 +75,7 @@ The profile starts with these restrictions. Edit `profiles.json` to change them.
 
 | Field         | Starts as                                                                                      |
 | ------------- | ---------------------------------------------------------------------------------------------- |
-| `ceiling`     | Public. The gateway's `service` label is public too, and a ceiling has to be within it         |
+| `ceiling`     | The person of the `--fabric` entry, or public without one. The gateway's `service` is the same |
 | `enforcement` | `enforce-strict`                                                                               |
 | `limits`      | 20 model requests, 40 tool calls, ten minutes, 1 MiB of output, three attempts at each request |
 | `loop_tools`  | `finish`                                                                                       |
@@ -86,11 +86,18 @@ The profile starts with these restrictions. Edit `profiles.json` to change them.
 `--fabric FILE` adds an entry of the built-in `fabric` provider to the profile.
 The file holds that one object, as a profile's `providers` lists it. The command
 refuses an entry of any other kind, because the entry of a tool endpoint holds a
-secret. The public ceiling still applies. A session under it is shown nothing of
-a space that not everyone can read, and the provider refuses to open there. To
-work in such a space, name the person in the profile's `ceiling` and in the
-gateway's `service` label. The second change sends that person's private data to
-the gateway's model provider.
+secret. The issuer of the entry's first delegation link is the person the agent
+acts for. The command names them in the profile's `ceiling` and in the gateway's
+`service` label. The agent then works with what that person can read, and **what
+it reads goes to the gateway's model provider**. A label in the data that
+excludes the provider still holds.
+
+A session under a public ceiling is shown nothing of a space that not everyone
+can read, and the provider refuses to open there. `cf-harness config person`
+names the person in both labels of files that exist, for the profile `main` or
+the one of `--profile`. It takes the person from the profile's Fabric entry and
+from the request queues that list the profile. `serve --requests` prints this
+command for each listed profile with a public ceiling.
 
 ## The harness's home
 
@@ -168,12 +175,18 @@ one ends. So where two harnesses of one person list different profiles, set
 
 A request gives no direct command, whoever wrote its text. A prompt part whose
 label names another person or an outside source is quoted material, and every
-other part is context. Under an enforcing mode, the run can make a changing call
-only to a tool whose provider declares a write sink. The mode must be
-`enforce-explicit`, the profile must state `prompt_confidentiality`, and the
-sink must admit what the call carries. Without `prompt_confidentiality` the
-confidentiality of the write is unknown and the call is refused. The built-in
-providers declare no sink.
+other part is context. A structured request states who wrote each part. The
+worker believes that only if the queue runs the request pattern that the server
+signs as its own, where the server's connector stores the requests. In any other
+queue, each part of a structured request, its schema and the names of its inputs
+are quoted material with the label that the server gives the field. If that
+label exceeds the ceiling of the profile, no model reads the request. It ends
+with an error that names `promptParts` and the profile's `ceiling`. Under an
+enforcing mode, the run can make a changing call only to a tool whose provider
+declares a write sink. The mode must be `enforce-explicit`, the profile must
+state `prompt_confidentiality`, and the sink must admit what the call carries.
+Without `prompt_confidentiality` the confidentiality of the write is unknown and
+the call is refused. The built-in providers declare no sink.
 
 The worker follows the instance's `requests` view using the chain's issuer as
 the requester. The engine checks the read bound against the response label on
@@ -199,9 +212,11 @@ worker intersects the profile's read bound with the request's `readCeiling`
 before opening the run and writing to the queue. In a space that not everyone
 can read, the worker reads the queue as the requester, and every part of the
 prompt and the inputs carry the space's readers. A profile with a public ceiling
-then fails a structured request before the first model request, and leaves a
-request of the direct protocol pending with a message in the log. A structured
-request supplies the schema that `submit_result` must satisfy. The schema is the
+then ends each request before the first model request. A request that the
+harness ends for such a reason has that reason as its result. It is plain text
+and no JSON, so the page of a structured request reads it as the `error`, and a
+request of the direct protocol gets it as its answer. A structured request
+supplies the schema that `submit_result` must satisfy. The schema is the
 pattern's text, so the model reads it in a part of the prompt. That part has the
 response label of the request, or none where the response label is public and
 everyone can read the space.
@@ -323,8 +338,10 @@ and no event.
 
 A follow that states a ceiling is sent an event without its content where the
 event's label is above the ceiling. An event with no label of its own is tested
-by the conversation's label as it stood at the event. Such a follow is sent
-notices only where the session's ceiling is within its own.
+by the conversation's label as it stood at the event. The outcome of a tool call
+is tested by both labels, because it names the tool and the input that the model
+chose from the conversation. Such a follow is sent notices only where the
+session's ceiling is within its own.
 
 ## Processes and sessions
 
@@ -447,9 +464,11 @@ The age starts at the root session's close event. An age of zero removes the
 session and its children at close. Omit `export_root` to remove them without an
 archive. Where configured, the directory must already exist outside the store.
 The harness verifies the archive against the session's signer before removing
-the records. A failed archive leaves the records in place. Both `serve` and a
-local `run` catch up at startup. The store keeps the removal event and the
-identifiers of spent captures.
+the records. Where that fails, it leaves the records in place, names the session
+on standard error, and goes on with the others. It also deletes the failed
+archive, and names it where that is not possible. It tries again at its next
+start. Both `serve` and a local `run` catch up at startup. The store keeps the
+removal event and the identifiers of spent captures.
 
 ## Tests
 
