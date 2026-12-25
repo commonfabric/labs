@@ -1056,7 +1056,7 @@ fn a_deleted_row_with_a_retired_column_is_not_restored() {
         assert!(
             matches!(
                 &result,
-                Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
+                Err(AdminError::History(history::Error::Undeclared(at))) if at.field == Some(3)
             ),
             "{result:?}"
         );

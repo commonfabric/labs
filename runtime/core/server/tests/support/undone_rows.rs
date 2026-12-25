@@ -250,13 +250,22 @@ async fn answered(desk: &mut Desk, event: &EventMessage, branch: u64) -> Outcome
 
 const OTHER: u8 = 2;
 
-/// Another owner's event on the main line succeeds, and so does a read.
-async fn goes_on(desk: &mut Desk, app: &App, count: u32) {
+async fn counted(desk: &mut Desk, app: &App, branch: Option<u64>, count: u32) {
+    let read = rows(&mut desk.owner, app.address, app.count, branch).await;
+    assert_value(&read, Value::Number(f64::from(count).to_bits()));
+}
+
+/// Another owner's event on the main line succeeds, and the server still shows it after a
+/// restart.
+async fn goes_on(mut desk: Desk, app: &App, count: u32) -> Desk {
     let mut other = desk.server.connect(OTHER).await;
     let n = desk.next();
     invoke_unit(&mut other, app.address, "add", n).await;
-    let read = rows(&mut other, app.address, app.count, None).await;
-    assert_value(&read, Value::Number(f64::from(count).to_bits()));
+    drop(other);
+    counted(&mut desk, app, None, count).await;
+    let mut desk = desk.restart().await;
+    counted(&mut desk, app, None, count).await;
+    desk
 }
 
 async fn granted(desk: &mut Desk, to: u8, role: Role) {
@@ -319,7 +328,18 @@ async fn a_refused_field_of_a_branch_leaves_the_space_running() {
         matches!(&outcome, Outcome::Rejected { reason } if reason.class() == ReasonClass::Invalid),
         "{outcome:?}"
     );
-    goes_on(&mut desk, &root, 1).await;
+    // The branch takes the next event, which writes what both versions have.
+    raise.handler = lock.exports.active["verb:entry#Page.add"];
+    raise.client_event_id = vec![desk.next(); 16];
+    let outcome = answered(&mut desk, &raise, branch).await;
+    assert!(
+        matches!(&outcome, Outcome::Receipt(receipt)
+            if matches!(receipt.disposition, Disposition::Committed { .. })),
+        "{outcome:?}"
+    );
+    counted(&mut desk, &root, Some(branch), 1).await;
+    let mut desk = goes_on(desk, &root, 1).await;
+    counted(&mut desk, &root, Some(branch), 1).await;
     desk.server.stop().await;
 }
 
@@ -338,21 +358,29 @@ async fn an_event_of_a_former_owner_on_a_branch_leaves_the_space_running() {
         let nonce = desk.next();
         let add = unit_event(&mut desk.owner, root.address, "add", nonce).await;
         let outcome = answered(&mut desk, &add, branch).await;
-        assert!(matches!(outcome, Outcome::Rejected { .. }), "{outcome:?}");
-        goes_on(&mut desk, &root, n as u32 + 1).await;
+        assert!(
+            matches!(&outcome, Outcome::Refused { reason }
+                if reason.class() == ReasonClass::NotFound),
+            "{outcome:?}"
+        );
+        desk = goes_on(desk, &root, n as u32 + 1).await;
         desk.owner = desk.server.connect(1).await;
     }
     desk.server.stop().await;
 }
 
-/// STORE-83. The refusal is an entry of the branch, so a resend gets it again.
+/// STORE-83. The refusal is an entry of the branch, so a resend gets it again. The merge
+/// runs the event once more (LIFE-23), and here it fits.
 #[tokio::test]
 async fn a_branch_refuses_an_event_that_needs_too_many_pages() {
     let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
     granted(&mut desk, OTHER, Role::Owner).await;
     let branch = desk.branch().await;
+    // Only the first event is too large.
     let entry = "INSERT ON meta WHEN NEW.k LIKE 'branch/%'
-        AND instr(NEW.v, CAST('Committed' AS BLOB))";
+        AND instr(NEW.v, CAST('Committed' AS BLOB))
+        AND NOT EXISTS (SELECT 1 FROM meta WHERE k LIKE 'branch/%'
+            AND instr(v, CAST('Refused' AS BLOB)))";
     desk.server.stop().await;
     instance_bindings::limit_commits(desk.dir.path(), desk.space, &[entry]);
     desk.server = Server::start(desk.dir.path(), 99).await;
@@ -370,7 +398,15 @@ async fn a_branch_refuses_an_event_that_needs_too_many_pages() {
             "{outcome:?}"
         );
     }
-    shows(&mut desk, root.address, "count", Some(branch), 0).await;
-    goes_on(&mut desk, &root, 1).await;
+    counted(&mut desk, &root, Some(branch), 0).await;
+    press_on_branch(&mut desk, root.address, "add", branch).await;
+    counted(&mut desk, &root, Some(branch), 1).await;
+    let mut desk = goes_on(desk, &root, 1).await;
+    counted(&mut desk, &root, Some(branch), 1).await;
+    let merge = one(branch.to_le_bytes());
+    let merge = event(desk.space, desk.next(), SpaceVerbId::Merge, merge, None);
+    let merged = invoke(&mut desk.owner, merge).await;
+    crate::assert_merge(result(&merged), &[None, None]);
+    counted(&mut desk, &root, None, 3).await;
     desk.server.stop().await;
 }

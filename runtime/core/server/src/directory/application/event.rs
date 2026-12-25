@@ -1373,32 +1373,36 @@ impl Live {
                             value: crate::persistence::encode(&candidates)?,
                             label: 0,
                         });
-                        let committed = self.core.branch_event_with_signer(
-                            peer.session,
-                            id,
-                            queued,
-                            overlay,
-                            signed,
-                            peer.provenance(),
-                        );
-                        // A branch holds no row of a relation that declares
-                        // authorship or writers. The check precedes any write.
-                        // The server may not know the declarations of a row
-                        // (LIFE-100).
-                        let refused = match &committed {
-                            Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
-                                Some(ReasonClass::Policy)
-                            }
-                            Err(AdminError::History(
-                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
-                            )) => Some(ReasonClass::Unavailable),
-                            _ => None,
+                        let mut decision = overlay.commit_decision.clone();
+                        let provenance = peer.provenance();
+                        let mut record = |queued, overlay| {
+                            self.core.branch_event_with_signer(
+                                peer.session,
+                                id,
+                                queued,
+                                overlay,
+                                signed.clone(),
+                                provenance.clone(),
+                            )
                         };
-                        if let Some(class) = refused {
+                        let mut recorded = record(queued.clone(), overlay);
+                        // The store undid the whole entry (STORE-83).
+                        if matches!(
+                            recorded,
+                            Err(AdminError::History(HistoryError::Store(
+                                binding::Error::WalBudgetExceeded
+                            )))
+                        ) {
+                            decision.refuse(RefusalReason::CommitPages);
+                            recorded = record(queued, EventOverlay::new(decision));
+                        }
+                        if let Err(error) = recorded {
+                            let class = unrecorded(&error)
+                                .ok_or_else(|| format!("Branch commit failed: {error}"))?;
+                            crate::auth::log_error("Refused event on a branch", error);
                             release(&mut self.application)?;
                             return Ok((self, Some(rejected(class)), None));
                         }
-                        committed.map_err(|_| "Branch commit failed")?;
                         // The store can refuse a proposed overlay under live floors.
                         let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
                         let applied = applied(&receipt.disposition);
@@ -5437,6 +5441,41 @@ fn commit_batch(
         store.write(|w| w.retire_text_sites(0))?;
     }
     report
+}
+
+/// Why a branch did not take an event. Nothing of the event remains, and the
+/// space goes on. Returns nothing for a fault of the store.
+fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
+    let history = match error {
+        AdminError::Refused(class) => return Some(*class),
+        AdminError::Save(refusal) => return Some(refusal.class()),
+        AdminError::Store(error) => return exceeded(error),
+        AdminError::History(error) => error,
+    };
+    Some(match history {
+        // A branch holds no row of a relation that declares authorship or
+        // writers. The check precedes any write.
+        HistoryError::PolicyUnavailable(_)
+        | HistoryError::PolicyLoosening(_)
+        | HistoryError::WriteDenied(_)
+        | HistoryError::Unauthorized(_)
+        | HistoryError::Floors(_) => ReasonClass::Policy,
+        HistoryError::Undeclared(_) => ReasonClass::Invalid,
+        // The server may not know the declarations of a row (LIFE-100).
+        HistoryError::Undecoded(_)
+        | HistoryError::AmbiguousPlan(_)
+        | HistoryError::InvalidBranch => ReasonClass::Unavailable,
+        HistoryError::StaleBranch => ReasonClass::NotFound,
+        HistoryError::Store(error) => return exceeded(error),
+        HistoryError::Labels(_)
+        | HistoryError::OutsideHistory { .. }
+        | HistoryError::NoEventAtGenesis
+        | HistoryError::RecoveryRefused(_) => return None,
+    })
+}
+
+fn exceeded(error: &binding::Error) -> Option<ReasonClass> {
+    matches!(error, binding::Error::WalBudgetExceeded).then_some(ReasonClass::Budget)
 }
 
 impl super::Worker {

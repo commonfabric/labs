@@ -339,7 +339,7 @@ impl Policy {
             .map(|id| {
                 def.fields
                     .get(&FieldId(id))
-                    .ok_or(Error::WriteDenied(location))
+                    .ok_or(Error::Undeclared(location))
             })
             .transpose()?;
         let floor = field.and_then(|f| f.floor);
