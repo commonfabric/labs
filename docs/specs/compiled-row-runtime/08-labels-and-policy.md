@@ -268,28 +268,28 @@ Checks run in four places:
   merge.
 - **LABEL-130.** A declaration of readers can name the acting principal
   (`CurrentPrincipal`), who is always the current user. At a write that is
-  the writer, so the value gets the writer's name in its label. At a read it
-  is the reader, whose own limit is compared with that name. The write stores
-  the clause with the principal of its event in it: in the label of the field,
-  and, where the declaration is on a collection, in the existence label of
-  the row and in the label of each of its fields. A declaration on a
-  collection is about its rows, so the write that counts is the one that
-  adds the row. The row keeps the readers that it got when it was added, and
-  a value that somebody writes into it later gets them too. A declaration on
-  a field counts at each write of the field, and it limits the readers of
-  that value further. If the label of a row does not hold what the
-  collection declares, because the row was stored without the declaration, a
-  later value in it gets the clause with its own writer, and with whoever
-  else the clause names. Every later reader is checked against the stored
-  clause (§8.12.5). The principal is the one of LABEL-24 and LABEL-99. For the values given at an installation it is
-  whoever installs. A reference to an instance is a value like any other:
-  whoever may not read it gets the rest of the page. A default in a
-  pattern's source has no writer and gets
-  no clause, and neither does a field that each principal has for itself. A
-  clause that also names a role is not stored, and is evaluated at each read
-  with the reader as the acting principal. The clause is added after the
-  event is admitted, so it does not limit the other writes of the event. This
-  requirement is proposed, and is a row of
+  the writer, so the value gets the writer's name in its label. At a read
+  it is the reader, whose own limit is compared with that name. The write
+  stores the clause with the principal of its event in it: in the label of
+  the field, and, where the declaration is on a collection, in the
+  existence label of the row and in the label of each of its fields. A
+  declaration on a collection is about its rows, so the write that counts
+  is the one that adds the row. The row keeps the readers that it got when
+  it was added, and a value that somebody writes into it later gets them
+  too. A declaration on a field counts at each write of the field, and it
+  limits the readers of that value further. If the label of a row does not
+  hold what the collection declares, because the row was stored without the
+  declaration, a later value in it gets the clause with its own writer, and
+  with whoever else the clause names. Every later reader is checked against
+  the stored clause (§8.12.5). The principal is the one of LABEL-24 and
+  LABEL-99. For the values given at an installation it is whoever installs.
+  A reference to an instance is a value like any other: whoever may not
+  read it gets the rest of the page. A default in a pattern's source has no
+  writer and gets no clause, and neither does a field that each principal
+  has for itself. A clause that also names a role is not stored, and is
+  evaluated at each read with the reader as the acting principal. The
+  clause is added after the event is admitted, so it does not limit the
+  other writes of the event. This requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
 - **LABEL-131.** A write that replaces a value in such a place does not
   depend on the label of that value, if everybody who may know the row may
