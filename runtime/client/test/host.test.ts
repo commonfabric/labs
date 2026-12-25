@@ -734,6 +734,82 @@ describe("host", () => {
     await f.host.close();
   });
 
+  describe("the sign on a pressed control", () => {
+    function pressed(...changes: Change[]) {
+      const f = fixture();
+      f.show();
+      f.submit({ event: event("press"), changes });
+      return {
+        ...f,
+        busy: () => f.root.elements("button")[0]!.getAttribute("aria-busy"),
+      };
+    }
+
+    for (
+      const outcome of [
+        committed("press"),
+        {
+          kind: "refused",
+          clientEventId: event("press").clientEventId,
+          generation: 1n,
+          reason: { class: "policy" },
+        },
+      ] as EventOutcome[]
+    ) {
+      it(`appears after a short wait and ends when the event is ${outcome.kind}`, () => {
+        const f = pressed();
+        f.scheduler.advance(149);
+        expect(f.busy()).toBe(null);
+        f.scheduler.advance(1);
+        expect(f.busy()).toBe("true");
+        f.transport.receive(frame(2n, [outcome]));
+        expect(f.busy()).toBe(null);
+        expect(f.errors).toEqual([]);
+      });
+    }
+
+    it("does not appear when the answer is quick", () => {
+      const f = pressed();
+      f.transport.receive(frame(2n, [committed("press")]));
+      f.scheduler.advance(150);
+      expect(f.busy()).toBe(null);
+    });
+
+    it("does not appear when the page shows the result at once", () => {
+      const f = pressed(setHole(1, 0, "predicted"));
+      f.scheduler.advance(150);
+      expect(f.text()).toBe("predicted");
+      expect(f.busy()).toBe(null);
+    });
+
+    it("stays while the event waits for the server or the connection", () => {
+      const f = pressed();
+      f.transport.receive(frame(2n, [{
+        kind: "busy",
+        clientEventId: event("press").clientEventId,
+        retryAfterMs: 1000,
+      }]));
+      f.scheduler.advance(150);
+      expect(f.busy()).toBe("true");
+      f.transport.setConnected(false);
+      f.scheduler.advance(20_000);
+      expect(f.busy()).toBe("true");
+    });
+
+    it("leaves a control with its own pending text alone", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      f.submit({ event: event("choice"), changes: [] });
+      f.committedReply.resolve();
+      await new Promise<void>((resolve) => queueMicrotask(resolve));
+      f.scheduler.advance(150);
+      expect(f.text()).toBe("pending");
+      expect(f.root.elements("button")[0]!.getAttribute("aria-busy"))
+        .toBe(null);
+      await f.host.close();
+    });
+  });
+
   describe("a text field with unanswered gestures", () => {
     /** Delivers outcomes with the value that the server's view shows. */
     function answers(options: { readonly pendingDisplay?: boolean } = {}) {
@@ -2505,7 +2581,7 @@ describe("host", () => {
       f.transport.receive(frame(4n, [
         { kind: "busy", clientEventId: slow.clientEventId, retryAfterMs: 20 },
       ]));
-      expect(f.scheduler.timers.size).toBe(1);
+      expect([...f.scheduler.timers.values()]).toContain(1020);
       f.transport.receive(frame(5n, [
         {
           kind: "plan-changed",
@@ -2515,7 +2591,7 @@ describe("host", () => {
       ]));
       const [, , , replaceA, replaceB] = f.transport.subscriptions();
       expect([replaceA?.subId, replaceB?.subId]).toEqual([1, 2]);
-      expect(f.scheduler.timers.size).toBe(0);
+      expect([...f.scheduler.timers.values()]).not.toContain(1020);
       f.scheduler.advance(20);
       f.submit({ event: queued, changes: [] });
       f.submit({ event: other, changes: [] }, 3);
@@ -2523,7 +2599,7 @@ describe("host", () => {
       f.transport.receive(frame(6n, [
         { kind: "busy", clientEventId: slow.clientEventId, retryAfterMs: 10 },
       ]));
-      expect(f.scheduler.timers.size).toBe(0);
+      expect([...f.scheduler.timers.values()]).not.toContain(1030);
       f.install(newHash);
       f.transport.receive(first(replaceA!, 7n));
       f.scheduler.advance(10);
@@ -2840,7 +2916,10 @@ describe("host", () => {
         },
       ]));
       expect(pendingEventSpace(unanswered.clientEventId)).toBeUndefined();
-      expect([...f.scheduler.timers.values()]).toEqual([1020]);
+      const deadlines = [...f.scheduler.timers.values()];
+      expect(deadlines).toContain(1020);
+      expect(deadlines).not.toContain(1010);
+      expect(deadlines).not.toContain(1005);
       f.scheduler.advance(10);
       expect(f.transport.events()).toEqual([unmounted, unanswered, retained]);
       f.scheduler.advance(10);

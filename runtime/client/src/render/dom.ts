@@ -96,6 +96,10 @@ export interface DomElement extends DomContainer {
   getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
   removeAttribute(name: string): void;
+  animate?(
+    keyframes: PropertyIndexedKeyframes,
+    options: KeyframeAnimationOptions,
+  ): Pick<Animation, "cancel">;
 }
 
 /** A browser `Document` or a deterministic DOM adapter. */

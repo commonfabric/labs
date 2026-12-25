@@ -1871,6 +1871,14 @@ event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
 notice, and the page shows the result only when the answer arrives. The notice
 is for information. It remains when the control shows a pending action.
 
+After 150 ms without a visible result or an answer, the browser fades the
+pressed control and marks it `aria-busy`. A checkbox, a select, a submitting
+field and a row with `onClick` get this sign too. Typing does not. The control
+can still be used, and the sign ends when every press of the control is
+answered. While the connection is lost, the sign stays. A control that sets
+`aria-busy` in the view keeps its own value and gets no sign. Neither does a
+control with a pending text, as the rest of this section describes.
+
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
 `cf-textarea` a nonempty `data-pending-group` and a `data-pending-text` string

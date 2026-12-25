@@ -869,6 +869,11 @@ export class RowClientHost {
           undefined,
           sub.positions?.generation ?? 0n,
         );
+        this.#renderer.pendingSigns.start(
+          event,
+          invocation.clientEventId,
+          (callback, delayMs) => this.#scheduler.delay(callback, delayMs),
+        );
         if (epoch === this.#recoveryEpoch && this.#connected) {
           this.#renderer.pendingDisplays.start(
             event,
@@ -915,7 +920,13 @@ export class RowClientHost {
             }
           }
           submitted?.(result);
-          if (result.event) edits.sent(event, result.event.clientEventId);
+          if (result.event) {
+            edits.sent(event, result.event.clientEventId);
+            // Changes that waited for a paint are not this gesture's result.
+            if (!unpainted && result.changes.length) {
+              this.#renderer.pendingSigns.finish(result.event.clientEventId);
+            }
+          }
           this.#apply(result, unpainted && edits.open ? undefined : event);
           edits.finish(event);
           if (!preview || !dispatched) this.#flushEvents();
@@ -2390,9 +2401,9 @@ export class RowClientHost {
   }
 
   #clearInactiveDisplays(): void {
-    this.#renderer.pendingDisplays.clear((id) =>
-      !this.#pending.hasTransmission(id)
-    );
+    const waits = (id: string) => this.#pending.hasTransmission(id);
+    this.#renderer.pendingDisplays.clear((id) => !waits(id));
+    this.#renderer.pendingSigns.clear(waits);
   }
 
   #cancel(id: string): void {

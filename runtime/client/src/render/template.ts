@@ -52,6 +52,9 @@ interface EventTarget {
     & { readonly action: string };
   readonly path: Path;
   readonly eventType: string;
+
+  /** Whether the template sets `aria-busy` on this control. */
+  readonly busy?: boolean;
   readonly handles: readonly string[];
   readonly payload: readonly string[];
 }
@@ -412,7 +415,12 @@ export function compileTemplate(
           surface = { pattern, integrity: integrity.trim().split(/\s+/) };
         }
         for (const [eventType, binding] of node.events) {
-          const event = { path, eventType, ...eventInputs(binding) };
+          const event = {
+            path,
+            eventType,
+            busy: attributes.has("aria-busy"),
+            ...eventInputs(binding),
+          };
           if (binding.target.kind === "Reviewed") {
             if (!surface || !action) {
               throw new TemplateCompileError("Missing reviewed UI declaration");

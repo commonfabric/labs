@@ -3,6 +3,7 @@ import { takeActivation } from "@commonfabric/ui-handles";
 
 import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
+import { PendingSigns } from "./signs.ts";
 import { PendingEdits } from "./editing.ts";
 import { bindLink } from "./links.ts";
 import {
@@ -369,6 +370,7 @@ export class Renderer {
 
   readonly #pendingDisplays: PendingDisplays;
   readonly #pendingEdits: PendingEdits;
+  readonly #pendingSigns: PendingSigns;
   readonly #document: DomHost;
   readonly #root: DomContainer;
   readonly #observeTransitions: ReturnType<typeof observeTransitions>;
@@ -392,6 +394,7 @@ export class Renderer {
     if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
     this.#pendingDisplays = new PendingDisplays(document, root);
+    this.#pendingSigns = new PendingSigns(root);
     this.#pendingEdits = new PendingEdits(() => this.#writeDeferred());
     this.#observeTransitions = observeTransitions(document);
     this.#root = root;
@@ -423,6 +426,11 @@ export class Renderer {
   /** Presentation of submitted gestures until their outcomes arrive. */
   get pendingDisplays() {
     return this.#pendingDisplays;
+  }
+
+  /** Pressed controls that the host marks until their events are answered. */
+  get pendingSigns() {
+    return this.#pendingSigns;
   }
 
   /** Text controls whose gestures the host reports as sent and answered. */
@@ -488,6 +496,7 @@ export class Renderer {
       throw new Error("Cannot dispose the renderer during a batch");
     }
     this.#disposed = true;
+    this.#pendingSigns.clear();
     this.#presses?.dispose();
     this.#composing = null;
     this.#deferredWrites.clear();
@@ -885,14 +894,17 @@ export class Renderer {
       drawing: false,
     }));
     for (
-      const [bindingIndex, { path, eventType, handles, payload, review, guest }]
-        of blueprint
-          .events
-          .entries()
+      const [
+        bindingIndex,
+        { path, eventType, busy, handles, payload, review, guest },
+      ] of blueprint
+        .events
+        .entries()
     ) {
       if (guest) continue;
       const element = atPath(fragment, path) as DomElement;
       if (urlValues.has(element)) continue;
+      if (busy) this.#pendingSigns.exclude(element);
       if (
         element.localName === "cf-file" && eventType === "cf-files" &&
         payload.includes("files")
@@ -1488,9 +1500,9 @@ export class Renderer {
         );
       }
     }
-    if (event.type === "click" || event.type === "cf-submit") {
+    const displayed = (event.type === "click" || event.type === "cf-submit") &&
       this.#pendingDisplays.capture(gesture, element);
-    }
+    if (!displayed) this.#pendingSigns.capture(gesture, element, event);
     send?.(gesture);
   }
 }

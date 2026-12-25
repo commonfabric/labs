@@ -666,6 +666,18 @@ the only source of confirmed state.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
   only.
 
+### The sign on a pressed control
+
+The host marks the control of a gesture whose event is still open 150 ms after
+the core returned it. The control fades and gets `aria-busy`. It gets no mark if
+the core's reply to the gesture changed the page, if the control supplies a
+pending display value, if its template sets `aria-busy`, or if it is a text
+control that already shows the reported text. The mark ends with the outcome of
+the event, a refusal by the core, or the end of the view. A busy reply and a lost
+connection keep it, because the event is still open. A control of a trusted
+surface gets it only after the confirmation. The mark says that an event is on
+its way and nothing about its result, so CLIENT-51 holds.
+
 ### Pending display values
 
 An ordinary template can supply [pending display values](../../common/patterns/compiled.md#show-a-pending-action)
