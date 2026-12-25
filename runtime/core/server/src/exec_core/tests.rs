@@ -1377,7 +1377,7 @@ fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> 
         }
         .encode()
     };
-    let instance = request.instance.as_slice().try_into()?;
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
     let deliver = |core: &ExecSpaceCore, target: &[u8]| -> HostResult<call::Outcome> {
         let mut receipt = call::Outcome {
             event: Some(vec![1; 32]),
