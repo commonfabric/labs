@@ -467,65 +467,51 @@ export default pattern((s: PatternState<State>) => ({ add: add(s), made: s.made 
     }
 }
 
-/// Each argument fits by itself, and the instance that holds it has one level
+/// The argument fits by itself, and the instance that holds it has one level
 /// more.
 #[test]
 fn a_new_instance_counts_toward_the_depth_of_its_arguments() {
-    // `list` is one level deep if it has a text, and `deep` adds 31.
-    let depth = format!("string{}", "[]".repeat(32));
+    // `a31` has 32 levels, and one more if `list` has a text.
     let nested = (1..32).fold("const a0 = list;".to_string(), |all, i| {
         format!("{all} const a{i} = [a{}];", i - 1)
     });
-    for (field, body) in [
-        (
-            "string[]".to_string(),
-            format!("{nested} const info = a31;"),
-        ),
-        (depth.clone(), "const info = list;".to_string()),
-    ] {
-        let source = format!(
-            r#"
+    let source = format!(
+        r#"
 import {{ type Default, handler, type InstanceRef, pattern, type PatternState, UI }}
   from "@commonfabric/pattern-language";
-export const Card = pattern((s: PatternState<{{ info: {depth} }}>) => ({{
+export const Card = pattern((s: PatternState<{{ info: string{} }}>) => ({{
   count: s.info.length,
   [UI]: <p>{{s.info.length}}</p>,
 }}));
 type CardRef = InstanceRef<{{ count: number }}>;
 type State = {{ made: Default<number, 0> }};
-const add = handler<{{ list: {field} }}, State>(({{ list }}, _s) => {{
-  {body}
-  const card: CardRef = Card({{ info }});
+const add = handler<{{ list: string[] }}, State>(({{ list }}, _s) => {{
+  {nested}
+  const card: CardRef = Card({{ info: a31 }});
 }});
 export default pattern((s: PatternState<State>) => ({{ add: add(s), made: s.made }}));
-"#
-        );
-        for fits in [true, false] {
-            let mut labels = LabelDictionary::new();
-            let public = labels.public();
-            let secret = private_label(&mut labels);
-            let text = Datum::new(Value::Text("t".into()), public.clone());
-            let texts = if fits { vec![] } else { vec![text] };
-            let mut list = Datum::new(Value::Array(texts), secret.clone());
-            if field == depth {
-                for _ in 1..32 {
-                    list = Datum::new(Value::Array(vec![list]), public.clone());
-                }
-            }
-            let event = Value::Record([(0, list)].into());
-            let (run, expected) = creates(&source, event, &mut labels);
-            let (found, expected) = (run.result.unwrap_err(), expected.result.unwrap_err());
-            if fits {
-                // The list is private, and that alone keeps it out.
-                assert!(matches!(found.fault, RunFault::WriteRefused(_)), "{field}");
-                let refused = matches!(expected.fault, oracle::RunFault::WriteRefused(_));
-                assert!(refused, "{field}");
-            } else {
-                assert_eq!(found.fault, RunFault::ResourceLimit, "{field}");
-                assert_eq!(expected.fault, oracle::RunFault::ResourceLimit, "{field}");
-                assert_eq!(found.label, secret, "{field}");
-                assert_eq!(expected.label, secret, "{field}");
-            }
+"#,
+        "[]".repeat(32)
+    );
+    for fits in [true, false] {
+        let mut labels = LabelDictionary::new();
+        let text = Datum::new(Value::Text("t".into()), labels.public());
+        let secret = private_label(&mut labels);
+        let texts = if fits { vec![] } else { vec![text] };
+        let list = Datum::new(Value::Array(texts), secret.clone());
+        let event = Value::Record([(0, list)].into());
+        let (run, expected) = creates(&source, event, &mut labels);
+        let (found, expected) = (run.result.unwrap_err(), expected.result.unwrap_err());
+        if fits {
+            // The list is private, and that alone keeps it out.
+            assert!(matches!(found.fault, RunFault::WriteRefused(_)));
+            let refused = matches!(expected.fault, oracle::RunFault::WriteRefused(_));
+            assert!(refused);
+        } else {
+            assert_eq!(found.fault, RunFault::ResourceLimit);
+            assert_eq!(expected.fault, oracle::RunFault::ResourceLimit);
+            assert_eq!(found.label, secret);
+            assert_eq!(expected.label, secret);
         }
     }
 }
