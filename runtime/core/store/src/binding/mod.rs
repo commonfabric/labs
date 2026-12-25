@@ -856,6 +856,9 @@ impl Store {
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges,
+            text_builds: Default::default(),
+            next_text_build: 0,
+            build_text_next: false,
             wal_budget_rollbacks: 0,
             unlogged: next_unlogged(),
             reference_publisher: None,
@@ -2910,11 +2913,10 @@ impl Writer<'_> {
         Ok(!ready)
     }
 
-    /// Numbers a bounded batch of the rows that follow `after` in the order of
-    /// their identifiers, and returns the last of them. A row keeps a number
-    /// that it has. The others take the numbers that a build in turns reserved,
-    /// if there are any. A directory's index leaves out the rows of a person or
-    /// a session.
+    /// Numbers those of the next `rows` rows after `after`, in the order of
+    /// their identifiers, that have no number, and returns the last of them.
+    /// They take the numbers that a build in turns reserved, if there are any.
+    /// A directory's index leaves out the rows of a person or a session.
     pub fn number_text_rows(
         &self,
         relation: RelationKey,

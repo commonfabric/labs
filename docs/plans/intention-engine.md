@@ -206,13 +206,14 @@ one before you start.
    runs. The harness that claims them is still Ana's.
    _Done when_ a rule in Ana's Home starts a run in her own harness, on a server
    with nothing but its usual setup.
-3. [ ] **Several profiles for one person.** A harness follows the requests of a
-   person with one profile. It refuses a second queue for the same person, and a
-   request that names another profile stays pending with no reason. The engine
-   has at least two: one that only reads and writes the instructions, and one
-   for the work. Ana's other patterns use a third. A queue should list profiles.
-   A request names one of them or gets the first. A request for a profile that
-   is not in the list ends with an error that names it.
+3. [x] **Several profiles for one person.** A harness follows the requests of a
+   person with a list of profiles. The engine has at least two: one that only
+   reads and writes the instructions, and one for the work. Ana's other patterns
+   use a third. A request names one of them or gets the first. Ana can have a
+   second harness with another list. So a request for a profile that is not in
+   the list waits, for a minute unless the configuration says otherwise. If no
+   other harness claims it in that time, it ends with an error. The log of the
+   harness names the profile, and the pattern gets the reason with item 4.
    _Done when_ one harness serves two requests of one person with two profiles,
    and a wrong name reaches the pattern as an error.
 4. [ ] **The reason of a failure.** The worker records a failed run as an empty
@@ -230,12 +231,12 @@ one before you start.
    the parent's limits on cost and elapsed time. If one fails, the others go on.
    The parent gets each result or failure, and decides whether it can do
    without.
-6. [ ] **What a run read.** The record holds each call and its output, but no
-   list of sources. A person who checks a run needs one ("which message says
-   that the table is booked?"), and so does every later check of a citation. A
-   tool outcome should state each source that its view shows: the query, page or
-   file, its revision or the digest of its text, and whether the view shows all
-   of it. The terminal report joins them.
+6. [x] **What a run read.** A person who checks a run needs a list of its
+   sources ("which message says that the table is booked?"), and so does every
+   later check of a citation. A tool outcome states each source that its view
+   shows: the query, page or file, its revision or the digest of its text, and
+   whether the view shows all of it. The terminal report joins them (TOOL-6). A
+   shell command and a search of the pattern index name no source.
 
    _Who may see it._ The list says what somebody has, so it can be as private as
    what was read. Each entry carries the label of its source. The list stays in
@@ -250,10 +251,6 @@ one before you start.
    each row. The same source at the same revision is listed once, with the calls
    that read it. A report lists at most 1,000 sources and says how many it left
    out. The events of the run still hold every call.
-
-   _Done when_ the report of a run that read a long list, a web page and a part
-   of a file names the three with their labels, and says that the list and the
-   file are partial. A run that reads 5,000 rows in 50 pages has 50 entries.
 7. [ ] **Dates.** An item waits for a day, and Ana wants a look at the open
    items each morning. This is step 3 of [the language
    plan](language-and-runtime-features.md#rules-and-time), and

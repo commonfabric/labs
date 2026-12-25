@@ -102,6 +102,16 @@ fn keep(db: &Database, relation: RelationKey, numbers: &Range<i64>) -> Result<()
     Ok(())
 }
 
+/// The first and the last entry number of a relation's rows.
+pub(crate) fn number_range(db: &Database, relation: RelationKey) -> Result<Option<(i64, i64)>> {
+    let range = db.query(
+        "SELECT min(n), max(n) FROM search_rows WHERE relation = ?",
+        [relation.relation.0],
+        |raw| Ok(raw.get::<_, Option<i64>>(0)?.zip(raw.get(1)?)),
+    )?;
+    Ok(range.into_iter().flatten().next())
+}
+
 fn last_number(db: &Database) -> Result<i64> {
     Ok(db
         .query(
@@ -174,8 +184,11 @@ impl Store {
                 let after = w.number_text_rows(build.relation, after, build.index, build.rows)?;
                 Ok(Some(match after {
                     Some(after) => Phase::Number { after, end: *end },
+                    // The numbers of all relations are one sequence.
                     None => Phase::Fill {
-                        through: 0,
+                        through: w
+                            .write_op(|db| number_range(db, build.relation))?
+                            .map_or(*end, |(first, _)| first - 1),
                         end: *end,
                     },
                 }))
