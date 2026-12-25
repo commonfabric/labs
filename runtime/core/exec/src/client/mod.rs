@@ -2018,13 +2018,7 @@ impl BrowserCore {
     }
 
     fn deadline_after(&self, now: i64) -> Option<i64> {
-        let mut periods = PlanSet::new();
-        for plan in self.plans.values() {
-            for view in plan.verified().executable().views.values() {
-                let read = view.inputs.iter().filter_map(ViewInput::period);
-                periods.extend(read.filter_map(|period| i64::try_from(period).ok()));
-            }
-        }
+        let periods = self.periods();
         self.snapshots
             .values()
             .filter_map(|snapshot| {
@@ -2044,6 +2038,18 @@ impl BrowserCore {
                     .min()
             })
             .min()
+    }
+
+    /// The lengths in seconds of the periods that the views of all plans read.
+    fn periods(&self) -> PlanKeys<i64> {
+        let mut periods = PlanKeys::new();
+        for plan in self.plans.values() {
+            for view in plan.verified().executable().views.values() {
+                let read = view.inputs.iter().filter_map(ViewInput::period);
+                periods.extend(read.filter_map(|period| i64::try_from(period).ok()));
+            }
+        }
+        periods
     }
 
     /// Cancellations to stop retransmitting before the next paint.
@@ -2523,6 +2529,18 @@ impl BrowserCore {
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);
                 let result = if let Some(mounts) = &snapshot.policy.mounts {
+                    let time = policy.time as i64;
+                    let ended_since = |from: i64| {
+                        snapshot.deadlines.ended(from, time)
+                            || self.periods().into_iter().any(|period| {
+                                from.checked_div_euclid(period) != time.checked_div_euclid(period)
+                            })
+                    };
+                    let evidence = projected::Evidence {
+                        basis: projected::Basis::new(browser.clone(), policy),
+                        time,
+                        ended_since: &ended_since,
+                    };
                     trees.windows(
                         request.id,
                         subscriptions,
@@ -2531,6 +2549,7 @@ impl BrowserCore {
                         mounts,
                         &snapshot.policy.undrawn,
                         &snapshot.delivered,
+                        evidence,
                         &evaluator,
                         &mut roots,
                         &mut batch.children,
@@ -2673,14 +2692,16 @@ impl Deadlines {
     fn needs_refresh(&self, now: i64) -> bool {
         // A replacement delivered since the last paint may remove the
         // selected mount and its deadlines together.
-        let Some(painted_at) = self.painted_at else {
-            return true;
-        };
+        self.painted_at.is_none_or(|at| self.ended(at, now))
+    }
+
+    /// Whether a row or a label expired since `from`. Its last second is `end`.
+    fn ended(&self, from: i64, now: i64) -> bool {
         self.rows
             .iter()
             .map(|(_, end)| end)
             .chain(&self.labels)
-            .any(|&end| painted_at <= end && end < now)
+            .any(|&end| from <= end && end < now)
     }
 
     fn include_fields<'a>(&mut self, fields: impl Iterator<Item = &'a views::Field>) {
@@ -3373,6 +3394,169 @@ mod tests {
         let steady = core.tick_composed(1.).unwrap();
         assert!(steady.changes.is_empty() && steady.children.is_empty());
         assert_eq!(core.counters.query_evaluations, 4);
+    }
+
+    /// A page with one embedded part per second in `parts`. The label of each
+    /// part's row expires after that second.
+    fn page_of_parts(parts: &[u64]) -> (BrowserCore, BrowserPolicy) {
+        use crate::browser_fixture as fixture;
+
+        let mut child = fixture::fixture();
+        child.header.lineage = LineageId([7; 32]);
+        fixture::scan_template(&mut child, fixture::REL, fixture::ROW).prediction =
+            Prediction::ConfirmedOnly;
+        let plan = executable_hash(&child).unwrap();
+        let mut parent = fixture::fixture();
+        fixture::scan_template(&mut parent, fixture::REL, fixture::ROW);
+        let sub_plan = SubPlanUseId(0);
+        parent.sub_plans.insert(
+            sub_plan,
+            SubPlanUse {
+                target: SubPlanTarget::Plan { hash: plan },
+                mode: SubPlanMode::Once,
+                bindings: Default::default(),
+                site: SiteId([3; 32]),
+            },
+        );
+        let root = &mut parent.templates.get_mut(&TemplateId(0)).unwrap().root;
+        let TemplateNode::Element { children, .. } = root else {
+            unreachable!()
+        };
+        children.extend(parts.iter().map(|_| TemplateNode::Application {
+            sub_plan,
+            bindings: Default::default(),
+        }));
+        let mut first = fixture::baseline(&parent);
+        first.policy.time = 1;
+        first.plans.push(PlanBytes {
+            hash: plan,
+            bytes: encode_executable(&child).unwrap(),
+        });
+        let mounts = parts.iter().enumerate().map(|(slot, &end)| views::Mount {
+            parent: 0,
+            template: TemplateId(0),
+            row: Id::from_bytes([1; 32]),
+            slot: slot as u32,
+            instance: Id::from_bytes([4; 32]),
+            plan,
+            view: fixture::VIEW,
+            changes: part(0, end),
+        });
+        first.policy.mounts = Some(mounts.collect());
+        let policy = first.policy.clone();
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        (core, policy)
+    }
+
+    /// The delivery of a part that shows one row with the number `shown`.
+    fn part(shown: i64, end: u64) -> std::sync::Arc<views::Changes> {
+        use crate::browser_fixture as fixture;
+
+        let mut output = views::Output::default();
+        output.rows.push(views::Row {
+            id: Id::from_bytes([3; 32]),
+            label: commonfabric_core_kernel::Label {
+                confidentiality: vec![vec![Atom::Expires(end)]],
+                ..Default::default()
+            },
+            fields: [(
+                fixture::KEY.0,
+                views::Field {
+                    wrapped: false,
+                    reason: None,
+                    value: Some(commonfabric_core_store::schema::Value::Int(shown)),
+                    labels: vec![Default::default()],
+                    references: Default::default(),
+                },
+            )]
+            .into(),
+        });
+        views::diff(&Default::default(), &[((fixture::VIEW, 0), output)].into()).into()
+    }
+
+    /// Delivers a policy and paints it. Returns the commands for the parts and
+    /// the number of queries that the paint evaluated.
+    fn paint(
+        core: &mut BrowserCore,
+        policy: &BrowserPolicy,
+        now_ms: f64,
+    ) -> (Vec<render::Command>, u64) {
+        let sequence = core.last_sequence + 1;
+        core.frame(Frame {
+            sequence,
+            plans: vec![],
+            settlements: vec![],
+            deltas: vec![ConfirmedDelta {
+                session: vec![],
+                window: None,
+                policy: Some(policy.clone()),
+                request_id: None,
+                subscription: 1,
+                space_position: sequence,
+                user_position: None,
+                edits: vec![],
+            }],
+        })
+        .unwrap();
+        let before = core.counters.query_evaluations;
+        let batch = core.tick_composed(now_ms).unwrap();
+        (batch.children, core.counters.query_evaluations - before)
+    }
+
+    #[test]
+    fn an_answer_evaluates_only_the_parts_that_it_changes() {
+        const LATE: u64 = 1000;
+        for count in [2, 12] {
+            let (mut core, mut policy) = page_of_parts(&vec![LATE; count]);
+            core.tick_composed(1000.).unwrap();
+            let (commands, unchanged) = paint(&mut core, &policy, 2000.);
+            assert_eq!(commands, []);
+
+            policy.mounts.as_mut().unwrap()[1].changes = part(1, LATE);
+            let (commands, changed) = paint(&mut core, &policy, 3000.);
+            assert!(
+                matches!(
+                    &commands[..],
+                    [render::Command::Render(Change::SetHole { .. })]
+                ),
+                "{commands:?}"
+            );
+            // The root is evaluated for every answer.
+            assert_eq!((unchanged, changed), (1, 2), "{count} parts");
+        }
+    }
+
+    #[test]
+    fn an_unchanged_part_is_evaluated_again_when_its_evidence_changes() {
+        let (mut core, mut policy) = page_of_parts(&[3, 1000]);
+        core.tick_composed(1000.).unwrap();
+        // The label allows second 3. Then the part goes, and the other stays.
+        assert_eq!(paint(&mut core, &policy, 3000.), (vec![], 1));
+        let (commands, evaluated) = paint(&mut core, &policy, 4000.);
+        assert!(
+            matches!(
+                &commands[..],
+                [render::Command::Render(Change::Unmount { .. })]
+            ),
+            "{commands:?}"
+        );
+        assert!(evaluated > 1);
+
+        // The time of a delivery counts also when the browser's clock is late.
+        let (mut core, mut policy_late) = page_of_parts(&[3, 1000]);
+        core.tick_composed(1000.).unwrap();
+        policy_late.time = 4;
+        let (commands, _) = paint(&mut core, &policy_late, 1500.);
+        assert_eq!(commands.len(), 1, "{commands:?}");
+
+        // Other evidence about the reader evaluates every part.
+        let (mut core, _) = page_of_parts(&[1000, 1000]);
+        core.tick_composed(1000.).unwrap();
+        policy = core.snapshots[&1].policy.clone();
+        policy.access.facts.push(Atom::User("did:key:other".into()));
+        assert_eq!(paint(&mut core, &policy, 2000.), (vec![], 3));
+        assert_eq!(paint(&mut core, &policy, 3000.), (vec![], 1));
     }
 
     #[test]

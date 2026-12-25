@@ -490,7 +490,7 @@ fn a_press_in_an_embedded_view_acts_on_the_card_that_it_showed_or_on_none() {
                 instance: Id::from_bytes([4; 32]),
                 plan: hash,
                 view: VIEW,
-                changes: views::diff(&Default::default(), &[((VIEW, 0), output)].into()),
+                changes: views::diff(&Default::default(), &[((VIEW, 0), output)].into()).into(),
             }
         });
         first.policy.mounts = Some(mounts.into_iter().collect());
