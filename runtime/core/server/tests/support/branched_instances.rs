@@ -230,9 +230,9 @@ const PRIVATE: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type PerSession,type PerUser,type Cfc,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Own = {ownerPrincipal:CurrentPrincipal};
 type Me = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:CurrentPrincipal}];
-type State = {items:Default<{title:string}[],[]>; owned:Cfc<Default<string,"not yet">,Own>; other:Default<string,"none">; secret:Confidential<Default<string,"empty">,Me>;
-    note:PerUser<Confidential<Default<string,"a secret">,Me>>; mine:PerUser<Cfc<Default<string,"nothing">,Own>>; copied:PerUser<Default<string,"not copied">>; draft:PerSession<Default<string,"">>};
-const add = handler<void,State>((_,s)=>{s.items.push({title:"added"}); s.secret = s.note; s.mine = "a note"; s.other = "public";});
+type State = {items:Default<{title:string}[],[]>; owned:Cfc<Default<string,"not yet">,Own>; other:Default<string,"none">; secret:PerUser<Confidential<Default<string,"empty">,Me>>;
+    mine:PerUser<Cfc<Default<string,"nothing">,Own>>; copied:PerUser<Default<string,"not copied">>; draft:PerSession<Default<string,"">>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"added"}); s.secret = "a secret"; s.mine = "a note"; s.other = "public";});
 const copy = handler<void,State>((_,s)=>{s.copied = `${s.mine} copied`;});
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s), count:s.items.length, copy:copy(s), other:s.other, secret:s.secret, mine:s.mine, copied:s.copied, [UI]:<p>{s.other}{s.secret}{s.mine}{s.copied}{s.draft}</p>
