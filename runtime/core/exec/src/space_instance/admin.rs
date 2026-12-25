@@ -985,7 +985,7 @@ impl SpaceInstance {
     pub fn save_files(&self, actor: PrincipalId, saved: Saved) -> Result<(Vec<u8>, Vec<[u8; 32]>)> {
         self.owner(actor)?;
         if let Some(files) = self.release_files(saved)? {
-            return Ok(files);
+            return Ok((files.lock.to_vec(), files.imports.clone()));
         }
         let row = projection::get(
             &self.store,

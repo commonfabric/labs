@@ -294,21 +294,20 @@ impl Database {
     /// Returns the persisted database identity and its current restore generation.
     pub(crate) fn identity(&self) -> Result<DatabaseIdentity> {
         self.run(|db| {
-            Ok(db.query_row(
+            let mut statement = db.prepare_cached(
                 "SELECT v, COALESCE((SELECT v FROM meta WHERE k = 'generation'), 0)
                  FROM meta WHERE k = 'store_instance_id'",
-                [],
-                |row| {
-                    let generation = match row.get_ref(1)? {
-                        ValueRef::Blob(_) => u64::from_le_bytes(row.get(1)?),
-                        _ => row.get(1)?,
-                    };
-                    Ok(DatabaseIdentity {
-                        instance_id: row.get(0)?,
-                        generation,
-                    })
-                },
-            )?)
+            )?;
+            Ok(statement.query_row([], |row| {
+                let generation = match row.get_ref(1)? {
+                    ValueRef::Blob(_) => u64::from_le_bytes(row.get(1)?),
+                    _ => row.get(1)?,
+                };
+                Ok(DatabaseIdentity {
+                    instance_id: row.get(0)?,
+                    generation,
+                })
+            })?)
         })
     }
 
@@ -413,9 +412,35 @@ impl ReadOnlyDb<'_> {
     }
 }
 
+/// Counts the steps in which SQLite prepares a statement on `db` from now on. It
+/// asks the authorizer in each of them. The connection loses its own authorizer.
+#[cfg(any(test, feature = "test-support"))]
+pub fn count_prepared(db: &rusqlite::Connection) -> Arc<std::sync::atomic::AtomicUsize> {
+    let prepared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = prepared.clone();
+    db.authorizer(Some(move |_: AuthContext<'_>| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Authorization::Allow
+    }));
+    prepared
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
     use crate::binding::{Error, Store};
+
+    #[test]
+    fn the_identity_of_a_database_is_prepared_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("space.sqlite")).unwrap();
+        let prepared = store.db().run(|db| Ok(super::count_prepared(db))).unwrap();
+        store.db().identity().unwrap();
+        assert!(prepared.swap(0, Relaxed) > 0);
+        store.db().identity().unwrap();
+        assert_eq!(prepared.load(Relaxed), 0);
+    }
 
     #[test]
     fn store_queries_cannot_execute_writes_or_change_connection_settings() {

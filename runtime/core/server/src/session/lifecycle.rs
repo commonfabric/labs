@@ -326,9 +326,20 @@ fn close(end: &watch::Sender<Option<Closing>>, reason: Closing) {
     });
 }
 
+/// The last description that was signed, with what the signature covers.
+#[derive(Default)]
+pub(crate) struct Signed {
+    authority: String,
+    unsigned: Value,
+    description: Value,
+}
+
 pub(crate) struct Deployment {
     pub(crate) system_patterns: bool,
     pub(crate) key: Arc<SigningKey>,
+    /// A signature takes longer than the rest of an answer, and the description
+    /// holds nothing of the request except the authority.
+    pub(crate) signed: Arc<Mutex<Signed>>,
     pub config: SessionConfig,
     pub sessions: Sessions,
 }
@@ -372,6 +383,7 @@ impl Deployment {
         );
         Ok(Self {
             key: Arc::new(key),
+            signed: Default::default(),
             system_patterns: false,
             config,
             sessions,
@@ -412,8 +424,22 @@ impl Deployment {
                 "proposals":PROPOSALS.compiled.updated_lock.lineage,
             });
         }
-        sign_description(&self.key, authority, &mut body).ok()?;
-        Some(body)
+        let mut signed = self.signed.lock().ok()?;
+        if signed.authority != authority || signed.unsigned != body {
+            let unsigned = body.clone();
+            #[cfg(feature = "measure")]
+            {
+                use crate::directory::measurement::{Observation, record};
+                record(Observation::DescriptionSigned);
+            }
+            sign_description(&self.key, authority, &mut body).ok()?;
+            *signed = Signed {
+                authority: authority.to_owned(),
+                unsigned,
+                description: body,
+            };
+        }
+        Some(signed.description.clone())
     }
 
     pub fn challenge(&self, nonce: Nonce) -> Control {

@@ -159,12 +159,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         let hash = installed.hash;
         let assets = self.windows.assets(live, hash)?;
         let asset = assets.entries.get(&hash)?;
-        installed.ui = Some(Ui::load(
-            live.core.store(),
-            &installed.plan,
-            hash,
-            *id.as_bytes(),
-        )?);
+        installed.ui = Some(Ui::load(live, &installed.plan, hash, *id.as_bytes())?);
         let mut execution = live.execution();
         execution.member_asset = Some(asset);
         // Its values are those of its own page, whichever page draws it.
@@ -419,7 +414,7 @@ impl Live {
             return Some(None);
         }
         let actor = peer.session.principal;
-        let ui = Ui::load(self.core.store(), plan, installed.hash, instance)?;
+        let ui = Ui::load(self, plan, installed.hash, instance)?;
         let mut policy = BrowserPolicy {
             instance,
             ..Default::default()
@@ -541,7 +536,7 @@ impl Live {
         if *writer != handler {
             return None;
         }
-        installed.ui = Some(Ui::load(self.core.store(), plan, installed.hash, instance)?);
+        installed.ui = Some(Ui::load(self, plan, installed.hash, instance)?);
         let mut fresh;
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {

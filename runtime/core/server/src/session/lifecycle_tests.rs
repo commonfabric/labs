@@ -383,3 +383,25 @@ fn concurrent_remote_checks_do_not_stall_the_runtime() {
     runtime.shutdown_background();
     assert!(!stalled, "the timer stopped with {finished} sessions done");
 }
+
+/// A signature is kept for the next answer. It must not go out with a content or
+/// an authority that it does not cover.
+#[test]
+fn each_description_has_a_signature_for_its_authority_and_its_content() {
+    let host = Deployment::new(key(1), SessionConfig::default()).unwrap();
+    let verified = |authority| {
+        let mut body = host.description(authority).unwrap();
+        verify_description(authority, &mut body).unwrap();
+        body
+    };
+    for authority in ["one.test", "two.test", "one.test"] {
+        verified(authority);
+    }
+    let later = "a-later-feature";
+    let features = |body: Value| body["offers"].to_string();
+    assert!(!features(verified("one.test")).contains(later));
+    let mut registry = host.sessions.0.lock().unwrap();
+    registry.features.offers.push(later.into());
+    drop(registry);
+    assert!(features(verified("one.test")).contains(later));
+}

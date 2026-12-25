@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     auth::did,
     lifecycle::now,
-    plans::verified::declared,
+    plans::verified::{declared, parse_lock},
     protocol::{ReadOptions, SubscribeMessage},
     resolve::{Resolver, space_instance},
 };
@@ -96,8 +96,9 @@ impl Resolver<'_> {
                     return None;
                 }
                 let lock = following::plan_lock(store, instance.plan).ok()?;
+                let lock = lock.map(|lock| parse_lock(&lock)).transpose().ok()?;
                 let described =
-                    describe_plan(member, access, instance.plan, &plan, lock.as_deref(), names)?;
+                    describe_plan(member, access, instance.plan, &plan, lock.as_ref(), names)?;
                 Some((plan, described))
             },
             Some,

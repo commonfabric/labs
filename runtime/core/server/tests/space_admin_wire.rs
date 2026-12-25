@@ -6659,6 +6659,8 @@ mod undone_rows;
 mod wished_instances;
 #[path = "support/work_of_a_press.rs"]
 mod work_of_a_press;
+#[path = "support/work_of_an_opening.rs"]
+mod work_of_an_opening;
 
 #[tokio::test]
 async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {

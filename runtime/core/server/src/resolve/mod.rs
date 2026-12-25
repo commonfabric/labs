@@ -261,7 +261,7 @@ impl PathReader<'_> {
         let policies = if plan.policies.is_empty() {
             vec![]
         } else {
-            let Some(lock) = installed_lock(store, hash)? else {
+            let Some(lock) = installed_lock(store.into(), plan.header.lineage, hash)? else {
                 return Ok(None);
             };
             let columns = input_columns(plan, &lock, bindings);

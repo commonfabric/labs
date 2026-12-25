@@ -533,11 +533,8 @@ impl Catalog {
     pub fn earliest(&self) -> HostResult<Option<SystemTime>> {
         let time: Option<u64> = self
             .db()
-            .query_row(
-                "SELECT deadline FROM next_due ORDER BY deadline LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT deadline FROM next_due ORDER BY deadline LIMIT 1")?
+            .query_row([], |r| r.get(0))
             .optional()?;
         Ok(time.map(|n| UNIX_EPOCH + Duration::from_nanos(n)))
     }
@@ -545,13 +542,13 @@ impl Catalog {
     pub fn is_due(&self, id: SpaceId, now: SystemTime) -> HostResult<bool> {
         Ok(self
             .db()
-            .prepare("SELECT 1 FROM next_due WHERE space_id=? AND deadline<=?")?
+            .prepare_cached("SELECT 1 FROM next_due WHERE space_id=? AND deadline<=?")?
             .exists(params![id, nanos(now)?])?)
     }
 
     pub fn due(&self, now: SystemTime) -> HostResult<Vec<SpaceId>> {
         let db = self.db();
-        let mut rows = db.prepare(
+        let mut rows = db.prepare_cached(
             "SELECT space_id FROM next_due WHERE deadline<=? ORDER BY deadline,space_id",
         )?;
         Ok(rows
@@ -1525,7 +1522,27 @@ impl Catalog {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
     use super::*;
+
+    #[test]
+    fn looking_for_due_spaces_prepares_no_statement_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(dir.path(), false).unwrap();
+        let now = SystemTime::now();
+        catalog.schedule([1; 32], Some(now)).unwrap();
+        let look = || {
+            assert!(catalog.earliest().unwrap().is_some());
+            assert!(catalog.is_due([1; 32], now).unwrap());
+            assert_eq!(catalog.due(now).unwrap(), [[1; 32]]);
+        };
+        let prepared = commonfabric_core_store::binding::count_prepared(&catalog.db());
+        look();
+        assert!(prepared.swap(0, Relaxed) > 0);
+        look();
+        assert_eq!(prepared.load(Relaxed), 0);
+    }
 
     #[test]
     fn a_page_and_a_follow_leave_what_a_rule_reads_in_place() {

@@ -428,7 +428,7 @@ pub(super) struct InstancePlan {
     pub ui: Option<super::application::Ui>,
     pub hash: PlanHash,
     pub plan: std::sync::Arc<PlanAsset>,
-    pub lock: Option<Vec<u8>>,
+    pub lock: Option<std::sync::Arc<[u8]>>,
     pub branch: Option<(
         commonfabric_core_exec::space_instance::BranchView,
         super::branch::Image,
@@ -492,21 +492,25 @@ impl InstancePlan {
         m: &crate::protocol::Describe,
         access: Role,
         peer: &super::Peer,
-        core: &commonfabric_core_exec::space_instance::SpaceInstance,
+        live: &Live,
         names: &mut crate::describe::Names,
     ) -> Option<Described> {
+        let lock = self
+            .lock
+            .as_ref()
+            .map(|lock| live.application.plans.lock(lock));
         let mut description = crate::describe::describe_plan(
             m,
             access,
             self.hash,
             &self.plan,
-            self.lock.as_deref(),
+            lock.transpose().ok()?.as_deref(),
             names,
         )?;
         for export in &mut description.exports {
             if export.callable.is_some()
                 && (!super::follow::permits(
-                    Some(core),
+                    Some(&live.core),
                     &peer.verified,
                     &self.plan,
                     commonfabric_core_ir::plan::VerbId(export.id),
@@ -747,7 +751,7 @@ impl Live {
             row,
             existence,
             hash,
-            mut lock,
+            lock,
             linked,
             branch: snapshot,
             ..
@@ -755,9 +759,11 @@ impl Live {
         if plan.header.lineage != row.lineage {
             return None;
         }
-        if branch.is_none() || linked {
-            lock = self.core.instance_lock(row.lineage, hash).ok().flatten();
-        }
+        let lock = if branch.is_none() || linked {
+            self.core.instance_lock(row.lineage, hash).ok().flatten()
+        } else {
+            lock.map(Into::into)
+        };
         Some(InstancePlan {
             existence,
             ui: None,
@@ -882,13 +888,7 @@ impl Live {
                             instance: *entity,
                         };
                         if !p
-                            .describe(
-                                &m,
-                                role,
-                                peer,
-                                &self.core,
-                                &mut crate::describe::Names::numeric(),
-                            )?
+                            .describe(&m, role, peer, self, &mut crate::describe::Names::numeric())?
                             .exports
                             .iter()
                             .any(|e| e.id == *export && e.kind == *what)
@@ -971,13 +971,7 @@ impl Live {
                         instance: entity,
                     };
                     if !p
-                        .describe(
-                            &m,
-                            role,
-                            peer,
-                            &self.core,
-                            &mut crate::describe::Names::numeric(),
-                        )?
+                        .describe(&m, role, peer, self, &mut crate::describe::Names::numeric())?
                         .exports
                         .iter()
                         .any(|e| e.id == export && e.kind == what)

@@ -11,6 +11,7 @@ use crate::{
     http::PlanAssets,
 };
 use axum::body::Bytes;
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{eval::indexed::SortedWindow, space_instance::PrivatePlan};
 use commonfabric_core_ir::plan::{
     ExecutablePlan, PlanHash, QueryId, WishSource, WishSpec, decode_executable, executable_hash,
@@ -216,6 +217,16 @@ struct Roots {
     imports: BTreeMap<PlanHash, Imports>,
 }
 
+/// Parses the lock that a release or a save stored.
+pub(crate) fn parse_lock(bytes: &[u8]) -> HostResult<PlanLock> {
+    #[cfg(feature = "measure")]
+    {
+        use crate::directory::measurement::{Observation, record};
+        record(Observation::LockParsed);
+    }
+    PlanLock::parse(std::str::from_utf8(bytes)?).map_err(|_| "Invalid installed lock".into())
+}
+
 /// The parts of a [`PlanAssets`], without a hold on its plans.
 struct Imports {
     entries: Vec<(PlanHash, Weak<PlanAsset>)>,
@@ -234,9 +245,32 @@ pub(crate) struct SpacePlans {
     /// because it covers the hashes of the imports.
     refused: RefCell<BTreeMap<PlanHash, PlanRejection>>,
     roots: RefCell<Roots>,
+    /// The last locks that the space parsed, the latest first.
+    locks: RefCell<Vec<ParsedLock>>,
 }
 
+/// A lock beside the bytes that it was parsed from.
+type ParsedLock = (Arc<[u8]>, Arc<PlanLock>);
+
+/// How many parsed locks a space keeps. Opening a page uses the lock of its
+/// pattern, and two if a save and a release brought the same plan.
+const PARSED_LOCKS: usize = 4;
+
 impl SpacePlans {
+    /// Parses a lock, unless the space did so for the same bytes.
+    pub(crate) fn lock(&self, bytes: &Arc<[u8]>) -> HostResult<Arc<PlanLock>> {
+        let mut locks = self.locks.borrow_mut();
+        let known = locks.iter().position(|(from, _)| from == bytes);
+        let entry = match known {
+            Some(at) => locks.remove(at),
+            None => (bytes.clone(), Arc::new(parse_lock(bytes)?)),
+        };
+        let lock = entry.1.clone();
+        locks.insert(0, entry);
+        locks.truncate(PARSED_LOCKS);
+        Ok(lock)
+    }
+
     pub(crate) fn new(server: Arc<VerifiedPlans>) -> Self {
         Self {
             space: server.spaces.fetch_add(1, Ordering::Relaxed),

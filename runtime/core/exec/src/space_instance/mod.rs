@@ -16,7 +16,7 @@ mod transaction;
 mod verbs;
 mod views;
 
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{cell::RefCell, collections::BTreeMap, sync::OnceLock};
 
 use commonfabric_core_ir::plan::{LineageId, PlanHash};
 use commonfabric_core_store::{
@@ -90,6 +90,8 @@ pub struct SpaceInstance {
     /// For each plan that a followed release brought, the plan of the last such
     /// release.
     releases: OnceLock<BTreeMap<PlanHash, PlanHash>>,
+    /// The files of the version that each lineage ran when they were last read.
+    running_files: RefCell<BTreeMap<LineageId, following::RunningFiles>>,
     last_change: Option<MembershipChange>,
     call: Option<Call>,
     signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
@@ -136,6 +138,7 @@ impl SpaceInstance {
             last_change: None,
             changes: OnceLock::new(),
             releases: OnceLock::new(),
+            running_files: Default::default(),
             call: None,
             signer: None,
             fenced: false,

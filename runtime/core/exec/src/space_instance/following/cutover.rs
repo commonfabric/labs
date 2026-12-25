@@ -13,7 +13,7 @@ use commonfabric_core_store::{
     instances::Instance,
 };
 use commonfabric_core_verify::VerifiedPlan;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 const GENERATIONS: u32 = 7;
 const MAPS: u32 = 9;
@@ -39,6 +39,22 @@ pub struct Cutover<'a> {
     pub restored_position: Option<u64>,
     pub restored_admission: Option<&'a commonfabric_core_store::space::follow::ReleaseAdmission>,
     pub now_ms: i64,
+}
+
+/// What a release brought beside its plan.
+pub(in crate::space_instance) struct ReleaseFiles {
+    pub lock: Arc<[u8]>,
+    /// The hashes of the plans that it links.
+    pub imports: Vec<Hash>,
+}
+
+/// The files of the version that a lineage runs. A later save or release has
+/// another position, also if it brings the same plan.
+pub(in crate::space_instance) struct RunningFiles {
+    plan: PlanHash,
+    position: u64,
+    /// `None` if a save installed the version, and not a release.
+    files: Option<Arc<ReleaseFiles>>,
 }
 
 fn generation(
@@ -306,10 +322,32 @@ impl SpaceInstance {
         self.store.read(|s| executable_bytes(s, hash))
     }
 
+    /// The files of the release that installed `saved`, or `None` if a save did.
+    /// The space keeps those of the version that each lineage runs.
     pub(in crate::space_instance) fn release_files(
         &self,
         saved: Saved,
-    ) -> binding::Result<Option<(Vec<u8>, Vec<Hash>)>> {
+    ) -> binding::Result<Option<Arc<ReleaseFiles>>> {
+        // A batch has a later position than 0, so a record there can still change.
+        if self.running(saved.lineage) != Some(saved) || saved.position == 0 {
+            return self.read_release_files(saved);
+        }
+        if let Some(kept) = self.running_files.borrow().get(&saved.lineage)
+            && (kept.plan, kept.position) == (saved.plan_hash, saved.position)
+        {
+            return Ok(kept.files.clone());
+        }
+        let files = self.read_release_files(saved)?;
+        let kept = RunningFiles {
+            plan: saved.plan_hash,
+            position: saved.position,
+            files: files.clone(),
+        };
+        self.running_files.borrow_mut().insert(saved.lineage, kept);
+        Ok(files)
+    }
+
+    fn read_release_files(&self, saved: Saved) -> binding::Result<Option<Arc<ReleaseFiles>>> {
         let Some(row) =
             generation(&self.store, saved.plan_hash)?.filter(|r| r.position == saved.position)
         else {
@@ -320,12 +358,32 @@ impl SpaceInstance {
         else {
             return Err(INVALID);
         };
-        Ok(Some((lock.clone(), imports.as_chunks::<32>().0.to_vec())))
+        Ok(Some(Arc::new(ReleaseFiles {
+            lock: lock.as_slice().into(),
+            imports: imports.as_chunks::<32>().0.to_vec(),
+        })))
+    }
+
+    /// As [`release_lock`], for a plan of `lineage`. It reads nothing for the
+    /// release that the lineage runs, once the space has read its files.
+    pub fn release_lock(
+        &self,
+        lineage: LineageId,
+        plan: PlanHash,
+    ) -> binding::Result<Option<Arc<[u8]>>> {
+        if let Some(saved) = self
+            .running(lineage)
+            .filter(|saved| saved.plan_hash == plan)
+            && let Some(files) = self.release_files(saved)?
+        {
+            return Ok(Some(files.lock.clone()));
+        }
+        Ok(release_lock(&self.store, plan)?.map(Arc::from))
     }
 
     pub fn lineage_imports(&self, saved: Saved) -> binding::Result<Vec<Hash>> {
-        if let Some((_, imports)) = self.release_files(saved)? {
-            return Ok(imports);
+        if let Some(files) = self.release_files(saved)? {
+            return Ok(files.imports.clone());
         }
         let Some(row) = projection::get(
             &self.store,
@@ -344,14 +402,14 @@ impl SpaceInstance {
         Ok(hashes.as_chunks::<32>().0.to_vec())
     }
 
-    pub fn lineage_lock(&self, lineage: LineageId) -> binding::Result<Option<Vec<u8>>> {
+    pub fn lineage_lock(&self, lineage: LineageId) -> binding::Result<Option<Arc<[u8]>>> {
         let Some(saved) = self.running(lineage) else {
             return Ok(None);
         };
-        if let Some((lock, _)) = self.release_files(saved)? {
-            return Ok(Some(lock));
+        if let Some(files) = self.release_files(saved)? {
+            return Ok(Some(files.lock.clone()));
         }
-        self.store.source_lock(saved.plan_hash)
+        Ok(self.store.source_lock(saved.plan_hash)?.map(Arc::from))
     }
 
     /// The lock that names the parts of an instance's version. An instance that
@@ -361,20 +419,20 @@ impl SpaceInstance {
         &self,
         lineage: LineageId,
         plan: PlanHash,
-    ) -> binding::Result<Option<Vec<u8>>> {
+    ) -> binding::Result<Option<Arc<[u8]>>> {
         let running = self.running(lineage);
         if running.is_some_and(|saved| saved.plan_hash == plan) {
             return self.lineage_lock(lineage);
         }
         // A pattern that the running release brought has the lock of that release.
         if let Some(saved) = running
-            && let Some((lock, imports)) = self.release_files(saved)?
-            && imports.contains(&plan.0)
+            && let Some(files) = self.release_files(saved)?
+            && files.imports.contains(&plan.0)
         {
-            return Ok(Some(lock));
+            return Ok(Some(files.lock.clone()));
         }
         match self.plan_lock(plan)? {
-            Some(lock) => Ok(Some(lock)),
+            Some(lock) => Ok(Some(lock.into())),
             None => self.lineage_lock(lineage),
         }
     }
@@ -712,7 +770,7 @@ mod tests {
             [card, first, second, third].map(|plan| space.instance_lock(lineage, plan).unwrap())
         };
         // An unknown plan has the lock of the release that runs.
-        let lock = |batch: u8| Some(vec![batch]);
+        let lock = |batch: u8| Some(Arc::from([batch]));
         let after = release(1, first, &[card]);
         assert_eq!(after, [1, 1, 1, 1].map(lock));
         let after = release(2, second, &[card]);
@@ -779,10 +837,10 @@ mod tests {
                 .unwrap();
         }
         let lock = |plan| space.instance_lock(lineage, plan).unwrap();
-        assert_eq!(lock(first), Some(vec![1]));
-        assert_eq!(lock(second), Some(vec![2]));
+        assert_eq!(lock(first), Some(Arc::from([1])));
+        assert_eq!(lock(second), Some(Arc::from([2])));
         // The space holds no lock for this plan.
-        assert_eq!(lock(unknown), Some(vec![2]));
+        assert_eq!(lock(unknown), Some(Arc::from([2])));
     }
 
     /// The hash of a plan leaves out the names of the fields of a list, so a
@@ -814,11 +872,51 @@ mod tests {
                 .applied_release(OWNER, lineage, plan, None, batch)
                 .unwrap();
             // The third release brings neither plan, so both keep their names.
-            let names = Some(vec![batch.min(2) as u8]);
+            let names = Some(Arc::from([batch.min(2) as u8]));
             for plan in [page, card] {
                 assert_eq!(space.instance_lock(lineage, plan).unwrap(), names);
             }
         }
+    }
+
+    /// The record of a release holds its whole program, so a page that opens must
+    /// not read it again. The test writes the record of each release itself.
+    #[test]
+    fn a_space_reads_the_record_of_a_running_release_once() {
+        let mut space = space();
+        let lineage = LineageId([3; 32]);
+        let [first, second] = [4, 5].map(|n| PlanHash([n; 32]));
+        let mut before: Option<Arc<[u8]>> = None;
+        // The third release brings the plan of the second one again.
+        for (batch, plan) in [(1, first), (2, second), (3, second)] {
+            let mut row = projection::row(plan.0, batch, Value::Bytes(vec![]));
+            row.fields.insert(2, Value::Bytes(vec![batch as u8]));
+            row.fields.insert(3, Value::Bytes(vec![]));
+            let mut rows = projection::load(&space.store, GENERATIONS).unwrap();
+            rows.insert(plan.0, row);
+            space
+                .store
+                .write(|w| projection::publish(w, GENERATIONS, rows))
+                .unwrap();
+            space
+                .admin
+                .applied_release(OWNER, lineage, plan, None, batch)
+                .unwrap();
+            let lock = space.lineage_lock(lineage).unwrap().unwrap();
+            assert_eq!(*lock, [batch as u8]);
+            assert_ne!(before, Some(lock.clone()));
+            for again in [
+                space.lineage_lock(lineage),
+                space.instance_lock(lineage, plan),
+                space.release_lock(lineage, plan),
+            ] {
+                assert!(Arc::ptr_eq(&lock, &again.unwrap().unwrap()));
+            }
+            before = Some(lock);
+        }
+        // The version before is read from the store.
+        let earlier = space.release_lock(lineage, first).unwrap();
+        assert_eq!(earlier.as_deref(), Some(&[1][..]));
     }
 
     #[test]

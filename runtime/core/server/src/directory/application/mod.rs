@@ -20,7 +20,7 @@ mod member;
 pub(super) use member::Members;
 mod root;
 mod subscription;
-use crate::exec_core::cursor;
+use crate::exec_core::{cursor, install::Locks};
 pub(crate) use cursor::prediction_windows;
 
 mod bindings;
@@ -906,7 +906,8 @@ impl Execution<'_> {
             && installed.branch.is_none()
             && let Some(core) = self.core
         {
-            Some(Ui::load(core.store(), plan, installed.hash, instance)?).filter(Ui::configured)
+            let locks = Locks::Open(core, &self.application.plans);
+            Some(Ui::load(locks, plan, installed.hash, instance)?).filter(Ui::configured)
         } else {
             None
         };

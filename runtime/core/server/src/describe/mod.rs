@@ -7,6 +7,7 @@ use crate::{plans::verified::Declared, resolve::SessionIds};
 use commonfabric_core_abi::describe::{
     Callable, Describe, Described, Export, ExportKind, Field, Type,
 };
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::roles::Role;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::events::PrincipalId;
@@ -405,7 +406,7 @@ pub(crate) fn describe_plan(
     access: Role,
     hash: PlanHash,
     plan: &ExecutablePlan,
-    lock: Option<&[u8]>,
+    lock: Option<&PlanLock>,
     names: &mut Names,
 ) -> Option<Described> {
     let mut schema = Schema::new(plan, names);
@@ -545,9 +546,7 @@ pub(crate) fn describe_plan(
             work: v.work.clone(),
         });
     }
-    if let Some(bytes) = lock {
-        let lock =
-            commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()?;
+    if let Some(lock) = lock {
         let verb_fields = lock.verb_fields();
         for export in &mut exports {
             if export.kind == ExportKind::Verb

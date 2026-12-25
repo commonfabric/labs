@@ -487,12 +487,7 @@ impl Subscription {
                     .ok()?
                     .is_some()
         {
-            installed.ui = Some(super::Ui::load(
-                live.core.store(),
-                plan,
-                installed.hash,
-                self.instance,
-            )?);
+            installed.ui = Some(super::Ui::load(live, plan, installed.hash, self.instance)?);
         }
         let assets = if !plan.sub_plans.is_empty() {
             Some(

@@ -4,7 +4,7 @@
 mod first_view;
 
 use super::*;
-use crate::directory::{DeliveryQueue, Peer, SessionEnded};
+use crate::directory::{DeliveryQueue, Peer, ReadOnce, SessionEnded};
 use crate::interconnect::{
     ConnectedRouter, GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader,
     WritePermit, read_frame, write_frame,
@@ -814,6 +814,7 @@ impl Routing {
             let reader = peer.clone();
             let Some(request) = state
                 .lookup(move || {
+                    let _once = ReadOnce::enter();
                     shared
                         .read_metadata(&reader, &request)
                         .is_none()
@@ -840,8 +841,15 @@ impl Routing {
             directory.route(&peer, &request, permit).await
         };
         let sessions = state.auth.sessions();
+        let reads = matches!(
+            &request,
+            Request::Describe(_)
+                | Request::Resolve(..)
+                | Request::View(ClientMessage::Subscribe(_), _)
+        );
         state
             .lookup(move || {
+                let _once = reads.then(ReadOnce::enter);
                 if sessions.principal(&token)
                     != Some(commonfabric_core_store::events::PrincipalId(
                         peer.verified.principal().digest(),

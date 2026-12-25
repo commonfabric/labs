@@ -258,6 +258,9 @@ pub fn child() -> bool {
                         Observation::DisclosureChanged => w.changed += 1,
                         Observation::PlanVerification => w.plan_verifications += 1,
                         Observation::Rows(n) => w.materialized += n,
+                        Observation::RegistrationRead
+                        | Observation::LockParsed
+                        | Observation::DescriptionSigned => {}
                         Observation::Arena(..)
                         | Observation::JournalMaintenance(_)
                         | Observation::JournalFrames(_)

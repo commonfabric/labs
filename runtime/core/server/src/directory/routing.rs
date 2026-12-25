@@ -4860,7 +4860,7 @@ impl Shared {
                 &live.path_reader(peer, branch),
                 |m, names| {
                     let p = live.instance_plan(peer, m.instance, branch)?;
-                    let mut d = p.describe(m, access, peer, &live.core, names)?;
+                    let mut d = p.describe(m, access, peer, live, names)?;
                     d.system = self.policy.supplied.contains(p.hash);
                     for e in &mut d.exports {
                         if e.callable.is_some() {
@@ -7184,6 +7184,70 @@ pub(super) mod tests {
         }
         assert!(!shared.failed_effects.lock().unwrap().contains(&source));
 
+        directory.shutdown().await;
+        Ok(())
+    }
+
+    /// What ends this host's answer for a home ends it for a request that has
+    /// already read the home's record.
+    #[tokio::test]
+    async fn a_request_that_found_a_home_notices_that_the_home_is_gone() -> HostResult<()> {
+        use crate::{directory::ReadOnce, interconnect::GateTable};
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let dir = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(4),
+            ..Default::default()
+        };
+        let gate = Arc::new(GateTable::default());
+        let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
+        let shared = &directory.shared;
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Each person makes a home of their own.
+        let homes = [2, 3].map(|seed| {
+            let id = SigningKey::from_seed(&[seed; 32]).did().digest();
+            (seed, id, crate::auth::did(&id))
+        });
+        let [(_, mounted, mounted_name), (_, own, own_name)] = &homes;
+        shared.mount(*mounted, root.path()).await?;
+        for (seed, _, name) in &homes {
+            gate.open(name, 1);
+            let (_lease, peer, _out) = connect_as(&host, AuthorityCase::Direct, *seed);
+            create_seeded(&directory, &peer, *seed)?;
+        }
+
+        let _request = ReadOnce::enter();
+        assert!(shared.hosts_home(*mounted) && shared.hosts_home(*own));
+        gate.seal(mounted_name);
+        assert!(!shared.hosts_home(*mounted));
+        shared.evict(*mounted).await?;
+        shared.unmount(*mounted).await?;
+        // The host's own root has no record of the space.
+        gate.open(mounted_name, 2);
+        assert!(!shared.hosts_home(*mounted));
+        gate.seal(mounted_name);
+        shared.mount(*mounted, root.path()).await?;
+        gate.open(mounted_name, 3);
+        assert!(shared.hosts_home(*mounted));
+
+        {
+            let mut turn = shared.turn(*mounted).await?;
+            turn.slot.fence(&std::io::Error::other("a failed write"));
+        }
+        assert!(!shared.hosts_home(*mounted));
+
+        assert!(shared.hosts_home(*own));
+        {
+            let mut turn = shared.turn(*own).await?;
+            turn.slot.wake(shared, *own)?;
+            shared.delete(*own, &mut turn.slot)?;
+        }
+        assert!(gate.admit_local(own_name).is_ok());
+        assert!(!shared.hosts_home(*own));
         directory.shutdown().await;
         Ok(())
     }

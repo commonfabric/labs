@@ -1064,6 +1064,7 @@ async fn description(State(state): State<Arc<HttpState>>, headers: HeaderMap) ->
     let snapshot = crate::lifecycle::Deployment {
         system_patterns: deployment.system_patterns,
         key: deployment.key.clone(),
+        signed: deployment.signed.clone(),
         sessions: deployment.sessions.clone(),
         config: crate::lifecycle::SessionConfig {
             builds: state.inventory().await.listed.clone(),

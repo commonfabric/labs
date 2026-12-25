@@ -258,6 +258,16 @@ writes the new numbers, and commit the file. A press whose growth is not 0 needs
 `reason` in the file, which says why it grows or what will repair it. A change
 that repairs a press lowers its numbers in the same pull request.
 
+## What a second opening of a page repeats
+
+The server test
+[`work_of_an_opening.rs`](../../runtime/core/server/tests/support/work_of_an_opening.rs)
+opens a page several times on the real server, as a device that represents a
+person. It counts the records of spaces that the server reads, the locks that it
+parses and the descriptions of the server that it signs. The later openings have
+the exact numbers that the test names. The record of the person's home answers
+whether the device is still allowed, so each request reads it.
+
 ## The nightly comparison of the Topics page
 
 The Topics page timing workflow (`.github/workflows/topics-timing.yml`) times

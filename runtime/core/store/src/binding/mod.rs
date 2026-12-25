@@ -77,6 +77,8 @@ use self::{
 
 pub use backfill::Backfill;
 pub use connection::Work;
+#[cfg(any(test, feature = "test-support"))]
+pub use connection::count_prepared;
 pub(crate) use connection::{Database, DatabaseIdentity, ReadOnlyDb};
 pub(crate) use retention::retire_blob;
 pub use retention::{Retention, RetentionProgress};

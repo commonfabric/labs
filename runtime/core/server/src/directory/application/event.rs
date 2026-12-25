@@ -2032,12 +2032,7 @@ impl Live {
         {
             return None;
         }
-        installed.ui = Some(Ui::load(
-            self.core.store(),
-            &installed.plan,
-            installed.hash,
-            instance,
-        )?);
+        installed.ui = Some(Ui::load(self, &installed.plan, installed.hash, instance)?);
         let handler = HandlerId(message.handler);
         if !crate::exec_core::is_refresh(message) && !installed.plan.handlers.get(&handler)?.bound {
             return None;
@@ -4648,7 +4643,7 @@ impl Live {
             id,
             actor,
             hash,
-            || self.core.plan_lock(hash),
+            || Ok(self.core.plan_lock(hash)?.map(Arc::from)),
         )
     }
 
@@ -4663,7 +4658,7 @@ impl Live {
             &self.application.plans,
             id,
             hash,
-            || self.core.plan_lock(hash),
+            || Ok(self.core.plan_lock(hash)?.map(Arc::from)),
         )
     }
 
@@ -4684,7 +4679,7 @@ fn delayed(
     id: commonfabric_core_ir::identity::Id,
     actor: PrincipalId,
     hash: PlanHash,
-    lock: impl FnOnce() -> binding::Result<Option<Vec<u8>>>,
+    lock: impl FnOnce() -> binding::Result<Option<Arc<[u8]>>>,
 ) -> HostResult<Delayed> {
     match reads_instance(reader, id, actor)? {
         true => installed_plan(reader, store, plans, id, hash, lock),
@@ -4715,7 +4710,7 @@ fn installed_plan(
     plans: &SpacePlans,
     id: commonfabric_core_ir::identity::Id,
     hash: PlanHash,
-    lock: impl FnOnce() -> binding::Result<Option<Vec<u8>>>,
+    lock: impl FnOnce() -> binding::Result<Option<Arc<[u8]>>>,
 ) -> HostResult<Delayed> {
     let Some(row) = reader.read(|s| s.instance(id))?.filter(|r| r.plan == hash) else {
         return Ok(Delayed::Gone);
@@ -5860,7 +5855,7 @@ impl super::Worker {
             id,
             actor,
             hash,
-            || following::plan_lock(store, hash),
+            || Ok(following::plan_lock(store, hash)?.map(Arc::from)),
         )
         .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
         {

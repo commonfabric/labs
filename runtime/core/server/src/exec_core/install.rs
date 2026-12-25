@@ -1,8 +1,12 @@
 //! Resolves the authenticated inputs and row ownership of each installation.
 
 use super::*;
-use crate::directory::application::inputs;
+use crate::{
+    directory::application::inputs,
+    plans::verified::{SpacePlans, parse_lock},
+};
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::space_instance::{SpaceInstance, following};
 use commonfabric_core_store::instances::{Binding, Instance, Source};
 use serde::Serialize;
 
@@ -328,23 +332,61 @@ pub(crate) fn installed(
     Ok(row.filter(|row| !space.removed_instance(row.id)))
 }
 
-/// Reads the lock that the installed plan runs under. A release and a save
-/// can install one plan. The locks of a lineage extend each other (LIFE-2),
-/// so the later one is the one that extends the other.
-pub(crate) fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option<PlanLock>> {
-    let parse = |bytes: &[u8]| -> HostResult<PlanLock> {
-        PlanLock::parse(std::str::from_utf8(bytes)?).map_err(|_| "Invalid installed lock".into())
-    };
-    let released = commonfabric_core_exec::space_instance::following::release_lock(store, plan)?;
-    let saved = store.source_lock(plan)?;
+/// Where the locks of installed plans are read.
+#[derive(Clone, Copy)]
+pub(crate) enum Locks<'a> {
+    Stored(&'a Store),
+    /// An open space, which keeps the locks that it runs under.
+    Open(&'a SpaceInstance, &'a SpacePlans),
+}
+
+impl<'a> From<&'a Store> for Locks<'a> {
+    fn from(store: &'a Store) -> Self {
+        Self::Stored(store)
+    }
+}
+
+impl<'a> Locks<'a> {
+    pub(crate) fn store(self) -> &'a Store {
+        match self {
+            Self::Stored(store) => store,
+            Self::Open(space, _) => space.store(),
+        }
+    }
+
+    fn released(self, lineage: LineageId, plan: PlanHash) -> HostResult<Option<Arc<[u8]>>> {
+        Ok(match self {
+            Self::Stored(store) => following::release_lock(store, plan)?.map(Arc::from),
+            Self::Open(space, _) => space.release_lock(lineage, plan)?,
+        })
+    }
+
+    fn parse(self, bytes: &Arc<[u8]>) -> HostResult<Arc<PlanLock>> {
+        match self {
+            Self::Stored(_) => parse_lock(bytes).map(Arc::new),
+            Self::Open(_, plans) => plans.lock(bytes),
+        }
+    }
+}
+
+/// Reads the lock that an installed plan of `lineage` runs under. A release and
+/// a save can install one plan. The locks of a lineage extend each other
+/// (LIFE-2), so the later one is the one that extends the other.
+pub(crate) fn installed_lock(
+    locks: Locks<'_>,
+    lineage: LineageId,
+    plan: PlanHash,
+) -> HostResult<Option<Arc<PlanLock>>> {
+    let released = locks.released(lineage, plan)?;
+    let saved = locks.store().source_lock(plan)?.map(Arc::<[u8]>::from);
     let (lock, other) = match (&saved, &released) {
         (Some(saved), Some(released)) if saved != released => (saved, Some(released)),
         (Some(lock), _) | (None, Some(lock)) => (lock, None),
         (None, None) => return Ok(None),
     };
-    let lock = parse(lock)?;
+    let lock = locks.parse(lock)?;
     if let Some(other) = other {
-        let other = parse(other)?;
+        let other = locks.parse(other)?;
         if lock.check_extends(&other).is_err() {
             return Ok(Some(other));
         }
@@ -360,11 +402,12 @@ pub(crate) fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option
 /// supplies its columns on every start, and its descriptor stays what they
 /// have to match.
 fn installation(
-    store: &Store,
+    locks: Locks<'_>,
     bytes: &[u8],
     plan: &ExecutablePlan,
     hash: PlanHash,
 ) -> HostResult<(Installation, Vec<u32>)> {
+    let store = locks.store();
     let mut state: Installation = crate::persistence::decode(bytes)?;
     let owner = Id::from_bytes(state.owner);
     let (root, bindings) = store.read(|s| Ok((s.instance(owner)?, s.bindings(owner)?)))?;
@@ -378,7 +421,7 @@ fn installation(
     {
         return Ok((state, vec![]));
     }
-    let Some(lock) = installed_lock(store, root.plan)? else {
+    let Some(lock) = installed_lock(locks, root.lineage, root.plan)? else {
         return Ok((state, vec![]));
     };
     state.relations = shape(plan);
@@ -404,7 +447,7 @@ fn installation(
         row.attest.retain(kept);
         true
     });
-    Ok((state, lock.relations.retired))
+    Ok((state, lock.relations.retired.clone()))
 }
 
 /// Whether the root has a stored row for one of the singletons it reads.
@@ -503,15 +546,16 @@ fn columns(
 }
 
 /// Reads the installation for one configured view under the live writer.
-pub(crate) fn local_bindings(
-    store: &Store,
+pub(crate) fn local_bindings<'a>(
+    locks: impl Into<Locks<'a>>,
     plan: &ExecutablePlan,
     hash: PlanHash,
 ) -> HostResult<Bootstrap> {
-    let Some(bytes) = store.installation(plan.header.lineage)? else {
+    let locks = locks.into();
+    let Some(bytes) = locks.store().installation(plan.header.lineage)? else {
         return Ok(Bootstrap::default());
     };
-    let state = installation(store, &bytes, plan, hash)?.0;
+    let state = installation(locks, &bytes, plan, hash)?.0;
     Ok(Bootstrap {
         inputs: state.bindings.into_iter().collect(),
         members: state.members,
@@ -535,7 +579,7 @@ pub(crate) fn bindings(
             members,
             ..
         } = if current {
-            installation(store, &bytes, plan, hash)?.0
+            installation(store.into(), &bytes, plan, hash)?.0
         } else {
             crate::persistence::decode(&bytes)?
         };
@@ -636,7 +680,7 @@ impl BrowserBindings {
             let lock = match locks.entry(lineage) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(space.lineage_lock(lineage)?.map(Arc::<[u8]>::from))
+                    entry.insert(space.lineage_lock(lineage)?)
                 }
             };
             let mut directory = DirectoryInputs {
@@ -847,7 +891,7 @@ impl BrowserBindings {
             }
             let (previous, retired) = descriptor
                 .as_deref()
-                .map(|bytes| installation(store, bytes, plan, *hash))
+                .map(|bytes| installation(store.into(), bytes, plan, *hash))
                 .transpose()?
                 .unzip();
             if previous.is_some() || existing.iter().any(|r| r.lineage == lineage) {

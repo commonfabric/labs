@@ -341,6 +341,8 @@ mod federation;
 mod fence;
 mod gesture;
 mod receipts;
+mod registrations;
+pub(crate) use registrations::ReadOnce;
 pub mod remote;
 mod requests;
 mod review;
@@ -358,6 +360,9 @@ pub mod measurement {
         Rows(usize),
         DisclosureChanged,
         PlanVerification,
+        RegistrationRead,
+        LockParsed,
+        DescriptionSigned,
         Message(u8),
         Arena(
             super::SpaceId,

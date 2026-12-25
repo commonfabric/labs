@@ -95,11 +95,10 @@ impl Definition {
     }
 
     fn metadata(&self, db: &rusqlite::Connection) -> Result<Option<(Vec<u8>, bool)>> {
-        if !db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'kept_relations')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )? {
+        let installed = db
+            .prepare_cached("SELECT 1 FROM sqlite_schema WHERE name = 'kept_relations'")?
+            .exists([])?;
+        if !installed {
             return Ok(None);
         }
         Ok(db
@@ -586,4 +585,31 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
 
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     rmp_serde::from_slice(bytes).map_err(|_| Error::Format("Invalid kept payload"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use commonfabric_core_ir::plan::{LineageId, RelationId};
+
+    use super::*;
+
+    #[test]
+    fn a_read_of_a_kept_row_prepares_no_statement_again() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let definition = Definition {
+            key: RelationKey {
+                lineage: LineageId([1; 32]),
+                relation: RelationId(2),
+            },
+            indexes: BTreeMap::new(),
+        };
+        let prepared = crate::binding::count_prepared(&db);
+        assert!(definition.metadata(&db).unwrap().is_none());
+        assert!(prepared.swap(0, Relaxed) > 0);
+        assert!(definition.metadata(&db).unwrap().is_none());
+        assert_eq!(prepared.load(Relaxed), 0);
+    }
 }

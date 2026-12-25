@@ -24,13 +24,14 @@ use super::restore::{Restore, read_restore, record_bound, save};
 use super::{
     Follow, SpaceId,
     catalog::{Active, Catalog},
-    layout,
+    layout, registrations,
     routing::{HeldBy, Subscriber},
 };
 use crate::{
     HostResult,
     auth::{decode_hex, did, hex},
     connectors::{OutboxDispatcher, Registry as Effects},
+    exec_core::install::Locks,
     interconnect::{GateRefusal, InterconnectGate, SpaceLocation, WritePermit},
     plans::verified::{SpacePlans, VerifiedPlans},
     resolve::space_instance,
@@ -152,6 +153,12 @@ pub(super) struct Live {
     pub journal_gap_gen: u64,
     pub position: u64,
     pub subscribers: BTreeMap<SpaceId, Subscriber>,
+}
+
+impl<'a> From<&'a Live> for Locks<'a> {
+    fn from(live: &'a Live) -> Self {
+        Self::Open(&live.core, &live.application.plans)
+    }
 }
 
 impl CreationPolicy {
@@ -1548,6 +1555,8 @@ fn reconcile(
 }
 
 pub(super) fn read_registration(root: &Path, id: SpaceId) -> HostResult<Registration> {
+    #[cfg(feature = "measure")]
+    super::measurement::record(super::measurement::Observation::RegistrationRead);
     let path = layout::locate(&root.join("records"), id)?;
     match path.symlink_metadata() {
         Ok(meta) if meta.is_file() => Ok(serde_json::from_slice(&fs::read(path)?)?),
@@ -1577,7 +1586,9 @@ pub(super) fn checkpoint(root: &Path, id: SpaceId, store: &Store) -> HostResult<
 
 fn publish(root: &Path, id: SpaceId, record: &Registration) -> HostResult<File> {
     let path = layout::locate(&root.join("records"), id)?;
-    persist(&path, &serde_json::to_vec(record)?)
+    let persisted = persist(&path, &serde_json::to_vec(record)?);
+    registrations::changed();
+    persisted
 }
 
 /// The database that a creation writes, and the files that SQLite and the store
@@ -1967,8 +1978,7 @@ impl Shared {
             return false;
         };
         let root = self.space_root(id);
-        if !matches!(read_registration(&root, id), Ok(Registration::Active {owner,..}) if owner == id)
-        {
+        if !registrations::is_home(&root, id) {
             return false;
         }
         if !self.revocations_read.lock().unwrap().contains(&id) {
@@ -3014,6 +3024,7 @@ impl Shared {
             turn.slot.record = Registration::Unknown;
             self.space_roots.write().unwrap().insert(id, root);
         }
+        registrations::changed();
         self.clear_departed(id);
         Ok(())
     }
@@ -3040,6 +3051,7 @@ impl Shared {
         self.catalog.credit(id)?;
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
+        registrations::changed();
         self.revocations_read.lock().unwrap().remove(&id);
         self.failed_effects.lock().unwrap().remove(&id);
         self.mark_departed(id);
@@ -3065,6 +3077,7 @@ impl Shared {
     pub(super) fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
         let id = turn.id;
         self.revocations_read.lock().unwrap().remove(&id);
+        registrations::changed();
         let slot = &mut turn.slot;
         // A delivery's next turn would find the space reopened under it.
         if let Some(delivery) = slot.delivery.take() {
