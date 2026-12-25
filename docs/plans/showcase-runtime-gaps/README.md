@@ -53,7 +53,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 47 | A child may read a field that only one handler writes |  | Showcase builder | `claude/showcase-child-reads` | ☐ | #11410 | | ☐ | ☐ | building: written, and CI builds it (draft) |
 | 48 | A child with a handler may take an object written in place |  | Showcase builder | `claude/showcase-object-for-child` | ☐ | #11415 | | ☐ | ☐ | building: both causes get a message that shows the way that works (draft) |
 | 49 | The evaluator spends less on labels and memory |  | Showcase confirmer | `claude/evaluator-label-joins` | ☐ | #11363 |  | ☐ | ☐ | the draft #11363 is taken over by item 63 and then closed |
-| 50 | A pattern cannot cover the message of its own refused press | | | | ☐ | | | ☐ | ☐ | not started; small, in `lib-shell` |
+| 50 | A pattern cannot cover the message of its own refused press | | Showcase builder | `claude/showcase-covered-message` | ☐ | #11418 | | ☐ | ☐ | building: the message is drawn over the view, below the navigation (draft) |
 | 51 | A value from a row does not get the authorship of the person who presses | | | | ☐ | | | ☐ | ☐ | not started; security; built by the plan for the runtime's layers, see below |
 | 52 | The answer to a press does not wait for the pages of others |  | Showcase confirmer | `claude/answer-before-others` | ☐ | #11370 |  | ☐ | ☐ | ready to merge; the joint run of every Rust test (#11394) had one failure, in a test that this change does not touch; with ten visitors a vote is answered after 48 ms instead of 132 |
 | 53 | A visitor who may not create spaces can sign in, or learns why not | | | | ☐ | | | ☐ | ☐ | not started |
