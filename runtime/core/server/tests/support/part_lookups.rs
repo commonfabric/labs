@@ -701,9 +701,9 @@ export default Page;"
 }
 
 const GREETING: &str = r#"
-import {pattern,handler,UI,type Default,type InstanceRef,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+import {pattern,handler,UI,type Default,type InstanceRef,type JSX,type PatternState,type PerUser} from "@commonfabric/pattern-language";
 const Greeting = pattern((s:PatternState<{name:string}>)=>({result:`Hello ${s.name}`}));
-type Greets = InstanceRef<{result:string}>;
+type Greets = InstanceRef<{result:string;[UI]?:JSX.Element}>;
 const Shown = pattern((s:PatternState<{greeting:Greets}>)=>({[UI]:<p>{s.greeting.result}</p>}));
 const Around = pattern((s:PatternState<{greeting:Greets}>)=>({[UI]:<section><Shown greeting={s.greeting}/></section>}));
 const Card = pattern((s:PatternState<{name:string}>)=>{
