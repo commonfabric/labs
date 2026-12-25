@@ -71,9 +71,9 @@ export const form =
       reader.sees(item.rating, undefined),
       writer.fills(field("Notes"), "Worth revisiting"),
       reader.sees(item.summary, "Search by Sam (reading) Worth revisiting"),
-      reader.sends(item.setNotes, { notes: "" }).refused("policy"),
-      reader.sends(item.setStatus, { status: "finished" }).refused("policy"),
-      reader.sends(item.setRating, { rating: 1 }).refused("policy"),
+      reader.sends(item.setNotes, { notes: "" }).refused("role"),
+      reader.sends(item.setStatus, { status: "finished" }).refused("role"),
+      reader.sends(item.setRating, { rating: 1 }).refused("role"),
       owner.sees(item.summary, "Search by Sam (reading) Worth revisiting"),
       owner.sees(item.rating, undefined),
     ];

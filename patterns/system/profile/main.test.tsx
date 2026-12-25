@@ -19,8 +19,8 @@ export const naming =
     const card = Profile({});
     return [
       cy.sees(card.profile, undefined),
-      ben.sends(card.rename, { displayName: "Ada" }).refused("policy"),
-      cy.sends(card.rename, { displayName: "Ada" }).refused("policy"),
+      ben.sends(card.rename, { displayName: "Ada" }).refused("role"),
+      cy.sends(card.rename, { displayName: "Ada" }).refused("role"),
       eve.sends(card.rename, { displayName: "Ada" }).refused("not-found"),
       ada.sends(card.rename, { displayName: "  " }).refused("handler"),
       ada.sends(card.rename, { displayName: "Ada L." }),
@@ -47,7 +47,7 @@ export const picture =
       }).refused("handler"),
       ben.sends(card.setPicture, {
         files: [{ name: "b.png", file: mockFile("image/png", "png") }],
-      }).refused("policy"),
+      }).refused("role"),
       ada.sends(card.setPicture, {
         files: [{ name: "a.png", file: mockFile("image/png", "png") }],
       }),
@@ -88,12 +88,12 @@ export const identityAccess =
         type: "github",
         value: "ada",
         verifiedAt: "2026-12-01T12:00:00Z",
-      }).refused("policy"),
+      }).refused("role"),
       cy.sends(card.publishVerifiedIdentity, {
         type: "github",
         value: "ada",
         verifiedAt: "2026-12-01T12:00:00Z",
-      }).refused("policy"),
+      }).refused("role"),
       eve.sends(card.publishVerifiedIdentity, {
         type: "github",
         value: "ada",
@@ -109,9 +109,9 @@ export const identityAccess =
       cy.lacks(control("ul", "")),
       ada.sends(card.rename, { displayName: "Ada" }),
       ben.sends(card.revokeVerifiedIdentity, { type: "github", value: "ada" })
-        .refused("policy"),
+        .refused("role"),
       cy.sends(card.revokeVerifiedIdentity, { type: "github", value: "ada" })
-        .refused("policy"),
+        .refused("role"),
       eve.sends(card.revokeVerifiedIdentity, { type: "github", value: "ada" })
         .refused("not-found"),
       cy.sees(card.verifiedIdentities, [{

@@ -382,6 +382,9 @@ impl Context<'_> {
                                 | "evidence"
                                 | "budget"
                                 | "unavailable"
+                                | "role"
+                                | "session"
+                                | "unsupported"
                         ) {
                             return Err(m.error(x.span(), "unknown refusal class"));
                         }

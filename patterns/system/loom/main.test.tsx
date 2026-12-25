@@ -16,7 +16,7 @@ export const existingPanel = test("a writer adds an existing note", (t) => {
     eve.sends(loom.addPanel, { label: "Hidden", piece: note }).refused(
       "not-found",
     ),
-    cy.sends(loom.addPanel, { label: "Denied", piece: note }).refused("policy"),
+    cy.sends(loom.addPanel, { label: "Denied", piece: note }).refused("role"),
     ben.sends(loom.addPanel, { label: "Ideas", piece: note }),
     ada.sees(loom.panels, [{ label: "Ideas", open: true, mine: false }]),
     ada.sends(loom.addPanel, { label: "Again", piece: note }),
@@ -34,8 +34,8 @@ export const settings =
     return [
       ada.sees(loom.canAdminister, true),
       ben.sees(loom.canAdminister, false),
-      ben.sends(loom.retitle, { title: "Mine" }).refused("policy"),
-      cy.sends(loom.restyle, { style: "dark" }).refused("policy"),
+      ben.sends(loom.retitle, { title: "Mine" }).refused("role"),
+      cy.sends(loom.restyle, { style: "dark" }).refused("role"),
       eve.sends(loom.retitle, { title: "Mine" }).refused("not-found"),
       ada.sends(loom.retitle, { title: " " }).refused("handler"),
       ada.sends(loom.retitle, { title: "Garden" }),
@@ -64,7 +64,7 @@ export const people =
         loom.forget,
         ({ read }) => ({ member: read(loom.peopleRows)[0] }),
       )
-        .refused("policy"),
+        .refused("role"),
     ];
   });
 
@@ -78,7 +78,7 @@ export const membership =
       ben.sends(loom.granted, ({ read }) => ({
         subject: read(loom.people)[0].principal,
         role: "owner",
-      })).refused("policy"),
+      })).refused("role"),
       ada.sends(loom.granted, ({ read }) => ({
         subject: read(loom.people)[0].principal,
         role: "owner",
@@ -86,7 +86,7 @@ export const membership =
       ben.sends(loom.revoked, ({ read }) => ({
         subject: read(loom.people)[0].principal,
         role: "writer",
-      })).refused("policy"),
+      })).refused("role"),
       ada.sends(loom.revoked, ({ read }) => ({
         subject: read(loom.people)[0].principal,
         role: "writer",

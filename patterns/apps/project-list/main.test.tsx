@@ -27,10 +27,10 @@ export const controls = test("adds and removes the addressed project", (t) => {
     reader.sees(app.completed, [true]),
     writer.presses(control("checkbox", "Reopen Project 2")),
     reader.sees(app.completed, [false]),
-    reader.sends(app.add, {}).refused("policy"),
+    reader.sends(app.add, {}).refused("role"),
     reader.sends(app.toggle, ({ read }) => ({ item: read(app.items)[0] }))
-      .refused("policy"),
-    reader.sends(app.toggleItem, { index: 0 }).refused("policy"),
+      .refused("role"),
+    reader.sends(app.toggleItem, { index: 0 }).refused("role"),
     owner.sees(app.completed, [false]),
     owner.sees(app.titles, ["Project 2"]),
   ];
@@ -50,7 +50,7 @@ export const numbering =
       writer.sends(app.toggle, ({ read }) => ({ item: read(app.items)[1] })),
       reader.sees(app.completed, [false, true]),
       reader.sends(app.remove, ({ read }) => ({ item: read(app.items)[0] }))
-        .refused("policy"),
+        .refused("role"),
       owner.sends(app.remove, ({ read }) => ({ item: read(app.items)[0] })),
       owner.sends(app.add, {}),
       writer.sees(app.titles, ["Project 2", "Project 2"]),

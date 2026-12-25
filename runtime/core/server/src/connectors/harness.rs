@@ -2,7 +2,11 @@
 //! the row key, so recovery can resume a reservation after either commit.
 
 use super::*;
-use crate::{auth::hex, directory::system::REQUESTS, protocol::ReasonClass};
+use crate::{
+    auth::hex,
+    directory::system::REQUESTS,
+    protocol::{ReasonClass, Unsupported},
+};
 use commonfabric_core_exec::{RowKey, World, runtime::Destination};
 use commonfabric_core_ir::{
     identity::Id,
@@ -310,10 +314,10 @@ impl Registry {
         let lock = &REQUESTS.compiled.updated_lock;
         let verbs = lock.verb_fields();
         let Some(names) = verbs.get(&verb) else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::Unsupported(Unsupported::AgentQueue)));
         };
         let Some(args) = commonfabric_core_abi::space::read_arguments(arguments) else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::Invalid));
         };
         let argument = |name: &str| {
             names
@@ -322,28 +326,31 @@ impl Registry {
                 .and_then(|slot| args.get(&(slot as u32)))
         };
         let Some(Value::Text(key)) = argument("requestId") else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::Invalid));
         };
         let Some(id) = std::str::from_utf8(key)
             .ok()
             .and_then(crate::auth::decode_hex)
         else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::Invalid));
         };
         let Some(request) = Outbox::lookup(store, id)? else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::NotFound));
         };
         let Some(target) = self.harnesses.get(&request.sink_id) else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::NotFound));
         };
+        if target.instance != instance || request.principal != actor {
+            return Ok(Err(ReasonClass::NotFound));
+        }
         if verb == REQUESTS.verb("claim") || verb == REQUESTS.verb("renew") {
             let lease = match argument("leaseMs") {
                 None => 30_000.0,
                 Some(Value::Number(bits)) => f64::from_bits(*bits),
-                _ => return Ok(Err(ReasonClass::Policy)),
+                _ => return Ok(Err(ReasonClass::Invalid)),
             };
             if !(lease > 0.0 && lease <= target.max_lease_ms as f64) {
-                return Ok(Err(ReasonClass::Policy));
+                return Ok(Err(ReasonClass::Invalid));
             }
         }
         // RULING-PENDING(IDENT-26) A run with no declared ceiling may
@@ -359,23 +366,22 @@ impl Registry {
             );
         }
         let own = ends_request(verb);
-        if target.instance != instance
-            || !own && request.state != State::Reserved
-            || request.principal != actor
-            || floor.is_some_and(|bound| !can_write(bound, &response))
-        {
+        if !own && request.state != State::Reserved {
+            return Ok(Err(ReasonClass::Unsupported(Unsupported::AgentQueue)));
+        }
+        if floor.is_some_and(|bound| !can_write(bound, &response)) {
             return Ok(Err(ReasonClass::Policy));
         }
         let relation = requests();
         let fields = &lock.fields[&relation.relation.0].active;
         let Some(row) = store.reader()?.read(|s| s.get(relation, &id))? else {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::NotFound));
         };
         if row.owner != instance
             || row.fields.get(&fields["requestId"]) != argument("requestId")
             || row.fields.get(&fields["requester"]) != Some(&requester(actor))
         {
-            return Ok(Err(ReasonClass::Policy));
+            return Ok(Err(ReasonClass::NotFound));
         }
         let check = OutboxCheck {
             sinks: &self.specs,

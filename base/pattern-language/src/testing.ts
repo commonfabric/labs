@@ -124,7 +124,10 @@ interface Send<R> extends Step {
       | "guard"
       | "evidence"
       | "budget"
-      | "unavailable",
+      | "unavailable"
+      | "role"
+      | "session"
+      | "unsupported",
   ): Step;
 }
 

@@ -16,7 +16,7 @@ export const agentRequests =
         space: "origin",
         requestId: "job",
         status: "pending",
-      }).refused("policy"),
+      }).refused("role"),
       owner.sends(home.announceAgent, {
         queue: "queue",
         space: "origin",
@@ -86,7 +86,7 @@ export const agentRemoval =
         space: "origin",
         requestId: "job",
         status: "removed",
-      }).refused("policy"),
+      }).refused("role"),
       owner.sends(home.announceAgent, {
         queue: "queue",
         space: "origin",
@@ -287,7 +287,7 @@ export const profile =
       visitor.sends(home.addProfile, {
         root: "cf://localhost/ada/~root",
         target: ada,
-      }).refused("policy"),
+      }).refused("role"),
       owner.sends(home.addProfile, {
         root: "cf://localhost/ada/~root",
         target: ada,
@@ -350,7 +350,7 @@ export const roomCreation =
       visitor.sends(home.startSpaceAct, {
         runId: "one",
         proposal: "signed genesis",
-      }).refused("policy"),
+      }).refused("role"),
       owner.sees(home.pendingSpaceActs, []),
       owner.sends(home.startSpaceAct, {
         runId: "one",
@@ -365,7 +365,7 @@ export const roomCreation =
         proposal: "signed genesis",
       }]),
       visitor.sends(home.acknowledgeSpaceAct, { runId: "one", step: "grant/A" })
-        .refused("policy"),
+        .refused("role"),
       second.sends(home.acknowledgeSpaceAct, { runId: "one", step: "grant/A" }),
       second.sends(home.acknowledgeSpaceAct, { runId: "one", step: "grant/A" }),
       owner.sees(home.spaceActReceipts, [{ runId: "one", step: "grant/A" }]),
@@ -393,7 +393,7 @@ export const personas =
         readsFor: "rf",
         profileAddress: "cf://localhost/work/~root",
         label: "Work",
-      })).refused("policy"),
+      })).refused("role"),
       owner.sends(home.recordPersona, ({ read }) => ({
         principal: read(personaProfile.records)[0].principal,
         control: "",
@@ -421,7 +421,7 @@ export const personas =
       second.sees(home.personas, [{ readsFor: "rf-2" }]),
       visitor.sends(home.removePersona, ({ read }) => ({
         principal: read(personaProfile.records)[0].principal,
-      })).refused("policy"),
+      })).refused("role"),
       owner.sends(home.removePersona, ({ read }) => ({
         principal: read(personaProfile.records)[0].principal,
       })),
