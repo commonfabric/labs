@@ -292,6 +292,17 @@ cf read "$app/count"
   that stays beside it. The record describes one working copy:
   keep it out of version control, and keep it with the source and lock when you
   move them. A lock whose lineage the space does not hold makes a first save.
+- When a save with a recorded or given revision ends without an answer, for
+  example because the client stopped waiting, repeat the command. Within the
+  retry window it finds the same save in the journal, asks the server for its
+  result, or sends it again if the server never got it. So a save that the
+  server did finish is not refused for the revision that it raised itself, and
+  the lock is written. This also works after `cf outcome` or `cf replay`, which
+  leave the lock as it was. A first save, one with other source or options and
+  one with `--event-id` are new ones. If the server can no longer say what
+  became of the earlier try, the command is a new save too. If that is refused
+  for its revision, the reply names the earlier one as `unanswered`, and the
+  message says that the installed source can be that of the earlier try.
 - When the space holds the lineage and there is no record, for example because
   the lock came from version control, `save` and `check` are refused with class
   `guard` and no `revision`. After either `guard` refusal over a revision, find
@@ -803,7 +814,9 @@ and retry once within the server's retry window.
   `outcome_target`. An admitted event can still settle. `not-recorded` may
   mean the server trimmed the record.
 - `replay ID` resends the journaled request to the same deployment within
-  its retry window. Use this for a lost `save` or `create` reply too.
+  its retry window. Use this for a lost reply to `create` or to a `save` with
+  `--first` too. For any other lost `save` reply repeat the `save` without
+  `--event-id`, which also writes the lock.
   A committed call can still return its receipt after you lose access to
   an instance passed as an argument. A new event ID would request a separate
   action.

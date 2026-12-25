@@ -306,20 +306,26 @@ following its updates.
 **10. Operators provide infrastructure.** They configure addresses, credentials,
 limits and the services of the deployment, and state what each service
 guarantees. They do not list readers, plan hashes or trusted patterns. They
-cannot see people's data, so nothing waits for an operator to review it.
+cannot see people's data, so nothing waits for an operator to review it. A limit
+on cost counts for the one who pays, states its number and when it ends, and
+counts what an agent does on a person's words as that person's. Work that runs
+while nobody is acting has a smaller limit of its own, so that it never uses up
+what people need.
 
 **11. A refusal gives its true reason, and refusing is not the safe default.**
 "Not allowed" comes only from checks 1 to 4. Everything else says what it is. A
 reason is a value too. It has the label of what decided it, and a person who may
-not read it gets "not found".
+not read it gets "not found". What was refused does not happen later by itself.
+Something that will still happen is not a refusal: it says that it waits, and
+for what.
 
 **12. Patterns compose without extra rules.** What works in a pattern alone
 works when the pattern is embedded, called, or used from another space or
-server. That includes several calls in one handler, a call together with a
-write, a call from a rule, a reference or a file as an argument, and a verb that
-has effects. Embedding is a reference in the template, and the templates are
-combined. Each person sees what they may read, and the author does not have to
-know where the other instance is.
+server. That includes several calls in one handler, several new instances from
+one event, a call together with a write, a call from a rule, a reference or a
+file as an argument, and a verb that has effects. Embedding is a reference in
+the template, and the templates are combined. Each person sees what they may
+read, and the author does not have to know where the other instance is.
 
 An operation has one implementation. If the runtime chooses between two by a
 property of the program or the session, the two differ somewhere, and a person
@@ -349,6 +355,16 @@ found" for a missing role on something that the person can see, and never use
 "unavailable" for something that waiting cannot change. When one part calls
 another, the reason of the inner part reaches the person unchanged, if they may
 read it.
+
+Two of these reasons can also describe work that is not over (statement 11):
+
+- *Conflict.* The runtime tries again before it answers. The person was not told
+  that the act failed, so nothing has to be said while it tries. If it gives up,
+  the act is refused and does not run later.
+- *Unavailable.* A page that waits for data says so and shows the data when it
+  arrives. An act that the runtime keeps and will still carry out says that it
+  waits, and for what. An act that ended with this reason is refused: the person
+  can repeat it, and the runtime does not.
 
 ## Reasons for a restriction that do not hold
 
@@ -483,6 +499,7 @@ choice between mechanisms.
 | Ask for more evidence before some kind of act | The one place that states what each kind of act needs | A handler, a component, the harness |
 | Decide who reads a pattern's source | The label on the source, as for any value | The kind of session, a review step |
 | Tell an author about a mistake early | The compiler, with the kernel's own decision and the source line | A rule that only the compiler has |
+| Get rid of what a person removed | Storage, which deletes the rows, then the history after the history window, and the backups after a stated time of their own | A mark that hides rows and that nothing deletes later |
 | Hide that something exists | The label on its existence, and the reason "not found" | A different error for each case |
 | Give Home a capability | A capability that every pattern has | Its hash or lineage in the runtime or the shell |
 
