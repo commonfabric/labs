@@ -772,7 +772,7 @@ and a case that shows it:
   | `p.sends(verb, event)` | A send that commits. `.returns(expected)` states its result, and `.refused(reason)` states a refusal in its place |
   | `p.sees(export, expected)` | An expectation over a view or a query, with `.given(parameters)` for a query |
   | `p.fills(control, value)`, `p.presses(control)` | An activation: the first sets a field as typing does, and the second activates a control |
-  | `p.lacks(control)` | That the principal is shown no such control |
+  | `p.lacks(control)` | That the principal is shown no such control. The test draws the view of one instance without the patterns that the view applies. If one of these can show a control with this role and a fixed name, the expectation fails and names the pattern. It passes if such a pattern computes the name, or if the view selects the pattern from a value |
   | `wait(duration)` | A wait |
   | `mock(sink, reply)` | The reply to one later request to the named sink: `{ ok }` holds the response as the sink's connector delivers it, and `{ error }` holds the reason of a failure. Replies to one sink are given in the order the test states them. The sink of `agent` is `harness`, and its response is the result as JSON |
   | `p.leaves()` | A leave. A later step of the principal opens a new session |
