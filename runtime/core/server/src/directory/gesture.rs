@@ -412,7 +412,7 @@ struct Lookup<'a> {
 
 // Only signed invocations admitted by the socket can carry this evidence.
 // Resolve the delivery again at commit, after any time in the writer queue.
-fn rendered(
+pub(super) fn rendered(
     peer: &Peer,
     message: &EventMessage,
 ) -> Option<(
@@ -479,9 +479,11 @@ fn signed_slice(
         .then_some(slice)
 }
 
-/// Whether a press can still name its delivery (CLIENT-68).
-pub(super) fn is_valid(peer: &Peer, message: &EventMessage) -> bool {
-    rendered(peer, message).is_some()
+/// Until when a press can commit (CLIENT-68), if it names a delivery. The next
+/// delivery can have set an end since the press was admitted.
+pub(super) fn deadline(peer: &Peer, message: &EventMessage) -> Option<u64> {
+    peer.verified.render_deadline(message)?;
+    Some(rendered(peer, message).map_or(0, |(_, render)| render.until))
 }
 
 /// Whether the state at the delivery that a refused press names is rebuilt for
