@@ -44,7 +44,7 @@ use commonfabric_core_store::{
     },
     signers::SignedBy,
 };
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -1083,32 +1083,40 @@ impl Live {
                     }
                     Ok(())
                 };
-                let compatible = message.plan.is_none_or(|hash| {
-                    hash == installed.hash.0
-                        || self
-                            .core
-                            .executable_bytes(PlanHash(hash))
-                            .ok()
-                            .flatten()
-                            .and_then(|bytes| {
-                                self.application.plans.declared(
-                                    self.core.store(),
-                                    PlanHash(hash),
-                                    &bytes,
-                                )
-                            })
-                            .is_some_and(|old| {
-                                crate::describe::same_call(
-                                    &old,
-                                    &installed.plan,
-                                    VerbId(message.handler),
-                                )
-                            })
-                });
+                // The numbers of the arguments belong to the plan that the
+                // event names (CALL-8).
+                let current = match message.plan {
+                    Some(hash) if hash != installed.hash.0 => self
+                        .core
+                        .executable_bytes(PlanHash(hash))
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| {
+                            self.application.plans.declared(
+                                self.core.store(),
+                                PlanHash(hash),
+                                &bytes,
+                            )
+                        })
+                        .and_then(|old| {
+                            crate::describe::moved_arguments(
+                                &old,
+                                &installed.plan,
+                                VerbId(message.handler),
+                                &message.arguments,
+                            )
+                        })
+                        .map(|arguments| {
+                            let mut moved = message.clone();
+                            moved.arguments = arguments;
+                            Cow::Owned(moved)
+                        }),
+                    _ => Some(Cow::Borrowed(message)),
+                };
                 let resolved = if let Some(resolved) = resolved_pair {
                     Ok(resolved)
-                } else if compatible {
-                    self.resolve_arguments(peer, message, &installed, handler)
+                } else if let Some(current) = current {
+                    self.resolve_arguments(peer, &current, &installed, handler)
                 } else {
                     Ok(message.clone())
                 };
@@ -3371,8 +3379,7 @@ impl Execution<'_> {
         // original invocation receipt. Mixed or recursive sends fail closed.
         let origin = (instance, installed);
         let mut forwarded = None;
-        // The review covers only the verb that the person confirmed.
-        let (instance, installed, required, policy, configured, covered) = if let [entry] =
+        let (instance, installed, required, policy, configured) = if let [entry] =
             run.changes.as_slice()
             && let Change::SendMember(target, interface, verb, _) = &entry.change
         {
@@ -3408,10 +3415,25 @@ impl Execution<'_> {
                 .get(interface)
                 .and_then(|contract| contract.verbs.get(verb))
                 .ok_or(ReasonClass::Invalid)?;
-            let (id, owner) = live
-                .member_owner(peer, *id.as_bytes(), &contract_verb.name)
-                .map_err(|_| ReasonClass::Unavailable)?
-                .ok_or(ReasonClass::NotFound)?;
+            let passed = live
+                .member_owner(
+                    peer,
+                    &live.path_reader(peer, None),
+                    *id.as_bytes(),
+                    &contract_verb.name,
+                )
+                .map_err(|_| ReasonClass::Unavailable)?;
+            // The input decides where the receiver stores something, so everybody who
+            // may read that place would learn which instance the input names (CFC
+            // §14.3.5). The reason is the same wherever the input leads.
+            if passed.label != Default::default() {
+                let mut refused = declined(Disposition::Refused {
+                    reason: call::Reason::new(ReasonClass::Policy),
+                })?;
+                refused.0.commit_decision.record_observation(observation);
+                return Ok(refused);
+            }
+            let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {
@@ -3448,10 +3470,10 @@ impl Execution<'_> {
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
-            let (handler, argument) = frame
-                .receive(&origin.declaration(), &destination, &routed, &mut labels)
-                .map_err(|_| ReasonClass::Policy)?;
-            let verb = forwarded.plan.handlers[&handler]
+            let receiver = destination
+                .receiver(&origin.declaration(), *interface, *verb)
+                .ok_or(ReasonClass::Policy)?;
+            let verb = forwarded.plan.handlers[&receiver.export.handler]
                 .exported_verb
                 .ok_or(ReasonClass::NotFound)?;
             let (_, role) =
@@ -3461,6 +3483,12 @@ impl Execution<'_> {
             {
                 return Err(missing_role(role, peer.access(live)));
             }
+            if !receiver.fits {
+                return declined(Disposition::PlanChanged);
+            }
+            let (handler, argument) = frame
+                .receive(&origin.declaration(), &destination, &routed, &mut labels)
+                .map_err(|_| ReasonClass::Policy)?;
             if forwarded
                 .plan
                 .interface
@@ -3508,11 +3536,9 @@ impl Execution<'_> {
                 required.max(role),
                 recipient.policy,
                 configured,
-                false,
             )
         } else {
-            let covered = claim.is_some();
-            (instance, installed, required, policy, configured, covered)
+            (instance, installed, required, policy, configured)
         };
         // A forwarded handler can read additional sources. Record each cut
         // once, in log order, before the directory releases its reservations.
@@ -3584,38 +3610,20 @@ impl Execution<'_> {
             })?;
         }
         let staged_labels = std::cell::RefCell::new(Vec::new());
-        let class_for = |label: &commonfabric_core_kernel::TimedLabel,
-                         ceiling: Option<PolicyId>| {
-            use commonfabric_core_kernel::IntegrityAtom;
-
+        let class = |label: &commonfabric_core_kernel::TimedLabel| {
             let shape = labels.resolve(label).map_err(|_| ReasonClass::Policy)?;
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            // A reviewed field can combine its new certificate with copied
-            // evidence or a role's confidentiality. A firing can store another
-            // person's text, an agent can be sent one, and a call from another
-            // space brings the evidence of its argument, each under what led to
-            // it. Stage the executor's exact label with the row and the consumed
-            // gesture. A certificate needs the review also where the label has
-            // an author.
-            let reviewed = covered
-                && ceiling
-                    .and_then(|id| plan.policies.get(&id))
-                    .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
-                    .is_some();
-            let has = |evidence: fn(&IntegrityAtom) -> bool| shape.integrity().iter().any(evidence);
-            let admitted = matches!(input, Input::Demand(..) | Input::Call(_))
-                || has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
-                || match has(|atom| {
-                    matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })
-                }) {
-                    true => reviewed,
-                    false => has(IntegrityAtom::is_of_one_value),
-                };
-            if installed.branch.is_some() || !admitted {
+            // Branches record rows without installing staged classes.
+            if installed.branch.is_some() {
                 return Err(ReasonClass::Policy);
             }
+            // The space has not stored this label before, for example because the
+            // value comes from another space. Stage it with the row and the
+            // consumed gesture. A client states no label: this one comes from
+            // stored labels, the event's evidence and the settings of a service.
+            // The executor has checked what a written field requires.
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
                 staged.push(shape.clone());
@@ -3623,7 +3631,6 @@ impl Execution<'_> {
             });
             classes.next_class(index).map_err(|_| ReasonClass::Policy)
         };
-        let class = |label: &commonfabric_core_kernel::TimedLabel| class_for(label, None);
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
         let mut requests = Vec::new();
         let mut changed = std::collections::BTreeSet::new();
@@ -3644,7 +3651,7 @@ impl Execution<'_> {
                     }
                     // The instance can keep a label that the space has not
                     // stored yet, as a row can.
-                    let class = |label: &_| class_for(label, None).ok();
+                    let class = |label: &_| class(label).ok();
                     let child = if entry.bound_verbs.is_empty() {
                         super::compose::child(
                             live, installed, instance, entry, &world, &labels, class,
@@ -4021,7 +4028,7 @@ impl Execution<'_> {
                     if written || created {
                         let value = commonfabric_core_store::instances::Labeled {
                             value: client::encode_field(plan, def.ty.ty, v)?,
-                            label: class_for(&v.label, def.write_ceiling)?,
+                            label: class(&v.label)?,
                         };
                         // Everyone reads the default, so a new row that has it
                         // needs no value of its creator.
@@ -4060,10 +4067,7 @@ impl Execution<'_> {
                     stored.field_labels.insert(field.0, stored.labels.existence);
                     continue;
                 }
-                stored.field_labels.insert(
-                    field.0,
-                    class_for(&v.label, def.fields[&field].write_ceiling)?,
-                );
+                stored.field_labels.insert(field.0, class(&v.label)?);
                 if let Some(original) = originals.remove(&(k.clone(), field)) {
                     stored.fields.insert(field.0, original);
                     continue;
