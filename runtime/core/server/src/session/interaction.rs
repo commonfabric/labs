@@ -615,10 +615,13 @@ impl Renders {
             .binary_search_by_key(&r.render_seq, |d| d.seq)
             .ok()?;
         let Delivery { positions, at, .. } = &deliveries[i];
-        let _ = ahead_ms;
+        // The error of the device's clock is in both of its times.
+        let pressed = ahead_ms.map_or(*at, |ahead| {
+            (event.created_at_ms as i64).saturating_add(ahead).max(0) as u64
+        });
         let until = deliveries
             .get(i + 1)
-            .map_or(now, |next| next.at)
+            .map_or(pressed, |next| next.at.min(pressed))
             .saturating_add(validity);
         let mut pos = positions.space.to_le_bytes().to_vec();
         if let Some(user) = positions.user {
