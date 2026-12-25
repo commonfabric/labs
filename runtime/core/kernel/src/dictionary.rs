@@ -111,6 +111,61 @@ impl From<Infallible> for KernelFault {
     }
 }
 
+/// The class that an operation gives for each pair of a dictionary's first
+/// classes. It finds a pair by position, where a map would hash or compare both
+/// identifiers.
+#[derive(Default)]
+struct PairTable(Vec<u32>);
+
+impl PairTable {
+    /// The classes whose pairs have a place. Unordered pairs take 33 KB together
+    /// and ordered ones 64 KB. A space seldom has more classes.
+    const CLASSES: u32 = 128;
+
+    /// No class. The table ends long before an index gets this large.
+    const EMPTY: u32 = u32::MAX;
+
+    /// The position of an unordered pair. The pairs of the first classes come
+    /// first, so a small dictionary has a small table.
+    fn place(a: u32, b: u32) -> Option<usize> {
+        let (low, high) = (a.min(b) as usize, a.max(b));
+        (high < Self::CLASSES).then(|| high as usize * (high as usize + 1) / 2 + low)
+    }
+
+    /// The position of an ordered pair, in a table that holds only such pairs.
+    fn ordered_place(a: u32, b: u32) -> Option<usize> {
+        let high = a.max(b);
+        (high < Self::CLASSES).then(|| {
+            // The pairs with this highest class follow each other.
+            let within = if a < b { a } else { a + b };
+            (high * high + within) as usize
+        })
+    }
+
+    fn get(&self, place: usize) -> Option<u32> {
+        self.0
+            .get(place)
+            .copied()
+            .filter(|&index| index != Self::EMPTY)
+    }
+
+    fn insert(&mut self, place: usize, index: u32) {
+        if self.0.len() <= place {
+            self.0.resize(place + 1, Self::EMPTY);
+        }
+        self.0[place] = index;
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.iter().filter(|&&index| index != Self::EMPTY).count()
+    }
+}
+
 /// In-memory dictionary for one space. Labels retain their meaning as the
 /// policy and grant snapshots advance.
 pub struct LabelDictionary {
@@ -120,10 +175,12 @@ pub struct LabelDictionary {
     exchange_units: ExchangeUnits,
     policies: Vec<crate::ModulePolicy>,
     position: MemoPosition,
-    // Small dictionaries account for most joins inside a row expression.
-    // Cache actual kernel results, including joins that drop integrity.
-    small_joins: [Option<u32>; 64],
+    // Actual kernel results, including joins that drop integrity. Joins are most
+    // of the label work inside a row expression.
+    first_joins: PairTable,
     joins: DictionaryMap<(LabelId, LabelId), LabelId>,
+    // Results of `observe`, by value and observation.
+    observed: PairTable,
     writes: DictionaryMap<(LabelId, LabelId), bool>,
     // The sink alternates viewer and display checks over the same fields.
     recent: [Option<(LabelId, Arc<AccessRequirements>, bool)>; 2],
@@ -136,24 +193,21 @@ pub struct LabelDictionary {
 /// The labels that a computation used, in the order of their first use.
 pub struct Trace {
     labels: Vec<TimedLabel>,
-    /// The classes of those that have no deadline.
-    classes: DictionaryMap<LabelId, ()>,
+    /// The same labels, to find one without a search. Each deadline of a class counts.
+    known: DictionaryMap<(LabelId, Option<Arc<FactoredLabel>>), ()>,
 }
 
 impl Trace {
     fn new() -> Self {
         Self {
             labels: vec![],
-            classes: DictionaryMap::new(),
+            known: DictionaryMap::new(),
         }
     }
 
     fn note(&mut self, label: &TimedLabel) {
-        let known = match &label.resolved {
-            None => self.classes.insert(label.class_id, ()).is_some(),
-            Some(_) => self.labels.contains(label),
-        };
-        if !known {
+        let key = (label.class_id, label.resolved.clone());
+        if self.known.insert(key, ()).is_none() {
             self.labels.push(label.clone());
         }
     }
@@ -185,8 +239,9 @@ impl LabelDictionary {
             exchange_units: ExchangeUnits::new(),
             policies: Vec::new(),
             position: MemoPosition::default(),
-            small_joins: [None; 64],
+            first_joins: PairTable::default(),
             joins: DictionaryMap::new(),
+            observed: PairTable::default(),
             writes: DictionaryMap::new(),
             recent: [None, None],
             access_time: None,
@@ -264,8 +319,9 @@ impl LabelDictionary {
         }
         if proposed != current {
             self.position = proposed;
-            self.small_joins.fill(None);
+            self.first_joins.clear();
             self.joins.clear();
+            self.observed.clear();
             self.writes.clear();
             self.recent = [None, None];
             self.access.clear();
@@ -408,12 +464,37 @@ impl LabelDictionary {
     /// Adds the confidentiality of an observation to an unchanged value. Evidence
     /// of a transformation releases what the operation read. It cannot release
     /// an observation, so a value loses it under one that has a module policy.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn observe(
         &mut self,
         value: &TimedLabel,
         observation: &TimedLabel,
     ) -> Result<TimedLabel, KernelFault> {
-        self.restrict(value, observation, true)
+        self.note(value);
+        self.note(observation);
+        let place = self
+            .first_pair(value, observation)
+            .and_then(|(a, b)| PairTable::ordered_place(a, b));
+        if let Some(index) = place.and_then(|place| self.observed.get(place)) {
+            return Ok(self.first_class(index));
+        }
+        self.observe_anew(value, observation, place)
+    }
+
+    /// Computes an observation, and remembers it if it has a place.
+    #[cold]
+    #[inline(never)]
+    fn observe_anew(
+        &mut self,
+        value: &TimedLabel,
+        observation: &TimedLabel,
+        place: Option<usize>,
+    ) -> Result<TimedLabel, KernelFault> {
+        let observed = self.restrict(value, observation, true)?;
+        if let Some(place) = place {
+            self.observed.insert(place, observed.class_id.index);
+        }
+        Ok(observed)
     }
 
     /// Takes away the integrity that `other` lacks, as a join does, but adds none
@@ -456,13 +537,14 @@ impl LabelDictionary {
         observation: &TimedLabel,
         observed: bool,
     ) -> Result<TimedLabel, KernelFault> {
-        self.note(value);
-        self.note(observation);
         let original = self.resolve(value)?;
         if original.integrity().is_empty() {
             return self.join_ids(value, observation);
         }
         let observation = self.resolve(observation)?;
+        if observation.is_public() {
+            return Ok(value.clone());
+        }
         let joined = original.join(observation);
         let mut integrity = original.integrity().to_vec();
         if observed && observation.has_module_policy() {
@@ -477,7 +559,46 @@ impl LabelDictionary {
         )?)
     }
 
+    /// The positions of two classes of this dictionary, if neither handle has
+    /// deadlines of its own.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    fn first_pair(&self, left: &TimedLabel, right: &TimedLabel) -> Option<(u32, u32)> {
+        let own = |label: &TimedLabel| {
+            label.resolved.is_none() && label.class_id.dictionary_id == self.dictionary_id
+        };
+        (own(left) && own(right)).then_some((left.class_id.index, right.class_id.index))
+    }
+
+    /// The handle of a class whose position this dictionary has remembered.
+    fn first_class(&self, index: u32) -> TimedLabel {
+        TimedLabel {
+            class_id: LabelId {
+                dictionary_id: self.dictionary_id,
+                index,
+            },
+            resolved: None,
+        }
+    }
+
+    /// Whether `join_ids` has computed that `left` joined with `right` is `left`
+    /// again. Without a remembered result the answer is `false`. No property of
+    /// the two labels can stand in for the result: a join with the same label,
+    /// or with the public one, drops the claims about a single value. While
+    /// [`Self::traced`] records, the answer is `false` too, so that the join records
+    /// both labels.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    pub fn absorbs(&self, left: &TimedLabel, right: &TimedLabel) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.trace.is_some() {
+            return false;
+        }
+        self.first_pair(left, right).is_some_and(|(a, b)| {
+            PairTable::place(a, b).and_then(|place| self.first_joins.get(place)) == Some(a)
+        })
+    }
+
     /// Joins confidentiality and integrity, including for two equal handles.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn join_ids(
         &mut self,
         left: &TimedLabel,
@@ -485,29 +606,32 @@ impl LabelDictionary {
     ) -> Result<TimedLabel, KernelFault> {
         self.note(left);
         self.note(right);
+        let place = self
+            .first_pair(left, right)
+            .and_then(|(a, b)| PairTable::place(a, b));
+        if let Some(index) = place.and_then(|place| self.first_joins.get(place)) {
+            return Ok(self.first_class(index));
+        }
+        self.join_other(left, right, place)
+    }
+
+    /// Joins two labels whose result has no place, or none yet.
+    #[inline(never)]
+    fn join_other(
+        &mut self,
+        left: &TimedLabel,
+        right: &TimedLabel,
+        place: Option<usize>,
+    ) -> Result<TimedLabel, KernelFault> {
         if left.resolved.is_some() || right.resolved.is_some() {
             return self.intern(self.resolve(left)?.join(self.resolve(right)?));
         }
-        let (a, b) = (left.class_id, right.class_id);
-        if a.index < 8
-            && b.index < 8
-            && a.dictionary_id == self.dictionary_id
-            && b.dictionary_id == self.dictionary_id
-        {
-            let slot = (a.index.min(b.index) * 8 + a.index.max(b.index)) as usize;
-            if let Some(index) = self.small_joins[slot] {
-                return Ok(TimedLabel {
-                    class_id: LabelId {
-                        dictionary_id: self.dictionary_id,
-                        index,
-                    },
-                    resolved: None,
-                });
-            }
+        if let Some(place) = place {
             let joined = self.intern(self.resolve(left)?.join(self.resolve(right)?))?;
-            self.small_joins[slot] = Some(joined.class_id.index);
+            self.first_joins.insert(place, joined.class_id.index);
             return Ok(joined);
         }
+        let (a, b) = (left.class_id, right.class_id);
         let key = (a.min(b), a.max(b));
         if let Some(&joined) = self.joins.get(&key) {
             return Ok(TimedLabel {
@@ -949,6 +1073,18 @@ mod tests {
             assert_eq!(joined, first);
             assert_eq!(labels.met(&trace, &second).unwrap(), both);
         }
+        // The same holds for an observation, and for a join that is not needed.
+        for _ in 0..2 {
+            let (_, trace) = labels.traced(|labels| labels.observe(&first, &both).unwrap());
+            assert_eq!(labels.met(&trace, &second).unwrap(), both);
+            assert!(labels.absorbs(&first, &both));
+            let (_, trace) = labels.traced(|labels| {
+                if !labels.absorbs(&first, &both) {
+                    labels.join_ids(&first, &both).unwrap();
+                }
+            });
+            assert_eq!(labels.met(&trace, &second).unwrap(), both);
+        }
         // An outer computation used what the inner one did.
         let (_, trace) =
             labels.traced(|labels| labels.traced(|labels| labels.join_ids(&both, &first)));
@@ -1021,6 +1157,175 @@ mod tests {
     }
 
     #[test]
+    fn remembered_joins_equal_the_computed_ones_on_both_sides_of_the_table() {
+        let mut dictionary = LabelDictionary::new();
+        let mut labels = vec![dictionary.public()];
+        for n in 0..PairTable::CLASSES + 8 {
+            let reader = Atom::User(format!("did:key:{n}"));
+            labels.push(dictionary.intern(readers(&[reader])).unwrap());
+        }
+        let edge = PairTable::CLASSES as usize;
+        let tried = [0, 1, 2, edge - 1, edge, edge + 5];
+        // The second pass reads what the first one stored.
+        for _ in 0..2 {
+            for (a, b) in tried.iter().flat_map(|&a| tried.map(|b| (a, b))) {
+                let (left, right) = (&labels[a], &labels[b]);
+                let expected = dictionary
+                    .resolve(left)
+                    .unwrap()
+                    .join(dictionary.resolve(right).unwrap());
+                let joined = dictionary.join_ids(left, right).unwrap();
+                assert_eq!(dictionary.resolve(&joined), Ok(&expected));
+            }
+        }
+        let pairs: std::collections::BTreeSet<_> = (0..PairTable::CLASSES)
+            .flat_map(|high| (0..=high).map(move |low| PairTable::place(low, high).unwrap()))
+            .collect();
+        assert_eq!(
+            pairs.len() as u32,
+            PairTable::CLASSES * (PairTable::CLASSES + 1) / 2
+        );
+        assert_eq!(pairs.last(), Some(&(pairs.len() - 1)));
+    }
+
+    /// Labels with each kind of part that a join treats in its own way.
+    fn varied_labels(dictionary: &mut LabelDictionary) -> Vec<TimedLabel> {
+        use crate::{IntegrityAtom, Operation, PolicyRef, TransformedBy};
+        let user = |name: &str| Atom::User(name.into());
+        let policy = Atom::ModulePolicy(Box::new(PolicyRef {
+            module: [1; 32],
+            symbol: "rules".into(),
+            digest: [2; 32],
+            space: [3; 32],
+        }));
+        let certified = |id: &str| IntegrityAtom::PolicyCertified {
+            policy_id: id.into(),
+            enforcer: None,
+        };
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "did:alice".into(),
+            message_id: None,
+        };
+        let evidence = IntegrityAtom::TransformedBy(TransformedBy {
+            chain: vec![Operation::CustodySeal],
+        });
+        let readers = [
+            vec![],
+            vec![vec![user("did:alice")]],
+            vec![vec![user("did:alice"), user("did:bob")]],
+            vec![vec![user("did:bob")], vec![Atom::Expires(20)]],
+            vec![vec![Atom::Expires(30)]],
+            vec![vec![policy]],
+        ];
+        let claims = [
+            vec![],
+            vec![author.clone()],
+            vec![certified("a"), certified("b"), author],
+            vec![certified("a"), evidence],
+            vec![certified("a")],
+        ];
+        let mut labels = Vec::new();
+        for confidentiality in &readers {
+            for integrity in &claims {
+                let label = Label {
+                    confidentiality: confidentiality.clone(),
+                    integrity: integrity.clone(),
+                };
+                labels.push(dictionary.intern(label).unwrap());
+            }
+        }
+        labels
+    }
+
+    #[test]
+    fn joins_commute_and_associate_with_their_integrity() {
+        let mut dictionary = LabelDictionary::new();
+        let labels = varied_labels(&mut dictionary);
+        // The second pass reads what the first one stored.
+        for _ in 0..2 {
+            for (a, b) in labels
+                .iter()
+                .flat_map(|a| labels.iter().map(move |b| (a, b)))
+            {
+                let ab = dictionary.join_ids(a, b).unwrap();
+                assert_eq!(dictionary.join_ids(b, a), Ok(ab.clone()), "{a:?} {b:?}");
+                for c in &labels {
+                    let bc = dictionary.join_ids(b, c).unwrap();
+                    assert_eq!(
+                        dictionary.join_ids(&ab, c),
+                        dictionary.join_ids(a, &bc),
+                        "{a:?} {b:?} {c:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_absorbs_another_only_if_their_join_is_that_label() {
+        let mut dictionary = LabelDictionary::new();
+        let labels = varied_labels(&mut dictionary);
+        for (a, b) in labels
+            .iter()
+            .flat_map(|a| labels.iter().map(move |b| (a, b)))
+        {
+            let joined = dictionary.join_ids(a, b).unwrap();
+            let timed = a.resolved.is_some() || b.resolved.is_some();
+            assert_eq!(dictionary.absorbs(a, b), !timed && joined == *a);
+        }
+    }
+
+    #[test]
+    fn a_label_with_an_author_does_not_absorb_itself_or_the_public_label() {
+        let mut dictionary = LabelDictionary::new();
+        let public = dictionary.public();
+        let written = dictionary
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("did:alice".into())]],
+                integrity: vec![crate::IntegrityAtom::AuthoredBy {
+                    sender: "did:alice".into(),
+                    message_id: None,
+                }],
+            })
+            .unwrap();
+        for other in [&written, &public] {
+            assert!(!dictionary.absorbs(&written, other));
+            let joined = dictionary.join_ids(&written, other).unwrap();
+            assert!(!dictionary.absorbs(&written, other));
+            assert!(dictionary.resolve(&joined).unwrap().integrity().is_empty());
+            assert!(!dictionary.is_public(&joined));
+        }
+    }
+
+    #[test]
+    fn remembered_observations_equal_the_computed_ones() {
+        let mut dictionary = LabelDictionary::new();
+        let labels = varied_labels(&mut dictionary);
+        for _ in 0..2 {
+            for (value, by) in labels
+                .iter()
+                .flat_map(|a| labels.iter().map(move |b| (a, b)))
+            {
+                let expected = dictionary.restrict(value, by, true).unwrap();
+                assert_eq!(dictionary.observe(value, by), Ok(expected));
+            }
+        }
+        assert_ne!(dictionary.observed.len(), 0);
+        let pairs = (0..PairTable::CLASSES)
+            .flat_map(|a| (0..PairTable::CLASSES).map(move |b| PairTable::ordered_place(a, b)))
+            .collect::<Option<std::collections::BTreeSet<_>>>()
+            .unwrap();
+        assert_eq!(pairs.len() as u32, PairTable::CLASSES * PairTable::CLASSES);
+        assert_eq!(pairs.last(), Some(&(pairs.len() - 1)));
+        let position = MemoPosition {
+            policy: 1,
+            grants: 0,
+        };
+        dictionary.advance_positions(position).unwrap();
+        assert_eq!(dictionary.observed.len(), 0);
+    }
+
+    #[test]
     fn label_assignment_order_changes_no_decision() {
         let reader = Atom::User("did:key:alice".into());
         let label = readers(std::slice::from_ref(&reader));
@@ -1078,13 +1383,13 @@ mod tests {
             assert_eq!(dictionary.writes.len(), 2);
             assert_eq!(dictionary.join_ids(&public, &label), Ok(label.clone()));
             assert_eq!(dictionary.join_ids(&label, &public), Ok(label.clone()));
-            assert_eq!(dictionary.small_joins.iter().flatten().count(), 1);
+            assert_eq!(dictionary.first_joins.len(), 1);
 
             assert_eq!(dictionary.advance_positions(position), Ok(()));
             assert!(dictionary.access.is_empty());
             assert!(dictionary.writes.is_empty());
             assert!(dictionary.joins.is_empty());
-            assert!(dictionary.small_joins.iter().all(Option::is_none));
+            assert_eq!(dictionary.first_joins.len(), 0);
             assert_eq!(
                 dictionary.can_access_id(&live, &label),
                 Err(KernelFault::ClearancePositionMismatch {

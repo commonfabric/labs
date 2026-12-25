@@ -233,6 +233,56 @@ fn a_sort_of_numbers_gives_back_the_same_numbers_with_their_authors() {
 }
 
 #[test]
+fn a_sort_whose_comparison_captures_a_value_moves_elements_with_their_authors() {
+    let mut plan = fixture();
+    let number = plan_type(&mut plan, TypeDef::Number);
+    let list = plan_type(&mut plan, TypeDef::Array { element: number });
+    let start = Literal::Number {
+        value: Number::new(0.),
+    };
+    let start = plan_constant(&mut plan, number, start);
+    let subtract = |left, right| Operation::NumberArithmetic {
+        op: Arithmetic::Subtract,
+        left,
+        right,
+    };
+    let mut body = PureBody::new(vec![number; 3]);
+    let difference = body.add(number, subtract(ValueId(0), ValueId(1)));
+    let order = body.add(number, subtract(difference, ValueId(2)));
+    let compare = body.finish(&mut plan, number, order);
+    let mut body = PureBody::new(vec![list, number]);
+    let start = body.constant(number, start);
+    let copy = Operation::ArraySlice {
+        array: ValueId(0),
+        start,
+        end: None,
+    };
+    let array = body.add(list, copy);
+    let sort = Operation::ArraySort {
+        array,
+        compare,
+        captures: vec![ValueId(1)],
+    };
+    let sorted = body.add(list, sort);
+    let function = body.finish(&mut plan, list, sorted);
+    plan.functions[function.0 as usize].calls.insert(compare);
+    let mut labels = LabelDictionary::new();
+    let mut value = |n: f64, readers| {
+        let author = labels.intern(label(Some(&format!("author of {n:?}")), readers));
+        Datum::new(Value::Number(Number::new(n)), author.unwrap())
+    };
+    let numbers = [2., 5., 1., 4., 3.].map(|n| value(n, None));
+    let captured = value(0.5, Some("carol"));
+    let given = Datum::new(Value::Array(numbers.to_vec()), labels.public());
+    let arguments = vec![given, captured];
+    let found = differential(&plan, function, arguments, &mut labels).unwrap();
+    let Value::Array(found) = &*found.value else {
+        panic!("Expected a list")
+    };
+    assert_eq!(*found, [2, 0, 4, 3, 1].map(|i| numbers[i].clone()));
+}
+
+#[test]
 fn a_replacement_outside_the_list_faults() {
     let mut labels = LabelDictionary::new();
     for place in [3., -4., f64::INFINITY] {

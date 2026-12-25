@@ -1,5 +1,7 @@
 //! Evaluation of the plan instruction table.
 
+use std::rc::Rc;
+
 use crate::try_map;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::PrincipalClaim;
@@ -57,8 +59,9 @@ impl Machine<'_, '_, '_> {
         let Some(Constant::Value { value, .. }) = self.plan.constants.get(id.0 as usize) else {
             return Err(Failure::invalid_plan());
         };
-        let mut stack = vec![(value, 0)];
-        while let Some((value, depth)) = stack.pop() {
+        let mut root = Some((value, 0));
+        let mut stack = Vec::new();
+        while let Some((value, depth)) = root.take().or_else(|| stack.pop()) {
             if depth > commonfabric_core_oplib::collections::MAX_DEPTH {
                 return Err(Failure::value_depth());
             }
@@ -88,13 +91,34 @@ impl Machine<'_, '_, '_> {
             self.allocate(32 + size)?;
         }
         let label = self.operation_label()?;
-        Ok(Datum::new(Value::literal(value, &label), label))
+        // A handler finds the fuel and the source of a text by the address of
+        // the value, so each use of a constant is a value of its own there.
+        let shared = self.handler.is_none()
+            && matches!(
+                value,
+                Literal::Bool { .. }
+                    | Literal::Int { .. }
+                    | Literal::Number { .. }
+                    | Literal::String { .. }
+            );
+        if !shared {
+            return Ok(Datum::new(Value::literal(value, &label), label));
+        }
+        let kept = &mut self.constants[id.0 as usize % self.constants.len()];
+        if let Some((used, value)) = kept
+            && *used == id
+        {
+            return Ok(Datum::leaf(value.clone(), label));
+        }
+        let value = Rc::new(Value::literal(value, &label));
+        *kept = Some((id, value.clone()));
+        Ok(Datum::leaf(value, label))
     }
 
     // Projection keeps the selected component's label. A row reference
     // additionally observes authenticated membership and the field policy.
     fn project(&mut self, frame: &Frame<'_>, id: ValueId, field: FieldId) -> Step<Option<Slot>> {
-        let source = self.arg(frame, id)?;
+        let source = self.arg_ref(frame, id)?;
         // Only a display-only leaf can be absent.
         // Resolve row existence normally, even when its field is unreadable.
         #[cfg(not(target_arch = "wasm32"))]
@@ -140,7 +164,7 @@ impl Machine<'_, '_, '_> {
                             .world
                             .deferred
                             .iter()
-                            .any(|(_, leaf)| std::rc::Rc::ptr_eq(&leaf.value, &item.value)) =>
+                            .any(|(_, leaf)| Rc::ptr_eq(&leaf.value, &item.value)) =>
                 {
                     self.charge((frame.block.instructions.len() - frame.next) as u64)?;
                     if member_copy(frame) {
@@ -312,11 +336,10 @@ impl Machine<'_, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn unary(&mut self, frame: &Frame<'_>, op: &Operation, id: ValueId) -> Step<Option<Slot>> {
         use Operation::*;
-        let value = self.datum(frame.slot(id)?)?;
         let value = if matches!(op, ReasonIs { .. }) {
-            value
+            self.datum_ref(frame.slot(id)?)?
         } else {
-            self.available(value)?
+            self.arg_ref(frame, id)?
         };
         if matches!(
             op,
@@ -436,7 +459,7 @@ impl Machine<'_, '_, '_> {
         right: ValueId,
     ) -> Step<Value> {
         use Operation::*;
-        let (left, right) = self.pair(frame, left, right)?;
+        let (left, right) = (self.arg_ref(frame, left)?, self.arg_ref(frame, right)?);
         if matches!(op, BlobEq { .. }) {
             let (Value::Blob(_), Value::Blob(_)) = (&*left.value, &*right.value) else {
                 return Err(Failure::invalid_value());
@@ -1274,15 +1297,15 @@ impl Machine<'_, '_, '_> {
                 }
             }
             LocalGet { local } => {
-                let locals = frame.locals.borrow();
+                let locals = frame.locals()?.borrow();
                 let source = locals[local.0 as usize]
-                    .clone()
+                    .as_ref()
                     .ok_or_else(Failure::invalid_plan)?;
                 return self.transfer(source).map(Some);
             }
             LocalSet { local, value } => {
-                let slot = self.transfer(frame.slot(*value)?.clone())?;
-                frame.locals.borrow_mut()[local.0 as usize] = Some(slot);
+                let slot = self.transfer(frame.slot(*value)?)?;
+                frame.locals()?.borrow_mut()[local.0 as usize] = Some(slot);
                 return Ok(None);
             }
             Issue {
@@ -1404,7 +1427,7 @@ impl Machine<'_, '_, '_> {
                 Value::Record(fields)
             }
             Copy { value } => {
-                let datum = self.branch_arg(frame, *value)?;
+                let datum = self.branch_arg(frame, *value)?.into_owned();
                 if let Value::Object(fields) = &*datum.value {
                     self.charge(fields.len() as u64)?;
                 }
