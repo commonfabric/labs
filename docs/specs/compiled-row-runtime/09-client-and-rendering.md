@@ -490,9 +490,8 @@ A template holds:
   its template.
 - **CLIENT-30.** An event binding's arguments are computed by the core from
   rows. The host supplies only what a person entered through a component's
-  handle. One event can carry arguments of both kinds. A value from the row
-  keeps the label it has there, and gets no integrity from the gesture. No
-  closure from the pattern runs on the main thread. A press, release or move
+  handle. One event can carry arguments of both kinds. No closure from the
+  pattern runs on the main thread. A press, release or move
   of a pointer on a native element supplies its place as fractions of that
   element's box. The host supplies no place for an activation without a
   pointer, and the argument's optional field is then absent. It does not

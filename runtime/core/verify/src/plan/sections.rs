@@ -2120,7 +2120,7 @@ impl Schema<'_> {
                                 }
                                 _ => false,
                             },
-                            UndisclosedArgument,
+                            UndisclosedArgument(scene.id, *node),
                         )?;
                     }
                 }

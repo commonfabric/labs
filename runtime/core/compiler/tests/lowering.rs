@@ -240,6 +240,62 @@ fn refused_with(request: &CompileRequest, message: &str, case: &str) {
 }
 
 #[test]
+fn a_handler_adds_rows_through_a_name_that_it_takes_from_the_state() {
+    let source = |state: &str, body: &str| {
+        request(&format!(
+            r#"
+import {{handler,pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+type State = {{ items: Default<{{ title: string }}[], []>; more: Default<{{ title: string }}[], []> }};
+const add = handler<{{ title: string }}, State>(({{ title }}, {state}) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ items: s.items.length, add: add(s) }}));"#
+        ))
+    };
+    // The site of the rows says which list gets them.
+    let sites = |state: &str, body: &str| {
+        let (_, plan) = accepted(&source(state, body));
+        let mut sites = std::collections::BTreeSet::new();
+        for function in &plan.functions {
+            function.body.operations(&mut |operation| {
+                if let Operation::RowCreate { site, .. } = operation {
+                    sites.insert(*site);
+                }
+            });
+        }
+        sites
+    };
+    let items = sites("s", "s.items.push({ title })");
+    let more = sites("s", "s.more.push({ title })");
+    assert_eq!((items.len(), more.len()), (1, 1));
+    assert_ne!(items, more);
+    for (state, body) in [
+        ("s", "(s.items).push({ title })"),
+        ("{ items }", "items.push({ title })"),
+        ("{ items: more }", "more.push({ title })"),
+        ("s", "const { items } = s; items.push({ title })"),
+        (
+            "s",
+            "const { items: more } = s; more.push({ title }); s.items.push({ title })",
+        ),
+    ] {
+        assert_eq!(sites(state, body), items, "{state} {body}");
+    }
+    for (state, body) in [
+        ("{ more }", "more.push({ title })"),
+        ("{ items, more }", "if (!items.length) more.push({ title })"),
+        (
+            "s",
+            "const { items, more } = s; if (!items.length) more.push({ title })",
+        ),
+    ] {
+        assert_eq!(sites(state, body), more, "{state} {body}");
+    }
+    for list in ["const items = s.items", "let { items } = s"] {
+        let source = source("s", &format!("{list}; items.push({{ title }})"));
+        refused_with(&source, "as in `s.items.push(...)`", "a constant");
+    }
+}
+
+#[test]
 fn a_private_text_is_shown_only_by_the_control_that_edits_it() {
     let source = |fields: &str, body: &str, view: &str| {
         request(&format!(
@@ -6569,11 +6625,12 @@ export default pattern((s:PatternState<State>)=>{
         &source.replace("message:e.message", "message:s.title"),
     ));
     let undisclosed = source.replace("message:e.message", "message:s.saved");
-    assert!(
-        refused(&request(&undisclosed), "LANG-122")
-            .message
-            .contains("does not disclose")
-    );
+    let error = refused(&request(&undisclosed), "LANG-122");
+    assert!(error.message.contains("does not disclose"), "{error:?}");
+    let control = undisclosed
+        .lines()
+        .position(|line| line.contains("<cf-message-input"));
+    assert_eq!(error.line, control.unwrap() + 1, "{error:?}");
 }
 
 #[test]

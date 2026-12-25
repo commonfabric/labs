@@ -188,8 +188,7 @@ impl<'a> Checker<'a, '_> {
             let whole = || {
                 self.error(
                     value.span(),
-                    "Name each field that the handler takes, such as `{ text: e.value }`, or \
-                     bind the handler without an arrow.",
+                    "Name each field that the handler takes, such as `{ text: e.value }`.",
                 )
             };
             let [name, inner @ ..] = path.as_slice() else {

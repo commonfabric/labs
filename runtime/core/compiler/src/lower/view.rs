@@ -53,6 +53,8 @@ struct ControlEvents<'a> {
     pending: Vec<(Text, &'a Expression<'a>)>,
     disclosed: Option<Vec<ValueId>>,
     paired: bool,
+    /// The opening tag of the control.
+    tag: Span,
 }
 
 struct Projection {
@@ -63,6 +65,9 @@ struct Projection {
     affected: Map<InputId, Set<HoleId>>,
     nodes: u32,
     disclosures: Vec<Vec<ValueId>>,
+    /// For each entry of `disclosures`, the error for a control that sends more.
+    undisclosed: Vec<Error>,
+
     forwarded_columns: Map<ValueId, (ValueId, FieldId)>,
     editors: PlanMap<HoleId, InputId>,
     private_texts: Vec<(HoleId, PrivateText)>,
@@ -94,6 +99,7 @@ impl Projection {
             affected: Map::new(),
             nodes: 0,
             disclosures: vec![],
+            undisclosed: vec![],
             forwarded_columns: Map::new(),
             editors: PlanMap::new(),
             private_texts: vec![],
@@ -892,6 +898,12 @@ impl<'a> Lower<'a, '_> {
             std::mem::take(&mut p.private_texts)
                 .into_iter()
                 .map(|(hole, text)| (id, hole, text)),
+        );
+        let undisclosed = std::mem::take(&mut p.undisclosed).into_iter();
+        self.undisclosed.extend(
+            undisclosed
+                .zip(0..)
+                .map(|(error, node)| ((id, node), error)),
         );
         if !p.editors.is_empty() {
             self.plan
@@ -1696,6 +1708,7 @@ impl<'a> Lower<'a, '_> {
         p.editors.clone_from(&shared.editors);
         p.private_texts.clone_from(&shared.private_texts);
         p.disclosures.clone_from(&shared.disclosures);
+        p.undisclosed.clone_from(&shared.undisclosed);
         p.forwarded_columns.clone_from(&shared.forwarded_columns);
         let mut node = node.clone();
         let (TemplateNode::Element {
@@ -1745,6 +1758,14 @@ impl<'a> Lower<'a, '_> {
                 let node = p.disclosures.len() as u32;
                 p.disclosures
                     .push(choices.disclosed.clone().unwrap_or_default());
+                p.undisclosed.push(self.graph.error(
+                    &f.file,
+                    choices.tag,
+                    "LANG-122",
+                    "a reviewed control sends a value that it does not disclose. Show the value \
+                     in the same template and list it in `discloses`, or send what the person \
+                     entered",
+                ));
                 binding.target = EventBindingTarget::Reviewed {
                     handler,
                     node,
@@ -1766,6 +1787,7 @@ impl<'a> Lower<'a, '_> {
         choices: &mut ControlEvents<'a>,
     ) -> Result<TemplateNode> {
         let open = &x.opening_element;
+        choices.tag = open.span;
         let mut principal = None;
         let component = tag.starts_with("cf-");
         let vector = crate::types::jsx::drawing(tag);
