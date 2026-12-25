@@ -1051,19 +1051,20 @@ the server and in the browser.
   `value` of a text control and the text of an editor. That text carries the
   label of its field (LABEL-95), and the editor's stream (CLIENT-82) sends it
   only to a session that may read it.
-  - `cf-input` and `cf-textarea` show a `value` that not everyone may read only
-    if it is a `PerUser` or `PerSession` text field, and their one edit handler
-    writes the text to that same field and does nothing else. Otherwise they
-    stay blank, and so does such a control while its field holds no text. A
-    literal for an absent text is not shown. The rest of the page stays. The
-    empty value that the server sends for a control with an edit handler keeps
-    the label of the text, so that a session with a limit on its reads gets
-    the same answer with and without a stored text. If a condition chooses the
-    handler, the rule holds for each handler by itself: the control shows the
-    text while its handler is one that edits the field. The compiler refuses such a control if its `value` is a private
-    field of the pattern's state, with or without a literal for an empty one,
-    and none of its conditional handlers meets this rule. It accepts a value
-    that it cannot trace to one field.
+  - `cf-input` and `cf-textarea` show a `value` that not everyone may read
+    only if it is a `PerUser` or `PerSession` text field, and their one edit
+    handler writes the text to that same field and does nothing else.
+    Otherwise they stay blank, and so does such a control while its field
+    holds no text. A literal for an absent text is not shown. The rest of the
+    page stays, also for a viewer who may not read the text or a condition
+    that it depends on. The server sends an empty value without the label of
+    the text. A session with a limit on its reads therefore gets the same
+    answer with and without a stored text. If a condition chooses the handler,
+    the rule holds for each handler by itself: the control shows the text
+    while its handler is one that edits the field. The compiler refuses such a
+    control if its `value` is a private field of the pattern's state, with or
+    without a literal for an empty one, and none of its conditional handlers
+    meets this rule. It accepts a value that it cannot trace to one field.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.

@@ -11,9 +11,10 @@ pub(crate) fn bound_text(
 ) -> bool {
     let world = evaluator.world;
     let Some((key, field)) = world.inputs.get(&editor.input) else {
-        // A page whose rows the server computes has no input. The server made
-        // this check when it packed the value (`views::pack_output`).
-        return evaluator.delivered.is_some();
+        // The page has no row for this input, so the server computed the value.
+        // It compared the text with its field when it packed the page
+        // (`views::pack_output`), for all arms of the control together.
+        return evaluator.delivered.is_some() && fits_editor(editor, evaluator, datum, labels);
     };
     let Some(relation) = evaluator.plan().relations.get(&key.relation) else {
         return false;
@@ -64,6 +65,27 @@ pub(crate) fn bound_text(
         && fits_field(&text(&projected).label, declared, labels)
 }
 
+/// Whether a text may go into the field that its control edits, judged by the
+/// declarations of the plan. An arm of a conditional control can edit a field
+/// other than the one that the text comes from.
+fn fits_editor(
+    editor: commonfabric_core_verify::TextEditor,
+    evaluator: &crate::eval::Evaluator,
+    datum: &Datum,
+    labels: &mut LabelDictionary,
+) -> bool {
+    let relations = &evaluator.plan().relations;
+    let mut owners = relations
+        .iter()
+        .filter(|(_, r)| r.row_type == editor.row_type);
+    let (Some((&id, relation)), None) = (owners.next(), owners.next()) else {
+        return false;
+    };
+    let declared = evaluator.world.field_labels.get(&(id, editor.field));
+    matches!(relation.scope, Scope::PerSession | Scope::PerUser)
+        && declared.is_some_and(|declared| fits_field(&text(datum).label, declared, labels))
+}
+
 /// The value inside the wrappers of an optional one.
 fn text(datum: &Datum) -> &Datum {
     let mut value = datum;
@@ -79,20 +101,6 @@ fn text(datum: &Datum) -> &Datum {
 /// the viewer can read the wrapper.
 fn fits_field(text: &TimedLabel, declared: &TimedLabel, labels: &mut LabelDictionary) -> bool {
     labels.declare(declared, text).as_ref() == Ok(declared)
-}
-
-/// The label of an optional value and of its wrappers.
-pub(crate) fn wrapped_label(
-    datum: &Datum,
-    labels: &mut LabelDictionary,
-) -> Result<TimedLabel, Refusal> {
-    let mut value = datum;
-    let mut label = datum.label.clone();
-    while let Value::Some(child) = &*value.value {
-        label = crate::cfc::join(labels, &label, &child.label)?;
-        value = child;
-    }
-    Ok(label)
 }
 
 /// The intersection of the destinations declared for a hole.

@@ -564,7 +564,9 @@ fn pack_output(
     // The host sees only the property name in its scalar value pre-check.
     // Intersect all template destinations here, while the tags are available.
     let mut restricted = PlanTable::<_, Vec<_>>::new();
-    let mut edited = PlanSet::new();
+    // The columns of text controls, and the other columns.
+    let mut controls = PlanSet::new();
+    let mut others = PlanSet::new();
     let mut display_only = PlanSet::new();
     for (&template_id, template) in plan.templates.iter().filter(|(_, t)| t.view == id) {
         let mut targets = None;
@@ -597,9 +599,9 @@ fn pack_output(
                     .entry(hole.field)
                     .or_default()
                     .push((template_id, *key));
-                if plan.text_editor(template_id, *key).is_some() {
-                    edited.insert(hole.field);
-                }
+                controls.insert(hole.field);
+            } else {
+                others.insert(hole.field);
             }
         }
     }
@@ -620,33 +622,37 @@ fn pack_output(
                 let ty = types.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
                 // Withhold only the destination. The
                 // link's children have independent display checks.
-                if (display_only.contains(&FieldId(id)) && *datum.value == Value::Undefined)
-                    || !crate::cfc::readable(datum, evaluator.session.clearance(), labels)
-                        .map_err(|_| Refusal::Refused)?
-                    || !crate::cfc::readable(datum, display, labels)
-                        .map_err(|_| Refusal::Refused)?
+                let field = FieldId(id);
+                let readable = crate::cfc::readable(datum, evaluator.session.clearance(), labels)
+                    .map_err(|_| Refusal::Refused)?
+                    && crate::cfc::readable(datum, display, labels)
+                        .map_err(|_| Refusal::Refused)?;
+                if display_only.contains(&field) && (!readable || *datum.value == Value::Undefined)
                 {
-                    if !display_only.contains(&FieldId(id)) {
-                        return Err(crate::cfc::Cause::Clearance.refused());
-                    }
                     fields.insert(id, withheld());
                     continue;
                 }
-                let blank;
-                // The arms of a conditional control share one column. The
-                // renderer checks the value again for the arm that it mounts.
-                let targets = restricted.get(&FieldId(id));
-                let mut shown = targets.is_none();
-                for &(template, hole) in targets.into_iter().flatten() {
-                    let target = render::Target::default();
-                    if target
-                        .display(template, hole, datum, evaluator, display, labels)?
-                        .is_some()
-                    {
-                        shown = true;
-                        break;
+                let mut shown = readable;
+                if !readable {
+                    if !controls.contains(&field) || others.contains(&field) {
+                        return Err(crate::cfc::Cause::Clearance.refused());
+                    }
+                } else if let Some(targets) = restricted.get(&field) {
+                    // The arms of a conditional control share one column. The
+                    // renderer checks the value again for the arm that it mounts.
+                    shown = false;
+                    for &(template, hole) in targets {
+                        let target = render::Target::default();
+                        if target
+                            .display(template, hole, datum, evaluator, display, labels)?
+                            .is_some()
+                        {
+                            shown = true;
+                            break;
+                        }
                     }
                 }
+                let blank;
                 let datum = if !shown {
                     let value = if ty.optional
                         || matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
@@ -657,14 +663,9 @@ fn pack_output(
                     } else {
                         Value::Text("".into())
                     };
-                    // The column of an editor keeps its label. A session that
-                    // may read public data only then gets the same answer with
-                    // and without a stored text.
-                    let mut label = labels.public();
-                    if edited.contains(&FieldId(id)) {
-                        label = render::wrapped_label(datum, labels)?;
-                    }
-                    blank = Datum::new(value, label);
+                    // The label of a withheld text names its readers, so the
+                    // empty value does not carry it.
+                    blank = Datum::new(value, labels.public());
                     &blank
                 } else {
                     datum
@@ -680,8 +681,7 @@ fn pack_output(
                 } else {
                     datum
                 };
-                let field = Field::pack(plan, ty, datum, labels)?;
-                fields.insert(id, field);
+                fields.insert(id, Field::pack(plan, ty, datum, labels)?);
             }
             Ok(Row {
                 id: row.id,

@@ -1977,8 +1977,11 @@ export const Profile = pattern((s: PatternState<State>) => ({
 "#
             .replace("SCOPE", scope)
             .replace("VALUE", value);
-            let (frame, lock) =
-                instantiate_root(&server, "main.tsx", &[("main.tsx", &source)]).await;
+            let (frame, lock, space) =
+                instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &source)], |_| {
+                    Default::default()
+                })
+                .await;
             let Value::Bytes(instance) = result(&frame) else {
                 panic!("{frame:?}")
             };
@@ -1993,6 +1996,9 @@ export const Profile = pattern((s: PatternState<State>) => ({
                 .await;
             assert!(matches!(welcome, Control::Welcome { .. }));
             let mut full = server.connect(1).await;
+            // Data of a space that not everyone may read is outside the limit.
+            let open = SpaceVerb::Grant(Subject::Everyone, Role::Reader);
+            commit(&mut full, space, 4, open).await;
             let before = read_bytes(&mut limited, app, view, vec![], None).await;
             // Each session has a `PerSession` text of its own.
             invoke_unit(&mut full, app, "write", 5).await;
@@ -2004,15 +2010,15 @@ export const Profile = pattern((s: PatternState<State>) => ({
                     if matches!(outcome.disposition, Disposition::Committed { .. })
             ));
             let after = read_bytes(&mut limited, app, view, vec![], None).await;
-            // The two answers differ in their place in the connection.
+            // The two answers differ in their place in the connection, and in
+            // the positions, which count the writes.
             let answer = |bytes: &[u8]| {
-                let mut message = ServerMessage::decode(bytes).unwrap();
-                match &mut message {
-                    ServerMessage::First(first) => first.seq = 1,
-                    ServerMessage::Refusal(refusal) => refusal.seq = 1,
-                    _ => panic!("{message:?}"),
-                }
-                message.encode().unwrap()
+                let ServerMessage::First(mut first) = ServerMessage::decode(bytes).unwrap() else {
+                    panic!("{scope} {value}")
+                };
+                first.seq = 1;
+                first.positions = Default::default();
+                ServerMessage::First(first).encode().unwrap()
             };
             assert_eq!(answer(&before), answer(&after), "{scope} {value}");
             assert!(!contains_value(&after, Value::text(&"unpublished".into())));
