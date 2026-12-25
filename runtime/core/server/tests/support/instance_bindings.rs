@@ -1824,6 +1824,18 @@ pub(super) async fn link(
     source: FieldSource,
     n: u8,
 ) -> FrameMessage {
+    link_with(owner, target, page, source, n, []).await
+}
+
+/// Links as [`link`] does, and gives the other inputs their values.
+pub(super) async fn link_with<const N: usize>(
+    owner: &mut Socket,
+    target: Space,
+    page: &PlanLock,
+    source: FieldSource,
+    n: u8,
+    given: [(u32, Value); N],
+) -> FrameMessage {
     let local = *page
         .fields
         .values()
@@ -1844,7 +1856,10 @@ pub(super) async fn link(
     let input = page.exports.active["input:entry#Page.title"];
     let args = [
         (1, Value::Bytes(lineage(page).0.to_vec())),
-        (2, Value::Record([(input, link)].into())),
+        (
+            2,
+            Value::Record(given.into_iter().chain([(input, link)]).collect()),
+        ),
         (3, Value::Bool(false)),
     ];
     let args = arguments(&args.into()).unwrap();

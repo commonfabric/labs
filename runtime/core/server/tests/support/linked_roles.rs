@@ -3,7 +3,9 @@
 
 use super::{
     cross_space_verbs::holds,
-    instance_bindings::{FieldSource, bind_input, instance, link, only_row, pattern, text},
+    instance_bindings::{
+        FieldSource, bind_input, instance, link, link_with, only_row, pattern, text,
+    },
     observations::created,
     *,
 };
@@ -44,10 +46,12 @@ type State = {
     title: Principal[];
     note: Confidential<Default<string, "nothing">, readonly [UserRole<"title">]>;
     open: Default<string, "open text">;
+    items: Default<{name: Confidential<string, readonly [UserRole<"title">]>}[], []>;
 };
 const write = handler<void, State>((_, s) => { s.note = "the note"; });
 export const Page = pattern((s: PatternState<State>) => ({
-    write: write(s), note: s.note, open: s.open, [UI]: <p>{s.open}</p>
+    write: write(s), note: s.note, open: s.open,
+    names: s.items.map(i => i.name).join(" "), [UI]: <p>{s.open}</p>
 }));
 "#;
 
@@ -98,7 +102,17 @@ async fn start(server: &Server) -> (Socket, Space) {
     (ana, space)
 }
 
-/// Who reads the note. Everybody reads the open text, also if the role has nobody.
+/// A row for the list of an instance that is made.
+fn given_row(page: &PlanLock) -> Value {
+    let relation = page.relations.active["entry#Page.items"];
+    let name = page.fields[&relation].active["name"];
+    Value::Array(vec![Some(Value::Record(
+        [(name, text("given name"))].into(),
+    ))])
+}
+
+/// Who reads the note and the row that the instance got when it was made.
+/// Everybody reads the open text, also if the role has nobody.
 async fn readers(server: &Server, app: Space, notes: &PlanLock) -> Vec<u8> {
     let mut found = vec![];
     for who in [ANA, BEN, CARL] {
@@ -107,10 +121,15 @@ async fn readers(server: &Server, app: Space, notes: &PlanLock) -> Vec<u8> {
         let shown = read_bytes(&mut reader, app, open, vec![], None).await;
         assert!(holds(&shown, "open text"), "{who}");
         let note = notes.views.active["entry#Page.note"];
-        if holds(
-            &read_bytes(&mut reader, app, note, vec![], None).await,
-            "the note",
-        ) {
+        let note = read_bytes(&mut reader, app, note, vec![], None).await;
+        let names = notes.views.active["entry#Page.names"];
+        let names = read_bytes(&mut reader, app, names, vec![], None).await;
+        assert_eq!(
+            holds(&note, "the note"),
+            holds(&names, "given name"),
+            "{who}"
+        );
+        if holds(&note, "the note") {
             found.push(who);
         }
     }
@@ -128,10 +147,16 @@ async fn a_role_has_the_people_that_its_list_has_now() {
         let list = People::new(&server, &mut ana, space, &[ANA], 30).await;
         let notes = pattern(&mut ana, space, NOTES, 40).await;
         let app = if linked {
-            let made = link(&mut ana, space, &notes, list.field("title"), 41).await;
+            let items = [(
+                notes.exports.active["input:entry#Page.items"],
+                given_row(&notes),
+            )];
+            let field = list.field("title");
+            let made = link_with(&mut ana, space, &notes, field, 41, items).await;
             (space.0, created(&made))
         } else {
-            instance(&mut ana, space, &notes, 41, &[("title", people(&[ANA]))]).await
+            let given = [("title", people(&[ANA])), ("items", given_row(&notes))];
+            instance(&mut ana, space, &notes, 41, &given).await
         };
         // Nobody has opened a page of the instance yet.
         invoke_unit(&mut ana, app, "write", 42).await;
@@ -164,10 +189,16 @@ async fn a_role_without_people_opens_only_its_values_to_nobody() {
         let list = People::new(&server, &mut ana, space, &[], 30).await;
         let notes = pattern(&mut ana, space, NOTES, 40).await;
         let app = if linked {
-            let made = link(&mut ana, space, &notes, list.field("title"), 41).await;
+            let items = [(
+                notes.exports.active["input:entry#Page.items"],
+                given_row(&notes),
+            )];
+            let field = list.field("title");
+            let made = link_with(&mut ana, space, &notes, field, 41, items).await;
             (space.0, created(&made))
         } else {
-            instance(&mut ana, space, &notes, 41, &[("title", people(&[]))]).await
+            let given = [("title", people(&[])), ("items", given_row(&notes))];
+            instance(&mut ana, space, &notes, 41, &given).await
         };
         assert!(readers(&server, app, &notes).await.is_empty(), "{linked}");
         invoke_unit(&mut ana, app, "write", 42).await;
@@ -205,7 +236,11 @@ async fn a_linked_role_without_readable_people_opens_nothing() {
         panic!("{made:?}")
     };
     assert_eq!(reason.detail(), Some(&Detail::Position(role)));
-    let made = link(&mut ana, space, &notes, list.field("title"), 42).await;
+    let items = [(
+        notes.exports.active["input:entry#Page.items"],
+        given_row(&notes),
+    )];
+    let made = link_with(&mut ana, space, &notes, list.field("title"), 42, items).await;
     let app = (space.0, created(&made));
     invoke_unit(&mut ana, app, "write", 43).await;
     assert_eq!(readers(&server, app, &notes).await, [ANA]);
@@ -246,19 +281,12 @@ async fn a_value_of_two_roles_opens_only_to_who_is_in_both_lists() {
     let server = Server::start(dir.path(), 99).await;
     let (mut ana, space) = start(&server).await;
     let page = pattern(&mut ana, space, JOINED, 40).await;
-    let name = {
-        let relation = page.relations.active["entry#Page.items"];
-        page.fields[&relation].active["name"]
-    };
-    let rows = Value::Array(vec![Some(Value::Record(
-        [(name, text("given name"))].into(),
-    ))]);
     let given = [
         ("title", people(&[])),
         ("editors", people(&[])),
         ("note", text("the note")),
         ("plan", text(" and the plan")),
-        ("items", rows),
+        ("items", given_row(&page)),
     ];
     let app = instance(&mut ana, space, &page, 41, &given).await;
     let input = |name: &str| page.exports.active[&format!("input:entry#Page.{name}")];
