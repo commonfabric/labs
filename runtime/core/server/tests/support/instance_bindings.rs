@@ -2367,7 +2367,7 @@ impl Wishing {
 
 /// Makes a branch at the last batch, which the history of the space lists. A
 /// reported position can be lower, because not every batch advances it.
-async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
+pub(super) async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
     let history = ids(&rows(owner, space, 10, None).await);
     let listed = |batch: &u64| history.contains(&content_hash(&batch.to_le_bytes()));
     let batch = (1..).take_while(listed).last().unwrap();
@@ -8745,7 +8745,8 @@ fn protect(dir: &Path, instance: Space) {
 
 // LABEL-38. An event can name an instance that lacks a value which its handler reads.
 // Only a person who may know of the instance is told so. Anybody else gets the answer
-// for an instance that does not exist.
+// for an instance that does not exist. SIDE-326: a person who may know of the instance
+// gets that answer too, because no argument can name an instance with a label.
 #[tokio::test]
 async fn an_event_does_not_tell_that_a_protected_instance_exists() {
     use super::part_lookups::send;
@@ -8778,11 +8779,11 @@ export const Page = pattern((s:PatternState<State>)=>({read:read(s),log:s.log}))
     let (lacking, unknown) = (ReasonClass::Handler, ReasonClass::NotFound);
     let mut n = 20;
     for (who, answers) in [
-        (1, [lacking, lacking, unknown]),
-        (2, [lacking, unknown, unknown]),
+        (1, [(true, lacking), (true, unknown), (false, unknown)]),
+        (2, [(true, lacking), (false, unknown), (false, unknown)]),
     ] {
         let mut caller = server.connect(who).await;
-        for (card, answer) in [shared, private, absent].into_iter().zip(answers) {
+        for (card, (known, answer)) in [shared, private, absent].into_iter().zip(answers) {
             n += 1;
             let address = format!(
                 "cf://{}/{}/cfrow1:{}",
@@ -8791,11 +8792,11 @@ export const Page = pattern((s:PatternState<State>)=>({read:read(s),log:s.log}))
                 hex::encode(card.1)
             );
             let found = lookup_address(&mut caller, address).await;
-            let known = matches!(found, Resolved::Found { .. });
-            assert_eq!(known, answer == lacking, "{who}: {found:?}");
+            let shown = matches!(found, Resolved::Found { .. });
+            assert_eq!(shown, known, "event {n}: {found:?}");
             let card = vec![("card", Argument::Handle(card.1))];
             let refusal = send(&mut caller, page, "read", n, card).await;
-            assert_eq!(refusal, Some(answer), "{who}");
+            assert_eq!(refusal, Some(answer), "event {n}");
         }
     }
     server.stop().await;

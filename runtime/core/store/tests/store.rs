@@ -2312,9 +2312,12 @@ fn a_snapshot_compares_its_table_with_an_earlier_plan() {
     let compare = |store: &Store, plan: &ExecutablePlan| {
         let def = &plan.relations[&RELATION.relation];
         let compared = store.read(|s| {
+            // It misses no index, and a row that it writes lacks one.
             assert!(s.has_indexes(RELATION, &unindexed));
-            assert!(s.has_indexes(absent, def));
+            assert!(!s.follows(RELATION, &unindexed));
+            assert!(s.has_indexes(absent, def) && s.follows(absent, def));
             assert_eq!(s.other_fields(absent, def), None);
+            assert_eq!(s.follows(RELATION, def), s.has_indexes(RELATION, def));
             Ok((
                 s.active_plan(LINEAGE)?,
                 s.other_fields(RELATION, def),
