@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 env:
-  HEAD: f2182e1a1a8f80e1654873c4a883af7bed30e4df
-  MAIN: 314a2cb28d67a8be0f228cb266a213d809b0e452
+  HEAD: b218c5e0813edea7c290da41c48354ea37c252f3
+  MAIN: a9e73e4a3070bcc21acb1290029f855ec3c4974e
 
 jobs:
   measure:
@@ -22,8 +22,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sources: [main, change]
-        part: [measure_a_page_that_reads_instances, measure_a_page_of_notes_that_read_each_other, measure_a_page_that_gets_a_later_pattern]
+        sources: [change]
+        part: [measure_a_page_that_reads_instances, measure_a_page_of_notes_that_read_each_other]
     steps:
       - name: 📥 Check out the measurement
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,7 +49,7 @@ jobs:
         working-directory: runtime/core
         run: cargo test --release --locked -p commonfabric-core-server --test space_admin_wire ${{ matrix.part }} -- --nocapture --test-threads=1
 
-  diagnose:
+  clippy:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -57,17 +57,8 @@ jobs:
         with:
           ref: ${{ env.HEAD }}
           persist-credentials: false
-      - name: Print the text of each refusal
-        working-directory: runtime/core/server/src/exec_core
-        run: |
-          perl -0pi -e 's/(    let variant = failure\.map_or_else)/    eprintln!("CAUSE {phase} {step}: {error:?}");\n$1/' diagnostics.rs
-          git diff | cat
-      - name: Run the failed tests
+      - name: Clippy
         working-directory: runtime/core
         run: |
-          cargo test --locked --no-fail-fast -p commonfabric-core-server --test space_admin_wire -- --test-threads=1 \
-            an_open_page_shows_an_instance_of_a_pattern_that_was_saved_later \
-            a_card_finds_through_the_home \
-            a_page_draws_an_instance_that_it_also_reads \
-            an_input_of_a_page_with_a_text_editor_reads_through_another_instance \
-            a_page_with_a_text_editor_shows_that_a_method_is_unavailable
+          rustup component add clippy
+          cargo clippy --locked -p commonfabric-core-ir -p commonfabric-core-exec -p commonfabric-core-server --all-targets -- -D warnings
