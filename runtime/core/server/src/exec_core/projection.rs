@@ -568,8 +568,12 @@ impl Read<'_> {
             let replaced = offers.iter().zip(&now).any(|(before, now)| {
                 before.as_ref().map(Arc::as_ptr) != now.as_ref().map(Arc::as_ptr)
             });
+            // A session can end in between, and then it reads no instances.
+            let links = self.host.directory_links.get(&self.actor.id);
+            let ended = links.is_some_and(|links| links.ended());
             assert!(
                 replaced
+                    || ended
                     || actual.as_ref().map_err(ToString::to_string)
                         == expected.as_ref().map_err(ToString::to_string),
                 "Incremental projection disagrees with fresh hydration"

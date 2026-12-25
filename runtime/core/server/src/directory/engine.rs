@@ -705,6 +705,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
     fn busy(&self) -> bool {
         !self.reads.lock().unwrap().busy.is_empty()
     }
+    fn ended(&self) -> bool {
+        self.peer.upgrade().is_none_or(|peer| !peer.active())
+    }
     fn inside(&self, store: &Store, handle: SpaceId) -> Option<String> {
         use commonfabric_core_address::{Address, Entity};
         use commonfabric_core_ir::identity::Id;
