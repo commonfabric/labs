@@ -6,12 +6,12 @@ time and the memory of opening such a page grow with the whole list and not with
 the rows that match. A press can load the same list again, if the page also
 shows instances of other patterns. This plan extends the forms.
 
-- [ ] Step 1: a filter without a window
-- [ ] Step 2: several tests in one filter
-- [ ] Step 3: a test for the row itself
-- [ ] Step 4: a test for an absent field
-- [ ] Step 5: a test for a field behind a reference
-- [ ] Step 6: the rows that the server can read from an index
+- [ ] Step 1: lists whose rows have references, records or arrays
+- [ ] Step 2: a filter without a window
+- [ ] Step 3: several tests in one filter
+- [ ] Step 4: a test for the row itself
+- [ ] Step 5: a test for an absent field
+- [ ] Step 6: a test for a field behind a reference
 - [ ] Step 7: a page that reads one list in several ways
 
 ## What the patterns need
@@ -40,16 +40,16 @@ the forms of the 36 queries:
 
 | Queries | Filter | Patterns | Steps |
 | --- | --- | --- | --- |
-| 13 | A field is equal to a value or absent, or the row is a certain one | FabriChat (11), Home (2) | 1 to 4 |
-| 9 | A condition that reads no row, such as `viewer === state.owner`, alone or beside an equal test | Battleship, Home protocols, Proposals | 2 |
-| 6 | A field of a row that the list refers to, such as `row.topic.number === n` | Topics | 5 |
-| 3 | `!row.deleted` | FabriChat's manager | 2 |
+| 13 | A field is equal to a value or absent, or the row is a certain one | FabriChat (11), Home (2) | 1 to 5 |
+| 9 | A condition that reads no row, such as `viewer === state.owner`, alone or beside an equal test | Battleship, Home protocols, Proposals | 3 |
+| 6 | A field of a row that the list refers to, such as `row.topic.number === n` | Topics | 1 and 6 |
+| 3 | `!row.deleted` | FabriChat's manager | 3 |
 | 5 | "Or" between tests, or `!==` | Budgets and a test | None |
 
 The entries that read a filtered list mostly read it more than once: FabriChat's
 page reads `messages` eight times. The server then loads the whole list,
-whatever index each query has. So the messages of a chat need steps 1 to 4 and
-also 6 and 7 before a page gets faster.
+whatever index each query has. So the messages of a chat need steps 1 to 5 and
+step 7 before a page gets faster.
 
 PLAN-101 already asks for an index for a filter by equality in a view. Steps 6
 and 18 of [the features plan](language-and-runtime-features.md) cover lookups in
@@ -57,31 +57,36 @@ handlers and the key of an absent field. This plan covers the filters of views.
 
 ## Steps
 
-1. **A filter without a window.** `row_lookup` in the verifier accepts a final
+1. **Lists with references, records or arrays.** `plain_columns` in
+   `exec/src/eval/indexed.rs` refuses an index if any field of the list holds
+   one of these, also a field that the filter does not read. That excludes the
+   messages and the members of FabriChat and the comments of Topics. For a
+   reference there is a reason: the loader fails if the row that it names is not
+   loaded, so the page has to load that row as well. For records and arrays the
+   code gives no other reason than that the index's reader does not build them.
+   Only the fields in the index key have to be scalars. `sorted_window_for` also
+   needs a window with constant bounds, and FabriChat's window grows with a
+   value of the page.
+2. **A filter without a window.** `row_lookup` in the verifier accepts a final
    projection only behind a window, and `sorted_window_for` in the server
    accepts none. The projection cannot change which rows the filter selects, so
-   the window is not needed.
-2. **Several tests.** `equality` accepts one comparison. The index key gets one
+   the window is not needed. The two parts of a `concat` are two lookups.
+3. **Several tests.** `equality` accepts one comparison. The index key gets one
    column for each test. The order of the tests does not matter, and two filters
    after each other count as one. `!row.deleted` compares with `false`. A
    condition that reads no row is computed first. If it is false, the page reads
    no row, and the result carries the label of the condition.
-3. **The row itself.** `rows.filter((r) => r === chosen)` reads one row by its
+4. **The row itself.** `rows.filter((r) => r === chosen)` reads one row by its
    identity. A row that was removed gives an empty list. No index compares
    anything here, so the label of the list's membership comes from the classes
    that the store keeps for each list, as it does for a window.
-4. **An absent field.** An index keeps the rows without the field in a range of
+5. **An absent field.** An index keeps the rows without the field in a range of
    their own (CORE-91). `equality` has to accept the test and seek that range. A
    lookup of a value goes on to skip them.
-5. **A field behind a reference.** `reference_lookup` in the verifier accepts
+6. **A field behind a reference.** `reference_lookup` in the verifier accepts
    such a filter for a number and one required reference. The page then looks up
    the row that is referred to, and the rows that refer to it by the inverse
    index of STORE-6.
-6. **What the server can read.** `plain_columns` refuses a list in which any
-   field is a reference, a record or an array. That excludes the messages and
-   the members of FabriChat and the comments of Topics. `sorted_window_for` also
-   needs a window with constant bounds, and FabriChat's window grows with a
-   value of the page. The two parts of a `concat` are two lookups.
 7. **Several uses.** A page loads for each use of a list the rows that this use
    needs, and the rows that these refer to. It loads the whole list only if one
    use needs it whole. The server keeps a row once, however many uses need it.
@@ -98,8 +103,8 @@ handlers and the key of an absent field. This plan covers the filters of views.
 - Each step reports the rows that an opening and a press read, with 100 and with
   10,000 rows in the list, without `CF_CHECK_LOADS`.
 - The compiler and the verifier decide with the same function, so a form that
-  the verifier accepts would be written at once. Each step therefore lands in
-  two releases. In the first the function accepts the form, and the compiler has
+  the verifier accepts would be written at once. A step that adds a form
+  therefore lands in two releases. In the first the function accepts the form, and the compiler has
   a separate check that leaves it out. The second removes that check, once the
   published browser module and the deployed server accept the form.
 - A new index makes each insertion write one more key. The second release of a
