@@ -2291,6 +2291,43 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
+    it("names for each view the version that it shows", () => {
+      const f = fixture();
+      f.show();
+      f.open(2);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      const reconnect = () => {
+        const before = f.transport.subscriptions().length;
+        f.transport.setConnected(false);
+        f.transport.setConnected(true);
+        return f.transport.subscriptions().slice(before);
+      };
+      const held = (requests: readonly SubscribeMessage[]) =>
+        requests.map((request) => request.heldPlanHashes);
+      const [one, two] = reconnect();
+      expect(held([one!, two!])).toEqual([[oldHash], [oldHash]]);
+
+      // The first view brings a new version, and the second one gets changes.
+      f.transport.receive(first(two!, 1n));
+      f.install(newHash);
+      f.transport.receive(first(one!, 2n));
+      f.transport.receive(frame(3n, [], [
+        { subId: 2, positions: { space: 11n, user: 1n }, delta: empty },
+      ]));
+      const again = reconnect();
+      expect(held(again)).toEqual([[newHash], [oldHash]]);
+      expect(again[1]!.positions?.space).toBe(11n);
+
+      // This connection drops before the second view has the new version.
+      f.transport.receive(first(again[0]!, 1n));
+      const last = reconnect();
+      expect(held(last)).toEqual([[newHash], [oldHash]]);
+      f.transport.receive(first(last[0]!, 1n));
+      f.transport.receive(first(last[1]!, 2n));
+      expect(held(reconnect())).toEqual([[newHash], [newHash]]);
+      expect(f.errors).toEqual([]);
+    });
+
     it("stops retries for a locally canceled allocation and its dependents", () => {
       const f = fixture();
       f.show();
