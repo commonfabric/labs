@@ -368,7 +368,7 @@ struct Plan {
   the instance's state, or a field of the row. The verifier rejects a
   site whose reference is computed, one that supplies an input or reads an
   export its interface does not state, and one that leaves out an input
-  that its interface does not declare with `?`.
+  whose type in its interface does not include `undefined`.
 
 #### Queries
 

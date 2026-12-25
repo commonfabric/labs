@@ -15,22 +15,25 @@ type Kind = PatternRef<Given,{[UI]:JSX.Element}>;
 type State = {kinds:Default<{kind:Kind}[],[]>};
 const Named = pattern((s:PatternState<Given>)=>({[UI]:<p><b>named</b>{s.text ?? "unset"}<i>{s.item?.title ?? "vacant"}</i></p>}));
 const Filled = pattern((s:PatternState<Given>)=>({[UI]:<p><b>named</b>{s.text ?? "unset"}<i>{s.item?.title ?? "vacant"}</i></p>}));
+const Listed = pattern((s:PatternState<Given>)=>({[UI]:<em>{s.text ?? "listed"}</em>}));
 const Title = pattern((s:PatternState<{title?:Wish<string,"home","title">}>)=>({[UI]:<i>{s.title ?? "no title"}</i>}));
 const add = handler<{kind:Kind},State>(({kind},s)=>{s.kinds.push({kind});});
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s),
-    [UI]:<main><h1>page</h1><Named/><Filled text="set" item={undefined}/>{s.kinds.map(row=>{const Bare=row.kind;const Given=row.kind;return <section><Bare/><Given text="given" item={undefined}/></section>;})}</main>
+    [UI]:<main><h1>page</h1><Named/><Filled text="set" item={undefined}/>{s.kinds.map(row=>{const Bare=row.kind;const Given=row.kind;return <section><Listed/><Bare/><Given text="given" item={undefined}/></section>;})}</main>
 }));
 export default Page;
 "#;
 
 /// Another program, which sends the page a part. `GIVEN` declares the input of
-/// the part.
+/// the part. The part has another optional input, which the page's type does not
+/// name.
 const SENDER: &str = r#"
 import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type InstanceRef,type Verb} from "@commonfabric/pattern-language";
 type Given = {GIVEN;item?:InstanceRef<{title:string}>};
 type Kind = PatternRef<Given,{[UI]:JSX.Element}>;
-export const Part = pattern((s:PatternState<Given>)=>({[UI]:<p><b>part</b>{s.text ?? "none"}<i>{s.item?.title ?? "nothing"}</i></p>}));
+type Own = {GIVEN;item?:InstanceRef<{title:string}>;more?:string};
+export const Part = pattern((s:PatternState<Own>)=>({[UI]:<p><b>part</b>{s.text ?? "none"}<i>{s.item?.title ?? "nothing"}</i><em>{s.more ?? "unnamed"}</em></p>}));
 type State = {page:InstanceRef<{add:Verb<{kind:Kind}>}>};
 const send = handler<void,State>((_,s)=>{s.page.add({kind:Part.bind({})});});
 export const Page = pattern((s:PatternState<State>)=>({send:send(s)}));
@@ -60,12 +63,13 @@ async fn a_part_is_shown_without_an_optional_input() {
     for (title, app, page) in pages {
         let (_, render) = Tab::open(&server, "Page", app, &page).await;
         let texts = [
-            "named", "unset", "set", "vacant", "part", "none", "given", "nothing",
+            "named", "unset", "set", "vacant", "part", "none", "given", "nothing", "listed",
+            "unnamed",
         ];
         let shown = texts.map(|text| times(&render, text));
         // "unset" contains "set". The two uses of the part that was sent have one
-        // template, which holds "part".
-        assert_eq!(shown, [2, 1, 2, 2, 1, 1, 1, 2], "{title:?}");
+        // template, which holds "part", and "unnamed" contains "named".
+        assert_eq!(shown, [4, 1, 2, 2, 1, 1, 1, 2, 1, 2], "{title:?}");
         assert_eq!(times(&render, "no title"), usize::from(!title.is_empty()));
     }
 }
@@ -89,7 +93,7 @@ async fn a_program_cannot_send_a_part_that_requires_an_optional_input() {
         let committed = matches!(sent, Outcome::Committed { .. });
         assert_eq!(committed, fits, "{given}: {sent:?}");
         let (_, render) = Tab::open(&server, "Page", app, &page).await;
-        let shown = ["named", "part"].map(|text| times(&render, text));
+        let shown = ["vacant", "part"].map(|text| times(&render, text));
         assert_eq!(shown, [2, fits.into()], "{given}");
     }
 }

@@ -26,6 +26,8 @@ fn page(parts: &str, added: &str) -> String {
         r#"{SHARED}
 const Mine = pattern((s:PatternState<{{text:RequiresIntegrity<string,Author>}}>)=>({{[UI]:<p>{{`mine ${{s.text}}`}}</p>}}));
 const Subjects = pattern((s:PatternState<{{text:RequiresIntegrity<string,Subject>}}>)=>({{[UI]:<p>{{`subject ${{s.text}}`}}</p>}}));
+const Supplied = pattern((s:PatternState<{{text?:RequiresIntegrity<string,Author>}}>)=>({{[UI]:<p>{{`given ${{s.text ?? "none"}}`}}</p>}}));
+const Omitted = pattern((s:PatternState<{{text?:RequiresIntegrity<string,Author>}}>)=>({{[UI]:<p>{{`omitted ${{s.text ?? "none"}}`}}</p>}}));
 type State = {{
     text:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"empty">,typeof write>>;
     secret:Private;
@@ -148,7 +150,9 @@ type State = {{item:InstanceRef<{{[UI]:JSX.Element}}>}};
 export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>{{s.item}}</main>}}));"#
     );
     for (n, added) in [(1, ""), (11, ADDED)] {
-        let source = page("<Mine text={s.text}/><Subjects text={s.text}/>", added);
+        let parts =
+            "<Mine text={s.text}/><Subjects text={s.text}/><Supplied text={s.text}/><Omitted/>";
+        let source = page(parts, added);
         let lock = save_with(&mut owner, space, &source, n, lineage(n)).await;
         let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
         call(&mut owner, app, "write", n + 2, text("text", "written")).await;
@@ -157,10 +161,17 @@ export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>
         let shows = instance(&mut owner, space, &around, n + 4, &bound).await;
         for (app, lock, outside) in [(app, &lock, false), (shows, &around, true)] {
             let (_, shown) = Tab::open(&server, "Page", app, lock).await;
-            let texts = ["Around", "page written", "mine written", "subject written"];
+            let texts = [
+                "Around",
+                "page written",
+                "mine written",
+                "subject written",
+                "given written",
+                "omitted none",
+            ];
             assert_eq!(
                 texts.map(|text| paints(&shown, text)),
-                [outside, true, true, false],
+                [outside, true, true, false, true, false],
                 "{added}"
             );
         }

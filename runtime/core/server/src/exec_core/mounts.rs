@@ -11,7 +11,7 @@ use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World,
     cfc::{PartPolicies, Session, meets_requirements},
     client::projected,
-    eval::OutputRow,
+    eval::{OutputRow, optional_inputs},
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use std::{
@@ -493,7 +493,7 @@ fn mount(
                 hash
             })?;
             let child = assets.entries.get(&hash)?.installed.verified();
-            let Some((values, relations)) =
+            let Some((mut values, relations)) =
                 captured(eval, &child, row, &captures, configured, labels)
             else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
@@ -501,8 +501,15 @@ fn mount(
                 }
                 return None;
             };
+            for id in optional_inputs(&child) {
+                if !captures.contains_key(&id) {
+                    let absent = || Datum::new(Value::Undefined, labels.public());
+                    values.entry(id).or_insert_with(absent);
+                }
+            }
             // A position whose child has a failed input shows nothing (LANG-92).
-            // A value below what the child requires is one (LABEL-92).
+            // A value below what the child requires is one (LABEL-92). That holds
+            // for `undefined` too, whether the page gives it or not.
             let own = match parts.policies.entry(hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
@@ -880,14 +887,8 @@ fn application(
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_exec::{
-        eval::{optional_inputs, with_presence},
-        runtime::ArraySource,
-        space_instance::instance_interface,
+        eval::with_presence, runtime::ArraySource, space_instance::instance_interface,
     };
-    for id in optional_inputs(child) {
-        let absent = || Datum::new(Value::Undefined, labels.public());
-        values.entry(id).or_insert_with(absent);
-    }
     let array_input = |id| Some(child.is_list(child.inputs.get(&id)?.ty));
     let mut arrays = BTreeMap::new();
     let mut withheld = BTreeMap::new();

@@ -782,7 +782,11 @@ ends.
   attributes are its inputs. Applied inside a `map`, it is applied per row,
   with its own state and its own handlers, and its state follows the row
   through a reorder
-  ([Data model](05-data-model.md#state-owned-by-a-row)).
+  ([Data model](05-data-model.md#state-owned-by-a-row)). An input whose type
+  includes `undefined` can be left out. The pattern then reads it as
+  `undefined`, unless it looks the input up or keeps it for its viewer. An
+  input that requires integrity (LANG-91) lacks it also when it is left out,
+  so nothing is shown at the position.
 - **LANG-55.** An element name that resolves to none of a known component,
   a pattern, a pattern reference (LANG-89), and a member of a collection
   of instances (LANG-84) is a compile error.
@@ -1100,15 +1104,14 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   two parts. When the host is compiled, the site's interface is the
   reference's type: the attributes are checked against `Input`, and the
   host reads only what `Output` declares (LANG-109, PLAN-88). The site can
-  leave out an input that `Input` declares with `?`. The applied plan then
-  reads the input as `undefined`. Every other input needs an attribute,
-  also one that `Input` declares with `Default`. A reference whose type
-  includes `undefined` is narrowed before it is applied (LANG-106), so an
-  optional input that nothing binds applies nothing and the host says what
-  is shown in its place. An element with children is a compile error,
-  because a view value is not an input (LANG-52): a host
-  hands content over as a value, a reference, a verb reference
-  (LANG-111), or another pattern reference. When the site first applies a
+  leave out an input whose type in `Input` includes `undefined`, with the
+  effect that LANG-54 states. Every other input needs an attribute, also one
+  that `Input` declares with `Default`. A reference whose type includes
+  `undefined` is narrowed before it is applied (LANG-106), so an optional
+  input that nothing binds applies nothing and the host says what is shown in
+  its place. An element with children is a compile error, because a view
+  value is not an input (LANG-52): a host hands content over as a value, a
+  reference, a verb reference (LANG-111), or another pattern reference. When the site first applies a
   plan, the core checks that plan against the site's interface
   (DATA-74). A plan that fails leaves that one site unavailable with the
   reason `error` (VIEW-79) and changes nothing else in the view. Each
