@@ -494,16 +494,21 @@ fn rule_outcomes(
             None => sources.no_root(space),
         }
     };
-    outcomes(wishes, sent, roots.into_iter().map(offer))
+    let outcomes = outcomes(wishes, sent, roots.into_iter().map(offer));
+    outcomes.into_iter().map(|(sent, _)| sent).collect()
 }
 
-/// As [`rule_outcomes`], with a space that each of `offers` prepares.
+/// As [`rule_outcomes`], with a space that each of `offers` prepares, and with
+/// the closed space that the rule read from.
 #[cfg(not(target_arch = "wasm32"))]
 fn outcomes<F: FnOnce(&mut commonfabric_core_exec::wish::Sources, [u8; 32])>(
     wishes: &str,
     sent: &str,
     offers: impl IntoIterator<Item = F>,
-) -> Vec<Result<usize, commonfabric_core_exec::issues::Failure>> {
+) -> Vec<(
+    Result<usize, commonfabric_core_exec::issues::Failure>,
+    Option<[u8; 32]>,
+)> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
@@ -545,7 +550,7 @@ fn outcomes<F: FnOnce(&mut commonfabric_core_exec::wish::Sources, [u8; 32])>(
         let mut data = world(&labels);
         data.wishes.reset(local);
         offer(&mut data.wishes, local);
-        commonfabric_core_exec::issues::trigger(
+        let sent = commonfabric_core_exec::issues::trigger(
             &verified,
             &mut data,
             &viewer,
@@ -553,7 +558,8 @@ fn outcomes<F: FnOnce(&mut commonfabric_core_exec::wish::Sources, [u8; 32])>(
             rule,
             &mut labels,
         )
-        .map(|sent| sent.events.len())
+        .map(|sent| sent.events.len());
+        (sent, data.withheld.take_read())
     };
     offers.into_iter().map(evaluate).collect()
 }
@@ -568,21 +574,29 @@ fn a_rule_waits_for_a_wish_from_a_space_that_cannot_be_opened() {
         r#"once(send, { note: s.offer ?? "nobody" }).pending"#,
         [|sources: &mut Sources, space| sources.close(space, HOLDER)],
     );
-    assert_eq!(outcomes, [Err(Failure::Waiting)]);
+    assert_eq!(outcomes, [(Err(Failure::Waiting), Some(HOLDER))]);
 }
 
-/// The rows of a list take another way than a value.
+/// A rule can ask whether a list is ready, and then gets an answer. The host
+/// learns of the closed space in this case too, and evaluates the rule again.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_rule_waits_for_a_list_from_a_space_that_cannot_be_opened() {
-    use commonfabric_core_exec::{issues::Failure, wish::Sources};
+fn a_rule_that_reads_a_list_names_the_space_that_cannot_be_opened() {
+    use commonfabric_core_exec::wish::Sources;
 
-    let outcomes = outcomes(
-        r#"offers: Wish<{ name: string }[], "space", "offers">"#,
-        r#"once(send, { note: isReady(s.offers) ? "some" : "none" }).pending"#,
-        [|sources: &mut Sources, space| sources.close(space, HOLDER)],
-    );
-    assert_eq!(outcomes, [Err(Failure::Waiting)]);
+    let read = |note: &str| {
+        let outcomes = outcomes(
+            r#"offers: Wish<{ name: string }[], "space", "offers">"#,
+            &format!("once(send, {{ note: {note} }}).pending"),
+            [|sources: &mut Sources, space| sources.close(space, HOLDER)],
+        );
+        <[_; 1]>::try_from(outcomes).unwrap()
+    };
+    let [asked] = read(r#"isReady(s.offers) ? "some" : "none""#);
+    assert_eq!(asked, (Ok(1), Some(HOLDER)));
+    let [(sent, space)] = read("`${s.offers.length}`");
+    assert!(sent.is_err());
+    assert_eq!(space, Some(HOLDER));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
