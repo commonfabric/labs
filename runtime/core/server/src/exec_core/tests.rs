@@ -302,7 +302,8 @@ interface State {title:Default<string,"Notes">;notes:Default<{note:InstanceRef<S
 const make = handler<void,State>((_,s)=>{const note:InstanceRef<Shown>=Note({});s.notes.push({note});});
 const begin = handler<void,{title:string}>(()=>{const note:InstanceRef<Shown>=Note({});});
 const Maker = pattern((s:PatternState<{title:string}>)=>({[UI]:<button onClick={begin(s)}>{s.title}</button>}));
-export const Page = pattern((s:PatternState<State>)=>({make:make(s),[UI]:<div>OUTER{s.notes.map(({note})=><section>{note}</section>)}</div>}));
+const Page = pattern((s:PatternState<State>)=>({make:make(s),[UI]:<div>OUTER{s.notes.map(({note})=><section>{note}</section>)}</div>}));
+export default Page;
 "#;
     let composed = |outer: &str, inner: &str, wish: &str| {
         let source = PAGE.replace("OUTER", outer).replace("INNER", inner);
@@ -327,16 +328,16 @@ export const Page = pattern((s:PatternState<State>)=>({make:make(s),[UI]:<div>OU
         let demand = Demand::new(&assets, &page, subscription, &policy, false).unwrap();
         let asset = &assets.entries[&hash];
         assert!(asset.parts.lookups.is_empty());
-        (demand.project_children, asset.reads_home())
+        (demand.project_children, asset.wishes().count())
     };
-    assert_eq!(composed("", "", ""), (true, false));
+    assert_eq!(composed("", "", ""), (true, 0));
     // The page has a part that makes them, and they have a part with a field.
     let maker = "<Maker title={s.title}/>";
-    assert_eq!(composed(maker, "<Form/>", ""), (true, false));
-    let wish = r#"name?:Wish<string,"home","name">"#;
-    assert_eq!(composed("", "", wish), (true, true));
+    assert_eq!(composed(maker, "<Form/>", ""), (true, 0));
+    let wish = r#"name?:Wish<string,"space","name">"#;
+    assert_eq!(composed("", "", wish), (true, 1));
     // Only the browser has what a part of the page keeps.
-    assert_eq!(composed("<Form/>", "", ""), (false, false));
+    assert_eq!(composed("<Form/>", "", ""), (false, 0));
 }
 
 #[test]

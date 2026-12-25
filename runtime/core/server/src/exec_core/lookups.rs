@@ -51,6 +51,12 @@ pub(crate) struct Parts {
 }
 
 impl Parts {
+    /// Every lookup that a page answers with its own authority: those of its
+    /// parts, and those of the instances that handlers make.
+    pub fn every(&self) -> Vec<Lookup> {
+        self.lookups.iter().chain(&self.made).cloned().collect()
+    }
+
     /// The lookups for which the server composes the page. There are none if a
     /// part keeps a field, because the server does not have its value.
     pub fn composed(&self) -> &[Lookup] {
@@ -64,6 +70,15 @@ pub(crate) fn made(plan: &ExecutablePlan) -> BTreeSet<SubPlanUseId> {
     let mut made = BTreeSet::new();
     for function in &plan.functions {
         made.extend(&function.effects.creates_instances);
+    }
+    if !made.is_empty() {
+        for template in plan.templates.values() {
+            for node in projected::sites(&template.root) {
+                if let TemplateNode::Application { sub_plan, .. } = node {
+                    made.remove(sub_plan);
+                }
+            }
+        }
     }
     made
 }

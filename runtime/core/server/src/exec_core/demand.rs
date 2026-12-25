@@ -110,7 +110,7 @@ fn checked_destinations(plan: &ExecutablePlan) -> bool {
 /// `window::mounts_instances` asks a wider question: whether the page can mount
 /// any instance. It also counts these items and a pattern that a value chooses,
 /// whose plans the browser does get.
-fn shows_members(plan: &ExecutablePlan) -> bool {
+pub(crate) fn shows_members(plan: &ExecutablePlan) -> bool {
     let installed = |view| {
         let inputs = dependencies(plan, [ViewInput::View { view }]);
         inputs.iter().any(|input| {
