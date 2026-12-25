@@ -1076,8 +1076,7 @@ impl Execution<'_> {
                 owner,
                 relation,
                 (installed.hash, plan),
-                &did(&actor.0),
-                time,
+                (&did(&actor.0), time),
                 store,
             )?;
             commonfabric_core_store::binding::Result::Ok(

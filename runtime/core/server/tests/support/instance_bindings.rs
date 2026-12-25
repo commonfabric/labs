@@ -1567,7 +1567,10 @@ async fn send_text(socket: &mut Socket, target: Space, verb: &str, value: &str, 
         panic!("{export:?}")
     };
     let mut call = unit_event(socket, target, verb, nonce).await;
-    let value = Argument::Text(value.into());
+    let value = match &fields[0].ty {
+        Type::Scalar(name) if name == "principal" => Argument::Principal(value.into()),
+        _ => Argument::Text(value.into()),
+    };
     call.arguments = encode_arguments(&[(fields[0].id, value)].into()).unwrap();
     assert_eq!(result(&invoke(socket, call).await), &Value::Unit);
 }
@@ -1896,14 +1899,14 @@ import {pattern,handler,type Confidential,type Default,type InstanceRef,type Pat
 type Words<T> = T;
 interface Bare {}
 interface Line {text:Words<string>}
-export const Lent = pattern((s:PatternState<{lines:Line[]}>)=>({[UI]:<p>{s.lines.map(line=>line.text).join()}</p>}));
+export const Lent = pattern((s:PatternState<{title:Principal;lines:Line[]}>)=>({[UI]:<p>{s.lines.map(line=>line.text).join()}</p>}));
 type State = {title:Principal;lines:Line[];lent:Default<{piece:InstanceRef<Bare>}[],[]>};
 const lend = handler<void,State>((_,s)=>{
     s.lines.push({text:"lent line"});
-    const piece:InstanceRef<Bare> = Lent({lines:s.lines});
+    const piece:InstanceRef<Bare> = Lent({title:s.title, lines:s.lines});
     s.lent.push({piece});
 });
-export const Page = pattern((s:PatternState<State>)=>({lend:lend(s), [UI]:<p>{s.title}</p>}));
+export const Page = pattern((s:PatternState<State>)=>({lend:lend(s), [UI]:<p>{s.lent.length}</p>}));
 "#;
     let page = pattern(&mut owner, target, source, 4).await;
     let linked = (

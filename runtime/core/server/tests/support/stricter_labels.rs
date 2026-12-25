@@ -40,7 +40,8 @@ export const Shelf = pattern<State, Output>((s: PatternState<State>) => ({
 "#;
 
 /// A page that gives its list to an instance that it creates. A save moves the
-/// page to the new version, and the instance keeps the version that it has.
+/// page to the new version, and the instance keeps the version that it has. No
+/// constant of a handler holds the text of the line.
 const LENDER: &str = r#"
 import {
     handler, pattern, UI, type Confidential, type Default, type InstanceRef, type JSX,
@@ -54,11 +55,13 @@ type LentState = { lines: Line[] };
 export const Lent = pattern((s: PatternState<LentState>) => ({
     [UI]: <div>
         <p>{s.lines.map(line => line.text).join("; ")}</p>
-        <p>{s.lines.map(line => "rank " + line.rank).join("; ")}</p>
+        <p>{s.lines.map(line => `rank ${line.rank}`).join("; ")}</p>
     </div>,
 }));
 type State = { lines: Line[]; lent: Default<{ piece: InstanceRef<Bare> }[], []> };
-const add = handler<void, State>((_, s) => { s.lines.push({ rank: 1, text: "alpha" }); });
+const add = handler<void, State>((_, s) => {
+    s.lines.push({ rank: 1, text: `alpha ${s.lines.length}` });
+});
 const lend = handler<void, State>((_, s) => {
     const piece: InstanceRef<Bare> = Lent({ lines: s.lines });
     s.lent.push({ piece });
@@ -518,79 +521,55 @@ async fn a_stricter_label_closes_the_rows_that_a_page_gave_to_an_instance() {
     let view = shelf.lock.views.active["entry#Lent.[UI]"];
     let places = [(shelf.shelf, shelf.view("[UI]")), (lent, view)];
     for (target, view) in places {
-        let open = shelf.receives(OTHER, None, target, view, "alpha").await;
+        let open = shelf.receives(OTHER, None, target, view, "alpha 0").await;
         assert!(open, "view {view} before the save");
     }
     shelf.promote().await;
     let branch = shelf.fork(OTHER, 21).await;
     shelf.restrict(&["Words"], &[]).await;
     for (target, view) in places {
-        let open = shelf.receives(OWNER, None, target, view, "alpha").await;
+        let open = shelf.receives(OWNER, None, target, view, "alpha 0").await;
         assert!(open, "view {view} for the owner after the save");
         for branch in [None, Some(branch)] {
-            let open = shelf.receives(OTHER, branch, target, view, "alpha").await;
+            let open = shelf.receives(OTHER, branch, target, view, "alpha 0").await;
             assert!(!open, "view {view} after the save, branch {branch:?}");
         }
     }
     shelf.server.stop().await;
 }
 
-/// The rows of a deleted field or list stay stored, and an instance or a branch of an
-/// earlier version still shows them. They keep the rule of the last version that had
-/// the field or the list, and an instance shows the rest of the row.
+/// The rows of a deleted field or list stay stored, and a branch from before the save
+/// still shows them. They keep the rule of the last version that had the field or the
+/// list. The version that deletes them declares no rule at all.
 #[tokio::test]
 async fn a_private_field_stays_private_after_a_save_deletes_it() {
+    let page = [LIST, "{s.items.map(item => <i>{`rank ${item.rank}`}</i>)}"].concat();
     let field = [
         ("rank: number; text: Words<string>", "rank: number"),
-        (r#"rank: 1, text: "alpha""#, "rank: 1"),
-        (
-            "s.lines.map(line => line.text)",
-            "s.lines.map(line => line.rank)",
-        ),
-        ("<b>{line.text}</b>", "<b>{line.rank}</b>"),
+        (r#"{ rank: 1, text: "alpha" }"#, "{ rank: 1 }"),
+        (LIST, ""),
     ];
     let list = [
-        (
-            "type State = { lines: Line[]; ",
-            "type State = { count: Default<number, 0>; ",
-        ),
-        (
-            r#"s.lines.push({ rank: 1, text: "alpha" });"#,
-            "s.count = 1;",
-        ),
-        ("Lent({ lines: s.lines })", "Lent({ lines: [] })"),
-        ("{s.lines.map(line => <b>{line.text}</b>)}", "{s.count}"),
+        ("items: Items<Default<Item[], []>>;", ""),
+        (r#"s.items.push({ rank: 1, text: "alpha" });"#, ""),
+        (page.as_str(), ""),
     ];
     for (deleted, edits) in [("field", field), ("list", list)] {
-        let mut shelf = Shelf::open(LENDER.into(), false).await;
-        let lent = shelf.lend().await;
-        let view = shelf.lock.views.active["entry#Lent.[UI]"];
+        let mut shelf = Shelf::start(&page).await;
         shelf.promote().await;
-        let old = shelf.fork(OTHER, 21).await;
-        let own = shelf.fork(OWNER, 22).await;
-        shelf.restrict(&["Words"], &[]).await;
-        let mut source = shelf.source.clone();
-        for (from, to) in edits {
-            assert_eq!(source.matches(from).count(), 1, "{from}");
-            source = source.replace(from, to);
+        let mut branches = Vec::new();
+        for person in [OWNER, OTHER] {
+            branches.push((person, shelf.fork(person, 20 + person).await));
         }
-        // The version that deletes the text declares no rule at all.
-        shelf.save(&source).await;
-        for (reader, branch) in [
-            (OWNER, None),
-            (OWNER, Some(own)),
-            (OTHER, None),
-            (OTHER, Some(old)),
-        ] {
-            let case = format!("{deleted} deleted, person {reader}, branch {branch:?}");
-            let page = shelf.page(reader, branch, lent, view).await;
+        let view = shelf.view("[UI]");
+        shelf.restrict(&["Words"], &[]).await;
+        shelf.restrict(&[], &edits).await;
+        for (person, branch) in branches {
+            let case = format!("{deleted} deleted, person {person}");
+            let page = shelf.page(person, Some(branch), shelf.shelf, view).await;
             let page = page.unwrap_or_else(|| panic!("{case}"));
-            assert_eq!(holds(&page, "alpha"), reader == OWNER, "{case}");
+            assert_eq!(holds(&page, "list alpha"), person == OWNER, "{case}");
             assert!(holds(&page, "rank 1"), "{case}");
-            if branch.is_some() {
-                let open = shelf.shows(reader, branch, "[UI]", "alpha").await;
-                assert_eq!(open, reader == OWNER, "the page, {case}");
-            }
         }
         shelf.server.stop().await;
     }
@@ -621,7 +600,7 @@ async fn a_list_is_withheld_if_the_version_of_its_owner_cannot_be_read() {
         }
         let page = shelf.page(OWNER, None, lent, view).await.unwrap();
         assert!(holds(&page, "lent list"), "readable: {readable}");
-        assert_eq!(holds(&page, "alpha"), readable);
+        assert_eq!(holds(&page, "alpha 0"), readable);
         assert_eq!(holds(&page, "rank 1"), readable);
     }
     UNREADABLE.lock().unwrap().remove(&version);

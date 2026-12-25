@@ -133,8 +133,8 @@ fn declared(plan: &ExecutablePlan, relation: RelationId, part: Part) -> Option<V
 }
 
 impl OwnerReaders {
-    /// Resolves the rules of the owner for one reader. `reads` is the plan that
-    /// reads the relation. A rule that cannot be resolved at `time` withholds its
+    /// Resolves the rules of the owner for a reader at a time. `reads` is the plan
+    /// that reads the relation. A rule that cannot be resolved then withholds its
     /// part from everyone.
     pub fn resolve(
         snapshot: &Snapshot<'_>,
@@ -142,8 +142,7 @@ impl OwnerReaders {
         owner: &Instance,
         relation: RelationId,
         (hash, reads): (PlanHash, &ExecutablePlan),
-        reader: &str,
-        time: u64,
+        (reader, time): (&str, u64),
         labels: &mut LabelStore,
     ) -> Result<Self> {
         if owner.plan == hash {
