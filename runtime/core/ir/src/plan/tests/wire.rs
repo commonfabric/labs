@@ -72,6 +72,17 @@ fn a_plan_names_its_lineage_before_a_part_that_does_not_decode() {
 }
 
 #[test]
+fn the_longest_header_ends_within_its_limit() {
+    use super::super::codec::MAX_HEADER_BYTES;
+
+    let mut plan = text_plan("header").executable;
+    plan.header.language_version = u32::MAX;
+    let bytes = encode_executable(&plan).unwrap();
+    let start = &bytes[..MAX_HEADER_BYTES];
+    assert_eq!(executable_lineage(start), Ok(plan.header.lineage));
+}
+
+#[test]
 fn a_truncated_integer_reports_the_first_missing_byte() {
     for length in 0..5 {
         let mut bytes = b"CRPL\x01".to_vec();

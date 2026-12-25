@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS member_changes (
 CREATE TABLE IF NOT EXISTS plans (hash BLOB PRIMARY KEY, executable BLOB NOT NULL,
     bundle_hash BLOB, entry_path TEXT, compiler_version TEXT, export_name TEXT,
     debug_hash BLOB, has_files INTEGER) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS plans_header ON plans(substr(executable, 1, 79));
 CREATE TABLE IF NOT EXISTS relation_schema (
     lineage BLOB NOT NULL, relation INTEGER NOT NULL, schema BLOB NOT NULL,
     PRIMARY KEY (lineage, relation)) WITHOUT ROWID;

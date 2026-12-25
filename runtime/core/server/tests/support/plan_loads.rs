@@ -151,6 +151,40 @@ async fn loads(caller: &mut Caller, viewers: &mut [&mut Viewer], events: &[Event
     }
 }
 
+/// Counts what a server decodes to show one page after it starts on a space
+/// that holds this number of patterns.
+async fn decoded_after_restart(patterns: u8) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut socket, space) = setup(&server).await;
+    let source = |n: u8| PART.replace("NAME", &format!("page {n}"));
+    let shown = pattern(&mut socket, space, &source(0), 1).await;
+    let app = instance(&mut socket, space, &shown, 2, &[]).await;
+    for n in 1..patterns {
+        pattern(&mut socket, space, &source(n), 2 + n).await;
+    }
+    drop(socket);
+    server.stop().await;
+
+    DECODES.store(0, Relaxed);
+    let server = Server::start(dir.path(), 99).await;
+    let viewer = Viewer::open(&server, app, &shown).await;
+    let decoded = DECODES.load(Relaxed);
+    drop(viewer);
+    server.stop().await;
+    decoded
+}
+
+#[tokio::test]
+async fn opening_a_space_decodes_only_the_plans_that_it_uses() {
+    if !alone() {
+        return;
+    }
+    let one = decoded_after_restart(1).await;
+    assert!(one > 0);
+    assert_eq!(decoded_after_restart(17).await, one);
+}
+
 #[tokio::test]
 async fn an_event_between_two_patterns_loads_no_plan_once_both_have_run() {
     if !alone() {

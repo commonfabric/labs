@@ -12,7 +12,8 @@ use std::{
 use commonfabric_core_ir::plan::{
     Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, LineageId,
     NestedMember, NestedPath, OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef, RelationId,
-    RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId, executable_hash,
+    RelationSource, RowKind, Scope, SearchIndexId, StorageClass, TypeDef, TypeId,
+    encode_executable, executable_hash,
 };
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
@@ -2633,15 +2634,56 @@ fn a_store_names_the_lineage_of_each_plan_and_installation() {
         "a retained plan without an installation is left out"
     );
 
-    // The store checks a plan the first time that it names it.
+    // Damage after the header stays unnoticed until something reads the plan.
     let damaged = executable_hash(&linked).unwrap();
     let inspect = Connection::open(&path).unwrap();
-    let damage = "UPDATE plans SET executable = x'00' WHERE hash = ?";
-    assert_eq!(inspect.execute(damage, [damaged.0]).unwrap(), 1);
+    let damage = |executable: &str| {
+        let update = format!("UPDATE plans SET executable = {executable} WHERE hash = ?");
+        assert_eq!(inspect.execute(&update, [damaged.0]).unwrap(), 1);
+    };
+    damage("executable || x'00'");
     assert_eq!(retained(&store).unwrap(), all);
-    drop(inspect);
-    store.park().unwrap();
-    assert!(retained(&Store::open(&path).unwrap()).is_err());
+    assert!(store.first_decodable(&[damaged]).is_err());
+    assert!(store.retained_plans().is_err());
+    damage("x'00'");
+    assert!(retained(&store).is_err());
+}
+
+/// A server from before the index leaves files without it, and can write to a
+/// file that has it.
+#[test]
+fn a_store_names_the_plans_that_a_server_without_the_index_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    drop(Store::open(&path).unwrap());
+    let other = Connection::open(&path).unwrap();
+    let mut expected = BTreeMap::new();
+    let mut insert = |n: u8| {
+        let mut plan = plan();
+        plan.header.lineage = LineageId([n; 32]);
+        let hash = executable_hash(&plan).unwrap();
+        other
+            .execute(
+                "INSERT INTO plans (hash, executable) VALUES (?, ?)",
+                (hash.0, encode_executable(&plan).unwrap()),
+            )
+            .unwrap();
+        expected.insert(hash, plan.header.lineage);
+        expected.clone()
+    };
+    let retained = |store: &Store| BTreeMap::from_iter(store.retained_lineages().unwrap());
+
+    other.execute_batch("DROP INDEX plans_header").unwrap();
+    let before = insert(1);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(retained(&store), before);
+    let index = "SELECT count(*) FROM sqlite_schema WHERE name = 'plans_header'";
+    let indexes = other.query_row(index, [], |row| row.get::<_, i32>(0));
+    assert_eq!(indexes.unwrap(), 1);
+    assert_eq!(retained(&store), insert(2));
+    drop(store);
+    let after = insert(3);
+    assert_eq!(retained(&Store::open(&path).unwrap()), after);
 }
 
 #[test]
