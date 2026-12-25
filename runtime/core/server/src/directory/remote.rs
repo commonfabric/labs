@@ -170,7 +170,7 @@ impl ExportImage {
         session: &Session,
         (handle, interface, known): (Id, InterfaceId, &mut TimedLabel),
         labels: &mut LabelDictionary,
-    ) -> Option<crate::HostResult<()>> {
+    ) -> Option<()> {
         if !peer.active() || peer.verified.live(crate::lifecycle::now()).is_err() {
             return None;
         }
@@ -185,7 +185,7 @@ impl ExportImage {
         let audience = labels.intern(self.audience.clone()).ok()?;
         *known = audience.clone();
         let plan = self.plan.verified();
-        let projected = Frame::project_exports(
+        Frame::project_exports(
             reader,
             ReferenceSite {
                 selected: None,
@@ -212,20 +212,15 @@ impl ExportImage {
                 });
                 Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
-        );
-        if let Err(error) = projected {
-            // Only a provider that does not fit has a reason of its own. A plan
-            // that delegates stands for an owner that the viewer may not see.
-            let unfit = error.is::<crate::exec_core::composition::Unfit>();
-            return (unfit && plan.interface.delegate.is_none()).then_some(Err(error));
-        }
+        )
+        .ok()?;
         if reader.reads_space_members() {
             let members = MemberSnapshot::new(self.members.as_deref()?, audience);
             world
                 .instance_members
                 .insert(handle, (viewer.as_str().into(), members));
         }
-        Some(Ok(()))
+        Some(())
     }
 }
 

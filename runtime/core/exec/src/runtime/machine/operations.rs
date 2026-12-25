@@ -476,6 +476,18 @@ impl Machine<'_, '_, '_> {
                             row: b, field: fb, ..
                         },
                     ) => a == b && fa == fb,
+                    (
+                        Reference::Pattern {
+                            use_id: a,
+                            bindings: ba,
+                        },
+                        Reference::Pattern {
+                            use_id: b,
+                            bindings: bb,
+                        },
+                    ) if let (Some(a), Some(b)) = (self.pattern(*a), self.pattern(*b)) => {
+                        a == b && ba == bb
+                    }
                     _ => left.value == right.value,
                 },
             ));
@@ -657,7 +669,7 @@ impl Machine<'_, '_, '_> {
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
-                            let result = if let Some(source) = source {
+                            let result = if let Some(Ok(source)) = source {
                                 let result = source.call(
                                     self.environment,
                                     contract,
@@ -681,6 +693,7 @@ impl Machine<'_, '_, '_> {
                                     .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
                                 let Some(array) = array else {
                                     // An instance without values has no queries either.
+                                    // Another one names each query that it lacks.
                                     let window = kind == LibraryOpId::MEMBER_WINDOW;
                                     let slot = (handle, interface, window.then_some(field));
                                     let name = if window {
@@ -689,10 +702,12 @@ impl Machine<'_, '_, '_> {
                                         let query = contract.queries.get(&ExportQueryId(field.0));
                                         query.map(|q| &q.name)
                                     };
-                                    return self.missing_member(
-                                        world.member_unavailable.get(&slot),
-                                        name.map(|name| &name.current),
-                                    );
+                                    let status = match source {
+                                        Some(Err(reason)) => Some(reason),
+                                        _ => world.member_unavailable.get(&slot),
+                                    };
+                                    return self
+                                        .missing_member(status, name.map(|name| &name.current));
                                 };
                                 crate::eval::member::window(
                                     array,
@@ -1582,6 +1597,25 @@ impl Machine<'_, '_, '_> {
             Reply::Settled(Err("Destination".into()))
         };
         Ok(reply.record(self.plan, output, &label))
+    }
+
+    /// Names the pattern of a reference, which is part of the reference's content
+    /// (DATA-72). A browser has no name for a reference of another source.
+    fn pattern(&self, number: SubPlanUseId) -> Option<(LineageId, PlanHash)> {
+        if let Some(own) = self.plan.sub_plans.get(&number) {
+            let SubPlanTarget::Plan { hash } = own.target else {
+                return None;
+            };
+            return Some((self.plan.header.lineage, hash));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.environment.world.patterns.get(&number).copied()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
     }
 
     /// Adds arguments to a pattern. With `freeze`, a later change of an array no

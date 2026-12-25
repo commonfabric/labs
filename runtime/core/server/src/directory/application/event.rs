@@ -31,6 +31,7 @@ use commonfabric_core_exec::{
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance, following},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::outbox::Outbox;
 use commonfabric_core_store::{
     binding::{self, Row, Store},
@@ -2462,10 +2463,9 @@ impl Execution<'_> {
         let assets;
         let checked;
         let verified = if !plan.sub_plans.is_empty() {
-            let core = self.core.ok_or(ReasonClass::Invalid)?;
             assets = self
                 .application
-                .assets(core.store(), installed.hash)
+                .assets(self.store, installed.hash)
                 .map_err(|_| ReasonClass::Invalid)?;
             assets
                 .root(installed.hash)
@@ -3630,17 +3630,14 @@ impl Execution<'_> {
             if !receiver.fits {
                 return declined(Disposition::PlanChanged);
             }
-            origins = recipient.origins;
-            let number = |site, hash, bindings: &BTreeMap<InputId, Datum>, labels: &_| {
-                let brought = super::pattern::Origin {
-                    lineage: installed.plan.header.lineage,
-                    hash,
-                    bindings: bindings.clone(),
-                    site,
-                    supplier: Id::from_bytes(instance),
-                    digest: None,
-                };
-                origins.add(&forwarded.plan.sub_plans, brought, labels)
+            let sent = std::mem::replace(&mut origins, recipient.origins);
+            let number = |number, bindings: &BTreeMap<InputId, Datum>, labels: &_| {
+                let own = (&**installed.plan, Id::from_bytes(instance));
+                let mut brought = sent.find(number, bindings, own)?;
+                brought.digest = None;
+                let name = (brought.lineage, brought.hash);
+                let number = origins.add(&forwarded.plan.sub_plans, brought, labels);
+                Some((number, name))
             };
             let (handler, argument) = frame
                 .receive(
@@ -3819,7 +3816,11 @@ impl Execution<'_> {
                     // The instance can keep a label that the space has not
                     // stored yet, as a row can.
                     let class = |label: &_| class(label).ok();
-                    let child = if entry.bound_verbs.is_empty() {
+                    let Destination::Instance(site) = entry.destination else {
+                        return Err(ReasonClass::Invalid);
+                    };
+                    let target = plan.sub_plans.get(&site).map(|site| &site.target);
+                    let child = if let Some(SubPlanTarget::Plan { .. }) = target {
                         super::compose::child(
                             live, installed, instance, entry, &world, &labels, class,
                         )
@@ -3834,6 +3835,22 @@ impl Execution<'_> {
                             staged,
                             positions.space,
                         );
+                        // An input is stored with one label, which has to cover the
+                        // values that it holds.
+                        fn covering(
+                            v: &Datum,
+                            labels: &LabelDictionary,
+                        ) -> Option<commonfabric_core_kernel::FactoredLabel>
+                        {
+                            let mut label = labels.resolve(&v.label).ok()?.clone();
+                            for child in v.children() {
+                                let inner = covering(child, labels)?;
+                                if !inner.is_public() {
+                                    label = label.join(&inner);
+                                }
+                            }
+                            Some(label)
+                        }
                         super::compose::capture(
                             live,
                             peer.ok_or(ReasonClass::Policy)?,
@@ -3841,7 +3858,8 @@ impl Execution<'_> {
                             entry,
                             &frame,
                             &origins,
-                            class,
+                            &labels,
+                            |v| stage(&covering(v, &labels)?).ok(),
                         )
                     };
                     let child = child.map_err(|_| ReasonClass::Policy)?;
@@ -4280,10 +4298,15 @@ impl Execution<'_> {
                     stored.fields.insert(field.0, original);
                     continue;
                 }
+                // An optional field holds what the handler wrote as `Some`.
+                let content = match &*v.value {
+                    Value::Some(content) => content,
+                    _ => v,
+                };
                 if let Value::Reference(commonfabric_core_exec::Reference::Pattern {
                     use_id,
                     bindings,
-                }) = &*v.value
+                }) = &*content.value
                 {
                     let written = run.changes.iter().any(|entry| {
                         matches!(&entry.change, Change::Set(row, f, _) if *row == k && *f == field)
@@ -4294,25 +4317,29 @@ impl Execution<'_> {
                         stored.fields.insert(field.0, reference);
                         continue;
                     }
-                    let reference = origins.get(*use_id).ok_or(ReasonClass::Policy)?;
-                    if let Some(digest) = reference.digest
-                        && reference.bindings == *bindings
-                    {
+                    let own = (&**installed.plan, Id::from_bytes(instance));
+                    let reference = origins
+                        .find(*use_id, bindings, own)
+                        .ok_or(ReasonClass::Invalid)?;
+                    if let Some(digest) = reference.digest {
                         let digest = commonfabric_core_store::schema::Value::Ref(digest);
                         stored.fields.insert(field.0, digest);
                         continue;
                     }
-                    if origin.0 == instance || reference.lineage != origin.1.plan.header.lineage {
-                        return Err(ReasonClass::Policy);
+                    // The store of the space gets no reference from a branch.
+                    if installed.branch.is_some() {
+                        return Err(ReasonClass::Unsupported(Unsupported::Branch));
                     }
+                    let source = match reference.supplier == Id::from_bytes(instance) {
+                        true => installed,
+                        false => origin.1,
+                    };
                     let config = super::pattern::Configuration::new(
                         self.live.ok_or(ReasonClass::Policy)?,
                         peer.ok_or(ReasonClass::Policy)?,
-                        origin.1,
-                        (origin.0, reference.site),
-                        v,
-                        &labels,
-                        &classes,
+                        source,
+                        &reference,
+                        |label| class(label).ok(),
                     )
                     .ok_or(ReasonClass::Invalid)?;
                     stored.fields.insert(field.0, config.value()?);
@@ -5791,6 +5818,7 @@ impl super::Worker {
             request: None,
             live: None,
             core: None,
+            store,
             reader: &reader,
             application: self,
             generation,

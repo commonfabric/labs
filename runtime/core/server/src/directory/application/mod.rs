@@ -601,6 +601,7 @@ struct Execution<'a> {
     request: Option<crate::connectors::RequestWrite>,
     live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
+    store: &'a Store,
     reader: &'a std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     application: &'a Worker,
     generation: u64,
@@ -723,6 +724,7 @@ impl Live {
             request: None,
             live: Some(self),
             core: Some(&self.core),
+            store: self.core.store(),
             reader: &self.reader,
             application: &self.application,
             generation: self.generation,
@@ -1842,13 +1844,9 @@ impl Execution<'_> {
                 }
             }
         }
-        let patterns = if let Some(live) = self.live
-            && installed.branch.is_none()
-        {
-            pattern::extract(live.core.store(), plan, &mut rows)?
-        } else {
-            vec![]
-        };
+        // A branch keeps the references that its rows had, but makes no others. So
+        // the store of the space has each of them.
+        let patterns = pattern::extract(&mut reader, plan, &mut rows)?;
         // A projection that reads fields after ranking still needs its
         // source rows. It can use the same postings as a mounted template
         // when the stored collection is complete and unmodified. Live postings

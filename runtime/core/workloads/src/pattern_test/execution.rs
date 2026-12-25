@@ -1565,12 +1565,7 @@ impl Runner<'_> {
             let Some(provider) = self.instances.iter().position(|i| i.id == *id.as_bytes()) else {
                 return Ok(refused(ReasonClass::NotFound));
             };
-            if !role.can_read()
-                || !self.instances[index]
-                    .plan
-                    .verified()
-                    .accepts_slot(interface, &self.instances[provider].plan.verified())
-            {
+            if !role.can_read() {
                 return Ok(refused(ReasonClass::NotFound));
             }
             if self

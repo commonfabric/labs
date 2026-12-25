@@ -168,9 +168,10 @@ impl Places {
     }
 }
 
-/// The parts of one page by plan and by the wishes that the page leaves open.
-/// A lookup depends on nothing that a page binds, so all rows of a list share
-/// what their part looks up.
+/// The parts of one page by plan and by the wishes that the page leaves open. A
+/// lookup depends on nothing that a page binds, so all rows of a list share what
+/// their part looks up. An instance that only the parts read is projected once for
+/// all of them.
 #[derive(Default)]
 pub(crate) struct SharedParts {
     parts: BTreeMap<(PlanHash, BTreeSet<InputId>), SharedPart>,
@@ -195,7 +196,7 @@ struct SharedPart {
 
 /// The result of what a part looks up.
 enum Found {
-    /// The page binds every wish of the part.
+    /// The page has every value that the part reads.
     Nothing,
     Failed,
     /// The context of the part, without the rows and values that its page binds.
@@ -215,15 +216,19 @@ pub(crate) trait Source {
     /// Finds the program of the pattern that a reference names. The world of the
     /// instance `id` knows the reference by `number`.
     fn program(&mut self, id: [u8; 32], number: SubPlanUseId) -> Option<Arc<Program>>;
-    /// Supplies the wishes `open` of a part, which its page does not bind. One
-    /// without a value does not fail the page.
+    /// Supplies the wishes `open` of a part, which its page does not bind, and
+    /// projects `instances`, which its page does not read. One without a value does
+    /// not fail the page.
+    #[allow(clippy::too_many_arguments)]
     fn look_up(
         &mut self,
         part: &VerifiedPlan,
         open: &BTreeSet<InputId>,
+        instances: &Handles,
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()>;
     fn observe(&mut self, id: [u8; 32]);
     fn membership(&mut self) {}
@@ -408,7 +413,9 @@ fn mount(
             let assets = source.assets(hash)?;
             let asset = assets.entries.get(&hash)?;
             let provider = asset.installed.verified();
-            if !host.accepts_mount(*interface, &provider) || !query.parameters.is_empty() {
+            // The view of an instance reads nothing through the page's interface,
+            // which can ask for more than the instance gives.
+            if !query.parameters.is_empty() {
                 return None;
             }
             if query.name.current.index_key() != b"[UI]" {
@@ -511,7 +518,11 @@ fn mount(
                     } else {
                         let mut world = captured_world(eval.world, &Default::default());
                         own.enter(&mut world);
-                        match source.look_up(&child, open, eval, &mut world, labels) {
+                        let instances = Handles::new();
+                        let trail = trail.aside();
+                        match source
+                            .look_up(&child, open, &instances, eval, &mut world, labels, &trail)
+                        {
                             None => Found::Failed,
                             Some(()) => {
                                 let session = if child.reads_space_members() {
@@ -543,9 +554,54 @@ fn mount(
                     }
                 }
             };
-            looks_up = !matches!(part.found, Found::Nothing);
+            let own_program = matches!(site.target, SubPlanTarget::Plan { .. });
+            let instances = match &part.found {
+                Found::Failed => Some(Handles::new()),
+                // A page reads all that a part of its own program can ask for.
+                Found::Nothing if own_program => Some(Handles::new()),
+                Found::Nothing => {
+                    unread_instances((eval.world, None), &child, &values, eval, labels)
+                }
+                Found::Context(context) => {
+                    let page = own_program.then_some(eval.world);
+                    unread_instances((context, page), &child, &values, eval, labels)
+                }
+            };
+            let Some(instances) = instances else {
+                return Some(());
+            };
+            let mut once = None;
+            if !instances.is_empty() {
+                let kept = matches!(part.found, Found::Context(_));
+                let mut world = match &part.found {
+                    Found::Context(context) => World::clone(context),
+                    Found::Nothing | Found::Failed => {
+                        let mut world = captured_world(eval.world, &Default::default());
+                        own.enter(&mut world);
+                        world
+                    }
+                };
+                let (open, trail) = (BTreeSet::new(), trail.aside());
+                let read =
+                    source.look_up(&child, &open, &instances, eval, &mut world, labels, &trail);
+                if read.is_none() {
+                    return Some(());
+                }
+                let found = Found::Context(world.into());
+                let contexts = &part.parts.contexts;
+                if kept {
+                    part.found = found;
+                } else if contexts.get() < SharedParts::MAX_CONTEXTS {
+                    contexts.set(contexts.get() + 1);
+                    part.found = found;
+                } else {
+                    once = Some(found);
+                }
+            }
+            let found = once.as_ref().unwrap_or(&part.found);
+            looks_up = !matches!(found, Found::Nothing);
             let captured = (values, relations);
-            let world = application(eval, (&part.found, own), &child, row.id, captured, labels);
+            let world = application(eval, (found, own), &child, row.id, captured, labels);
             let Some(world) = world else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
                     return Some(());
@@ -553,7 +609,7 @@ fn mount(
                 return None;
             };
             // A lookup that fails empties only its own part (LANG-92).
-            if matches!(part.found, Found::Failed) {
+            if matches!(found, Found::Failed) {
                 return Some(());
             }
             nested = &mut part.parts;
@@ -851,6 +907,46 @@ fn captured(
     Some((values, relations))
 }
 
+/// The instances that a part gets and of which `context` does not have all that the
+/// part can ask for. A page does not know the contract that a part of another
+/// program has for them. If `page` is given, only what it has is asked for: a
+/// context that rows share can be older than what the page of this row got.
+/// Nothing may tell where a reference leads that this person may not read, so such
+/// a reference is not followed.
+fn unread_instances(
+    (context, page): (&World, Option<&World>),
+    part: &VerifiedPlan,
+    values: &BTreeMap<InputId, Datum>,
+    eval: &Evaluator,
+    labels: &mut LabelDictionary,
+) -> Option<Handles> {
+    let read = |world: &World, id, interface| {
+        let has = |member| {
+            let slot = (id, interface, member);
+            world.member_unavailable.contains_key(&slot) || world.withheld.source(&slot).is_some()
+        };
+        part.interface.requires.get(&interface).is_none_or(|asked| {
+            let nothing = asked.outputs.is_empty() && !asked.has_member_queries();
+            nothing || has(None) && asked.outputs.keys().all(|&field| has(Some(field)))
+        })
+    };
+    let clearance = eval.session.clearance();
+    let mut instances = Handles::new();
+    for (id, value) in values {
+        if !commonfabric_core_exec::cfc::readable(value, clearance, labels).ok()? {
+            continue;
+        }
+        let ty = part.inputs.get(id)?.ty;
+        commonfabric_core_exec::instances::visit_handles(part, ty, value, &mut |id, interface| {
+            if !read(context, id, interface) && page.is_none_or(|page| read(page, id, interface)) {
+                instances.entry(id).or_default().insert(interface);
+            }
+        })
+        .ok()?;
+    }
+    Some(instances)
+}
+
 /// Gives a part the rows and values that `row` binds. A part that looks nothing
 /// up has the context of its page.
 fn application(
@@ -865,13 +961,18 @@ fn application(
         eval::with_presence, runtime::ArraySource, space_instance::instance_interface,
     };
     let array_input = |id| Some(child.is_list(child.inputs.get(&id)?.ty));
+    let context = match found {
+        Found::Context(context) => &**context,
+        Found::Nothing | Found::Failed => eval.world,
+    };
     let mut arrays = BTreeMap::new();
     let mut withheld = BTreeMap::new();
     // The child reads an instance through its parent's projection. Both plans
     // have one ID for the contract, because an ID comes from the program's
-    // lineage and the contract's shape. A contract of another program matches
-    // no projection. The choice of the instance adds its confidentiality to
-    // each member, as it does for a member the child reads in a function.
+    // lineage and the contract's shape. A part of another program reads it through
+    // a projection of its own (`unread_instances`). The choice of the instance
+    // adds its confidentiality to each member, as it does for a member the child
+    // reads in a function.
     for (&id, member) in &child.interface.member_inputs {
         let Some(instance) = values.get(&member.instance) else {
             continue;
@@ -884,11 +985,11 @@ fn application(
         };
         let export = member.export;
         let slot = (*handle, interface, Some(export));
-        if let Some(source) = eval.world.withheld.source(&slot) {
+        if let Some(source) = context.withheld.source(&slot) {
             withheld.insert(id, source);
             continue;
         }
-        let Some(mut value) = projected_member(eval.world, *handle, interface, export) else {
+        let Some(mut value) = projected_member(context, *handle, interface, export) else {
             continue;
         };
         value.label = labels.observe(&value.label, &instance.label).ok()?;
@@ -966,6 +1067,7 @@ pub(crate) fn captured_world(
         references: parent.references.clone(),
         deferred: parent.deferred.clone(),
         configured: parent.configured.clone(),
+        patterns: parent.patterns.clone(),
         listing_omissions: parent.listing_omissions.clone(),
         scoped_fields: parent.scoped_fields.clone(),
         member_writers: parent.member_writers.clone(),
@@ -1161,9 +1263,11 @@ impl Source for Windows<'_, '_> {
         &mut self,
         part: &VerifiedPlan,
         open: &BTreeSet<InputId>,
+        instances: &Handles,
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        _: &Trail,
     ) -> Option<()> {
         let read = self.read;
         let supplied = read
@@ -1190,7 +1294,7 @@ impl Source for Windows<'_, '_> {
             &bindings,
             &authority,
         );
-        let mut handles = Handles::new();
+        let mut handles = instances.clone();
         let selected = |id: &InputId| open.contains(id);
         wished_handles(&eval, &supplied, labels, selected, &mut handles).ok()?;
         provider::project_handles(
@@ -1309,9 +1413,11 @@ mod tests {
             &mut self,
             _: &VerifiedPlan,
             _: &BTreeSet<InputId>,
+            _: &Handles,
             _: &Evaluator,
             world: &mut World,
             _: &mut LabelDictionary,
+            _: &Trail,
         ) -> Option<()> {
             self.lookups += 1;
             let space = [2; 32];

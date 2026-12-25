@@ -409,13 +409,15 @@ impl Inputs {
                         }
                         if let Some(stored) = fields.get_mut(&id.0) {
                             if let TypeDef::Reference {
-                                kind: RefKind::Instance { interface },
+                                kind: RefKind::Instance { .. },
                             } = plan.types[column.ty.ty.0 as usize]
                             {
                                 let Value::Ref(instance) = stored else {
                                     return Err(invalid());
                                 };
-                                validate_handle(live, peer, hash, plan, interface, *instance)?;
+                                // Each read of a stored reference checks the
+                                // interface (XSPACE-37).
+                                readable_target(live, peer, *instance)?;
                             } else if has_reference(stored) {
                                 return Err(invalid());
                             } else {
@@ -1180,8 +1182,27 @@ impl Live {
     }
 }
 
-/// Recheck every incoming handle against the active instance and the
-/// independently verified provider, including references inside event records.
+/// Finds an instance that the peer may read.
+fn readable_target(live: &Live, peer: &Peer, instance: [u8; 32]) -> Result<InstancePlan> {
+    let target = live
+        .instance_plan(peer, instance, None)
+        .ok_or(ReasonClass::NotFound)?;
+    if !peer.direct_read(live).is_some_and(|r| r.can_read()) {
+        return Err(peer.missing_role(live, Role::Reader).into());
+    }
+    if live
+        .core
+        .store()
+        .read(|s| s.instance_label(Id::from_bytes(instance)))?
+        .is_some_and(|c| c != 0)
+    {
+        return Err(ReasonClass::Policy.into());
+    }
+    Ok(target)
+}
+
+/// Checks an instance that is bound to an input against the interface of the
+/// input.
 pub(super) fn validate_handle(
     live: &Live,
     peer: &Peer,
@@ -1202,20 +1223,7 @@ fn validate_target(
     interface: InterfaceId,
     instance: [u8; 32],
 ) -> Result<PlanHash> {
-    let target = live
-        .instance_plan(peer, instance, None)
-        .ok_or(ReasonClass::NotFound)?;
-    if !peer.direct_read(live).is_some_and(|r| r.can_read()) {
-        return Err(peer.missing_role(live, Role::Reader).into());
-    }
-    if live
-        .core
-        .store()
-        .read(|s| s.instance_label(Id::from_bytes(instance)))?
-        .is_some_and(|c| c != 0)
-    {
-        return Err(ReasonClass::Policy.into());
-    }
+    let target = readable_target(live, peer, instance)?;
     let expected = plan
         .interface
         .requires

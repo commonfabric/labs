@@ -351,6 +351,15 @@ impl World {
                     .all(|field| crate::cfc::readable(field, display, labels) == Ok(true))
         })
     }
+
+    /// Whether the reader does not get some member of another instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lacks_member(&self) -> bool {
+        let mut members = self.member_unavailable.values();
+        let mut queries = self.member_queries.values().flat_map(PlanTable::values);
+        members.any(|status| !matches!(*status.value, crate::Value::Bool(false)))
+            || queries.any(Result::is_err)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -492,6 +501,11 @@ pub struct World {
     /// Imported configured values admitted by the host for this exact invocation.
     #[cfg(not(target_arch = "wasm32"))]
     pub configured: PlanTable<(InterfaceId, SubPlanUseId), Datum>,
+    /// The source and the plan of each pattern reference that this world has from
+    /// the store or from another instance. A comparison needs them, since a world
+    /// knows a pattern of its own by another number than a stored reference to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub patterns: PlanTable<SubPlanUseId, (LineageId, PlanHash)>,
     /// Audited provider omissions. Missing evidence leaves the read strict.
     pub listing_omissions: PlanTable<(QueryId, RowKey), ListingOmission>,
     /// Field partitions materialized by the host for this authenticated snapshot.
@@ -503,15 +517,13 @@ pub struct World {
     /// Labeled absence or refusal decisions, independent of the withheld
     /// payload. A member is readable at `false` and refused at `true`. The
     /// reason `Syncing` marks one whose source is still loading or cannot be
-    /// reached.
+    /// reached, and `Error` one that the source failed to supply.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// Reader-scoped targets for parameterized queries. The client receives
-    /// the projected result, never a provider's private execution frame.
+    /// the projected result, never a provider's private execution frame. A query
+    /// that the provider does not have gives the reason instead.
     #[cfg(not(target_arch = "wasm32"))]
-    pub member_queries: PlanTable<
-        (Id, InterfaceId),
-        PlanTable<crate::eval::member::Member, Rc<crate::eval::member::QuerySource>>,
-    >,
+    pub member_queries: PlanTable<(Id, InterfaceId), crate::eval::member::QuerySources>,
     /// Bind a list input to the same projected value as a direct field read.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_arrays: PlanTable<InputId, ArraySource>,
