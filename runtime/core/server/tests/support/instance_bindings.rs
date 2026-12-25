@@ -9916,7 +9916,7 @@ export const Page = pattern((s: PatternState<State>) => ({
     for tab in [&mut tab, &mut other] {
         shows(open_view(tab, subscription(app.0, app.1, view)).await, "");
     }
-    let target = (app.1, lock.handlers.active["entry#other"], plan);
+    let target = (app.1, lock.handlers.active["entry#other"], plan.0);
     socket::time_presses("added", (&mut tab, session, 1), &mut other, 10, target).await;
     drop((tab, other));
     server.stop().await;
