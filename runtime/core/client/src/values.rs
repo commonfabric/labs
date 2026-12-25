@@ -511,6 +511,11 @@ async fn input(
                 .iter()
                 .find(|f| v.as_str() == Some(&f.name) || v.get(&f.name).is_some())
                 .ok_or_else(invalid)?;
+            // The server takes the name alone where the case has no value of
+            // its own, and only there.
+            if v.is_string() != matches!(&f.ty, Type::Scalar(name) if name == "unit") {
+                return Err(invalid().into());
+            }
             if v.is_string() {
                 Input::Enum(f.id)
             } else {
