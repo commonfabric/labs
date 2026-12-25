@@ -5216,7 +5216,12 @@ async fn a_control_shows_its_private_text_to_a_reader_of_its_condition() {
             );
             let source = PRIVATE_DRAFT
                 .replace("SCOPE", scope)
-                .replace("import { type", "import { type AnyOf, type User, type")
+                .replace("import { type", "import { type AnyOf, type")
+                .replace(
+                    "interface State",
+                    r#"type User<S> = { type: "https://commonfabric.org/cfc/atom/User"; subject: S };
+interface State"#,
+                )
                 .replacen("title:", &open, 1)
                 .replace("VALUE", value)
                 .replace("ANSWER", "");
