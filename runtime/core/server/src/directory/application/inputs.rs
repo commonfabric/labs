@@ -1116,12 +1116,13 @@ impl Shows<'_> {
     }
 
     /// The clauses of these rules that name a role. It is `None` where a role has nobody,
-    /// or not everyone may read who has it.
+    /// or not everyone may read who has it. `all` keeps the classes of the whole space for
+    /// the next call.
     fn role_clauses(
         &self,
         rules: &[&PolicyDef],
         snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
-        labels: Option<&LabelStore>,
+        (labels, all): (Option<&LabelStore>, &mut Option<LabelStore>),
         plan_of: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     ) -> commonfabric_core_store::binding::Result<Option<Vec<RoleClause>>> {
         let input = |atom: &PolicyAtom| match atom.parameters.as_slice() {
@@ -1136,10 +1137,13 @@ impl Shows<'_> {
         let roles = if used().any(linked) {
             // The caller reads with the classes of one person. The people of a role that
             // another instance keeps can need classes that are not among them.
-            let mut classes = LabelStore::load(snapshot).map_err(|_| {
-                commonfabric_core_store::binding::Error::Format("its labels cannot be read")
-            })?;
-            policy_roles(snapshot, &mut classes, rules, self.bindings, plan_of)?
+            let classes = match all {
+                Some(classes) => classes,
+                None => all.insert(LabelStore::load(snapshot).map_err(|_| {
+                    commonfabric_core_store::binding::Error::Format("its labels cannot be read")
+                })?),
+            };
+            policy_roles(snapshot, classes, rules, self.bindings, plan_of)?
         } else {
             resolve_roles(used(), self.bindings, &References::new(), labels)
         };
@@ -1167,7 +1171,8 @@ impl Shows<'_> {
     /// Whether this instance shows a list of `owner` to nobody whom the owner's roles
     /// exclude. Each instance has its own people for a role, and a page shows a row by the
     /// declaration of its own plan. So for each role clause of the owner, that plan has to
-    /// state one that admits the same people or fewer (LABEL-46).
+    /// state one that admits the same people or fewer (LABEL-46). A later plan of the
+    /// owner can have fields that this plan does not know, and does not show.
     fn keeps_readers(
         &self,
         relation: RelationId,
@@ -1176,20 +1181,26 @@ impl Shows<'_> {
         labels: Option<&LabelStore>,
         plan_of: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     ) -> commonfabric_core_store::binding::Result<bool> {
-        let fields = owner.plan.relations.get(&relation).into_iter();
-        let fields = fields.flat_map(|relation| relation.fields.keys().copied().map(Some));
+        let Some(list) = owner.plan.relations.get(&relation) else {
+            return Ok(false);
+        };
+        let fields = list.fields.keys().copied().map(Some);
+        let mut all = None;
         for field in fields.chain([None]) {
-            let clauses = |instance: &Shows| match instance.rules(relation, field) {
-                Some(rules) => instance.role_clauses(&rules, snapshot, labels, &plan_of),
-                None => Ok(None),
+            let (Some(rules), Some(own)) =
+                (owner.rules(relation, field), self.rules(relation, field))
+            else {
+                continue;
             };
-            let Some(required) = clauses(owner)? else {
+            let known = (labels, &mut all);
+            let Some(required) = owner.role_clauses(&rules, snapshot, known, &plan_of)? else {
                 return Ok(false);
             };
             if required.is_empty() {
                 continue;
             }
-            let Some(stated) = clauses(self)? else {
+            let known = (labels, &mut all);
+            let Some(stated) = self.role_clauses(&own, snapshot, known, &plan_of)? else {
                 return Ok(false);
             };
             let kept = required.iter().all(|(people, others)| {

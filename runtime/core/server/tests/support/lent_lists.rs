@@ -478,6 +478,41 @@ async fn a_card_shows_the_list_to_the_team_of_its_page_only() {
     assert_eq!(desk.shown(2, page, "Milk").await, 1);
 }
 
+/// LABEL-46. A card keeps its version when the page gets another one. A field that the card
+/// does not know is not shown there, whoever may read it.
+#[tokio::test]
+async fn a_card_keeps_the_list_when_its_page_adds_a_field_for_a_team() {
+    let field = r#"Confidential<string,readonly [UserRole<"team">]>"#;
+    let source = TEAM.replace("FIELD", "string");
+    let people = [1, 2].map(|n| Some(Value::text(&did(&id(n)).as_str().into())));
+    let teams = ["team", "some", "others"].map(|name| (name, Value::Array(people.to_vec())));
+    let mut desk = Desk::with(&source, &teams).await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    desk.add(card, "Milk").await;
+
+    let next = source
+        .replace("{text:string}\ntype Lines", &format!("{{text:string;note?:{field}}}\ntype Lines"))
+        .replace(
+            "const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});",
+            "const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text,note:\"For the team\"});});",
+        )
+        .replace(
+            "texts:s.lines.map(l=>({text:l.text})),[UI]:<main>",
+            "texts:s.lines.map(l=>({text:l.text})),notes:s.lines.map(l=>({note:l.note})),[UI]:<main>",
+        );
+    let saved = upgrade(&mut desk.owner, page, &next, &desk.lock, 3, 1).await;
+    let SaveResult::Accepted { .. } = &saved else {
+        panic!("{saved:?}")
+    };
+    desk.add(card, "Bread").await;
+    assert_eq!(desk.press(1, page, "own", "Salt").await, None);
+    for (person, target) in [(1, card), (2, card), (3, card), (1, page)] {
+        let shown = desk.read(person, target, ["Milk", "Bread", "Salt", "For the team"]);
+        assert_eq!(shown.await, [1, 1, 1, 0], "{target:?} for {person}");
+    }
+}
+
 /// VIEW-90. A rule inside the list belongs to the page. What it keeps for a row goes
 /// with the row, also if a card removes it.
 #[tokio::test]

@@ -53,7 +53,8 @@ pub(super) fn written(lenders: Lenders, overlay: &EventOverlay) -> Vec<([u8; 32]
 }
 
 impl Execution<'_> {
-    /// Gives a run what the owners of these lists require of a write (LABEL-47).
+    /// Gives a run what the owners of the lists that the handler can write require of a
+    /// write (LABEL-47).
     pub(super) fn lend(
         &self,
         actor: PrincipalId,
@@ -64,16 +65,12 @@ impl Execution<'_> {
         labels: &mut LabelDictionary,
     ) -> Lenders {
         let (plan, handler) = handler;
-        let lists = borrowed.keys().copied().collect::<Vec<_>>();
-        if !plan
-            .handlers
-            .get(&handler)
-            .is_some_and(|handler| writes(handler, &lists))
-        {
+        let Some(handler) = plan.handlers.get(&handler) else {
             return Lenders::new();
-        }
+        };
         borrowed
             .iter()
+            .filter(|&(&relation, _)| writes(handler, &[relation]))
             .map(|(&relation, &instance)| {
                 let known = (relation, &plan.relations[&relation]);
                 let lender = self
