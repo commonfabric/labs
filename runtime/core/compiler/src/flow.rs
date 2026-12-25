@@ -141,6 +141,8 @@ pub(crate) struct Sink {
     /// checks each write against that one.
     pub earlier: Rc<Trace>,
     pub ceiling: Vec<PolicyId>,
+    /// The policy that names who may add or remove rows, for such a write.
+    pub writers: Option<PolicyId>,
     pub dynamic: bool,
 }
 

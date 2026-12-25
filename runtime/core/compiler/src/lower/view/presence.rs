@@ -154,6 +154,7 @@ impl Lower<'_, '_> {
             branch: f.branch.clone(),
             earlier: f.earlier.clone(),
             ceiling: vec![],
+            writers: None,
             dynamic: true,
         });
         let inputs: Set<_> = queries

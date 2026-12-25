@@ -1268,6 +1268,7 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             earlier: f.earlier.clone(),
             ceiling,
+            writers: policies.authorized_writers,
             dynamic: policies.authorized_writers.is_some(),
         }
     }
