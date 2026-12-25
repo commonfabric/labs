@@ -454,7 +454,10 @@ states what a committed outcome and a refusal carry:
   states what is left of this time, or one second if less is left. A
   `subscribe` of the same view and window that comes from the session before
   the time is over is answered with `busy` and what is left, and evaluates
-  nothing. A new session does not wait. Other changes, such as one to an
+  nothing. A change within this time can therefore take up to one minute to
+  bring the view back, because the server cannot tell without an evaluation
+  whether the view is within the bound. The client subscribes at the end of
+  the time even if nothing else changes. A new session does not wait. Other changes, such as one to an
   instance of another pattern or the passing of time, send no `busy`. Neither
   does the removal of a row from a long collection that the server has not
   loaded, because it cannot tell who could read the row.

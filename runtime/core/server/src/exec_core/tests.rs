@@ -905,6 +905,73 @@ fn refused_first_image_rolls_back_new_and_replacement_registrations() -> HostRes
     Ok(())
 }
 
+/// A change during the wait of a refused page is answered at once with the time
+/// that is left. After that time the page is evaluated, although nothing else
+/// changes and the server has forgotten that it refused the page.
+#[test]
+fn a_change_during_the_wait_of_a_refused_page_is_not_lost() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let relation = key(&fixture(), REL);
+    let instance = request.instance.as_slice().try_into()?;
+    let mut worlds = Worlds::default();
+    let seconds = std::time::Duration::from_secs;
+    let refused = std::time::Instant::now();
+    let time = {
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        let read = CoreRead {
+            worlds: &mut worlds,
+            sequencer: &sequencer,
+            labels: &mut labels,
+        };
+        let image = core.image.as_mut().unwrap();
+        core.bindings.keep_refused(image, &read, actor, &request)?;
+        policy_time(&sequencer)?
+    };
+    core.bindings
+        .begin_wait(actor.id, &request, refused, seconds(2));
+    let root = core.image.as_ref().unwrap().sequenced().clone();
+    core.bindings.publish(&root);
+
+    let indexes = store.indexes(relation)?;
+    let mut asked = vec![];
+    for n in [1, 2] {
+        let mut row = empty([n; 32], instance, 0, &indexes);
+        row.version = 1;
+        row.fields.insert(KEY.0, Stored::Int(n.into()));
+        store.write(|w| w.upsert(relation, &row))?;
+        let now = refused + seconds(10 * u64::from(n));
+        let changed = [(relation, row.id)];
+        let bindings = &mut core.bindings;
+        asked.extend(bindings.take_changed(&store, &labels, &changed, time, now));
+    }
+    let reopen = crate::queue::Reopen {
+        session: actor.id,
+        sub_id: request.sub_id,
+        request_id: request.request_id,
+        wait: seconds(30),
+    };
+    assert_eq!(asked, [reopen]);
+
+    let again = SubscribeMessage {
+        request_id: request.request_id + 1,
+        ..request
+    };
+    let left = |second| core.wait_left(actor.id, &again, refused + seconds(second));
+    assert_eq!((left(39), left(40)), (Some(seconds(1)), None));
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let read = CoreRead {
+        worlds: &mut worlds,
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let reply = core.subscribe(read, actor, again.clone())?;
+    assert!(matches!(reply, ViewReply::Delivery(_)));
+    // The page is within the limits, so no time is left even at the start.
+    assert_eq!(core.wait_left(actor.id, &again, refused), None);
+    Ok(())
+}
+
 /// The engine loads a list for a refused page up to a bound. It finds a new
 /// row of a longer list in the store, but no removed one.
 #[test]
