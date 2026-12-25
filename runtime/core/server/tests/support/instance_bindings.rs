@@ -10503,3 +10503,48 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+/// The first event on a branch, in a pattern with a list of people. Without a role
+/// and with one.
+async fn first_event_on_a_branch(readers: &str) {
+    let source = format!(
+        r#"
+import {{handler, pattern, UI, type Confidential, type Default, type PatternState, type Principal,
+    type UserRole}} from "@commonfabric/pattern-language";
+type State = {{bakers: Principal[]; notes: Default<{{text: {readers}}}[], []>}};
+const first = handler<void, State>((_, s) => {{ s.notes.push({{text: "the first note"}}); }});
+const alone = handler<void, State>((_, s, {{issuer}}) => {{ s.bakers = [issuer]; }});
+export const Page = pattern((s: PatternState<State>) => ({{
+    first: first(s), alone: alone(s), shown: s.notes.map(note => note.text).join(" "),
+    [UI]: <div>{{s.notes.map(note => <p>{{note.text}}</p>)}}</div>
+}}));
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = setup(&server).await;
+    let page = pattern(&mut ana, space, &source, 20).await;
+    let people = [1, 2].map(|n| Some(text(&did(&id(n)))));
+    let given = [("bakers", Value::Array(people.into()))];
+    let app = instance(&mut ana, space, &page, 21, &given).await;
+    invoke_unit(&mut ana, app, "first", 22).await;
+    let branch = fork_now(&mut ana, space, 23).await;
+    for (verb, n) in [("first", 24), ("alone", 25)] {
+        let event = unit_event(&mut ana, app, verb, n).await;
+        let event = ClientMessage::Event(event).encode_scoped(Some(branch));
+        let reply = exchange(&mut ana, event.unwrap()).await;
+        let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+        println!("BRANCH {readers} {verb}: {:?}", reply.outcomes[0].kind);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn branch_event_without_a_role() {
+    first_event_on_a_branch("string").await;
+}
+
+#[tokio::test]
+async fn branch_event_with_a_role() {
+    first_event_on_a_branch(r#"Confidential<string, readonly [UserRole<"bakers">]>"#).await;
+}
