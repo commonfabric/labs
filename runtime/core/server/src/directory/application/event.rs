@@ -891,6 +891,7 @@ impl Live {
                     certificates.push(label);
                 }
             }
+            certificates.extend(self.missing_audiences(actor, instance, &installed, &labels)?);
         }
         let home = installed.plan.reads_home();
         let bound = peer.verified.write_bound();

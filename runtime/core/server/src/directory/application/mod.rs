@@ -647,27 +647,11 @@ impl Live {
         plan: &InstancePlan,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        let name = did(&actor.0);
         if plan.plan.policies.is_empty() {
             return Ok(self);
         }
-        let bindings = self
-            .reader
-            .borrow_mut()
-            .read(|s| s.bindings(Id::from_bytes(instance)))?;
         let mut labels = LabelStore::open(self.core.store())?;
-        let Some(roles) = inputs::roles(&plan.plan, &bindings, Some(&labels)) else {
-            return Ok(self);
-        };
-        let mut missing = Vec::new();
-        for def in plan.plan.policies.values() {
-            let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
-                continue;
-            };
-            if labels.find_class(&label.clone().try_into()?).is_none() {
-                missing.push(label);
-            }
-        }
+        let missing = self.missing_audiences(actor, instance, plan, &labels)?;
         if !missing.is_empty() {
             let mut store = self.core.into_store()?;
             labels.write(&mut store, |tx| {
@@ -686,6 +670,38 @@ impl Live {
             settings.configure(&mut self.core);
         }
         Ok(self)
+    }
+
+    /// The audiences that the policies of the plan name for this person and that the
+    /// store has no class for. A projection for the person needs all of them.
+    fn missing_audiences(
+        &self,
+        actor: commonfabric_core_store::events::PrincipalId,
+        instance: [u8; 32],
+        plan: &InstancePlan,
+        labels: &LabelStore,
+    ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
+        let mut missing = Vec::new();
+        if plan.plan.policies.is_empty() {
+            return Ok(missing);
+        }
+        let bindings = self
+            .reader
+            .borrow_mut()
+            .read(|s| s.bindings(Id::from_bytes(instance)))?;
+        let Some(roles) = inputs::roles(&plan.plan, &bindings, Some(labels)) else {
+            return Ok(missing);
+        };
+        let name = did(&actor.0);
+        for def in plan.plan.policies.values() {
+            let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
+                continue;
+            };
+            if labels.find_class(&label.clone().try_into()?).is_none() {
+                missing.push(label);
+            }
+        }
+        Ok(missing)
     }
 
     /// Reserves application ingress under the exclusive space turn when the
