@@ -966,27 +966,20 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
     }
 }
 
-#[test]
-fn a_deleted_row_with_a_retired_column_is_not_restored() {
-    let f = Fixture::new("retired");
+/// Runs `edit` for 10 and for 20 under `earlier`. Then installs a version that
+/// has retired the third field of `earlier`.
+fn with_retired_field(
+    f: &Fixture,
+    earlier: &ExecutablePlan,
+    edit: impl Fn(i64) -> EventOverlay,
+) -> SpaceInstance {
     let mut s = f.create();
     grant(&mut s, WRITER, Role::Writer);
-    install(&mut s, 1, &with_note("first"), "note");
+    install(&mut s, 1, earlier, "earlier");
     s.instantiate(session(OWNER), LINEAGE, &BTreeMap::new(), false, 100)
         .unwrap();
     let mut store = s.into_store().unwrap();
-    submit(&mut store, |n| {
-        let mut change = edit(n);
-        change.upserts[0]
-            .1
-            .fields
-            .insert(3, Value::text(&Text::from("kept")));
-        if n == 20 {
-            change.deletes.push((REL, [10; 32]));
-            change.upserts.clear();
-        }
-        change
-    });
+    submit(&mut store, edit);
     let mut s = SpaceInstance::open(store, false).unwrap();
     save_with_lock(
         &mut s,
@@ -998,14 +991,42 @@ fn a_deleted_row_with_a_retired_column_is_not_restored() {
         || true,
     )
     .unwrap();
+    s
+}
+
+/// `edit` with a note. Each stored column has a label.
+fn noted(n: i64) -> EventOverlay {
+    let mut change = edit(n);
+    let row = &mut change.upserts[0].1;
+    row.fields.insert(3, Value::text(&Text::from("kept")));
+    row.field_labels = [(F.0, 0), (3, 0)].into();
+    change
+}
+
+/// Recovers the state after the first edit of `with_retired_field`.
+fn recover_first_edit(s: &mut SpaceInstance) -> Result<(), AdminError> {
+    let digest = recovery_digest(4);
+    let proof = signed(review(s, OWNER, SpaceVerbId::Recover, digest), OWNER);
+    s.recover(&Crypto, session(OWNER), 4, Some(&proof), 110)
+        .map(|_| ())
+}
+
+#[test]
+fn a_deleted_row_with_a_retired_column_is_not_restored() {
+    let f = Fixture::new("retired");
+    let mut s = with_retired_field(&f, &with_note("first"), |n| {
+        let mut change = noted(n);
+        if n == 20 {
+            change.deletes.push((REL, [10; 32]));
+            change.upserts.clear();
+        }
+        change
+    });
     // The history refuses the row before the store checks its columns. The
     // server would take an error of the store for a fault of the space.
     let undone = s.undo(session(WRITER), WRITER, &[20; 16], 120, None);
-    let undone = undone.map(|_| ());
-    let digest = recovery_digest(4);
-    let proof = signed(review(&mut s, OWNER, SpaceVerbId::Recover, digest), OWNER);
-    let recovered = s.recover(&Crypto, session(OWNER), 4, Some(&proof), 110);
-    for result in [undone, recovered.map(|_| ())] {
+    let recovered = recover_first_edit(&mut s);
+    for result in [undone.map(|_| ()), recovered] {
         assert!(
             matches!(
                 &result,
@@ -1016,6 +1037,51 @@ fn a_deleted_row_with_a_retired_column_is_not_restored() {
     }
     let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap();
     assert!(row.is_none());
+}
+
+/// The log has lost the value of a retired column that an event did not
+/// change, and still has its label.
+#[test]
+fn an_edit_from_before_a_column_was_retired_is_undone() {
+    for recovery in [false, true] {
+        let f = Fixture::new("retired-label");
+        let mut s = with_retired_field(&f, &with_note("first"), noted);
+        if recovery {
+            recover_first_edit(&mut s).unwrap();
+        } else {
+            let report = s
+                .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+                .unwrap();
+            assert_eq!(report.skipped, []);
+            let fields: Vec<_> = report.restored.iter().map(|at| at.field).collect();
+            assert_eq!(fields, [Some(F.0)]);
+        }
+        let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+        assert_eq!(row.fields, [(F.0, Value::Int(10))].into());
+    }
+}
+
+#[test]
+fn an_undo_names_a_new_value_that_went_with_its_retired_column() {
+    let f = Fixture::new("retired-new-value");
+    let mut s = with_retired_field(&f, &extended(true), |n| {
+        let mut change = edit(n);
+        let row = &mut change.upserts[0].1;
+        row.field_labels.insert(3, 0);
+        if n == 20 {
+            row.fields.insert(3, Value::Bool(true));
+        }
+        change
+    });
+    let report = s
+        .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+        .unwrap();
+    let fields: Vec<_> = report.restored.iter().map(|at| at.field).collect();
+    assert_eq!(fields, [Some(F.0)]);
+    let skipped: Vec<_> = report.skipped.iter().map(|(at, _)| at.field).collect();
+    assert_eq!(skipped, [Some(3)]);
+    let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+    assert_eq!(row.fields, [(F.0, Value::Int(10))].into());
 }
 
 #[test]
