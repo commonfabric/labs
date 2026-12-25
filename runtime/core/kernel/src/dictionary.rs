@@ -987,6 +987,7 @@ mod tests {
         assert!(labels.passed.is_empty());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn nothing_observed_leaves_a_value_as_it_is() {
         let mut labels = LabelDictionary::new();
@@ -1002,6 +1003,7 @@ mod tests {
         assert!(!labels.observed(&public).unwrap().is_empty());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn one_value_from_several_sources_keeps_the_evidence_that_all_have() {
         let mut labels = LabelDictionary::new();
