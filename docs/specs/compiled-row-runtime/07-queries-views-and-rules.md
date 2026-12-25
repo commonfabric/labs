@@ -800,9 +800,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   person's change. So does one that the chain makes due in another space. An
   evaluation that the creation or another change of an instance started
   (VIEW-63) sends the events of the creator, and those of a person wait for a
-  commit or a read of theirs. An evaluation that no person's act started does
-  not make a request that is held after such an act (VIEW-69). The evaluation
-  for that act makes it, so that the answer goes on with that person's chain.
+  commit or a read of theirs. An evaluation that no person's act started can make
+  a request that is held after such an act (VIEW-69). The answer then goes on
+  with the chain of the person whose act it was.
   The record that fixes the principal (LABEL-99) is the record of the
   instance's creation, or the causing event's own record, beside which the
   firing is written (VIEW-65), so no party chooses it afterwards. The check of

@@ -3,8 +3,13 @@
 
 use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Subscription};
 use crate::{
-    HostResult, auth::did, connectors::Registry, directory::CreationPolicy, lifecycle::now,
-    protocol::ReasonClass, queue::journal,
+    HostResult,
+    auth::did,
+    connectors::Registry,
+    directory::{CreationPolicy, restore},
+    lifecycle::now,
+    protocol::ReasonClass,
+    queue::journal,
 };
 use commonfabric_core_exec::{
     Datum, Reference, Refusal, RowKey, Value, World,
@@ -665,7 +670,17 @@ impl Live {
             }
             if !unanswered.is_empty() {
                 super::event::record_classes(&mut store, &effects.staged_labels)?;
-                crate::directory::restore::replace_causes(&store, &unanswered, reader.cause)?;
+                let act = reader.cause.filter(|began| !began.by_time);
+                restore::replace_causes(&store, &unanswered, act)?;
+                // The answer to what no person's act asks for now goes on with the
+                // chains of the people who still wait to ask (VIEW-90).
+                if let Some(began) = reader.cause.filter(|began| began.by_time) {
+                    for (person, requests) in self.application.asking.of(&unanswered) {
+                        let by_time = false;
+                        restore::record_causes(&store, &requests, Began { person, by_time })?;
+                    }
+                    restore::record_causes(&store, &unanswered, began)?;
+                }
                 let mut outbox = outbox(store)?;
                 let check = OutboxCheck {
                     sinks: self.application.effects.specs(),

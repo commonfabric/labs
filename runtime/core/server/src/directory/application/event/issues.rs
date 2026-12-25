@@ -75,6 +75,41 @@ pub(in crate::directory) struct Unevaluated {
     pub(in crate::directory) refused: bool,
 }
 
+/// What asks again, once the rate allows it, for requests that a person's act
+/// asked for.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Again {
+    /// The scan with this ingress.
+    Scan(u64),
+    /// The rules that a change of this space causes. A later change of the space
+    /// takes the place of the one before it.
+    Rules(SpaceId),
+}
+
+/// The requests over the rate that people wait to ask for. Another evaluation can
+/// make one of them first (VIEW-90).
+#[derive(Default)]
+pub(in crate::directory) struct Asking(BTreeMap<Again, (PrincipalId, BTreeSet<[u8; 32]>)>);
+
+impl Asking {
+    fn set(&mut self, by: Again, person: PrincipalId, requests: BTreeSet<[u8; 32]>) {
+        if requests.is_empty() {
+            self.0.remove(&by);
+        } else {
+            self.0.insert(by, (person, requests));
+        }
+    }
+
+    /// Who waits to ask for which of `requests`.
+    pub(in crate::directory) fn of(
+        &self,
+        requests: &BTreeSet<[u8; 32]>,
+    ) -> Vec<(PrincipalId, BTreeSet<[u8; 32]>)> {
+        let asked = |(person, asked): &(PrincipalId, BTreeSet<_>)| (*person, asked & requests);
+        self.0.values().map(asked).collect()
+    }
+}
+
 /// What led to an evaluation.
 #[derive(Clone, Copy)]
 struct Chain<'a> {
@@ -101,8 +136,8 @@ struct LocalScan {
     /// The requests that a time's chain asks for again, because one was over
     /// the rate.
     requests: BTreeSet<[u8; 32]>,
-    /// The rules that had a request over the rate after a person's act.
-    asking: BTreeSet<u32>,
+    /// The requests over the rate that a person's act asks for.
+    asking: BTreeSet<[u8; 32]>,
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
     failed: BTreeSet<u32>,
@@ -402,8 +437,8 @@ impl Live {
                 self.application
                     .issue_deadlines
                     .insert(ingress, scan.deadline);
-                let asking = (target.instance, scan.asking.clone());
-                self.application.asking.insert(ingress, asking);
+                let (by, asked) = (Again::Scan(ingress), scan.asking.clone());
+                self.application.asking.set(by, event.principal(), asked);
                 continue;
             }
             let actor = event.principal();
@@ -505,8 +540,8 @@ impl Live {
                     "delivered"
                 };
                 if let Some(deadline) = deferred {
-                    let asking = (target.instance, scan.asking.clone());
-                    self.application.asking.insert(ingress, asking);
+                    let (by, asked) = (Again::Scan(ingress), scan.asking.clone());
+                    self.application.asking.set(by, actor, asked);
                     restore::defer_scan(
                         self.core.store().path(),
                         ingress,
@@ -550,7 +585,8 @@ impl Live {
                 restore::release_creator_issues(self.core.store().path(), holder)?;
             }
             self.application.issue_deadlines.remove(&ingress);
-            self.application.asking.remove(&ingress);
+            let by = Again::Scan(ingress);
+            self.application.asking.set(by, actor, BTreeSet::new());
             let mut store = self.core.into_store()?;
             store.write(|w| {
                 commonfabric_core_store::events::complete_internal(
@@ -588,6 +624,8 @@ struct Remote<'a> {
     /// The other spaces that the rules have to read and that had no turn to
     /// give. The rules that need them have not run.
     busy: &'a mut BTreeSet<SpaceId>,
+    /// The requests over the rate that a person's change asks for.
+    asking: &'a mut BTreeSet<[u8; 32]>,
 }
 
 impl Live {
@@ -617,6 +655,7 @@ impl Live {
         let mut unrun = !current;
         let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
+        let mut asking = BTreeSet::new();
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
             let id = instance.instance_id;
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
@@ -666,6 +705,7 @@ impl Live {
                         source: cause.cut.source,
                         held,
                         busy: &mut busy,
+                        asking: &mut asking,
                     }),
                 ),
                 settings,
@@ -675,6 +715,8 @@ impl Live {
                 self.publish_response(target)?;
             }
         }
+        let by = Again::Rules(cause.cut.source);
+        self.application.asking.set(by, actor, asking);
         if let Some(at) = retry {
             return Ok((self, Some(RuleRetry::At(at)), busy));
         }
@@ -1025,19 +1067,6 @@ impl Live {
         now() as i64
     }
 
-    /// When to look again at the requests of a rule that a person's act asks for
-    /// once the rate allows it. Its answer goes on with that person's chain, so an
-    /// evaluation that no act started does not ask first (VIEW-90).
-    fn asked_for_person(&self, instance: [u8; 32], rule: RuleId) -> Option<u64> {
-        let asking = self.application.asking.iter();
-        let deadlines = asking.filter_map(|(ingress, (id, rules))| {
-            let deadline = self.application.issue_deadlines.get(ingress)?;
-            (*id == instance && rules.contains(&rule.0)).then_some(*deadline)
-        });
-        let soon = now().saturating_add(crate::directory::create::RESEND_MS as u64);
-        deadlines.min().map(|deadline| deadline.max(soon))
-    }
-
     /// The creator of `instance` and the server's own session for them, while
     /// they may write to the space and read the instance.
     fn creator(&mut self, instance: [u8; 32]) -> HostResult<Option<(PrincipalId, Arc<Peer>)>> {
@@ -1288,16 +1317,15 @@ impl Live {
                 if let Some(count) = attempt {
                     *count -= 1;
                 }
+                // Those that are under way were taken out above.
+                let asked = requests
+                    .as_ref()
+                    .map_or_else(BTreeSet::new, |r| r.waiting());
                 let missing = requests
                     .as_ref()
                     .map_or_else(Vec::new, |r| r.take_missing());
-                let left = match began.by_time && !missing.is_empty() {
-                    true => self.asked_for_person(instance, id),
-                    false => None,
-                };
-                retry = retry.into_iter().chain(left).min();
                 // Nothing is asked for a creator who has lost access.
-                if !missing.is_empty() && !runner.stopped && left.is_none() {
+                if !missing.is_empty() && !runner.stopped {
                     let reader = Reader {
                         actor,
                         peer,
@@ -1308,13 +1336,12 @@ impl Live {
                     (self, sent, held) =
                         self.send_for_rule(&reader, (instance, installed), &missing, settings)?;
                     changed |= sent;
-                    if held.is_some()
-                        && let Some(scan) = local.as_mut()
-                    {
-                        if !began.by_time {
-                            scan.asking.insert(id.0);
-                        } else if agent {
-                            scan.requests.extend(waiting);
+                    if held.is_some() {
+                        match (&mut local, &mut remote) {
+                            (Some(scan), _) if !began.by_time => scan.asking.extend(asked),
+                            (Some(scan), _) if agent => scan.requests.extend(waiting),
+                            (None, Some(remote)) if !began.by_time => remote.asking.extend(asked),
+                            _ => {}
                         }
                     }
                     retry = retry.into_iter().chain(held).min();

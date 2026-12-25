@@ -17620,7 +17620,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 check_agent_after_answers(people, false, false).await?;
             }
             check_agent_after_answers(&writers, false, true).await?;
-            check_agent_after_answers(&[writer], true, false).await
+            check_agent_after_answers(&[writer], true, false).await?;
+            check_agent_after_answers(&writers, true, true).await
         };
         let mut runtime = tokio::runtime::Builder::new_current_thread();
         let runtime = runtime.enable_all().thread_stack_size(STACK).build();
@@ -17633,7 +17634,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     }
 
     /// Each of `people` adds a row with the same text. With `over_rate`, each adds
-    /// another one at once, while the call may ask the model once in a second.
+    /// another one at once, while the call may ask the model once in an interval.
     /// `leaves` takes the first person's right to write before the answers arrive.
     async fn check_agent_after_answers(
         people: &[(u8, Role)],
@@ -17648,6 +17649,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             members::Subject,
             schema::Value,
         };
+        /// The seconds in which the call may ask once.
+        const INTERVAL: u64 = 3;
         struct Service([u8; 32], Arc<Mutex<Vec<u8>>>);
         impl Connector for Service {
             fn sink_id(&self) -> [u8; 32] {
@@ -17702,7 +17705,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 let personal = commonfabric_core_exec::firing::personal(&rule.principal);
                 if over_rate && !personal {
                     rule.budget.effects = 1;
-                    rule.budget.interval_seconds = 1;
+                    rule.budget.interval_seconds = INTERVAL;
                 }
             }
         })
@@ -17773,6 +17776,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             Ok(())
         })?;
 
+        // Everybody adds their rows in one interval.
+        if over_rate {
+            let past = crate::lifecycle::now() % (INTERVAL * 1000);
+            let wait = INTERVAL * 1000 - past;
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+        }
         let mut steps = 1..;
         for ((_, person, _), _) in &sessions {
             for verb in ["add", "plum"].iter().take(1 + usize::from(over_rate)) {
@@ -17796,8 +17805,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let (_, &at) = live.application.issue_deadlines.first_key_value().unwrap();
             let wait = at.saturating_sub(crate::lifecycle::now()) + 1;
             tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-            turn.slot
-                .update(|live| Ok(live.evaluate_instances(&shared.policy)?.0))?;
+            // After a restart, who waits to ask is read from the store.
+            turn.slot.update(|mut live| {
+                live.application.issue_deadlines.clear();
+                live.application.asking = Default::default();
+                let live = live.drain_issues(None, &shared.policy)?.0;
+                Ok(live.evaluate_instances(&shared.policy)?.0)
+            })?;
         }
         if leaves {
             let ((_, person, _), _) = &sessions[0];

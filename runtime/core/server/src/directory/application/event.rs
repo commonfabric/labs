@@ -51,7 +51,7 @@ type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
 pub(in crate::directory) use issues::RuleRetry;
-pub(super) use issues::{RuleKey, Settled, Unevaluated};
+pub(super) use issues::{Asking, RuleKey, Settled, Unevaluated};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
