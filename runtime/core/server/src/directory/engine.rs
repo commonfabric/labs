@@ -642,6 +642,8 @@ async fn a_non_local_linked_space_in_a_gated_directory_is_busy_not_absent() -> H
             "expected GateRefusal from load_home for {location:?} Home, got: {err}"
         );
         assert!(directory.shared.homes.get(remote).is_none());
+        let waits = location != SpaceLocation::Elsewhere;
+        assert_eq!(directory.shared.home_wait(remote).is_some(), waits);
     }
 
     let sealed_home = SigningKey::from_seed(&[21; 32]).did().digest();
@@ -653,6 +655,17 @@ async fn a_non_local_linked_space_in_a_gated_directory_is_busy_not_absent() -> H
         err.is::<GateRefusal>(),
         "expected GateRefusal for sealed Home: {err}"
     );
+    assert!(directory.shared.home_wait(sealed_home).is_some());
+
+    // 4. A rule waits for a Home that is mounted here, also while the gate does
+    // not know it. After an unmount it goes on without the Home.
+    let mounted = SigningKey::from_seed(&[22; 32]).did().digest();
+    let files = tempfile::tempdir()?;
+    assert_eq!(directory.shared.home_wait(mounted), None);
+    directory.shared.mount(mounted, files.path()).await?;
+    assert!(directory.shared.home_wait(mounted).is_some());
+    directory.shared.unmount(mounted).await?;
+    assert_eq!(directory.shared.home_wait(mounted), None);
     Ok(())
 }
 

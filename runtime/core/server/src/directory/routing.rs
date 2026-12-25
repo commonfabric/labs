@@ -2472,6 +2472,10 @@ impl Shared {
             && !slot.fenced()
         {
             if retryable_wake(&*error) {
+                // The space can open for the next event of the same page.
+                if let Request::View(ClientMessage::Event(m), _) = &request {
+                    peer.await_repeat(&admission, id, &m.client_event_id);
+                }
                 peer.defer(&request);
                 return Ok(());
             }
@@ -2580,7 +2584,10 @@ impl Shared {
                 && let Some(live) = slot.live.as_ref()
                 && !live.settled_event(peer, m, extensions.branch)?
                 && live.inspect_plan(peer, instance, |_, plan| {
-                    super::application::event_reads_home(plan, m.handler)
+                    let sender = peer.access(live) == Some(Role::Sender);
+                    let run = super::engine::invocation(live, peer, m, &self.policy, sender);
+                    let verb = matches!(run, Some(super::engine::Invocation::Export(_)));
+                    super::application::event_reads_home(plan, m.handler, verb)
                 }) == Some(true)
             {
                 peer.await_repeat(&admission, id, &m.client_event_id);

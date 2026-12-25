@@ -246,6 +246,13 @@ fn t_data_24_space_wish_tracks_root_and_binding_and_distinguishes_empty() {
         read(&plan, &data, &mut labels).unwrap_err(),
         Unavailable::Closed(HOLDER)
     );
+    // Only a wish from that space waits for it.
+    let waits = |wish: &ExecutablePlan| {
+        let wish = wish.inputs[&ID].wish.as_ref().unwrap();
+        data.wishes.waits(wish, &viewer)
+    };
+    assert!(waits(&plan));
+    assert!(!waits(&reader(WishSource::Home, INT)));
     let private = Label {
         confidentiality: vec![vec![Atom::User("Alice".into())]],
         ..Default::default()
@@ -503,7 +510,7 @@ fn outcomes<F: FnOnce(&mut commonfabric_core_exec::wish::Sources, [u8; 32])>(
 
     let source = format!(
         r#"
-        import {{ handler, once, pattern, type Default, type PatternState, type Wish }} from "@commonfabric/pattern-language";
+        import {{ handler, isReady, once, pattern, type Default, type PatternState, type Wish }} from "@commonfabric/pattern-language";
         interface State {{ saved: Default<{{ note: string }}[], []>; {wishes} }}
         const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});
         export const Notes = pattern((s: PatternState<State>) => {{
@@ -559,6 +566,20 @@ fn a_rule_waits_for_a_wish_from_a_space_that_cannot_be_opened() {
     let outcomes = outcomes(
         r#"offer?: Wish<string, "space", "profile">"#,
         r#"once(send, { note: s.offer ?? "nobody" }).pending"#,
+        [|sources: &mut Sources, space| sources.close(space, HOLDER)],
+    );
+    assert_eq!(outcomes, [Err(Failure::Waiting)]);
+}
+
+/// The rows of a list take another way than a value.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_rule_waits_for_a_list_from_a_space_that_cannot_be_opened() {
+    use commonfabric_core_exec::{issues::Failure, wish::Sources};
+
+    let outcomes = outcomes(
+        r#"offers: Wish<{ name: string }[], "space", "offers">"#,
+        r#"once(send, { note: isReady(s.offers) ? "some" : "none" }).pending"#,
         [|sources: &mut Sources, space| sources.close(space, HOLDER)],
     );
     assert_eq!(outcomes, [Err(Failure::Waiting)]);
