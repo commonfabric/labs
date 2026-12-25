@@ -2364,9 +2364,9 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
 
     // Pages that open after the removal show the same.
     let app = app.restart(compiled, &signers).await;
-    for viewer in 0..2 {
+    for (viewer, &signer) in signers[..2].iter().enumerate() {
         assert_eq!(texts(&app, viewer), [none; 3], "{viewer}");
-        first_drawing::check(&app.drawn(signers[viewer]).await);
+        first_drawing::check(&app.drawn(signer).await);
     }
     app.shutdown().await;
 }
