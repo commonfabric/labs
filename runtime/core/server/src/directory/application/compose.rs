@@ -1923,7 +1923,7 @@ impl<'a> Trail<'a> {
     /// Goes from `space` to an instance of another space. `live` is what
     /// `space` has open, if a read can come back to it. Returns `None` as
     /// [`Self::enter`] does.
-    pub fn leave<'b>(
+    pub(in crate::directory) fn leave<'b>(
         &self,
         space: Space,
         live: Option<&'b Live>,
