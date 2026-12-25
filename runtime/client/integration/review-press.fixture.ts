@@ -210,6 +210,28 @@ renderer.registerTemplate(
   new Map([...constants, [5, "button"]]),
 );
 
+// A drawing shows the value as the size of a circle.
+renderer.registerTemplate(
+  key(7),
+  template(
+    element("form", [
+      element("svg", [
+        element("circle", [], [
+          ["cx", { kind: "Constant", value: 6 }],
+          ["cy", { kind: "Constant", value: 6 }],
+          ["r", { kind: "Hole", hole: 0 }],
+        ]),
+      ], [["viewBox", { kind: "Constant", value: 7 }]]),
+      element("button", [{ kind: "Text", value: "Pay" }], [
+        ...surface,
+        ["type", { kind: "Constant", value: 5 }],
+      ], [reviewed(1, [0])]),
+    ]),
+    [{ kind: "Attribute" }],
+  ),
+  new Map([...constants, [5, "button"], [6, "50"], [7, "0 0 100 100"]]),
+);
+
 const api = {
   /** Shows that a control waits for the server, at the palest moment. */
   async wait(selector: string) {

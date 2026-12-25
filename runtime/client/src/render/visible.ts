@@ -165,6 +165,18 @@ function boxOf(element: Element, plane: Plane): Box {
   if (element instanceof HTMLElement) {
     return centered(box, plane, element.offsetWidth, element.offsetHeight);
   }
+  if (element instanceof SVGSVGElement && !element.ownerSVGElement) {
+    const style = getComputedStyle(element);
+    const across = [style.borderLeftWidth, style.borderRightWidth];
+    const down = [style.borderTopWidth, style.borderBottomWidth];
+    const add = (sum: number, width: string) => sum + parseFloat(width);
+    return centered(
+      box,
+      plane,
+      across.reduce(add, element.clientWidth),
+      down.reduce(add, element.clientHeight),
+    );
+  }
   const { left, top, right, bottom } = box;
   return around(
     [[left, top], [right, top], [right, bottom], [left, bottom]],
@@ -742,6 +754,14 @@ function drawElement(at: Element): Drawn {
 }
 
 function drawValue(node: Node): Drawn | undefined {
+  if (node instanceof SVGElement && node.ownerSVGElement) {
+    // A shape does not fill its box, so the whole drawing has to show.
+    let drawing = node.ownerSVGElement;
+    while (drawing.ownerSVGElement) drawing = drawing.ownerSVGElement;
+    const isShown = getComputedStyle(node).visibility === "visible" &&
+      opacity(node) >= LEGIBLE;
+    return isShown ? drawElement(drawing) : undefined;
+  }
   if (!(node instanceof Text)) {
     return node instanceof Element ? drawElement(node) : undefined;
   }

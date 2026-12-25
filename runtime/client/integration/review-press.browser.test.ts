@@ -306,6 +306,27 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.expect({ pressed: ["20 euros Ben"] });
   },
 
+  async "a value that a drawing shows"(press, page) {
+    await press.apply([mount(9, 7), setHole(9, 0, "20")]);
+    await press.wait(SETTLED);
+    const pay = page.locator("form > button");
+    const size = "display:block;width:300px;height:40px;margin:140px;";
+    for (const transform of ["none", "rotate(30deg)", "scale(1.5)"]) {
+      // Around the drawing is no space that belongs to it.
+      await press.style("svg", size + "transform:" + transform);
+      await pay.press("Enter");
+      await press.expect({ pressed: ["20"] });
+      await press.cover("circle", "pointer-events:none;background:#fff");
+      await pay.press("Enter");
+      await press.expect(covered);
+      await page.locator("#cover").evaluate((cover) => cover.remove());
+    }
+    await press.style("svg", size);
+    await press.style("circle", "opacity:0");
+    await pay.press("Enter");
+    await press.expect(covered);
+  },
+
   async "a wrapper without a box, whose style has no effect"(press, page) {
     await page.locator("section").evaluate((section) => {
       const wrapper = document.createElement("div");
