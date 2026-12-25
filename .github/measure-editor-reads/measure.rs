@@ -109,81 +109,114 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// The time to open a page, its memory for each of ten people, and the time until
-/// an open page shows a changed title.
+/// An update of a page that shows the first of some notes. Each note reads all the
+/// notes after it, so the number of paths doubles with each note.
 #[tokio::test(flavor = "current_thread")]
-async fn measure_a_page_that_reads_instances() {
-    let cases = [(0usize, false), (1, false), (100, false), (1000, false), (1, true), (100, true), (1000, true)];
-    for (count, linked) in cases {
+async fn measure_a_page_of_notes_that_read_each_other() {
+    const LINKED: &str = r#"
+import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type RequiresOwner} from "@commonfabric/pattern-language";
+type Note = InstanceRef<{title:string}>;
+type State = {title:string;notes:Default<{note:Note}[],[]>};
+const link = handler<RequiresOwner<{note:Note}>,State>(({note},s)=>{s.notes.push({note});});
+const rename = handler<{title:string},State>(({title},s)=>{s.title=title;});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title+s.notes.map(n=>isUnavailable(n.note.title)?" gone":" and").join(""), link:link(s), rename:rename(s)
+}));
+"#;
+    for count in [4usize, 8, 10, 12, 13, 14, 16] {
         for (kind, editing, rooted) in [("editor page", true, false), ("root", false, true), ("ordinary page", false, false)] {
-            let second = if linked { " that each show another" } else { "" };
-            let name = format!("{kind} | {count} instances{second}");
+            let name = format!("linked | {kind} | {count} notes");
             figures(name.clone(), async move {
                 let dir = tempfile::tempdir().unwrap();
-                let mut front = Front::new(dir.path(), &many(editing), NOTE, rooted, false).await;
-                let (app, changing) = (front.app, front.note);
+                let mut front = Front::new(dir.path(), &guarded(front_page(editing)), LINKED, rooted, false).await;
                 let mut owner = front.server.connect(1).await;
-                for (n, viewer) in (3..12u8).enumerate() {
-                    let grant = SpaceVerb::Grant(person(viewer), Role::Reader);
-                    commit(&mut owner, front.spaces[0], 60 + n as u8, grant).await;
+                let mut notes = vec![front.note];
+                for n in 1..count {
+                    notes.push(made(&mut owner, &front, 10_000 + n, None).await);
                 }
-                let linking = pattern(&mut owner, front.spaces[1], LINKING, 80).await;
-                for n in 0..count {
-                    let mut note = if n == 0 { changing } else { made(&mut owner, &front, 10_000 + n, None).await };
-                    if linked {
-                        note = made(&mut owner, &front, 50_000 + n, Some((&linking, note))).await;
+                let mut call = 20_000;
+                for from in (0..count).rev() {
+                    for to in from + 1..count {
+                        let note = front.at(notes[to], &[]).to_string();
+                        calls(&mut front, notes[from], "link", serde_json::json!({ "note": note }), call).await;
+                        call += 1;
                     }
-                    let shown = front.at(note, &[]).to_string();
-                    calls(&mut front, app, "show", serde_json::json!({ "shown": shown }), 20_000 + n).await;
                 }
-                drop(owner);
-
-                // A new server has loaded nothing yet.
-                let Front { server, client, spaces, page, note, card, .. } = front;
-                drop(client);
-                server.stop().await;
-                let server = Server::start(dir.path(), 99).await;
-                let client = Front::client(&server, dir.path()).await;
-                let mut front = Front { server, client, spaces, app, page, note, card };
-                let idle = live();
+                front.show_note(20).await;
                 let start = (std::time::Instant::now(), cpu_ms());
-                let (first_tab, first) = front.read(2).await;
-                let cold = (start.0.elapsed().as_secs_f64() * 1000.0, cpu_ms() - start.1);
-                let shown = contains_value(&first.rows, text("first"));
-                let bytes = first.rows.len() + first.support_rows.len();
-                drop(first);
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                let one = live() - idle;
-                let mut tabs = vec![first_tab];
-                let mut warm = vec![];
-                for viewer in 3..12u8 {
+                if !matches!(front.open(2).await, ServerMessage::First(_)) {
+                    return eprintln!("MEASURE {name} | refused after {:.1} ms", start.0.elapsed().as_secs_f64() * 1000.0);
+                }
+                let opened = (start.0.elapsed().as_secs_f64() * 1000.0, cpu_ms() - start.1);
+                let mut alone = vec![];
+                let alone_cpu = cpu_ms();
+                for n in 0..5 {
                     let start = std::time::Instant::now();
-                    tabs.push(front.read(viewer).await.0);
-                    warm.push(start.elapsed().as_secs_f64() * 1000.0);
+                    calls(&mut front, notes[0], "rename", serde_json::json!({ "title": format!("alone {n}") }), 30_000 + n).await;
+                    alone.push(start.elapsed().as_secs_f64() * 1000.0);
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                let each = (live() - idle - one) / 9.0;
-                tabs.truncate(1);
-                let mut change = String::from("not shown");
-                if shown {
-                    let mut times = vec![];
-                    let start_cpu = cpu_ms();
-                    for n in 0..11 {
-                        let title = format!("changed {n}");
-                        let start = std::time::Instant::now();
-                        calls(&mut front, changing, "rename", serde_json::json!({ "title": title }), 30_000 + n).await;
-                        follows(&mut tabs[0], &title).await;
-                        times.push(start.elapsed().as_secs_f64() * 1000.0);
+                let alone_cpu = (cpu_ms() - alone_cpu) / 5.0;
+                let (mut reader, _) = front.read(2).await;
+                let mut shown = vec![];
+                let shown_cpu = cpu_ms();
+                for n in 0..5 {
+                    let start = std::time::Instant::now();
+                    calls(&mut front, notes[0], "rename", serde_json::json!({ "title": format!("shown {n}") }), 40_000 + n).await;
+                    loop {
+                        let ServerMessage::Frame(frame) = timeout(LIMIT, socket::receive(&mut reader)).await.unwrap() else {
+                            panic!("the page ended")
+                        };
+                        if !frame.deltas.is_empty() {
+                            break;
+                        }
                     }
-                    let cpu = (cpu_ms() - start_cpu) / 11.0;
-                    change = format!("{:.1} ms, {cpu:.1} ms CPU", middle(times));
+                    shown.push(start.elapsed().as_secs_f64() * 1000.0);
                 }
+                let shown_cpu = (cpu_ms() - shown_cpu) / 5.0;
                 eprintln!(
-                    "MEASURE {name} | value {} | first open {:.1} ms, {:.1} ms CPU | next person {:.1} ms | {bytes} bytes | memory {one:.2} MiB, {each:.2} MiB for each further person | one title {change}",
-                    if shown { "shown" } else { "missing" }, cold.0, cold.1, middle(warm)
+                    "MEASURE {name} | open {:.1} ms, {:.1} ms CPU | rename without a page {:.1} ms, {alone_cpu:.1} ms CPU | rename until the page shows it {:.1} ms, {shown_cpu:.1} ms CPU",
+                    opened.0, opened.1, middle(alone), middle(shown)
                 );
             })
             .await;
         }
+    }
+}
+
+/// What an open page does when it is given an instance of a pattern that the space
+/// did not have when it opened.
+#[tokio::test(flavor = "current_thread")]
+async fn measure_a_page_that_gets_a_later_pattern() {
+    for (kind, editing, rooted) in [("editor page", true, false), ("root", false, true), ("root with an editor", true, true), ("ordinary page", false, false)] {
+        let name = format!("later | {kind}");
+        figures(name.clone(), async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut front = Front::new(dir.path(), &front_page(editing), NOTE, rooted, false).await;
+            front.show_note(20).await;
+            let (mut reader, _) = front.read(2).await;
+            let personal = r#"
+import {pattern,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {title:string;mine:PerUser<Default<string,"mine">>};
+export const Page = pattern((s:PatternState<State>)=>({title:s.title+" "+s.mine}));
+"#;
+            let mut owner = front.server.connect(1).await;
+            let place = front.spaces[0];
+            let lock = pattern(&mut owner, place, personal, 30).await;
+            let later = instance(&mut owner, place, &lock, 31, &[("title", text("later"))]).await;
+            front.show(front.app, later, 21).await;
+            loop {
+                let end = match timeout(LIMIT, reader.next()).await {
+                    Err(_) => "nothing arrived".to_string(),
+                    Ok(Some(Ok(Message::Binary(bytes)))) => match ServerMessage::decode(&bytes).unwrap() {
+                        ServerMessage::Frame(frame) if frame.deltas.iter().any(|d| contains_value(&d.delta, text("later mine"))) => "the open page shows the value".into(),
+                        ServerMessage::Frame(_) => continue,
+                        other => format!("the page ended: {other:?}").chars().take(200).collect(),
+                    },
+                    Ok(other) => format!("the connection ended: {other:?}").chars().take(200).collect(),
+                };
+                break eprintln!("MEASURE {name} | {end}");
+            }
+        })
+        .await;
     }
 }

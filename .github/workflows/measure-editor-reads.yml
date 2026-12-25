@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  HEAD: 24a45750c227872a2f0dbc9ec1a32bd20c411d2b
+  HEAD: ebd737d9f643a3b15bf20f538cf7a96bd9af2790
   MAIN: 314a2cb28d67a8be0f228cb266a213d809b0e452
 
 jobs:
