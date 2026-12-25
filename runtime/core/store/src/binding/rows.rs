@@ -234,7 +234,8 @@ impl Snapshot<'_> {
     pub(crate) fn accepts_row(&self, relation: RelationKey, row: &Row) -> Result<bool> {
         let schema = self.catalog.schema(relation)?;
         let mut fields = std::borrow::Cow::Borrowed(&row.fields);
-        Ok(schema.normalize_values(&mut fields).is_ok())
+        let fits = schema.normalize_values(&mut fields, &row.field_labels);
+        Ok(fits.is_ok())
     }
 
     /// Checks whether a new text site can start with no postings.
