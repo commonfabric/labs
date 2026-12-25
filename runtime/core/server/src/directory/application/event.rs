@@ -46,7 +46,7 @@ use commonfabric_core_store::{
 };
 use std::collections::BTreeMap;
 
-use super::compose::{Effects, Trail};
+use super::compose::{Effects, Trail, unavailable_instance};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
@@ -2807,20 +2807,35 @@ impl Execution<'_> {
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
                     let target = self.foreign_instance(&external, id);
+                    // Only a handler that reads what a lookup found needs it (LANG-114).
+                    let wished = !edges.contains(&(id, interface));
+                    let absent = |world: &mut _, audience| {
+                        let reason = live.absence(target);
+                        unavailable_instance(world, plan, id, interface, audience, reason);
+                    };
                     if let Some(target) = target
                         && let Some(directory) = self.application.directory.upgrade()
                         && directory.elsewhere(target.space)
                     {
-                        let edge = (id, interface);
-                        live.project_argument(
+                        let projected = live.project_argument(
                             &directory,
                             peer,
                             &mut host,
                             &verified,
-                            edge,
+                            (id, interface),
                             target,
                             &mut labels,
-                        )?;
+                        );
+                        match projected {
+                            Err(class) if wished => {
+                                // The server of the space can answer later.
+                                if class == ReasonClass::Unavailable {
+                                    host.world.withheld.instance(id, target.space);
+                                }
+                                absent(&mut host.world, labels.public());
+                            }
+                            projected => projected?,
+                        }
                         continue;
                     }
                     let mut audience = labels.public();
@@ -2837,14 +2852,14 @@ impl Execution<'_> {
                         )
                         // An argument does not say that its instance is protected.
                         // A handler could store it where others can read it.
-                        .filter(|_| {
-                            target.is_some()
-                                || !edges.contains(&(id, interface))
-                                || labels.is_public(&audience)
-                        })
+                        .filter(|_| target.is_some() || wished || labels.is_public(&audience))
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
+                        if wished {
+                            absent(&mut host.world, audience);
+                            continue;
+                        }
                         self.application.remote.borrow_mut().missing.clear();
                         return Err(class);
                     }

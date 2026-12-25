@@ -1910,7 +1910,7 @@ impl Live {
     }
 
     /// Why an instance that a view could not project has no values.
-    fn absence(
+    pub(super) fn absence(
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
     ) -> UnavailableReason {
