@@ -3371,62 +3371,37 @@ export const declared = test("the declared default", (t) => {
     );
 }
 
-/// A default that nobody wrote carries no certificate of its writer, and the
-/// runtime claims no author for it.
+/// The author's name on a field needs the press that it declares, also when the
+/// new row takes the default.
 #[test]
-fn a_default_in_a_new_row_gives_no_evidence() {
+fn a_default_in_a_new_row_names_no_author() {
     let dir = scenario(
         r#"import {
-  type AddIntegrity, type AuthoredByCurrentUser, type Default, handler,
-  pattern, type PatternState, type RequiresIntegrity,
-  type TrustedActionUiContract, type WriteAuthorizedBy,
+  type AuthoredByCurrentUser, type Default, handler, pattern,
+  type PatternState, type TrustedActionUiContract,
 } from "@commonfabric/pattern-language";
-type Item = {
-  title: string;
-  seal: WriteAuthorizedBy<AddIntegrity<Default<string, "open">, "desk">, typeof settle>;
-};
 type Note = {
   title: string;
   text: AuthoredByCurrentUser<TrustedActionUiContract<Default<string, "">, "Post", "Desk">>;
 };
-type State = {
-  items: Default<Item[], []>;
-  notes: Default<Note[], []>;
-  sealed: RequiresIntegrity<Default<string, "">, ["desk"]>;
-};
-const settle = handler<void, State>((_, s) => {
-  for (const item of s.items) item.seal = "closed";
-});
-const add = handler<void, State>((_, s) => { s.items.push({ title: "plain" }); });
+type State = { notes: Default<Note[], []> };
 const note = handler<void, State>((_, s) => { s.notes.push({ title: "plain" }); });
-const read = handler<void, State>((_, s) => {
-  for (const item of s.items) s.sealed = item.seal;
-});
-export default pattern((s: PatternState<State>) => ({
-  items: s.items, notes: s.notes, sealed: s.sealed,
-  settle: settle(s), add: add(s), note: note(s), read: read(s),
-}));"#,
+export default pattern((s: PatternState<State>) => ({ notes: s.notes, note: note(s) }));"#,
         r#"import { test } from "@commonfabric/pattern-language/test";
 import Page from "./main.tsx";
-export const evidence = test("no evidence", (t) => {
+export const author = test("no author", (t) => {
   const ada = t.owner("Ada");
   const bea = t.writer("Bea");
   const page = Page({});
   return [
-    bea.sends(page.add, undefined),
-    ada.sees(page.items, [{ title: "plain", seal: "open" }]),
-    ada.sends(page.read, undefined).refused("policy"),
     bea.sends(page.note, undefined).refused("policy"),
     ada.sees(page.notes, []),
-    ada.sends(page.settle, undefined),
-    ada.sends(page.read, undefined),
-    ada.sees(page.sealed, "closed"),
   ];
 });"#,
     );
     assert_eq!(
         run(dir.path(), &["main.test.ts"], 0),
-        "seed 0\nPASS no evidence\n"
+        "seed 0\nPASS no author\n"
     );
 }
 

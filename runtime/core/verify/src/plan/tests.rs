@@ -257,6 +257,47 @@ fn a_new_row_can_leave_out_a_field_with_a_default() {
         instructions[1] = instruction(Some(ROW), Operation::Copy { value: ValueId(3) });
         instructions.push(creation(ValueId(4)));
     });
+
+    // A nested block receives the record too, and can only create the row.
+    let next = |arguments| Exit::Branch {
+        target: Branch {
+            depth: 0,
+            kind: BranchKind::Continue,
+            arguments,
+        },
+    };
+    plan.functions[0].body.instructions[1] = instruction(
+        None,
+        Operation::Loop {
+            initial: vec![ValueId(3), ValueId(0)],
+            body: Box::new(Block {
+                parameters: vec![ROW, ROW],
+                result: None,
+                instructions: vec![creation(ValueId(0))],
+                exit: next(vec![ValueId(0), ValueId(1)]),
+            }),
+        },
+    );
+    let refused = |reason, change: &dyn Fn(&mut Block)| {
+        mutation(&plan, reason, |plan| {
+            let Operation::Loop { body, .. } =
+                &mut plan.functions[0].body.instructions[1].operation
+            else {
+                unreachable!()
+            };
+            change(body);
+        });
+    };
+    refused(OperandType, &|body| {
+        body.instructions = vec![instruction(
+            Some(ROW),
+            Operation::Copy { value: ValueId(0) },
+        )];
+    });
+    // The second parameter was a complete record in the first iteration.
+    refused(LoopSignature, &|body| {
+        body.exit = next(vec![ValueId(0), ValueId(0)]);
+    });
 }
 
 #[test]

@@ -117,6 +117,9 @@ fn require_reference_origin(sources: u128) -> Check {
 struct Frame<'a> {
     body: &'a Block,
     looping: bool,
+
+    /// Which parameters can hold an incomplete record of a new row.
+    partial: Vec<bool>,
     exit_locals: Option<Locals>,
     exit_provenance: Option<Provenance>,
 }
@@ -307,6 +310,7 @@ impl<'p> Body<'_, 'p> {
         frames.push(Frame {
             body: block,
             looping,
+            partial: arguments.iter().map(|v| v.tag == Tag::Partial).collect(),
             exit_locals: None,
             exit_provenance: None,
         });
@@ -470,7 +474,19 @@ impl<'p> Body<'_, 'p> {
             }
             BranchKind::Continue => {
                 require(frame.looping, LoopSignature)?;
-                check.arguments(&branch.arguments, &frame.body.parameters, LoopSignature)?;
+                let values = check.block_arguments(
+                    &branch.arguments,
+                    &frame.body.parameters,
+                    LoopSignature,
+                )?;
+                // The body was checked for the first iteration's arguments.
+                require(
+                    values
+                        .iter()
+                        .zip(&frame.partial)
+                        .all(|(value, partial)| *partial || value.tag != Tag::Partial),
+                    LoopSignature,
+                )?;
             }
         }
         Ok(())
@@ -562,7 +578,7 @@ impl<'p> Body<'_, 'p> {
             }
             Operation::Loop { initial, body } => {
                 require(body.result == check.result, LoopSignature)?;
-                let mut values = check.arguments(initial, &body.parameters, LoopSignature)?;
+                let mut values = check.block_arguments(initial, &body.parameters, LoopSignature)?;
                 // Later iterations can receive any compatible argument or
                 // local reference, except where every iteration passes on the
                 // reference it received.
@@ -580,7 +596,9 @@ impl<'p> Body<'_, 'p> {
                             (origins | self.parameter_origins | UNBOUND).into()
                         };
                     }
-                    value.tag = Tag::Unknown;
+                    if value.tag != Tag::Partial {
+                        value.tag = Tag::Unknown;
+                    }
                 }
                 for (assigned, &ty) in locals.iter_mut().zip(&self.function.locals) {
                     if let Some(assigned) = assigned
@@ -619,7 +637,7 @@ impl<'p> Body<'_, 'p> {
         for (arm, refinement) in arms {
             require(arm.body.result == check.result, BranchSignature)?;
             let mut args =
-                check.arguments(&arm.arguments, &arm.body.parameters, BranchSignature)?;
+                check.block_arguments(&arm.arguments, &arm.body.parameters, BranchSignature)?;
             for (&id, arg) in arm.arguments.iter().zip(&mut args) {
                 if let Some((source, tag)) = refinement
                     && id == source
@@ -774,7 +792,9 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         Ok(value.map_or_else(Provenance::default, |value| value.provenance))
     }
 
-    fn arguments(
+    /// Reads the arguments of a block, which receives an incomplete record of a
+    /// new row together with the other values in scope.
+    fn block_arguments(
         &self,
         ids: &[ValueId],
         types: &[TypeId],
@@ -783,10 +803,24 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         require(ids.len() == types.len(), rejection)?;
         let mut values = Vec::with_capacity(ids.len());
         for (&id, &ty) in ids.iter().zip(types) {
-            let value = self.value(id)?;
+            let value = self.slot(id).ok_or(UndefinedValue(id))?;
             require(value.ty == ty, rejection)?;
             values.push(*value);
         }
+        Ok(values)
+    }
+
+    fn arguments(
+        &self,
+        ids: &[ValueId],
+        types: &[TypeId],
+        rejection: Failure,
+    ) -> Check<Vec<Value>> {
+        let values = self.block_arguments(ids, types, rejection)?;
+        require(
+            values.iter().all(|value| value.tag != Tag::Partial),
+            OperandType,
+        )?;
         Ok(values)
     }
 
