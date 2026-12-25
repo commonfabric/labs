@@ -141,7 +141,7 @@ impl Desk {
         assert!(matches!(saved.0, SaveResult::Accepted { .. }), "{saved:?}");
     }
 
-    fn file(&self) -> std::path::PathBuf {
+    pub(super) fn file(&self) -> std::path::PathBuf {
         sharded_path(&self.dir.path().join("directory/data"), self.space.0).join("space.sqlite")
     }
 

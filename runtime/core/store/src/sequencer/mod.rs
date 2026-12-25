@@ -366,7 +366,9 @@ pub struct BatchReport {
 impl BatchReport {
     /// Returns the report of a commit that its caller applies to its own
     /// state. The sequencer records a commit above the page bound as refused
-    /// (STORE-83), and that is an error here.
+    /// (STORE-83), and that is an error here. A signed act of the space
+    /// ([`Sequencer::submit_space`]) has the reason of any refusal in its
+    /// receipt, and the caller reads it there.
     pub fn require_accepted(self) -> Result<Self> {
         if self.accepted > 0 {
             return Ok(self);
@@ -1156,6 +1158,11 @@ impl<'a> Sequencer<'a> {
                 derived: BTreeMap::new(),
             };
             let mut overlay = handler.run(&event, &mut view)?;
+            if overlay.commit_decision.applied() && !fits_tables(snapshot, &overlay) {
+                overlay
+                    .commit_decision
+                    .refuse(RefusalReason::class(ReasonClass::Unavailable));
+            }
             if overlay.commit_decision.applied()
                 && let Some(limits) = overlay.sender_limits
                 && !snapshot.fits_sender(
@@ -1306,6 +1313,20 @@ pub(crate) fn image_error(error: image::Error) -> Error {
     }
 }
 
+/// Whether each row of the event fits its table. The limits of a sender and the
+/// commit would fail the whole batch for one that does not.
+fn fits_tables(base: &Snapshot<'_>, overlay: &EventOverlay) -> bool {
+    let mut causes = overlay.upserts.iter().filter_map(|(key, row)| {
+        let cause = base.misfit(*key, row)?;
+        Some((key.relation.0, cause))
+    });
+    let Some((relation, cause)) = causes.next() else {
+        return true;
+    };
+    eprintln!("Refused an event: {cause} (relation {relation})");
+    false
+}
+
 fn decide(
     event: &QueuedEvent,
     view: &OverlayView<'_>,
@@ -1320,14 +1341,7 @@ fn decide(
             return Ok(Some(RefusalReason::class(ReasonClass::Guard)));
         }
     }
-    let base = view.base.snapshot();
-    for (key, row) in &overlay.upserts {
-        if let Some(cause) = base.misfit(*key, row) {
-            eprintln!("Refused an event: {cause} (relation {})", key.relation.0);
-            return Ok(Some(RefusalReason::class(ReasonClass::Unavailable)));
-        }
-    }
-    if base.holds_foreign_file(
+    if view.base.snapshot().holds_foreign_file(
         overlay
             .upserts
             .iter()

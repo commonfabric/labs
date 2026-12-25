@@ -28,7 +28,8 @@ use commonfabric_core_store::{
     schema::{BlobRef, Index, RelationKey, Value, outcome::ReasonClass},
     search,
     sequencer::{
-        BatchLimits, BatchOptions, EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer,
+        BatchLimits, BatchOptions, BatchReport, EventOverlay, OutboxEntry, OverlayView,
+        QueuedEvent, Sequencer,
     },
     space::Genesis,
 };
@@ -228,6 +229,10 @@ fn submit(s: &mut Store, ingress: u64, overlay: EventOverlay) -> EventOutcome {
 }
 
 fn submit_input(s: &mut Store, input: QueuedEvent, overlay: EventOverlay) -> EventOutcome {
+    report(s, input, overlay).outcomes.remove(0).1
+}
+
+fn report(s: &mut Store, input: QueuedEvent, overlay: EventOverlay) -> BatchReport {
     let mut overlay = Some(overlay);
     Sequencer::open(s, BatchLimits::default())
         .unwrap()
@@ -237,9 +242,6 @@ fn submit_input(s: &mut Store, input: QueuedEvent, overlay: EventOverlay) -> Eve
             BatchOptions::default(),
         )
         .unwrap()
-        .outcomes
-        .remove(0)
-        .1
 }
 
 fn location(id: u8, field: Option<u32>) -> Location {
@@ -822,6 +824,39 @@ fn sender(mut overlay: EventOverlay, limits: SenderLimits) -> EventOverlay {
     overlay
 }
 
+/// The plan of a later version, which adds a required column.
+fn added_column() -> ExecutablePlan {
+    let mut p = plan();
+    let fields = &mut p.relations.get_mut(&R.relation).unwrap().fields;
+    let mut added = fields[&FieldId(2)].clone();
+    added.ty.optional = false;
+    added.default = Some(plan::ConstantId(0));
+    fields.insert(FieldId(4), added);
+    p.constants.push(plan::Constant::Value {
+        ty: TypeId(0),
+        value: plan::Literal::Int { value: 42 },
+    });
+    p
+}
+
+/// LIFE-15. An instance that keeps its version writes such a row.
+#[test]
+fn a_row_without_a_required_column_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    s.install_plan(&added_column()).unwrap();
+    for (ingress, limits) in [(1, None), (2, Some(SenderLimits::default()))] {
+        let mut overlay = writes(vec![row(1, 1)], &[]);
+        overlay.sender_limits = limits;
+        let report = report(&mut s, event(ingress), overlay);
+        let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unavailable));
+        assert_eq!(report.outcomes, [(ingress, refused)]);
+        let required = report.require_accepted();
+        assert!(matches!(required, Err(binding::Error::Format(_))));
+    }
+    assert!(get(&s, 1).is_none());
+}
+
 #[test]
 fn t_share_10_added_columns_charge_the_same_bytes_as_explicit_values() {
     let dir = tempfile::tempdir().unwrap();
@@ -834,17 +869,7 @@ fn t_share_10_added_columns_charge_the_same_bytes_as_explicit_values() {
         )
         .applied()
     );
-    let mut p = plan();
-    let fields = &mut p.relations.get_mut(&R.relation).unwrap().fields;
-    let mut added = fields[&FieldId(2)].clone();
-    added.ty.optional = false;
-    added.default = Some(plan::ConstantId(0));
-    fields.insert(FieldId(4), added);
-    p.constants.push(plan::Constant::Value {
-        ty: TypeId(0),
-        value: plan::Literal::Int { value: 42 },
-    });
-    s.install_plan(&p).unwrap();
+    s.install_plan(&added_column()).unwrap();
 
     // Each row has a 96-byte header, one visibility class, two integer
     // slots with field IDs and one explicit field label.

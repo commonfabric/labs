@@ -78,13 +78,7 @@ async fn gets(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, t
 }
 
 /// Reads an exported number of an instance.
-pub(super) async fn shows(
-    desk: &mut Desk,
-    target: Space,
-    name: &str,
-    branch: Option<u64>,
-    number: u32,
-) {
+async fn shows(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, number: u32) {
     let view = exported(desk, target, name).await.unwrap();
     let read = rows(&mut desk.owner, target, view, branch).await;
     assert_value(&read, Value::Number(f64::from(number).to_bits()));
