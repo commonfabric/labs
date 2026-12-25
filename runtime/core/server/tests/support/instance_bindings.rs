@@ -10082,82 +10082,77 @@ async fn made(
     (instance(owner, place, &lock, n + 1, inputs).await, lock)
 }
 
-/// An event can change a person and then read a card that shows them. What the card
-/// passes on is the same in every space of the card. After an event that fails, nobody
-/// reads what it has written.
+/// A page that shows a card. Its handler reads the card too, so the directory composes the
+/// page and follows the card back into the page's space.
+const SHOWS_A_CARD: &str = r#"
+import {handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type State = {card:InstanceRef<{author:string}>;note:Default<string,"">};
+const copy = handler<{},State>((_,s)=>{s.note=s.card.author;});
+export const Page = pattern((s:PatternState<State>)=>({
+    copy:copy(s), [UI]:<p>{isUnavailable(s.card.author) ? "nothing" : s.card.author}</p>
+}));
+"#;
+
+/// An event can change a value and read a card that passes it on. What the handler reads is
+/// the same in every space of the card. After an event that fails, nobody reads what it has
+/// written.
 #[tokio::test]
 async fn a_read_back_in_an_event_is_the_same_in_every_space() {
     use super::part_lookups::{Tab, paints};
 
-    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
-    let board_source = r#"
-import {handler,pattern,type Confidential,type Default,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+    let (dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let source = r#"
+import {handler,isUnavailable,pattern,UI,type Confidential,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
-type State = {card:InstanceRef<{author:string}>;seen:Confidential<Default<string,"nobody">,Owner>};
-const note = handler<{},State>((_,s)=>{s.seen=s.card.author;});
-const fail = handler<{},State>((_,s)=>{s.seen=s.card.author;if(s.card.author!=="") throw new Error("Not today.");});
-type Board = {seen:Confidential<string,Owner>;note:Verb<{}>;fail:Verb<{}>};
-export const Page = pattern((s:PatternState<State>):Board=>({seen:s.seen,note:note(s),fail:fail(s)}));
+type Card = InstanceRef<{author:string}>;
+type State = {name:string;card?:Card;seen:Confidential<Default<string,"nobody">,Owner>};
+const connect = handler<{card:Card},State>(({card},s)=>{s.card=card;});
+const take = handler<{},State>((_,s)=>{
+    s.name="Grace";
+    s.seen=s.card===undefined ? "no card" : isUnavailable(s.card.author) ? "nothing" : s.card.author;
+});
+const fail = handler<{},State>((_,s)=>{
+    s.name="Eve";
+    s.seen=s.card===undefined ? "no card" : isUnavailable(s.card.author) ? "nothing" : s.card.author;
+    if(s.name!=="") throw new Error("Not today.");
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    name:s.name, connect:connect(s), take:take(s), fail:fail(s),
+    [UI]:<div><p>{"is "+s.name}</p><p>{"saw "+s.seen}</p></div>
+}));
 "#
     .replace("OWNER", &did(&id(1)));
-    let page_source = r#"
-import {handler,pattern,UI,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
-type State = {
-    person:InstanceRef<{rename:Verb<{name:string}>}>;
-    board:InstanceRef<{seen:string;note:Verb<{}>;fail:Verb<{}>}>;
-    card:InstanceRef<{author:string}>;
-};
-const passes = handler<{},State>((_,s)=>{s.person.rename({name:"Grace"});s.board.note({});});
-const fails = handler<{},State>((_,s)=>{s.person.rename({name:"Eve"});s.board.fail({});});
-export const Page = pattern((s:PatternState<State>)=>({
-    passes:passes(s), fails:fails(s),
-    [UI]:<div><p>{"by "+s.card.author}</p><p>{"saw "+s.board.seen}</p></div>
-}));
-"#;
-    let texts = [
-        "by Ada",
-        "by Grace",
-        "by Eve",
-        "saw nobody",
-        "saw Ada",
-        "saw Grace",
-        "saw Eve",
-    ];
+    let names = ["Ada", "Eve", "Grace"];
+    let shown = |painted: &[u8]| {
+        let is = names
+            .into_iter()
+            .filter(|name| paints(painted, &format!("is {name}")));
+        let is: Vec<_> = is.collect();
+        let saw = ["nobody", "nothing", "no card"].into_iter().chain(names);
+        let saw = saw.filter(|name| paints(painted, &format!("saw {name}")));
+        (is, saw.collect::<Vec<_>>())
+    };
     let mut seen = vec![];
     for (place, n) in [(near, 100), (middle, 120)] {
-        let (person, _) = made(&mut owner, near, RENAMED, n, &[("name", text("Ada"))]).await;
-        let inputs = [("person", reference(&server, place, person))];
+        let (page, lock) = made(&mut owner, near, &source, n, &[("name", text("Ada"))]).await;
+        let inputs = [("person", reference(&server, place, page))];
         let (card, _) = made(&mut owner, place, AUTHOR, n + 2, &inputs).await;
-        let of_card = ("card", reference(&server, near, card));
-        let inputs = [of_card.clone()];
-        let (board, _) = made(&mut owner, near, &board_source, n + 4, &inputs).await;
-        let inputs = [
-            ("person", Value::Ref(person.1)),
-            ("board", Value::Ref(board.1)),
-            of_card,
-        ];
-        let (page, lock) = made(&mut owner, near, page_source, n + 6, &inputs).await;
-        let (mut tab, painted) = Tab::open(&server, "the open page", page, &lock).await;
+        call_connect(&server, dir.path(), near, page, card).await;
+        let inputs = [("card", reference(&server, near, card))];
+        let (other, other_lock) = made(&mut owner, near, SHOWS_A_CARD, n + 4, &inputs).await;
         let mut steps = vec![];
-        let mut paint = |painted: &[u8]| {
-            let shown = texts.into_iter().filter(|text| paints(painted, text));
-            steps.push(shown.collect::<Vec<_>>());
-        };
-        paint(&painted);
-        for (n, verb) in [(n + 8, "fails"), (n + 9, "passes")] {
+        for (n, verb, name) in [(n + 6, "fail", "Ada"), (n + 7, "take", "Grace")] {
             let event = unit_event(&mut owner, page, verb, n).await;
-            invoke_when_free(&mut owner, event).await;
+            let outcome = invoke_when_free(&mut owner, event).await;
+            let committed = matches!(outcome.outcomes[0].kind, Outcome::Committed { .. });
+            assert_eq!(committed, verb == "take", "{verb}: {outcome:?}");
             let (_, painted) = Tab::open(&server, verb, page, &lock).await;
-            paint(&painted);
+            steps.push(shown(&painted));
+            assert_eq!(steps.last().unwrap().0, [name], "{verb}: {steps:?}");
+            // Another reader follows the card back to the page.
+            shows(open(&server, 2, other, &other_lock).await, name);
         }
-        let last = steps.last().unwrap().clone();
-        assert_eq!(last.first(), Some(&"by Grace"), "{steps:?}");
-        assert!(
-            !steps[1].iter().any(|text| text.ends_with("Eve")),
-            "{steps:?}"
-        );
-        // The page that stayed open follows.
-        tab.follow("the open page", vec!["by Grace"]).await;
+        assert_eq!(steps[0].1, ["nobody"], "{steps:?}");
         seen.push(steps);
     }
     assert_eq!(seen[0], seen[1]);
@@ -10170,12 +10165,6 @@ export const Page = pattern((s:PatternState<State>)=>({
 async fn a_value_that_is_read_back_is_for_the_readers_of_both_spaces() {
     let (_dir, server, mut owner, [near, _, far]) = three_spaces().await;
     let elsewhere = (id(13), create(&mut owner, &genesis(13, 1, 8)).await);
-    let page_source = r#"
-import {isUnavailable,pattern,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{card:InstanceRef<{author:string}>}>)=>({
-    [UI]:<p>{isUnavailable(s.card.author) ? "nothing" : s.card.author}</p>
-}));
-"#;
     for (space, reader, n) in [(near, 4, 90), (far, 3, 91), (elsewhere, 5, 92)] {
         let grant = SpaceVerb::Grant(person(reader), Role::Reader);
         commit(&mut owner, space, n, grant).await;
@@ -10186,7 +10175,7 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{author:string}>}>
         let inputs = [("person", address(&server, person))];
         let (card, _) = made(&mut owner, place, AUTHOR, n + 2, &inputs).await;
         let inputs = [("card", address(&server, card))];
-        let (page, lock) = made(&mut owner, near, page_source, n + 4, &inputs).await;
+        let (page, lock) = made(&mut owner, near, SHOWS_A_CARD, n + 4, &inputs).await;
         let first = shows(open(&server, 1, page, &lock).await, "bound");
         let of_card = if place == far {
             &[1, 2, 3][..]
