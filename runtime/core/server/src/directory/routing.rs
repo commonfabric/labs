@@ -19224,6 +19224,40 @@ export const Watcher=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// Two presses change the board before the rule that reads it can run. The
+    /// rule runs once for both, so both began what it sends.
+    #[tokio::test]
+    async fn a_rule_that_answers_two_changes_has_the_presses_of_both() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let (board, [watcher, _]) = watched_board(&directory, &peer).await?;
+        let mut rules = shared.turn(watcher.id).await.unwrap();
+        rules.slot.wake(shared, watcher.id)?;
+        let mut turn = shared.turn(board.id).await.unwrap();
+        for event in [2, 3] {
+            board.act(shared, &mut turn, (event, &peer), "add", None)?;
+        }
+        drop(turn);
+        let waiting = || shared.catalog.waiting_rules(watcher.id, board.id);
+        for (rule, press) in waiting()?.iter().zip(["first", "second"]) {
+            shared.catalog.keep_presses(rule.id, &[press.into()])?;
+        }
+        let attempt = Attempt::new((watcher.id, board.id));
+        let held = [watcher.id].into();
+        rules
+            .slot
+            .update(|live| Ok(attempt.fire(shared, live, &held)?.0))?;
+        // The queue keeps both changes until the evaluation is settled.
+        let waiting = waiting()?.into_iter().map(|rule| rule.writer.presses);
+        let waiting: Vec<_> = waiting.collect();
+        assert_eq!(waiting, [vec!["first"], vec!["second", "first"]]);
+        drop(rules);
+        rules_have_run(shared).await
+    }
+
     /// Two people change the board one after the other. The rule was to run for
     /// the first change, and reads what the second one left.
     #[tokio::test]
