@@ -106,6 +106,7 @@ def fill(cf, pattern, shape, size):
     finally:
         d.stop()
     open(f'{work}/app', 'w').write(app)
+    open(f'{work}/words', 'w').write(' '.join(words))
     open(f'{work}/{OLD_PORT}', 'w').write(port)
     shutil.rmtree(f'{work}/journal', ignore_errors=True)
     shutil.rmtree(f'{STORES}/{shape}-{size}', ignore_errors=True)

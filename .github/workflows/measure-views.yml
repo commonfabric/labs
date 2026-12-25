@@ -36,7 +36,7 @@ jobs:
             (cd runtime/core && cargo build --locked --release -p commonfabric-core-cf --bin cf)
             cp runtime/core/target/release/cf "$RUNNER_TEMP/out/cf-${side%%:*}"
           done
-          git checkout --detach 45b5ae79088a286afd763bfd566a56612daead2d
+          git checkout --detach 432ec10fe02d2a96265bd0d51e17d0369c2ecb3c
           mkdir -p runtime/core/store/examples
           cp "$RUNNER_TEMP/measure/catchup.rs" runtime/core/store/examples/catchup.rs
           (cd runtime/core && cargo build --locked --release -p commonfabric-core-store --features commonfabric-core-store/server --example catchup)
