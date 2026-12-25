@@ -812,7 +812,10 @@ pub fn decode_rows(
         let mut fields = Vec::with_capacity(row.fields.len());
         for (id, value) in row.fields {
             let id = FieldId(id);
-            let field = definition.fields.get(&id).ok_or(Refusal::InvalidInput)?;
+            // The table can have fields of a later plan than this one.
+            let Some(field) = definition.fields.get(&id) else {
+                continue;
+            };
             let field_label = label(
                 row.field_labels
                     .get(&id.0)
@@ -829,7 +832,7 @@ pub fn decode_rows(
         let populated = fields.len();
         for (id, class) in row.field_labels {
             if !definition.fields.contains_key(&FieldId(id)) {
-                return Err(Refusal::InvalidInput);
+                continue;
             }
             if fields[..populated]
                 .binary_search_by_key(&FieldId(id), |(key, _)| *key)
