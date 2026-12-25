@@ -9,27 +9,42 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   everyday:
     runs-on: macos-latest
     timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
-      - name: Measure
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Check out the branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 200
+
+      - name: Build the store's measuring program
         run: |
-          gh run download 51693147223 --repo "$GITHUB_REPOSITORY" --name measurement-only-identifiers --dir "$RUNNER_TEMP/bin"
-          chmod +x "$RUNNER_TEMP/bin/everyday"
+          cp measure/everyday.rs "$RUNNER_TEMP/everyday.rs"
+          git checkout --detach 7d2322daf8
+          cd runtime/core
+          mkdir -p store/examples
+          cp "$RUNNER_TEMP/everyday.rs" store/examples/everyday.rs
+          cargo build --locked --release -p commonfabric-core-store --features commonfabric-core-store/server --example everyday
+
+      - name: Measure
+        shell: bash
+        run: |
+          set -o pipefail
+          program=runtime/core/target/release/examples/everyday
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
           for rows in 1000 40000 215000; do
             for run in 1 2; do
               for mode in random timed; do
                 rm -rf "$RUNNER_TEMP/store"
-                "$RUNNER_TEMP/bin/everyday" "$RUNNER_TEMP/store" "$rows" "$mode" | sed "s/^/FIGURE $run /"
+                "$program" "$RUNNER_TEMP/store" "$rows" "$mode" | sed "s/^/FIGURE $run /"
               done
             done
           done
           rm -rf "$RUNNER_TEMP/store"
-          "$RUNNER_TEMP/bin/everyday" "$RUNNER_TEMP/store" 40000 mixed | sed "s/^/FIGURE 1 /"
+          "$program" "$RUNNER_TEMP/store" 40000 mixed | sed "s/^/FIGURE 1 /"
