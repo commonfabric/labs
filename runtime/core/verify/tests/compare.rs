@@ -818,7 +818,7 @@ fn an_embedded_pattern_that_receives_other_data_is_listed() {
         // The columns are read by the functions of the page's query.
         assert!(!differences(&with(&column(FIELD)), &with(&column(FieldId(20)))).is_empty());
     }
-    let found = between(&in_use(&column(FIELD)), &plan());
+    let found = between(&in_use(&column(FIELD)), &with_two_handlers());
     assert_eq!(found, [(Reads, "embedded pattern", Some(13))]);
 
     // The page can bind what the use bound before.
