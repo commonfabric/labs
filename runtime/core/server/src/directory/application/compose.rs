@@ -2306,11 +2306,16 @@ impl Live {
             }) {
                 continue;
             }
-            let withdraw = |edges: &[Edge], current: &mut Projection, world: &mut World| {
+            // An instance that failed while another request used a space can be
+            // `busy`. Its arguments are then withheld too, so this comes before them.
+            let withdraw = |edges: &[Edge], current: &mut Projection, world: &mut World, busy| {
                 for (_, _, interface) in edges {
                     let known = existence.clone();
                     let reason = UnavailableReason::Error;
                     unavailable_instance(world, &d.plan, id, *interface, known, reason);
+                    if busy {
+                        self.withhold_busy(world, id, None);
+                    }
                     program
                         .external_arguments(id, *interface, &mut current.labels, world)
                         .ok()?;
@@ -2321,7 +2326,7 @@ impl Live {
                 Ok(provider) => provider,
                 Err(reason) => {
                     self.application.unreadable(id, target.hash, reason);
-                    withdraw(&edges, current, &mut members.host.world)?;
+                    withdraw(&edges, current, &mut members.host.world, false)?;
                     continue;
                 }
             };
@@ -2334,7 +2339,7 @@ impl Live {
             if !unfit.is_empty() {
                 let given = provider.declaration();
                 crate::exec_core::diagnostics::unfit(&Unfit::new(&d.plan, &given.plan));
-                withdraw(&unfit, current, &mut members.host.world)?;
+                withdraw(&unfit, current, &mut members.host.world, false)?;
             }
             if edges.is_empty() {
                 continue;
@@ -2343,8 +2348,7 @@ impl Live {
                 execution.composed(peer, &target, true, &mut current.labels, &trail)
             });
             let Some(nested) = nested else {
-                withdraw(&edges, current, &mut members.host.world)?;
-                self.withhold_busy(&mut members.host.world, id, None);
+                withdraw(&edges, current, &mut members.host.world, true)?;
                 continue;
             };
             let read = (&target, id, &existence);
@@ -2362,8 +2366,7 @@ impl Live {
                 members
                     .exports
                     .retain(|(instance, _, _), _| *instance != id);
-                withdraw(&edges, current, &mut members.host.world)?;
-                self.withhold_busy(&mut members.host.world, id, None);
+                withdraw(&edges, current, &mut members.host.world, true)?;
             }
         }
         let Composed {
