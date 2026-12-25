@@ -680,84 +680,91 @@ pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
     parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
 }
 
-/// Whether an event of this handler can change who has a role in a space with these
-/// `plans`. An instance can take the people of a role from a field of another one, so
-/// each field that holds a person counts, whether or not its own plan has a role.
-pub(crate) fn may_change_a_role<'a, P: Iterator<Item = &'a ExecutablePlan>>(
+/// The fields that say who has a role in an instance: its own ones, and those of
+/// another instance that an input is linked to.
+pub(crate) fn role_fields(
+    plan: &ExecutablePlan,
+    lock: Option<&[u8]>,
+    bindings: &BTreeMap<InputId, Binding>,
+    instance: [u8; 32],
+) -> Vec<([u8; 32], FieldUse)> {
+    let own = role_places(plan, lock, bindings).into_values().flatten();
+    let own = own.map(|place| (instance, place));
+    let linked = parameters(plan).filter_map(|parameter| {
+        let AtomParameter::Input { input } = parameter else {
+            return None;
+        };
+        let Source::Reference(edge) = &bindings.get(input)?.source else {
+            return None;
+        };
+        let place = FieldUse {
+            relation: RelationId(edge.relation),
+            field: FieldId(edge.field),
+        };
+        Some((edge.instance, place))
+    });
+    own.chain(linked).collect()
+}
+
+/// Whether an event of this handler can change who has a role. `names_people` tells
+/// whether a field of the handler's own instance is one of the [`role_fields`]. The
+/// plan does not say which instance a call reaches, so a call always counts.
+pub(crate) fn may_change_a_role(
     plan: &ExecutablePlan,
     handler: HandlerId,
-    plans: impl Fn() -> P,
+    names_people: impl Fn(FieldUse) -> bool,
 ) -> bool {
-    let Some(handler) = plan.handlers.get(&handler) else {
-        return false;
-    };
-    let writes = may_write_a_person(plan, handler);
-    // An event also runs the handlers that it sends to.
-    let sends = !handler.effects.sends.is_empty();
-    let writer = |plan: &ExecutablePlan| {
-        let mut handlers = plan.handlers.values();
-        handlers.any(|handler| may_write_a_person(plan, handler))
-    };
-    (writes || sends) && plans().any(uses_roles) && (writes || plans().any(writer))
-}
-
-/// Whether a handler can change or remove a stored field that holds a person. A new
-/// row does not count, because nothing refers to it yet.
-fn may_write_a_person(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
-    let effects = &handler.effects;
-    let fields = |relation: &RelationId| plan.relations.get(relation).map(|r| &r.fields);
-    let written = |place: &FieldUse| {
-        let field = fields(&place.relation).and_then(|fields| fields.get(&place.field));
-        field.is_none_or(|field| holds_a_person(plan, field.ty.ty))
-    };
-    let removed = |relation: &RelationId| {
-        let mut fields = fields(relation).into_iter().flat_map(|f| f.values());
-        fields.any(|field| holds_a_person(plan, field.ty.ty))
-    };
-    let passed = |parameter: &ParameterId| {
-        let input = handler.state.get(parameter);
-        let input = input.and_then(|input| plan.inputs.get(input));
-        input.is_none_or(|input| holds_a_person(plan, input.ty))
-    };
-    effects.writes.iter().any(written)
-        || effects.removes.iter().any(removed)
-        || effects.writes_through_parameters.keys().any(passed)
-}
-
-/// Whether a value of this type, or the field that it refers to, can hold a person.
-fn holds_a_person(plan: &ExecutablePlan, ty: TypeId) -> bool {
     let mut seen = BTreeSet::new();
-    let mut pending = vec![ty];
-    while let Some(ty) = pending.pop() {
-        if !seen.insert(ty) {
+    let mut pending = vec![handler];
+    while let Some(id) = pending.pop() {
+        let Some(handler) = plan.handlers.get(&id).filter(|_| seen.insert(id)) else {
             continue;
+        };
+        for target in handler.effects.sends.iter() {
+            let EventTarget::Handler { handler } = target else {
+                return true;
+            };
+            pending.push(*handler);
         }
-        match plan.types.get(ty.0 as usize) {
-            Some(TypeDef::Principal) => return true,
-            Some(TypeDef::Record { fields }) => pending.extend(fields.values().map(|f| f.ty)),
-            Some(TypeDef::Row { fields }) => pending.extend(fields.values().map(|f| f.ty)),
-            Some(TypeDef::Union { cases }) => pending.extend(cases.values().copied()),
-            Some(
-                TypeDef::Array { element: inner }
-                | TypeDef::Set { element: inner }
-                | TypeDef::Optional { value: inner }
-                | TypeDef::Available { value: inner },
-            ) => pending.push(*inner),
-            Some(TypeDef::Map { key, value }) => pending.extend([*key, *value]),
-            Some(TypeDef::Reference {
-                kind: RefKind::FieldRef { row_type, field } | RefKind::Writable { row_type, field },
-            }) => {
-                if let Some(TypeDef::Row { fields }) = plan.types.get(row_type.0 as usize) {
-                    pending.extend(fields.get(field).map(|f| f.ty));
-                }
-            }
-            Some(TypeDef::Reference {
-                kind: RefKind::RowRef { row_type } | RefKind::Collection { row_type },
-            }) => pending.push(*row_type),
-            _ => {}
+        if may_write(plan, handler, &names_people) {
+            return true;
         }
     }
     false
+}
+
+/// Whether a handler can write one of these fields or remove its row.
+fn may_write(
+    plan: &ExecutablePlan,
+    handler: &HandlerDef,
+    chosen: impl Fn(FieldUse) -> bool,
+) -> bool {
+    let effects = &handler.effects;
+    let removed = effects.removes.iter().any(|&relation| {
+        let def = plan.relations.get(&relation);
+        def.is_some_and(|def| {
+            let mut fields = def.fields.keys();
+            fields.any(|&field| chosen(FieldUse { relation, field }))
+        })
+    });
+    // A handler gets a field of the instance as a parameter that it can write to.
+    let passed = |parameter: &ParameterId| {
+        let input = handler.state.get(parameter);
+        let input = input.and_then(|input| plan.inputs.get(input));
+        let Some(TypeDef::Reference {
+            kind: RefKind::Writable { row_type, field },
+        }) = input.and_then(|input| plan.types.get(input.ty.0 as usize))
+        else {
+            return true;
+        };
+        plan.relations.iter().any(|(&relation, def)| {
+            let field = *field;
+            def.row_type == *row_type && chosen(FieldUse { relation, field })
+        })
+    };
+    removed
+        || effects.writes.iter().any(|place| chosen(place.clone()))
+        || effects.writes_through_parameters.keys().any(passed)
 }
 
 /// The stored value of each input that names the people of a role, with its label

@@ -242,6 +242,18 @@ impl DirectoryInputs {
         consumed
     }
 
+    /// The fields that say who has a role in this instance.
+    fn role_fields(&self, plan: &ExecutablePlan) -> Vec<([u8; 32], FieldUse)> {
+        let Some(bindings) = &self.bindings else {
+            return vec![];
+        };
+        let lenders = self.lenders.iter().map(|id| *id.as_bytes());
+        let instances = lenders.chain([self.instance]);
+        instances
+            .flat_map(|id| inputs::role_fields(plan, self.lock.as_deref(), bindings, id))
+            .collect()
+    }
+
     /// Whether the roles would have the same people with these references and
     /// stored rows.
     fn same_people(
@@ -651,6 +663,7 @@ impl BrowserBindings {
             state.rebound = space.last_rebinding(owner);
         }
         self.reference_consumers.clear();
+        let mut role_fields = BTreeSet::new();
         self.programs.clear();
         let identity = store.space_identity()?;
         let mut locks = BTreeMap::new();
@@ -736,6 +749,7 @@ impl BrowserBindings {
                     .or_default()
                     .insert(owner);
             }
+            role_fields.extend(directory.role_fields(&plan));
             let inputs = directory.configure(&plan, labels.as_ref());
             self.installations.insert(
                 owner,
@@ -755,6 +769,7 @@ impl BrowserBindings {
                 },
             );
         }
+        *self.role_fields.write().map_err(|_| "Role lock poisoned")? = role_fields;
         let plans = self
             .installations
             .values()

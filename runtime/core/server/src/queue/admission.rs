@@ -26,13 +26,14 @@ pub struct EventInput {
     pub plan_hash: [u8; 32],
     pub arguments: Vec<LoggedArgument>,
     pub fuel: NonZeroU64,
-    /// Whether the events after this one have to wait for its commit.
-    pub ends_batch: bool,
 }
 
 /// Prepares the inputs from state shared with admission and the execution core.
 pub type EventPreparer =
     Box<dyn Fn(ActingSession, &EventMessage) -> Result<EventInput, ReasonClass> + Send>;
+
+/// Says whether the events after this one have to wait for its commit.
+pub type BatchEnd = Box<dyn Fn(&EventMessage) -> bool + Send>;
 
 /// A fresh event with the session identity and sequencer-assigned inputs.
 pub struct AdmittedRequest {
@@ -46,7 +47,6 @@ pub struct AdmittedRequest {
     pub(crate) signature: Option<commonfabric_core_store::log::LoggedSignature>,
     pub(super) byte_len: usize,
     fuel: NonZeroU64,
-    pub(super) ends_batch: bool,
 }
 
 impl AdmittedRequest {
@@ -82,7 +82,6 @@ impl AdmittedRequest {
             byte_len: queued.byte_len(),
             queued,
             fuel: input.fuel,
-            ends_batch: input.ends_batch,
         })
     }
 
@@ -116,6 +115,7 @@ pub(super) type Redeliver = fn(ActingSession, &EventMessage, &[u8]) -> HostResul
 pub(super) struct AdmissionState {
     pub events: ReadAdmission,
     pub prepare: EventPreparer,
+    pub ends_batch: BatchEnd,
     pub redeliver: Redeliver,
     pub last_time: i64,
     pub lookups: usize,

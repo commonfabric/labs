@@ -337,7 +337,6 @@ mod tests {
                     plan_hash: [1; 32],
                     arguments: vec![],
                     fuel: NonZeroU64::MIN,
-                    ends_batch: false,
                 },
                 None,
             )

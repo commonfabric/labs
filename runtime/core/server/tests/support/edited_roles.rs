@@ -12,7 +12,7 @@ use super::{
         address, bind_input, database, fork_now, instance, open, open_view, owned_page, pattern,
         private_space, removes, text,
     },
-    roles::agent,
+    roles::{agent, agent_with},
     *,
 };
 
@@ -461,6 +461,7 @@ async fn an_event_after_the_one_that_removes_its_sender_is_refused() {
     let app = instance(&mut ana, space, &page, 21, &given).await;
     invoke_unit(&mut ana, app, "first", 22).await;
     let mut ben = server.connect(BEN).await;
+    let mut bens_agent = agent_with(&server, BEN, Scope::ALL).await;
     for round in 0..5 {
         let nonce = 30 + 10 * round;
         if round > 0 {
@@ -468,6 +469,8 @@ async fn an_event_after_the_one_that_removes_its_sender_is_refused() {
         }
         let mut anas_page = stay(&server, ANA, app, &page).await;
         let mut bens_page = stay(&server, BEN, app, &page).await;
+        let called = send(&mut bens_agent, app, "enter", "flour", nonce + 4).await;
+        assert!(committed(&called), "{round}: {called:?}");
         let alone = unit_event(&mut ana, app, "alone", nonce + 1).await;
         let enter = words_event(&mut ben, app, "enter", "flour", nonce + 2).await;
         press(&mut anas_page, &alone).await;
@@ -478,11 +481,13 @@ async fn an_event_after_the_one_that_removes_its_sender_is_refused() {
         let size = once(&mut ana, app, &page, "size").await;
         assert!(holds(&size, "one baker"), "{round}");
 
-        // The same page sends again after the removal.
+        // The same page sends again after the removal, and so does Ben's agent.
         let again = words_event(&mut ben, app, "enter", "flour", nonce + 3).await;
         press(&mut bens_page, &again).await;
         let refused = answer(&mut bens_page, &again).await;
         assert!(!committed(&refused), "{round}: {refused:?}");
+        let called = send(&mut bens_agent, app, "enter", "flour", nonce + 5).await;
+        assert!(!committed(&called), "{round}: {called:?}");
         let size = once(&mut ana, app, &page, "size").await;
         assert!(holds(&size, "one baker"), "{round}");
     }

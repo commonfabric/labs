@@ -20,8 +20,8 @@ use commonfabric_core_server::{
         UnsubscribeMessage, ViewWindow, WindowMessage,
     },
     queue::{
-        AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery, Limits,
-        Space, SpaceConfig, SpaceCore, SpaceResources, ViewReply,
+        AdmittedRequest, BatchDelivery, BatchEnd, CoreRead, EventInput, EventPreparer,
+        FrameDelivery, Limits, Space, SpaceConfig, SpaceCore, SpaceResources, ViewReply,
     },
     session::{ActingSession, SessionId},
 };
@@ -95,6 +95,10 @@ impl SpaceCore for StoreBackedTestCore {
         self.plans.install(store)
     }
 
+    fn batch_end(&self) -> BatchEnd {
+        Box::new(|event| event.arguments == ENDS_BATCH)
+    }
+
     fn event_preparer(&self) -> EventPreparer {
         let plan_hash = self.plan_hash;
         Box::new(move |_, event| {
@@ -105,7 +109,6 @@ impl SpaceCore for StoreBackedTestCore {
                     label: 0,
                 }],
                 fuel: NonZeroU64::new(u64::from(event.handler)).unwrap(),
-                ends_batch: event.arguments == ENDS_BATCH,
             })
         })
     }

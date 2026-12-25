@@ -30,7 +30,7 @@ use crate::{
 };
 
 use admission::{AdmissionState, event_target, send_outcome};
-pub use admission::{AdmittedRequest, EventInput, EventPreparer};
+pub use admission::{AdmittedRequest, BatchEnd, EventInput, EventPreparer};
 pub use worker::{BatchDelivery, CoreRead, FrameDelivery, SpaceCore, SpaceResources, ViewReply};
 
 /// Limits for the queue, network sessions, and each sequencing turn.
@@ -687,7 +687,8 @@ impl Queue {
             };
             state.queued_bytes -= request.size;
             sessions.push(request.session);
-            let last = request.message.ends_batch;
+            let admission = state.admission.as_ref().expect("active admission");
+            let last = (admission.ends_batch)(&request.message.message);
             events.push(*request.message);
             if last {
                 break;

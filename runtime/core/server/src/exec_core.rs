@@ -98,8 +98,8 @@ use crate::{
         ServerMessage, Shown, SubscribeMessage, Unsupported, WindowMessage, call,
     },
     queue::{
-        AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery,
-        SpaceCore, SpaceResources, ViewReply,
+        AdmittedRequest, BatchDelivery, BatchEnd, CoreRead, EventInput, EventPreparer,
+        FrameDelivery, SpaceCore, SpaceResources, ViewReply,
     },
     session::{ActingSession, SessionId},
 };
@@ -237,6 +237,9 @@ pub struct BrowserBindings {
     removed_instances: BTreeSet<Id>,
     programs: BTreeMap<PlanHash, crate::directory::application::Program>,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
+    /// The field of each instance that says who has a role, here or in an instance
+    /// that takes it from there.
+    role_fields: Arc<std::sync::RwLock<BTreeSet<([u8; 32], FieldUse)>>>,
     links: Option<Arc<dyn LinkResolver>>,
     directory_links: BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
     publication: engine::Publication,
@@ -487,6 +490,7 @@ impl BrowserBindings {
             removed_instances: Default::default(),
             programs: Default::default(),
             reference_consumers: Default::default(),
+            role_fields: Default::default(),
             links: None,
             directory_links: BTreeMap::new(),
             publication: Default::default(),
@@ -3141,6 +3145,36 @@ impl Bindings for BrowserBindings {
     fn text_sites(&self) -> text::Sites {
         self.sites.clone()
     }
+    /// The engine reads who has a role after each commit, so an event that can change
+    /// it is the last of its batch.
+    fn batch_end(&self) -> BatchEnd {
+        let admission = self.admission.clone();
+        let role_fields = self.role_fields.clone();
+        let targets = self.installations.iter();
+        let targets: BTreeMap<_, _> = targets.map(|(&id, state)| (id, state.lineage)).collect();
+        Box::new(move |message| {
+            let (Ok(fields), Ok(assets)) = (role_fields.read(), admission.read()) else {
+                return true;
+            };
+            if fields.is_empty() {
+                return false;
+            }
+            let Some((instance, &lineage)) = targets.get_key_value(message.instance.as_slice())
+            else {
+                return true;
+            };
+            let mut plans = assets.installed_plans().map(|(_, asset)| &asset.installed);
+            let Some(plan) = plans.find(|plan| plan.verified().header.lineage == lineage) else {
+                return true;
+            };
+            crate::directory::application::inputs::may_change_a_role(
+                plan.verified().executable(),
+                HandlerId(message.handler),
+                |place| fields.contains(&(*instance, place)),
+            )
+        })
+    }
+
     fn event_preparer(&self) -> EventPreparer {
         let admission = self.admission.clone();
         let targets = self
@@ -3192,7 +3226,6 @@ impl Bindings for BrowserBindings {
                     plan_hash,
                     arguments: vec![],
                     fuel: NonZeroU64::MIN,
-                    ends_batch: false,
                 });
             }
             if message.handler == EDIT {
@@ -3238,15 +3271,6 @@ impl Bindings for BrowserBindings {
                 plan_hash,
                 arguments,
                 fuel: NonZeroU64::new(1_000_000).unwrap(),
-                // The engine reads who has a role when a batch is committed.
-                ends_batch: crate::directory::application::inputs::may_change_a_role(
-                    verified.executable(),
-                    HandlerId(message.handler),
-                    || {
-                        let installed = assets.installed_plans();
-                        installed.map(|(_, asset)| asset.installed.verified().executable())
-                    },
-                ),
             })
         })
     }
@@ -3704,6 +3728,9 @@ pub trait Bindings {
     }
 
     fn open(&mut self, store: &mut Store) -> HostResult<()>;
+    fn batch_end(&self) -> BatchEnd {
+        Box::new(|_| false)
+    }
     fn event_preparer(&self) -> EventPreparer;
     fn subscribe(
         &mut self,
@@ -4356,6 +4383,9 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             self.bindings.publish(image.sequenced());
         }
         Ok(())
+    }
+    fn batch_end(&self) -> BatchEnd {
+        self.bindings.batch_end()
     }
     fn event_preparer(&self) -> EventPreparer {
         let prepare = self.bindings.event_preparer();

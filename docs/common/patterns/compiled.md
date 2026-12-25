@@ -1483,7 +1483,8 @@ alternatives across several inputs. The audience is whoever the stored field
 `participants: Principal[]` names now. When a handler of the pattern changes that
 field, open pages follow: they lose the value or get it. An event that changes
 the field is itself decided by the people from before it, so nobody joins and
-sends something for the new audience in one press. Restrict who can edit that
+sends something for the new audience in one press. The next event is decided by
+the new people. Restrict who can edit that
 field. A list inside an unrelated row cannot supply this binding, and the input
 cannot be linked to such a list. To manage access to a whole room, use a separate
 space and change its membership.
