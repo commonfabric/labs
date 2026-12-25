@@ -1362,3 +1362,63 @@ fn a_directory_refuses_an_installation_without_its_program_unless_it_was_removed
     }
     Ok(())
 }
+
+/// The notice of a value that is not kept goes only with a committed outcome
+/// (CALL-31), so a receiver who may not learn the outcome does not learn that.
+#[test]
+fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> {
+    let plan = fixture::fixture();
+    let dir = tempfile::tempdir()?;
+    let hash = write(dir.path(), &plan);
+    let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[])?);
+    let actor = PrincipalId([1; 32]);
+    let mut core = ExecSpaceCore::new(plans, vec![actor], Default::default());
+    let mut store = Store::open(dir.path().join("db"))?;
+    let member = commonfabric_core_store::members::Subject::Principal(actor);
+    store.set_member(member, Some(Role::Owner))?;
+    core.open(&mut store)?;
+    let target = |instance| {
+        commonfabric_core_store::events::EventTarget {
+            instance,
+            handler: 1,
+            owning_row: None,
+        }
+        .encode()
+    };
+    let instance = *store.configured_instance(plan.header.lineage)?.as_bytes();
+    let deliver = |core: &ExecSpaceCore, target: &[u8]| -> HostResult<call::Outcome> {
+        let mut receipt = call::Outcome {
+            event: Some(vec![1; 32]),
+            request: None,
+            generation: 0,
+            disposition: Disposition::Committed {
+                positions: Default::default(),
+                result: Shown::Value(Stored::Unit),
+                minted: vec![],
+            },
+            not_kept: true,
+            observation: None,
+        };
+        Receipts::detached(&store, core)?.deliver_to(&store, actor, target, &mut receipt)?;
+        Ok(receipt)
+    };
+    assert!(deliver(&core, &target(instance))?.not_kept);
+
+    let mut withheld = vec![deliver(&core, &target([9; 32]))?];
+    let guarded = target(instance);
+    let missing = Observation {
+        policy: None,
+        grant: Some([7; 32]),
+    };
+    let policy = OutcomePolicy {
+        disposition: missing,
+        ..Default::default()
+    };
+    core.set_outcome_policy(commonfabric_core_ir::bundle::content_hash(&guarded), policy);
+    withheld.push(deliver(&core, &guarded)?);
+    for receipt in withheld {
+        assert_eq!(receipt.disposition, Disposition::Undisclosed);
+        assert!(!receipt.not_kept);
+    }
+    Ok(())
+}

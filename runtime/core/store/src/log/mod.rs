@@ -121,6 +121,8 @@ impl EventOutcome {
     pub fn refuse(&mut self, reason: RefusalReason) {
         if let Self::Invocation { receipt, applied } = self {
             *applied = false;
+            // Nothing is stored, so no value of the event is lost (CALL-31).
+            receipt.not_kept = false;
             if !matches!(receipt.disposition, Disposition::Undisclosed) {
                 // CALL-29. The bound depends on the handler's reads. Without
                 // an observation label only the budget class can be released.
@@ -439,6 +441,36 @@ pub(crate) use history::{
     apply, capture, check_replay_plans, head_batch, meta, purge_deferred, read_batch_header,
     sql_position, trim_one,
 };
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_commit_does_not_say_that_a_value_is_not_kept() {
+        let mut outcome = EventOutcome::Invocation {
+            receipt: Box::new(crate::schema::outcome::Outcome {
+                event: None,
+                request: None,
+                generation: 0,
+                disposition: Disposition::Committed {
+                    positions: Default::default(),
+                    result: crate::schema::outcome::Shown::Withheld,
+                    minted: vec![],
+                },
+                not_kept: true,
+                observation: None,
+            }),
+            applied: true,
+        };
+        outcome.refuse(RefusalReason::CommitPages);
+        let EventOutcome::Invocation { receipt, applied } = outcome else {
+            unreachable!()
+        };
+        assert!(!applied && !receipt.not_kept);
+        assert!(matches!(receipt.disposition, Disposition::Refused { .. }));
+    }
+}
 
 #[cfg(test)]
 mod logged_signature_tests {

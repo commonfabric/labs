@@ -5246,7 +5246,7 @@ fn check_delivery(
     ))?;
     let instance = Id::from_bytes(instance);
     let Some(installed) = snapshot.instance(instance)? else {
-        receipt.disposition = Disposition::Undisclosed;
+        receipt.withhold();
         return Ok(now..=through.get());
     };
     let allows = |label: &FactoredLabel| {
@@ -5299,7 +5299,7 @@ fn check_delivery(
                 .is_some_and(allows)
         })
     {
-        receipt.disposition = Disposition::Undisclosed;
+        receipt.withhold();
         return Ok(now..=through.get());
     }
     let mut label = observation.map(|o| o.label).unwrap_or_default();

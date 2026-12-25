@@ -1536,17 +1536,17 @@ impl Live {
                         else {
                             return Err("Missing application receipt".into());
                         };
-                        // The answer to a paired edit is read from the log,
-                        // which does not keep this notice (CALL-31).
-                        receipt.not_kept |= outcomes.iter().any(|(_, outcome)| {
-                            matches!(outcome,
-                                EventOutcome::Invocation { receipt, .. } if receipt.not_kept)
-                        });
                         self.application.pending |= !report.outbox.is_empty();
                         changed = !report.changed.is_empty();
                         self.application.pending |= changed && queue.is_some();
                         let applied = applied(&receipt.disposition);
                         if applied {
+                            // The answer to a paired edit is read from the log,
+                            // which does not keep this notice (CALL-31).
+                            receipt.not_kept |= outcomes.iter().any(|(_, outcome)| {
+                                matches!(outcome,
+                                    EventOutcome::Invocation { receipt, .. } if receipt.not_kept)
+                            });
                             if let Some(flags) = session_columns
                                 && !flags.is_empty()
                             {

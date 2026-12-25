@@ -313,3 +313,12 @@ pub struct Outcome {
     )]
     pub observation: Option<Box<ObservationLabel>>,
 }
+
+impl Outcome {
+    /// Tells the receiver only that the event has an outcome (CALL-16).
+    pub fn withhold(&mut self) {
+        self.disposition = Disposition::Undisclosed;
+        self.not_kept = false;
+        self.observation = None;
+    }
+}
