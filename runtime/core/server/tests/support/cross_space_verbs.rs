@@ -1346,7 +1346,7 @@ async fn an_event_stores_a_reference_to_an_instance_in_a_closed_space() {
     for event in [chosen, kept] {
         // Sending the event again finds the first outcome.
         for _ in 0..2 {
-            let answer = sent(&mut page, &event).await;
+            let answer = reply(&mut page, event.clone()).await;
             assert_eq!(refused(&answer), None, "{answer:?}");
         }
     }

@@ -300,7 +300,8 @@ async fn only_a_handler_that_reads_the_card_waits_for_its_closed_space() {
     cards.owner = cards.server.connect(1).await;
 
     let mark = unit_event(&mut cards.owner, app, "mark", 80).await;
-    let marked = sent(&mut cards.owner, &mark).await;
+    // The server answers `busy` while it tries to open the other space.
+    let marked = reply(&mut cards.owner, mark).await;
     assert_eq!(refused(&marked), None, "{marked:?}");
     let copy = unit_event(&mut cards.owner, app, "copy", 81).await;
     let answer = sent(&mut cards.owner, &copy).await;
