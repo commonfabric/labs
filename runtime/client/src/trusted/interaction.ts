@@ -892,6 +892,7 @@ export const understoodFeatures = [
   "release-session",
   "mount-reuse",
   "removed-rows",
+  "list-reason",
   "first-view",
   "d52",
   compactEvidence,
@@ -901,7 +902,11 @@ export const understoodFeatures = [
 export type Feature = typeof understoodFeatures[number];
 
 /** Features that change what the server sends and that a browser core reads. */
-const coreFeatures: readonly Feature[] = ["mount-reuse", "removed-rows"];
+const coreFeatures: readonly Feature[] = [
+  "mount-reuse",
+  "removed-rows",
+  "list-reason",
+];
 
 /**
  * Requires compact reviewed evidence on every signed session (CONN-7). A
