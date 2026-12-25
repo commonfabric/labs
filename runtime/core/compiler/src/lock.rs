@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use commonfabric_core_ir::plan::{LineageId, RelationId, SiteId, UiTarget};
+use commonfabric_core_ir::plan::{ExportFieldId, InputId, LineageId, RelationId, SiteId, UiTarget};
 use commonfabric_core_verify::upgrade::{LockScope, LockSnapshot};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
@@ -182,6 +182,13 @@ pub(crate) fn reachable<'a>(analysis: &'a crate::Analysis, entry: &'a str) -> BT
     seen
 }
 
+/// Numbers an input of a contract by its name, so that it keeps its number when
+/// other inputs are bound.
+pub(crate) fn contract_input(name: &str) -> ExportFieldId {
+    let hash = Sha256::digest(name.as_bytes());
+    ExportFieldId(u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]))
+}
+
 /// Derives a deterministic lineage from the names of reachable pattern
 /// bindings. Use `InitWithLineage` for independent saves.
 pub fn default_lineage(analysis: &crate::Analysis, entry: &str) -> String {
@@ -224,6 +231,16 @@ impl PlanLock {
             let (path, field) =
                 serde_json::from_str::<(String, String)>(key.strip_prefix(prefix)?).ok()?;
             Some((*self.exports.active.get(&path)?, field))
+        })
+    }
+
+    /// Finds an input of `pattern` by the number that it has in a contract.
+    pub fn contract_input(&self, pattern: &str, id: ExportFieldId) -> Option<InputId> {
+        let prefix = format!("input:{pattern}.");
+        let mut inputs = self.exports.active.iter();
+        inputs.find_map(|(name, &number)| {
+            let found = contract_input(name.strip_prefix(&prefix)?) == id;
+            found.then_some(InputId(number))
         })
     }
 
@@ -414,14 +431,30 @@ impl PlanLock {
     }
 }
 
-/// The name of a declaration that belongs to a site, after the site is renamed.
+/// The name of a declaration that belongs to a site or to a contract, after that
+/// is renamed.
 fn renamed(name: &str, from: &str, to: &str) -> Option<String> {
-    let (response, path) = match name.strip_prefix("response:") {
-        Some(path) => ("response:", path),
-        None => ("", name),
-    };
+    let (kind, path) = ["response:", "provide:"]
+        .into_iter()
+        .find_map(|kind| Some((kind, name.strip_prefix(kind)?)))
+        .unwrap_or(("", name));
     let part = path.strip_prefix(from)?;
-    (part.is_empty() || part.starts_with(['/', ':'])).then(|| format!("{response}{to}{part}"))
+    let separators: &[char] = if is_contract(from) {
+        &['.']
+    } else {
+        &['/', ':']
+    };
+    (part.is_empty() || part.starts_with(separators)).then(|| format!("{kind}{to}{part}"))
+}
+
+/// Returns true for the name of a contract with other patterns, such as the type
+/// of an `InstanceRef`, and for the name of what the contract declares. The
+/// name has a hash of the contract's fields, so it changes with them and tells
+/// an author nothing.
+pub(crate) fn is_contract(name: &str) -> bool {
+    let name = name.strip_prefix("provide:").unwrap_or(name);
+    let hash = name.strip_prefix("interface:").unwrap_or_default();
+    hash.bytes().take_while(u8::is_ascii_hexdigit).count() == 64
 }
 
 /// Returns true if a path gives a site a number for its order, such as
@@ -557,24 +590,34 @@ impl PlanLock {
     }
 }
 
-/// Extends a decision about the relation of a site to everything else that the
-/// site declares, so that the author decides once for each site.
-fn site_edits(
+/// Adds what follows from the edits, so that the author decides once for each
+/// site and each contract. Everything that one of them declares goes with it.
+/// If the source changed only one contract, there is nothing to decide. The new
+/// contract gets the identifier of the earlier one, which the stored references
+/// have.
+fn completed_edits(
     edits: &BTreeMap<String, Edits>,
     lock: &mut PlanLock,
     declarations: &Declarations,
 ) -> BTreeMap<String, Edits> {
     let mut all = edits.clone();
-    let Some(relations) = edits.get("relations") else {
-        return all;
-    };
+    all.entry("exports".into())
+        .or_default()
+        .renames
+        .extend(changed_contract(edits.get("exports"), lock, declarations));
     let sites = lock.derived_sites.active.clone();
-    let renames = relations.renames.iter().map(|(from, to)| (from, Some(to)));
-    let retired = relations.retire.iter().map(|name| (name, None));
-    for (from, to) in renames
-        .chain(retired)
-        .filter(|(n, _)| sites.contains_key(*n))
-    {
+    let mut moved = Vec::new();
+    for (section, edits) in &all {
+        let renames = edits.renames.iter().map(|(from, to)| (from, Some(to)));
+        let retired = edits.retire.iter().map(|name| (name, None));
+        let moves = renames.chain(retired).filter(|(name, _)| match &**section {
+            "relations" => sites.contains_key(*name),
+            "exports" => is_contract(name),
+            _ => false,
+        });
+        moved.extend(moves.map(|(from, to)| (from.clone(), to.cloned())));
+    }
+    for (from, to) in moved {
         for (section, scope) in lock.sections().into_iter().skip(1) {
             let declared = match section {
                 "derivedSites" => &declarations.derived_sites,
@@ -588,14 +631,16 @@ fn site_edits(
                 let decided = |e: &Edits| {
                     e.retire.contains(name) || e.renames.iter().any(|(old, _)| old == name)
                 };
-                let Some(new) = renamed(name, from, to.unwrap_or(from)) else {
+                let taken = |e: &Edits, new: &str| e.renames.iter().any(|(_, to)| to == new);
+                let Some(new) = renamed(name, &from, to.as_ref().unwrap_or(&from)) else {
                     continue;
                 };
                 if declared.contains(name) || all.get(section).is_some_and(decided) {
                     continue;
                 }
                 let edits = all.entry(section.into()).or_default();
-                if to.is_some() && declared.contains(&new) && !scope.active.contains_key(&new) {
+                let free = !scope.active.contains_key(&new) && !taken(edits, &new);
+                if to.is_some() && declared.contains(&new) && free {
                     edits.renames.push((name.clone(), new));
                 } else {
                     edits.retire.push(name.clone());
@@ -604,6 +649,30 @@ fn site_edits(
         }
     }
     all
+}
+
+/// The earlier and the new name of a contract, if the source changed only one
+/// that `decided` says nothing about.
+fn changed_contract(
+    decided: Option<&Edits>,
+    lock: &PlanLock,
+    declarations: &Declarations,
+) -> Option<(String, String)> {
+    let (active, declared) = (&lock.exports.active, &declarations.exports);
+    let open = |name: &&String| {
+        is_contract(name)
+            && !decided.is_some_and(|edits| {
+                let mut renames = edits.renames.iter();
+                edits.retire.contains(name) || renames.any(|(a, b)| a == *name || b == *name)
+            })
+    };
+    let mut missing = active.keys().filter(open).filter(|n| !declared.contains(n));
+    let mut added = declared
+        .iter()
+        .filter(open)
+        .filter(|n| !active.contains_key(*n));
+    let pair = (missing.next()?.clone(), added.next()?.clone());
+    (missing.next().is_none() && added.next().is_none()).then_some(pair)
 }
 
 impl crate::CompileRequest {
@@ -662,7 +731,7 @@ impl LockMode {
             reserved,
             diff: Diff::default(),
             mode: self,
-            edits: site_edits(edits, &mut lock, declarations),
+            edits: completed_edits(edits, &mut lock, declarations),
         };
         let relations: BTreeMap<_, _> = declarations
             .relations
@@ -767,28 +836,24 @@ impl Reconcile<'_> {
             )?;
         }
         if !self.mode.keeps_numbers() {
-            let missing: Vec<_> = scope
-                .active
-                .keys()
-                .filter(|n| {
-                    !label(n)
-                        && !is_slice(key, n)
-                        && !declared.contains(*n)
-                        && !confirmed.contains(*n)
-                })
-                .cloned()
-                .collect();
-            if !missing.is_empty() {
-                let added: Vec<_> = declared
-                    .iter()
-                    .filter(|n| !label(n) && !scope.active.contains_key(*n))
-                    .cloned()
-                    .collect();
-                if !added.is_empty() {
+            // What a contract declares follows the contract, so the author
+            // decides only about the contract.
+            let fields = key.starts_with("fields/");
+            for contract in [false, true] {
+                if contract && key != "exports" {
+                    continue;
+                }
+                let asked = |n: &&String| !label(n) && (!fields && is_contract(n)) == contract;
+                let kept = |n: &String| declared.contains(n) || confirmed.contains(n);
+                let names = scope.active.keys().filter(asked);
+                let missing: Vec<_> = names.filter(|n| !is_slice(key, n) && !kept(n)).collect();
+                let names = declared.iter().filter(asked);
+                let added: Vec<_> = names.filter(|n| !scope.active.contains_key(*n)).collect();
+                if !missing.is_empty() && !added.is_empty() {
                     return Err(LockError::Ambiguous {
                         section: key.into(),
-                        missing,
-                        added,
+                        missing: missing.into_iter().cloned().collect(),
+                        added: added.into_iter().cloned().collect(),
                     });
                 }
             }

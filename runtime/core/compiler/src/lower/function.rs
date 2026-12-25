@@ -87,6 +87,13 @@ impl Binding {
     }
 }
 
+const NO_VALUE: &str = "This function ends with a change and gives no value here. Return the \
+                        value in a statement after the change, as in \
+                        `(s) => { s.count = 3; return s.count; }`";
+const VALUE_AND_STOP: &str = "A handler that gives a value can only return in its last statement. \
+                              A function can return in several places: move the statements into \
+                              one at module scope, and end the handler with `return` and its call";
+
 #[derive(Clone)]
 pub(super) struct Frame {
     pub file: String,
@@ -625,6 +632,14 @@ impl Frame {
     }
 }
 
+pub(super) const NEVER_ONE_ROW: &str = "One side is a stored row, and the other is a copy or a row of \
+                                        another list, so they are never the same. If a field \
+                                        should hold the row itself, its type has to be an \
+                                        `interface` that only one list uses. Otherwise compare \
+                                        a field of both, as in `a.name === b.name`";
+pub(super) const TWO_RECORDS: &str = "These two records have different types and cannot be compared or added. \
+                                      Use a field of both, as in `a.name === b.name`";
+
 const RECORD_IS_FIXED: &str = "A record cannot be changed. Assign a new one, such as \
                                `{ ...record, field: value }`, to a `let`.";
 
@@ -994,7 +1009,13 @@ impl<'a> Lower<'a, '_> {
             self.plan.interface.opened_handlers.insert(id);
         }
         let result = match self.body(&mut f, body)? {
-            Some(value) => value.ty,
+            Some(value) => {
+                let stop = self.stops.iter().find(|(function, _)| *function == f.id);
+                if let Some(&(_, at)) = stop {
+                    return Err(self.plan_error(file, at, VALUE_AND_STOP));
+                }
+                value.ty
+            }
             None => self.ty(TypeDef::Unit),
         };
         let returned = if let Some(expr) = body.last_returned()
@@ -1534,7 +1555,7 @@ impl<'a> Lower<'a, '_> {
         match e {
             Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
                 let t = self.graph.checked(&f.file, s)?.clone();
-                let ty = self.scalar(&t)?;
+                let ty = self.made(&t)?;
                 match self.plan.types[ty.0 as usize] {
                     TypeDef::Record { .. } | TypeDef::Array { .. } => {}
                     TypeDef::Reference {
@@ -1937,8 +1958,7 @@ impl<'a> Lower<'a, '_> {
                 ) {
                     return self.intrinsic(f, c);
                 }
-                self.call(f, c)?
-                    .ok_or_else(|| f.fail("expected a value from helper"))
+                self.call(f, c)?.ok_or_else(|| f.fail(NO_VALUE))
             }
             Expression::Identifier(id) => {
                 if let Some(key) = self.graph.target(&f.file, id)
@@ -2535,7 +2555,7 @@ impl<'a> Lower<'a, '_> {
             _ => None,
         };
         if a.ty != b.ty {
-            return Err(f.fail("mixed numeric operands"));
+            return Err(f.fail(self.unlike(a.ty, b.ty)));
         }
         let number = match self.plan.types[a.ty.0 as usize] {
             TypeDef::Number => true,
@@ -3043,26 +3063,50 @@ impl<'a> Lower<'a, '_> {
         if body.expression
             && let [Statement::ExpressionStatement(st)] = body.body.statements.as_slice()
         {
-            if let Expression::CallExpression(c) = st.expression.get_inner_expression()
-                && self.graph.writes(&f.file, c)
-            {
-                self.action(f, &st.expression)?;
-                return Ok(None);
-            }
-            let v = if let Some(ty) = f.returns
-                && self.returns_null(ty, &st.expression)
-            {
-                self.expected(f, &st.expression, ty)?
-            } else {
-                self.expr(f, &st.expression)?
+            let e = &st.expression;
+            let v = match f.returns {
+                Some(ty) if self.returns_null(ty, e) || self.only_acts(f, e) => {
+                    Some(self.returned(f, e, ty)?)
+                }
+                Some(_) => Some(self.expr(f, e)?),
+                None => self.last_value(f, e)?,
             };
-            f.block.exit = Exit::Return { value: Some(v.id) };
-            return Ok(Some(v));
+            if let Some(v) = &v {
+                f.block.exit = Exit::Return { value: Some(v.id) };
+            }
+            return Ok(v);
         }
         match self.last_statements(f, &body.body.statements, true)? {
             Some(result) => Ok(result),
             None => self.end(f),
         }
+    }
+
+    /// Lowers what a function without a result type ends with. Gives no value
+    /// where the expression only acts, as in `(_, s) => reset(s)`.
+    fn last_value(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Option<Value>> {
+        if !self.only_acts(f, e) {
+            return self.expr(f, e).map(Some);
+        }
+        self.action(f, e)
+            .map_err(|error| self.locate(&f.file, e.span(), error))?;
+        Ok(None)
+    }
+
+    /// Lowers a value that a function returns as `ty`.
+    fn returned(&mut self, f: &mut Frame, e: &'a Expression<'a>, ty: TypeId) -> Result<Value> {
+        if self.only_acts(f, e) {
+            return Err(self.plan_error(&f.file, e.span(), NO_VALUE));
+        }
+        self.expected(f, e, ty)
+    }
+
+    /// Whether `e` acts and has no value here: a change, an event, or a call of
+    /// a function without a result.
+    fn only_acts(&self, f: &Frame, e: &Expression) -> bool {
+        self.graph.facts.only_changes(&f.file, e)
+            || matches!(e.get_inner_expression(), Expression::CallExpression(c)
+                if matches!(self.graph.checked(&f.file, c.span), Ok(Ty::Void | Ty::Undefined)))
     }
 
     /// Lowers statements of a function outside its branches. Gives the result
@@ -3079,14 +3123,16 @@ impl<'a> Lower<'a, '_> {
             let result = match st {
                 Statement::BlockStatement(b) => self.last_statements(f, &b.body, last)?,
                 Statement::ReturnStatement(r) => Some(if let Some(e) = &r.argument {
-                    let mut v = if let Some(ty) = f.returns {
-                        self.expected(f, e, ty)?
+                    let v = if let Some(ty) = f.returns {
+                        Some(self.returned(f, e, ty)?)
                     } else {
-                        self.expr(f, e)?
+                        self.last_value(f, e)?
                     };
-                    v.allocations.merge(&f.return_allocations);
-                    f.block.exit = Exit::Return { value: Some(v.id) };
-                    Some(v)
+                    v.map(|mut v| {
+                        v.allocations.merge(&f.return_allocations);
+                        f.block.exit = Exit::Return { value: Some(v.id) };
+                        v
+                    })
                 } else {
                     self.end(f)?
                 }),
@@ -3199,7 +3245,7 @@ impl<'a> Lower<'a, '_> {
             Statement::ReturnStatement(r) if f.returns.is_some() => {
                 let ty = f.returns.unwrap();
                 let v = if let Some(value) = &r.argument {
-                    self.expected(f, value, ty)?
+                    self.returned(f, value, ty)?
                 } else {
                     f.push(ty, Operation::OptionalNone, Trace::new())
                 };
@@ -3217,7 +3263,14 @@ impl<'a> Lower<'a, '_> {
             Statement::VariableDeclaration(v) => self.variables(f, v),
             Statement::ExpressionStatement(st) => self.action(f, &st.expression),
             Statement::BlockStatement(b) => self.statements(f, &b.body),
-            Statement::ReturnStatement(r) if r.argument.is_none() && !f.path.is_empty() => {
+            Statement::ReturnStatement(r) if !f.path.is_empty() => {
+                if let Some(e) = &r.argument {
+                    if !self.only_acts(f, e) {
+                        return Err(self.plan_error(&f.file, r.span, VALUE_AND_STOP));
+                    }
+                    self.action(f, e)?;
+                }
+                self.stops.push((f.id, r.span));
                 f.block.exit = Exit::Return { value: None };
                 Ok(())
             }
@@ -4148,7 +4201,13 @@ impl<'a> Lower<'a, '_> {
         let path = self
             .sites
             .get(&(f.file.clone(), span.start))
-            .ok_or_else(|| f.fail("allocation requires a named handler"))?;
+            .ok_or_else(|| {
+                f.fail(
+                    "A function outside a handler cannot add a row. Declare the function in the \
+                     handler, or add the row in the handler with the values that the function \
+                     returns",
+                )
+            })?;
         let site = self
             .lock
             .site_id(path)

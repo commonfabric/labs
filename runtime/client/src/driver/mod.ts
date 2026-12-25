@@ -11,12 +11,17 @@ import {
   sessionSocket,
   socketWelcome,
 } from "../host/transport.ts";
+import { SigningQueue } from "../host/signing-queue.ts";
 import {
   saveOutcomeQuery,
   signInvocation,
   signSave,
 } from "../trusted/interaction.ts";
-import { didFromDigest, type SigningKey } from "../identity/mod.ts";
+import {
+  didFromDigest,
+  type SessionKey,
+  type SigningKey,
+} from "../identity/mod.ts";
 import {
   type Bytes,
   type Column,
@@ -86,8 +91,11 @@ type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
 
 /** A directory lookup or view unavailable to this session. */
 export class RowUnavailable extends Error {
-  /** `code` is set for an instance whose plan the server cannot run. */
-  constructor(message: string, readonly code?: "unavailable") {
+  /**
+   * `code` is set for an instance whose plan the server cannot run, and for a
+   * view that passes a limit.
+   */
+  constructor(message: string, readonly code?: "unavailable" | "budget") {
     super(message);
   }
 }
@@ -110,12 +118,72 @@ function refusedView(refusal: RefusalMessage) {
 }
 
 function unavailable(message: string, refusal: RefusalMessage) {
-  return new RowUnavailable(
-    message,
-    refusal.reason === "refused" && refusal.code === "unavailable"
-      ? refusal.code
-      : undefined,
-  );
+  const code = refusal.reason === "refused" ? refusal.code : undefined;
+  return new RowUnavailable(message, code === "not-found" ? undefined : code);
+}
+
+/** Rows that arrived, or the update of one of them. */
+type Rows = Pick<ReturnType<typeof decodeRows>, "edits" | "hasMore">;
+type RowUpdate = Extract<Rows["edits"][number], { kind: "update" }>;
+
+/** How often a listing goes back without finding a new row before it fails. */
+const MAX_STEPS_BACK = 64;
+
+/**
+ * Yields each row of a view of the space instance once, in the view's order.
+ * `read` reads the page after the row whose ID it gets, or the first page. The
+ * server refuses a page after a row that was removed since, so the reader then
+ * goes back to an earlier row. The rows of the view have to keep their places
+ * (READ-21).
+ */
+export async function* pagedRows(
+  read: (cursor: Bytes) => Promise<Rows>,
+): AsyncGenerator<RowUpdate> {
+  const yielded = new Set<string>();
+  const path: string[] = [];
+  // How many rows the next pages can repeat because the reader went back.
+  let repeats = 0;
+  let step = 1;
+  let stepsBack = 0;
+  while (true) {
+    const last = path.at(-1);
+    let rows: Rows;
+    try {
+      rows = await read(last ? Uint8Array.fromHex(last) : new Uint8Array());
+    } catch (error) {
+      if (
+        !last || !(error instanceof RowUnavailable) || error.code ||
+        ++stepsBack > MAX_STEPS_BACK
+      ) throw error;
+      repeats += path.splice(-step).length;
+      step *= 2;
+      continue;
+    }
+    step = 1;
+    const updates = new Map(
+      rows.edits.filter((e) => e.kind === "update").map((e) => [e.id, e]),
+    );
+    const placed = rows.edits.filter((e) => e.kind === "place").sort((a, b) =>
+      a.at - b.at
+    );
+    const known = yielded.size;
+    for (const { id } of placed) {
+      const update = updates.get(id);
+      if (!update) throw new TypeError("Missing row fields");
+      path.push(id);
+      if (!yielded.has(id)) {
+        yielded.add(id);
+        stepsBack = 0;
+        yield update;
+      }
+    }
+    if (!rows.hasMore) return;
+    if (yielded.size > known) continue;
+    repeats -= placed.length;
+    if (!placed.length || repeats < 0) {
+      throw new Error("Incomplete space listing");
+    }
+  }
 }
 
 /** One retained main batch. */
@@ -199,7 +267,7 @@ async function bootstrap(base: string, token: string, planHash?: string) {
 /** One request namespace and ordered transcript for an authenticated session. */
 interface Transcript {
   devicePrincipal?: string;
-  sequence: bigint;
+  readonly signing: SigningQueue;
   readonly pendingEvents: Set<string>;
   readonly messages: Delivery[];
   readonly rooms: Set<(message: PresenceMessage) => void>;
@@ -220,7 +288,7 @@ export class RowDriver {
   readonly #welcome?: Welcome;
   readonly #space: string;
   readonly #root?: Root;
-  readonly #key: SigningKey;
+  readonly #key: SessionKey;
   #reserved?: { instance: string; planHash: string };
   #spaceKey?: Bytes;
   #lookup?: Promise<void>;
@@ -230,7 +298,7 @@ export class RowDriver {
   private constructor(
     connection: Connection,
     space: string,
-    key: SigningKey,
+    key: SessionKey,
     welcome?: Welcome,
     root?: Root,
     transcript?: Transcript,
@@ -246,7 +314,7 @@ export class RowDriver {
     }
     this.#root = root;
     this.#transcript = transcript ?? {
-      sequence: 0n,
+      signing: new SigningQueue(),
       pendingEvents: new Set(),
       messages: [],
       rooms: new Set(),
@@ -701,7 +769,7 @@ export class RowDriver {
 
   /** Releases a subscription without waiting for an acknowledgment. */
   unsubscribe(subId: number) {
-    this.#send({ kind: "unsubscribe", subId });
+    this.#post({ kind: "unsubscribe", subId });
   }
 
   /** Builds a retryable invocation with a fixed creation time and event ID. */
@@ -735,7 +803,7 @@ export class RowDriver {
 
   /** Sends a room operation or requests a fresh text baseline. */
   editor(request: EditorRequest) {
-    this.#send(request);
+    this.#post(request);
   }
 
   /** Builds a retryable versioned edit with ordinary event identity. */
@@ -969,7 +1037,13 @@ export class RowDriver {
 
   /** Closes the shared socket and all its sessions. */
   close() {
-    return this.#connection.close();
+    // The queue holds only the call that closes the socket. A shared
+    // connection waits for the queue, and must not wait for its own end.
+    const connection = this.#connection;
+    const queue = this.#signing;
+    if (!queue) return connection.close();
+    queue.run(() => void connection.close());
+    return connection.closed;
   }
 
   /** Reads complete windows in server order, advancing by the last row ID. */
@@ -980,32 +1054,15 @@ export class RowDriver {
     const instance = await this.spaceInstance();
     const description = await this.describe(instance);
     const result: T[] = [];
-    let cursor = new Uint8Array();
-    while (true) {
-      const rows = await this.read(view, {
-        instance,
-        window: { count: 1024, cursor },
-      }, description);
-      const updates = new Map(
-        rows.edits.filter((e) => e.kind === "update").map(
-          (e) => [e.id, e.fields],
-        ),
-      );
-      const placed = rows.edits.filter((e) => e.kind === "place").sort((a, b) =>
-        a.at - b.at
-      );
-      for (const { id } of placed) {
-        const fields = updates.get(id);
-        if (!fields) throw new TypeError("Missing row fields");
-        result.push(project(fields));
-      }
-      if (!rows.hasMore) return result;
-      const last = placed.at(-1);
-      if (!last || cursor.toHex() === last.id) {
-        throw new Error("Incomplete space listing");
-      }
-      cursor = Uint8Array.fromHex(last.id);
-    }
+    const pages = pagedRows((cursor) =>
+      this.read(
+        view,
+        { instance, window: { count: 1024, cursor } },
+        description,
+      )
+    );
+    for await (const { fields } of pages) result.push(project(fields));
+    return result;
   }
 
   /**
@@ -1030,8 +1087,9 @@ export class RowDriver {
 
   /** Requires an acknowledged space operation before changing local state. */
   async #admin(handler: number, args: Bytes, evidence?: Bytes) {
-    // During pagehide a preview must send its discard before the shared
-    // transport closes. History has already resolved the reserved instance.
+    // During pagehide a preview's discard has to be under way before the
+    // shared transport is told to close, which then waits for its signature.
+    // History has already resolved the reserved instance.
     const instance = this.#reserved?.instance ?? await this.spaceInstance();
     const outcome = await this.call(handler, args, {
       instance,
@@ -1096,45 +1154,62 @@ export class RowDriver {
     return this.#connection.engine?.nextRequest() ?? this.#transcript.request;
   }
 
-  #send(request: Request, reviewedSpace = false) {
+  /** The order of signed messages, which every view of an engine shares. */
+  get #signing() {
+    const { engine } = this.#connection;
+    return engine ? engine.signing : this.#transcript.signing;
+  }
+
+  /**
+   * Sends a request in the session's order.
+   *
+   * @returns A promise only where the request waits for a signature.
+   */
+  #send(request: Request, reviewedSpace = false): void | Promise<void> {
     if (this.#transcript.failure) throw this.#transcript.failure;
     const binding = this.#connection.interaction(this.session);
+    const queue = this.#signing;
+    const send = (bytes: Bytes) => this.#connection.send(bytes, this.#welcome);
     if (request.kind === "event" || request.kind === "save" && !request.check) {
-      if (!binding || !this.#spaceKey || request.space !== this.#space) {
+      const spaceKey = this.#spaceKey;
+      if (!binding || !queue || !spaceKey || request.space !== this.#space) {
         throw new Error("Missing signing session or space key");
       }
       if (request.kind === "save") {
-        this.#connection.send(
-          signSave(
+        return queue.next(
+          (sequence) =>
+            signSave(request, spaceKey, binding, this.#key, sequence),
+          send,
+        );
+      }
+      const requestId = this.#nextRequest();
+      return queue.next(
+        (sequence) =>
+          signInvocation(
             request,
-            this.#spaceKey,
+            spaceKey,
             binding,
             this.#key,
-            this.#connection.engine?.nextSequence() ??
-              ++this.#transcript.sequence,
+            sequence,
+            requestId,
+            reviewedSpace,
+            !!this.#connection.engine,
           ),
-          this.#welcome,
-        );
-        return;
-      }
-      const bytes = signInvocation(
-        request,
-        this.#spaceKey,
-        binding,
-        this.#key,
-        this.#connection.engine?.nextSequence() ?? ++this.#transcript.sequence,
-        this.#nextRequest(),
-        reviewedSpace,
-        !!this.#connection.engine,
+        send,
       );
-      this.#connection.send(bytes, this.#welcome);
-      return;
     }
     if (reviewedSpace) throw new Error("Missing signed space session");
-    this.#connection.send(
-      encodeRequest({ ...request, session: this.session }),
-      this.#welcome,
-    );
+    const bytes = encodeRequest({ ...request, session: this.session });
+    return queue ? queue.run(() => send(bytes)) : send(bytes);
+  }
+
+  /**
+   * Sends a request that nothing waits for. Where the session ends before the
+   * request goes out, the transcript reports the end.
+   */
+  #post(request: Request) {
+    const sent = this.#send(request);
+    if (sent) sent.catch(() => {});
   }
 
   /** Matches window and resume deltas by both subscription and request. */
@@ -1210,7 +1285,10 @@ export class RowDriver {
       }
     }
     let index = opening ? 0 : this.#transcript.messages.length;
-    if (!opening) this.#send(request, reviewedSpace);
+    if (!opening) {
+      const sent = this.#send(request, reviewedSpace);
+      if (sent) await sent;
+    }
     while (true) {
       const message = await this.receive(index++);
       if (
@@ -1243,7 +1321,7 @@ export class RowDriver {
   static directory(
     socket: WebSocket,
     space: string,
-    key: SigningKey,
+    key: SessionKey,
     engine?: EngineSession,
     devicePrincipal?: string,
     authority?: string,

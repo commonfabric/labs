@@ -649,9 +649,12 @@ fn query(plan: &ExecutablePlan, id: QueryId) -> Option<BTreeSet<RelationId>> {
 }
 
 /// The relations that the trigger query of `rule` reads, with the markers of
-/// the calls that it reaches. One of them is the marker relation of `rule`.
+/// the calls that it reaches, and the relation of the markers or the requests
+/// of `rule`.
 pub(crate) fn rule(plan: &ExecutablePlan, rule: RuleId) -> Option<Named> {
-    Some(scans(query(plan, plan.rules.get(&rule)?.query)?))
+    let mut relations = query(plan, plan.rules.get(&rule)?.query)?;
+    relations.insert(RelationId(rule.0));
+    Some(scans(relations))
 }
 
 /// The relations that the exported `views` and their queries read, with the

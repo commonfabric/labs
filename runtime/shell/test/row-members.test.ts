@@ -16,6 +16,12 @@ import { installGlobals } from "./browser-globals.ts";
 const owner = new Uint8Array(32).fill(1);
 const principal = didFromDigest(owner);
 
+/** One page as the server sends it: the place of each row, and its fields. */
+function page(rows: ReturnType<typeof row>[], hasMore = false) {
+  const places = rows.map(({ id }, at) => ({ kind: "place", id, at }));
+  return { hasMore, edits: [...places, ...rows] };
+}
+
 function row(id: number, values: Record<string, ResultValue>) {
   return {
     kind: "update",
@@ -29,11 +35,16 @@ function row(id: number, values: Record<string, ResultValue>) {
   };
 }
 
-/** Drives the panel up to the device review, which cancels the action. */
+/**
+ * Drives the panel up to the device review, which cancels the action. Each of the
+ * members is the byte of an identity and a role.
+ */
 async function review(
   button: string,
   listing: "pages" | "absent" | "empty" | "failed",
   role = 3,
+  members = [[1, role]],
+  moreMembers = false,
 ) {
   const nodes: ReturnType<typeof createElement>[] = [];
   function createElement(tag: string) {
@@ -77,14 +88,13 @@ async function review(
       }),
       read(view: number, { window }: { window: { cursor: Bytes } }) {
         if (view === 3) {
-          return {
-            edits: [
-              row(1, {
-                subject: { kind: "bytes", value: owner },
-                role: { kind: "enum", value: role },
-              }),
-            ],
-          };
+          const rows = members.map(([n, value]) =>
+            row(n, {
+              subject: { kind: "bytes", value: new Uint8Array(32).fill(n) },
+              role: { kind: "enum", value },
+            })
+          );
+          return page(rows, moreMembers);
         }
         if (view === 6) return { edits: [] };
         if (view !== 42) throw new Error("Unexpected view");
@@ -100,11 +110,10 @@ async function review(
           if (window.cursor.toHex() !== "04".repeat(32)) {
             throw new Error("Wrong cursor");
           }
-          return { edits: [row(5, { issuer, lineage: lineage(5) })] };
+          return page([row(5, { issuer, lineage: lineage(5) })]);
         }
-        return {
-          hasMore: true,
-          edits: [
+        return page(
+          [
             row(1, {
               issuer,
               lineage: lineage(1),
@@ -122,9 +131,9 @@ async function review(
               holds: { kind: "bool", value: false },
             }),
             row(4, { issuer, sourceSpace: lineage(7), publisher: lineage(8) }),
-            { kind: "place", id: "04".repeat(32), at: 3 },
           ],
-        };
+          true,
+        );
       },
     };
     await membersPanel(
@@ -143,6 +152,7 @@ async function review(
       details,
       order,
       output: nodes.filter((n) => n.tag === "output").map((n) => n.textContent),
+      members: nodes.filter((n) => n.tag === "span").map((n) => n.textContent),
     };
   } finally {
     restore();
@@ -245,6 +255,22 @@ describe("openDirectory()", () => {
 });
 
 describe("membersPanel()", () => {
+  for (const more of [false, true]) {
+    const test = more
+      ? "keeps the order of the server if there are more members"
+      : "shows owners first, and equal roles in the order of the server";
+    it(test, async () => {
+      const members = [[1, 1], [2, 3], [3, 2], [4, 1], [5, 3]];
+      const shown = await review("Revoke", "empty", 3, members, more);
+      const names = ["sender", "reader", "writer", "owner"];
+      const expected = more ? [1, 2, 3, 4, 5] : [2, 5, 3, 1, 4];
+      expect(shown.members).toEqual(expected.map((n) => {
+        const [, role] = members[n - 1];
+        return `${didFromDigest(new Uint8Array(32).fill(n))} · ${names[role]}`;
+      }));
+    });
+  }
+
   for (const button of ["Revoke", "Grant"]) {
     it(
       "lists the owner's active follows across pages before " + button,
