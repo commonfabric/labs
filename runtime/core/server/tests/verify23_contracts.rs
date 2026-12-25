@@ -953,8 +953,7 @@ export const List=pattern((s:PatternState<State>)=>({
 "#;
 
 /// SEARCH-39. The undo of a removal brings the referred row back and writes no
-/// row that refers to it. It also ends the sessions of the open pages, which
-/// browsers then open again.
+/// row that refers to it.
 #[tokio::test]
 async fn t_search_5_a_search_follows_a_referred_row_that_an_undo_brings_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -975,6 +974,8 @@ async fn t_search_5_a_search_follows_a_referred_row_that_an_undo_brings_back() {
                 let shown = frame.deltas.iter().any(|delta| shows_result(&delta.delta));
                 assert!(!shown, "{n}");
             } else {
+                // Today an undo ends the sessions of all open pages. This test
+                // does not need that, so it opens a page of its own.
                 page = search_view(&server, app, &desc).await.0;
             }
             check_hits(&server, &mut owner, app, &desc, count).await;
