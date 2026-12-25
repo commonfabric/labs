@@ -1,13 +1,13 @@
 /**
  * Checks that a browser tab that is open during a deployment goes on working.
  *
- *   deno run -A open_tab.ts OLD NEW DIR [--break=KIND]
+ *   deno run -A open_tab.ts OLD NEW DIR [--break=KIND] [--strict-part]
  *
  * OLD and NEW are two `cf` programs with the page built in, as they are
  * published. Chrome is the program that `CHROME_PATH` names, or the installed
  * one. DIR is created and holds the deployment,
- * the logs of both programs and what each tab received. `page.tsx` and
- * `counter.tsx` lie beside this file.
+ * the logs of both programs and what each tab received. The patterns
+ * lie beside this file.
  *
  * 1. OLD serves a new deployment. A tab opens the page. OLD stops, and NEW
  *    starts on the same folder and port. The tab stays open.
@@ -17,8 +17,16 @@
  * Each button is pressed in the tab before and after the change of program.
  * After each press, the text of the tab has to be the one of a page opened just
  * then in another browser profile, and `cf read` has to return the same values.
+ * One place of the page shows another instance, whose view fails at the change
+ * of program and at times before and after it.
  *
- * `--break` damages the tab on purpose, to show that the check notices it:
+ * A second tab shows a page with a sub-pattern that fails after the change.
+ * Releases differ in what they do then. If a page opened with OLD and one opened
+ * with NEW both lose only the place of the sub-pattern, the tab has to show the
+ * same as a page opened just then. Otherwise a difference is information, unless
+ * `--strict-part` is given.
+ *
+ * `--break=KIND` damages the tab on purpose, to show that the check notices it:
  * `frames` drops what the second program sends to the tab after it reconnected,
  * `text` changes one row on the page, and `reload` reloads the tab.
  *
@@ -39,17 +47,28 @@ const DEADLINE = 60_000;
 /** The same after the first fault, so that a broken tab ends the run soon. */
 const DEADLINE_AFTER_FAULT = 10_000;
 
+/** How long two texts may differ where a difference is only information. */
+const DEADLINE_OF_INFORMATION = 5_000;
+
+/** What the page shows in the place of something that it cannot draw. */
+const FAILED_PLACE = "This item is not available.";
+
 /** The whole run ends as a fault after this time. */
 const LONGEST_RUN = 15 * 60_000;
 
 const paths = Deno.args.filter((arg) => !arg.startsWith("--"));
 const options = Deno.args.filter((arg) => arg.startsWith("--"));
-const broken = options[0]?.replace("--break=", "");
+const strict = options.includes("--strict-part");
+const broken = options.find((option) => option.startsWith("--break="))
+  ?.replace("--break=", "");
 if (
-  paths.length !== 3 || options.length > 1 ||
+  paths.length !== 3 ||
+  options.length !== Number(strict) + Number(broken !== undefined) ||
   broken !== undefined && !["frames", "text", "reload"].includes(broken)
 ) {
-  console.error("open_tab.ts OLD NEW DIR [--break=frames|text|reload]");
+  console.error(
+    "open_tab.ts OLD NEW DIR [--break=frames|text|reload] [--strict-part]",
+  );
   Deno.exit(2);
 }
 const [old, next] = await Promise.all(
@@ -71,10 +90,10 @@ if (!chrome) {
 }
 await Deno.mkdir(paths[2]); // Fails if the folder exists.
 const dir = await Deno.realPath(paths[2]);
-for (const name of ["page.tsx", "counter.tsx"]) {
+for (const name of ["page", "counter", "card", "part"]) {
   await Deno.writeTextFile(
-    `${dir}/${name}`,
-    await Deno.readTextFile(new URL(name, import.meta.url)),
+    `${dir}/${name}.tsx`,
+    await Deno.readTextFile(new URL(`${name}.tsx`, import.meta.url)),
   );
 }
 await Deno.mkdir(`${dir}/home`);
@@ -115,15 +134,23 @@ function expect(what: string, ok: boolean, seen: unknown = "") {
   faults.push(what);
 }
 
+/** Whether a condition of this direction was not met within `DEADLINE`. */
+let late = false;
+
 /** Calls `read` until `ok` accepts its result, and returns the last result. */
 async function until<T>(
   read: () => Promise<T>,
   ok: (value: T) => boolean,
+  limit?: number,
 ): Promise<T> {
-  const end = Date.now() + (faults.length ? DEADLINE_AFTER_FAULT : DEADLINE);
+  const end = Date.now() + (limit ?? (late ? DEADLINE_AFTER_FAULT : DEADLINE));
   while (true) {
     const value = await read();
-    if (ok(value) || Date.now() > end) return value;
+    if (ok(value)) return value;
+    if (Date.now() > end) {
+      if (limit === undefined) late = true;
+      return value;
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
@@ -296,7 +323,12 @@ function visibleLines(page: Page): Promise<string[]> {
 const signedIn = new WeakSet<BrowserContext>();
 
 /** Opens the page in a new tab. The first tab of a profile signs in. */
-async function open(context: BrowserContext, path: string, log?: string) {
+async function open(
+  context: BrowserContext,
+  path: string,
+  ready: (lines: string[]) => boolean,
+  log?: string,
+) {
   const page = await context.newPage();
   const connections = new Set<unknown>();
   const builds = new Set<string>();
@@ -348,8 +380,7 @@ async function open(context: BrowserContext, path: string, log?: string) {
       .click({ timeout: DEADLINE });
     signedIn.add(context);
   }
-  await page.getByRole("button", { name: "Press here", exact: true })
-    .waitFor({ timeout: DEADLINE });
+  await until(() => visibleLines(page).catch(() => []), ready);
   await page.evaluate(() => {
     Object.assign(globalThis, { openTabCheck: true });
   });
@@ -374,13 +405,18 @@ let dropping = false;
 // ---- The steps ----
 
 /** What the presses so far have to give. */
-const model = { total: 0, made: 0, rows: [] as string[] };
+let model = { total: 0, made: 0, kept: 0, broken: false, rows: [] as string[] };
 
 /** The lines of the pattern, without the one that belongs to the tab. */
 const wantedLines = () => [
   "Press here",
+  "Keep the value of this tab",
+  `Kept: ${model.kept}`,
   `Other instance: ${model.total}`,
   "Add to the other instance",
+  "Break the card",
+  "Repair the card",
+  model.broken ? FAILED_PLACE : "The card works",
   `Rows: ${model.rows.length}`,
   "Add a row",
   ...model.rows.flatMap((row) => [`Drawn ${row}`, `Remove ${row}`]),
@@ -395,50 +431,71 @@ function split(lines: string[]) {
 const includesAll = (lines: string[], wanted: string[]) =>
   lines.join("\n").includes(wanted.join("\n"));
 
+const interrupted = (lines: string[]) =>
+  lines.some((line) => line.startsWith("Connection interrupted"));
+
 /** Returns the only scalar in a record, whose fields have numbers as names. */
 const leaf = (value: unknown): unknown =>
   value !== null && typeof value === "object"
     ? leaf(Object.values(value)[0])
     : value;
 
-/** Reads the exports of both instances as a client without a page. */
-async function stored(page: string, counter: string) {
-  const [titles, total] = await Promise.all([
-    cf("read", `${page}/titles`, "--count", "50"),
-    cf("read", `${counter}/total`),
-  ]);
-  // deno-lint-ignore no-explicit-any
-  const values = (reply: any) => {
-    const fields = new Map(
+/** Reads the values of the rows of a view, or returns the refusal. */
+async function values(address: string) {
+  const reply = await cf("read", address, "--count", "50");
+  const fields = new Map(
+    // deno-lint-ignore no-explicit-any
+    (reply.edits ?? []).filter((edit: any) => edit.fields)
       // deno-lint-ignore no-explicit-any
-      (reply.edits ?? []).filter((edit: any) => edit.fields)
-        // deno-lint-ignore no-explicit-any
-        .map((edit: any) => [edit.address, leaf(edit.fields)]),
-    );
-    return reply.rows?.map((row: string) => fields.get(row)) ?? reply;
-  };
-  return { rows: values(titles), total: values(total)[0] };
+      .map((edit: any) => [edit.address, leaf(edit.fields)]),
+  );
+  return reply.rows?.map((row: string) => fields.get(row)) ??
+    [JSON.stringify(reply)];
+}
+
+/** Addresses of the instances, and the profile of the pages for comparison. */
+interface Instances {
+  page: string;
+  counter: string;
+  card: string;
+  part: string;
+  others: BrowserContext;
+}
+
+const pathOf = (instance: string) => instance.slice(`cf://${host}`.length);
+
+/** Reads the values of all instances as a client without a page. */
+async function stored({ page, counter, card }: Instances) {
+  const [rows, [numbers], [total], [broken]] = await Promise.all([
+    values(`${page}/titles`),
+    values(`${page}/numbers`),
+    values(`${counter}/total`),
+    values(`${card}/broken`),
+  ]);
+  const [, made, kept] = /^made (\d+), kept (\d+)$/.exec(numbers) ??
+    [numbers, NaN, NaN];
+  return { total, made: Number(made), kept: Number(kept), broken, rows };
 }
 
 interface Subject {
   tab: Tab;
   presses: number;
-  path: string;
-  instance: string;
-  counter: string;
-  others: BrowserContext;
+  instances: Instances;
 }
 
 /** Presses one button in the tab and compares the three sources. */
 async function press(subject: Subject, name: string, change: () => void) {
-  const { tab, path, instance, counter, others } = subject;
+  const { tab, instances } = subject;
+  const what = `"${name}":`;
+  const before = faults.length;
   try {
     await tab.page.getByRole("button", { name, exact: true }).click({
-      timeout: faults.length ? DEADLINE_AFTER_FAULT : DEADLINE,
+      timeout: late ? DEADLINE_AFTER_FAULT : DEADLINE,
     });
   } catch (error) {
+    late = true;
     const lines = await visibleLines(tab.page).catch(String);
-    return expect(`the tab has the button "${name}"`, false, {
+    return expect(`${what} the tab has the button`, false, {
       error: String(error).split("\n")[0],
       lines,
     });
@@ -446,39 +503,33 @@ async function press(subject: Subject, name: string, change: () => void) {
   change();
   const wanted = wantedLines();
   const own = [`In this tab: ${subject.presses}`];
-  const shown = split(
+  let shown = split(
     await until(() => visibleLines(tab.page), (lines) => {
       const text = split(lines);
       return includesAll(text.shared, wanted) && same(text.own, own);
     }),
   );
-  const server = { rows: model.rows, total: model.total };
-  const read = await until(
-    () => stored(instance, counter),
-    (value) => same(value, server),
-  );
-  const fresh = await open(others, path);
-  let opened = split(
-    await until(
-      () => visibleLines(fresh.page),
+  const [read, fresh] = await Promise.all([
+    until(() => stored(instances), (value) => same(value, model)),
+    open(
+      instances.others,
+      pathOf(instances.page),
       (lines) => includesAll(split(lines).shared, wanted),
     ),
-  );
+  ]);
   // The parts of the page outside the pattern can arrive after it.
-  opened = split(
+  const opened = split(
     await until(async () => {
       const lines = await visibleLines(fresh.page);
-      Object.assign(shown, split(await visibleLines(tab.page)));
+      shown = split(await visibleLines(tab.page));
       return lines;
     }, (lines) => same(split(lines).shared, shown.shared)),
   );
-  const freshBuild = fresh.build;
   await fresh.page.close();
 
-  const what = `"${name}":`;
-  expect(`${what} cf read returns the new values`, same(read, server), {
+  expect(`${what} cf read returns the new values`, same(read, model), {
     read,
-    wanted: server,
+    wanted: model,
   });
   expect(
     `${what} a page opened now shows them`,
@@ -495,26 +546,168 @@ async function press(subject: Subject, name: string, change: () => void) {
     wanted: own,
   });
   const served = await servedBuild();
-  if (freshBuild !== served) {
+  if (fresh.build !== served) {
     expect(`${what} the page opened now has the served files`, false, {
-      freshBuild,
+      build: fresh.build,
       served,
     });
   }
+  // A lost press is a fault of its own step and not of the next ones.
+  if (faults.length > before && Number.isInteger(read.made)) model = read;
 }
 
 /** Presses every button once. The removed row is the oldest one. */
 async function pressAll(subject: Subject) {
   await press(subject, "Press here", () => subject.presses++);
+  await press(
+    subject,
+    "Keep the value of this tab",
+    () => model.kept += subject.presses,
+  );
   await press(subject, "Add to the other instance", () => model.total++);
+  if (model.broken) {
+    await press(subject, "Repair the card", () => model.broken = false);
+  }
   const add = () => model.rows.push(`row ${++model.made}`);
   await press(subject, "Add a row", add);
   if (model.rows.length < 2) await press(subject, "Add a row", add);
-  await press(subject, `Remove ${model.rows[0]}`, () => model.rows.shift());
+  // The next steps and the change of program come while the card fails.
+  await press(subject, "Break the card", () => model.broken = true);
+  const [row] = model.rows;
+  if (row) await press(subject, `Remove ${row}`, () => model.rows.shift());
 }
 
+// ---- The page with a sub-pattern that fails ----
+
+/** Whether a page opened with a program loses only the place that fails. */
+const losesOnlyThePlace = new Map<string, boolean>();
+
+const breakPart = (instances: Instances, to: boolean) =>
+  must("call", `${instances.part}/setBroken`, JSON.stringify({ to }));
+
+/** Opens the page with the sub-pattern and returns what it shows. */
+async function openPart({ others, part }: Instances, wanted: string) {
+  const fresh = await open(
+    others,
+    pathOf(part),
+    (lines) => lines.includes(wanted) || lines.some((l) => /refused/.test(l)),
+  );
+  const lines = await visibleLines(fresh.page);
+  await fresh.page.close();
+  return lines;
+}
+
+/** Compares the tab with a page opened now. */
+async function comparePart(
+  what: string,
+  tab: Tab,
+  instances: Instances,
+  wanted: string,
+  counts: boolean,
+) {
+  const opened = await openPart(instances, wanted);
+  const shown = await until(
+    () => visibleLines(tab.page),
+    (lines) => same(lines, opened),
+    counts ? undefined : DEADLINE_OF_INFORMATION,
+  );
+  const ok = same(shown, opened) && (!counts || opened.includes(wanted));
+  const text = `sub-pattern, ${what}: the open tab shows the same text`;
+  if (ok || counts) expect(text, ok, { tab: shown, opened, wanted });
+  else {
+    info(`sub-pattern, ${what}: the texts differ`);
+    info(`  open tab:   ${shown.join(" | ")}`);
+    info(`  opened now: ${opened.join(" | ")}`);
+  }
+}
+
+const works = "The part works";
+
+/** Records what a page opened with a program shows while the part fails. */
+function note(name: string, lines: string[]) {
+  const only = lines.includes(FAILED_PLACE);
+  losesOnlyThePlace.set(name, only);
+  info(
+    only
+      ? `with ${name}, a sub-pattern that fails loses only its place`
+      : `with ${name}, a page with a sub-pattern that fails shows: ${
+        lines.join(" | ")
+      }`,
+  );
+}
+
+/** Finds out what the running program does with a sub-pattern that fails. */
+async function tryPart(name: string, instances: Instances) {
+  if (losesOnlyThePlace.has(name)) return;
+  await breakPart(instances, true);
+  const lines = await openPart(instances, FAILED_PLACE);
+  note(name, lines);
+  await breakPart(instances, false);
+}
+
+/** Presses the button of the page with the sub-pattern. */
+const count = (tab: Tab) =>
+  tab.page.getByRole("button", { name: "Count", exact: true })
+    .click({ timeout: DEADLINE_AFTER_FAULT }).catch(() => {});
+
+/** Presses the button while the sub-pattern works. The count has to go up. */
+async function countAndCompare(tab: Tab, instances: Instances) {
+  const [before] = await values(`${instances.part}/count`);
+  await count(tab);
+  await comparePart(
+    "a press",
+    tab,
+    instances,
+    `Count: ${before + 1}`,
+    true,
+  );
+}
+
+/** Lets the sub-pattern fail and work again while the tab is open. */
+async function checkPart(
+  tab: Tab,
+  instances: Instances,
+  before: string,
+  after: string,
+) {
+  const lines = await until(
+    () => visibleLines(tab.page).catch((): string[] => []),
+    (lines) => lines.includes(works) && !interrupted(lines),
+  );
+  expect(
+    "the tab with the sub-pattern connects again",
+    lines.includes(works) && !interrupted(lines),
+    lines,
+  );
+  await countAndCompare(tab, instances);
+  // On some releases a sub-pattern that fails ends the open tab, so a page
+  // opened now tells first what the program does.
+  await breakPart(instances, true);
+  if (!losesOnlyThePlace.has(after)) {
+    const lines = await openPart(instances, FAILED_PLACE);
+    note(after, lines);
+  }
+  const both = losesOnlyThePlace.get(before) && losesOnlyThePlace.get(after);
+  const counts = strict || Boolean(both);
+  if (!counts) {
+    info(
+      "not both programs lose only the place of a sub-pattern that fails, so " +
+        "a difference in the next three comparisons is no fault",
+    );
+  }
+  const compare = (what: string, wanted: string) =>
+    comparePart(what, tab, instances, wanted, counts);
+  await compare("it fails", FAILED_PLACE);
+  await count(tab);
+  await compare("a press while it fails", FAILED_PLACE);
+  await breakPart(instances, false);
+  await compare("it works again", works);
+}
+
+// ---- The two directions ----
+
 /**
- * Goes from `before`, which runs, to `after` with a tab open. Returns whether
+ * Goes from `before`, which runs, to `after` with the tabs open. Returns whether
  * `after` started.
  */
 async function change(
@@ -522,19 +715,32 @@ async function change(
   before: string,
   after: string,
   binary: string,
-  page: Omit<Subject, "tab" | "presses">,
+  instances: Instances,
   people: BrowserContext,
 ) {
-  const log = `tab-of-${before}.log`;
+  late = false;
   console.log(`== ${label}: a tab opened with ${before} (${seconds()})`);
-  const tab = await open(people, page.path, log);
-  const subject = { ...page, tab, presses: 0 };
+  const tab = await open(
+    people,
+    pathOf(instances.page),
+    (lines) => includesAll(split(lines).shared, wantedLines()),
+    `tab-of-${before}.log`,
+  );
+  const subject = { tab, instances, presses: 0 };
   const served = await servedBuild();
   expect(`the tab has the browser files of ${before}`, tab.build === served, {
     tab: tab.build,
-    served: served,
+    served,
   });
   await pressAll(subject);
+  await tryPart(before, instances);
+  const part = await open(
+    people,
+    pathOf(instances.part),
+    (lines) => lines.includes(works),
+    `part-of-${before}.log`,
+  );
+  await countAndCompare(part, instances);
   const ready = faults.length;
 
   await stop();
@@ -549,30 +755,27 @@ async function change(
     return false;
   }
   console.log(`== ${label}: ${after} serves the open tab (${seconds()})`);
-  const build = await servedBuild();
+  const build = (await servedBuild()).slice(0, 12);
   info(
-    build === tab.build
-      ? `${before} and ${after} have the same browser files, ${
-        build.slice(0, 12)
-      }`
-      : `the tab has the files ${tab.build.slice(0, 12)}, and ${after} serves ${
-        build.slice(0, 12)
-      }`,
+    tab.build.startsWith(build)
+      ? `${before} and ${after} have the same browser files, ${build}`
+      : `the tab has the files ${
+        tab.build.slice(0, 12)
+      }, and ${after} serves ${build}`,
   );
-  if (broken === "reload") {
-    await tab.page.reload();
-    await tab.page.getByRole("button", { name: "Press here" }).waitFor();
-  }
-  const lines = await until(async () => {
-    // A tab that loads again has no page to ask for a moment.
-    const lines = await visibleLines(tab.page).catch(() => []);
-    return tab.connections.size > earlier ? lines : [];
-  }, (lines) =>
-    includesAll(split(lines).shared, wantedLines()) &&
-    !lines.some((line) => line.startsWith("Connection interrupted")));
+  if (broken === "reload") await tab.page.reload();
+  const lines = await until(
+    async () => {
+      // A tab that loads again has no page to ask for a moment.
+      const lines = await visibleLines(tab.page).catch(() => []);
+      return tab.connections.size > earlier ? lines : [];
+    },
+    (lines) =>
+      includesAll(split(lines).shared, wantedLines()) && !interrupted(lines),
+  );
   expect(
     "the tab connects again and shows the page",
-    includesAll(split(lines).shared, wantedLines()),
+    includesAll(split(lines).shared, wantedLines()) && !interrupted(lines),
     {
       connected: tab.connections.size > earlier,
       lines: await visibleLines(tab.page).catch(String),
@@ -583,11 +786,10 @@ async function change(
     const row = tab.page.getByText(`Drawn ${model.rows[0]}`, { exact: true });
     await row.evaluate((node) => node.append(" twice"));
   }
-  if (await tab.reloaded()) {
-    // A reload starts the values of the tab again, as the documentation says.
-    subject.presses = 0;
-  }
+  // A reload starts the values of the tab again, as the documentation says.
+  if (await tab.reloaded()) subject.presses = 0;
   await pressAll(subject);
+  await checkPart(part, instances, before, after);
   dropping = false;
 
   const reloaded = await tab.reloaded();
@@ -599,12 +801,14 @@ async function change(
     ? `the tab was kept, but it loaded files of ${after}`
     : `the tab was kept and ran the files of ${before} all the time`;
   info(result);
+  if (await part.reloaded()) info("the tab with the sub-pattern was RELOADED");
   summary.push(
     `${before} to ${after}: ${result}. Faults after the change: ${
       faults.length - ready
     }`,
   );
   await tab.page.close();
+  await part.page.close();
   return true;
 }
 
@@ -660,19 +864,20 @@ try {
     return (await must("instantiate", space, lineage, ...bindings)).instance;
   };
   const counter = await make("counter");
-  const bindings = JSON.stringify({ counter });
-  const instance = await make("page", "--bindings", bindings);
-  const page = {
-    path: instance.slice(`cf://${host}`.length),
-    instance,
+  const card = await make("card");
+  const bindings = JSON.stringify({ counter, card });
+  const instances = {
+    page: await make("page", "--bindings", bindings),
     counter,
+    card,
+    part: await make("part"),
     // The pages for comparison have a profile of their own, so that they share
     // no stored file and no connection with the tab.
     others: await browser.newContext(),
   };
   const people = await browser.newContext();
-  if (await change("deployment", "OLD", "NEW", next, page, people)) {
-    await change("rollback", "NEW", "OLD", old, page, people);
+  if (await change("deployment", "OLD", "NEW", next, instances, people)) {
+    await change("rollback", "NEW", "OLD", old, instances, people);
   }
   await stop();
 } catch (error) {

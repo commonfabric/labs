@@ -13,16 +13,24 @@ interface Item {
   title: string;
 }
 type Counter = InstanceRef<{ total: number; add: Verb<{ by: number }> }>;
+type Card = InstanceRef<{ setBroken: Verb<{ to: boolean }> }>;
 type State = {
   counter: Counter;
+  card: Card;
   items: Default<Item[], []>;
   made: Default<number, 0>;
+  kept: Default<number, 0>;
   presses: PerSession<Default<number, 0>>;
 };
 
 /** Changes only the value of this tab. */
 const pressHere = handler<void, State>((_, s) => {
   s.presses += 1;
+});
+
+/** Stores the value of this tab, added to those stored before. */
+const keep = handler<void, State>((_, s) => {
+  s.kept += s.presses;
 });
 
 const addRow = handler<void, State>((_, s) => {
@@ -52,15 +60,26 @@ export const Row = pattern((
 
 export default pattern((s: PatternState<State>) => ({
   titles: s.items.map((item) => ({ title: item.title })),
-  count: s.items.length,
+  numbers: `made ${s.made}, kept ${s.kept}`,
   [UI]: (
     <main>
       <p>In this tab: {s.presses}</p>
       <button type="button" onClick={pressHere(s)}>Press here</button>
+      <button type="button" onClick={keep(s)}>
+        Keep the value of this tab
+      </button>
+      <p>Kept: {s.kept}</p>
       <p>Other instance: {s.counter.total}</p>
       <button type="button" onClick={() => s.counter.add({ by: 1 })}>
         Add to the other instance
       </button>
+      <button type="button" onClick={() => s.card.setBroken({ to: true })}>
+        Break the card
+      </button>
+      <button type="button" onClick={() => s.card.setBroken({ to: false })}>
+        Repair the card
+      </button>
+      <section>{s.card}</section>
       <p>Rows: {s.items.length}</p>
       <button type="button" onClick={addRow(s)}>Add a row</button>
       <ul>
