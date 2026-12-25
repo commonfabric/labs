@@ -551,7 +551,8 @@ impl Value {
         value
     }
 
-    /// Compares key contents with SameValueZero. Callers observe labels separately.
+    /// Compares key contents with SameValueZero, and does not compare labels.
+    /// A caller whose result depends on the comparison observes them itself.
     /// Ordinary datum equality still distinguishes labels and signed zeros.
     pub fn same_key(&self, other: &Self) -> bool {
         match (self.key_payload(), other.key_payload()) {

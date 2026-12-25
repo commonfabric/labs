@@ -1750,11 +1750,14 @@ on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
 the date and item list are the two strings under review. Show each disclosed
 value in the same template.
 
-The event can also send a value that `discloses` does not name, as in
-`onClick={() => reserve({ price: slot.price })}`. If that value has changed when
-the event arrives, the press is refused, and the person is told that the page
-changed. A handler reads its state when the event arrives, so it can find a
-newer value there. Send in the event what the person decided on.
+In a list, the event can also send other fields of the item that the control is
+in. An example is `onClick={() => reserve({ price: slot.price })}` on a control
+that discloses `slot.name`. If the price changes before the event arrives, the
+press is refused, and the person is told that the page changed. A handler reads
+its state when the event arrives, so it can find a newer value there. Send in
+the event what the person decided on. If the exact value matters to them,
+disclose it too. A press right after typing waits in the page, and only what the
+control discloses is fixed at that moment.
 
 `TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
 independently of any restriction on which handler writes the field.

@@ -1181,11 +1181,14 @@ collaboration were compared against the real-time targets:
   a hole the template declares as a person's input, checked against the
   signed person-input digest, and reads no row binding from the event's
   untrusted payload. The event also carries the value that the page had for
-  each other argument. The server refuses the action as `evidence` unless all
-  of them are there and equal its own values, apart from their labels: the
-  control can send a value that it does not disclose, and the person chose the
-  action with the values of their page. A value that the handler reads from
-  its state is not an argument, and is the one at commit.
+  each other argument when it sent the event. The server refuses the action as
+  `evidence` unless all of them are there and equal its own values, apart from
+  their labels: the control can send a value that it does not disclose, and
+  the action uses the values of the person's page. A press can wait in the page
+  for the answer to earlier typing. The page compares what the control
+  discloses with what it showed at the press, and takes the other arguments
+  when it sends the event. A value that the handler reads from its state is not
+  an argument, and is the one at commit.
 - **CLIENT-68.** The server session maps each confirmed delivery's
   `render_seq` for a space to the delivery's server timestamp
   `rendered_at_ms` (on SERVER-16's clock) and internal durable batch number
@@ -1836,7 +1839,7 @@ presence.
 | The server builds gesture evidence itself, with defaults that pass, and then verifies it | CLIENT-65, CLIENT-66, LABEL-25 | T-CLIENT-12 | B-110, C-164 |
 | Evidence is unsigned, and names which stored row backs each argument | CLIENT-65, CLIENT-67 | T-CLIENT-12 | C-165 |
 | Handler arguments of a trusted action come from the request | CLIENT-67 | T-CLIENT-12 | C-164 |
-| A trusted action commits with a value that was not the one on the person's page | CLIENT-67 | T-CLIENT-24 | |
+| A trusted action commits with an argument that differs from the one that the person's page sent | CLIENT-67 | T-CLIENT-24 | |
 | A draw position later than the current position is accepted | CLIENT-68 | T-CLIENT-12 | C-165 |
 | Consumed gesture digests are kept in memory only and can be replayed under a new event identifier after a restart | CLIENT-69 | T-CLIENT-12 | C-165 |
 | A reviewed action waits on a pre-flight `review -> nonce` round trip, or ordinary discrete events carry no client signature | CLIENT-65, CLIENT-90, CLIENT-112 | T-CLIENT-24, T-CLIENT-32 | |
@@ -2070,9 +2073,9 @@ run in a native application in place of a browser.
   refused and the client is given the new title; when the title is changed
   and changed back to the disclosed value, or when a field on the same row
   changes that the action neither discloses nor sends, the action commits.
-  When a value that it sends without disclosing it changes after the press,
-  the action is refused and writes nothing, and a new press sends the new
-  value. An event whose payload
+  When a value that it sends without disclosing it changes after the page sent
+  the event, the action is refused and writes nothing, and a new press sends
+  the new value. An event whose payload
   names another row than the signed gesture evidence is refused, a gesture
   signed on a session with an `acts-for` link is refused, and comparing a
   quiet space against a run in which another member commits 1,000 private

@@ -40,6 +40,7 @@ const recode = handler<{ order: Order; code: string }, Orders>(({ order, code })
 });
 const recount = handler<{ order: Order }, Orders>(({ order }) => { order.count = 2; });
 const wrap = handler<{ order: Order }, Orders>(({ order }) => { order.gift = "ribbon"; });
+const unwrap = handler<{ order: Order }, Orders>(({ order }) => { order.gift = undefined; });
 const unpay = handler<{ order: Order }, Orders>(({ order }) => { order.paid = false; });
 const resize = handler<{ order: Order }, Orders>(({ order }) => { order.size = "small"; });
 const annotate = handler<{ order: Order }, Orders>(({ order }) => { order.note = "new"; });
@@ -53,6 +54,7 @@ export default pattern((s: PatternState<State>) => {
   const recoded = recode(s);
   const recounted = recount(s);
   const wrapped = wrap(s);
+  const unwrapped = unwrap(s);
   const unpaid = unpay(s);
   const resized = resize(s);
   const annotated = annotate(s);
@@ -65,6 +67,7 @@ export default pattern((s: PatternState<State>) => {
       <button onClick={() => recoded({ order, code: "one" })}>Restore</button>
       <button onClick={() => recounted({ order })}>Recount</button>
       <button onClick={() => wrapped({ order })}>Wrap</button>
+      <button onClick={() => unwrapped({ order })}>Unwrap</button>
       <button onClick={() => unpaid({ order })}>Unpay</button>
       <button onClick={() => resized({ order })}>Resize</button>
       <button onClick={() => annotated({ order })}>Annotate</button>
@@ -208,6 +211,8 @@ async fn a_press_is_refused_if_a_value_that_it_sends_has_changed() {
         ("Recount", "Tea two 2 true large plain"),
         ("Unpay", "Tea two 2 false large plain"),
         ("Resize", "Tea two 2 false small plain"),
+        ("Wrap", "Tea two 2 false small ribbon"),
+        ("Unwrap", "Tea two 2 false small plain"),
     ] {
         let press = Press::new(&mut app);
         change(&mut app, button).await;
