@@ -1,0 +1,39 @@
+# Probes for #11166 what an open page shows when the space of a value closes. This file is on a branch of its own and is not for main.
+name: Open page on main 2
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/workflows/open-page-main-2.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: open page ${{ matrix.version.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - { name: main 2, ref: bc5b2c64b67b29f9f3b28824c9366a7dacd6db49 }
+    steps:
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.version.ref }}
+          persist-credentials: false
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: 🦕 Set up Deno
+        uses: ./.github/actions/deno-setup
+      - name: 🧪 Probe
+        working-directory: runtime/core
+        run: cargo test --locked -p commonfabric-core-server --lib -- probe_an_open_page --nocapture --test-threads=1
