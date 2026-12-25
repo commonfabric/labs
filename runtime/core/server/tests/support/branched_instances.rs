@@ -184,6 +184,11 @@ async fn a_branch_keeps_its_values_when_a_version_changes_who_may_write_a_field(
     let at = root.address;
     let branch = desk.branch().await;
     press_on_branch(&mut desk, at, "add", branch).await;
+    // The main line writes the same row after the branch did.
+    for _ in 0..4 {
+        desk.add(&root).await;
+    }
+    assert!(gets(&mut desk, at, "other", Some(branch), "wrote 2").await);
 
     // The version has no field that asks for the owner.
     let open = LEVELS
@@ -204,7 +209,8 @@ async fn a_branch_keeps_its_values_when_a_version_changes_who_may_write_a_field(
     counted(&mut desk, &root, Some(branch), 3).await;
     assert!(gets(&mut desk, at, "other", Some(branch), "wrote 3").await);
     assert!(page_shows(&mut desk, &root, branch, "wrote 3").await);
-    assert!(gets(&mut desk, at, "other", None, "wrote 1").await);
+    counted(&mut desk, &root, None, 5).await;
+    assert!(gets(&mut desk, at, "other", None, "wrote 5").await);
     desk.server.stop().await;
 }
 
