@@ -84,21 +84,26 @@ impl List {
     }
 
     async fn add(&mut self, note: &str) {
+        let owner = &mut self.owner;
+        Self::add_from(owner, self.page, note, 5).await;
+    }
+
+    async fn add_from(socket: &mut Socket, page: Space, note: &str, nonce: u8) {
         let describe = Describe {
-            space: self.page.0,
-            instance: self.page.1,
+            space: page.0,
+            instance: page.1,
             request_id: 1,
         };
-        let shape = exchange(&mut self.owner, describe.encode().unwrap()).await;
+        let shape = exchange(socket, describe.encode().unwrap()).await;
         let shape = Described::decode(&shape).unwrap();
         let verb = shape.exports.iter().find(|e| e.name == "add").unwrap();
         let Some(Type::Record(fields)) = &verb.event else {
             panic!("{verb:?}")
         };
         let note = [(fields[0].id, Value::text(&note.into()))];
-        let mut add = unit_event(&mut self.owner, self.page, "add", 5).await;
+        let mut add = unit_event(socket, page, "add", nonce).await;
         add.arguments = arguments(&note.into()).unwrap();
-        assert_eq!(result(&invoke(&mut self.owner, add).await), &Value::Unit);
+        assert_eq!(result(&invoke(socket, add).await), &Value::Unit);
     }
 
     /// A branch of this person. Nobody else can open its pages.
@@ -156,6 +161,14 @@ struct Delivered {
 }
 
 impl Delivered {
+    /// The position of the first stored row in its list. The relation, the ID,
+    /// the version and the label of the row come before it.
+    fn position(&self) -> Option<u64> {
+        let (present, rest) = self.rows[4 + 4 + 32 + 8 + 4..].split_first()?;
+        let position = rest.first_chunk().filter(|_| *present == 1)?;
+        Some(u64::from_le_bytes(*position))
+    }
+
     /// The same with zeros for each row ID, because no two spaces share one.
     fn without_ids(mut self) -> Self {
         for id in ids(&self.rows) {
@@ -223,4 +236,39 @@ async fn a_session_gets_the_rows_of_the_person_it_reads_for() {
         assert_eq!(session, own, "{note}");
         list.server.stop().await;
     }
+}
+
+/// Two people add rows to one list, and the second one opens the page.
+#[tokio::test]
+async fn the_stored_rows_of_a_list_with_two_writers() {
+    let source = r#"
+import {
+    handler, listWithSkip, pattern, UI, type AllowListingSkip, type Confidential,
+    type CurrentPrincipal, type Default, type PatternState,
+} from '@commonfabric/pattern-language';
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type State = { items: AllowListingSkip<Confidential<Default<{ title: string }[], []>, Own>> };
+const add = handler<{ title: Confidential<string, Own> }, State>(({ title }, s) => {
+    s.items.push({ title });
+});
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    [UI]: <ul>{listWithSkip(s.items).map((item) => <li>{item.title}</li>)}</ul>,
+}));
+"#;
+    let mut positions = Vec::new();
+    for hidden in [1, 3] {
+        let mut list = List::start(source, "secret").await;
+        for nonce in 1..hidden {
+            List::add_from(&mut list.owner, list.page, "secret", 40 + nonce).await;
+        }
+        let mut other = list.server.connect(2).await;
+        List::add_from(&mut other, list.page, "same", 50).await;
+        let page = list.opens(2, None).await.unwrap();
+        assert!(!contains_value(&page.rows, Value::text(&"secret".into())));
+        assert_eq!(page.stored, 1, "{page:?}");
+        positions.push(page.position());
+        list.server.stop().await;
+    }
+    assert_eq!(positions[0], positions[1]);
 }
