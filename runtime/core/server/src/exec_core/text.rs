@@ -240,7 +240,9 @@ fn fill(
 ) -> binding::Result<()> {
     let directory = site.index.id >= DIRECTORY_BASE;
     let mut numbered = Vec::new();
-    while let Some(last) = store.write(|w| w.number_text_rows(relation, &numbered, directory))? {
+    while let Some(last) =
+        store.write(|w| w.number_text_rows(relation, &numbered, directory, 4096))?
+    {
         numbered = last;
     }
     let mut reader = store.reader()?;
@@ -1955,6 +1957,112 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A store whose rows arrived in another order than that of their
+    /// identifiers.
+    fn unindexed(path: &std::path::Path, plan: &ExecutablePlan, rows: u32) -> Store {
+        let mut store = Store::open(path).unwrap();
+        let relation = key(plan, REL);
+        store.install_plan(plan).unwrap();
+        let indexes = store.indexes(relation).unwrap();
+        store
+            .write(|w| {
+                for n in 0..rows {
+                    let mut id = [0; 32];
+                    id[..4].copy_from_slice(&n.wrapping_mul(0x9E37_79B1).to_be_bytes());
+                    let mut row = empty(id, [(n % 3) as u8; 32], 0, &indexes);
+                    let value = format!("alpha w{} n{n}", n % 7);
+                    row.fields
+                        .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
+                    w.upsert(relation, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
+    }
+
+    /// Everything that an index stores for its rows, apart from how FTS5
+    /// divides its postings.
+    fn entries(path: &std::path::Path) -> Vec<Vec<String>> {
+        let db = rusqlite::Connection::open(path).unwrap();
+        [
+            "SELECT n||' '||hex(id) FROM search_rows ORDER BY n",
+            "SELECT idx||' '||n||' '||part||' '||existence||' '||hex(position)
+             FROM search_members ORDER BY idx,n",
+            "SELECT part||' '||idx||' '||hex(vals) FROM search_parts ORDER BY part",
+            "SELECT part||' '||term||' '||df FROM search_term_stats ORDER BY part,term",
+            "SELECT part||' '||field||' '||n_rows||' '||n_tokens FROM search_stats ORDER BY part,field",
+        ]
+        .map(|sql| {
+            let mut select = db.prepare(sql).unwrap();
+            let rows = select.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        })
+        .into()
+    }
+
+    #[test]
+    fn a_build_gives_the_entries_of_a_walk_by_identifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let relation = key(&plan, REL);
+        let ensure = |store: &mut Store| {
+            ExecSpaceCore::ensure_directory_text(store, &plan, hash, &mut Checked::default())
+                .unwrap()
+        };
+        let definition = Layout::Directory.definition(plan.header.lineage, hash, QUERY);
+        let begin = |store: &mut Store| {
+            let ordinal = store
+                .write(|w| w.directory_text_ordinal(&definition))
+                .unwrap();
+            let site = Site::new(&plan, &plan.queries[&QUERY], ordinal).unwrap();
+            assert!(prepare(store, &site, &definition).unwrap());
+            let mut rows = store.read(|s| s.scan_relation(relation)).unwrap();
+            rows.sort_by_key(|row| row.id);
+            (site, rows)
+        };
+
+        // The numbers and the entries of a row were written together, row by
+        // row in the order of the identifiers.
+        let path = dir.path().join("expected");
+        let mut expected = unindexed(&path, &plan, 300);
+        let (site, rows) = begin(&mut expected);
+        expected
+            .write(|w| {
+                rows.iter()
+                    .try_for_each(|row| change(w, &site, None, Some(row)))?;
+                w.publish_text_site(site.index, &definition)
+            })
+            .unwrap();
+        let expected = entries(&path);
+        assert_eq!(expected[0].len(), 300);
+
+        // A server that stops leaves some of the numbers, or some entries.
+        for (numbers, added) in [(0, 0), (100, 0), (300, 100)] {
+            let path = dir.path().join(format!("{numbers}-{added}"));
+            let mut store = unindexed(&path, &plan, 300);
+            if numbers != 0 {
+                let (site, rows) = begin(&mut store);
+                store
+                    .write(|w| {
+                        w.number_text_rows(relation, &[], true, numbers)?;
+                        rows[..added]
+                            .iter()
+                            .try_for_each(|row| change(w, &site, None, Some(row)))
+                    })
+                    .unwrap();
+                drop(store);
+                store = Store::open(&path).unwrap();
+            }
+            ensure(&mut store);
+            assert!(
+                entries(&path) == expected,
+                "{numbers} numbers, {added} entries"
+            );
+        }
     }
 
     #[test]

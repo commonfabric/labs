@@ -2884,6 +2884,7 @@ impl Writer<'_> {
         relation: RelationKey,
         after: &[u8],
         space: bool,
+        rows: usize,
     ) -> Result<Option<Vec<u8>>> {
         let table = self.catalog.schema(relation)?.table(relation);
         let own = if space { "AND part = 0" } else { "" };
@@ -2891,9 +2892,9 @@ impl Writer<'_> {
             let last = db.query(
                 &format!(
                     "SELECT max(id) FROM (
-                        SELECT id FROM {table} WHERE id > ? ORDER BY id LIMIT 4096)"
+                        SELECT id FROM {table} WHERE id > ? ORDER BY id LIMIT ?)"
                 ),
-                [after],
+                params![after, rows],
                 |r| r.get::<_, Option<Vec<u8>>>(0),
             )?;
             let Some(last) = last.into_iter().flatten().next() else {
