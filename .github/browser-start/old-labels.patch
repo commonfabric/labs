@@ -1,0 +1,62 @@
+diff --git a/runtime/core/server/src/directory/application/compose.rs b/runtime/core/server/src/directory/application/compose.rs
+index 8d53029945..b04a3ea619 100644
+--- a/runtime/core/server/src/directory/application/compose.rs
++++ b/runtime/core/server/src/directory/application/compose.rs
+@@ -1151,7 +1151,7 @@ impl Live {
+                 continue;
+             };
+             if owner != instance && installed.existence != Default::default() {
+-                *known = passed_on(labels, &site.audience, passed.label).ok()?;
++                if std::env::var_os("NEG_PATH").is_none() { *known = passed_on(labels, &site.audience, passed.label).ok()?; }
+                 return None;
+             }
+             owners
+@@ -1176,7 +1176,7 @@ impl Live {
+                 continue;
+             };
+             if owner != instance && installed.existence != Default::default() {
+-                *known = passed_on(labels, &site.audience, passed.label).ok()?;
++                if std::env::var_os("NEG_PATH").is_none() { *known = passed_on(labels, &site.audience, passed.label).ok()?; }
+                 return None;
+             }
+             owners
+@@ -1194,7 +1194,7 @@ impl Live {
+         let mut expiry = ProviderExpiry(None);
+         let mut all = site.audience.clone();
+         for (owner, (installed, path, fields)) in owners {
+-            *known = passed_on(labels, &site.audience, path.clone()).ok()?;
++            if std::env::var_os("NEG_PATH").is_none() { *known = passed_on(labels, &site.audience, path.clone()).ok()?; }
+             all = passed_on(labels, &all, path.clone()).ok()?;
+             wrapper.2.insert(owner);
+             let program = Program::load(self, &installed)?;
+@@ -1236,7 +1236,7 @@ impl Live {
+         }
+         // The caller finds out later whether a space that one of them reads was
+         // in use, and not which one it was.
+-        *known = all;
++        if std::env::var_os("NEG_PATH").is_none() { *known = all; }
+         let name = ExportName {
+             current: "[UI]".into(),
+             former: Default::default(),
+@@ -2394,7 +2394,7 @@ impl Live {
+                                 });
+                                 let reason = UnavailableReason::Error;
+                                 let world = &mut host.world;
+-                                let known = audience.clone();
++                                let known = if std::env::var_os("NEG_PATH").is_some() { existence.clone() } else { audience.clone() };
+                                 unavailable_instance(world, &d.plan, id, interface, known, reason);
+                                 let labels = &mut current.labels;
+                                 program
+diff --git a/runtime/core/server/src/exec_core/provider.rs b/runtime/core/server/src/exec_core/provider.rs
+index f53d5d1509..cb2ba7db85 100644
+--- a/runtime/core/server/src/exec_core/provider.rs
++++ b/runtime/core/server/src/exec_core/provider.rs
+@@ -1293,7 +1293,7 @@ impl BrowserBindings {
+                         // The other providers of a spread do not count then.
+                         supplied.clear();
+                         diagnostics::unfit(unfit);
+-                        let known = passed_on(&mut parent.dictionary, &audience, path)?;
++                        let known = if std::env::var_os("NEG_PATH").is_some() { audience.clone() } else { passed_on(&mut parent.dictionary, &audience, path)? };
+                         crate::directory::application::unavailable_instance(
+                             &mut parent.world,
+                             &consumer,

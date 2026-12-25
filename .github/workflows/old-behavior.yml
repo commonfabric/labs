@@ -1,0 +1,67 @@
+# Runs tests of #11166 with its code and with the old behavior, with which they
+# have to fail. This file is on a branch of its own and is not for main.
+name: Old behavior of 11166
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/browser-start/old-labels.patch]
+
+permissions:
+  contents: read
+
+env:
+  COMMIT: 2015512586cf52e121e7740e2c8a0e30c9b2433f
+
+jobs:
+  check:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [labels, late value]
+    steps:
+      - name: 📥 Check out the patch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/browser-start
+          persist-credentials: false
+      - run: cp .github/browser-start/old-labels.patch "$RUNNER_TEMP/"
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: 🧪 Compare the labels
+        if: matrix.check == 'labels'
+        run: |
+          git apply "$RUNNER_TEMP/old-labels.patch"
+          cd runtime/core
+          run() {
+            cargo test --locked -p commonfabric-core-server --test space_admin_wire -- \
+              private_input drops_an_export provider_drops does_not_pass_on protected_instance
+          }
+          echo "WITH THE NEW LABELS"
+          run
+          echo "WITH THE OLD LABELS"
+          if NEG_PATH=1 run; then echo "RESULT: no test failed with the old labels"; else echo "RESULT: failed with the old labels"; fi
+      - name: 🧪 Compare the late value
+        if: matrix.check == 'late value'
+        working-directory: runtime/core
+        run: |
+          run() { cargo test --locked -p commonfabric-core-server --test peer_protocol -- "$1"; }
+          echo "WITH THE NEW CONDITION"
+          run two_servers
+          sed -i 's/let Some(gap @ (UnavailableReason::Error | UnavailableReason::Syncing)) = reason/let Some(gap @ UnavailableReason::Error) = reason/' exec/src/runtime/machine.rs
+          ! git diff --quiet -- exec/src/runtime/machine.rs
+          echo "WITH THE OLD CONDITION"
+          if timeout 600 bash -c "$(declare -f run); run a_page_opens_before_its_only_value_has_arrived"; then echo "RESULT: passed with the old condition"; else echo "RESULT: failed with the old condition"; fi
