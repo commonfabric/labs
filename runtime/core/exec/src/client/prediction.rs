@@ -48,10 +48,10 @@ pub(super) fn arguments(
     let owner = row.and_then(|row| evaluator.world.rows.keys().find(|key| key.id == row.id));
     let plan = evaluator.plan().executable();
     let TypeDef::Row { fields: inputs } = &plan.types[binding.argument_row_type.0 as usize] else {
-        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+        return Err(Refusal::Refused);
     };
     for (&field, argument) in &binding.arguments {
-        let input = inputs.get(&field).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+        let input = inputs.get(&field).ok_or(Refusal::Refused)?;
         let mut value = match argument {
             EventArgument::Column { field } => captured(
                 &Binding::Column { field: *field },
@@ -63,12 +63,12 @@ pub(super) fn arguments(
             EventArgument::Constant { value } => evaluator.constant(*value, labels)?,
             EventArgument::GuestRow { name, collection } => {
                 let Some(Reference::Row(key)) = gesture.handles.get(name) else {
-                    return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                    return Err(Refusal::Refused);
                 };
-                let mounted = row.ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+                let mounted = row.ok_or(Refusal::Refused)?;
                 let column = mounted.field(*collection)?;
                 let Value::Array(items) = &*column.value else {
-                    return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                    return Err(Refusal::Refused);
                 };
                 // Every delivery to this frame passes the public property sink.
                 // Check the full collection, including fields after the chosen row.
@@ -83,7 +83,7 @@ pub(super) fn arguments(
                         if record.get(&0).is_some_and(|reference|
                             matches!(&*reference.value, Value::Reference(Reference::Row(row)) if row == key)))
                 }) {
-                    return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                    return Err(Refusal::Refused);
                 }
                 Datum::new(
                     Value::Reference(Reference::Row(key.clone())),
@@ -91,8 +91,8 @@ pub(super) fn arguments(
                 )
             }
             EventArgument::Handle { name } => {
-                let reference = gesture.handles.get(name).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
-                let mounted = row.ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+                let reference = gesture.handles.get(name).ok_or(Refusal::Refused)?;
+                let mounted = row.ok_or(Refusal::Refused)?;
                 let value = Value::Reference(reference.clone());
                 if matches!(reference, Reference::Row(key) if Some(key) == owner) {
                     Datum::new(value, mounted.record.label.clone())
@@ -101,12 +101,12 @@ pub(super) fn arguments(
                         .fields()?
                         .values()
                         .find(|field| *field.value == value)
-                        .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?
+                        .ok_or(Refusal::Refused)?
                         .clone()
                 }
             }
             EventArgument::Payload { name } => {
-                let value = gesture.payload.get(name).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+                let value = gesture.payload.get(name).ok_or(Refusal::Refused)?;
                 let supplied = supplier(labels)?;
                 let label = &supplied;
                 let wrap = |v| Datum::new(v, label.clone());
@@ -130,7 +130,7 @@ pub(super) fn arguments(
                 // A single-field record carries the scalar from a component event.
                 if matches!(plan.types[input.ty.0 as usize], TypeDef::Principal) {
                     let Value::Text(did) = &*datum.value else {
-                        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                        return Err(Refusal::Refused);
                     };
                     let text = String::from_utf16(&did.to_utf16()).map_err(|_| Refusal::Refused)?;
                     commonfabric_core_identity::parse_mldsa65_did(&text)
@@ -156,7 +156,7 @@ pub(super) fn arguments(
                 {
                     Vec::new()
                 } else {
-                    vec![row.ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?.record.clone()]
+                    vec![row.ok_or(Refusal::Missing)?.record.clone()]
                 };
                 let run = evaluator.capture_function(*function, args, labels, BUDGET)?;
                 crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
@@ -182,7 +182,7 @@ pub(super) fn arguments(
         }
         // An event with an unavailable argument is refused (VIEW-84).
         if value.reason().is_some() {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         fields.insert(field.0, value);
     }
@@ -196,7 +196,7 @@ pub(super) fn captured(
     labels: &mut LabelDictionary,
     observed: &mut Observations,
 ) -> Result<Datum, Refusal> {
-    let mounted = || row.ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+    let mounted = || row.ok_or(Refusal::Refused);
     let value = match binding {
         Binding::Column { field } => {
             let mounted = mounted()?;
@@ -209,7 +209,7 @@ pub(super) fn captured(
         Binding::FieldRef { row: column, field } => {
             let owner = mounted()?.field(*column)?;
             let Value::Reference(Reference::Row(key)) = &*owner.value else {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             };
             Datum::new(
                 Value::Reference(Reference::Field {
@@ -229,13 +229,13 @@ pub(super) fn captured(
             run.result.map_err(|_| Refusal::Refused)?
         }
         Binding::Input { input } => evaluator.input(*input, labels)?,
-        _ => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused }),
+        _ => return Err(Refusal::Refused),
     };
     if value.reason().is_some()
         || !crate::cfc::readable(&value, evaluator.session.clearance(), labels)
             .map_err(|_| Refusal::Refused)?
     {
-        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+        return Err(Refusal::Refused);
     }
     Ok(value)
 }
@@ -255,10 +255,10 @@ pub(super) fn thrown(
     labels: &mut LabelDictionary,
 ) -> Result<Change, Refusal> {
     let Err(fault) = &run.result else {
-        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+        return Err(Refusal::Refused);
     };
     let RunFault::FailedAssertion(text) = &fault.fault else {
-        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+        return Err(Refusal::Refused);
     };
     for label in [&run.branch_label, &fault.label] {
         for clearance in [session.clearance(), display] {

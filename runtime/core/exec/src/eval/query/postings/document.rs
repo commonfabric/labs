@@ -178,7 +178,7 @@ impl Functions {
     ) -> Result<bool, Refusal> {
         if let Some(filter) = self.filter {
             let Value::Bool(admitted) = *run.call(filter)?.value else {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+                return Err(Refusal::InvalidInput);
             };
             if !admitted || self.parts.is_empty() {
                 tested.push((Part::Tested(0).key(owner, &[]), run.classes()));
@@ -317,7 +317,7 @@ impl<'a> RowRun<'a> {
 
     fn constant(&self, id: ConstantId) -> Result<Value, Refusal> {
         let Some(Constant::Value { value, .. }) = self.plan.constants.get(id.0 as usize) else {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+            return Err(Refusal::InvalidInput);
         };
         Ok(Value::literal(value, &self.labels.public()))
     }

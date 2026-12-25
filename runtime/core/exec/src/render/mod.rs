@@ -280,7 +280,7 @@ pub(crate) fn scene(
     let root = plan
         .views
         .get(&view)
-        .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?
+        .ok_or(Refusal::Missing)?
         .template
         .map(|template| {
             builder.node(
@@ -320,7 +320,7 @@ impl Builder<'_, '_, '_> {
         if depth >= 32 {
             return Err(Refusal::Limit);
         }
-        let definition = self.plan.templates.get(&id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
+        let definition = self.plan.templates.get(&id).ok_or(Refusal::Missing)?;
         if !self.registrations.contains_key(&id) {
             let mut constants = PlanTable::new();
             collect_constants(self.plan, &definition.root, &mut constants);
@@ -331,7 +331,7 @@ impl Builder<'_, '_, '_> {
                     registered
                         .holes
                         .get_mut(&hole)
-                        .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?
+                        .ok_or(Refusal::Missing)?
                         .sink = SinkClass::Style;
                 }
             }
@@ -477,7 +477,7 @@ impl Builder<'_, '_, '_> {
                 let mut positions = None;
                 for row in &rows {
                     if crate::position(&mut seen, row.id, list.len()) != list.len() {
-                        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+                        return Err(Refusal::InvalidInput);
                     }
                     let prior = old.and_then(|items| {
                         crate::previous_position(
@@ -510,7 +510,7 @@ impl Builder<'_, '_, '_> {
                 let target = match node.holes.get(member).map(|datum| &*datum.value) {
                     Some(Value::Reference(crate::Reference::Handle(id))) => Some(*id),
                     Some(Value::Undefined) | None => None,
-                    _ => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput }),
+                    _ => return Err(Refusal::InvalidInput),
                 };
                 node.slots.push(Slot::Member(*interface, *view, target));
             }
@@ -587,7 +587,7 @@ fn display_value(
         _ => false,
     };
     if shown {
-        datum = displayed(plan, hole.ty, &datum).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
+        datum = displayed(plan, hole.ty, &datum).ok_or(Refusal::InvalidInput)?;
     }
     Ok(datum)
 }

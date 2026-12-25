@@ -496,7 +496,7 @@ impl BrowserCore {
             .get(&id)
             .is_some_and(|previous| previous != &label)
         {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+            return Err(Refusal::InvalidInput);
         }
         self.classes.insert(id, label);
         Ok(())
@@ -567,11 +567,11 @@ impl BrowserCore {
             return Ok(false);
         };
         if current.principal != first.session.principal {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         if current.id == first.session.id {
             if self.session_id_pending {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+                return Err(Refusal::InvalidInput);
             }
             return Ok(false);
         }
@@ -665,7 +665,7 @@ impl BrowserCore {
             return Ok(None);
         }
         let mut values = PlanTable::new();
-        let browser = self.session.clone().ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
+        let browser = self.session.clone().ok_or(Refusal::Missing)?;
         let identity = prediction_identity(&self.first_session);
         let (session, _) = policy.session(&browser, 0, &self.labels)?;
         let world = self.world(&request, &policy)?;
@@ -749,7 +749,7 @@ impl BrowserCore {
                         .and_then(|snapshot| snapshot.classes.get(&id))
                         && previous != &core.classes[&id]
                     {
-                        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+                        return Err(Refusal::InvalidInput);
                     }
                 }
             }
@@ -790,7 +790,7 @@ impl BrowserCore {
             .get(&first.subscription.id)
             .is_some_and(|old| !first.policy.succeeds(&old.policy))
         {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         if self
             .snapshots
@@ -802,7 +802,7 @@ impl BrowserCore {
                     || first.user_position < old.user_position
             })
         {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+            return Err(Refusal::InvalidInput);
         }
         let mut plans = self.plans.clone();
         self.install_plans(&mut plans, first.plans)?;
@@ -813,7 +813,7 @@ impl BrowserCore {
         if self.snapshots.len() >= MAX_SUBSCRIPTIONS && !self.snapshots.contains_key(&request.id) {
             return Err(Refusal::Limit);
         }
-        let plan = plans.get(&request.plan).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?.verified();
+        let plan = plans.get(&request.plan).ok_or(Refusal::Missing)?.verified();
         if !plan.interface.module_policies.is_empty() {
             first
                 .policy
@@ -822,7 +822,7 @@ impl BrowserCore {
         let support_ids = support.iter().map(|r| image::parse_id(&r.row.id)).collect();
         first.rows.append(&mut support);
         if !plan.executable().views.contains_key(&request.view) || first.rows.len() > MAX_ROWS {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+            return Err(Refusal::InvalidInput);
         }
         let decoded = image::Refresh::first(&first.rows)?.decode(
             &first.policy,
@@ -832,7 +832,7 @@ impl BrowserCore {
         )?;
         let id = request.id;
         if first.request_id == 0 {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+            return Err(Refusal::InvalidInput);
         }
         let old = self.snapshots.get(&id);
         let mut latest_request_id = first.request_id;
@@ -844,7 +844,7 @@ impl BrowserCore {
                 || first.request_id != old.confirmed_request_id
                 || old.request != request
             {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+                return Err(Refusal::InvalidInput);
             }
             latest_request_id = old.latest_request_id;
         }
@@ -922,7 +922,7 @@ impl BrowserCore {
                 returned.insert(result.event.clone(), result);
             }
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing });
+                return Err(Refusal::Missing);
             };
             if delta
                 .request_id
@@ -931,7 +931,7 @@ impl BrowserCore {
                 || delta.user_position < snapshot.user_position
                 || replacement.contains_key(&delta.subscription)
             {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+                return Err(Refusal::InvalidInput);
             }
             let plan = plans[&snapshot.request.plan].verified();
             let views = if let Some(edits) = changes.remove(&delta.subscription) {
@@ -955,13 +955,13 @@ impl BrowserCore {
                 if !plan.interface.module_policies.is_empty() {
                     policy.bind_space(
                         &snapshot.request.space,
-                        &self.session.as_ref().ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?.principal,
+                        &self.session.as_ref().ok_or(Refusal::Missing)?.principal,
                     )?;
                 }
             }
             let policy = delta.policy.as_ref().unwrap_or(&snapshot.policy);
             if !policy.succeeds(&snapshot.policy) {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             }
             let (deadlines, classes) = self.snapshot_labels(
                 &refresh.index,
@@ -997,7 +997,7 @@ impl BrowserCore {
             );
         }
         if !changes.is_empty() {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+            return Err(Refusal::InvalidInput);
         }
         let mut rejected = PlanSet::new();
         let mut completed = PlanSet::new();
@@ -1008,7 +1008,7 @@ impl BrowserCore {
         let mut seen = PlanSet::new();
         for settlement in frame.settlements {
             if !seen.insert(settlement.id.clone()) {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+                return Err(Refusal::InvalidInput);
             }
             let Some(index) = self
                 .pending
@@ -1029,7 +1029,7 @@ impl BrowserCore {
                             .is_some()
                             || !confirmed.insert(allocation.confirmed)
                         {
-                            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+                            return Err(Refusal::InvalidInput);
                         }
                     }
                     // Resolve provisional references in recovered session
@@ -1317,9 +1317,9 @@ impl BrowserCore {
         self.require_sequence(sequence)?;
         if !busy {
             if window {
-                let snapshot = self.snapshots.get_mut(&sub).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
+                let snapshot = self.snapshots.get_mut(&sub).ok_or(Refusal::Missing)?;
                 if request <= snapshot.latest_request_id {
-                    return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+                    return Err(Refusal::InvalidInput);
                 }
                 snapshot.latest_request_id = request;
             } else {
@@ -1398,7 +1398,7 @@ impl BrowserCore {
         };
         if preview && (self.painted != Some((self.last_sequence, time)) || !self.staged.is_empty())
         {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         let outdated = || Submission {
             render: RenderBatch {
@@ -1462,7 +1462,7 @@ impl BrowserCore {
                     match current {
                         // The arguments come from the row that the page showed.
                         Some(current) => child.world = current.world,
-                        None if expired => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused }),
+                        None if expired => return Err(Refusal::Refused),
                         None => return publish(outdated()),
                     }
                 }
@@ -1475,7 +1475,7 @@ impl BrowserCore {
                 )
             }
         };
-        let browser = self.session.clone().ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
+        let browser = self.session.clone().ok_or(Refusal::Missing)?;
         let mut request = self.snapshots[&id].request.clone();
         let installed = self.plans[&plan].clone();
         let verified = installed.verified();
@@ -1495,15 +1495,15 @@ impl BrowserCore {
             let definition = &verified.executable().templates[&template];
             let (event_type, binding) =
                 render::event_binding(&definition.root, &mut (gesture.binding as usize))
-                    .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
+                    .ok_or(Refusal::Missing)?;
             if event_type != &gesture.event_type {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             }
             (binding, None)
         };
         let reviewed = matches!(binding.target, EventBindingTarget::Reviewed { .. });
         if preview && !reviewed {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         if reviewed && (self.overtaken(id, made) || self.snapshots[&id].needs_paint) {
             return publish(outdated());
@@ -1570,7 +1570,7 @@ impl BrowserCore {
                 .iter()
                 .any(|(key, end)| *key == row.id && (*end < 0 || (*end as u64) < policy.time))
         }) {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         let mut observed = crate::runtime::Observations::default();
         let fields = prediction::arguments(
@@ -1605,7 +1605,7 @@ impl BrowserCore {
         };
         let target = if let Some(id) = remote {
             if session_local {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             }
             Target::Handler(id, Vec::new())
         } else {
@@ -1744,7 +1744,7 @@ impl BrowserCore {
         }
         let event = if session_local {
             if !edits.iter().all(|entry| entry.is_session(&verified)) {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             }
             let same_projection = |s: &&Snapshot| {
                 s.request.plan == plan
@@ -1783,7 +1783,7 @@ impl BrowserCore {
                         .filter(same_projection)
                         .any(|s| views::needs_empty_room(&verified, s, &input))
                 {
-                    return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing });
+                    return Err(Refusal::Missing);
                 }
                 if inputs.contains(&input)
                     && !views::guarded_editor(&evaluator, &policy, &input, &mut self.labels)
@@ -2041,7 +2041,7 @@ impl BrowserCore {
     pub fn tick(&mut self, now_ms: f64) -> Result<RenderBatch, Refusal> {
         self.tick_with(now_ms, |batch| {
             if !batch.children.is_empty() {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing });
+                return Err(Refusal::Missing);
             }
             Ok(batch.roots)
         })
@@ -2115,7 +2115,7 @@ impl BrowserCore {
             let plan = self
                 .plans
                 .get(&template.plan)
-                .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?
+                .ok_or(Refusal::Missing)?
                 .verified();
             template.list_windows =
                 views::list_windows(plan.executable(), &template.definition.root)?;
@@ -2160,7 +2160,7 @@ impl BrowserCore {
             .as_ref()
             .is_some_and(|session| session.id != id)
         {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         let mut batch = RenderBatch::default();
         for sub in std::mem::take(&mut self.snapshots).into_keys() {
@@ -2181,7 +2181,7 @@ impl BrowserCore {
     // Policy and grant positions are scoped to each space. The contiguous
     // delivery number invalidates dictionary decisions across all spaces.
     fn delivery_policy(&mut self, id: u32) -> Result<BrowserPolicy, Refusal> {
-        let snapshot = self.snapshots.get_mut(&id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
+        let snapshot = self.snapshots.get_mut(&id).ok_or(Refusal::Missing)?;
         // Child windows belong to the confirmed snapshot. Event execution
         // and clearance refresh only need the policy parameters.
         let mounts = snapshot.policy.mounts.take();
@@ -2189,7 +2189,7 @@ impl BrowserCore {
         snapshot.policy.mounts = mounts;
         let high = self.watermarks[&snapshot.request.space];
         if high.grants > policy.position.grants || high.policy > policy.position.policy {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         policy.position = MemoPosition {
             policy: self.last_sequence,
@@ -2207,7 +2207,7 @@ impl BrowserCore {
         policy: &BrowserPolicy,
     ) -> Result<World, Refusal> {
         let plan = self.plans[&request.plan].verified();
-        let snapshot = self.snapshots.get(&request.id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
+        let snapshot = self.snapshots.get(&request.id).ok_or(Refusal::Missing)?;
         let mut world = snapshot.decoded.world(
             policy,
             plan.executable(),
@@ -2257,14 +2257,14 @@ impl BrowserCore {
             &root
         } else {
             if self.pending[index].handler.is_none() {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing });
+                return Err(Refusal::Missing);
             }
             self.trees
                 .session_world(&self.pending[index])
-                .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?
+                .ok_or(Refusal::Missing)?
         };
         let event = &self.pending[index];
-        let browser = self.session.as_ref().ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
+        let browser = self.session.as_ref().ok_or(Refusal::Missing)?;
         let (session, _) = policy.session(browser, 0, &self.labels)?;
         let session = session.at_event_time(event.time);
         let verified = self.plans[&event.plan].verified();
@@ -2754,7 +2754,7 @@ fn install_plans(
     let mut missing = PlanMap::new();
     for entry in incoming {
         if !plans.contains_key(&entry.hash) && missing.insert(entry.hash, entry.bytes).is_some() {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+            return Err(Refusal::InvalidInput);
         }
     }
     let mut incoming = missing;
@@ -2770,7 +2770,7 @@ fn install_plans(
             }
         }
         if admitted.is_empty() {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+            return Err(Refusal::InvalidInput);
         }
         for (hash, plan) in admitted {
             incoming.remove(&hash);
@@ -2782,7 +2782,7 @@ fn install_plans(
 
 fn seconds(now_ms: f64) -> Result<i64, Refusal> {
     if !now_ms.is_finite() || now_ms.is_sign_negative() || now_ms / 1000.0 >= i64::MAX as f64 {
-        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+        return Err(Refusal::InvalidInput);
     }
     Ok((now_ms / 1000.0) as i64)
 }

@@ -94,7 +94,7 @@ impl Recipient {
         for (id, label) in labels {
             if *id == 0 || !seen.insert(*id) || self.labels.get(id).is_some_and(|old| old != label)
             {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             }
             self.labels.insert(*id, label.clone());
         }
@@ -105,7 +105,7 @@ impl Recipient {
     pub fn admit(&mut self, first: &CheckedFirst) -> Result<(), Refusal> {
         let (message, support, labels, _) = first.parts();
         if message.session != self.session {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         let mut next = self.clone();
         next.extend_labels(labels)?;
@@ -193,7 +193,7 @@ impl Recipient {
         if !self.subscriptions.contains_key(&subscription)
             || self.events.get(&id).is_some_and(|old| *old != subscription)
         {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         self.events.insert(id, subscription);
         Ok(())
@@ -203,7 +203,7 @@ impl Recipient {
     /// sequencer may retire it in the same batch or retain it server-side.
     pub fn retired(&mut self, event: &[u8], row: [u8; 32]) -> Result<(), Refusal> {
         if !self.events.contains_key(event) {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         self.retired.entry(event.to_vec()).or_default().insert(row);
         Ok(())
@@ -260,10 +260,10 @@ impl<'a> CheckedFrame<'a> {
         let mut touched = BTreeSet::new();
         for delta in &message.deltas {
             let sub = delta.subscription;
-            let state = next.subscriptions.get_mut(&sub).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
-            let release = releases.get(&sub).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+            let state = next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?;
+            let release = releases.get(&sub).ok_or(Refusal::Refused)?;
             if !named.insert(sub) {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             }
             let Some(policy) = &delta.policy else {
                 // The recipient keeps its rows, and the policy that they were
@@ -274,7 +274,7 @@ impl<'a> CheckedFrame<'a> {
                     || release.session != &next.session
                     || release.policy != &state.policy
                 {
-                    return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                    return Err(Refusal::Refused);
                 }
                 for result in &delta.session {
                     if !release.may_hold(result)? {
@@ -286,11 +286,11 @@ impl<'a> CheckedFrame<'a> {
             touched.insert(sub);
             let state = Arc::make_mut(state);
             if policy != release.policy {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             }
             if let Some(window) = &delta.window {
                 if delta.request_id.is_none() {
-                    return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                    return Err(Refusal::Refused);
                 }
                 state.request.window = window.clone();
             }
@@ -312,7 +312,7 @@ impl<'a> CheckedFrame<'a> {
                             .get(&id)
                             .is_some_and(|old| old.relation != row.relation)
                         {
-                            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                            return Err(Refusal::Refused);
                         }
                         if matches!(edit, RowEdit::PutSupport(_)) {
                             state.support.insert(id);
@@ -328,25 +328,25 @@ impl<'a> CheckedFrame<'a> {
                             .remove(id)
                             .is_none_or(|old| old.relation != *relation)
                         {
-                            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                            return Err(Refusal::Refused);
                         }
                         state.support.remove(id);
                         *id
                     }
                 };
                 if !edited.insert(id) {
-                    return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                    return Err(Refusal::Refused);
                 }
             }
         }
         if views.keys().any(|sub| !touched.contains(sub)) {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput });
+            return Err(Refusal::InvalidInput);
         }
         let mut settled = BTreeSet::new();
         for settlement in &message.settlements {
-            let sub = *next.events.get(&settlement.id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+            let sub = *next.events.get(&settlement.id).ok_or(Refusal::Refused)?;
             if !settled.insert(&settlement.id) {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             }
             if settlement.outcome != Outcome::Busy {
                 next.events.remove(&settlement.id);
@@ -359,14 +359,14 @@ impl<'a> CheckedFrame<'a> {
                     || !ids.insert(allocation.confirmed)
                     || !sites.insert((allocation.site, allocation.ordinal))
                 {
-                    return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                    return Err(Refusal::Refused);
                 }
                 if !retired.remove(&allocation.confirmed) {
                     if !next.subscriptions[&sub]
                         .rows
                         .contains_key(&allocation.confirmed)
                     {
-                        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                        return Err(Refusal::Refused);
                     }
                     touched.insert(sub);
                 }
@@ -379,13 +379,13 @@ impl<'a> CheckedFrame<'a> {
             .map(|(id, l)| (*id, l.clone()))
             .collect::<Vec<_>>();
         for sub in touched {
-            let state = Arc::make_mut(next.subscriptions.get_mut(&sub).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?);
-            let release = releases.get(&sub).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+            let state = Arc::make_mut(next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?);
+            let release = releases.get(&sub).ok_or(Refusal::Refused)?;
             if release.session != &next.session
                 || state.request.plan != release.plan.hash()
                 || !release.policy.succeeds(&state.policy)
             {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             }
             release.rows(
                 &state.request,
@@ -409,7 +409,7 @@ impl<'a> CheckedFrame<'a> {
 
 fn check_table(labels: &[(u32, Label)], used: &BTreeSet<u32>) -> Result<(), Refusal> {
     if labels.iter().any(|(id, _)| !used.contains(id)) {
-        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+        return Err(Refusal::Refused);
     }
     Ok(())
 }
@@ -463,7 +463,7 @@ fn check_field(
         let ty = &plan.relations[&relation].fields[&field].ty;
         cfc::project_field(world, column, ty, stored, labels)?
     } else {
-        let declared = world.field_labels.get(&column).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+        let declared = world.field_labels.get(&column).ok_or(Refusal::Refused)?;
         Datum::new(Value::Undefined, declared.clone())
     };
     for clearance in clearances {
@@ -516,13 +516,13 @@ impl Admission<'_> {
             None => None,
             Some(0) => Some(self.labels.public()),
             Some(id) => {
-                let label = (self.class)(id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+                let label = (self.class)(id).ok_or(Refusal::Refused)?;
                 Some(self.labels.intern(label).map_err(|_| Refusal::Refused)?)
             }
         };
         let clearances = [&self.clearances[0], &self.clearances[1]];
         let Some(field) = field else {
-            let stored = label.ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+            let stored = label.ok_or(Refusal::Refused)?;
             let id = Id::from_bytes([0; 32]);
             let key = RowKey { relation, id };
             return check_existence(&self.declared, &key, &stored, clearances, &mut self.labels);
@@ -558,7 +558,7 @@ impl Release<'_> {
             .map_err(|_| Refusal::Refused)?;
         let mut classes = PlanTable::new();
         for &id in self.policy.bindings.values().filter(|&&id| id != 0) {
-            let label = class(id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+            let label = class(id).ok_or(Refusal::Refused)?;
             let label = labels.intern(label).map_err(|_| Refusal::Refused)?;
             classes.insert(id, label);
         }
@@ -627,7 +627,7 @@ impl Release<'_> {
             || &message.policy != self.policy
             || &message.session != self.session
         {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         let mut used = BTreeSet::new();
         let ids = support.iter().map(|r| r.row.id).collect();
@@ -679,7 +679,7 @@ impl Release<'_> {
                 .intern(label.clone())
                 .map_err(|_| Refusal::Refused)?;
             if *id == 0 || classes.insert(*id, resolved).is_some() {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             }
         }
         let plan = self.plan.executable();
@@ -690,21 +690,21 @@ impl Release<'_> {
             let relation = plan
                 .relations
                 .get(&entry.relation)
-                .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+                .ok_or(Refusal::Refused)?;
             let partition = match relation.scope {
                 Scope::PerSpace => 0,
                 Scope::PerUser => policy.partition,
-                Scope::PerSession => return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused }),
+                Scope::PerSession => return Err(Refusal::Refused),
             };
             if row.partition != partition || entry.expired(policy.time) {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             }
             used.insert(row.labels.existence);
             for id in row.fields.keys().chain(row.field_labels.keys()) {
                 used.insert(*row.field_labels.get(id).unwrap_or(&row.labels.derived));
             }
             if !portable_header(row) {
-                return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+                return Err(Refusal::Refused);
             }
         }
         let mut world = materialize(
@@ -847,7 +847,7 @@ fn presence_requirements(
     def: &FieldDef,
 ) -> Result<Vec<commonfabric_core_kernel::IntegrityPattern>, Refusal> {
     if relation.authorized_writers.is_some() {
-        return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+        return Err(Refusal::Refused);
     }
     let mut required = Vec::new();
     for id in [
@@ -860,14 +860,14 @@ fn presence_requirements(
     .into_iter()
     .flatten()
     {
-        let declaration = policies.get(&id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+        let declaration = policies.get(&id).ok_or(Refusal::Refused)?;
         if declaration.authorized_writers.is_some() {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         if let Some(patterns) = policy.floors.get(&id).filter(|p| !p.is_empty()) {
             required.extend_from_slice(patterns);
         } else if declaration.integrity != IntegrityExpr::None {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
     }
     Ok(required)
@@ -885,7 +885,7 @@ impl Release<'_> {
         labels: &mut LabelDictionary,
     ) -> Result<presence::Grant, Refusal> {
         let plan = self.plan;
-        let role = self.policy.viewer_role.ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?.min(cap);
+        let role = self.policy.viewer_role.ok_or(Refusal::Refused)?.min(cap);
         let def = &plan.relations[&field.relation].fields[&field.field];
         let label = presence::declared(world, field)?;
         let declared = views::portable(labels, label)?;
@@ -905,7 +905,7 @@ impl Release<'_> {
             .into_iter()
             .flatten()
         {
-            let ceiling = world.policies.get(&id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })?;
+            let ceiling = world.policies.get(&id).ok_or(Refusal::Refused)?;
             grant.ceilings.push(views::portable(labels, ceiling)?);
         }
         Ok(grant)
@@ -922,9 +922,9 @@ impl Recipient {
         plan: &VerifiedPlan,
         cap: commonfabric_core_store::schema::Role,
     ) -> Result<Vec<(FieldUse, presence::Grant)>, Refusal> {
-        let sub = self.subscriptions.get(&id).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
+        let sub = self.subscriptions.get(&id).ok_or(Refusal::Missing)?;
         if plan.hash() != sub.request.plan {
-            return Err({ eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused });
+            return Err(Refusal::Refused);
         }
         let fields = presence::fields(plan, &sub.policy, sub.request.view);
         if fields.is_empty() {

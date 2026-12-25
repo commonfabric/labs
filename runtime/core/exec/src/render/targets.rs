@@ -108,7 +108,7 @@ impl Target {
             if let (TypeDef::Enum { cases }, Value::Enum(tag)) =
                 (&plan.types[ty.0 as usize], &*value.value)
             {
-                let text = cases.get(tag).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::InvalidInput })?;
+                let text = cases.get(tag).ok_or(Refusal::InvalidInput)?;
                 value = Datum::new(Value::Text(text.clone()), value.label);
             }
         }

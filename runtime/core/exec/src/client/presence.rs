@@ -74,7 +74,7 @@ pub(super) fn declared<'a>(world: &'a World, field: &FieldUse) -> Result<&'a Tim
     world
         .field_labels
         .get(&(field.relation, field.field))
-        .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Refused })
+        .ok_or(Refusal::Refused)
 }
 
 /// Field reads in the mounted template tree, including nested lists.
@@ -267,7 +267,7 @@ impl BrowserCore {
         column: u32,
         entries: Vec<(u64, [u8; 32], Stored)>,
     ) -> Result<(), Refusal> {
-        let snapshot = self.snapshots.get(&sub).ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
+        let snapshot = self.snapshots.get(&sub).ok_or(Refusal::Missing)?;
         let request = snapshot.request.clone();
         let installed = self.plans[&request.plan].clone();
         let plan = installed.verified();
@@ -278,7 +278,7 @@ impl BrowserCore {
                     && plan.relations[&f.relation].fields[&f.field].storage
                         == StorageClass::Presence
             })
-            .ok_or_else(|| { eprintln!("REFUSED {}:{}", file!(), line!()); Refusal::Missing })?;
+            .ok_or(Refusal::Missing)?;
         let policy = self.delivery_policy(sub)?;
         let world = self.world(&request, &policy)?;
         let declared = declared(&world, &field)?;
