@@ -91,6 +91,9 @@ impl Resolver<'_> {
         mut may_receive: impl FnMut(PlanHash) -> bool,
     ) -> Option<Described> {
         let access = self.access(store)?;
+        let limit = self
+            .verified
+            .and_then(|verified| verified.limit_as(self.actor));
         if self.space != request.space || !ids.contains(self.space, request.instance) {
             return None;
         }
@@ -102,7 +105,13 @@ impl Resolver<'_> {
                 let instance = store.read(|s| s.instance(id)).ok()??;
                 if !may_receive(instance.plan)
                     || !self.active_owner(store, member.instance).ok()?
-                    || !visible(store, self.actor, &LabelStore::open(store).ok()?, id)
+                    || !visible(
+                        store,
+                        self.actor,
+                        &LabelStore::open(store).ok()?,
+                        id,
+                        limit.as_ref(),
+                    )
                 {
                     return None;
                 }

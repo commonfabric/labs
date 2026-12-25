@@ -512,11 +512,9 @@ pub(super) fn collection<'a>(
                                     {
                                         return Ok(contextual.get(&(key, *id)).cloned());
                                     }
+                                    // The evaluator applies the limit of the session.
                                     let clearance = crate::describe::clearance_at(
-                                        principal,
-                                        classes,
-                                        time,
-                                        policy.access.limit.as_ref(),
+                                        principal, classes, time, None,
                                     );
                                     branch
                                         .member_source(store, principal, &clearance, key, id)
@@ -1277,7 +1275,6 @@ impl Subscription {
         let mut request = request.clone();
         let prepared = projection.prepare_search(
             live,
-            peer,
             &mut request,
             installed,
             verified,
@@ -2471,8 +2468,6 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
                 clearance: &display,
                 has_read_grant: false,
                 grant: None,
-                admits: &|_| true,
-                delegated: &|_| false,
             };
             let control = views::Field {
                 wrapped: false,

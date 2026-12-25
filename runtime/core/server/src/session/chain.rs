@@ -940,15 +940,7 @@ impl Verified {
         Some(scope.reads.as_ref()?.iter().map(by_name).collect())
     }
 
-    /// The person who lets this session read the space as that person, with the
-    /// limit of the grant (IDENT-24).
-    pub(crate) fn granted(&self, space: [u8; 32], members: &SpaceRoles) -> Option<Granted> {
-        let person = self.reader(&space)?;
-        (role(person, members)?.can_read() && self.admits_read_space(members))
-            .then(|| self.reading_as(person, space, members))
-    }
-
-    /// The person of this session's grant, with the limit of the grant.
+    /// The person of this session's grant, with the limit of the grant (IDENT-24).
     pub(crate) fn reading_as(
         &self,
         person: PrincipalId,

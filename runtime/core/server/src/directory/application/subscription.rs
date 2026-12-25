@@ -1050,7 +1050,6 @@ impl Projection {
     pub(super) fn prepare_search(
         &mut self,
         live: &Live,
-        peer: &Peer,
         request: &mut client::BrowserSubscription,
         installed: &InstancePlan,
         verified: &super::VerifiedPlan,

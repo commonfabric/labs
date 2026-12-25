@@ -481,7 +481,7 @@ fn a_direct_local_verb_is_bounded() {
 
 #[test]
 fn an_unresolved_class_requires_all_rows() {
-    assert!(!admits_class(1, None, |_| true));
+    assert!(!portable_class(1, None));
 }
 
 #[test]
@@ -489,7 +489,7 @@ fn an_exchange_needs_the_per_row_check() {
     use commonfabric_core_kernel::{ExchangeUnit, FactoredLabel};
     let unit = ExchangeUnit::new(vec![vec![Atom::User("reader".into())]], vec![], vec![]).unwrap();
     let label = FactoredLabel::new(Label::default(), vec![unit]).unwrap();
-    assert!(!admits_class(1, Some(&label), |_| true));
+    assert!(!portable_class(1, Some(&label)));
 }
 
 #[test]
@@ -503,13 +503,8 @@ fn a_nonpublic_class_zero_requires_all_rows() {
         vec![],
     )
     .unwrap();
-    assert!(admits_class(1, Some(&label), |_| true));
-    assert!(!admits_class(0, Some(&label), |_| true));
-}
-
-#[test]
-fn a_peer_who_cannot_admit_a_label_needs_the_complete_load() {
-    assert!(!admits_class(1, Some(&Default::default()), |_| false));
+    assert!(portable_class(1, Some(&label)));
+    assert!(!portable_class(0, Some(&label)));
 }
 
 #[test]

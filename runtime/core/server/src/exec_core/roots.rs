@@ -1063,8 +1063,9 @@ impl Roots {
         instance: Id,
         limit: Option<&ReadLimit>,
     ) -> bool {
-        let visible =
-            |reader, limit| crate::describe::visible(store, reader, labels, instance, limit);
+        let visible = |reader, limit: Option<&ReadLimit>| {
+            crate::describe::visible(store, reader, labels, instance, limit)
+        };
         visible(actor.principal, limit)
             || self.reader(actor).is_some_and(|person| {
                 let auth = self.sessions.get(&actor.id);

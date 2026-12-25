@@ -29,10 +29,7 @@ use commonfabric_core_store::{
     schema::{RelationKey, Value},
 };
 
-use crate::{
-    directory::Peer,
-    exec_core::demand::{collections, include_targets, include_type_targets},
-};
+use crate::exec_core::demand::{collections, include_targets, include_type_targets};
 
 /// The relations a request names and the indexes that can supply them.
 #[derive(Clone)]
