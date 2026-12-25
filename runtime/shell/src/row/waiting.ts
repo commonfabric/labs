@@ -14,7 +14,11 @@ const KNOWN_MS = 2_000;
 export interface Obstacle {
   name: string;
 
-  /** Whether the server cannot open the space now. Otherwise it is busy. */
+  /**
+   * Whether the server cannot open the space now. Otherwise it is busy, or the
+   * change names an instance of another space that cannot be opened. The
+   * server does not say which.
+   */
   closed: boolean;
 }
 
@@ -64,7 +68,10 @@ interface Line {
 
 /** What a person reads about `count` changes that wait for a space. */
 export function waitingText({ name, closed }: Obstacle, count: number) {
-  return name + (closed ? " cannot be opened now. " : " is busy. ") +
+  return name +
+    (closed
+      ? " cannot be opened now. "
+      : " is busy or waits for another space. ") +
     (count === 1
       ? "1 change is not saved yet."
       : count + " changes are not saved yet.");
