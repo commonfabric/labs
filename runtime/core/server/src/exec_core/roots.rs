@@ -1431,7 +1431,8 @@ impl BrowserBindings {
     /// Offers what the root of the space exports at this commit. The rows that
     /// the exports read can be missing in the image, for example if the instance
     /// has just become the root, or if a page looks something up in the space for
-    /// the first time. They are loaded here.
+    /// the first time. They are loaded here, so `image` has to be at the position
+    /// of `store`.
     pub(super) fn publish_roots(
         &mut self,
         store: &Store,
