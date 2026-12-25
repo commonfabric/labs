@@ -26,6 +26,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | #11167 | | ☐ | ☐ | building: green at `a79d64177f` with `main`; the checks in Chrome are left and wait for a build on the Mac |
 | 6 | An event arrow can use what the event sends |  | Showcase builder | `claude/showcase-event-arrow` | ☐ | #11259 | | ☐ | ☐ | building: CI is green; the plan's cases in `cf test` and Chrome are left and wait for builds on the Mac; merges after item 5 |
 | 7 | Where a press or a drop happened |  | Showcase builder | `claude/showcase-event-place` | ☐ | #11291 | | ☐ | ☐ | building on top of item 6: draft pull request, CI is its first Rust build; the drop is left; `width` and `height` are a question in the Topic |
+| 33 | A drop says which row was dropped, and where |  | Showcase builder | | ☐ | | | ☐ | ☐ | was part of item 7; after it, in a pull request of its own |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
 | 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ✅ | #11024 | `a8dd398ca1` | ✅ | ✅ | works at `db9bcb85f0` |
 | 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | #11018 is merged, so it can start; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
@@ -457,8 +458,6 @@ Test patterns: [`cases/7-position`](cases/7-position).
   `x?: number`.
 - They are right when the person pressed a child of the element, when the page is scrolled or zoomed, and when the element is
   turned or scaled (item 5).
-- `cf-drop-zone`'s `oncf-drop` sends the same two values and the row that was dropped, as `compiled.md` already describes
-  under "Move a row by dragging it".
 - New names, because `offsetX` in the DOM is measured from the element that was hit, and `x` is already the window's.
 - `cf test` can press at a place: `presses(button("The bakery"), { at: [0.25, 0.8] })`, and without one the values are absent.
 - The guide says that a place needs a second way for people who do not use a pointer.
@@ -469,15 +468,38 @@ roughly the length of a private name on it. The person who presses may read the 
 stored. This follows from the calculation; nobody has tried it. A full repair gives a place the label of everything that the
 element shows. It does not hold up this item. The pull request names it.
 
-**Not in this item.** Holding a pointer that leaves the element, two fingers, the wheel, and strokes (item 11).
+**Not in this item.** The drop (item 33). Holding a pointer that leaves the element, two fingers, the wheel, and strokes (item 11).
 
 **Confirm.**
 - [ ] `offset.tsx`, `bound.tsx` and `pointer.tsx`, adapted to the names, work in Chrome.
 - [ ] The place is right within one pixel at 366 and 2,304 pixels width, scrolled, zoomed to 200 percent, on a child, with a
   touch on a phone size, and on an element turned by 30 degrees.
 - [ ] Enter and Space on the button give a call without a place.
-- [ ] `drop/documented.tsx` works as the guide says.
 - [ ] The confirmer removes the frame of Oven 2. The pin lands as exactly as before, and a press right after loading is not lost.
+
+### 33. A drop says which row was dropped, and where
+
+Test pattern: [`cases/7-position/drop`](cases/7-position/drop).
+
+**Fault.** `compiled.md` describes a dropped row under "Move a row by dragging it". `drop/documented.tsx` is refused: "the event
+sends no detail". `oncf-drop` sends nothing.
+
+**Build.**
+- `oncf-drop` sends the row that was dropped, and the two fractions of item 7.
+- The kernel accepts the row only if the page of that person shows it now, also when another part of the page shows it. It
+  takes the label from there. It refuses every other row.
+- The guide has a second way that needs no pointer.
+
+**Confirm.**
+- [ ] `drop/documented.tsx` works as the guide says, in Chrome with the mouse and with a touch on a phone size.
+- [ ] Refused, and nothing is saved: a row that exists but that this page does not show; a row that only another person's page
+  shows; a row of another space that the page does not show; and a row of another type.
+- [ ] The answer to a row that exists and is not shown is the same as to one that does not exist.
+- [ ] A private row that the person may read, dropped on a list that everyone reads, is refused as with a button, unless the
+  handler declares what it releases.
+- [ ] A row that another person removes during the drag: the event is refused or finds no row, and the page stays.
+- [ ] Two lists that show the same row: the drop says the row, from either list.
+- [ ] Line 4 works with one drop zone in place of the 31 invisible ones.
 
 ### 21. A page with a required wish can be the root of a space
 
