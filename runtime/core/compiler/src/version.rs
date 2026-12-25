@@ -1,21 +1,13 @@
 //! The compiler's version, which the source record of each plan names
 //! (PLAN-96). It is no part of a plan or its hash.
 
-/// One line for each change after which the compiler can give another plan for
-/// the same source or refuse it, or the verifier can refuse an installed plan.
-/// Add the line for a change at the end. Two changes that are written at the
-/// same time then conflict in git, so each gets a version of its own.
+/// The changes of plans that have no file in `plan-changes/`. This list is
+/// closed. A new change adds a file there, as the folder's `README.md` says, so
+/// that two changes written at the same time do not conflict in git.
 ///
-/// Lines are only ever added. A revert keeps the line of the change it takes
-/// back and adds one, because stored plans can already name that version.
-///
-/// `deno task compare-row-plans` asks for a line where a pattern in this
-/// repository shows the change. That their plans stay the same does not show
-/// that every plan does, so when in doubt, add a line. Where a pattern shows a
-/// looser label, other writers, a retired number, a refusal or a plan that only
-/// one compiler makes, the line names these effects at its end, as in
-/// `[integrity relaxed, writers]`.
-const PLAN_CHANGES: &[&str] = &[
+/// No line is ever removed or changed, because stored plans can already name
+/// its version.
+const PLAN_CHANGES: &[&str; 35] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",
     "A freshness interval of less than one minute is refused.",
@@ -53,8 +45,15 @@ const PLAN_CHANGES: &[&str] = &[
     "A function can end with an assignment, and with a call that gives no value.",
 ];
 
-/// The compiler's version. A higher one is a later compiler.
-pub const VERSION: u32 = PLAN_CHANGES.len() as u32;
+/// The compiler's version: the number of changes in `PLAN_CHANGES` and in
+/// `plan-changes/`. A higher one is a later compiler.
+pub const VERSION: u32 = PLAN_CHANGES.len() as u32 + FILES;
+
+/// How many files `plan-changes/` holds, which `build.rs` counts.
+const FILES: u32 = match u32::from_str_radix(env!("PLAN_CHANGE_FILES"), 10) {
+    Ok(files) => files,
+    Err(_) => panic!("build.rs gives a number"),
+};
 
 /// Reads the version of a source record as a number. Returns `None` where it
 /// names no version of this compiler, as for a plan that came with a release.
