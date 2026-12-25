@@ -20,7 +20,7 @@ export const moderation =
           role: "writer",
           subject: read(room.participants)[0].actor,
         }),
-      ).refused("policy"),
+      ).refused("role"),
       ada.sends(
         room.granted,
         ({ read }) => ({
@@ -35,7 +35,7 @@ export const moderation =
           role: "writer",
           subject: read(room.participants)[0].actor,
         }),
-      ).refused("policy"),
+      ).refused("role"),
       ada.sends(
         room.revoked,
         ({ read }) => ({
@@ -44,7 +44,7 @@ export const moderation =
         }),
       ),
       ada.sees(room.invitations, 0),
-      bea.sends(room.obliterate, { confirm: true }).refused("policy"),
+      bea.sends(room.obliterate, { confirm: true }).refused("role"),
     ];
   });
 
