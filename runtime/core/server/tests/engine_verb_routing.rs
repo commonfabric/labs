@@ -2063,6 +2063,73 @@ type Board = {
     }
 }
 
+// LABEL-130. The person whose event creates an instance stores the values that
+// the creation gives it.
+#[tokio::test]
+async fn a_created_instance_keeps_the_readers_of_the_values_that_it_gets() {
+    use commonfabric_core_kernel::Atom;
+    use commonfabric_core_store::{instances::Source, labels::LabelStore};
+    let source = notes_with(
+        r#"type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+type Tip = { tip: string };
+type Inputs = {
+  title: Default<string, "Note">; wish: Confidential<string, Own>;
+  tips: Confidential<Default<Tip[], []>, Own>;
+};
+export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
+  [UI]: <p>{s.title}</p>
+}));"#,
+        r#"  const piece: InstanceRef<Shown> = Note({
+    title: "New", wish: "Rye bread", tips: [{ tip: "More salt" }],
+  });
+  s.topics.push({ name: "New", piece });
+"#,
+    )
+    .replace(
+        "  handler, once,",
+        "  handler, once, type Confidential, type CurrentPrincipal,",
+    );
+    let (dir, hash, lock) = seed_pattern(&source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, &source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&author, hash, &lock, "make", 1);
+    let made = settle(&mut author, &make).await;
+    assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+    drop(author);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let [commonfabric_core_store::schema::Value::Ref(piece)] =
+        stored(dir.path(), &lock, "piece")[..]
+    else {
+        panic!("The creation stored no reference");
+    };
+    let (columns, tips) = stored_rows(dir.path(), &lock, "tip");
+    let [tip] = tips.as_slice() else {
+        panic!("{tips:?}");
+    };
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let readers = |class| labels.class_shape(class).unwrap().confidentiality();
+    let piece = commonfabric_core_ir::identity::Id::from_bytes(piece);
+    let bindings = store.read(|s| s.bindings(piece)).unwrap();
+    let given = |name: &str| {
+        let input = lock.exports.active[&format!("input:entry#Note.{name}")];
+        let binding = &bindings[&commonfabric_core_ir::plan::InputId(input)];
+        let Source::Value(value) = &binding.source else {
+            panic!("{binding:?}");
+        };
+        readers(value.label)
+    };
+    let author = vec![vec![Atom::User(socket::key(1).did().as_str().into())]];
+    assert_eq!(given("wish"), author);
+    assert_eq!(given("title"), Vec::<Vec<Atom>>::new());
+    assert_eq!(readers(tip.labels.existence), author);
+    assert_eq!(readers(tip.field_labels[&columns["tip"]]), author);
+}
+
 /// Replaces the pattern whose instances `make` creates.
 fn notes_with(note: &str, make: &str) -> String {
     let source = notes_with_lines(make);

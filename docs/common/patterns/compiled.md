@@ -1302,6 +1302,15 @@ outside `Confidential` and `Default` innermost. For a private note use
 Protect the collection itself if even the existence of an entry is private.
 A label on a field alone can leave the count visible.
 
+A shared field, without `PerUser`, has one value for everybody. If its readers
+name `CurrentPrincipal`, the value belongs to the person who wrote it last, and
+it is unavailable to everybody else. Another person can still replace it by
+writing the field. A field of type `Text` keeps the history of its edits, so it
+stays with the person who wrote it first, and nobody else can write it. A
+handler that writes such a `Text` again and also writes a field that everybody
+reads is refused, because the runtime does not support that yet. Use
+`PerUser<Confidential<Default<Text, "">, Private>>` for a private text.
+
 For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
 Each listed principal can satisfy that clause. Everyone must be able to read who
@@ -1461,11 +1470,9 @@ interface State {
   reviews: AllowListingSkip<Confidential<Default<Review[], []>, Readers>>;
 }
 
-const add = handler<{ text: Confidential<string, Readers> }, State>(
-  ({ text }, s) => {
-    s.reviews.push({ text });
-  },
-);
+const add = handler<{ text: string }, State>(({ text }, s) => {
+  s.reviews.push({ text });
+});
 
 export default pattern((s: PatternState<State>) => ({
   add: add(s),
@@ -1481,10 +1488,12 @@ The [bakery reviews example](../../../patterns/examples/bakery-reviews/main.tsx)
 adds a form and a total for the baker. Its test checks the page of two
 customers and of the baker.
 
-- **Label the values where they enter.** A row gets its readers from the values
-  that are written into it. The label on the event's field is therefore what
-  keeps a review private. Give a draft of the text the same label, and check
-  the page of a second member in the test.
+- **Declare the readers on the collection.** `CurrentPrincipal` stands for the
+  person who adds the row, so each review is for its author and the baker. The
+  fields of the event need no label. A role in the declaration is stored with
+  the people who have it when the row is added, so a new baker does not see
+  earlier reviews. A draft of the text is another field and needs a declaration
+  of its own. Check the page of a second member in the test.
 - **Each row keeps its label.** The list as a whole has the labels of the rows
   it shows, and of no others. A reader is not told that rows are missing, so
   choose a heading such as "Your reviews" over "All reviews".

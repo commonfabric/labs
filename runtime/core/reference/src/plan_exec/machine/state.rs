@@ -813,8 +813,9 @@ impl Machine<'_, '_, '_> {
         Ok(self.labels.intern(label)?)
     }
 
-    /// Adds the readers that the place declares through the acting person.
-    /// Admission comes first, so they do not limit the event's other writes.
+    /// Adds the readers that the place declares through the acting person
+    /// (LABEL-130). Admission comes first, so they do not limit the event's
+    /// other writes.
     fn keep_readers(
         &mut self,
         relation: RelationId,

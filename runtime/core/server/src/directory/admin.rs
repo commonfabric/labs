@@ -114,11 +114,29 @@ impl Live {
         let Some(place) = columns.get(&input) else {
             return Ok(());
         };
-        let classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
+        let mut classes = commonfabric_core_store::labels::LabelStore::open(self.core.store())
             .map_err(|_| invalid())?;
         let space = Some(self.core.space_id());
-        let label = arguments::stored_readers(plan, space, place, actor, || {
-            arguments::roles(plan, bindings, Some(&classes))
+        let (relation, field) = (place.relation, Some(place.field));
+        let label = arguments::stored_readers(plan, space, relation, field, actor, || {
+            // A role can name the person that a field of another instance holds.
+            let mut references = arguments::References::new();
+            let read = self.core.store().read(|snapshot| {
+                let declared = |hash| {
+                    let bytes = snapshot.plan_bytes(hash)?;
+                    let plans = &self.application.plans;
+                    Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
+                };
+                let live = |id| self.core.live_instance(id);
+                for (&id, binding) in bindings.iter() {
+                    let found =
+                        arguments::reference(snapshot, &mut classes, binding, declared, live)?;
+                    references.extend(found.map(|found| (id, found)));
+                }
+                Ok(())
+            });
+            read.ok()?;
+            arguments::roles_with_references(plan, bindings, &references, Some(&classes))
         })?;
         if label.confidentiality.is_empty() {
             return Ok(());

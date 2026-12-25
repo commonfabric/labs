@@ -1,7 +1,7 @@
 //! What a person stores in a place whose readers name `CurrentPrincipal`
 //! belongs to that person, also when their agent stores it.
 
-use super::instance_bindings::{instance, pattern, text};
+use super::instance_bindings::{bind_input, instance, pattern, text};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
 
@@ -174,10 +174,22 @@ async fn a_value_given_at_the_installation_belongs_to_the_installer() {
         ("wish", text("A new oven")),
     ];
     let app = instance(&mut baker, space, &lock, 21, &given).await;
-    drop(baker);
-    for (who, expected) in [(BAKER, true), (BEN, false)] {
-        let wish = found(&server, (app, &lock), who, "wish", ["A new oven"]).await;
-        assert_eq!(wish, [expected], "{who}");
+    let page = (app, &lock);
+    let input = lock.exports.active["input:entry#Page.wish"];
+    for (n, words) in ["A new oven", "A larger oven"].into_iter().enumerate() {
+        if n == 1 {
+            // Setting the input later stores a value too.
+            bind_input(&mut baker, space, app.1, input, 22, text(words)).await;
+        }
+        for (who, expected) in [(BAKER, true), (BEN, false)] {
+            let wish = found(&server, page, who, "wish", [words]).await;
+            assert_eq!(wish, [expected], "{who} {words}");
+        }
+        // The wish withholds only itself. Ben uses the rest of the instance.
+        let review = ["Very stale", "Still stale"][n];
+        send(&server, app, BEN, "add", review, 30 + n as u8).await;
+        let reviews = found(&server, page, BEN, "[UI]", [review]).await;
+        assert_eq!(reviews, [true], "{review}");
     }
     server.stop().await;
 }
