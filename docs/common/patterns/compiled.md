@@ -1476,10 +1476,9 @@ cannot be linked to such a list. To manage access to a whole room, use a separat
 space and change its membership.
 
 A list with nobody in it means that nobody reads the value yet, and so does a
-list that not everyone may read. The rest of the
-instance works as usual. A person who may write the field can also write it
-then, although they cannot read it afterward. Whoever comes into the list later
-reads what was written before.
+list that not everyone may read. The rest of the instance works as usual. A
+person who may write the field can also write it then, although they cannot read
+it afterward. Whoever comes into the list later reads what was written before.
 
 Take somebody off the list, and they no longer read a field that names the role
 alone. That does not hold for every value. A value can keep the people whom a
