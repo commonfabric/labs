@@ -1386,13 +1386,14 @@ impl BrowserCore {
         })
     }
 
-    /// The instance that gets the events of a painted template. A child that is
-    /// installed on its own keeps its state there, and not where it is shown.
-    fn receiver<'a>(&'a self, place: &slots::Occurrence<'a>) -> &'a [u8] {
+    /// The instance that gets the events of a painted template, and the nested
+    /// patterns of that instance around it. A child that is installed on its own
+    /// keeps its state in its own instance, and not in the one that shows it.
+    fn receiver<'a>(&'a self, place: &slots::Occurrence<'a>) -> (&'a [u8], &'a [Step]) {
         let targets = &self.snapshots[&place.subscription].policy.targets;
         match targets.get(&place.plan) {
-            Some(target) if !matches!(place.owner, slots::Owner::Page) => target.as_bytes(),
-            _ => place.instance,
+            Some(target) if !matches!(place.owner, slots::Owner::Page) => (target.as_bytes(), &[]),
+            _ => (place.instance, place.path),
         }
     }
 
@@ -1401,11 +1402,12 @@ impl BrowserCore {
     pub fn locate(&self, painted: &InstanceRef) -> Option<Location<'_>> {
         let place = self.occurrence(painted, self.baselines)?;
         let (plan, template) = (place.plan, place.template);
+        let (instance, path) = self.receiver(&place);
         Some(Location {
             subscription: place.subscription,
             space: &self.snapshots[&place.subscription].request.space,
-            instance: self.receiver(&place),
-            path: place.path,
+            instance,
+            path,
             plan,
             view: self.plans.get(&plan)?.verified().templates[&template].view,
             template,
