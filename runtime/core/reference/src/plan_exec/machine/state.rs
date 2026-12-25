@@ -818,8 +818,8 @@ impl Machine<'_, '_, '_> {
 
     /// Adds the readers that the place declares through the acting person
     /// (LABEL-130). Admission comes first, so they do not limit the event's
-    /// other writes. A `row` that is there already belongs to whoever created
-    /// it, unless it is from before its place kept readers.
+    /// other writes. A `row` that is there already keeps the readers that it
+    /// got when it was added, unless it is from before its place kept readers.
     fn keep_readers(
         &mut self,
         relation: RelationId,

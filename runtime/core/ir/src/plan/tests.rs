@@ -2234,7 +2234,7 @@ fn a_shared_place_keeps_the_readers_that_name_the_acting_person() {
     set(&mut plan, Some(column), StorageClass::Column);
     assert_eq!(kept(&plan, None), [1]);
     assert_eq!(kept(&plan, Some(FIELD)), [1, 2]);
-    // A later write leaves the row to whoever created it.
+    // The row keeps the readers that it got when it was added.
     let later_write = plan.field_readers(RELATION, FIELD, &"ada".into());
     let of_the_field = &plan.policies[&column].confidentiality;
     let clauses = of_the_field.bound_to(&"ada".into()).collect();

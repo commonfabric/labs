@@ -167,11 +167,10 @@ async fn a_value_in_a_private_place_belongs_to_the_person_who_stored_it() {
     server.stop().await;
 }
 
-/// The person who installs a pattern stores the values that they give it.
-/// A row belongs to whoever added it. Another reader of the row can write into
-/// it, and what they write is for the same people.
+/// A row keeps the readers that it got when it was added. One of them can write
+/// into it, and what they write is for all of them.
 #[tokio::test]
-async fn what_another_reader_writes_into_a_row_belongs_to_whoever_added_it() {
+async fn what_somebody_writes_into_a_row_is_for_the_readers_of_the_row() {
     let source = r#"
 import {handler, listWithSkip, pattern, UI, type AllowListingSkip, type AnyOf, type Confidential,
     type CurrentPrincipal, type Default, type PatternState} from "@commonfabric/pattern-language";
@@ -214,6 +213,69 @@ export const Page = pattern((s: PatternState<State>) => ({
     server.stop().await;
 }
 
+/// The list names a role beside the acting person, and one field is for the
+/// customer alone. The baker writes both fields of a customer's row.
+#[tokio::test]
+async fn a_field_can_be_for_somebody_else_than_the_person_who_writes_it() {
+    let source = r#"
+import {handler, listWithSkip, pattern, UI, type AllowListingSkip, type AnyOf, type Confidential,
+    type CurrentPrincipal, type Default, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
+type Person = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
+type Readers = readonly [AnyOf<readonly [Person, UserRole<"baker">]>];
+interface Review {
+    text: string;
+    reply: Default<string, "">;
+    coupon: Confidential<Default<string, "">, readonly [UserRole<"customer">]>;
+}
+interface State {
+    baker: Principal;
+    customer: Principal;
+    reviews: AllowListingSkip<Confidential<Default<Review[], []>, Readers>>;
+}
+const add = handler<{text: string}, State>(({text}, s) => { s.reviews.push({text}); });
+const reply = handler<{text: string}, State>(({text}, s) => {
+    for (const review of s.reviews) review.reply = text;
+});
+const give = handler<{text: string}, State>(({text}, s) => {
+    for (const review of s.reviews) review.coupon = text;
+});
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s), reply: reply(s), give: give(s),
+    [UI]: <main>
+        <ul>{listWithSkip(s.reviews).map(review => <li>{review.text}<p>{review.reply}</p></li>)}</ul>
+        <ul>{listWithSkip(s.reviews).map(review => <li>{review.coupon}</li>)}</ul>
+    </main>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut baker, space) = setup(&server).await;
+    for member in [ADA, BEN] {
+        let grant = SpaceVerb::Grant(person(member), Role::Writer);
+        commit(&mut baker, space, 10 + member, grant).await;
+    }
+    let lock = pattern(&mut baker, space, source, 20).await;
+    let named = |who| text(&did(&id(who)));
+    let roles = [("baker", named(BAKER)), ("customer", named(ADA))];
+    let app = instance(&mut baker, space, &lock, 21, &roles).await;
+    send(&server, app, ADA, "add", "Too salty", 30).await;
+    send(&server, app, BAKER, "reply", "Thank you", 31).await;
+    send(&server, app, BAKER, "give", "One free loaf", 32).await;
+
+    let page = (app, &lock);
+    for who in [BAKER, ADA] {
+        let words = ["Too salty", "Thank you"];
+        let shown = found(&server, page, who, "[UI]/list/0", words).await;
+        assert_eq!(shown, [true, true], "{who}");
+    }
+    for (who, expected) in [(BAKER, false), (ADA, true), (BEN, false)] {
+        let shown = found(&server, page, who, "[UI]/list/1", ["One free loaf"]).await;
+        assert_eq!(shown, [expected], "{who}");
+    }
+    server.stop().await;
+}
+
+/// The person who installs a pattern stores the values that they give it.
 #[tokio::test]
 async fn a_value_given_at_the_installation_belongs_to_the_installer() {
     let dir = tempfile::tempdir().unwrap();

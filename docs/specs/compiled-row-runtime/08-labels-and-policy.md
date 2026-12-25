@@ -274,11 +274,11 @@ Checks run in four places:
   and, where the declaration is on a collection, in the existence label of
   the row and in the label of each of its fields. A declaration on a
   collection is about its rows, so the write that counts is the one that
-  adds the row: what anybody writes into the row later gets the clause that
-  is stored with the row, whoever writes it. A declaration on a field counts
-  at each write of the field. If a row names no reader, because it was
-  stored without the declaration, a later value in it gets the writer's
-  name. Every later reader is
+  adds the row. The row keeps the readers that it got when it was added, and
+  a value that somebody writes into it later gets them too. A declaration on
+  a field counts at each write of the field, and it limits the readers of
+  that value further. If a row names no reader, because it was stored
+  without the declaration, a later value in it gets the writer's name. Every later reader is
   checked against the stored clause (§8.12.5). The principal is the one of
   LABEL-24 and LABEL-99. For the values given at an installation it is
   whoever installs. A default in a pattern's source has no writer and gets

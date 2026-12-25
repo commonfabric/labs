@@ -982,9 +982,9 @@ impl ExecutablePlan {
         self.readers_bound_to(writer, relation, field, true)
     }
 
-    /// The readers that a value keeps when `writer` stores it in a row that is
-    /// there already. The declaration of the collection is about the whole row,
-    /// which belongs to whoever created it.
+    /// The readers that the field itself declares for a value that `writer`
+    /// stores in a row that is there already. The row has those of its
+    /// collection since it was added.
     pub fn field_readers(
         &self,
         relation: RelationId,

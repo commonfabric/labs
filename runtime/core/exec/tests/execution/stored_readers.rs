@@ -269,8 +269,8 @@ fn a_value_keeps_the_acting_person_as_the_reader_of_its_place() {
     assert_eq!(fields["hint"], only(ACTOR));
 }
 
-/// A row belongs to whoever created it, with what others write into it later. A
-/// field with readers of its own belongs to whoever wrote it last.
+/// A row keeps the readers that it got when it was added, also for what others
+/// write into it later. A field with readers of its own limits them further.
 #[test]
 fn a_later_write_into_a_row_keeps_the_readers_of_the_row() {
     let both = Label {

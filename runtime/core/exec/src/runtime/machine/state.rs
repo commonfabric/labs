@@ -1266,9 +1266,9 @@ impl Machine<'_, '_, '_> {
 
     /// Adds the readers that the place declares through the acting person
     /// (LABEL-130). Admission comes first, so they do not limit the event's
-    /// other writes. A value in a row that is there already gets the readers of
-    /// the `row`, which belongs to whoever created it. A row from before its
-    /// place kept readers names nobody, so the value gets those of its writer.
+    /// other writes. A value in a `row` that is there already gets the readers
+    /// that the row got when it was added. A row from before its place kept
+    /// readers names nobody, so the value gets those of its writer.
     // RULING-PENDING(LABEL-130)
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/173
     fn keep_readers(
