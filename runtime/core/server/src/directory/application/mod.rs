@@ -881,7 +881,12 @@ impl Execution<'_> {
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
             let core = self.core?;
             let person = p.verified.reader(&core.space_id())?;
-            core.role(person)?.can_read().then_some(person)
+            (core.role(person)?.can_read()
+                && p.verified
+                    .admits_read_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                        core.store().members(),
+                    )))
+            .then_some(person)
         });
         let principal = actor.0;
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
@@ -964,9 +969,11 @@ impl Execution<'_> {
             .transpose()
             .ok()?;
         // Only the independent load oracle and historical replay read a full
-        // relation from the snapshot. Live reads share the sequenced root.
+        // relation from the snapshot. Live reads share the sequenced root. With
+        // an `owner`, only that instance's rows are decoded.
         let relation_rows = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
-                             key: RelationKey|
+                             key: RelationKey,
+                             owner: Option<[u8; 32]>|
          -> commonfabric_core_store::binding::Result<
             Vec<commonfabric_core_store::image::Row>,
         > {
@@ -977,18 +984,23 @@ impl Execution<'_> {
                     .get(&key)
                     .into_iter()
                     .flat_map(|r| r.values().cloned())
+                    .filter(|row| owner.is_none_or(|id| row.owner == id))
                     .map(Into::into)
                     .collect());
             }
-            let scan = || {
+            let scan = || -> commonfabric_core_store::binding::Result<
+                Vec<commonfabric_core_store::image::Row>,
+            > {
                 Ok(snapshot
                     .scan_relation(key)?
                     .into_iter()
                     .map(Into::into)
-                    .collect::<Vec<commonfabric_core_store::image::Row>>())
+                    .collect())
             };
             let Some(live) = self.live else {
-                return scan();
+                let mut rows = scan()?;
+                rows.retain(|row| owner.is_none_or(|id| row.owner == id));
+                return Ok(rows);
             };
             // All instances share this image, so it has the table's fields.
             let def = &plan.relations[&key.relation];
@@ -1026,8 +1038,13 @@ impl Execution<'_> {
                     );
                 }
             }
+            let owned = |slot: &_| {
+                let row = owner.zip(source.row_header(*slot));
+                row.is_none_or(|(id, row)| row.owner == id)
+            };
             source
                 .slots()
+                .filter(owned)
                 .map(|slot| {
                     source.unindexed_row(slot).ok_or(
                         commonfabric_core_store::binding::Error::Format("Unreadable directory row"),
@@ -1299,7 +1316,7 @@ impl Execution<'_> {
                                     .is_none_or(|end| end >= time as i64)
                                 {
                                     if site.scan_only {
-                                        for row in relation_rows(snapshot, key)? {
+                                        for row in relation_rows(snapshot, key, None)? {
                                             collect(key, row);
                                         }
                                     }
@@ -1307,7 +1324,7 @@ impl Execution<'_> {
                                 } else {
                                     // An unpublished site or uncollected expiry cannot
                                     // supply the live statistics for this snapshot.
-                                    for row in relation_rows(snapshot, key)? {
+                                    for row in relation_rows(snapshot, key, None)? {
                                         collect(key, row);
                                     }
                                 }
@@ -1360,7 +1377,7 @@ impl Execution<'_> {
                                     append_positions.insert(relation, position);
                                     continue;
                                 }
-                                for row in relation_rows(snapshot, key)? {
+                                for row in relation_rows(snapshot, key, None)? {
                                     collect(key, row);
                                 }
                                 continue;
@@ -1370,7 +1387,12 @@ impl Execution<'_> {
                             pending_windows.push((key, window.clone()));
                             continue;
                         }
-                        for mut row in relation_rows(snapshot, key)? {
+                        // A rule's rows can belong to an instance by a field.
+                        let only = collection.or_else(|| {
+                            let rule = plan.rules.contains_key(&RuleId(relation.0));
+                            (!configured && !rule).then(|| owner(instance, principal, def.scope))
+                        });
+                        for mut row in relation_rows(snapshot, key, only)? {
                             if let Some(source) = collection {
                                 if row.owner != source {
                                     continue;
@@ -1638,7 +1660,7 @@ impl Execution<'_> {
                         {
                             return Ok(Some(found.into_iter().map(Into::into).collect()));
                         }
-                        return relation_rows(snapshot, key).map(Some);
+                        return relation_rows(snapshot, key, None).map(Some);
                     }
                     if !viewer.projection_admitted(
                         snapshot,
@@ -1649,7 +1671,7 @@ impl Execution<'_> {
                         // A grant outside this space requires actor clearance only
                         // if Home supplies a fallback. Let the full load decide.
                         if viewer.has_read_grant && viewer.grant.is_none() {
-                            return relation_rows(snapshot, key).map(Some);
+                            return relation_rows(snapshot, key, Some(instance)).map(Some);
                         }
                         return Ok(None);
                     }
@@ -1686,7 +1708,7 @@ impl Execution<'_> {
                         withheld_membership.push((relation, class));
                         return Ok(Some(vec![]));
                     }
-                    relation_rows(snapshot, key).map(Some)
+                    relation_rows(snapshot, key, Some(instance)).map(Some)
                 })
                 .ok()??;
             rows.extend(
@@ -2121,6 +2143,9 @@ impl Execution<'_> {
                 let auth = &peer?.verified;
                 let direct = self.core.is_some_and(|core| {
                     core.role(actor).is_some_and(|r| r.can_read())
+                        && auth.admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                            core.store().members(),
+                        ))
                         && auth.covers(&core.space_id())
                         && auth.cap().can_read()
                 });

@@ -2397,7 +2397,7 @@ impl Wishing {
 
 /// Makes a branch at the last batch, which the history of the space lists. A
 /// reported position can be lower, because not every batch advances it.
-async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
+pub(super) async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
     let history = ids(&rows(owner, space, 10, None).await);
     let listed = |batch: &u64| history.contains(&content_hash(&batch.to_le_bytes()));
     let batch = (1..).take_while(listed).last().unwrap();
@@ -8773,7 +8773,7 @@ async fn an_open_page_sends_nothing_when_a_private_input_changes() {
 }
 
 /// Labels the existence of an instance as Alice's, while no server runs.
-fn protect(dir: &Path, instance: Space) {
+pub(super) fn protect(dir: &Path, instance: Space) {
     let class = intern(dir, instance.0, alice());
     let mut store = Store::open(database(dir, instance.0)).unwrap();
     let id = Id::from_bytes(instance.1);
@@ -9702,7 +9702,7 @@ export const Page = pattern(({card}:PatternState<State>)=>({...card}));
 // input for the reader alone needs their own right to read the space.
 #[tokio::test]
 async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
-    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    let (dir, server, mut owner, [near, ..]) = three_spaces().await;
     let lock = pattern(&mut owner, near, PASSED, 1).await;
     let note = instance(&mut owner, near, &lock, 2, &[("title", text("first"))]).await;
     let private = passing_on(true);
@@ -9749,6 +9749,44 @@ async fn a_private_input_passes_on_its_fields_to_a_reader_for_its_owner() {
         ("nobody", Some(SpaceVerb::Revoke(person(2)))),
     ];
     let mut wrong = vec![];
+
+    // IDENT-17. A session is sent nothing above the bound that it states, also
+    // if it reads for the owner and its own person is a reader of the space.
+    let member = client_of(&server, dir.path(), 2).await;
+    for granted in [false, true] {
+        let limited = commonfabric_core_client::Credentials {
+            signer: key(2),
+            chain: vec![],
+            scope: Some(Scope {
+                reads: Some(vec![]),
+                ..Scope::ALL
+            }),
+            deployment: Some(key(99).did().clone()),
+        };
+        let reads_for =
+            granted.then(|| commonfabric_core_identity::ReadDelegation::decode(&grant).unwrap());
+        let mut limited = member
+            .open_further_session_with_grant(Arc::new(limited), reads_for)
+            .await
+            .unwrap();
+        for (name, wrapper, ..) in &wrappers {
+            let title = format!(
+                "cf://{}/{}/cfrow1:{}/title",
+                server.addr,
+                did(&near.0),
+                hex::encode(wrapper.1)
+            );
+            let title = commonfabric_core_client::parse_lenient(&title, None).unwrap();
+            let found = limited.resolve(&title).await;
+            if found.is_ok() {
+                wrong.push(format!(
+                    "an input for {name}, limited, granted {granted}: {found:?}"
+                ));
+            }
+        }
+    }
+    drop(member);
+
     for (role, change) in changes {
         let member = change.is_none();
         if let Some(change) = change {
