@@ -765,6 +765,19 @@ impl Peer {
     }
 }
 
+/// A queued event did not run, because its session ended first. The session
+/// knows why it ended and what its client may still learn.
+#[derive(Debug)]
+pub(crate) struct SessionEnded;
+
+impl std::fmt::Display for SessionEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Session ended")
+    }
+}
+
+impl std::error::Error for SessionEnded {}
+
 pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Weak<Peer>>>;
 
 pub(super) struct Subscriber {
@@ -2022,7 +2035,7 @@ impl Shared {
                     Default::default(),
                 )
             } else {
-                Err("Session ended".into())
+                Err(SessionEnded.into())
             };
             let held = aside.lock().unwrap().take();
             match held {
@@ -20474,3 +20487,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/answers.rs"]
+mod answers;

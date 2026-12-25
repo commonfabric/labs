@@ -24,7 +24,7 @@ use crate::{
 use commonfabric_core_exec::{
     Datum, Value,
     client::{self, BrowserSession},
-    eval::{Evaluator, EventOrigin},
+    eval::{Evaluator, EventOrigin, event_fields},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance, following},
@@ -3187,6 +3187,8 @@ impl Execution<'_> {
                         return Err(ReasonClass::Invalid);
                     };
                     fields.extend(template.captures);
+                    let ty = definition.argument_row_type;
+                    event_fields(plan, ty, &mut argument, &mut labels)?;
                 }
                 client::event_relations(plan, definition.argument_row_type, &argument)
                     .ok_or(ReasonClass::Invalid)?;
