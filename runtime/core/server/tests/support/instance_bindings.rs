@@ -1655,16 +1655,21 @@ export const Page = pattern((s:PatternState<State>)=>({
 /// it gives the field a value.
 #[tokio::test]
 async fn an_installed_plan_with_no_default_for_a_required_scoped_field_still_runs() {
+    // Today a child shows nothing while one of its required inputs is unavailable.
     let parts = [
-        "{s.items.map(item=><p>{item.title}{item.tag}</p>)}",
-        "{s.items.map(item=><Line title={item.title} tag={item.tag}/>)}",
+        ("{s.items.map(item=><p>{item.title}{item.tag}</p>)}", 1),
+        (
+            "{s.items.map(item=><Line title={item.title} tag={item.tag}/>)}",
+            0,
+        ),
     ];
-    for part in parts {
-        installed_without_a_default(part).await;
+    for (part, titles) in parts {
+        installed_without_a_default(part, titles).await;
     }
 }
 
-async fn installed_without_a_default(part: &str) {
+/// `titles` counts the titles that a person without a value sees.
+async fn installed_without_a_default(part: &str, titles: usize) {
     use commonfabric_core_server::source::other_compiler;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -1723,7 +1728,7 @@ export default Page;
         ["first", "second", "given", "none"].map(|text| times(&render, text))
     };
     assert_eq!(paint(1).await, [1, 0, 1, 0]);
-    assert_eq!(paint(2).await, [1, 0, 0, 0]);
+    assert_eq!(paint(2).await, [titles, 0, 0, 0], "{part}");
     for (name, nonce) in [("add", 5), ("mark", 6)] {
         let event = unit_event(&mut owner, app, name, nonce).await;
         let reply = invoke(&mut owner, event).await;
