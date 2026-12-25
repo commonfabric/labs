@@ -37,7 +37,7 @@ try {
     page.on("pageerror", () => error = true);
     const main = page.locator(".row-shell > main");
     const refusal = page.locator(
-      "body > dialog.row-auth [role=alert], body > p, body > .row-shell ~ p",
+      "body > dialog.row-auth [role=alert], body > p, .row-shell > .row-messages p",
     ).filter({ visible: true });
     await page.goto(input.url, { waitUntil: "domcontentloaded" });
     await page.locator("body > dialog.row-auth").getByLabel(

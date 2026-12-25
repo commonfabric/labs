@@ -564,13 +564,17 @@ export async function gotoRow(page: Page, view: AppView, identity: Identity) {
   }
   await waitForCondition(
     page,
-    () => !!document.querySelector("main > *, body > p"),
+    () =>
+      !!document.querySelector(
+        "main > *, body > p, .row-shell > .row-messages p",
+      ),
     { events: ["change", "load"] },
   );
   const state = await page.evaluate(() => ({
     path: location.pathname,
     text: document.querySelector("main")?.innerText.slice(0, 160),
-    error: document.querySelector("body > p")?.textContent,
+    error: document.querySelector("body > p, .row-shell > .row-messages p")
+      ?.textContent,
   }));
   if (
     await principal() !== did || state.path !== path || state.error ||

@@ -53,6 +53,13 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// The person whose requests the queue holds, if a run for them can use
+    /// the profile `name`.
+    pub(crate) fn person(&self, name: &ProfileName) -> Option<Result<String>> {
+        let listed = self.profiles.contains(name);
+        listed.then(|| Ok(self.fabric.person()?.to_string()))
+    }
+
     /// The profile that serves `row`: the one it names, or else the first.
     /// `None` where the queue does not list the name.
     fn profile(&self, row: &Request) -> Option<&ProfileName> {
@@ -94,10 +101,11 @@ fn default_unlisted() -> u64 {
 
 const PREFIX: &str = "cf-request:";
 
-/// Said of a request whose text the profile's model provider may not see.
-const PRIVATE_QUEUE: &str = "Not everyone can read the space of this request, and the ceiling of \
-    its profile does not admit what only the space's readers can see. To run it, name the \
-    requester in the profile's `ceiling` and in the gateway's `service` label.";
+/// Said to the requester where the run may not see what the space governs.
+const PRIVATE_QUEUE: &str = "Your agent did not run. Not everyone can read this space, and your \
+    agent's settings admit only what everyone can read. To let it work here, name yourself in \
+    the profile's `ceiling` and in the gateway's `service` label. The command `cf-harness config \
+    person` does both.";
 
 pub(crate) fn reserved(key: &IdempotencyKey) -> bool {
     key.as_str().starts_with(PREFIX)
@@ -721,10 +729,7 @@ impl Worker {
         };
         // The ceiling of the run's own profile decides what its model may see.
         if profile.is_some() && !can_write(&self.governed.0, &own.0) {
-            if row.task.is_none() {
-                return Err(PRIVATE_QUEUE.into());
-            }
-            eprintln!("cf-harness: {PRIVATE_QUEUE}");
+            eprintln!("cf-harness: request {}: {PRIVATE_QUEUE}", row.id);
         }
         if row.task.is_none() && !self.unbounded(&row) && own == self.ceiling {
             return self.follow(updates).await;
@@ -930,7 +935,16 @@ impl Worker {
 
     fn choice(&self, row: &Request) -> Result<ProfileChoice> {
         use harness_records::{LoopTool, ProfileOwed, SchemaPlace};
-        let name = self.profile.as_ref().ok_or("Unlisted request profile")?;
+        let name = self
+            .profile
+            .as_ref()
+            .ok_or("Your agent did not run. It does not offer the profile that this asks for.")?;
+        // The profile's own ceiling, because the settings do not change what
+        // the request declares.
+        let own = &self.service.profile(name).ok_or("Missing profile")?.ceiling;
+        if !can_write(&self.governed.0, &own.0) {
+            return Err(PRIVATE_QUEUE.into());
+        }
         let Some(task) = &row.task else {
             return Ok(ProfileChoice::Name(name.clone()));
         };
@@ -943,7 +957,11 @@ impl Worker {
                 .iter()
                 .any(|(_, label)| !can_write(&self.held(label).0, &self.ceiling.0))
         {
-            return Err("Prompt exceeds requested ceiling".into());
+            return Err(
+                "Your agent did not run. The text for it holds something that its settings or \
+                 the limit of this request do not let it see."
+                    .into(),
+            );
         }
         let mut profile = self.service.profile(name).ok_or("Missing profile")?.clone();
         profile.ceiling = self.ceiling.clone();
@@ -957,7 +975,9 @@ impl Worker {
                     || profile.model.native_tools.iter().any(|t| t == name)
             };
             if !task.tools.iter().all(|t| offered(t)) {
-                return Err("Unavailable request tool".into());
+                return Err(
+                    "Your agent did not run. Its profile lacks a tool that this asks for.".into(),
+                );
             }
             for provider in &mut profile.providers {
                 provider
@@ -1015,8 +1035,8 @@ impl Worker {
     async fn run(&self, row: &Request, lease: Arc<Lease>) -> Result<()> {
         let profile = match self.choice(row) {
             Ok(profile) => profile,
-            Err(_) if row.task.is_some() => return self.record(row, String::new(), None).await,
-            Err(e) => return Err(e),
+            // The reason is no JSON, so it is no result of a typed request.
+            Err(reason) => return self.record(row, reason.to_string(), None).await,
         };
         let prompt = match &profile {
             ProfileChoice::Name(name) => self
@@ -1026,7 +1046,8 @@ impl Worker {
             ProfileChoice::Inline(profile) => profile.prompt_confidentiality.clone(),
         };
         let Ok(inputs) = self.inputs(row) else {
-            return self.record(row, String::new(), None).await;
+            let reason = "Your agent did not run. It cannot use an input that this names.";
+            return self.record(row, reason.into(), None).await;
         };
         let caller = if inputs.is_empty() {
             None
@@ -1610,6 +1631,18 @@ pub(crate) fn serve(
             .map_err(|e| e.to_string())?;
         if !subscriptions.insert(identity.clone()) {
             return Err("Duplicate request queue for one person.".into());
+        }
+        for name in &queue.profiles {
+            if service.profile(name).is_some_and(|p| p.ceiling.is_public()) {
+                eprintln!(
+                    "cf-harness: the profile `{name}` admits only what everyone can read, so a \
+                     request in a space that not everyone can read ends without a run. This \
+                     command names {} in the profile's `ceiling` and the gateway's `service` \
+                     label, so what they can read may go to the model provider:\n  cf-harness \
+                     config person --profile {name}",
+                    identity.1
+                );
+            }
         }
         queues.push(supervise(
             service.clone(),
