@@ -1,7 +1,7 @@
 //! Keeps a list's scan identity through filtering, sorting, windows, search
 //! and the final projection of item holes and event arguments.
 use super::*;
-use crate::lower::search::Ranker;
+use crate::{frontend::member_of, lower::search::Ranker};
 mod indexed;
 
 pub(super) struct CollectionRows {

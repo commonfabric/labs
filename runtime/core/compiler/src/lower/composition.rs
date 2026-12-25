@@ -2,7 +2,10 @@
 
 use super::sites::{self, Owner, Site};
 use super::*;
-use crate::frontend::{Origin, called, member_of};
+use crate::{
+    ast_lib::AstKind,
+    frontend::{Origin, called, member_of},
+};
 
 /// The authoring functions that make a request in a pattern body.
 const REQUESTS: [&str; 9] = [
@@ -460,6 +463,7 @@ pub(super) fn declarations<'a>(
                 decl.templates.push(path.clone());
                 let span = value.span();
                 let mut list_index = 0;
+                let mut listed = vec![];
                 for ((module, start, end), (call, method, _)) in graph
                     .facts
                     .calls
@@ -478,17 +482,7 @@ pub(super) fn declarations<'a>(
                         decl.views.push(list.clone());
                         decl.templates.push(list.clone());
                         if let Some(member) = call.callee.as_member_expression() {
-                            let parameter = body.params.items.first().map(|p| &p.pattern);
-                            for name in lists_of_optional_instances(
-                                graph,
-                                &state,
-                                parameter,
-                                (module, member.object()),
-                            )? {
-                                if named.insert(name.clone()) {
-                                    decl.exports.push(format!("member:{root}.{name}"));
-                                }
-                            }
+                            listed.push((module.clone(), member.object()));
                             let mut source = member.object().get_inner_expression();
                             for _ in 0..64 {
                                 let Expression::Identifier(id) = source else {
@@ -533,6 +527,15 @@ pub(super) fn declarations<'a>(
                                 "PLAN-61",
                                 "give each presentation its own list",
                             ));
+                        }
+                    }
+                }
+                let parameter = body.params.items.first().map(|p| &p.pattern);
+                for (module, source) in &listed {
+                    let source = (module.as_str(), *source);
+                    for name in lists_of_optional_instances(graph, &state, parameter, source)? {
+                        if named.insert(name.clone()) {
+                            decl.exports.push(format!("member:{root}.{name}"));
                         }
                     }
                 }
