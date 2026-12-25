@@ -2005,8 +2005,7 @@ impl Runner<'_> {
         let public = self.public;
         let event = admission.queue(plan.hash().0, arguments, evidence, self.time, random);
         let mut edits = vec![];
-        let lock = &self.instances[index].source.lock;
-        let wished = directory::wish_columns(&plan, Some(lock));
+        let wished = directory::wish_columns(&plan, Some(&instance.source.lock));
         for key in touched {
             let rel = RelationKey {
                 lineage: plan.header.lineage,
