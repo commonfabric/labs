@@ -992,7 +992,8 @@ async fn a_smaller_event_does_not_pass_one_that_has_no_room() -> HostResult<()> 
     peer.limits.max_queue_bytes = 20_000;
     let first = host.send(&writer, host.remote("addProfile", 1));
     host.requests.recv().await.unwrap();
-    let texts = [(2, "a".repeat(19_000)), (3, "small".to_owned())];
+    // Each character takes two bytes. The first text fits only an empty queue.
+    let texts = [(2, "a".repeat(9_600)), (3, "small".to_owned())];
     for (id, text) in &texts {
         let outcome = host.settle(&mut writer, host.sign(text, *id)).await?;
         assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
