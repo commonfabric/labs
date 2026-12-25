@@ -11,7 +11,6 @@ use crate::{PlanSchema, VerifiedPlan, verify_plan};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod compare;
-mod order;
 mod writers;
 use UpgradeRejection::*;
 pub use writers::{WriterBinding, writer_changes};
@@ -1462,68 +1461,46 @@ pub fn same_parameters(
         })
 }
 
+/// The order of the rows is not part of the contract (XSPACE-37).
 fn same_query(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: QueryId) -> bool {
     let (a, b) = (&old.queries[&from], &new.queries[&to]);
-    // An upgrade of the reader alone leaves the provider's plan as it is.
-    if old.hash() == new.hash() && from == to {
-        return true;
-    }
     a.row_set_mode == b.row_set_mode
         && same_parameters(old, &a.parameters, new, &b.parameters)
-        && same_rows(old, from, new, to)
+        && same_identity(old, &a.identity, new, &b.identity)
 }
 
-fn same_rows(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: QueryId) -> bool {
-    let (a, b) = (&old.queries[&from], &new.queries[&to]);
-    order::same_identity(old, &a.identity, new, &b.identity) && same_order(old, from, new, to)
-}
-
-/// The names of the exported lists whose rows may get another order or
-/// identity. A reader of one of them does not fit the new plan (XSPACE-37).
-pub fn reordered_lists(old: &PlanSchema<'_>, new: &PlanSchema<'_>) -> Vec<String> {
-    let query = |plan: &PlanSchema<'_>, view| plan.views.get(view).map(|view| view.query);
-    let outputs = old.interface.outputs.iter();
-    outputs
-        .filter(|(view, output)| {
-            let mut next = new.interface.outputs.iter();
-            let next = next.find(|(_, next)| next.name.accepts(&output.name));
-            query(old, view)
-                .zip(next.and_then(|(view, _)| query(new, view)))
-                .is_some_and(|(from, to)| !same_rows(old, from, new, to))
-        })
-        .filter_map(|(_, output)| std::str::from_utf8(output.name.current.index_key()).ok())
-        .map(str::to_owned)
-        .collect()
-}
-
-// Compares the sorts and windows of two queries. Not compared are the order in
-// which a query joins two lists, picks the first row of a key or ranks the hits
-// of a search, and a list that one function sorts without a node of its own.
-fn same_order(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: QueryId) -> bool {
-    fn rules(query: &QueryDef) -> Vec<(bool, &Operator)> {
-        let output = query.output.node.0 as usize;
-        let nodes = query.nodes.iter().enumerate();
-        nodes
-            .map(|(at, node)| (at == output, &node.operator))
-            .filter(|(_, rule)| matches!(rule, Operator::Window { .. } | Operator::Sort { .. }))
-            .collect()
+/// Compares what identifies the rows of two queries. A computed key is
+/// compared by its type, because its number moves when the pattern changes
+/// elsewhere.
+fn same_identity(
+    old: &PlanSchema<'_>,
+    a: &ElementIdentity,
+    new: &PlanSchema<'_>,
+    b: &ElementIdentity,
+) -> bool {
+    use ElementIdentity::*;
+    let same_key = |x: &FunctionId, y: &FunctionId| {
+        let made =
+            |plan: &PlanSchema<'_>, id: &FunctionId| plan.functions.get(id.0 as usize)?.body.result;
+        made(old, x)
+            .zip(made(new, y))
+            .is_some_and(|(x, y)| old.accepts_export(x, new, y) && new.accepts_export(y, old, x))
+    };
+    match (a, b) {
+        (Group { key: x, site: s }, Group { key: y, site: t })
+        | (Distinct { key: x, site: s }, Distinct { key: y, site: t }) => s == t && same_key(x, y),
+        (
+            SubKey {
+                from: v,
+                key: x,
+                site: s,
+            },
+            SubKey {
+                from: w,
+                key: y,
+                site: t,
+            },
+        ) => v == w && s == t && same_key(x, y),
+        _ => a == b,
     }
-    let (x, y) = (rules(&old.queries[&from]), rules(&new.queries[&to]));
-    x.len() == y.len()
-        && x.into_iter().zip(y).all(|pair| match pair {
-            (
-                (last, Operator::Window { spec: x, from: a }),
-                (end, Operator::Window { spec: y, from: b }),
-            ) => {
-                x.direction == y.direction
-                    && order::same_keys(
-                        (x.order.as_slice(), order::columns(old, from, a, last)),
-                        (y.order.as_slice(), order::columns(new, to, b, end)),
-                    )
-            }
-            ((_, Operator::Sort { compare: x, .. }), (_, Operator::Sort { compare: y, .. })) => {
-                order::same_function(old, *x, new, *y)
-            }
-            _ => false,
-        })
 }

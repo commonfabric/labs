@@ -133,13 +133,16 @@ Convert the groups role, session, not built, no service, malformed and agent,
 and the comparisons in `socket.rs`. The checks for one pattern become
 `unsupported`, with an entry that names plans 6 and 7. So does a new instance
 whose tables the space cannot hold (`Child::fits` in `compose.rs`), with an
-entry of its own: no plan changes the tables yet. `refusalMessage` gets one
-sentence for each class. *Removed:* the guess about lifetimes in
-`cf/src/space.rs`. *Tests:* `server/tests/delegations.rs`, `sessions.rs` (after
-the end an event says `session`, and waiting events are answered),
-`space_admin_wire.rs` (a writer reads `role`, a stranger `not-found`),
-`runtime/lib-shell/test/row-shell.test.ts`. *A person notices:* "You were signed
-out. Sign in to continue." +470 −260. Depends on nothing.
+entry of its own: no plan changes the tables yet. A stored `PatternRef` that can
+no longer be used becomes `not-found` if its pattern or a bound instance is
+gone, and `invalid` if an input or a contract does not fit (`capture` in
+`compose.rs`). If the server could not read its store for it, that is a fault.
+`refusalMessage` gets one sentence for each class. *Removed:* the guess about
+lifetimes in `cf/src/space.rs`. *Tests:* `server/tests/delegations.rs`,
+`sessions.rs` (after the end an event says `session`, and waiting events are
+answered), `space_admin_wire.rs` (a writer reads `role`, a stranger
+`not-found`), `runtime/lib-shell/test/row-shell.test.ts`. *A person notices:*
+"You were signed out. Sign in to continue." +470 −260. Depends on nothing.
 
 **2. A page says why it did not open, and an action why it failed.** In the
 browser core, `Change::Refused` carries a reason and is used for events only;
@@ -202,6 +205,12 @@ refused value. *Tests:* `exec/tests/execution/row_labels.rs`,
 - Two people who both may not read a price do not share a computed result. Two
   stores that differ only in a hidden value that chose between a public and a
   private price send equal bytes.
+
+A value of another server that is still on its way, or whose server does not
+answer, also withholds only itself: it reads `Syncing`. Today it ends the page
+with `not-found`, and the next page of the same person shows it. *Tests:* the
+exceptions for 1.5 in `server/tests/places.rs`, and `Stage::late` in
+`support/places.rs`, go.
 
 *A person notices:* the shopping list opens. +450 −150. Depends on nothing.
 

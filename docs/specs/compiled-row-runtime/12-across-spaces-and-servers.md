@@ -445,11 +445,18 @@ over authenticated peer connections as follows:
   the person is shown: one from a rule, a response, a branch or a replayed
   event, or from an event with a paired edit; one that is not its handler's
   only change; an argument that holds a reference, a file, an opaque value, a
-  vector, or reviewed text; a verb that needs a reviewed gesture, or that
-  calls another instance or reads its exports; and a space that this server
-  does not hold. A call waits without an outcome while the called space cannot
-  run it, or if that space leaves this server after the call is recorded. A
-  call to an instance whose plan the core cannot run does not wait (LIFE-98).
+  vector, or reviewed text; a verb that needs a reviewed gesture, or that calls
+  into a further space; and a space that this server does not hold. A called
+  verb can send one event to another instance of its space, if that is its only
+  change and the receiver has no effects. The runtime does not pass on a label
+  with such an event yet, so it refuses the call if its argument, or what decided
+  it, is not public. For example, data that the calling space has stored has the
+  readers of that space. As after a direct call, a called verb can read the
+  exports of other instances, create an instance, and store a pattern with
+  arguments.
+  A call waits without an outcome while the called space cannot run it, or if
+  that space leaves this server after the call is recorded. A call to an
+  instance whose plan the core cannot run does not wait (LIFE-98).
 
 ### Two commits
 
@@ -633,8 +640,10 @@ being current, such as a grant not having been revoked.
 
 An exported view has a _contract_: its fields by permanent identifier, with
 their types and whether each may be empty; what identifies a row; its
-parameters and their types; its order; its row mode; and the labels its
-fields may carry.
+parameters and their types; its row mode; and the labels its fields may
+carry. What identifies a row is the source that it comes from, or the
+operator that computes its key and the type of that key. How the key is
+computed is not part of the contract, and neither is the order of the rows.
 
 - **XSPACE-37.** A binding is checked against the contract when it is made
   and when either plan is upgraded. An export that does not satisfy what the
@@ -650,7 +659,10 @@ fields may carry.
   role for the verb gets the same refusal as before the upgrade. The save, and
   a check of it, have a notice for each binding of an input in the same space,
   which names both patterns and the verb. There is no notice for a caller in
-  another space, for a reference in a row, or for a save on a branch.
+  another space, for a reference in a row, or for a save on a branch. An
+  upgrade may change the order of a view's rows. Its consumers then read the
+  rows in the new order. A consumer that needs an order sorts the rows
+  itself.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
@@ -793,8 +805,10 @@ Label identifiers are local to a space
   or changes what identifies a row, fails the binding. Replacing a field
   of an exported record with another of the same type and position fails
   it too, and a save that would do so is refused with the name of a consumer
-  bound in the provider's space. A foreign left join distinguishes no match
-  from a match whose field is empty.
+  bound in the provider's space. An upgrade that changes the order of a view
+  is installed, and an open page of a consumer then shows each row once, in
+  the new order. A foreign left join distinguishes no match from a match
+  whose field is empty.
 - **T-XSPACE-3. Field labels.** A row with one field written by one author
   with verified integrity and another field written by a second author
   without it is read through a companion. The first field is shown and the

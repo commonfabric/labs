@@ -13,18 +13,9 @@ pub struct Migration<'a> {
 }
 
 impl<'a> Migration<'a> {
-    /// A `restored` release was accepted before the restore. The instances that
-    /// it reads and that read it are those of an older backup, and they are not
-    /// checked again (FOLLOW-46).
-    pub fn begin(
-        store: &mut Store,
-        input: &'a UpgradeCheckInput<'a>,
-        restored: bool,
-    ) -> Result<Option<Self>> {
+    pub fn begin(store: &mut Store, input: &'a UpgradeCheckInput<'a>) -> Result<Option<Self>> {
         let report = verify_upgrade(input).map_err(Error::Rejected)?;
-        if !restored {
-            require_bindings(store, input)?;
-        }
+        require_bindings(store, input)?;
         if input.current.hash() == input.candidate.hash() {
             return Ok(None);
         }

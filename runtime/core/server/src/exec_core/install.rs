@@ -283,6 +283,8 @@ pub(super) struct State {
     pub inputs: BTreeMap<InputId, FieldUse>,
     pub rows: Vec<SeedRow>,
     pub bound: seed::Bound,
+    /// The last batch that bound an input again.
+    pub rebound: Option<u64>,
 }
 
 impl State {
@@ -576,6 +578,7 @@ impl BrowserBindings {
                 root.map(|root| s.bindings(root.id)).transpose()
             })?;
             state.bound = seed::bound_columns(&state.inputs, &bindings.unwrap_or_default());
+            state.rebound = space.last_rebinding(owner);
         }
         self.reference_consumers.clear();
         self.programs.clear();
@@ -678,6 +681,7 @@ impl BrowserBindings {
                     descriptor: vec![],
                     rows: vec![],
                     bound: Default::default(),
+                    rebound: space.last_rebinding(instance.id),
                 },
             );
         }
@@ -692,7 +696,8 @@ impl BrowserBindings {
             .collect::<BTreeSet<_>>();
         for hash in plans {
             if let Some(asset) = self.assets.root(hash)
-                && let Some(lock) = space.lineage_lock(asset.installed.verified().header.lineage)?
+                && let Some(lock) =
+                    space.instance_lock(asset.installed.verified().header.lineage, hash)?
                 && let Some(program) = crate::directory::application::Program::installed(
                     self.assets.clone(),
                     hash,
@@ -1043,6 +1048,7 @@ impl BrowserBindings {
                         inputs,
                         rows: current.rows,
                         bound,
+                        rebound: None,
                     },
                 )
                 .is_some()
