@@ -2284,10 +2284,16 @@ fn a_read_keeps_a_result_that_is_whole_at_the_last_count() {
 
 /// Reads instance 0 of instances that refer to each other as `edges` say, with
 /// `above` levels open. The text of an instance holds the texts of those it
-/// refers to, with `-` for each that it has no value of. Returns the text with
-/// the levels that the read opened, and the number of compositions.
+/// refers to, with `-` for each that it has no value of. The read can follow
+/// `left` more references of other instances. Returns the text with the levels
+/// that the read opened, and the number of compositions.
 #[cfg(test)]
-fn read_text(edges: &[(u8, u8)], above: usize, reuse: bool) -> ((std::rc::Rc<str>, usize), usize) {
+fn read_text(
+    edges: &[(u8, u8)],
+    above: usize,
+    reuse: bool,
+    left: usize,
+) -> ((std::rc::Rc<str>, usize), usize) {
     type Texts = KeptInstances<std::rc::Rc<str>>;
     struct Read<'a> {
         edges: &'a [(u8, u8)],
@@ -2319,8 +2325,55 @@ fn read_text(edges: &[(u8, u8)], above: usize, reuse: bool) -> ((std::rc::Rc<str
         count: Default::default(),
     };
     let trail = Trail::under(above, [0; 32]);
+    trail.used.indirect.set(MAX_INDIRECT - left);
     let found = trail.levels_of(|| text(&read, 0, &trail));
     (found, read.count.get())
+}
+
+/// Both reads follow the same references in the same order. A kept result counts
+/// once and stands for all that it was read from, so a read that keeps results
+/// gets further before its limit.
+#[test]
+fn a_read_with_kept_results_has_all_that_its_limit_leaves_without_them() {
+    // Whether `most` is `least` with values in some places where that has none.
+    fn extends(most: &str, least: &str) -> bool {
+        let mut most = most.chars();
+        least.chars().all(|expected| {
+            let mut next = most.next();
+            if expected == '-' && next == Some('(') {
+                let mut open = 1;
+                while open > 0 {
+                    next = most.next();
+                    match next {
+                        Some('(') => open += 1,
+                        Some(')') => open -= 1,
+                        Some(_) => {}
+                        None => return false,
+                    }
+                }
+                return true;
+            }
+            next == Some(expected)
+        }) && most.next().is_none()
+    }
+    assert!(extends("0(1(2))-", "0(1-)-"));
+    assert!(!extends("0(1-)-", "0(1(2))-"));
+    assert!(!extends("0(1(3))-", "0(1(2))-"));
+
+    // Six instances that all refer to each other, and a ring of eight.
+    let all = (0..6).flat_map(|from| (0..6).map(move |to| (from, to)));
+    let all = all.filter(|(from, to)| from != to).collect::<Vec<_>>();
+    let ring = (0..8).flat_map(|from| [1, 3, 5, 7].map(|step| (from, (from + step) % 8)));
+    for edges in [all, ring.collect()] {
+        let mut further = 0;
+        for left in 0..320 {
+            let ((kept, _), _) = read_text(&edges, 0, true, left);
+            let ((fresh, _), _) = read_text(&edges, 0, false, left);
+            assert!(extends(&kept, &fresh), "{left}: {kept} {fresh}");
+            further += usize::from(kept != fresh);
+        }
+        assert!(further > 0);
+    }
 }
 
 /// Fifty notes, of which each links to three others and these back. Most results
@@ -2370,7 +2423,7 @@ fn a_kept_composition_is_what_its_path_would_have_read() {
         let graph = chosen.map(|(_, &edge)| edge).collect::<Vec<_>>();
         // All levels are free, or two below the first instance.
         for above in [0, MAX_LEVELS - 3] {
-            let read = |reuse| read_text(&graph, above, reuse);
+            let read = |reuse| read_text(&graph, above, reuse, MAX_INDIRECT);
             let (kept, fresh) = (read(true), read(false));
             assert_eq!(kept.0, fresh.0, "{above} {graph:?}");
             assert!(kept.1 <= fresh.1);
@@ -2389,7 +2442,7 @@ fn a_kept_composition_is_what_its_path_would_have_read() {
         if cycle {
             graph.extend([(count - 1, count - 4), (5, 3)]);
         }
-        let read = |reuse| read_text(&graph, above, reuse);
+        let read = |reuse| read_text(&graph, above, reuse, MAX_INDIRECT);
         let (kept, fresh) = (read(true), read(false));
         assert!(fresh.1 < MAX_INDIRECT, "{}", fresh.1);
         assert_eq!(kept.0, fresh.0, "{graph:?}");
@@ -2398,7 +2451,7 @@ fn a_kept_composition_is_what_its_path_would_have_read() {
 
     // Notes that each read all later ones.
     let graph = (0..14).flat_map(|from| (from + 1..14).map(move |to| (from, to)));
-    let (_, count) = read_text(&graph.collect::<Vec<_>>(), above, true);
+    let (_, count) = read_text(&graph.collect::<Vec<_>>(), above, true, MAX_INDIRECT);
     assert!(count <= 14 * MAX_LEVELS, "{count}");
 }
 
