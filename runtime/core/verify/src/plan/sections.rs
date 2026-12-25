@@ -1905,7 +1905,7 @@ impl Schema<'_> {
                                 }
                                 editors.record(
                                     (scene.id, id),
-                                    editor.filter(|_| {
+                                    editor.clone().filter(|_| {
                                         self.plan.types[ty.0 as usize] == TypeDef::String
                                     }),
                                 );
