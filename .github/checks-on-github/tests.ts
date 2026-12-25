@@ -12,6 +12,9 @@
  *   tests.ts again BASE FILE           the failed tests that an earlier call
  *                                      wrote to FILE, on the checkout of BASE
  *   tests.ts files BASE FILE,...       every test in these test files
+ *   tests.ts servers BASE NAME,...     every test in the test files that call a
+ *                                      function with one of these names, which
+ *                                      start a real server
  *
  * With `--dry-run` it names the tests and does not run them.
  */
@@ -35,9 +38,9 @@ pinShuffleSeed();
 const githubToken = takeGithubToken();
 const [kind, base, detail, dryRun] = Deno.args;
 if (
-  !["typescript", "rust", "again", "files"].includes(kind!) || !base || !detail
+  !["typescript", "rust", "again", "files", "servers"].includes(kind!) || !base || !detail
 ) {
-  throw new Error("tests.ts typescript|rust|again|files BASE DETAIL");
+  throw new Error("tests.ts typescript|rust|again|files|servers BASE DETAIL");
 }
 const budget = kind === "typescript" ? Number(detail) : Infinity;
 
@@ -84,6 +87,14 @@ const nameOf = (test: unknown) => JSON.stringify(test);
 const failedBefore = new Set<string>(
   kind === "again" ? JSON.parse(await Deno.readTextFile(detail)) : [],
 );
+const files = kind === "files"
+  ? detail.split(",")
+  : kind === "servers"
+  ? await callingFiles(detail)
+  : [];
+if (kind === "servers") {
+  console.log(`Files that call ${detail}:\n${files.join("\n")}`);
+}
 const crates = kind === "rust" ? await usedCrates() : [];
 const reached: Map<string, number> = kind === "typescript"
   ? new Map([...near].filter(([key]) => !key.startsWith("cargo\t")))
@@ -91,8 +102,8 @@ const reached: Map<string, number> = kind === "typescript"
     entries.filter((it) =>
       kind === "again"
         ? failedBefore.has(nameOf(it.test))
-        : kind === "files"
-        ? detail.split(",").some((file) => file.endsWith(it.unit))
+        : kind === "files" || kind === "servers"
+        ? files.some((file) => file.endsWith(it.unit))
         : it.suite === "cargo" && crates.some((dir) => it.unit.startsWith(dir))
     ).map((it) => [keyOf(it), 0]),
   );
@@ -129,6 +140,11 @@ interface Result {
   record: { test: unknown; outcome: string };
   message?: string;
 }
+const without = files.filter((file) =>
+  ![...gap.chosen, ...gap.apart.map((it: { unit: Unit }) => it.unit)].some((
+    it: Unit,
+  ) => file.endsWith(it.unit))
+);
 const listed = (units: Unit[]) =>
   units.map((it) =>
     `- \`${it.unit}\` (${it.suite}, ${it.selections.length} tests)`
@@ -137,6 +153,7 @@ const titles: Record<string, string> = {
   typescript: "Tests that the pull request's CI leaves out, without Rust",
   rust: `Rust tests, part ${detail}`,
   files: `The tests of ${detail}`,
+  servers: "TypeScript tests with a real server",
   again: `The failed tests on main \`${base}\``,
 };
 const lines = [
@@ -148,7 +165,18 @@ const lines = [
       `use them: ${crates.join(", ")}.`
     : ""),
   "",
+  ...without.map((file) => `- **No lane has tests of \`${file}\`.**`),
 ];
+
+/** The test files that call a function with one of these names. */
+async function callingFiles(names: string): Promise<string[]> {
+  const { stdout, code } = await new Deno.Command("git", {
+    args: ["grep", "-lwE", names.replaceAll(",", "|"), "--", "*.test.ts*"],
+    stderr: "inherit",
+  }).output();
+  if (code !== 0) throw new Error(`No test file calls ${names}`);
+  return new TextDecoder().decode(stdout).trim().split("\n");
+}
 
 /**
  * The folders of the crates that the change edits, and of all crates that use

@@ -86,7 +86,7 @@ def branch_with_refusal(name):
     files["page"].write_text(NEXT)
     lock = ROOT / f"{name}.lock"
     lock.write_bytes((ROOT / "page.lock").read_bytes())
-    done("save", space, str(files["page"]), *on(branch), "--revision", "1", "--lock", str(lock))
+    done("save", space, str(files["page"]), *on(branch), "--revision", "1", "--lock", str(lock), "--update-lock")
     for turn in ("first", "second"):
         reply = cf("call", page + "/raise", *on(branch))
         check(f"{name}: the {turn} write of the new field is refused as unavailable", reply.get("class") == "unavailable", short(reply) or reply)

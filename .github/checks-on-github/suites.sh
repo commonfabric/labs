@@ -6,14 +6,17 @@
 #   libraries     the tests of all libraries
 #   NAME          the integration tests with this name
 #   CRATE/tests   all tests of this crate, in a group of its own
+#   exec_core     the library tests of the server's rows, in a group of its own
 #   NAME=VALUE    a variable for the tests of this group
 #   +             the start of another group, which runs after this one
 #
-# Tests that fail run once more on the commit MAIN.
+# Tests that fail run once more on the commit MAIN, which is built in the
+# folder ON_MAIN if this variable has one.
 set -uo pipefail
 main="$1"
 shift
 work="$(mktemp -d)"
+on_main="${ON_MAIN:-$work}"
 result=0
 report() { tee -a "$GITHUB_STEP_SUMMARY"; }
 
@@ -28,17 +31,18 @@ results() {
 
 # Runs the group with the items "$@".
 group() {
-  local item code failed programs variables=() options=() from=()
+  local item code failed programs variables=() options=() from=() filter=()
   for item in "$@"; do
     case $item in
       *=*) variables+=("$item") ;;
       libraries) from=(--workspace) options+=(--lib) ;;
+      exec_core) from=(-p commonfabric-core-server) options+=(--lib) filter=(exec_core) ;;
       */tests) from=(-p "commonfabric-core-${item%/tests}") ;;
       *) from=(--workspace) options+=(--test "$item") ;;
     esac
   done
   (cd runtime/core &&
-    env "${variables[@]}" cargo test --locked --no-fail-fast "${from[@]}" "${options[@]}") 2>&1 |
+    env "${variables[@]}" cargo test --locked --no-fail-fast "${from[@]}" "${options[@]}" "${filter[@]}") 2>&1 |
     tee "$work/tests.txt"
   code=${PIPESTATUS[0]}
   {
@@ -56,10 +60,10 @@ group() {
   mapfile -t programs < <(sed -nE 's/^ +`-p [^ ]+ (--lib|--test [^ `]+)`$/\1/p' "$work/tests.txt" |
     sort -u | tr ' ' '\n')
   if [ "${#failed[@]}" = 0 ] || [ "${#programs[@]}" = 0 ]; then return; fi
-  [ -d "$work/main" ] || git worktree add --quiet --detach "$work/main" "$main"
+  [ -d "$on_main/main" ] || git worktree add --quiet --detach "$on_main/main" "$main"
   # Two checkouts must not share the folder of a build.
-  (cd "$work/main/runtime/core" &&
-    env "${variables[@]}" CARGO_TARGET_DIR="$work/target" cargo test --locked --workspace \
+  (cd "$on_main/main/runtime/core" &&
+    env "${variables[@]}" CARGO_TARGET_DIR="$on_main/target" cargo test --locked --workspace \
       --no-fail-fast "${programs[@]}" -- --exact "${failed[@]}") 2>&1 |
     tee "$work/main.txt"
   {

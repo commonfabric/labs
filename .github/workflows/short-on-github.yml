@@ -73,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       # The organization's runners are shared with every pull request.
-      max-parallel: 6
+      max-parallel: 5
       matrix:
         entry: ${{ fromJSON(needs.plan.outputs.jobs) }}
     env:
@@ -169,17 +169,17 @@ jobs:
 
       # As a lane of deno.yml.
       - name: 🔍 Install the dependencies
-        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "suites", "counter-check"]'), matrix.entry.kind)
+        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "servers", "suites", "counter-check", "loads"]'), matrix.entry.kind)
         timeout-minutes: *install-timeout
         uses: ./.github/actions/deno-install
 
       - name: 🔧 Prepare the runner for every kind of test
-        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "suites", "counter-check"]'), matrix.entry.kind)
+        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "servers", "suites", "counter-check", "loads"]'), matrix.entry.kind)
         timeout-minutes: *build-timeout
         run: deno run -A --no-check --config deno.jsonc "$CHECKS/runner.ts"
 
       - name: ♻️ Restore the runtime's Rust dependencies
-        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "suites", "counter-check"]'), matrix.entry.kind)
+        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "servers", "suites", "counter-check", "loads"]'), matrix.entry.kind)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: runtime/core
@@ -198,9 +198,23 @@ jobs:
           exec deno run -A --no-check --unstable-lazy-dynamic-imports \
             --config deno.jsonc "$CHECKS/tests.ts" typescript "$MAIN" 2400
 
+      # The server that they start is built once, from this tree.
+      - name: 🧪 Run the TypeScript tests with a real server
+        id: servers
+        if: matrix.entry.kind == 'servers'
+        timeout-minutes: *work-timeout
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          echo "FAILED_TESTS=$RUNNER_TEMP/failed.json" >> "$GITHUB_ENV"
+          export FAILED_TESTS="$RUNNER_TEMP/failed.json"
+          exec deno run -A --no-check --unstable-lazy-dynamic-imports \
+            --config deno.jsonc "$CHECKS/tests.ts" servers "$MAIN" \
+            withDeployment,startDeployment,withServer
+
       # A tree that does not compile gives its place to the next one.
       - name: 🏗️ Compile every crate
-        if: startsWith(matrix.entry.kind, 'rust ') || matrix.entry.kind == 'counter-check'
+        if: startsWith(matrix.entry.kind, 'rust ') || contains(fromJSON('["counter-check", "loads"]'), matrix.entry.kind)
         timeout-minutes: *build-timeout
         working-directory: runtime/core
         run: |
@@ -224,9 +238,15 @@ jobs:
           exec deno run -A --no-check --unstable-lazy-dynamic-imports \
             --config deno.jsonc "$CHECKS/tests.ts" rust "$MAIN" "${KIND#rust }"
 
+      # In the job that has these programs already.
+      - name: 🧪 Look for pages that the server wrongly leaves out
+        if: ${{ !cancelled() && (matrix.entry.kind == 'loads' || matrix.entry.kind == 'rust 2/2' && steps.rust.outcome != 'skipped') }}
+        timeout-minutes: *build-timeout
+        run: '"$CHECKS/loads.sh" "$MAIN"'
+
       # A failure that main has too is no failure of the pull request.
       - name: 🧪 Run the failed tests on main
-        if: ${{ !cancelled() && steps.rust.outcome == 'failure' }}
+        if: ${{ !cancelled() && (steps.rust.outcome == 'failure' || steps.servers.outcome == 'failure') }}
         timeout-minutes: *build-timeout
         env:
           GITHUB_TOKEN: ${{ github.token }}

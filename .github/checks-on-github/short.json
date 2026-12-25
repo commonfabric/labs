@@ -1,25 +1,20 @@
 [
     {
         "pulls": [
-            11184
+            "main"
         ],
+        "commit": "5ced4e4f89da33d93c199248f8d507a949ed33e1",
         "kinds": [
-            "rust 1/2",
-            "rust 2/2",
-            "previous deployment"
-        ],
-        "previous": [
-            "0bb94ca639"
+            "servers"
         ]
     },
     {
         "pulls": [
-            11351
+            11208
         ],
         "kinds": [
-            "clippy",
-            "rust 1/2",
-            "rust 2/2"
+            "servers",
+            "loads"
         ]
     }
 ]
