@@ -2,7 +2,7 @@
 
 use crate::{
     Datum, Refusal, Value, VerifiedPlan, World, cfc,
-    eval::{Evaluator, QueryOutput, types},
+    eval::{EvalCounters, Evaluator, QueryOutput, types},
 };
 pub use commonfabric_core_ir::identity::home_space;
 use commonfabric_core_ir::{
@@ -255,7 +255,8 @@ impl Evaluator<'_> {
         let world = labels
             .untraced(|labels| root.materialize(time, labels))
             .map_err(|_| Unavailable::Refused)?;
-        let mut output = Evaluator::new(
+        let mut counters = EvalCounters::default();
+        let output = Evaluator::new(
             &provider,
             &world,
             self.session,
@@ -268,9 +269,12 @@ impl Evaluator<'_> {
             &[],
             labels,
             1_048_576,
-            &mut Default::default(),
-        )
-        .map_err(|_| Unavailable::Refused)?;
+            &mut counters,
+        );
+        let mut output = output.map_err(|_| match counters.clearance_denied {
+            true => Unavailable::Withheld,
+            false => Unavailable::Refused,
+        })?;
         // A browser reads what its server resolved and attaches no root.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(reader) = self.world.wishes.local
@@ -383,7 +387,7 @@ impl Evaluator<'_> {
             value.label = cfc::observe(labels, &value.label, &output.existence)
                 .map_err(|_| Unavailable::Refused)?;
         }
-        if !cfc::readable(&value, self.session.clearance(), labels)
+        if !cfc::admits(&value, self.session.clearance(), labels)
             .map_err(|_| Unavailable::Refused)?
         {
             return Err(Unavailable::Withheld);

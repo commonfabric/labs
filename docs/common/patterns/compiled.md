@@ -1241,7 +1241,7 @@ no profile. A handler is refused with a message that names the wish if it uses a
 required wish without a value, or if the offer has another type. A handler that
 does not use the wish runs, even if its state type lists it. If something that
 only some people may read decided that the caller gets no offer, the handler
-cannot store for others that it found none.
+can store that it found none only where nobody else can read it.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
