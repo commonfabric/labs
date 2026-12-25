@@ -577,6 +577,9 @@ impl BrowserBindings {
             {
                 continue;
             }
+            if self.assets.refused.contains_key(&instance.plan) {
+                continue;
+            }
             let plan = self
                 .assets
                 .root(instance.plan)
@@ -770,6 +773,7 @@ impl BrowserBindings {
             .into_iter()
             .map(|r| r.lineage)
             .filter(|lineage| !installations.values().any(|s| s.lineage == *lineage))
+            .filter(|lineage| !self.assets.refused.values().any(|l| l == lineage))
             .collect::<BTreeSet<_>>();
         for lineage in omitted {
             // A configured installation always needs its own descriptor in the

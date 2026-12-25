@@ -711,11 +711,11 @@ ends.
 - **LANG-128.** The first row of a group in an order is written inside the
   `map` over the collection of groups, as
   `messages.filter((m) => m.conversation === conversation).toSorted(newest)[0]`,
-  and is absent for a group with no row. The engine reads it from an index
-  and sorts nothing. Where the groups are the distinct values of that
-  field (LANG-127), a `toSorted` of the result by the same comparator
-  followed by a `slice` is a window whose work is its count
-  ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest
+  and is absent for a group with no row (LANG-153 has the case of a group of
+  `NaN`). The engine reads it from an index and sorts nothing. Where the groups
+  are the distinct values of that field (LANG-127), a `toSorted` of the result
+  by the same comparator followed by a `slice` is a window whose work is its
+  count ([VIEW-89](07-queries-views-and-rules.md#aggregates)): the newest
   message of each of the 50 most recent conversations reads about 50
   messages, whatever the collection holds.
 
@@ -1367,9 +1367,15 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   an effect's does (LANG-65): pending, then the verb's result, or an error
   that holds a refusal's reason, and a refused event is not sent again. The
   error carries the label of what the refusal depends on (LABEL-32), as the
-  result carries that of what the verb returned. A row of a list that cannot
-  be evaluated does not hold back the events of the other rows where each
-  callback reads only its own row
+  result carries that of what the verb returned. If the verb returned nothing,
+  a call that names a type for its result has neither a result nor an error,
+  and `pending` is false. A call that names no type reads `true` once its event
+  ran. That `true` carries only the label of what decided that the handler ran
+  to its end. If the result type of the verb includes a boolean, such a call
+  reads the boolean that the verb returned, no result if the verb returned
+  nothing, and `true` for any other value, with the label of what the verb
+  returned. A row of a list that cannot be evaluated does not hold back
+  the events of the other rows where each callback reads only its own row
   ([VIEW-110](07-queries-views-and-rules.md#rules)). An event that reads a
   session-scope or a presence field is a compile error (CLIENT-56). So is
   `once` in a handler, which sends a verb an event by calling it (LANG-41).
@@ -1824,8 +1830,10 @@ declarations. Compiling a pattern requires no TypeScript type check.
     `const [first = "none"] = list` gives a value for an absent one. The first
     segment of a text, as in `text.split(",", 1)[0]`, is always there. So is
     the first row of a group (LANG-128) if the groups are the distinct values
-    of the field in the same rows, and nothing has changed before. A field that
-    can be a number gives no such certainty, because no row equals `NaN`.
+    of the field in the same rows, and nothing has changed before. A group of
+    `NaN` is the exception, because `NaN` equals nothing. Where the compiler
+    turns the expression into a group query (LANG-128), that group has the first
+    of its rows. Anywhere else, the read stops as `throw` does.
 - **LANG-154.** Code can change an array that it made: with `push`, `pop`,
   `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill` and
   `list[i] = value`. A helper can change the array that its caller made and

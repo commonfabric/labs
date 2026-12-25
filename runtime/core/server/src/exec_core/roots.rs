@@ -1301,9 +1301,16 @@ impl BrowserBindings {
             .unwrap_or_default()
     }
 
+    /// Reads the space's root, unless this build refuses its plan. Such a root
+    /// publishes nothing.
+    fn published_root(&self, store: &Store) -> HostResult<Option<Instance>> {
+        let root = store.read(|s| s.root_instance())?;
+        Ok(root.filter(|root| !self.assets.refused.contains_key(&root.plan)))
+    }
+
     /// Loads a producer's export inputs when its first artifact arrives.
     pub(super) fn prepare_exports(&self, store: &Store, image: &mut MemoryImage) -> HostResult<()> {
-        let Some(root) = store.read(|s| s.root_instance())? else {
+        let Some(root) = self.published_root(store)? else {
             return Ok(());
         };
         let plan = self
@@ -1366,7 +1373,7 @@ impl BrowserBindings {
         }
         let previous = std::mem::take(&mut self.roots.local);
         let home = self.principals.contains(&PrincipalId(self.roots.space));
-        let Some(instance) = store.read(|s| s.root_instance())? else {
+        let Some(instance) = self.published_root(store)? else {
             // A row producer can publish before a local root is designated.
             // Invalidate its artifacts even when there is no root to attach.
             if self.publication.tracks_exports() {
