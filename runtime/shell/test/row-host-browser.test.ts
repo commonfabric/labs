@@ -63,6 +63,7 @@ interface HostPage {
   close(id: string): Promise<void>;
   readable(path: string): Promise<number | string>;
   errors: string[];
+  connections: [string, boolean][];
   titles: string[];
   addresses: string[];
   urls: string[];
@@ -87,7 +88,7 @@ const mounts = new Map();
 let request, device;
 const describe = (d) => [d.principal, d.did, String(d.expires)];
 globalThis.host = {
-  errors: [],titles:[],addresses:[],urls:[],
+  errors: [],connections:[],titles:[],addresses:[],urls:[],
   request() {
     request = row.DeviceIdentity.request(localStorage);
     return request.did;
@@ -115,6 +116,7 @@ globalThis.host = {
         onTitleChange: title=>host.titles.push(title),
         onOpenAddress: address=>host.addresses.push(address),
         onOpenExternalUrl:url=>host.urls.push(url),
+        onConnectionChange:connected=>host.connections.push([id,connected]),
         onError: (e) => host.errors.push(String(e)) },
     );
     mounts.set(id, mount);
@@ -497,6 +499,7 @@ async function drive(page: Page) {
         }
         await counter("second", 2).click();
         await both(3);
+        expect(await page.evaluate(() => host.connections)).toEqual([]);
 
         // A lost connection moves each view to a new session and keeps what
         // it has drawn, also when the first attempts do not reach the server.
@@ -514,10 +517,24 @@ async function drive(page: Page) {
         };
         for (const session of lost) session.page.close();
         await retried.promise;
+        // The page learns of the loss once for each view, however often the
+        // view tries, and of the return.
+        const connections = () => page.evaluate(() => host.connections.sort());
+        expect(await connections()).toEqual([
+          ["first", false],
+          ["second", false],
+        ]);
         await counter("second", 3).click();
         await counter("first", 3).focus();
         network.down = false;
         await kept(4);
+        await page.waitForFunction(() => host.connections.length === 4);
+        expect(await connections()).toEqual([
+          ["first", false],
+          ["first", true],
+          ["second", false],
+          ["second", true],
+        ]);
         expect(sessions.filter((s) => s.open).length).toBe(2);
         expect(await focusKept()).toBe(true);
 
