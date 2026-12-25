@@ -34,7 +34,7 @@ use crate::{
     HostResult,
     auth::did,
     connectors::OutboxDispatcher,
-    exec_core::{ExecSpaceCore, Receipts, roots::check_local_labels},
+    exec_core::{ExecSpaceCore, Receipts, roots::check_local_shapes},
     lifecycle::now,
     plans::verified::{PlanAsset, SpacePlans},
     protocol::Positions,
@@ -49,7 +49,7 @@ use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::*,
 };
-use commonfabric_core_kernel::{Label, LabelDictionary};
+use commonfabric_core_kernel::{FactoredLabel, Label, LabelDictionary};
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
 use commonfabric_core_store::{
     binding::Store,
@@ -1420,14 +1420,14 @@ impl Execution<'_> {
             .and_then(|peer| peer.access(self.live?))
             .filter(|role| role.can_read())
             .map(|_| actor);
-        let admits = |store: &LabelStore, id: u32, label: &Label| {
+        let admits = |store: &LabelStore, shape: &FactoredLabel, label: &Label| {
             peer.is_none_or(|peer| {
                 if !root_read || !peer.verified.has_read_grant() {
                     return peer.verified.admits_label(label);
                 }
-                let class = std::iter::once(id);
+                let shape = std::iter::once(Some(shape));
                 let auth = &peer.verified;
-                check_local_labels(auth, own, delegated, store, time, class).is_ok()
+                check_local_shapes(auth, own, delegated, store, time, shape).is_ok()
             })
         };
         // Skip queries operate on the visible set before windowing. The rows
@@ -1444,8 +1444,7 @@ impl Execution<'_> {
                         crate::describe::clearance_at(p, &store, time).allows(class)
                     });
                 let admitted = !root_read
-                    || bindings::portable(class)
-                        .is_some_and(|label| admits(&store, existence, &label));
+                    || bindings::portable(class).is_some_and(|label| admits(&store, class, &label));
                 if !plan.relations[&row.relation].allow_skip || known && admitted {
                     visible.push(row);
                 } else if !row.expired(time) {
@@ -1480,14 +1479,32 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                if !reference.readable(&clearance, policy.time) {
-                    return None;
+                // The same question as for a row. Only a wish that reads this field
+                // goes without it.
+                if root_read {
+                    let label = reference.label(&did(&actor.0));
+                    let admitted = !reference.expired(time)
+                        && label.is_some_and(|shape| {
+                            bindings::portable(&shape)
+                                .is_some_and(|label| admits(&store, &shape, &label))
+                        });
+                    if !admitted {
+                        reference.withhold()?;
+                    }
+                    dependencies.insert(edge.instance);
+                    references.insert(input, reference);
+                    continue;
                 }
-                if !peer
-                    .verified
-                    .admits_label(&bindings::portable(&reference.label)?)
+                // The session reads with its own access or with that of the
+                // person it reads for (IDENT-24), as it reads a row.
+                let readable = |clearance: &commonfabric_core_kernel::Clearance| {
+                    reference.readable(&did(&actor.0), clearance, policy.time)
+                };
+                if !readable(&clearance)
+                    && !delegated
+                        .is_some_and(|p| readable(&crate::describe::clearance_at(p, &store, time)))
                 {
-                    reference.label = nobody().try_into().ok()?;
+                    return None;
                 }
                 dependencies.insert(edge.instance);
                 references.insert(input, reference);
@@ -1742,7 +1759,7 @@ impl Execution<'_> {
         {
             let shape = cursor::resolved_class(&store, id)?;
             let label = Some(bindings::portable(shape)?)
-                .filter(|label| !root_read || admits(&store, id, label))
+                .filter(|label| !root_read || admits(&store, shape, label))
                 .unwrap_or_else(nobody);
             classes.insert(id, labels.intern(label).ok()?);
         }
@@ -1803,7 +1820,7 @@ impl Execution<'_> {
                     if id == 0 && label != Default::default() {
                         return None;
                     }
-                    if !admits(&store, id, &label) {
+                    if !admits(&store, shape, &label) {
                         if !root_read {
                             return None;
                         }
@@ -1952,7 +1969,7 @@ impl Execution<'_> {
             )
         } else {
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
-            inputs::apply_references(plan, &references, &mut world, labels)?;
+            inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
@@ -2118,16 +2135,21 @@ impl Execution<'_> {
                         && auth.covers(&core.space_id())
                         && auth.cap().can_read()
                 });
-                // The classes of a root are checked where they are loaded.
-                for value in classes.values().filter(|_| !root_read) {
-                    let shape = labels.resolve(value).ok()?;
+                let admitted = |shape: &FactoredLabel| {
                     let label = bindings::portable(shape)?;
                     let own = direct && clearance.allows(shape) && auth.admits_label(&label);
                     let via_person = delegated == Some(person)
                         && permitted.allows(shape)
                         && auth.admits_read_label(&label);
-                    if !own && !via_person {
-                        return None;
+                    (own || via_person).then_some(())
+                };
+                // The labels of a root are checked where they are loaded.
+                if !root_read {
+                    for value in classes.values() {
+                        admitted(labels.resolve(value).ok()?)?;
+                    }
+                    for reference in references.values() {
+                        admitted(&reference.label(&did(&actor.0))?)?;
                     }
                 }
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));

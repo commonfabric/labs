@@ -174,7 +174,8 @@ impl Live {
 
     /// Reads the exports `names` of the space's root. They stay unavailable where
     /// the peer may not read the space. A root with an input that the peer may
-    /// not read is no root for the peer, as on a page.
+    /// not read is no root for the peer, as on a page. An input that is linked to
+    /// a field of another instance is withheld by itself.
     fn read_root(
         &self,
         peer: &Peer,
