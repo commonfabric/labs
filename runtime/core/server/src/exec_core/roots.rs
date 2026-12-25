@@ -177,7 +177,8 @@ impl Homes {
             .filter(|w| w.source == WishSource::Home)
             .any(|w| own.is_none_or(|s| !s.exports(&w.name)));
         let root = self.get(person.0)?;
-        (fallback && root.admits(|l| auth.admits_read_label(l))).then_some((person, root))
+        (fallback && auth.admits_read_home() && root.admits(|l| auth.admits_read_label(l)))
+            .then_some((person, root))
     }
 
     /// Designates the home that `plan` reads. `parts` holds what its parts look
@@ -232,7 +233,8 @@ impl Homes {
             };
         }
         if let Some(root) = own
-            && verified.is_none_or(|v| root.admits(|label| v.admits_label(label)))
+            && verified
+                .is_none_or(|v| v.owner_metadata() && root.admits(|label| v.admits_label(label)))
         {
             world.wishes.designate(address, root.clone());
             return WishInputs {
@@ -598,19 +600,30 @@ fn collect_stored_refs(value: &commonfabric_core_store::schema::Value, out: &mut
     }
 }
 
+/// Returns the instances that `handles` name, each under the handle that other
+/// spaces have for it. `own` is the space itself if other spaces can read what its
+/// root offers. They reach its own instances too.
 fn resolve_external_map(
     store: &Store,
     handles: BTreeSet<Id>,
+    own: Option<[u8; 32]>,
 ) -> HostResult<Arc<BTreeMap<Id, ExternalInstance>>> {
     if handles.is_empty() {
         return Ok(Arc::new(BTreeMap::new()));
     }
     let resolved = store.read(|s| {
-        let mut out = BTreeMap::new();
-        for id in handles {
-            if let Some(target) = s.external_instance(id)? {
-                out.insert(id, target);
-            }
+        let handles: Vec<_> = handles.into_iter().collect();
+        let mut out = s.external_instances(&handles)?;
+        let Some(space) = own else {
+            return Ok(out);
+        };
+        let rest: Vec<_> = handles
+            .into_iter()
+            .filter(|handle| !out.contains_key(handle))
+            .collect();
+        for instance in s.held_instances(&rest)? {
+            let target = ExternalInstance { space, instance };
+            out.insert(target.handle(), target);
         }
         Ok(out)
     })?;
@@ -621,6 +634,7 @@ fn snapshot_externals_from_rows(
     store: &Store,
     plan: &ExecutablePlan,
     rows: &[client::ConfirmedRow],
+    own: Option<[u8; 32]>,
 ) -> HostResult<Arc<BTreeMap<Id, ExternalInstance>>> {
     if !plan_exports_instance_handles(plan) {
         return Ok(Arc::new(BTreeMap::new()));
@@ -638,13 +652,14 @@ fn snapshot_externals_from_rows(
             }
         }
     }
-    resolve_external_map(store, handles)
+    resolve_external_map(store, handles, own)
 }
 
 fn snapshot_externals_from_image(
     store: &Store,
     plan: &ExecutablePlan,
     image: &image::Root,
+    own: Option<[u8; 32]>,
 ) -> HostResult<Arc<BTreeMap<Id, ExternalInstance>>> {
     if !plan_exports_instance_handles(plan) {
         return Ok(Arc::new(BTreeMap::new()));
@@ -676,10 +691,11 @@ fn snapshot_externals_from_image(
             }
         }
     }
-    resolve_external_map(store, handles)
+    resolve_external_map(store, handles, own)
 }
 
 pub(crate) struct Snapshot {
+    space: [u8; 32],
     generation: u64,
     role_revision: u64,
     pub(super) revisions: BTreeMap<Text, u64>,
@@ -733,7 +749,7 @@ impl Snapshot {
             partition: partition(actor),
             ..Default::default()
         };
-        let lock = core.lineage_lock(root.lineage)?;
+        let lock = core.instance_lock(root.lineage, root.plan)?;
         let relations = plan
             .relations
             .iter()
@@ -781,8 +797,9 @@ impl Snapshot {
         }
         let pos = image.sequenced().positions();
         let classes = table(&labels, &policy, &rows)?;
-        let externals = snapshot_externals_from_rows(store, plan, &rows)?;
+        let externals = snapshot_externals_from_rows(store, plan, &rows, Some(id))?;
         let snapshot = Snapshot {
+            space: id,
             generation: pos.generation,
             role_revision: 0,
             refused: BTreeSet::new(),
@@ -896,6 +913,7 @@ impl Snapshot {
                 .for_each(|rev| *rev = image.positions().batch);
         }
         Ok(Some(Self {
+            space,
             generation: image.positions().generation,
             role_revision: self.role_revision,
             revisions,
@@ -905,7 +923,7 @@ impl Snapshot {
             hash: self.hash,
             identity: store.space_identity()?,
             classes: table(labels, &policy, &rows)?,
-            externals: snapshot_externals_from_rows(store, plan, &rows)?,
+            externals: snapshot_externals_from_rows(store, plan, &rows, Some(space))?,
             policy,
             rows: SnapshotRows::Dynamic {
                 rows,
@@ -1014,6 +1032,26 @@ impl wish::Root for Snapshot {
         }
         Ok(world)
     }
+
+    fn handle(&self, reader: [u8; 32], id: Id) -> Id {
+        let target = self
+            .externals
+            .get(&id)
+            .copied()
+            .unwrap_or(ExternalInstance {
+                space: self.space,
+                instance: id,
+            });
+        if target.space == reader {
+            return target.instance;
+        }
+        let handle = target.handle();
+        if self.externals.contains_key(&handle) {
+            handle
+        } else {
+            id
+        }
+    }
 }
 
 impl Roots {
@@ -1042,13 +1080,18 @@ impl Roots {
     /// The person whom the session reads for, if the person may read the space.
     pub(super) fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
         let person = self.sessions.get(&actor.id)?.reader(&self.space)?;
-        role(person, &self.roles)?.can_read().then_some(person)
+        let auth = self.sessions.get(&actor.id)?;
+        (role(person, &self.roles)?.can_read() && auth.admits_read_space(&self.roles))
+            .then_some(person)
     }
 
     /// The person whom a policy names as the current one: the actor, or the person
     /// that the session reads for if the actor may not read here.
     pub(super) fn current_person(&self, actor: ActingSession) -> PrincipalId {
-        if role(actor.principal, &self.roles).is_some_and(Role::can_read) {
+        let auth = self.sessions.get(&actor.id);
+        if role(actor.principal, &self.roles).is_some_and(Role::can_read)
+            && auth.is_none_or(|auth| auth.admits_space(&self.roles))
+        {
             return actor.principal;
         }
         self.reader(actor).unwrap_or(actor.principal)
@@ -1059,6 +1102,10 @@ impl Roots {
             .get(&actor.id)
             .is_none_or(|auth| auth.live(crate::lifecycle::now()).is_ok())
             && (role(actor.principal, &self.roles).is_some_and(Role::can_read)
+                && self
+                    .sessions
+                    .get(&actor.id)
+                    .is_none_or(|auth| auth.admits_space(&self.roles))
                 || self.reader(actor).is_some())
     }
 
@@ -1131,6 +1178,7 @@ impl Roots {
             auth,
             (auth.covers(&self.space)
                 && auth.cap().can_read()
+                && auth.admits_space(&self.roles)
                 && role(actor.principal, &self.roles).is_some_and(Role::can_read))
             .then_some(actor.principal),
             self.reader(actor),
@@ -1259,6 +1307,10 @@ impl BrowserBindings {
             .iter()
             .filter(|row| self.assets.root(row.plan).is_some())
             .collect::<Vec<_>>();
+        // A space that wakes usually holds all of this already.
+        if rows.is_empty() && store.roots_installed(owner, &instances)? {
+            return Ok(());
+        }
         store.write(|w| {
             let new = w.initialize_root(owner)?;
             for instance in &instances {
@@ -1452,7 +1504,8 @@ impl BrowserBindings {
         );
         demand::include_targets(plan, &mut relations);
         let root = Arc::new(image.clone());
-        let externals = snapshot_externals_from_image(store, plan, image)?;
+        let home = home.then_some(self.roots.space);
+        let externals = snapshot_externals_from_image(store, plan, image, home)?;
         let identity = store.space_identity()?;
         let bindings = store.read(|s| s.bindings(instance.id))?;
         for &principal in &self.principals {
@@ -1504,7 +1557,7 @@ impl BrowserBindings {
             }
             // A bound instance is in no stored row until the first write.
             let mut externals = externals.clone();
-            let bound = snapshot_externals_from_rows(store, plan, &defaults)?;
+            let bound = snapshot_externals_from_rows(store, plan, &defaults, home)?;
             if !bound.is_empty() {
                 Arc::make_mut(&mut externals).extend(bound.iter());
             }
@@ -1516,6 +1569,7 @@ impl BrowserBindings {
                 classes: counts,
             };
             let snapshot = Arc::new(Snapshot {
+                space: self.roots.space,
                 generation: image.positions().generation,
                 role_revision: self.publication.role_revision,
                 revisions: revisions.clone(),
@@ -1543,7 +1597,7 @@ impl BrowserBindings {
                 .write()
                 .expect("home snapshots")
                 .insert(self.roots.space, Home::Ready(root));
-        } else if home {
+        } else if home.is_some() {
             self.roots.homes.remove(self.roots.space);
         }
         Ok(())
@@ -1636,6 +1690,7 @@ fn cached_projection_releases_replaced_home_and_its_query_parameter() -> HostRes
     let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
     let snapshot = |generation| {
         Arc::new(Snapshot {
+            space: [1; 32],
             generation,
             role_revision: 0,
             revisions: Default::default(),

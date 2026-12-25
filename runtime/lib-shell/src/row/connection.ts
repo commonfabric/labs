@@ -17,6 +17,7 @@ import {
 
 import { browserSupport } from "../../../client/src/boot/manifest.ts";
 import { EngineSession } from "../../../client/src/driver/engine.ts";
+import { arrivedAt } from "../../../client/src/host/session-sockets.ts";
 import { directorySocket } from "../../../client/src/host/transport.ts";
 import {
   encodeDelegation,
@@ -66,7 +67,13 @@ export async function connectDevice(
   const { socket, homeRoot, profileRoot } = await deviceChannel(deployment);
   socket.binaryType = "arraybuffer";
   const ready = Promise.withResolvers<Welcome>();
-  let proof: ReturnType<DeviceIdentity["open"]> | undefined;
+  function finish(message: EndSession) {
+    ending = true;
+    socket.close();
+    return end(message);
+  }
+  let proof: Awaited<ReturnType<DeviceIdentity["open"]>> | undefined;
+  let challenged = false;
   let active = false;
   let ending = false;
   let renewal: ReturnType<typeof setTimeout> | undefined;
@@ -79,6 +86,10 @@ export async function connectDevice(
       ready.reject(new DeviceHandshakeInterrupted("Connection closed"));
     }
   }, { once: true });
+  function fail(error: unknown) {
+    ready.reject(error);
+    socket.close();
+  }
   socket.addEventListener("message", (event) => {
     try {
       const bytes = new Uint8Array(event.data);
@@ -86,32 +97,35 @@ export async function connectDevice(
       event.stopImmediatePropagation();
       const message = decodeControl(bytes);
       if (message.kind === "closing" || message.kind === "refused") {
-        ending = true;
-        socket.close();
-        end(message).then(
+        finish(message).then(
           () => ready.reject(new Error(endedText(message.reason))),
           ready.reject,
         );
         return;
       }
-      if (message.kind === "challenge" && !proof) {
+      if (message.kind === "challenge" && !challenged) {
+        challenged = true;
         if (!message.offers.includes("first-view")) firstView = undefined;
         serverTime = message.time;
-        started = performance.now();
-        proof = device.open(
+        started = arrivedAt(socket);
+        device.open(
           base,
           identity,
           message,
           browserSupport,
           firstView ? ["base", "presence", "first-view"] : ["base", "presence"],
           homeRoot,
-        );
-        const { message: open } = proof;
-        socket.send(
-          encodeControl(
-            open.clientKind === "engine" ? { ...open, firstView } : open,
-          ),
-        );
+          started,
+        ).then((made) => {
+          if (socket.readyState !== WebSocket.OPEN) return;
+          proof = made;
+          const { message: open } = made;
+          socket.send(
+            encodeControl(
+              open.clientKind === "engine" ? { ...open, firstView } : open,
+            ),
+          );
+        }).catch(fail);
         return;
       }
       if (message.kind === "welcome" && proof && !active) {
@@ -129,14 +143,15 @@ export async function connectDevice(
       expires = message.expires;
       clearTimeout(renewal);
       renewal = setTimeout(() => {
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.send(encodeControl(device.renew(message.renewalNonce)));
-        }
+        device.renew(message.renewalNonce).then((renew) => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(encodeControl(renew));
+          }
+        }).catch(fail);
       }, remaining / 2);
       if (message.kind === "welcome") ready.resolve(message);
     } catch (error) {
-      ready.reject(error);
-      socket.close();
+      fail(error);
     }
   });
   const welcome = await ready.promise;
@@ -159,6 +174,8 @@ export async function connectDevice(
     engine,
     welcome,
     nextRequest,
+    /** Ends the session as a server does that needs a newer build (CONN-21). */
+    update: () => finish({ kind: "closing", reason: "features" }),
   };
 }
 

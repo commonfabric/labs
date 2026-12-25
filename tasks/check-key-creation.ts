@@ -5,7 +5,9 @@
  * library that makes one.
  *
  * Every principal's keys come from `base/identity`, which derives an ML-DSA-65
- * key from a seed and signs with it (`docs/specs/hybrid-identity.md`). A key
+ * key from a seed and signs with it (`docs/specs/hybrid-identity.md`), or are
+ * ML-DSA-65 keys that a browser holds for a device
+ * (`runtime/client/src/identity/device-key.ts`). A key
  * made anywhere else would sign with Ed25519 or P-256 alone, which this
  * repository treats as forgeable. This check keeps such a key from being made
  * anywhere.

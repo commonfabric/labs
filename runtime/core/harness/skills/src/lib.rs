@@ -11,8 +11,8 @@ use commonfabric_core_kernel::join_labels;
 use harness_loop::{BoxFuture, Call, Fault, Opening, Provider};
 use harness_records::{
     Boundary, CallId, Class, Content, DescribedTool, Digest, Disposition, EffectClass, Health,
-    Label, ModelView, ProviderEntry, ProviderSource, RunsIn, Span, ToolDescriptor, ToolEffect,
-    ToolName, ToolOutcome, TrustKind,
+    Label, ModelView, ProviderEntry, ProviderSource, RunsIn, Source, SourceRead, Span,
+    ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
 };
 use registry::{Pin, Registry};
 use script::Scripts;
@@ -190,7 +190,15 @@ impl Skills {
                 "digest": digest, "changed": changed, "binary": text.is_none(),
                 "truncated": text.is_some() && bytes.len() > max
             });
-            return quoted(visible, fields);
+            let mut out = quoted(visible, fields);
+            out.sources = vec![SourceRead {
+                source: Source::File {
+                    path: format!("{name}/{path}"),
+                    digest,
+                },
+                whole: text.is_some_and(|s| s.len() <= max),
+            }];
+            return out;
         }
         if call.tool.as_str() != "run_skill_script"
             || !commonfabric_core_kernel::within_ceiling(&self.label.0, &call.context.ceiling.0)
@@ -309,5 +317,97 @@ impl Provider for Skills {
             self.registry.lock().unwrap().take();
             self.scripts.cancel(None).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_loop::{Canceled, Files, Progress};
+    use harness_records::{CallContext, FileRef, SnapshotProfile, Timestamp};
+    use std::fs;
+
+    /// The files and the progress of a call that uses neither.
+    struct Unused;
+
+    impl Files for Unused {
+        fn put(&self, _: Vec<u8>, _: Option<String>) -> BoxFuture<'_, Result<FileRef, Fault>> {
+            unreachable!()
+        }
+
+        fn read(&self, _: &Digest) -> Result<Vec<u8>, Fault> {
+            unreachable!()
+        }
+    }
+
+    impl Progress for Unused {
+        fn report(&self, _: &str) {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn t_tool_18_a_resource_names_its_file_and_whether_all_of_it_is_shown() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let [home, work, skill] = ["home", "work", "skills/starter"].map(|name| base.join(name));
+        for path in [&home, &work, &skill] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let text = "---\nname: starter\ndescription: Feed the starter\n---\nFeed it at noon.";
+        fs::write(skill.join("SKILL.md"), text).unwrap();
+        fs::write(skill.join("photo.png"), [0xff, 0, 1]).unwrap();
+        let entry: ProviderEntry = serde_json::from_value(json!({
+            "name": "skills", "trust": "mediator", "required": true,
+            "tools": ["read_skill_resource"],
+            "source": {"built_in": {"provider": "skills", "settings": {"roots": [base.join("skills")]}}},
+        }))
+        .unwrap();
+        let skills = Skills::new(&entry, &home, &work, BTreeMap::new()).unwrap();
+        let mut profile: SnapshotProfile =
+            serde_json::from_str(include_str!("../../kit/scenarios/profiles/child.json")).unwrap();
+        profile.skills = vec!["starter".into()];
+        profile.providers.clear();
+        profile.mounts.clear();
+        let registry =
+            Registry::discover(&skills.settings, &profile, &home, &work, &skills.label).unwrap();
+        let context = CallContext {
+            call: "read".into(),
+            session: "baker".into(),
+            run: "morning".into(),
+            ceiling: Label::default(),
+            conversation: Label::default(),
+            evidence: vec![],
+            delegate: None,
+            deadline: Timestamp(u64::MAX),
+        };
+
+        for (path, max, whole) in [
+            ("SKILL.md", text.len(), true),
+            ("SKILL.md", text.len() - 1, false),
+            // The model is told that the file is binary, and is not shown it.
+            ("photo.png", 64, false),
+        ] {
+            let call = Call {
+                observations: None,
+                context: &context,
+                ifc: None,
+                tool: &ToolName::new("read_skill_resource").unwrap(),
+                input: &json!({"skill": "starter", "path": path, "maxBytes": max}),
+                references: &[],
+                canceled: &Canceled::new(),
+                files: &Unused,
+                progress: &Unused,
+            };
+            let outcome = skills.perform(&registry, call).await;
+            let read = SourceRead {
+                source: Source::File {
+                    path: format!("starter/{path}"),
+                    digest: Digest::of(&fs::read(skill.join(path)).unwrap()),
+                },
+                whole,
+            };
+            assert_eq!(outcome.sources, [read], "{path} at {max} bytes");
+        }
     }
 }

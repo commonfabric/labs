@@ -1,0 +1,312 @@
+{
+  "counter": {
+    "load": {
+      "bytes": 67223,
+      "rows": 322,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "+ Increment": {
+        "local": false,
+        "bytes": 5818,
+        "rows": 22,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "- Decrement": {
+        "local": false,
+        "bytes": 5818,
+        "rows": 22,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "habit-tracker": {
+    "load": {
+      "bytes": 92397,
+      "rows": 326,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Toggle Read": {
+        "local": false,
+        "bytes": 6163.5,
+        "rows": 23,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "topics": {
+    "load": {
+      "bytes": 131399,
+      "rows": 333,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "#1 First topic*": {
+        "local": false,
+        "bytes": 8564,
+        "rows": 28,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "#2 Second topic*": {
+        "local": false,
+        "bytes": 8566,
+        "rows": 28,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Words": {
+        "local": false,
+        "bytes": 6723,
+        "rows": 28,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Activity": {
+        "local": false,
+        "bytes": 6723,
+        "rows": 28,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "lunch-poll": {
+    "load": {
+      "bytes": 132133,
+      "rows": 460,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "green": {
+        "local": true,
+        "bytes": 6343,
+        "rows": 308,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Clear vote": {
+        "local": true,
+        "bytes": 6260,
+        "rows": 311,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "green, 10 visitors": {
+        "local": true,
+        "bytes": 6343,
+        "rows": 1728,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Clear vote, 10 visitors": {
+        "local": true,
+        "bytes": 6260,
+        "rows": 1731,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "shared-note": {
+    "load": {
+      "bytes": 142985,
+      "rows": 391,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Preview": {
+        "local": true,
+        "bytes": 6097,
+        "rows": 85,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Hide preview": {
+        "local": true,
+        "bytes": 6097,
+        "rows": 85,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Resolve": {
+        "local": false,
+        "bytes": 6201,
+        "rows": 90,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Reopen": {
+        "local": false,
+        "bytes": 6201,
+        "rows": 90,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "budget-tracker": {
+    "load": {
+      "bytes": 128615,
+      "rows": 416,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Add Expense": {
+        "local": false,
+        "bytes": 7789,
+        "rows": 21,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Remove expense 41": {
+        "local": false,
+        "bytes": 6273,
+        "rows": 35,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "project-list": {
+    "load": {
+      "bytes": 114980,
+      "rows": 322,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Complete Project 3": {
+        "local": true,
+        "bytes": 5910,
+        "rows": 23,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Reopen Project 3": {
+        "local": true,
+        "bytes": 5914,
+        "rows": 23,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "battleship": {
+    "load": {
+      "bytes": 192814,
+      "rows": 322,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "A1": {
+        "local": false,
+        "bytes": 12357,
+        "rows": 25,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Reset Game": {
+        "local": false,
+        "bytes": 14359,
+        "rows": 223,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "I'm Player 1 - Ready!": {
+        "local": false,
+        "bytes": 96998,
+        "rows": 23,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "many-spaces": {
+    "load": {
+      "bytes": 83751,
+      "rows": 391,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Star Counter 3": {
+        "local": false,
+        "bytes": 5915,
+        "rows": 171,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Unstar Counter 3": {
+        "local": false,
+        "bytes": 5911,
+        "rows": 171,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Increment Counter 3": {
+        "local": false,
+        "bytes": 6007,
+        "rows": 92,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Decrement Counter 3": {
+        "local": false,
+        "bytes": 6007,
+        "rows": 92,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "long-list": {
+    "load": {
+      "bytes": 72268,
+      "rows": 387,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Mark 1.3": {
+        "local": false,
+        "bytes": 5861,
+        "rows": 44,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Count for me": {
+        "local": false,
+        "bytes": 5796,
+        "rows": 22,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Mark 1.3, 10 visitors": {
+        "local": false,
+        "bytes": 5861,
+        "rows": 274,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Count for me, 10 visitors": {
+        "local": false,
+        "bytes": 5796,
+        "rows": 42,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  }
+}

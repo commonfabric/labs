@@ -750,7 +750,7 @@ describe("sinks", () => {
         ...["onclick", "href", "xlink:href", "fill", "style"].map((name) =>
           element("path", [], [[name, { kind: "Constant", value: 0 }]])
         ),
-        ...["href", "style", "onclick", "role", "transform", "class"].map((
+        ...["href", "style", "onclick", "role", "fill-rule", "class"].map((
           name,
         ) => element("path", [], [[name, { kind: "Hole", hole: 0 }]])),
         ...[1, 2, 3].map((hole) =>

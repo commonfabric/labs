@@ -348,35 +348,49 @@ impl Arrivals {
 /// The immutable source of one space's rows in an evaluation.
 #[derive(Clone)]
 pub(super) enum SourceCut {
-    Local(Weak<crate::exec_core::PublishedSpaceHead>),
+    /// A head of a space on this server, and its position in the shared rows,
+    /// which is still known after the writer has retired the head.
+    Local(Weak<crate::exec_core::PublishedSpaceHead>, u64),
     Remote(Weak<ExportImage>),
 }
 
 impl SourceCut {
+    pub fn local(head: &Arc<crate::exec_core::PublishedSpaceHead>) -> Self {
+        Self::Local(Arc::downgrade(head), head.root.positions().space_position)
+    }
+
+    /// The position in the shared rows of a space on this server.
+    pub fn space_position(&self) -> Option<u64> {
+        match self {
+            Self::Local(_, position) => Some(*position),
+            Self::Remote(_) => None,
+        }
+    }
+
     /// Whether both name one cut, given that their positions agree. A local
     /// writer can publish two heads at one position. An image names its cut
     /// by the position alone.
     pub fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Local(a), Self::Local(b)) => a.ptr_eq(b),
+            (Self::Local(a, _), Self::Local(b, _)) => a.ptr_eq(b),
             _ => true,
         }
     }
 
     pub fn is_head(&self, head: &Arc<crate::exec_core::PublishedSpaceHead>) -> bool {
-        matches!(self, Self::Local(old) if old.ptr_eq(&Arc::downgrade(head)))
+        matches!(self, Self::Local(old, _) if old.ptr_eq(&Arc::downgrade(head)))
     }
 
     pub fn image(&self) -> Option<&Weak<ExportImage>> {
         match self {
-            Self::Local(_) => None,
+            Self::Local(..) => None,
             Self::Remote(image) => Some(image),
         }
     }
 
     pub fn head(&self) -> Option<Arc<crate::exec_core::PublishedSpaceHead>> {
         match self {
-            Self::Local(head) => head.upgrade(),
+            Self::Local(head, _) => head.upgrade(),
             Self::Remote(_) => None,
         }
     }
@@ -403,6 +417,10 @@ pub(super) struct Pass {
     /// decide a commit. A commit does not check that the remote cut is still
     /// current, so the remote values are withheld from that evaluation.
     pub display: bool,
+    /// Whether the result is a request to a service. The values of a space that
+    /// is in use are withheld from it, so that it does not depend on their
+    /// absence.
+    pub request: bool,
     /// Whose evaluation this is. One turn can evaluate for several viewers,
     /// whose images arrive separately and can show different cuts.
     viewer: Option<Viewer>,

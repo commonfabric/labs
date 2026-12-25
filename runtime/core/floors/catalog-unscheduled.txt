@@ -110,3 +110,8 @@ T-CLIENT-40
 # How large writes let commits pass.
 T-STORE-32
 T-STORE-33
+
+# Tool providers: the sources that a run read (TOOL-6). Run by
+# harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,
+# harness/skills/src/lib.rs and harness/cf-harness/tests/fabric.rs.
+T-TOOL-18
