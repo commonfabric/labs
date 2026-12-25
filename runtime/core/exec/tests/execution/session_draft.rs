@@ -491,7 +491,7 @@ fn an_event_states_the_rows_of_the_list_that_its_handler_reads() {
         <button onClick={save(s)}>Save</button><button onClick={keep(s)}>Keep</button>
     </div> }));
     "#;
-    let (mut first, compiled) = draft(source, |_| {});
+    let (first, compiled) = draft(source, |_| {});
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let policy = first.policy.clone();
     let mut core = BrowserCore::default();
