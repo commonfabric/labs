@@ -19,7 +19,7 @@ jobs:
       matrix:
         include:
           - side: head
-            ref: 0551f080fb174f90aae27b5d7cdeee2b8e547bfe
+            ref: b68c6758e5c438c00b4b5a6b84e4c74b2d0ac2af
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,6 +37,6 @@ jobs:
           ulimit -n 65536
           cargo test --release --locked -p commonfabric-core-server --lib --no-run
           t() { timeout 900 cargo test --release --locked -p commonfabric-core-server --lib -- --nocapture "$1" | grep "PROBE\|panicked\|test result" -A1; }
-          for old in 0 1000 20000; do
+          for old in 5000 20000; do
             for again in 1 2; do echo "== $old older events"; PROBE_OLD=$old PROBE_RUNS=200 t probe_waiting_runs; done
           done
