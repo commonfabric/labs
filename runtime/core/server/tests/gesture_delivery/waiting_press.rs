@@ -148,16 +148,6 @@ async fn a_press_uses_what_the_press_before_it_chose() {
     app.shutdown().await;
 }
 
-/// The page takes the value to the server that the handler found, and not the
-/// one that the page's own run gave to the field.
-#[tokio::test]
-async fn a_handler_that_sets_a_field_and_reads_it_counts_once() {
-    let mut app = open().await;
-    committed(&app.fire(0, click("Next")).await);
-    assert_eq!(texts(app.view(1), "p"), ["0", "1", "0"]);
-    app.shutdown().await;
-}
-
 #[tokio::test]
 async fn a_press_with_a_newly_typed_text_does_not_wait() {
     let mut app = open().await;

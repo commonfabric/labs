@@ -376,20 +376,10 @@ impl Machine<'_, '_, '_> {
         }
         self.use_read_label(&value.label)?;
         if self.trace_reads {
-            // A press takes to the server what the handler found in a field of
-            // the tab, and not what this run has put there.
-            let found = match self.environment.world.rows.get(key) {
-                Some(row) => row
-                    .fields
-                    .get(&field)
-                    .cloned()
-                    .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone())),
-                None => value.clone(),
-            };
             self.overlay
                 .reads
                 .fields
-                .insert((key.clone(), field), found);
+                .insert((key.clone(), field), value.clone());
         }
         self.check_field_integrity(&definition.ty, &value.label)?;
         self.remember_representation(&value)?;
