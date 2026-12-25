@@ -28,8 +28,9 @@ for size in (10000, 40000, 100000):
         for label in ('base', 'first', 'second'):
             d, app = deployment(size, f'{P}/cf-{label}'); d.start()
             try:
-                first = patient(d, *select(app, 0)); later = [patient(d, *select(app, k)) for k in range(1, 21)]
-                say(what='index built again', rows=size, run=run, build=label, first_save_ms=first, later_median_ms=statistics.median(later), later_max_ms=max(later), **said(d))
+                written = lambda: int(next(l for l in open(f'/proc/{d.server.pid}/io') if l.startswith('write_bytes')).split()[1]); start = written()
+                first = patient(d, *select(app, 0)); disk = written() - start; later = [patient(d, *select(app, k)) for k in range(1, 21)]
+                say(what='index built again', rows=size, run=run, build=label, first_save_ms=first, written_mib=disk >> 20, later_median_ms=statistics.median(later), later_max_ms=max(later), **said(d))
                 if size == 100000 and run < 3:
                     words = open(f'{d.work}/words').read().split(); rng = random.Random(run); before = said(d)['undone']
                     pick = lambda n: ' '.join(rng.choice(words[:20000]) for _ in range(n)); began = time.time()
