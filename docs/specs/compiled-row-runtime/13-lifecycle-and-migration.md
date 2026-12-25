@@ -322,7 +322,9 @@ source with the plan.
 
   A rule's event, a rule that another space's change fires, and an effect's
   reply wait as long as the lineage keeps that plan, and run when a build of
-  the core runs it. Of several changes of one other space, only the last one
+  the core runs it. So does an event whose time has come (STORE-60), and the
+  first evaluation of an instance's calls. For these two the server opens the
+  space when it next starts. Of several changes of one other space, only the last one
   fires the rule. A rule that runs as the person who made the change (VIEW-90)
   no longer does if that space has changed again without a person's event, for
   example by a release that it follows. History keeps the batch of a request
@@ -729,26 +731,30 @@ and a case that shows it:
   result or a refusal. When it runs the rules, and how it keeps the events that
   wait, are its own. The rules run at the commit of the step that causes them,
   or at a read that causes them (EFFECT-61), until none has an event that it
-  may send. The next step observes the effects of those events. Each rule runs
-  as the principal that VIEW-90 gives it: the creator of the instance, or the
-  principal of the step, or, where a response at a wait causes it, the first
-  person who may write of those whose chains wait for it, and the principal of
-  the request where only a view reads the response. It runs under the allowance
-  and the hop limit of [VIEW-69 and
-  VIEW-70](07-queries-views-and-rules.md#rules). An event over the allowance is
-  held until a wait reaches the time at which it may be sent, and is then sent
-  as the same principal. Each principal of the test may send to the harness's
-  sink. The runner grants a sink a public ceiling, so a test does not show that
-  a deployment's sink refuses a request's label. A request of `agent` is
-  pending until a wait, which gives it the next reply queued for the harness's
-  sink, and it stays pending where none is queued. Requests that one step
-  causes are given replies in the order of their rows. The runner reads nothing
-  for an agent, so a result has the label of its request and not that of what a
-  run would have read (EFFECT-62). A refused event reads as an error of its
-  call, as in a deployment, and the report of a later failure in the same test
-  names it. The step fails where a trigger query reaches a limit, where the
-  handler of a rule's event faults, or where rules send more than a stated
-  number of events within the step.
+  may send. The rules that run as the creator run before the first step as
+  well, because the instances are new (VIEW-63). The next step observes the
+  effects of those events. Each rule runs as the principal that VIEW-90 gives
+  it: the creator of the instance, or the principal of the step, or, where a
+  response at a wait causes it, the first person who may write of those whose
+  chains wait for it, and the principal of the request where only a view reads
+  the response. A time that comes at a wait causes it as the principal of the
+  event at that time. It runs under the allowance and the hop limit of [VIEW-69
+  and VIEW-70](07-queries-views-and-rules.md#rules). An event over the
+  allowance is held until a wait reaches the time at which it may be sent, and
+  is then sent as the same principal. A wait stops at each due time that it
+  passes (VIEW-71), in order, and the rules settle there before it goes on.
+  Each principal of the test may send to the harness's sink. The runner grants
+  a sink a public ceiling, so a test does not show that a deployment's sink
+  refuses a request's label. A request of `agent` is pending until a wait,
+  which gives it the next reply queued for the harness's sink, and it stays
+  pending where none is queued. Requests that one step causes are given replies
+  in the order of their rows. The runner reads nothing for an agent, so a
+  result has the label of its request and not that of what a run would have
+  read (EFFECT-62). A refused event reads as an error of its call, as in a
+  deployment, and the report of a later failure in the same test names it. The
+  step fails where a trigger query reaches a limit, where the handler of a
+  rule's event faults, or where rules send more than a stated number of events
+  within the step.
 - **LIFE-83.** A test file is written with these functions of the
   authoring package and no others:
 
@@ -1153,7 +1159,8 @@ an outcome, a retry key, and a place in the batch log
   instance, and then of the refused lineage, whose instances run with the rows
   they had. An effect's reply and a rule that another space fires wait while
   the plan is refused, and run once it is accepted. After a restart with a
-  verifier that accepts the plan, every instance runs with the rows it had.
+  verifier that accepts the plan, every instance runs with the rows it had,
+  and an event is sent whose time came while the plan was refused.
   Where the bytes of a plan do not decode, an undo and a branch of the other
   instances work. An undo that needs the plan's functions for a text index is
   refused. So is an undo that writes rows of a lineage without an installed

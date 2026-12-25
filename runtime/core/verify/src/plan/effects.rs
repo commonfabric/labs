@@ -168,7 +168,12 @@ impl Schema<'_> {
                 }
                 require(
                     rule.mode == RuleMode::LatestState
-                        && rule.trigger == RuleTrigger::Change
+                        && match rule.trigger {
+                            RuleTrigger::Change => true,
+                            // The run of a period belongs to no person.
+                            RuleTrigger::Schedule { .. } => scope == Scope::PerSpace && !agent,
+                            _ => false,
+                        }
                         && rule.budget.effects > 0
                         && scope != Scope::PerSession
                         && marker.scope == scope
@@ -282,8 +287,13 @@ impl Schema<'_> {
                     }
                 }
                 RuleTrigger::Freshness { seconds } => require(*seconds > 0, InvalidRule)?,
-                RuleTrigger::Schedule { schedule } => {
-                    require(!schedule.index_key().is_empty(), InvalidRule)?
+                RuleTrigger::Schedule { minutes } => {
+                    // The host counts the period in milliseconds.
+                    let period = minutes.checked_mul(60_000);
+                    require(
+                        period.is_some_and(|ms| ms > 0 && ms <= 1 << 53),
+                        InvalidRule,
+                    )?
                 }
                 RuleTrigger::Change => {}
             }

@@ -354,7 +354,8 @@ impl ReplayPlan {
     }
 
     pub(super) fn persist(&self, db: &Database, hash: &[u8; 32]) -> Result<()> {
-        crate::binding::retain_plan_frame(db, PlanHash(*hash), &self.bytes)
+        crate::binding::retain_plan_frame(db, PlanHash(*hash), &self.bytes)?;
+        crate::binding::note_calls(db, PlanHash(*hash), &self.executable)
     }
 }
 
@@ -636,6 +637,9 @@ fn write_event(
             return Err(Error::Format(
                 "Ingress is already committed or belongs to a different event",
             ));
+        }
+        if event.outcome.applied() {
+            crate::binding::event_sent(db, &event.target)?;
         }
         Ok(())
     })

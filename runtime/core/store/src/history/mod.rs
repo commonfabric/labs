@@ -209,9 +209,10 @@ fn commit(
     event.admitted_at_ms = event.admitted_at_ms.max(sequencer.coarse_time_ms());
     let options = BatchOptions {
         coarse_time_ms: event.admitted_at_ms,
-        write_plane: policy.map(|policy| -> crate::sequencer::PlaneWriter<'_> {
-            Box::new(move |writer, _| policy.persist(writer))
-        }),
+        write_plane: Some(Box::new(move |writer, _| {
+            writer.note_restored()?;
+            policy.map_or(Ok(()), |policy| policy.persist(writer))
+        })),
         ..Default::default()
     };
     let report = sequencer.submit(
@@ -241,7 +242,10 @@ fn commit_event(
         event,
         overlay,
         BatchOptions {
-            write_plane: Some(Box::new(move |writer, _| policy.persist(writer))),
+            write_plane: Some(Box::new(move |writer, _| {
+                writer.note_restored()?;
+                policy.persist(writer)
+            })),
             derive,
             ..Default::default()
         },

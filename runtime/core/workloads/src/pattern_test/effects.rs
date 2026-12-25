@@ -387,6 +387,44 @@ impl Runner<'_> {
         })))
     }
 
+    /// The requests of one projection without a settled response, in the order in
+    /// which replies are given, each under the class that the store has for it.
+    fn asked(
+        &mut self,
+        snap: &Snapshot,
+        projected: &Requests,
+    ) -> Result<Vec<(DerivedRequestKey, Projected)>> {
+        let asked = projected.asked.take().into_iter();
+        let mut asked = Vec::from_iter(asked.filter(|(_, request)| request.unsettled));
+        let order = row_order(&snap.world);
+        let place = |row: &Option<_>| row.map(|row| order.get(&row).copied());
+        // Rows with equal prompts share a request, which has the first one's place.
+        // Requests outside a list have the order of their rules.
+        asked.sort_by_cached_key(|(_, request)| {
+            let first = request.owners.iter().map(place).min();
+            let rule = first.flatten().is_none().then_some(request.rule);
+            (first, rule, request.order)
+        });
+        for (key, request) in &mut asked {
+            let mut classes = LabelStore::open(&self.store).map_err(debug)?;
+            key.label_class = match classes.find_class(&request.label) {
+                Some(class) => class,
+                None => classes
+                    .write(&mut self.store, |tx| tx.intern_class_shape(&request.label))
+                    .map_err(debug)?,
+            };
+        }
+        Ok(asked)
+    }
+
+    /// The stored responses that one projection waits for.
+    pub(super) fn awaited(&mut self, snap: &Snapshot, projected: &Requests) -> Result<Set<Id>> {
+        let asked = self.asked(snap, projected)?.into_iter();
+        let absent = asked.filter(|(_, request)| request.absent);
+        let absent = absent.map(|(key, _)| key.row_id(&snap.identity));
+        Ok(absent.chain(projected.pending.take()).collect())
+    }
+
     /// Sends the requests that one projection for `consumer` computed. Returns
     /// the ones that the dispatcher refused. A rule waits for the answers on
     /// behalf of the session in `cause`.
@@ -401,36 +439,20 @@ impl Runner<'_> {
         let viewer = self.actors[self.session_principals[actor]]
             .session
             .principal;
-        let plan = self.instances[index].plan.verified();
         let installer = self.effects.installer;
         let now = self.time as u64;
-        let asked = projected.asked.take();
-        let mut asked = Vec::from_iter(asked.iter().filter(|(_, request)| request.unsettled));
-        // Replies are given in this order.
-        let order = row_order(&snap.world);
-        let place = |row: &Option<_>| row.map(|row| order.get(&row).copied());
-        // Rows with equal prompts share a request, which has the first one's place.
-        // Requests outside a list have the order of their rules.
-        asked.sort_by_cached_key(|(_, request)| {
-            let first = request.owners.iter().map(place).min();
-            let rule = first.flatten().is_none().then_some(request.rule);
-            (first, rule, request.order)
-        });
-        let mut keys = vec![];
-        for (key, request) in &asked {
-            let mut classes = LabelStore::open(&self.store).map_err(debug)?;
-            let class = match classes.find_class(&request.label) {
-                Some(class) => class,
-                None => classes
-                    .write(&mut self.store, |tx| tx.intern_class_shape(&request.label))
-                    .map_err(debug)?,
-            };
-            keys.push(DerivedRequestKey {
-                label_class: class,
-                ..**key
+        let mut asked = self.asked(snap, projected)?;
+        let plan = self.instances[index].plan.verified();
+        let runs_agent = matches!(consumer, Consumer::Rule(id) if rules::agent_rule(&plan, id));
+        // A time's chain leaves the earlier requests of an `agent` call to a
+        // person's change.
+        if let Some(before) = self.rules.before.as_ref()
+            && runs_agent
+        {
+            asked.retain(|(key, request)| {
+                !request.absent || !before.contains(&key.row_id(&snap.identity))
             });
         }
-        let asked = Vec::from_iter(keys.into_iter().zip(asked.into_iter().map(|(_, r)| r)));
         let demand = |key: &DerivedRequestKey| Demand {
             consumer,
             row: key.row_id(&snap.identity),
@@ -574,6 +596,14 @@ impl Runner<'_> {
                     .iter()
                     .position(|i| i.id == req.binding.instance)
                     .ok_or("missing instance")?;
+                let began = self.began(&req)?;
+                // An answer to a time's chain starts only the runs that it
+                // makes due itself.
+                let before = match began.by_time {
+                    true => Some(self.due_runs(began.session, index)?),
+                    false => None,
+                };
+                let out = &mut self.store.0;
                 let plan = self.instances[index].plan.verified();
                 let (&effect, _) = plan
                     .effects
@@ -621,7 +651,7 @@ impl Runner<'_> {
                     .map_err(debug)?;
                     self.advance_dialog((index, RuleId(effect.0)))?;
                 }
-                self.fire_for(&req, index)?;
+                self.run_chain((began.session, index, None), before, None)?;
             }
             self.rules.waits(waits);
             if !answered {

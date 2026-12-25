@@ -15,6 +15,7 @@ import {
   type CurrentPrincipal,
   type Default,
   embed,
+  every,
   fetchJson,
   generateObject,
   generateText,
@@ -481,6 +482,28 @@ void formDestination;
 // @ts-expect-error Style declarations are flat.
 export const nestedStyle = <div style={{ color: { value: "red" } }} />;
 
+export function timedVerbs(
+  tasks: { text: string; due?: number }[],
+  remind: Verb<{ text: string }>,
+  sweep: Verb<void>,
+) {
+  // @ts-expect-error A period is counted in hours or minutes.
+  every({ seconds: 30 }, remind, { text: "Look" });
+  // @ts-expect-error A verb that accepts text cannot receive a number.
+  every({ hours: 1 }, remind, { text: 3 });
+  // @ts-expect-error A time is a number of milliseconds.
+  once(remind, { text: "Look" }, { at: "2026-12-24" });
+  const looked = every({ hours: 1, minutes: 30 }, remind, { text: "Look" });
+  const swept = every({ minutes: 5 }, sweep, undefined);
+  return {
+    looking: looked.pending,
+    sweeping: swept.pending,
+    reminders: tasks.map((task) => ({
+      pending: once(remind, { text: task.text }, { at: task.due }).pending,
+    })),
+  };
+}
+
 type ConnectorRating = { confidence: "high" | "low"; values?: number[] };
 
 export function issuedTasks(
@@ -489,7 +512,7 @@ export function issuedTasks(
 ) {
   return tasks.map((task) => {
     const event = { text: task.text };
-    const sent = once(save, event, task.version);
+    const sent = once(save, event, { key: task.version });
     const perUser = once<PerUser<boolean>>(save, task.text ? event : undefined);
     const run = agent<ConnectorRating>({
       prompt: ["Rate", task.text],

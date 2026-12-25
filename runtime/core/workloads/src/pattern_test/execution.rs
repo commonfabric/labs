@@ -1606,9 +1606,8 @@ impl Runner<'_> {
             .admit(
                 principal,
                 target,
-                nonce
-                    .or_else(|| firing.map(|f| f.marker()))
-                    .map(|n| n.to_vec()),
+                (nonce.map(|n| n.to_vec()))
+                    .or_else(|| firing.map(|f| f.retry_key(&plan, self.time))),
                 self.time,
                 self.time,
             )

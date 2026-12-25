@@ -2,6 +2,39 @@
 //! consume a candidate and commit its marker with the target event.
 use super::*;
 
+/// 2^53 milliseconds, in whole minutes.
+const LONGEST_PERIOD: f64 = 150_119_987_579.;
+
+/// Reads a period, written as a literal, in minutes (LANG-146).
+pub(super) fn period(f: &Frame, e: &Expression) -> Result<u64> {
+    let mut minutes = 0.;
+    for (unit, value) in search::options(f, e)? {
+        let scale = match unit.as_str() {
+            "hours" => 60.,
+            "minutes" => 1.,
+            _ => return Err(f.fail("LANG-146 requires a period of `hours` and `minutes`")),
+        };
+        let Expression::NumericLiteral(count) = value.get_inner_expression() else {
+            return Err(f.fail("LANG-146 requires a period of literal numbers"));
+        };
+        if count.value.fract() != 0. {
+            return Err(f.fail("LANG-146 requires a period of whole hours and minutes"));
+        }
+        minutes += count.value * scale;
+    }
+    if minutes < 1. {
+        return Err(f.fail("LANG-146 requires a period of at least one minute"));
+    }
+    // Hosts count the period in milliseconds, and 2^53 of them is the largest
+    // count that a number holds exactly.
+    if minutes > LONGEST_PERIOD {
+        return Err(f.fail(
+            "LANG-146 requires a period of at most 150,119,987,579 minutes. Its milliseconds have to fit an exact number",
+        ));
+    }
+    Ok(minutes as u64)
+}
+
 impl<'a> Lower<'a, '_> {
     pub(super) fn link_issues(&mut self) -> Result<()> {
         if self
@@ -252,6 +285,7 @@ impl<'a> Lower<'a, '_> {
         c: &'a CallExpression<'a>,
         args: &[&'a Expression<'a>],
         agent: bool,
+        trigger: RuleTrigger,
     ) -> Result<Value> {
         if !f.pure {
             return Err(f.fail("LANG-136 requires a derived position"));
@@ -306,7 +340,11 @@ impl<'a> Lower<'a, '_> {
         } else {
             &mut *f
         };
-        let mut key_expr = args.get(2).copied();
+        let options = match args.get(2) {
+            Some(options) => search::options(frame, options)?,
+            None => Map::new(),
+        };
+        let mut key_expr = options.get("key").copied();
         let event = if agent {
             let opts = search::options(frame, expr)?;
             key_expr = opts.get("key").copied();
@@ -397,6 +435,10 @@ impl<'a> Lower<'a, '_> {
         if !self.plan.issue_key(key.ty) {
             return Err(frame.fail("LANG-136 requires a scalar, reference or record key"));
         }
+        let at = match options.get("at") {
+            Some(at) => Some(self.expr(frame, at)?),
+            None => None,
+        };
         let rule = RuleId(id);
         if !self.plan.rules.contains_key(&rule) {
             let bytes = self.ty(TypeDef::Bytes);
@@ -414,7 +456,7 @@ impl<'a> Lower<'a, '_> {
                 RuleDef {
                     query: QueryId(0),
                     handler,
-                    trigger: RuleTrigger::Change,
+                    trigger,
                     principal: RulePrincipal::Writer {
                         site,
                         scope,
@@ -438,9 +480,17 @@ impl<'a> Lower<'a, '_> {
                 rule,
                 event: event.id,
                 key: key.id,
-                owner,
+                options: IssueOptions {
+                    owner,
+                    at: at.as_ref().map(|at| at.id),
+                },
             },
-            event.trace.into_iter().chain(key.trace).collect(),
+            event
+                .trace
+                .into_iter()
+                .chain(key.trace)
+                .chain(at.into_iter().flat_map(|at| at.trace))
+                .collect(),
         );
         if let Some((cond, yes, _)) = guard {
             let active = frame

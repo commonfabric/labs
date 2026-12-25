@@ -1634,7 +1634,12 @@ impl<'a> Lower<'a, '_> {
         }
         if let Ty::Author(n) = &target {
             if matches!(n.as_str(), "once" | "agent") {
-                return self.issue_value(f, c, &args, n == "agent");
+                return self.issue_value(f, c, &args, n == "agent", RuleTrigger::Change);
+            }
+            if n == "every" {
+                let minutes = issue::period(f, args[0])?;
+                let trigger = RuleTrigger::Schedule { minutes };
+                return self.issue_value(f, c, &args[1..], false, trigger);
             }
             if n == "time" {
                 return self.period_start(f, c);

@@ -326,9 +326,15 @@ impl Recorder<'_> {
                 self.observe(Payload, Value(request))
             }
             Issue {
-                event, key, owner, ..
+                event,
+                key,
+                options: IssueOptions { owner, at },
+                ..
             } => {
                 self.observe(Slot, Value(key))?;
+                if let Some(at) = at {
+                    self.observe(Payload, Value(at))?;
+                }
                 if let Some(owner) = owner {
                     self.observe(Slot, Value(owner))?;
                 }

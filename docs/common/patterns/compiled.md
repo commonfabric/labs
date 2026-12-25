@@ -1203,7 +1203,7 @@ export default pattern((s: PatternState<State>) => {
       const event = answer.result !== undefined
         ? { review, topic: answer.result }
         : undefined;
-      return once(save, event, review.text).pending;
+      return once(save, event, { key: review.text }).pending;
     }),
     [UI]: (
       <ul>
@@ -1216,9 +1216,9 @@ export default pattern((s: PatternState<State>) => {
 
 - Adding a review sends one request. Rows with equal prompts share one
   request and its answer if the same people can read them.
-- Editing the text sends a new request. The third argument of `once` lets the
-  new answer replace the stored topic. Without it, only the first answer is
-  stored. An answer to the old text that arrives later is not stored.
+- Editing the text sends a new request. The `key` of `once` lets the new
+  answer replace the stored topic. Without it, only the first answer is stored.
+  An answer to the old text that arrives later is not stored.
 - A failed request is sent again only when the text changes, when the time in
   `freshness_interval_ms` has passed if you set it, or after the server has
   removed the stored answer. Store `answer.error` in the same way to show it.
@@ -1718,7 +1718,8 @@ Write the callback so that this does not stop the other rows:
   and `s.greeting`, which is one stored value. Each row is then evaluated on
   its own. An order that the creator may not read, or whose text cannot be
   computed, sends no event, and every other order does. Once the order can be
-  read and its text computed, the next change in the space sends the event.
+  read and its text computed, the next change by a verb of the same instance
+  sends the event.
 - **Keep other lists out of the callback.** A row that the order refers to, such
   as `order.customer.name`, is fine. `s.orders.length`, the row's index, or a
   list such as `s.cakes` inside the callback joins all rows. One row that the
@@ -1798,7 +1799,7 @@ export default pattern((s: PatternState<State>) => {
   const reading = once(
     next,
     s.from < size ? { from: s.from } : undefined,
-    { imports: s.imports, from: s.from },
+    { key: { imports: s.imports, from: s.from } },
   );
   return {
     load: load(s),
@@ -1819,9 +1820,9 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-- **The key names the import and the part.** The third argument of `once` is the
-  key, and one event is sent for each key. With the position alone, a second
-  text would never be read, because an event for position 0 was sent before.
+- **The key names the import and the part.** One event is sent for each `key`.
+  With the position alone, a second text would never be read, because an event
+  for position 0 was sent before.
 - **At most 32 events may follow one another** after one change. The next one is
   refused, `reading.error` is `budget`, and what the others stored stays. It is
   not tried again, so the page would say "Read 640000 of 900000 characters" for
@@ -1882,7 +1883,7 @@ export default pattern((s: PatternState<State>) => {
     answer.result !== undefined
       ? { at: s.page, page: answer.result }
       : undefined,
-    { imports: s.imports, page: s.page },
+    { key: { imports: s.imports, page: s.page } },
   );
   return {
     start: start(s),
@@ -1900,6 +1901,112 @@ stays until the request is sent again: when it changes, when the time in
 `freshness_interval_ms` has passed if you set it, or after the server has removed
 the stored answer. If a page names itself or an earlier one as the next, the
 import ends there, because `once` sends one event for each key.
+
+## Send an event at a time
+
+`once(verb, event, { at })` sends the event when the time `at` has come. It is a
+`Temporal.Instant` or a number of milliseconds since the start of 1970. The
+`time` of a handler's context counts seconds. Nobody has to have the page open.
+An event whose time passed while no server ran is sent once, when one runs:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Task {
+  title: string;
+  due?: Temporal.Instant;
+}
+
+interface State {
+  tasks: Default<Task[], []>;
+  reminders: Default<{ text: string }[], []>;
+}
+
+const remind = handler<{ task: Task }, State>(({ task }, s) => {
+  s.reminders.push({ text: task.title });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const send = remind(s);
+  return {
+    send,
+    reminders: s.reminders,
+    waiting: s.tasks.map((task) =>
+      once(send, { task }, { at: task.due, key: task.due }).pending
+    ),
+  };
+});
+```
+
+- **The event and its time stay live until the event is sent.** A changed
+  `task.due` replaces the time, and a removed one, or a removed task, sends
+  nothing. A time that has passed sends the event at once. The reminder has the
+  title that the task has at that time.
+- **A call sends one event for each key.** With `key: task.due`, a new due date
+  after the reminder sends another one.
+- **It runs as the creator of the instance**, as a call without a time does,
+  whoever set the time. If the creator may no longer write in the space, the
+  event is not sent, and after the next change by a verb of the instance the
+  call reads as the error `creator-lost-access`.
+- **An `agent` call that becomes due by the event works for the creator.** It is
+  the only run that the event starts. A run that was due before, such as one for
+  a row of a person who may only send, still waits for a change by somebody who
+  may write.
+- **A call that reads the date starts with the next change.** A call whose event
+  depends on today's date is evaluated after a change by a verb of the instance,
+  and not at midnight. To look at the date by itself, use `every`.
+- **A changed row of another instance waits for the next change too.** Where the
+  time or the event comes from an instance that the pattern was given, a change
+  there is seen after the next change by a verb of the pattern's own instance.
+
+`every(period, verb, event)` sends an event again and again. This pattern counts
+the open orders once an hour:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  every,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  orders: Default<{ cake: string; open: boolean }[], []>;
+  counts: Default<{ open: number }[], []>;
+}
+
+const count = handler<Record<string, never>, State>((_, s) => {
+  s.counts.push({ open: s.orders.filter((order) => order.open).length });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const countOrders = count(s);
+  const latest = every({ hours: 1 }, countOrders, {});
+  return { countOrders, counts: s.counts, error: latest.error };
+});
+```
+
+- **The period is written as numbers** in `hours` and `minutes`, and is one
+  minute or longer. The first event is sent one period after the instance was
+  made.
+- **Missed times are sent as one event.** If no server ran for five hours, the
+  event is sent once when one runs, and then at the next full period.
+- **To pause it, make the event `undefined`**, for example
+  `s.running ? {} : undefined`. The times stay the same.
+- **It runs as the creator of the instance.** While the creator may not write in
+  the space, nothing is sent. It goes on when they may again.
+- **The call holds the latest result.** `latest.result` is what the handler
+  returned last, and `latest.error` says why the last event was refused.
+- Write `every` in the body of the pattern, and not inside a `map`.
 
 ## Name requests, searches and pattern references
 

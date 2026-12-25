@@ -5,9 +5,10 @@ use super::*;
 use crate::frontend::Origin;
 
 /// The authoring functions that make a request in a pattern body.
-const REQUESTS: [&str; 9] = [
+const REQUESTS: [&str; 10] = [
     "agent",
     "once",
+    "every",
     "embed",
     "generateText",
     "generateObject",

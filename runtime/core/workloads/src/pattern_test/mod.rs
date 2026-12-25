@@ -173,16 +173,19 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
                     let _ = dir.keep();
                     result.store = path;
                 }
-                let run = test.steps.iter().try_for_each(|step| {
-                    current = Some(step);
-                    runner.step(&step.action).map_err(|detail| {
-                        let notes = std::mem::take(&mut runner.rules.notes);
-                        [detail]
-                            .into_iter()
-                            .chain(notes)
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                let run = runner.start().and_then(|()| {
+                    test.steps.iter().try_for_each(|step| {
+                        current = Some(step);
+                        runner.step(&step.action)
                     })
+                });
+                let run = run.map_err(|detail| {
+                    let notes = std::mem::take(&mut runner.rules.notes);
+                    [detail]
+                        .into_iter()
+                        .chain(notes)
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 });
                 let run = run.and_then(|()| {
                     ended = true;

@@ -80,7 +80,7 @@ export default pattern((s: PatternState<State>) => {
   const reading = once(
     next,
     s.from < size ? { from: s.from } : undefined,
-    { imports: s.imports, from: s.from },
+    { key: { imports: s.imports, from: s.from } },
   );
   return {
     load: load(s),

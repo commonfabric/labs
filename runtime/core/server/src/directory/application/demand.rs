@@ -3,8 +3,13 @@
 
 use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Subscription};
 use crate::{
-    HostResult, auth::did, connectors::Registry, directory::CreationPolicy, lifecycle::now,
-    protocol::ReasonClass, queue::journal,
+    HostResult,
+    auth::did,
+    connectors::Registry,
+    directory::{CreationPolicy, restore},
+    lifecycle::now,
+    protocol::ReasonClass,
+    queue::journal,
 };
 use commonfabric_core_exec::{
     Datum, Reference, Refusal, RowKey, Value, World,
@@ -19,10 +24,13 @@ use commonfabric_core_exec::{
     requests::{Asked, Classes, Host},
     space_instance::{PrincipalId, SpaceInstance},
 };
-use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_ir::{
+    identity::{Id, SpaceIdentity},
+    plan::*,
+};
 use commonfabric_core_kernel::{Clearance, Label, LabelDictionary};
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{Began, Store},
     events::{Admission, AdmissionConfig, EventAdmission},
     outbox::Outbox,
 };
@@ -36,6 +44,7 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Missing {
     pub rule: RuleId,
+    key: DerivedRequestKey,
     /// The caller arguments of the rule's query.
     pub rows: Vec<RowKey>,
     /// Covers the control flow that reached the request.
@@ -44,14 +53,30 @@ pub(crate) struct Missing {
     pub held_until: Option<u64>,
 }
 
+impl Missing {
+    /// Names the request in every freshness interval.
+    pub(super) fn name(&self, space: &SpaceIdentity) -> [u8; 32] {
+        name(&self.key, space)
+    }
+}
+
+fn name(key: &DerivedRequestKey, space: &SpaceIdentity) -> [u8; 32] {
+    let freshness_bucket = 0;
+    DerivedRequestKey {
+        freshness_bucket,
+        ..*key
+    }
+    .row_id(space)
+}
+
 /// Who reads the values that need the requests.
 #[derive(Clone, Copy)]
 pub(in crate::directory) struct Reader<'a> {
     pub actor: PrincipalId,
     pub peer: Option<&'a Peer>,
     pub consumer: Consumer,
-    /// The person whose event began the chain in which a rule reads them.
-    pub cause: Option<PrincipalId>,
+    /// Who or what began the chain in which a rule reads them.
+    pub cause: Option<Began>,
 }
 
 impl<'a> Reader<'a> {
@@ -633,6 +658,7 @@ impl Live {
         {
             let mut derived = DerivedRequests::new(call.site.clone(), call.binding.clone());
             let mut unanswered = BTreeSet::new();
+            let mut names = BTreeMap::new();
             for request in requests {
                 let key = DerivedRequestKey {
                     instance: target.instance,
@@ -652,6 +678,7 @@ impl Live {
                     continue;
                 }
                 unanswered.insert(row);
+                names.insert(name(&key, &self.application.identity), row);
                 derived.demand(
                     Demand {
                         consumer: reader.consumer,
@@ -665,7 +692,19 @@ impl Live {
             }
             if !unanswered.is_empty() {
                 super::event::record_classes(&mut store, &effects.staged_labels)?;
-                crate::directory::restore::replace_causes(&store, &unanswered, reader.cause)?;
+                let act = reader.cause.filter(|began| !began.by_time);
+                restore::replace_causes(&store, &unanswered, act)?;
+                // Where no person's change asks now, the answer goes on with the
+                // chains of the people whose changes wait to ask (VIEW-90).
+                if act.is_none() {
+                    for (person, requests) in self.application.asking.of(&names) {
+                        let by_time = false;
+                        restore::record_causes(&store, &requests, Began { person, by_time })?;
+                    }
+                }
+                if let Some(began) = reader.cause.filter(|began| began.by_time) {
+                    restore::record_causes(&store, &unanswered, began)?;
+                }
                 let mut outbox = outbox(store)?;
                 let check = OutboxCheck {
                     sinks: self.application.effects.specs(),
@@ -817,6 +856,23 @@ impl Requests {
         expiry
     }
 
+    /// The responses that the projection waits for, whether or not they have a
+    /// request.
+    pub(super) fn waiting(&self) -> BTreeSet<[u8; 32]> {
+        let missing = self.missing.borrow();
+        let missing = missing.keys().map(|id| *id.as_bytes());
+        missing
+            .chain(self.waiting.borrow().iter().copied())
+            .collect()
+    }
+
+    /// Leaves the requests in `others` to a later projection.
+    pub(super) fn leave(&self, others: &BTreeSet<[u8; 32]>) {
+        self.waiting.borrow_mut().retain(|id| !others.contains(id));
+        let mut missing = self.missing.borrow_mut();
+        missing.retain(|id, _| !others.contains(id.as_bytes()));
+    }
+
     pub(super) fn take_waiting(&self) -> BTreeSet<[u8; 32]> {
         self.waiting.take()
     }
@@ -897,6 +953,7 @@ impl Host for Requests {
             asked.response,
             Missing {
                 rule: asked.rule,
+                key: asked.key,
                 rows: asked.rows,
                 label,
                 held_until: admitted

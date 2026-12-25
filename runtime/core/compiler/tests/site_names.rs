@@ -393,7 +393,7 @@ export default pattern((s: PatternState<State>) => {{
     )
 }
 
-const WAITING: &str = "once(speak, {text: row.text}, row.text).pending";
+const WAITING: &str = "once(speak, {text: row.text}, {key: row.text}).pending";
 
 /// The numbers of `site` in the lock of `source`. There is at least one.
 fn named(source: &str, site: &str) -> (PlanLock, BTreeMap<String, u32>) {
@@ -425,6 +425,21 @@ fn a_name_has_the_lists_and_the_properties_around_a_request() {
     // One list can have a request in two properties.
     let both = format!("{tasks}, {}", list("again", "tasks"));
     assert_eq!(numbers(&update(&lists("", &both), &base), site), found);
+}
+
+/// The verb of `every` is its second argument.
+#[test]
+fn a_name_has_the_verb_that_a_repeated_call_sends() {
+    let every = |period: &str| format!("const again = every({period}, speak, {{text: \"one\"}});");
+    let source = |period: &str| {
+        lists(&every(period), "again").replace("{handler, once,", "{every, handler, once,")
+    };
+    let site = "/const:again/every:say";
+    let (base, found) = named(&source("{hours: 1}"), site);
+    assert_eq!(
+        numbers(&update(&source("{minutes: 5}"), &base), site),
+        found
+    );
 }
 
 // Two callbacks often use the same names inside.

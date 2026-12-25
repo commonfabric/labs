@@ -52,6 +52,10 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
+    /// The test wakes its spaces itself.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) stopped_timer: bool,
     /// Gives a turn no time, so that it sends one request, records one response
     /// and runs the event of at most one.
     #[cfg(test)]
@@ -214,10 +218,17 @@ impl Live {
         }
     }
 
-    fn park(self) -> HostResult<bool> {
+    /// Closes the space and returns whether it has work that a restart recovers.
+    /// The catalog wakes it for the instances that are not evaluated yet.
+    fn park(self, catalog: &Catalog) -> HostResult<bool> {
+        if let Some(at) = self.instances_due()? {
+            catalog.wake_by(self.core.space_id(), at.try_into()?)?;
+        }
         // A deployment can reopen a space with its connectors disabled.
-        // Keep the recovery mark until an enabled dispatcher has settled it.
+        // Keep the recovery mark until an enabled dispatcher has settled it. A
+        // call that waits for another build keeps the mark too.
         let dirty = self.application.undelivered()
+            || self.application.unevaluated.refused
             || !self.application.issue_deadlines.is_empty()
             || commonfabric_core_store::outbox::has_pending(self.core.store())?;
         // Both the projection reader and the receipt reader must close before parking.
@@ -302,7 +313,11 @@ impl SpaceSlot {
         let live = self.live.take().expect("live directory entry");
         let directory = live.application.directory.clone();
         let id = live.core.space_id();
-        match apply(*live) {
+        let applied = apply(*live).and_then(|mut live| {
+            live.start_instances()?;
+            Ok(live)
+        });
+        match applied {
             Ok(mut live) => {
                 if let Some(engine) = &mut live.engine {
                     engine.queue_missing_requests(&mut live.application);
@@ -370,7 +385,7 @@ impl SpaceSlot {
                 head.park_home(homes);
             }
             self.readers.lock().unwrap().take();
-            if !self.live.take().unwrap().park()? {
+            if !self.live.take().unwrap().park(catalog)? {
                 catalog.parked(id)?;
             }
             return Ok(true);
@@ -384,6 +399,29 @@ type Slot = Arc<SpaceMutex<SpaceSlot>>;
 /// The shortest delay that a fenced space asks of its clients, which covers
 /// an attempt that is due or running.
 const MIN_FENCED_RETRY_MS: u32 = 50;
+
+/// How long events that are due wait after a failure of the space, or for
+/// another space that is occupied.
+pub(super) const RESEND_MS: i64 = 1_000;
+
+/// How long a wake waits where this host may not open the space at its time. The
+/// space can come back, and nothing else tells the host that its events are due.
+const REFUSED_WAIT: Duration = Duration::from_secs(60);
+
+/// How many spaces the timer opens before the other work of its thread goes on.
+const WAKES_PER_ROUND: usize = 32;
+
+/// The longest wait for a time. The clock can be set, and a machine can sleep,
+/// while a wait counts only the time that the machine runs.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// The milliseconds since the start of 1970.
+fn millis(time: SystemTime) -> i64 {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    since.map_or(0, |since| {
+        i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+    })
+}
 
 /// A space has at most one pending turn. More work after dequeue goes
 /// behind all spaces that were waiting when that turn started.
@@ -746,9 +784,9 @@ impl Sweeper {
                     let retry = interval.saturating_sub(swept.elapsed());
                     // Check timers between turns even when writes keep the queue full.
                     let mut delay = None;
-                    match shared.catalog.earliest() {
+                    match shared.next_timer() {
                         Ok(Some(at)) => match at.duration_since(SystemTime::now()) {
-                            Ok(wait) => delay = Some(wait),
+                            Ok(wait) => delay = Some(wait.min(LONGEST_WAIT)),
                             Err(_) => match shared.wake_due(SystemTime::now()) {
                                 Ok(n) if n > 0 => continue,
                                 result => {
@@ -1479,6 +1517,7 @@ fn reconcile(
             if let Some(live) = recovered.open(root, policy, id, effects)? {
                 super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
                 let live = live.drain_issues(None, policy)?.0;
+                let live = live.evaluate_instances(policy)?.0;
                 if !live.core.store().list_follows()?.is_empty() {
                     catalog.replace_follows(id, &super::follow::index(&live)?)?;
                     checkpoint(root, id, live.core.store())?;
@@ -1495,8 +1534,12 @@ fn reconcile(
                         .iter()
                         .map(|(&ingress, &at)| (id, ingress, at)),
                 );
+                // The server can stop after a commit and before it armed the wake.
+                if let Some(at) = live.core.store().next_due_event(i64::MIN)? {
+                    catalog.wake_by(id, at)?;
+                }
                 let pending = live.application.undelivered();
-                let dirty = live.park()?;
+                let dirty = live.park(catalog)?;
                 if !pending && !dirty {
                     catalog.parked(id)?;
                 }
@@ -1873,6 +1916,11 @@ impl SpaceSlot {
                 live = live.drain_issues(None, &directory.policy)?.0;
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;
+                // An event that could not be sent at its time is tried again.
+                if let Some(at) = live.core.store().next_due_event(i64::MIN)? {
+                    directory.wake_by(id, at)?;
+                }
+                live.start_instances()?;
                 // The deliveries wait for the turn that opened the space.
                 if let Some(shared) = directory.weak.upgrade() {
                     shared.deliver_calls(id, &live.application.calls.routes);
@@ -2224,12 +2272,31 @@ impl Shared {
         Ok(turn)
     }
 
-    fn wake_due(&self, now: SystemTime) -> HostResult<usize> {
+    /// When the directory next has to open a space by itself.
+    fn next_timer(&self) -> HostResult<Option<SystemTime>> {
+        #[cfg(test)]
+        if self.policy.stopped_timer {
+            return Ok(None);
+        }
+        self.catalog.earliest()
+    }
+
+    fn wake_due(self: &Arc<Self>, now: SystemTime) -> HostResult<usize> {
         let mut count = 0;
         let mut failure = None;
+        let mut refused = vec![];
         for id in self.catalog.due(now)? {
-            let Ok(mut turn) = self.available(id) else {
-                continue;
+            // The timer of the others stays due.
+            if count == WAKES_PER_ROUND {
+                break;
+            }
+            let mut turn = match self.available(id) {
+                Ok(turn) => turn,
+                Err(Unavailable::Busy) => continue,
+                Err(Unavailable::Refused(_)) => {
+                    refused.push(id);
+                    continue;
+                }
             };
             // The timer stays due until the space reopens.
             if turn.slot.fenced() || !self.catalog.is_due(id, now)? {
@@ -2239,13 +2306,66 @@ impl Shared {
                 failure.get_or_insert(error);
                 continue;
             }
+            self.catalog.schedule(id, None)?;
             if turn.slot.live.is_some() {
                 turn.slot.last_activity = Instant::now();
                 count += 1;
+                if let Err(error) = self.send_due(turn, millis(now)) {
+                    failure.get_or_insert(error);
+                }
             }
-            self.catalog.schedule(id, None)?;
+        }
+        if !refused.is_empty() {
+            self.catalog.postpone(&refused, now + REFUSED_WAIT)?;
         }
         failure.map_or(Ok(count), Err)
+    }
+
+    /// Sends the events of `turn`'s space whose time has come by `now`.
+    fn send_due(self: &Arc<Self>, mut turn: Turn, now: i64) -> HostResult<()> {
+        let id = turn.id;
+        let live = turn.slot.live.as_ref().ok_or("Missing live space")?;
+        if live.core.store().events_due_by(now)?.is_empty() {
+            return self.wake_at_next(id, live.core.store().next_due_event(now)?);
+        }
+        // A directory can open before its host has a runtime for the tasks.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return self.wake_by(id, now + RESEND_MS);
+        }
+        let mut next = None;
+        let sent = {
+            let _use = self.authority.read().expect("authority turn");
+            self.update_unasked(&mut turn, |live| {
+                let (live, at) = live.send_due_events(now, &self.policy)?;
+                next = at;
+                Ok(live)
+            })
+        };
+        if let Err(error) = sent {
+            // The space opens again, and its events are still stored.
+            self.wake_at_next(id, Some(now + RESEND_MS))?;
+            return Err(error);
+        }
+        self.wake_at_next(id, next)?;
+        let live = turn.slot.live.as_ref();
+        if live.is_some_and(|live| live.application.pending) {
+            self.deliver(turn);
+        }
+        Ok(())
+    }
+
+    fn wake_at_next(&self, id: SpaceId, at: Option<i64>) -> HostResult<()> {
+        at.map_or(Ok(()), |at| self.wake_by(id, at))
+    }
+
+    /// Wakes the space at `at`, in milliseconds since the start of 1970, or
+    /// earlier.
+    pub(super) fn wake_by(&self, id: SpaceId, at: i64) -> HostResult<()> {
+        self.catalog.wake_by(id, at)?;
+        if let Some(signal) = self.parking_signal() {
+            let _ = signal.try_send(());
+        }
+        Ok(())
     }
 
     pub(super) fn sweep(&self, idle: Duration) -> HostResult<usize> {
@@ -2852,12 +2972,15 @@ impl Shared {
             }
             current => current.is_some(),
         };
+        let mut due = None;
         if !turn.slot.holds_files() {
             // The home can bring revocations that another host recorded. They
             // hold before the gate admits it.
             let proofs = super::restore::recorded_revocations(&root, id)?;
             self.catalog.recover_revocations(id, &proofs)?;
             self.revocations_read.lock().unwrap().insert(id);
+            // Another host can also have stored the time of an event.
+            due = super::catalog::stored_due(&root, id)?;
         } else if !mounted {
             return Err("The space is open: evict it first".into());
         }
@@ -2867,7 +2990,8 @@ impl Shared {
             self.space_roots.write().unwrap().insert(id, root);
         }
         self.clear_departed(id);
-        Ok(())
+        drop(turn);
+        self.wake_at_next(id, due)
     }
 
     /// Keeps `id`'s files under the host's root again. Only for a space the
@@ -2890,6 +3014,8 @@ impl Shared {
         }
         self.catalog.clear_departed_consumer(id)?;
         self.catalog.credit(id)?;
+        // A mount reads the time of the next event again.
+        self.catalog.schedule(id, None)?;
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
         self.revocations_read.lock().unwrap().remove(&id);
@@ -2930,7 +3056,7 @@ impl Shared {
                     .replace_follows(id, &super::follow::index(&live)?)?;
             }
             // Undelivered effects keep the recovery mark, as at an exit.
-            if !live.park()? {
+            if !live.park(&self.catalog)? {
                 self.catalog.parked(id)?;
             }
         } else {
@@ -2960,6 +3086,8 @@ impl Shared {
         ) && !self.space_roots.read().unwrap().contains_key(&id)
         {
             self.catalog.clear_departed_consumer(id)?;
+            // Another host can store an earlier time before the space returns.
+            self.wake_by(id, 0)?;
             self.mark_departed(id);
         }
         if let Some(active) = self.catalog.active(id)? {

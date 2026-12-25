@@ -10,26 +10,32 @@ impl Store {
     pub fn install_origins(&mut self) -> Result<()> {
         // The outbox may be installed after the space itself. In that case its
         // trigger must be installed before the dispatcher can accept effects.
+        let due = super::due::DUE_NAMES;
         let installed = self.db.query(
-            "SELECT
+            &format!(
+                "SELECT
             (SELECT count(*) FROM sqlite_schema WHERE name IN (
                 'engine_intent','rule_sources','rule_origins',
                 'retain_rule_origins','outbox_origins','remember_rule_source',
                 'deferred_issue_scans','finish_deferred_scan','issue_writers',
                 'queued_issues','issue_cause','consume_queued_issue',
                 'issue_sources','issue_source','consume_issue_source',
-                'request_causes'))=16
+                'request_causes','{}'))={}
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
         AND (NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='outbox')
           OR EXISTS(SELECT 1 FROM sqlite_schema WHERE name='remember_effect_origins'))",
+                due.join("','"),
+                16 + due.len(),
+            ),
             [],
             |r| r.get::<_, bool>(0),
         )?;
         if installed == [true] {
             return Ok(());
         }
+        self.prepare_instances()?;
         // Only the obsolete scan cache can be discarded before the schema
         // transition. A restart sees the same table with fewer rows. The
         // primary key can scatter deletes across many secure-delete pages.
@@ -59,6 +65,7 @@ impl Store {
         }
         self.transact(|db, _| {
             db.batch(ORIGINS)?;
+            super::due::install(db)?;
             if !db
                 .query(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox'",
@@ -104,14 +111,21 @@ impl Store {
             .pop())
     }
 
-    /// The people whose chains wait for the answer to a request, in the order in
-    /// which they came to it. `request` is the identifier of the stored response,
-    /// or the random seed of the event of a call that made the request.
-    pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<PrincipalId>> {
+    /// The chains that wait for the answer to a request, in the order in which
+    /// they came to it. `request` is the identifier of the stored response, or the
+    /// random seed of the event of a call that made the request.
+    pub fn request_causes(&self, request: &[u8; 32]) -> Result<Vec<Began>> {
         self.db.query(
-            "SELECT person FROM request_causes WHERE request=? ORDER BY rowid",
+            "SELECT person,EXISTS(SELECT 1 FROM timed_causes t
+                WHERE t.request=c.request AND t.person=c.person)
+             FROM request_causes c WHERE request=? ORDER BY c.rowid",
             [request],
-            |r| r.get(0).map(PrincipalId),
+            |r| {
+                Ok(Began {
+                    person: PrincipalId(r.get(0)?),
+                    by_time: r.get(1)?,
+                })
+            },
         )
     }
 
@@ -139,6 +153,15 @@ impl Store {
             },
         )
     }
+}
+
+/// Who began a chain of events (VIEW-90).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Began {
+    /// The person whose event it was, or whom the event at a time ran as.
+    pub person: PrincipalId,
+    /// Whether a time began the chain, and no person's act.
+    pub by_time: bool,
 }
 
 /// The pre-commit position and opaque directory routing data.
@@ -310,13 +333,16 @@ mod tests {
         store
             .transact(|db, _| {
                 for person in people {
+                    // A server without `timed_causes` uses this statement.
                     let row = params![[7u8; 32], person.0];
                     db.execute("INSERT INTO request_causes VALUES(?,?)", row)?;
                 }
                 Ok(())
             })
             .unwrap();
-        assert_eq!(store.request_causes(&[7; 32]).unwrap(), people);
+        let causes = store.request_causes(&[7; 32]).unwrap();
+        assert_eq!(Vec::from_iter(causes.iter().map(|c| c.person)), people);
+        assert!(causes.iter().all(|cause| !cause.by_time));
         assert_eq!(store.request_causes(&[8; 32]).unwrap(), []);
     }
 

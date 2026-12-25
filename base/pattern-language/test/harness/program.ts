@@ -67,6 +67,15 @@ const jsx = `
   }
 `;
 
+// `authoring.ts` names these types. The pinned library is older than they are.
+const temporal = `
+  declare namespace Temporal {
+    interface Instant { readonly epochMilliseconds: number }
+    interface PlainDate { readonly dayOfYear: number }
+    interface PlainDateTime { toPlainDate(): PlainDate }
+  }
+`;
+
 const library = {
   "/authoring.ts": authoring,
   "/jsx-runtime.ts": jsxRuntime,
@@ -77,7 +86,7 @@ const library = {
   "/unicode-data.json": JSON.stringify(unicode),
   "/cfc.ts": cfc,
   "/api.d.ts": api,
-  "/lib.d.ts": `${es}\n${dom}`,
+  "/lib.d.ts": `${es}\n${dom}\n${temporal}`,
   "/jsx.d.ts": jsx,
 };
 

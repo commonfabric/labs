@@ -2817,7 +2817,7 @@ export default pattern((s: PatternState<State>) => {
   return { add: add(s), setTopic, topics: s.tasks.map(task => task.topic ?? "none"),
     asked: s.tasks.map(task => {
       const topic = generateText({ prompt: task.text }).result;
-      return once(setTopic, topic ? { task, topic } : undefined, task.text).pending;
+      return once(setTopic, topic ? { task, topic } : undefined, { key: task.text }).pending;
     }),
     runs: s.tasks.map(task => agent<string>(task.topic ? { prompt: task.topic } : undefined).result ?? "none") };
 });"#;
@@ -3255,7 +3255,7 @@ export default pattern((s: PatternState<State>) => {
     waiting: s.reviews.map((review) => {
       const answer = generateText({ system: "Name the topic.", prompt: review.text });
       const topic = answer.error ? `error ${answer.error}` : answer.result;
-      return once(save, topic ? { review, topic } : undefined, review.text).pending;
+      return once(save, topic ? { review, topic } : undefined, { key: review.text }).pending;
     }),
   };
 });"#;
@@ -3525,6 +3525,170 @@ export const rules = test("rules", t => {{
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// The event of a period starts the runs that it makes due, also through an
+/// answer. The run of a sender's row waits for the next change of a member.
+#[test]
+fn a_time_starts_only_the_agents_that_it_makes_due() {
+    let source = r#"import {agent, every, generateText, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { rows: Default<{ topic: string }[], []>; asks: Default<{ text: string }[], []> };
+const add = handler<AdmitsSender<{ topic: string }>, State>(({ topic }, s) => { s.rows.push({ topic }); });
+const check = handler<{}, State>((_, s) => { s.rows.push({ topic: "now" }); s.asks.push({ text: "ask" }); });
+const save = handler<{ topic: string }, State>(({ topic }, s) => { s.rows.push({ topic }); });
+export default pattern((s: PatternState<State>) => {
+  const checkAll = check(s);
+  const saveTopic = save(s);
+  return { add: add(s), checkAll, saveTopic, topics: s.rows.map(row => row.topic),
+    checked: every({ minutes: 1 }, checkAll, {}).pending,
+    asked: s.asks.map(ask => {
+      const topic = generateText({ prompt: ask.text }).result;
+      return once(saveTopic, topic ? { topic } : undefined, { key: ask.text }).pending;
+    }),
+    runs: s.rows.map(row => agent<string>({ prompt: row.topic }).result ?? "none") };
+});"#;
+    let tests = r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {
+  const ada = t.owner("Ada");
+  const eve = t.sender("Eve");
+  const app = Rules({});
+  return [
+    mock("model", { ok: "later" }), mock("harness", { ok: '"done"' }), mock("harness", { ok: '"done"' }),
+    mock("harness", { ok: '"done"' }), mock("harness", { ok: '"done"' }),
+    eve.sends(app.add, { topic: "offered" }),
+    wait(60_000),
+    wait(1),
+    ada.sees(app.topics, ["offered", "now", "later"]),
+    ada.sees(app.runs, ["none", "done", "done"]),
+    ada.sends(app.add, { topic: "mine" }),
+    wait(1),
+    ada.sees(app.runs, ["done", "done", "done", "done"]),
+  ];
+});"#;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The event of a period adds a row whose question a sender's row has asked. The
+/// runs that the answer makes due wait for the next change of a member.
+#[test]
+fn an_answer_for_a_sender_and_a_time_starts_no_agent() {
+    let source = r#"import {agent, every, generateText, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
+interface Task { text: string; topic?: string }
+type State = { tasks: Default<Task[], []> };
+const add = handler<AdmitsSender<{ text: string }>, State>(({ text }, s) => { s.tasks.push({ text }); });
+const check = handler<{}, State>((_, s) => { s.tasks.push({ text: "fig" }); });
+const save = handler<{ task: Task; topic: string }, State>(({ task, topic }) => { task.topic = topic; });
+export default pattern((s: PatternState<State>) => {
+  const checkAll = check(s);
+  const setTopic = save(s);
+  return { add: add(s), checkAll, setTopic, topics: s.tasks.map(task => task.topic ?? "none"),
+    checked: every({ minutes: 1 }, checkAll, {}).pending,
+    asked: s.tasks.map(task => {
+      const topic = generateText({ prompt: task.text, maxRequests: 1 }).result;
+      return once(setTopic, topic ? { task, topic } : undefined, { key: task.text }).pending;
+    }),
+    runs: s.tasks.map(task => agent<string>(task.topic ? { prompt: task.topic } : undefined).result ?? "none") };
+});"#;
+    let tests = r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {
+  const ada = t.owner("Ada");
+  const eve = t.sender("Eve");
+  const app = Rules({});
+  return [
+    mock("model", { ok: "fruit" }), mock("model", { ok: "fruit" }),
+    mock("harness", { ok: '"done"' }), mock("harness", { ok: '"done"' }),
+    mock("harness", { ok: '"done"' }), mock("harness", { ok: '"done"' }),
+    wait(59_000),
+    eve.sends(app.add, { text: "plum" }),
+    // The rate admits this question in the second in which the period ends.
+    eve.sends(app.add, { text: "fig" }),
+    wait(1000),
+    wait(1),
+    wait(1),
+    ada.sees(app.topics, ["fruit", "fruit", "fruit"]),
+    ada.sees(app.runs, ["none", "none", "none"]),
+    ada.sends(app.add, { text: "plum" }),
+    wait(1),
+    wait(1),
+    ada.sees(app.runs, ["done", "done", "done", "done"]),
+  ];
+});"#;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The event of a period makes 66 runs due, and 64 may start in a second. The
+/// others start when the allowance renews, with no change of a member.
+#[test]
+fn a_time_starts_the_agents_over_the_allowance_later() {
+    let replies = r#"mock("harness", { ok: '"done"' }), "#.repeat(66);
+    let steps = r#"wait(60_000),
+    wait(1),
+    ada.sees(app.runs, runs => runs[64] === "done" && runs[65] === "none"),
+    wait(1000),
+    wait(1),
+    ada.sees(app.runs, runs => runs[0] === "none" && runs[66] === "done")"#;
+    check_time(66, "{ prompt: row.topic }", &(replies + steps));
+}
+
+/// The call may ask the model once in a second. It asks for the second row when
+/// the rate renews, and leaves the sender's row to a member.
+#[test]
+fn a_time_sends_the_requests_of_an_agent_over_the_rate_later() {
+    let steps = r#"mock("model", { ok: "fruit" }), mock("model", { ok: "fruit" }),
+    mock("harness", { ok: '"done"' }), mock("harness", { ok: '"done"' }),
+    wait(60_000),
+    wait(1),
+    wait(1),
+    ada.sees(app.runs, ["none", "done", "none"]),
+    wait(1000),
+    wait(1),
+    wait(1),
+    ada.sees(app.runs, ["none", "done", "done"])"#;
+    let prompt = "topic ? { prompt: topic } : undefined";
+    check_time(2, prompt, steps);
+}
+
+/// Runs `steps` where a period's event adds `rows`, and each row starts an agent
+/// with `prompt`. A sender's row waits for a member.
+fn check_time(rows: usize, prompt: &str, steps: &str) {
+    let source = r#"import {agent, every, generateText, handler, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State = { names: Default<{ name: string }[], []>; rows: Default<{ topic: string }[], []> };
+const add = handler<AdmitsSender<{ topic: string }>, State>(({ topic }, s) => { s.rows.push({ topic }); });
+const setNames = handler<{ names: string[] }, State>(({ names }, s) => { for (const name of names) s.names.push({ name }); });
+const check = handler<{}, State>((_, s) => { for (const item of s.names) s.rows.push({ topic: item.name }); });
+export default pattern((s: PatternState<State>) => {
+  const checkAll = check(s);
+  return { add: add(s), setNames: setNames(s), checkAll,
+    checked: every({ minutes: 1 }, checkAll, {}).pending,
+    runs: s.rows.map(row => {
+      MODEL
+      return agent<string>(PROMPT).result ?? "none";
+    }) };
+});"#;
+    let model = r#"const topic = generateText({ prompt: row.topic, maxRequests: 1 }).result;"#;
+    let model = if prompt.contains("row.") { "" } else { model };
+    let source = source.replace("MODEL", model).replace("PROMPT", prompt);
+    let names = Vec::from_iter((0..rows).map(|i| format!("item {i}")));
+    let tests = r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {
+  const ada = t.owner("Ada");
+  const eve = t.sender("Eve");
+  const app = Rules({});
+  return [
+    ada.sends(app.setNames, { names: NAMES }),
+    eve.sends(app.add, { topic: "offered" }),
+    STEPS,
+  ];
+});"#;
+    let names = serde_json::to_string(&names).unwrap();
+    let tests = tests.replace("NAMES", &names).replace("STEPS", steps);
+    let report = list_test(&source, &tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 /// Ben reads `copied` and never `finished`, whose calls stay unsent for them.
 #[test]
 fn a_wait_sends_only_the_held_events_of_a_view_that_was_read() {
@@ -3640,6 +3804,189 @@ fn a_rule_that_faults_fails_the_step_that_caused_it() {
         assert_eq!(failure.step, send, "{report}");
         assert!(failure.detail.contains(expected), "{report}");
     }
+}
+
+/// A reminder for each task at the time it is due. `told` has the user scope,
+/// so it shows whose event ran. `EVENT` stands for the event of the call.
+const REMINDERS: &str = r#"import {handler, once, pattern, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+interface Task { title: string; who: string; due?: number }
+type State = { tasks: Default<Task[], []>; notes: Default<{ text: string }[], []>; told: PerUser<Default<string, "">> };
+const add = handler<{ title: string; who: string; due?: number }, State>(({ title, who, due }, s) => { s.tasks.push({ title, who, due }); });
+const move = handler<{ due?: number }, State>(({ due }, s) => { for (const task of s.tasks) task.due = due; });
+const assign = handler<{ who: string }, State>(({ who }, s) => { for (const task of s.tasks) task.who = who; });
+const clear = handler<{}, State>((_, s) => { for (const task of s.tasks.filter(task => task.title !== "")) s.tasks.remove(task); });
+const note = handler<{ text: string }, State>(({ text }, s) => { s.notes.push({ text }); });
+const remind = handler<{ task: Task }, State>(({ task }, s) => { s.told = s.told + task.who; });
+const name = handler<{ who: string }, State>(({ who }, s) => { s.told = s.told + who; });
+export default pattern((s: PatternState<State>) => {
+  const remindTask = remind(s);
+  const nameTask = name(s);
+  return { add: add(s), move: move(s), assign: assign(s), clear: clear(s), note: note(s), remindTask, nameTask,
+    told: s.told, sent: s.tasks.map(task => once(EVENT, { at: task.due })) };
+});"#;
+
+/// Runs `steps` with a task that Ada set for a minute after the start.
+fn task_test(event: &str, steps: &str) {
+    let tests = format!(
+        r#"import {{test, wait}} from "@commonfabric/pattern-language/test";
+import Tasks from "./main.tsx";
+export const tasks = test("tasks", t => {{
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Tasks({{}});
+  return [
+    ada.sends(app.add, {{ title: "bake", who: "Cy", due: start + 60_000 }}),
+    ada.sees(app.sent, [{{ pending: true }}]),
+    {steps},
+  ];
+}});"#
+    );
+    // The clock of a test starts at a fixed time.
+    let tests = tests.replace("start", "1_700_000_000_000");
+    let report = list_test(&REMINDERS.replace("EVENT", event), &tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{steps}: {report}");
+}
+
+#[test]
+fn an_event_with_a_time_is_sent_once_at_that_time() {
+    for steps in [
+        // Its own time, and no second time.
+        r#"wait(59_999), ada.sees(app.told, ""), wait(1), ada.sees(app.told, "Cy"),
+    ada.sees(app.sent, [{ pending: false }]), wait({ hours: 1 }), ada.sees(app.told, "Cy"),
+    ada.sends(app.move, { due: start + 7_200_000 }), wait({ hours: 3 }), ada.sees(app.told, "Cy")"#,
+        // A later time replaces it.
+        r#"ada.sends(app.move, { due: start + 90_000 }), wait(60_000), ada.sees(app.told, ""),
+    wait(30_000), ada.sees(app.told, "Cy")"#,
+        // A time that has passed sends it at once.
+        r#"ada.sends(app.move, { due: start - 1 }), ada.sees(app.told, "Cy")"#,
+        // Without a time or a task it is not sent.
+        r#"ada.sends(app.move, {}), wait({ hours: 1 }), ada.sees(app.told, "")"#,
+        r#"ada.sends(app.clear, {}), wait({ hours: 1 }), ada.sees(app.told, "")"#,
+        // It reads the task as it is at that time.
+        r#"ada.sends(app.assign, { who: "Di" }), wait(60_000), ada.sees(app.told, "Di")"#,
+    ] {
+        task_test("remindTask, { task }", steps);
+    }
+}
+
+#[test]
+fn an_event_with_a_time_runs_as_the_creator_whoever_changed_it() {
+    let (row, value) = ("remindTask, { task }", "nameTask, { who: task.who }");
+    let ada = |who| format!(r#"wait(60_000), ada.sees(app.told, "{who}"), ben.sees(app.told, "")"#);
+    let assign = r#"ben.sends(app.assign, { who: "Di" })"#;
+    let note = r#"ben.sends(app.note, { text: "hot" })"#;
+    let (away, back) = (
+        "ben.sends(app.move, {})",
+        "ben.sends(app.move, { due: start + 60_000 })",
+    );
+    for (event, change, runs) in [
+        (row, note.to_string(), ada("Cy")),
+        (
+            row,
+            "ben.sends(app.move, { due: start + 30_000 })".into(),
+            ada("Cy"),
+        ),
+        (row, format!("{away}, {back}"), ada("Cy")),
+        (row, assign.into(), ada("Di")),
+        (value, assign.into(), ada("Di")),
+    ] {
+        task_test(event, &format!("{change}, {runs}"));
+    }
+}
+
+#[test]
+fn an_event_with_a_value_from_the_start_is_sent_before_the_first_step() {
+    let source = r#"import {handler, once, pattern, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+type State = { told: PerUser<Default<string, "">> };
+const greet = handler<{ text: string }, State>(({ text }, s) => { s.told = s.told + text; });
+const poke = handler<{}, State>((_, s) => { s.told = s.told + "!"; });
+export default pattern((s: PatternState<State>) => {
+  const send = greet(s);
+  return { send, poke: poke(s), told: s.told, sent: once(send, { text: "hello" }) };
+});"#;
+    let tests = r#"import {test, wait} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const greets = test("greets", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = App({});
+  return [
+    ben.sees(app.sent, { pending: false }),
+    ada.sees(app.told, "hello"),
+    ben.sends(app.poke, {}),
+    wait(1),
+    ben.sees(app.told, "!"),
+    ada.sees(app.told, "hello"),
+  ];
+});"#;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// `check` returns how often it ran, and `told` shows whose event it was.
+/// `EVENT` stands for the event of the call.
+const CHECKS: &str = r#"import {every, handler, once, pattern, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
+type State = { on: Default<boolean, true>; runs: Default<number, 0>; seen: Default<number, 0>; told: PerUser<Default<string, "">> };
+const turn = handler<{}, State>((_, s) => { s.on = !s.on; });
+const check = handler<{}, State>((_, s) => { s.runs = s.runs + 1; s.told = s.told + "x"; return s.runs; });
+const see = handler<{ runs: number }, State>(({ runs }, s) => { s.seen = runs; });
+export default pattern((s: PatternState<State>) => {
+  const checkAll = check(s);
+  const seeRuns = see(s);
+  return { turn: turn(s), checkAll, seeRuns, told: s.told, runs: s.runs, seen: s.seen,
+    last: every<number>({ hours: 1, minutes: 30 }, checkAll, EVENT),
+    follows: once(seeRuns, s.runs > 1 ? { runs: s.runs } : undefined, { key: s.runs }).pending };
+});"#;
+
+fn check_test(event: &str, steps: &str) {
+    let tests = format!(
+        r#"import {{test, wait}} from "@commonfabric/pattern-language/test";
+import Checks from "./main.tsx";
+export const checks = test("checks", t => {{
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Checks({{}});
+  return [{steps}];
+}});"#
+    );
+    let report = list_test(&CHECKS.replace("EVENT", event), &tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{steps}: {report}");
+}
+
+#[test]
+fn an_event_with_a_period_is_sent_at_each_multiple_as_the_creator() {
+    check_test(
+        "{}",
+        r#"
+    ada.sees(app.last, { pending: true }),
+    wait({ hours: 1, minutes: 29 }), ada.sees(app.runs, 0),
+    ben.sends(app.turn, {}), ada.sees(app.runs, 0),
+    wait({ minutes: 1 }), ada.sees(app.last, { pending: false, result: 1 }),
+    ben.sees(app.last, { pending: false, result: 1 }),
+    wait({ hours: 3 }), ada.sees(app.last, { pending: false, result: 3 }),
+    ada.sees(app.told, "xxx"), ben.sees(app.told, "")"#,
+    );
+}
+
+#[test]
+fn an_event_that_a_period_causes_is_sent_too() {
+    check_test(
+        "{}",
+        r#"wait({ hours: 1, minutes: 30 }), ada.sees(app.seen, 0),
+    wait({ hours: 1, minutes: 30 }), ada.sees(app.seen, 2)"#,
+    );
+}
+
+#[test]
+fn a_period_without_an_event_sends_nothing_and_keeps_its_times() {
+    check_test(
+        "s.on ? {} : undefined",
+        r#"ben.sends(app.turn, {}), wait({ hours: 1, minutes: 30 }),
+    ada.sees(app.last, { pending: true }),
+    wait({ hours: 1 }), ben.sends(app.turn, {}), ada.sees(app.runs, 0),
+    wait({ minutes: 29 }), ada.sees(app.runs, 0),
+    wait({ minutes: 1 }), ada.sees(app.runs, 1)"#,
+    );
 }
 
 const TASKS: &str = r#"import {handler, pattern, type Default, type PatternState, UI} from "@commonfabric/pattern-language";

@@ -290,12 +290,15 @@ impl Operation {
                 }
             }
             Issue {
-                event, key, owner, ..
+                event,
+                key,
+                options: IssueOptions { owner, at },
+                ..
             } => {
                 visit(event);
                 visit(key);
-                if let Some(owner) = owner {
-                    visit(owner);
+                for value in owner.iter_mut().chain(at) {
+                    visit(value);
                 }
             }
             MyRole { viewer, reference } => {
@@ -1050,10 +1053,43 @@ tagged! {
         106 => RowProbe { [relation: RelationId, row: ValueId, field: FieldId] reason: Option<UnavailableReason> },
         107 => MyRole { [viewer: ValueId] reference: Option<ValueId> },
         108 => RowSeek { [relation: RelationId, index: SearchIndexId] values: Vec<ValueId>, first: bool },
-        109 => Issue { [rule: RuleId, event: ValueId, key: ValueId] owner: Option<ValueId> },
+        109 => Issue { [rule: RuleId, event: ValueId, key: ValueId] options: IssueOptions },
         // The stored response to the request a demand rule's query computes for these rows.
         110 => Request { [rule: RuleId] arguments: Vec<ValueId>, owner: Option<ValueId> },
     } operands([0u32; 4])
+}
+
+/// What a call of `once` or `agent` can have beside its event and its key. One
+/// tag says which of these follow it. A call without a time therefore has the
+/// bytes that it had before a call could wait for one.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IssueOptions {
+    /// The row that makes the call.
+    pub owner: Option<ValueId>,
+    /// The time at which the event is sent.
+    pub at: Option<ValueId>,
+}
+
+impl Wire for IssueOptions {
+    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+        writer.tag(u8::from(self.owner.is_some()) | (u8::from(self.at.is_some()) << 1))?;
+        for value in self.owner.iter().chain(&self.at) {
+            value.write(writer)?;
+        }
+        Ok(())
+    }
+
+    fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
+        let tag = reader.tag()?;
+        if tag > 3 {
+            return Err(reader.fail(CodecError::UnknownTag(codec::detail(tag))));
+        }
+        let mut value = |follows: bool| follows.then(|| ValueId::read(reader)).transpose();
+        Ok(Self {
+            owner: value(tag & 1 != 0)?,
+            at: value(tag & 2 != 0)?,
+        })
+    }
 }
 
 record! {

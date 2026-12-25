@@ -77,7 +77,7 @@ fn a_private_row_leaves_the_events_of_the_other_rows_public() {
         ),
         // The call is inside a loop over the row's own values.
         (
-            r#"{ send, list: s.tasks.map((t) => ["1", "2"].map((n) => once(send, { note: t.text }, n).pending)) }"#,
+            r#"{ send, list: s.tasks.map((t) => ["1", "2"].map((n) => once(send, { note: t.text }, { key: n }).pending)) }"#,
             "b b c c b b",
         ),
     ] {

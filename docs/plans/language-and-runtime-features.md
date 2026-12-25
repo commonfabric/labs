@@ -50,30 +50,17 @@ the same pull request.
    ([LIFE-89](../specs/compiled-row-runtime/13-lifecycle-and-migration.md)).
    _Done when_ a test of a two-step pipeline passes without sending an internal
    event itself, and fails when the `once` call is removed.
-3. [ ] **Wake at a time.** VIEW-71 lets a rule carry a schedule. The directory
-   stores a due time and wakes the space, but no pattern can write a schedule,
-   no rule sets the due time, and the wake fires nothing. An event of `once` can
-   depend on `time` (LANG-47), but the end of a period does not send the event.
-   Add one time per row, written
-   `once(remind, { task }, { at: task.due })`, and a period, written
-   `every({ hours: 1 }, check, {})`, of one minute at the least. The key that
-   LANG-136 passes as the third argument of `once` moves into the same options.
-   A wake works in a space with nothing in memory (STORE-60). It does not need
-   the session of the person whose authority the run has, and neither does an
-   event that waits for its allowance (VIEW-69). A wake that was missed while
-   the server was down fires once. A firing by the clock is an event of the
-   rule's principal (VIEW-63). The time and the event stay live, so a run sends
-   what the data says at its time. It has the authority of the person who last
-   changed the time or the event, checked again when it fires. A change behind a
-   reference in the event is not a change of the event, so the documentation for
-   authors says how to limit who can change such a field. A repeating run has
-   the authority of the person who created the instance. Write these rules into
-   the specification first.
+3. [x] **Wake at a time.** `once(remind, { task }, { at: task.due })` sends its
+   event at a time, and `every({ hours: 1 }, check, {})` sends one in each
+   period
+   ([VIEW-71](../specs/compiled-row-runtime/07-queries-views-and-rules.md)). An
+   event at a time runs as the creator of the instance and sends what the data
+   says then. The end of a period that an event reads with `time` (LANG-47) does
+   not send that event.
    _Done when_ a reminder fires in a parked space and sends the data as it then
    is, a period repeats, a wake missed while the server was down fires once, the
-   run has the authority of the last person who changed the time or the event, a
-   person who lost access after that change causes no run, and a restart neither
-   loses nor repeats one. _Needs_ steps 1 and 2.
+   run has the authority of the instance's creator, a creator who lost access
+   causes no run, and a restart neither loses nor repeats one.
 4. [ ] **Settle time, stated by the author.** Let `once` and `agent` wait for
    further changes before they run, written `settle: { minutes: 5 }` in the
    options. That extends LANG-136, by which a later change under the same key
@@ -82,8 +69,8 @@ the same pull request.
    covers the call and its row, even when the key changes. Changes with
    different label classes are combined separately, so that a private change
    never delays a run that others can see. A run uses the last value of its
-   label class, has the authority of the last person who changed it, and carries
-   the label of the changes it combines (VIEW-68). A longest wait, ten times the
+   label class, has the authority of the instance's creator, and carries the
+   label of the changes it combines (VIEW-68). A longest wait, ten times the
    settle time by default, keeps constant editing from postponing the run
    without end. Write these rules into the specification first.
    _Done when_ fifty changes within the settle time cause one run with the last
@@ -426,6 +413,10 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   left out, except on a page that it loads without those rows, such as a page
   that waits for a generated answer. LABEL-84 wants a record that is written with
   the read.
+- **Rules that read the date.** Start a `once` or `agent` rule whose query reads
+  the date when that date ends. Until then it starts at the next commit in the
+  space, although an open view changes at midnight. `every` is the way to run
+  something each day.
 - **Held events after a failed retry.** The server tries an event that the rate
   limit held again after the interval (VIEW-69). If the whole trigger query
   fails in that retry, an event that runs as a person stays held and is never

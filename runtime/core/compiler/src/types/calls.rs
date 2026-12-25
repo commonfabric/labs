@@ -271,7 +271,18 @@ impl<'a> Checker<'a, '_> {
                 _ => return Err(self.bad(s, "write both pattern type arguments or type the first parameter as PatternState<Input>")),
             }
         }
-        if matches!(&callee, T::Author(n) if n == "once" || n == "agent") {
+        if matches!(&callee, T::Author(n) if n == "every") {
+            if !attributes.is_empty() {
+                return Err(self.error(s, "LANG-146 allows no scope for `every`"));
+            }
+            if self.bodies.len() != 1 {
+                return Err(self.error(
+                    s,
+                    "LANG-146 requires `every` in the body of a pattern, outside of callbacks",
+                ));
+            }
+        }
+        if matches!(&callee, T::Author(n) if matches!(n.as_str(), "once" | "agent" | "every")) {
             if attributes
                 .iter()
                 .any(|(n, _)| !matches!(n.as_str(), "PerSpace" | "PerUser" | "MaxConfidentiality"))
@@ -1051,13 +1062,38 @@ impl<'a> Checker<'a, '_> {
                 let reason = self.member(obj, "reason", s)?;
                 self.reason(&reason, s)?
             }
+            ("every", [] | [_], [period, verb, event]) => {
+                let T::Verb(input) = self.expr(verb, None)? else {
+                    return Err(self.error(s, "LANG-146 requires a verb reference"));
+                };
+                self.checked(event, &(*input).clone().optional())?;
+                // The lowering reads the period from the source.
+                self.expr(period, None)?;
+                T::record([
+                    ("error", T::String.optional()),
+                    ("pending", T::Bool),
+                    ("result", ts.first().cloned().unwrap_or(T::Bool).optional()),
+                ])
+            }
             ("once", [] | [_], [verb, event, ..]) if args.len() <= 3 => {
                 let T::Verb(input) = self.expr(verb, None)? else {
                     return Err(self.error(s, "LANG-136 requires a verb reference"));
                 };
                 self.checked(event, &(*input).clone().optional())?;
-                if let Some(key) = args.get(2) {
-                    self.expr(key, None)?;
+                if let Some(options) = args.get(2) {
+                    let ty = self.expr(options, None)?;
+                    for (name, field) in ty.fields().into_iter().flatten() {
+                        match name.as_str() {
+                            "key" => (),
+                            "at" => {
+                                let instant = T::Temporal(Temporal::Instant).optional();
+                                if !self.assignable(&field.ty, &instant)? {
+                                    self.require(&field.ty, &T::Number.optional(), s)?
+                                }
+                            }
+                            _ => return Err(self.error(s, "once takes the options key and at")),
+                        }
+                    }
                 }
                 T::record([
                     ("error", T::String.optional()),

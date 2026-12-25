@@ -1287,11 +1287,16 @@ impl Machine<'_, '_, '_> {
                 rule,
                 event,
                 key,
-                owner,
+                options: IssueOptions { owner, at },
             } => {
                 use commonfabric_core_ir::identity::Id;
                 let event = self.frozen_arg(frame, *event)?;
                 let key = self.frozen_arg(frame, *key)?;
+                let at = match at {
+                    Some(at) => Some(self.frozen_arg(frame, *at)?),
+                    None => None,
+                };
+                let time = at.as_ref().map(|at| crate::issues::time(&at.value));
                 let owner = if let Some(slot) = owner {
                     let row = self.arg(frame, *slot)?;
                     let Value::Reference(Reference::Row(key)) = &*row.value else {
@@ -1307,31 +1312,35 @@ impl Machine<'_, '_, '_> {
                 else {
                     return Err(Failure::invalid_plan());
                 };
-                let marker = crate::issues::marker(
-                    self.environment.identity,
-                    instance,
-                    site,
-                    owner,
-                    (scope == Scope::PerUser).then(|| self.environment.session.principal_key()),
-                    &key.value,
-                )
+                let identity = self.environment.identity;
+                let trigger = &self.plan.rules[rule].trigger;
+                let repeats = matches!(trigger, RuleTrigger::Schedule { .. });
+                let marker = if repeats {
+                    crate::issues::periodic(identity, instance, site)
+                } else {
+                    let user =
+                        (scope == Scope::PerUser).then(|| self.environment.session.principal_key());
+                    crate::issues::marker(identity, instance, site, owner, user, &key.value)
+                }
                 .map_err(|_| Failure::invalid_value())?;
                 let row = crate::RowKey {
                     relation: RelationId(rule.0),
                     id: marker,
                 };
-                if let Some(prior) = world
+                let sends = world.issues.as_ref().filter(|p| p.rule == *rule);
+                // An event of a period does not depend on the one before it.
+                let sent = world
                     .rows
                     .get(&row)
-                    .filter(|_| self.environment.in_scope(&row))
-                {
+                    .filter(|_| self.environment.in_scope(&row) && !(repeats && sends.is_some()));
+                if let Some(prior) = sent {
                     self.use_read_label(&prior.existence)?;
                     if let Some(out) = prior.fields.get(&FieldId(11)) {
                         self.use_read_label(&out.label)?;
                         return Ok(Some(Slot::immutable(self.with_branch(out.clone())?)));
                     }
-                } else if let Some(pending) = &world.issues
-                    && pending.rule == *rule
+                } else if let Some(pending) = sends
+                    && time != Some(None)
                     && !matches!(&*event.value, Value::Undefined)
                 {
                     let mut event = match &*event.value {
@@ -1340,11 +1349,13 @@ impl Machine<'_, '_, '_> {
                     };
                     let used = self.operation_label()?;
                     event.label = Self::join(self.labels, &event.label, &used)?;
-                    pending
-                        .events
-                        .borrow_mut()
-                        .entry(marker)
-                        .or_insert((owner, event));
+                    let candidate = crate::issues::Candidate {
+                        owner,
+                        at: time.flatten(),
+                        event,
+                    };
+                    let mut events = pending.events.borrow_mut();
+                    events.entry(marker).or_insert(candidate);
                 }
                 Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
             }

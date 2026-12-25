@@ -371,7 +371,7 @@ const stamp=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=stamp(s);
  return {send, tasks:s.tasks.map(task=>{
- const saved=once(send,task.ready?{text:task.text}:undefined,task.version);
+ const saved=once(send,task.ready?{text:task.text}:undefined,{key:task.version});
  const run=agent<{answer:string}>({prompt:[task.text,"Please summarize"],inputs:{task:task,tasks:s.tasks},key:task.version,progress:true});
  return {saved:saved.pending, pending:run.pending,answer:run.result?.answer};
  })};
@@ -389,6 +389,16 @@ fn rejects_an_empty_agent_prompt_array() {
 }
 
 #[test]
+fn a_key_outside_the_options_is_refused() {
+    let source = TASKS.replace("{key:task.version})", "task.version)");
+    let response = format!("{:?}", compile(&source));
+    assert!(
+        response.contains("write the options as an object literal"),
+        "{response}"
+    );
+}
+
+#[test]
 fn t_lang_30() {
     let compiled = accepted(TASKS);
     let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
@@ -403,12 +413,15 @@ fn t_lang_30() {
     assert_eq!(plan.effects.len(), 1);
     assert!(!plan.effects.values().next().unwrap().repeatable);
     for bad in [
-        "once(send,{text:task.text},s.tasks)",
+        "once(send,{text:task.text},{key:s.tasks})",
+        "once(send,{text:task.text},{at:task.text})",
+        "once(send,{text:task.text},{at:Temporal.PlainDate.from('2027-01-02')})",
+        "once(send,{text:task.text},{after:task.version})",
         "once(task.text,{text:task.text})",
         "once(send,{text:s.stamp})",
     ] {
         let source = TASKS.replace(
-            "once(send,task.ready?{text:task.text}:undefined,task.version)",
+            "once(send,task.ready?{text:task.text}:undefined,{key:task.version})",
             bad,
         );
         assert!(
@@ -421,6 +434,19 @@ fn t_lang_30() {
             ),
             "{bad}"
         );
+    }
+    let timed = |options: &str| TASKS.replace("{key:task.version})", options);
+    for options in [
+        "{at:task.version})",
+        "{at:task.ready?task.version:undefined,key:task.version})",
+        "{at:Temporal.Instant.fromEpochMilliseconds(task.version),key:Temporal.Instant.from('2027-01-02T03:04Z')})",
+    ] {
+        let timed = decode_executable(&accepted(&timed(options)).plan_bytes).unwrap();
+        assert!(timed.functions.iter().any(|f| {
+            f.body.contains_op(
+                |op| matches!(op, Operation::Issue { options, .. } if options.at.is_some()),
+            )
+        }));
     }
     // The verifier checks the link even if the plan did not come from
     // this compiler. A writer rule cannot be redirected to another sink.
@@ -444,10 +470,105 @@ fn t_lang_30() {
         }
     )));
     let scoped = TASKS.replace(
-        "once(send,task.ready?{text:task.text}:undefined,task.version)",
+        "once(send,task.ready?{text:task.text}:undefined,{key:task.version})",
         "once<PerUser<boolean>>(send,{text:s.stamp})",
     );
     accepted(&scoped.replace("agent<{answer:string}>", "agent<PerUser<{answer:string}>>"));
+}
+
+const CHECKS: &str = r#"import { pattern, once, every, handler, type PerUser, type PatternState } from "@commonfabric/pattern-language";
+interface State { tasks:{text:string}[]; last:string }
+const check=handler<{text:string},State>(({text},s)=>{s.last=text;});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=check(s);
+ const run=every({hours:1,minutes:30},send,{text:s.last});
+ return {send,pending:run.pending,failed:run.error,done:run.result,tasks:s.tasks.map(task=>({text:task.text}))};
+});"#;
+
+#[test]
+fn a_period_is_a_rule_with_a_schedule_and_one_event_for_each_instance() {
+    let plan = decode_executable(&accepted(CHECKS).plan_bytes).unwrap();
+    let [(id, rule)] = Vec::from_iter(&plan.rules)[..] else {
+        panic!("{:?}", plan.rules)
+    };
+    assert_eq!(rule.trigger, RuleTrigger::Schedule { minutes: 90 });
+    assert!(matches!(
+        rule.principal,
+        RulePrincipal::Writer {
+            scope: Scope::PerSpace,
+            agent: false,
+            ..
+        }
+    ));
+    let verify = |edit: &dyn Fn(&mut RuleDef)| {
+        let mut plan = plan.clone();
+        edit(plan.rules.get_mut(id).unwrap());
+        commonfabric_core_verify::verify_plan(&plan).is_ok()
+    };
+    assert!(verify(&|_| {}));
+    for minutes in [0, u64::MAX] {
+        assert!(!verify(
+            &|rule| rule.trigger = RuleTrigger::Schedule { minutes }
+        ));
+    }
+    // A period has one event for the whole instance.
+    let once = decode_executable(
+        &accepted(&TASKS.replace("task.ready?{text:task.text}:undefined", "{text:task.text}"))
+            .plan_bytes,
+    )
+    .unwrap();
+    for id in once.rules.keys() {
+        let mut plan = once.clone();
+        plan.rules.get_mut(id).unwrap().trigger = RuleTrigger::Schedule { minutes: 1 };
+        assert!(commonfabric_core_verify::verify_plan(&plan).is_err());
+    }
+}
+
+#[test]
+fn a_period_is_a_literal_of_at_least_one_minute_in_the_body_of_a_pattern() {
+    let call = "every({hours:1,minutes:30},send,{text:s.last})";
+    for (period, minutes) in [("{minutes:1}", 1), ("{hours:24}", 1_440)] {
+        let source = CHECKS.replace("{hours:1,minutes:30}", period);
+        let plan = decode_executable(&accepted(&source).plan_bytes).unwrap();
+        let rule = plan.rules.values().next().unwrap();
+        assert_eq!(rule.trigger, RuleTrigger::Schedule { minutes });
+    }
+    for (bad, message) in [
+        (
+            "every({minutes:0},send,{text:s.last})",
+            "at least one minute",
+        ),
+        ("every({},send,{text:s.last})", "at least one minute"),
+        (
+            "every({minutes:150119987580},send,{text:s.last})",
+            "at most 150,119,987,579 minutes",
+        ),
+        (
+            "every({minutes:0.5},send,{text:s.last})",
+            "whole hours and minutes",
+        ),
+        (
+            "every({days:1},send,{text:s.last})",
+            "`hours` and `minutes`",
+        ),
+        (
+            "every({hours:s.tasks.length},send,{text:s.last})",
+            "literal numbers",
+        ),
+        (
+            "every<PerUser<boolean>>({hours:1},send,{text:s.last})",
+            "no scope",
+        ),
+    ] {
+        let response = format!("{:?}", compile(&CHECKS.replace(call, bad)));
+        assert!(response.contains(message), "{bad}: {response}");
+    }
+    let inside = CHECKS.replace(
+        "text:task.text",
+        "text:task.text,again:every({hours:1},send,{text:task.text}).pending",
+    );
+    let response = format!("{:?}", compile(&inside));
+    assert!(response.contains("outside of callbacks"), "{response}");
 }
 
 fn tasks_plan() -> ExecutablePlan {
@@ -756,7 +877,7 @@ fn a_new_query_leaves_the_rule_of_an_earlier_request_alone() {
 #[test]
 fn a_request_for_each_row_that_only_a_function_reads_has_a_query() {
     let each = r#"
-    const each = s.orders.map((order) => once(send, { text: order.text }, order.text));
+    const each = s.orders.map((order) => once(send, { text: order.text }, { key: order.text }));
     return { send, tell, "#;
     let source = SILENT.replace("\n    return { send, tell, ", each).replace(
         "EXPORTS",
@@ -1019,7 +1140,7 @@ export const Reviews=pattern((s:PatternState<State>)=>{
  const save=classify(s);
  return {save, reviews:s.reviews.map(review=>{
   const answer=generateObject<Topic>({prompt:review.text});
-  const saved=once(save,answer.result?{review,topic:answer.result.topic}:undefined,review.text);
+  const saved=once(save,answer.result?{review,topic:answer.result.topic}:undefined,{key:review.text});
   return {topic:review.topic,waiting:saved.pending};
  })};
 });"#;
@@ -1028,7 +1149,7 @@ export const Reviews=pattern((s:PatternState<State>)=>{
 fn t_effect_9_a_request_per_row_is_one_rule() {
     let source = REVIEWS
         .replace(
-            "  const saved=once(save,answer.result?{review,topic:answer.result.topic}:undefined,review.text);\n",
+            "  const saved=once(save,answer.result?{review,topic:answer.result.topic}:undefined,{key:review.text});\n",
             "",
         )
         .replace("saved.pending", "answer.pending");
@@ -1258,7 +1379,7 @@ const store=handler<{text:string},State>(({text},s)=>{s.summary=text;});
 export const Note=pattern((s:PatternState<State>)=>{
  const save=store(s);
  const answer=generateText({prompt:s.title});
- const saved=once(save,answer.result?{text:answer.result}:undefined,s.title);
+ const saved=once(save,answer.result?{text:answer.result}:undefined,{key:s.title});
  return {save,summary:s.summary,waiting:saved.pending};
 });"#;
     accepted(source);

@@ -214,16 +214,20 @@ fn handler_name<'a>(
     last_name(graph, file, state, handler)
 }
 
-/// What a request calls. Only `once` names a handler.
+/// What a request calls. Only `once` and `every` name a handler.
 pub(super) fn request_target<'a>(
     graph: &Graph<'a, '_>,
     owner: &Owner,
     call: &'a CallExpression<'a>,
     operation: &str,
 ) -> String {
-    let handler = (operation == "once")
-        .then(|| call.arguments.first()?.as_expression())
-        .flatten()
+    let verb = match operation {
+        "once" => call.arguments.first(),
+        "every" => call.arguments.get(1),
+        _ => None,
+    };
+    let handler = verb
+        .and_then(|verb| verb.as_expression())
         .and_then(|verb| handler_name(graph, owner.file, owner.state, verb));
     match handler {
         Some(handler) => format!("{operation}:{handler}"),

@@ -3,6 +3,7 @@ use std::{cell::RefCell, collections::BTreeSet};
 use super::{reasons::*, *};
 
 mod charges;
+mod issues;
 mod members;
 mod requests;
 

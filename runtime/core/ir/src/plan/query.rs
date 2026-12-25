@@ -570,7 +570,7 @@ tagged! {
     RuleTrigger {
         0 => Change,
         1 => Demand { view: ViewId },
-        2 => Schedule { schedule: Text },
+        2 => Schedule { minutes: u64 },
         3 => Freshness { seconds: u64 },
     }
 }

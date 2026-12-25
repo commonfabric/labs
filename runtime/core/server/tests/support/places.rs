@@ -919,7 +919,7 @@ fn outer(shape: &Described, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) 
   const {name}_rule = once(
     notice_{name}_,
     {name} === undefined ? undefined : {{ value: {name} }},
-    {name} ?? 0,
+    {{ key: {name} ?? 0 }},
   );
 "
         );

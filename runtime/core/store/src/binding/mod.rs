@@ -6,10 +6,13 @@ mod checkpoint;
 mod columns;
 pub(crate) use columns::LaterColumns;
 mod connection;
+mod due;
 pub(crate) mod files;
+pub use due::{DueEvent, next_due_at};
+pub(crate) use due::{event_sent, note_calls};
 mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
-pub use origins::EngineIntent;
+pub use origins::{Began, EngineIntent};
 mod parked;
 #[cfg(target_os = "linux")]
 mod portions;
@@ -365,6 +368,7 @@ impl Catalog {
         let executable = encode_executable(plan)?;
         let hash = executable_hash(plan)?;
         retain_plan_frame(db, hash, &executable)?;
+        due::note_calls(db, hash, plan)?;
         Ok(hash)
     }
 

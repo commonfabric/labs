@@ -1350,8 +1350,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (LANG-46). The event is sent once for each instance and call site, for each
   row where the call is inside a `map` over a collection, for each user where
   the call is in the user scope, and for each value of `key` where a third
-  argument gives one, as `once(verb, event, key)`. A key is a scalar, a
-  reference, or a record of those. A call has a scope, as a field has
+  argument gives one, as `once(verb, event, { key })`. A key is a scalar, a
+  reference, or a record of those. The same argument can hold the time before
+  which the event is not sent (LANG-145). A call has a scope, as a field has
   (LANG-12). It is in the space scope unless a scope type wraps its result
   type argument, as `once<PerUser<Result>>(verb, event)`. A space-scope call
   whose event reads a field of the user scope is a compile error that offers
@@ -1388,6 +1389,48 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   session-scope or a presence field is a compile error (CLIENT-56). So is
   `once` in a handler, which sends a verb an event by calling it (LANG-41).
   The spelling is a placeholder.
+- **LANG-145.** `once(verb, event, { at })` sends the event no earlier than
+  the time `at`, which is a `Temporal.Instant` (LANG-165) or a number of
+  milliseconds since the start of 1970 in UTC. The time is an expression, as
+  the event is, and while it is `undefined` nothing is sent. A time that has
+  passed when the call first has it sends the event at once. Until the event
+  is sent, a change of `at` replaces the time, and what is sent is the event
+  the call has when it is sent. A call whose event, time, or row is gone by
+  then sends nothing. After the event is sent, another time under the same key
+  sends nothing, so an author who wants an event for each new time makes the
+  time the key as well. A date counts as a scalar there. The call's value
+  reads as pending until the event is sent. Nobody has to be connected at that
+  time, and the space need not be loaded. An event whose time passed while no
+  server ran is sent once, when one runs. The event runs as an event of the
+  call without a time does: as the creator of the instance, or in the user
+  scope as its user, whoever set the time
+  ([VIEW-90](07-queries-views-and-rules.md#rules)).
+
+  An invented example:
+
+  ```text
+  tasks.map((task) => {
+    once(remind, { task }, { at: task.due, key: task.due });
+    return <li>{task.title}</li>;
+  })
+  ```
+
+- **LANG-146.** `every(period, verb, event)` sends `event` to `verb` once in
+  each period for as long as the instance exists. `period` is a literal record
+  of whole `hours` and `minutes`, which are added. The shortest period is one
+  minute. The longest is 150,119,987,579 minutes, because its milliseconds have
+  to fit an exact number. Any other is a compile error. The first event is sent one
+  period after the instance was created, and each later one at a multiple of
+  the period from that time. An upgrade that adds the call or changes its
+  period starts the times anew. Where several came due while none could be
+  sent, one is sent. An event that is `undefined` at the time, or that cannot
+  be computed, is not sent, and the next time is unchanged. The event runs as
+  the creator of the instance (VIEW-90), so the call takes no scope. The call's
+  value holds the `result` or the `error` of the latest event, and is pending
+  until the first has settled. `every` is written in the body of a pattern and
+  not inside a `map`. A period has no days, because the days of a calendar are
+  not all equally long. A date that a calendar decides, such as the first of a
+  month, is a time the pattern computes and gives to `once`.
 - **LANG-137.** `agent<Result>(request)` asks an agent harness for a run and
   reads as a generation reads (LANG-65): pending, then a value of `Result`, or
   an error. It differs from `generateObject` in where the work is done. A

@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     directory::{
         catalog::{PendingRule, RuleCut},
-        restore::{self, DeferredScan, Holder},
+        restore::{self, DeferredScan, Holder, IssueWriter},
         routing::{HeldBy, RuleWriter},
     },
     exec_core::reads_call,
@@ -27,12 +27,19 @@ use std::{
 };
 
 mod settled;
+mod timed;
 pub(in crate::directory::application) use settled::{RuleKey, Settled};
 
-/// The identity, row, argument and label of each event, and the rows that failed,
+/// The identity, row, time, argument and label of each event, and the rows that failed,
 /// in a form that does not depend on the dictionary that numbered the labels.
 type Comparable = (
-    Vec<(Id, Option<Id>, Option<Stored>, Option<FactoredLabel>)>,
+    Vec<(
+        Id,
+        Option<Id>,
+        Option<i64>,
+        Option<Stored>,
+        Option<FactoredLabel>,
+    )>,
     Vec<(Id, Failure)>,
 );
 
@@ -47,15 +54,94 @@ fn comparable(
     let event = |e: &issues::Event| {
         let value = client::encode_field(plan, argument, &e.value).ok();
         let label = labels.resolve(&e.value.label).ok().cloned();
-        (e.marker, e.owner, value, label)
+        (e.marker, e.owner, e.at, value, label)
     };
     let events = sent.events.iter().map(event).collect();
     Ok((events, sent.failed.clone()))
 }
 
+/// What the space knows of the instances whose calls still have to be evaluated.
+/// The store notes them, so it is lost with the space's memory without harm.
+#[derive(Default)]
+pub(in crate::directory) struct Unevaluated {
+    /// Whether a turn follows that evaluates them.
+    scheduled: bool,
+    /// The instances with an event over its allowance: the count of changes
+    /// that the last evaluation saw, and when the allowance renews. There is no
+    /// time where this build refuses the plan. Then an upgrade of the instance
+    /// or another build has it evaluated (LIFE-98).
+    held: BTreeMap<[u8; 32], (i64, Option<u64>)>,
+    /// Whether a call or an event waits for another build. The next start of the
+    /// server then opens the space.
+    pub(in crate::directory) refused: bool,
+}
+
+/// What asks again, once the rate allows it, for requests that a person's act
+/// asked for.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Again {
+    /// The scan with this ingress.
+    Scan(u64),
+    /// The rules that a change of this space causes. A later change of the space
+    /// takes the place of the one before it.
+    Rules(SpaceId),
+}
+
+/// The requests over the rate that people wait to ask for, by their names in every
+/// freshness interval. Another evaluation can make one of them first (VIEW-90).
+#[derive(Default)]
+pub(in crate::directory) struct Asking(BTreeMap<Again, (PrincipalId, BTreeSet<[u8; 32]>)>);
+
+impl Asking {
+    fn set(&mut self, by: Again, person: PrincipalId, requests: BTreeSet<[u8; 32]>) {
+        if requests.is_empty() {
+            self.0.remove(&by);
+        } else {
+            self.0.insert(by, (person, requests));
+        }
+    }
+
+    /// Who waits to ask for which of `requests`, which are given by name.
+    pub(in crate::directory) fn of(
+        &self,
+        requests: &BTreeMap<[u8; 32], [u8; 32]>,
+    ) -> Vec<(PrincipalId, BTreeSet<[u8; 32]>)> {
+        let asked = |(person, asked): &(PrincipalId, BTreeSet<_>)| {
+            let own = requests.iter().filter(|(name, _)| asked.contains(*name));
+            (*person, own.map(|(_, request)| *request).collect())
+        };
+        self.0.values().map(asked).collect()
+    }
+}
+
+/// What led to an evaluation.
+#[derive(Clone, Copy)]
+struct Chain<'a> {
+    began: Began,
+    /// The person whose own events the evaluation sends, unless nobody may start
+    /// them now. After a time these are only the ones that its chain made due.
+    person: Option<Person<'a>>,
+}
+
+#[derive(Default)]
 struct LocalScan {
-    batch: u64,
+    /// The commit that caused the scan. A wake has none.
+    batch: Option<u64>,
+    /// The time by which a wake sends events, and their rules. The clock can
+    /// have moved back since.
+    time: Option<(i64, BTreeSet<u32>)>,
     retained: Option<DeferredScan>,
+    /// Collects the runs that are due and the requests that they wait for. The
+    /// evaluation then sends nothing.
+    noting: Option<BTreeSet<[u8; 32]>>,
+    /// What an earlier evaluation collected so. A time's chain leaves it to a
+    /// person's change.
+    before: BTreeSet<[u8; 32]>,
+    /// The requests that a time's chain asks for again, because one was over
+    /// the rate.
+    requests: BTreeSet<[u8; 32]>,
+    /// The requests over the rate that a person's act asks for.
+    asking: BTreeSet<[u8; 32]>,
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
     failed: BTreeSet<u32>,
@@ -151,6 +237,15 @@ fn runs(plan: &ExecutablePlan, personal: bool, scoped: impl Fn(Scope) -> bool) -
 // requires its live chain and can never recover as an unrestricted writer.
 const ISSUE_SCAN: u32 = u32::MAX - 4;
 const RESTRICTED_SCAN: u32 = u32::MAX - 3;
+/// The scan of a chain that a time began, after its event or an answer.
+const TIMED_SCAN: u32 = u32::MAX - 5;
+
+fn scan_of((person, peer): Person<'_>) -> (PrincipalId, u32) {
+    match RuleWriter::new(person, peer).session {
+        Some(_) => (person, RESTRICTED_SCAN),
+        None => (person, ISSUE_SCAN),
+    }
+}
 
 impl Live {
     pub(super) fn stage_issues(
@@ -162,7 +257,102 @@ impl Live {
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
         let plan = (&**installed.plan, installed.hash);
-        self.stage_issue_scan(source, person, instance, plan, overlay)
+        self.stage_issue_scan(source, scan_of(person), instance, plan, overlay)
+    }
+
+    /// As `stage_issues`, for an answer that a chain waited for. A chain that a
+    /// time began does not start the runs that are due without the answer.
+    pub(super) fn stage_answer(
+        mut self,
+        source: &QueuedEvent,
+        began: Began,
+        (instance, installed): ([u8; 32], &InstancePlan),
+        overlay: &mut EventOverlay,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, bool)> {
+        let plan = (&**installed.plan, installed.hash);
+        let staged = if began.by_time {
+            let before;
+            (self, before) = self.note_due(began, (instance, installed), settings)?;
+            self.stage_timed((source, began), instance, plan, before, overlay)?
+        } else {
+            self.stage_issue_scan(
+                source,
+                scan_of((began.person, None)),
+                instance,
+                plan,
+                overlay,
+            )?
+        };
+        Ok((self, staged))
+    }
+
+    /// Has the chain of `began` go on after the commit of `source`. The scan's
+    /// record names what the chain leaves to a person's change. It is written
+    /// before the commit, so it is there after a stop of the server.
+    fn stage_timed(
+        &mut self,
+        (source, began): (&QueuedEvent, Began),
+        instance: [u8; 32],
+        plan: (&ExecutablePlan, PlanHash),
+        before: BTreeSet<[u8; 32]>,
+        overlay: &mut EventOverlay,
+    ) -> HostResult<bool> {
+        let scan = (began.person, TIMED_SCAN);
+        if !self.stage_issue_scan(source, scan, instance, plan, overlay)? {
+            return Ok(false);
+        }
+        if let Some(next) = overlay.rule_firings.last() {
+            let record = DeferredScan {
+                before,
+                ..DeferredScan::new(RuleWriter::of_chain(began))
+            };
+            restore::defer_scan(self.core.store().path(), next.ingress, &record)?;
+        }
+        Ok(true)
+    }
+
+    /// The server's own session for the person of a time's chain.
+    fn own_session(&mut self, instance: [u8; 32], person: PrincipalId) -> HostResult<Arc<Peer>> {
+        match self.creator(instance)? {
+            Some((creator, peer)) if creator == person => Ok(peer),
+            _ => Peer::detached(person),
+        }
+    }
+
+    /// Finds the `agent` calls that are due before a chain goes on that a time
+    /// began. They wait for a person's change.
+    fn note_due(
+        mut self,
+        began: Began,
+        (instance, installed): ([u8; 32], &InstancePlan),
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, BTreeSet<[u8; 32]>)> {
+        let actor = began.person;
+        let agent =
+            |rule: &RuleDef| matches!(rule.principal, RulePrincipal::Writer { agent, .. } if agent);
+        if !installed.plan.rules.values().any(agent)
+            || !self.core.role(actor).is_some_and(Role::can_write)
+            || !reads_instance(
+                &mut self.reader.borrow_mut(),
+                Id::from_bytes(instance),
+                actor,
+            )?
+        {
+            return Ok((self, BTreeSet::new()));
+        }
+        let mut scan = LocalScan {
+            noting: Some(BTreeSet::new()),
+            ..Default::default()
+        };
+        let peer = self.own_session(instance, actor)?;
+        let chain = Chain {
+            began,
+            person: Some((actor, Some(&peer))),
+        };
+        let local = (Some(&mut scan), None);
+        self = (self.evaluate_issues(chain, (instance, installed), None, local, settings)?).0;
+        Ok((self, scan.noting.unwrap_or_default()))
     }
 
     /// Scans the state that a creation writes. The event of a `once` in the
@@ -178,13 +368,13 @@ impl Live {
         let Some((instance, plan)) = effects.created() else {
             return Ok(false);
         };
-        self.stage_issue_scan(source, person, instance, plan, overlay)
+        self.stage_issue_scan(source, scan_of(person), instance, plan, overlay)
     }
 
     fn stage_issue_scan(
         &mut self,
         source: &QueuedEvent,
-        (person, peer): Person<'_>,
+        (person, handler): (PrincipalId, u32),
         instance: [u8; 32],
         (plan, hash): (&ExecutablePlan, PlanHash),
         overlay: &mut EventOverlay,
@@ -197,11 +387,6 @@ impl Live {
         {
             return Ok(false);
         }
-        let handler = if RuleWriter::new(person, peer).session.is_some() {
-            RESTRICTED_SCAN
-        } else {
-            ISSUE_SCAN
-        };
         self.stage_internal((source, person), instance, hash.0, handler, overlay)?;
         Ok(true)
     }
@@ -227,7 +412,7 @@ impl Live {
         for entry in pending {
             let event = entry.event;
             let target = event.target();
-            if !matches!(target.handler, ISSUE_SCAN | RESTRICTED_SCAN) {
+            if !matches!(target.handler, ISSUE_SCAN | RESTRICTED_SCAN | TIMED_SCAN) {
                 continue;
             }
             let ingress = event.ingress();
@@ -242,12 +427,22 @@ impl Live {
                 .deferred_scan(ingress)?
                 .map(|bytes| rmp_serde::from_slice::<restore::DeferredScan>(&bytes))
                 .transpose()?;
+            // The record of a time's chain is there before its first run.
+            let mut before = BTreeSet::new();
+            let mut requests = BTreeSet::new();
+            if let Some(scan) = &mut retained {
+                before = std::mem::take(&mut scan.before);
+                requests = std::mem::take(&mut scan.requests);
+            }
+            retained = retained.filter(|scan| scan.deadline != 0);
             if let Some(scan) = &retained
                 && retry.is_none()
             {
                 self.application
                     .issue_deadlines
                     .insert(ingress, scan.deadline);
+                let (by, asked) = (Again::Scan(ingress), scan.asking.clone());
+                self.application.asking.set(by, event.principal(), asked);
                 continue;
             }
             let actor = event.principal();
@@ -260,7 +455,8 @@ impl Live {
                 scan.targets.extend(pinned.into_iter().filter(own));
             }
             let mut scan = LocalScan {
-                batch,
+                batch: Some(batch),
+                time: None,
                 unseen: retained
                     .as_ref()
                     .map(|s| s.targets.clone())
@@ -270,12 +466,27 @@ impl Live {
                     .map(|s| s.failed.clone())
                     .unwrap_or_default(),
                 retained,
+                noting: None,
+                before,
+                requests,
+                asking: Default::default(),
                 deferred: Default::default(),
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
-            let peer = peer.filter(|p| p.session.principal == actor && p.active());
-            let writer = RuleWriter::new(actor, peer);
+            let by_time = target.handler == TIMED_SCAN;
+            let own;
+            let (peer, writer) = if by_time {
+                let began = Began {
+                    person: actor,
+                    by_time,
+                };
+                own = self.own_session(target.instance, actor)?;
+                (Some(&*own), RuleWriter::of_chain(began))
+            } else {
+                let peer = peer.filter(|p| p.session.principal == actor && p.active());
+                (peer, RuleWriter::new(actor, peer))
+            };
             // A retry keeps the limits of the session that caused the scan, also
             // after that session has ended.
             let cause = scan.retained.as_ref().map(|scan| scan.writer.clone());
@@ -289,7 +500,7 @@ impl Live {
             // events of the instance run as its creator.
             let admitted = readable
                 && scan.retained.as_ref().is_none_or(|s| s.writer == writer)
-                && (target.handler == ISSUE_SCAN
+                && (target.handler != RESTRICTED_SCAN
                     || peer.is_some_and(|p| {
                         p.access(&self).is_some_and(Role::can_write)
                             && p.verified.live(now()).is_ok()
@@ -307,8 +518,15 @@ impl Live {
             {
                 let fired;
                 let deferred;
+                let chain = Chain {
+                    began: Began {
+                        person: actor,
+                        by_time,
+                    },
+                    person: admitted.then_some((actor, peer)),
+                };
                 (self, fired, deferred) = self.evaluate_issues(
-                    (actor, admitted.then_some((actor, peer))),
+                    chain,
                     (target.instance, &installed),
                     None,
                     (Some(&mut scan), None),
@@ -326,6 +544,8 @@ impl Live {
                     "delivered"
                 };
                 if let Some(deadline) = deferred {
+                    let (by, asked) = (Again::Scan(ingress), scan.asking.clone());
+                    self.application.asking.set(by, actor, asked);
                     restore::defer_scan(
                         self.core.store().path(),
                         ingress,
@@ -334,6 +554,9 @@ impl Live {
                             deadline,
                             targets: scan.deferred,
                             failed: scan.failed,
+                            before: scan.before,
+                            requests: scan.requests,
+                            asking: scan.asking,
                         },
                     )?;
                     self.application.issue_deadlines.insert(ingress, deadline);
@@ -366,6 +589,8 @@ impl Live {
                 restore::release_creator_issues(self.core.store().path(), holder)?;
             }
             self.application.issue_deadlines.remove(&ingress);
+            let by = Again::Scan(ingress);
+            self.application.asking.set(by, actor, BTreeSet::new());
             let mut store = self.core.into_store()?;
             store.write(|w| {
                 commonfabric_core_store::events::complete_internal(
@@ -403,6 +628,8 @@ struct Remote<'a> {
     /// The other spaces that the rules have to read and that had no turn to
     /// give. The rules that need them have not run.
     busy: &'a mut BTreeSet<SpaceId>,
+    /// The requests over the rate that a person's change asks for.
+    asking: &'a mut BTreeSet<[u8; 32]>,
 }
 
 impl Live {
@@ -432,6 +659,7 @@ impl Live {
         let mut unrun = !current;
         let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
+        let mut asking = BTreeSet::new();
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
             let id = instance.instance_id;
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
@@ -439,7 +667,8 @@ impl Live {
             };
             let installed = self.installed_plan(id, row.plan)?;
             let readable = self.reads_instance(id, actor)?;
-            let person = (admitted && readable).then_some((actor, peer));
+            // What was due in this space before a time in the other is not known.
+            let person = (admitted && readable && !writer.by_time).then_some((actor, peer));
             let mut fires = |plan: &ExecutablePlan| {
                 let personal = runs(plan, true, |scope| scope == Scope::PerSpace);
                 unrun |= personal && !admitted;
@@ -464,7 +693,13 @@ impl Live {
             let changed;
             let deferred;
             (self, changed, deferred) = self.evaluate_issues(
-                (actor, person),
+                Chain {
+                    began: Began {
+                        person: actor,
+                        by_time: writer.by_time,
+                    },
+                    person,
+                },
                 (target, &installed),
                 None,
                 (
@@ -474,6 +709,7 @@ impl Live {
                         source: cause.cut.source,
                         held,
                         busy: &mut busy,
+                        asking: &mut asking,
                     }),
                 ),
                 settings,
@@ -482,6 +718,11 @@ impl Live {
             if changed {
                 self.publish_response(target)?;
             }
+        }
+        // Nothing else ends what the last person's change waits for.
+        if current && !writer.by_time {
+            let by = Again::Rules(cause.cut.source);
+            self.application.asking.set(by, actor, asking);
         }
         if let Some(at) = retry {
             return Ok((self, Some(RuleRetry::At(at)), busy));
@@ -606,7 +847,13 @@ impl Live {
         }
         let actor = peer.session.principal;
         let (mut live, changed, held) = self.evaluate_issues(
-            (actor, Some((actor, Some(peer)))),
+            Chain {
+                began: Began {
+                    person: actor,
+                    by_time: false,
+                },
+                person: Some((actor, Some(peer))),
+            },
             (instance, installed),
             Some(view),
             (None, None),
@@ -616,6 +863,133 @@ impl Live {
             live.publish_response(instance)?;
         }
         Ok((live, changed, held))
+    }
+
+    /// Returns when to evaluate the instances that were made or changed by
+    /// something else than their own events, if there are any.
+    pub(in crate::directory) fn instances_due(&self) -> HostResult<Option<u64>> {
+        let store = self.core.store();
+        if !store.has_unevaluated()? {
+            return Ok(None);
+        }
+        let held = &self.application.unevaluated.held;
+        let notes = store.unevaluated_instances()?.into_iter();
+        Ok(notes
+            .filter_map(|(id, changes)| match held.get(&id) {
+                Some((seen, at)) if *seen == changes => *at,
+                _ => Some(now()),
+            })
+            .min())
+    }
+
+    /// Has the calls of those instances evaluated in a turn that follows this one.
+    pub(in crate::directory) fn start_instances(&mut self) -> HostResult<()> {
+        if self.application.unevaluated.scheduled
+            || self.instances_due()?.is_none_or(|at| at > now())
+        {
+            return Ok(());
+        }
+        // Without a runtime for the tasks, the space is woken again for this.
+        if let Some(directory) = self.application.directory.upgrade()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            self.application.unevaluated.scheduled = true;
+            let space = self.core.space_id();
+            directory.schedule_issue(space, HeldBy::Instances, now(), Default::default());
+        }
+        Ok(())
+    }
+
+    /// Evaluates the calls of those instances, or of a portion of them. No
+    /// person's act starts this, so a call that runs as a person waits for one.
+    /// Returns when to go on with those where the allowance of a rule was used up.
+    pub(in crate::directory) fn evaluate_instances(
+        mut self,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, Option<u64>)> {
+        // A change of the members can note many instances.
+        const PORTION: usize = 32;
+        let time = now();
+        let unevaluated = &mut self.application.unevaluated;
+        unevaluated.scheduled = false;
+        let waits = |(id, changes): &([u8; 32], i64)| {
+            let held = unevaluated.held.get(id);
+            held.is_some_and(|(seen, at)| seen == changes && at.is_none_or(|at| at > time))
+        };
+        let mut notes = self.core.store().unevaluated_instances()?;
+        notes.retain(|note| !waits(note));
+        notes.truncate(PORTION);
+        let mut done = Vec::new();
+        let mut next = None;
+        for (instance, changes) in notes {
+            let id = Id::from_bytes(instance);
+            let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
+            let installed = match row {
+                Some(row) => self.installed_plan(id, row.plan)?,
+                None => Delayed::Gone,
+            };
+            if matches!(installed, Delayed::Refused) {
+                let unevaluated = &mut self.application.unevaluated;
+                unevaluated.held.insert(instance, (changes, None));
+                unevaluated.refused = true;
+                continue;
+            }
+            let installed = installed.ready();
+            let mut retry = None;
+            if let Some(installed) = installed {
+                let changed;
+                let place = (instance, &installed);
+                let began = self.began_by_time(instance, None);
+                let chain = Chain {
+                    began,
+                    person: None,
+                };
+                (self, changed, retry) =
+                    self.evaluate_issues(chain, place, None, (None, None), settings)?;
+                if changed {
+                    self.publish_unasked(instance, chain.began)?;
+                }
+            }
+            let held = &mut self.application.unevaluated.held;
+            match retry {
+                Some(at) => {
+                    held.insert(instance, (changes, Some(at)));
+                }
+                None => {
+                    held.remove(&instance);
+                    done.push((instance, changes));
+                }
+            }
+            next = next.into_iter().chain(retry).min();
+        }
+        if !done.is_empty() {
+            self = self.change_store(settings, |store| Ok(store.evaluated_instances(&done)?))?;
+            // A person can have the access again that an event of theirs needs.
+            let time = self.issue_time();
+            let overdue = self.core.store().events_due_by(time)?;
+            if overdue.iter().any(|due| due.user.is_some())
+                && let Some(directory) = self.application.directory.upgrade()
+            {
+                directory.wake_by(self.core.space_id(), time)?;
+            }
+        }
+        Ok((self, next))
+    }
+
+    /// A chain that no act of a person began. Its events run as `person`, or as
+    /// the creator of the instance.
+    fn began_by_time(&self, instance: [u8; 32], person: Option<PrincipalId>) -> Began {
+        let creator = self.core.instance_creator(Id::from_bytes(instance));
+        Began {
+            person: person.or(creator).unwrap_or(PrincipalId(instance)),
+            by_time: true,
+        }
+    }
+
+    /// Publishes what an event of such a chain changed.
+    fn publish_unasked(&mut self, instance: [u8; 32], began: Began) -> HostResult<()> {
+        self.application.response_writer = Some(RuleWriter::of_chain(began));
+        self.publish_response(instance)
     }
 
     /// Tells the operator that a rule, or some rows of its list, did not run for
@@ -708,6 +1082,16 @@ impl Live {
         Some((projected, sent))
     }
 
+    /// The time by which events are due, in milliseconds since the start of
+    /// 1970.
+    fn issue_time(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(at) = self.application.issue_time {
+            return at as i64;
+        }
+        now() as i64
+    }
+
     /// The creator of `instance` and the server's own session for them, while
     /// they may write to the space and read the instance.
     fn creator(&mut self, instance: [u8; 32]) -> HostResult<Option<(PrincipalId, Arc<Peer>)>> {
@@ -730,17 +1114,20 @@ impl Live {
     }
 
     /// Evaluates the trigger queries and sends the events that have no marker.
-    /// The event of the person who `began` the chain led to the evaluation. They
-    /// are also the `person` whose own events it sends, unless they may not write.
     fn evaluate_issues(
         mut self,
-        (began, person): (PrincipalId, Option<Person<'_>>),
+        Chain { began, person }: Chain<'_>,
         (instance, installed): ([u8; 32], &InstancePlan),
         view: Option<ViewId>,
         (mut local, mut remote): (Option<&mut LocalScan>, Option<Remote<'_>>),
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
-        let source = local.as_ref().map(|scan| scan.batch);
+        let source = local.as_ref().and_then(|scan| scan.batch);
+        let time = local.as_ref().and_then(|scan| scan.time.as_ref());
+        let due_by = time.map(|time| time.0);
+        // Whether a time, or a change of the instance itself, asked for this.
+        let unasked = due_by.is_some() || began.by_time && local.is_none() && remote.is_none();
+        let clock = |live: &Self| due_by.map_or(live.issue_time(), |by| by.max(live.issue_time()));
         let mut retry = None;
         let plan = &installed.plan;
         let verified = plan.verified();
@@ -759,21 +1146,48 @@ impl Live {
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let mut incomplete = BTreeMap::new();
         let mut batches = settled::Batches::default();
-        let mut passes = if checking_withdrawal {
-            Passes::retry(plan)
-        } else {
-            Passes::new(plan)
+        let mut passes = match (checking_withdrawal, due_by) {
+            (true, Some(_)) => Passes::at_time(plan),
+            (true, None) => Passes::retry(plan),
+            _ => Passes::new(plan),
         };
+        let noting = local.as_ref().is_some_and(|scan| scan.noting.is_some());
+        let mut before = local
+            .as_ref()
+            .map(|scan| scan.before.clone())
+            .unwrap_or_default();
+        // The first event that is sent at its time stages the scan in which its
+        // chain goes on.
+        let mut staged = false;
         loop {
             for (&id, rule) in &plan.rules {
                 let RulePrincipal::Writer { scope, agent, .. } = rule.principal else {
                     continue;
                 };
-                if view.is_none() && source.is_none() && scope != Scope::PerSpace {
+                if noting && !agent {
+                    continue;
+                }
+                if let Some(scan) = &local
+                    && let Some((_, rules)) = &scan.time
+                    && !rules.contains(&id.0)
+                {
+                    continue;
+                }
+                if view.is_none() && local.is_none() && scope != Scope::PerSpace {
                     continue;
                 }
                 if view.is_some_and(|v| scope != Scope::PerUser || !reads_call(plan, v, id)) {
                     continue;
+                }
+                // The period of the time that has come, and what it was due at.
+                let mut period = None;
+                if matches!(rule.trigger, RuleTrigger::Schedule { .. }) {
+                    let place = (instance, id);
+                    let time = clock(&self);
+                    (self, period) = self.period_due(place, rule, time, settings)?;
+                    if period.is_none() {
+                        continue;
+                    }
                 }
                 let Some(runner) = runner(&rule.principal, creator, person) else {
                     // The next commit finds the events of the instance again.
@@ -787,14 +1201,16 @@ impl Live {
                 // Some inputs load only for a session that acts as the person alone.
                 let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
                 // A retry owes the events that it was kept for.
-                let settled = if checking_withdrawal {
+                let settled = if checking_withdrawal || period.is_some() {
                     None
                 } else {
                     self.rule_settled((instance, installed), id, actor, &mut batches)?
                 };
-                let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
+                let failed = |live: &mut Self,
+                              local: &mut Option<&mut LocalScan>,
+                              cause: &dyn std::fmt::Display| {
                     live.report_trigger(instance, installed, id, (actor, full), cause, false);
-                    if let Some(scan) = local.as_mut() {
+                    if let Some(scan) = local {
                         scan.failed.insert(id.0);
                     }
                 };
@@ -802,7 +1218,7 @@ impl Live {
                     && !crate::exec_core::cursor::check_loads()
                 {
                     if let Err(failure) = outcome {
-                        failed(&mut self, &failure);
+                        failed(&mut self, &mut local, &failure);
                     }
                     continue;
                 }
@@ -815,7 +1231,7 @@ impl Live {
                     count
                 });
                 let time = now() / 1000;
-                let before = self.application.busy_sources.take();
+                let outer = self.application.busy_sources.take();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let place = (instance, installed);
                     let evaluate =
@@ -830,10 +1246,14 @@ impl Live {
                     }
                     rows
                 })?;
-                let busy = self.application.busy_sources.replace(before);
+                let busy = self.application.busy_sources.replace(outer);
                 if let Some(remote) = &mut remote
                     && self.waits(remote, &busy)
                 {
+                    continue;
+                }
+                if unasked && let Some(at) = self.after_busy(&busy) {
+                    retry = retry.into_iter().chain([at as u64]).min();
                     continue;
                 }
                 self.application.busy_sources.get_mut().extend(busy);
@@ -843,22 +1263,45 @@ impl Live {
                     } else {
                         "the rows could not be loaded without the person's own session"
                     };
-                    failed(&mut self, &cause);
+                    failed(&mut self, &mut local, &cause);
+                    if period.is_some() {
+                        let time = clock(&self);
+                        self = self.next_period((instance, id), time, settings)?;
+                    }
                     continue;
                 };
                 let requests = projected.requests.take();
+                let mut waiting = BTreeSet::new();
                 if let Some(requests) = &requests {
-                    let waiting = requests.take_waiting();
-                    restore::record_causes(self.core.store(), &waiting, began)?;
+                    if agent && began.by_time {
+                        // A retry starts with a pass that only finds what is due.
+                        if noting || passes.depth() == 0 {
+                            let own = local.as_ref().map(|scan| &scan.requests);
+                            let other = |id: &[u8; 32]| own.is_none_or(|own| !own.contains(id));
+                            before.extend(requests.waiting().into_iter().filter(other));
+                        }
+                        requests.leave(&before);
+                    }
+                    waiting = requests.waiting();
+                    let sent = requests.take_waiting();
+                    restore::record_causes(self.core.store(), &sent, began)?;
                 }
                 let Sent {
                     events,
                     failed: rows,
                 } = match sent {
                     Ok(sent) => sent,
+                    Err(failure) if period.is_some() => {
+                        if failure != Failure::Waiting {
+                            failed(&mut self, &mut local, &failure);
+                        }
+                        let time = clock(&self);
+                        self = self.next_period((instance, id), time, settings)?;
+                        continue;
+                    }
                     Err(Failure::Waiting) => continue,
                     Err(failure) => {
-                        failed(&mut self, &failure);
+                        failed(&mut self, &mut local, &failure);
                         // The rows that the query reads decide what it costs.
                         if !checking_withdrawal && matches!(failure, Failure::Bound(..)) {
                             let rule = (instance, installed);
@@ -914,12 +1357,23 @@ impl Live {
                     (self, sent, held) =
                         self.send_for_rule(&reader, (instance, installed), &missing, settings)?;
                     changed |= sent;
+                    if held.is_some() {
+                        let space = &self.application.identity;
+                        let asked = missing.iter().map(|request| request.name(space));
+                        match (&mut local, &mut remote) {
+                            (Some(scan), _) if !began.by_time => scan.asking.extend(asked),
+                            (Some(scan), _) if agent => scan.requests.extend(waiting),
+                            (None, Some(remote)) if !began.by_time => remote.asking.extend(asked),
+                            _ => {}
+                        }
+                    }
                     retry = retry.into_iter().chain(held).min();
                 }
                 let relation = RelationKey {
                     lineage: plan.header.lineage,
                     relation: RelationId(id.0),
                 };
+                let by = clock(&self);
                 let time = self.application.sequencing.event_time(self.core.store())?;
                 #[cfg(test)]
                 let time = self.application.issue_time.map_or(time, |at| at as i64);
@@ -927,7 +1381,18 @@ impl Live {
                 // VIEW-69 charges independent intervals for each trigger
                 // class. Refused events consume the same allowance.
                 let mut usage = allowance.usage(id, &projected.world, &projected.labels)?;
+                // Another person's evaluation may miss events of the creator, and
+                // a restricted session those that its limits hide.
+                let returned = (!runner.stopped && full).then(|| {
+                    events
+                        .iter()
+                        .map(|event| *event.marker.as_bytes())
+                        .collect()
+                });
+                let failed = rows.iter().map(|(row, _)| *row.as_bytes()).collect();
                 let mut unmarked = Vec::new();
+                // Whether a later evaluation still has to send an event.
+                let mut left = false;
                 for event in events {
                     let marker = *event.marker.as_bytes();
                     let mut arg = event.value;
@@ -939,23 +1404,36 @@ impl Live {
                     // A returned candidate remains present even if admission
                     // later prevents it from firing. The events that follow
                     // from a retained one appear after it was sent.
+                    let mut excluded = false;
                     if let Some(scan) = local.as_mut()
                         && let Some(retained) = &scan.retained
                     {
                         let key = target.encode();
                         let held = retained.targets.contains(&key);
-                        if passes.excludes(marker, held) || !held && retained.failed.contains(&id.0)
-                        {
+                        excluded = passes.excludes(marker, held)
+                            || !held && retained.failed.contains(&id.0);
+                        // What the retry sent can change an event that waits.
+                        if excluded && event.at.is_none() {
+                            left = true;
                             continue;
                         }
-                        scan.unseen.remove(&key);
+                        if !excluded {
+                            scan.unseen.remove(&key);
+                        }
                     }
-                    if self
-                        .reader
-                        .borrow_mut()
-                        .read(|s| s.get(relation, &marker))?
-                        .is_some()
+                    if period.is_none()
+                        && (self.reader.borrow_mut())
+                            .read(|s| s.get(relation, &marker))?
+                            .is_some()
                     {
+                        continue;
+                    }
+                    if noting {
+                        before.insert(marker);
+                        continue;
+                    }
+                    if agent && before.contains(&marker) {
+                        left = true;
                         continue;
                     }
                     // RULING-PENDING(IDENT-26) Account for the same floor on
@@ -965,34 +1443,72 @@ impl Live {
                         arg.label = projected.labels.join_ids(&arg.label, &bound)?;
                     }
                     let shape = projected.labels.resolve(&arg.label)?.clone();
-                    unmarked.push((target, marker, event.owner, arg, shape));
+                    unmarked.push(timed::Unsent {
+                        target,
+                        marker,
+                        owner: event.owner,
+                        at: event.at,
+                        excluded,
+                        arg,
+                        shape,
+                    });
+                }
+                if period.is_none() {
+                    let found = timed::Found {
+                        place: (instance, installed),
+                        rule: id,
+                        person: firing::personal(&rule.principal).then_some(actor),
+                        returned,
+                        failed,
+                        time: by,
+                    };
+                    let labels = &mut projected.labels;
+                    (self, unmarked) = self.wait_for_time(found, unmarked, labels, settings)?;
                 }
                 assert!(
                     settled.is_none() || unmarked.is_empty(),
                     "CF_CHECK_LOADS: {id:?} was settled with an event to send"
                 );
                 if unmarked.is_empty() {
-                    if settles && !checking_withdrawal {
+                    if period.is_some() {
+                        if !left {
+                            self = self.next_period((instance, id), by, settings)?;
+                        }
+                    } else if settles && !checking_withdrawal {
                         let rule = (instance, installed);
                         self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
                     }
                     continue;
                 }
-                let writers = crate::directory::restore::issue_writers(
-                    self.core.store().path(),
-                    source,
-                    remote.as_ref().map(|remote| remote.cause),
-                    (&writer, passes.depth(), !firing::personal(&rule.principal)),
-                    unmarked.iter().map(|(target, ..)| *target),
-                )?;
-                for ((target, marker, row_owner, arg, shape), (pinned, owns)) in
-                    unmarked.into_iter().zip(writers)
-                {
+                // Any evaluation may send the event of a period, whose time says
+                // whether it was sent.
+                let creator = !firing::personal(&rule.principal);
+                let writers = match period {
+                    Some(_) => vec![(IssueWriter::new(&writer, 1, creator), true)],
+                    None => crate::directory::restore::issue_writers(
+                        self.core.store().path(),
+                        source,
+                        remote.as_ref().map(|remote| remote.cause),
+                        (&writer, passes.depth(), creator),
+                        unmarked.iter().map(|event| event.target),
+                    )?,
+                };
+                for (event, (pinned, owns)) in unmarked.into_iter().zip(writers) {
+                    let timed::Unsent {
+                        target,
+                        marker,
+                        owner: row_owner,
+                        arg,
+                        shape,
+                        ..
+                    } = event;
                     if !owns || firing::personal(&rule.principal) && !pinned.is(&writer) {
+                        left = true;
                         continue;
                     }
                     let depth = pinned.depth.max(1);
                     if passes.leaves(depth) {
+                        left = true;
                         // An event of an earlier pass can still withdraw it.
                         if let Some(scan) = local.as_mut()
                             && let Some(retained) = &scan.retained
@@ -1004,6 +1520,14 @@ impl Live {
                     }
                     let used = usage.entry(shape.clone()).or_default();
                     if !allowance.permits(*used) {
+                        left = true;
+                        if period.is_some() {
+                            if let Some(directory) = self.application.directory.upgrade() {
+                                let at = allowance.renews_at().try_into()?;
+                                directory.wake_by(self.core.space_id(), at)?;
+                            }
+                            continue;
+                        }
                         // The cause owns this key until a later interval or refusal.
                         if let Some(scan) = local.as_mut() {
                             scan.deferred.insert(target.encode());
@@ -1015,13 +1539,15 @@ impl Live {
                     // the refusal, so the call reads as an error (LANG-136).
                     let mut refused = None;
                     let user = did(&actor.0);
+                    // Each time of a period admits an event once.
+                    let key = period.map_or(marker, |at| timed::retry_key(marker, at));
                     loop {
                         self = self.with_ingress()?;
                         let first = refused.is_none();
                         let entry = match self.application.reserved()?.admit(
                             actor,
                             target,
-                            first.then(|| marker.to_vec()),
+                            first.then(|| key.to_vec()),
                             now() as i64,
                             now() as i64,
                         )? {
@@ -1041,12 +1567,12 @@ impl Live {
                         if first {
                             *used += 1;
                         }
-                        let queued = entry.queue(installed.hash.0, vec![], None, time, marker);
+                        let queued = entry.queue(installed.hash.0, vec![], None, time, key);
                         let reviewed = plan.handlers[&rule.handler]
                             .exported_verb
                             .is_some_and(|verb| settings.reviews(installed.hash, verb));
                         let mut observed = shape.clone();
-                        let before = self.application.busy_sources.take();
+                        let outer = self.application.busy_sources.take();
                         let prepared = if let Some((reason, label)) = &refused {
                             observed = label.clone();
                             Err(*reason)
@@ -1071,7 +1597,7 @@ impl Live {
                             observed = execution.used.refusal(&shape, user.clone())?;
                             prepared
                         };
-                        let busy = self.application.busy_sources.replace(before);
+                        let busy = self.application.busy_sources.replace(outer);
                         if let Some(remote) = &mut remote
                             && self.waits(remote, &busy)
                         {
@@ -1079,9 +1605,26 @@ impl Live {
                             let store = self.core.store();
                             restore::unpin_issue(store.path(), remote.cause, target)?;
                             *used -= 1;
+                            left = true;
+                            break;
+                        }
+                        if unasked
+                            && first
+                            && let Some(at) = self.after_busy(&busy)
+                        {
+                            self.application.reserved()?.release(&entry);
+                            retry = retry.into_iter().chain([at as u64]).min();
+                            *used -= 1;
+                            left = true;
                             break;
                         }
                         self.application.busy_sources.get_mut().extend(busy);
+                        let mut next = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                        if let Some(scan) = local.as_ref().filter(|s| s.time.is_some() && !staged) {
+                            let plan = (&***plan, installed.hash);
+                            let before = scan.before.clone();
+                            self.stage_timed((&queued, began), instance, plan, before, &mut next)?;
+                        }
                         let mut store = self.core.into_store()?;
                         let class = LabelStore::open(&store)?
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;
@@ -1107,6 +1650,7 @@ impl Live {
                                 Effects::default(),
                             );
                         }
+                        prepared.0.rule_firings.append(&mut next.rule_firings);
                         let request = prepared.1.first().map(|r| {
                             idempotency_key(
                                 &self.application.identity,
@@ -1192,6 +1736,7 @@ impl Live {
                         if applied {
                             crate::directory::restore::materialized_issue(store.path(), target)?;
                         }
+                        staged |= applied;
                         self.application.pending |= !report.outbox.is_empty();
                         // A refusal counts, because the event of another call
                         // can depend on the error.
@@ -1215,10 +1760,16 @@ impl Live {
                         refused = Some((reason.unwrap_or(ReasonClass::Policy), observed));
                     }
                 }
+                if period.is_some() && !left {
+                    self = self.next_period((instance, id), by, settings)?;
+                }
             }
             if !passes.advance() {
                 break;
             }
+        }
+        if noting && let Some(scan) = local.as_mut() {
+            scan.noting = Some(before);
         }
         if let Some(scan) = local
             && !scan.unseen.is_empty()

@@ -265,6 +265,7 @@ impl Delivery {
             Some(peer) => RuleCause::session(peer),
             None => RuleCause::detached(RuleWriter {
                 actor: self.principal(),
+                by_time: false,
                 session: None,
                 proof: self.call.provenance.clone(),
             }),

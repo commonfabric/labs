@@ -24,6 +24,8 @@ pub struct Event {
     pub marker: Id,
     /// The row that the call site belongs to, where it is inside a `map`.
     pub owner: Option<Id>,
+    /// The time before which the event is not sent, where the call states one.
+    pub at: Option<i64>,
     /// The argument. Its label covers everything that decided the event
     /// (VIEW-68).
     pub value: Datum,
@@ -136,14 +138,16 @@ pub fn trigger(
     // to find them.
     let take = |sent: &mut Sent, read: &TimedLabel, labels: &mut LabelDictionary| {
         let events = candidates.events.take().into_iter();
-        let events = events.map(|(marker, (owner, mut value))| {
+        let events = events.map(|(marker, candidate)| {
+            let mut value = candidate.event;
             types::event(plan, argument, &mut value, labels).map_err(Failure::Refused)?;
             value.label = crate::outbox::native::disclosure(&value, labels)
                 .and_then(|label| labels.join_ids(read, &label).ok())
                 .ok_or(Failure::Refused(Refusal::Refused))?;
             Ok(Event {
                 marker,
-                owner,
+                owner: candidate.owner,
+                at: candidate.at,
                 value,
             })
         });

@@ -7213,7 +7213,7 @@ export const Requests = pattern((s: PatternState<State>) => {{
         let mut lock = lock.replace(first.0, second.0);
         for revision in [1, 2, 3] {
             let request = match revision {
-                3 => second.1.replace("});", "}, \"again\");"),
+                3 => second.1.replace("});", "}, {key: \"again\"});"),
                 _ => second.1.to_owned(),
             };
             let mut reader = server.connect(3).await;

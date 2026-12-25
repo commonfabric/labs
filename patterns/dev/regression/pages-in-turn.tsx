@@ -47,7 +47,7 @@ export default pattern((s: PatternState<State>) => {
     answer.result !== undefined
       ? { at: s.page, page: answer.result }
       : undefined,
-    { imports: s.imports, page: s.page },
+    { key: { imports: s.imports, page: s.page } },
   );
   return {
     start: start(s),

@@ -413,10 +413,12 @@ pub(super) fn open<'a>(
     let principals: Vec<_> = actors.iter().map(|a| a.session.principal).collect();
     let (store, effects) =
         effects::open(store, &instances, founder.session.principal, &principals)?;
+    let identity = store.space_identity().map_err(debug)?;
+    let rules = rules::Rules::new(&instances, &identity, START)?;
     Ok(Runner {
         space_id,
         effects,
-        rules: Default::default(),
+        rules,
         actors,
         members,
         session_principals: sessions,

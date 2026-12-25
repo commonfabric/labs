@@ -637,8 +637,36 @@ interface DemandResult<T> {
   error?: string;
 }
 
-type IssuePart = string | number | boolean | Principal | RowRef;
+type IssuePart =
+  | string
+  | number
+  | boolean
+  | Principal
+  | RowRef
+  | Temporal.Instant
+  | Temporal.PlainDate
+  | Temporal.PlainDateTime;
 type IssueKey = IssuePart | Readonly<Record<string, IssuePart>>;
+
+/** A length of time in whole hours and minutes, which are added. */
+interface Period {
+  hours?: number;
+  minutes?: number;
+}
+
+/** When an event of `once` is sent, and what counts as another event. */
+interface IssueOptions {
+  /** The call sends one event for each value. */
+  key?: IssueKey;
+
+  /**
+   * The earliest time at which the event is sent. A number counts milliseconds
+   * since the start of 1970 in UTC. Nothing is sent while a call that states it
+   * has no time. What is sent is the event as it is at that time, and a later
+   * time replaces one that has not passed.
+   */
+  at?: Temporal.Instant | number | undefined;
+}
 
 /**
  * Sends a defined event once per site, owning row, scope and key. The event
@@ -652,12 +680,29 @@ type IssueKey = IssuePart | Readonly<Record<string, IssuePart>>;
 export declare function once<Event>(
   target: ((event: Event) => void) & { readonly [verb]: true },
   event: NoInfer<Event> | undefined,
-  key?: IssueKey,
+  options?: IssueOptions,
 ): DemandResult<boolean>;
 export declare function once<Result = never>(
   target: ((event: never) => void) & { readonly [verb]: true },
   event: [Result] extends [never] ? never : unknown,
-  key?: IssueKey,
+  options?: IssueOptions,
+): DemandResult<Result>;
+
+/**
+ * Sends the event once in each period, as the creator of the instance. The
+ * first is sent one period after the instance was created. Several that came
+ * due while no server ran are sent as one. The value is that of the latest
+ * event. The period is written as a literal of one minute or more.
+ */
+export declare function every<Event>(
+  period: Period,
+  target: ((event: Event) => void) & { readonly [verb]: true },
+  event: NoInfer<Event> | undefined,
+): DemandResult<boolean>;
+export declare function every<Result = never>(
+  period: Period,
+  target: ((event: never) => void) & { readonly [verb]: true },
+  event: [Result] extends [never] ? never : unknown,
 ): DemandResult<Result>;
 
 /** A scoped harness request. Inputs remain references until the run reads them. */

@@ -4,7 +4,7 @@ use super::create::replace;
 use crate::HostResult;
 use commonfabric_core_exec::outbox::RequestId;
 use commonfabric_core_store::{
-    binding::{self, Error},
+    binding::{self, Began, Error},
     events::{EventTarget, PrincipalId},
     members::AuthorityRecord,
     outbox::{self, Attempt, Outbox},
@@ -1087,7 +1087,7 @@ pub(super) fn stage_engine_intent(
         params![
             head.generation,
             head.space_position,
-            rmp_serde::to_vec(writer)?,
+            rmp_serde::to_vec_named(writer)?,
             rmp_serde::to_vec(targets)?
         ],
     )?;
@@ -1135,6 +1135,31 @@ pub(super) struct DeferredScan {
     /// The rules whose trigger query failed in this scan.
     #[serde(default)]
     pub failed: BTreeSet<u32>,
+    /// The markers of the runs, and the requests, that were due before the chain
+    /// of a time went on. The chain leaves them to a person's change (VIEW-90).
+    #[serde(default)]
+    pub before: BTreeSet<[u8; 32]>,
+    /// The requests that such a chain waits for, where one was over the rate.
+    #[serde(default)]
+    pub requests: BTreeSet<[u8; 32]>,
+    /// The requests over the rate that a person's act asks for.
+    #[serde(default)]
+    pub asking: BTreeSet<[u8; 32]>,
+}
+
+impl DeferredScan {
+    /// A record without a deadline, whose scan has not run yet.
+    pub fn new(writer: super::routing::RuleWriter) -> Self {
+        Self {
+            writer,
+            deadline: 0,
+            targets: Default::default(),
+            failed: Default::default(),
+            before: Default::default(),
+            requests: Default::default(),
+            asking: Default::default(),
+        }
+    }
 }
 
 // Only a still-pending local source identifies a withdrawn candidate.
@@ -1194,7 +1219,7 @@ pub(super) struct IssueWriter {
 }
 
 impl IssueWriter {
-    fn new(writer: &super::routing::RuleWriter, depth: u32, creator: bool) -> Self {
+    pub fn new(writer: &super::routing::RuleWriter, depth: u32, creator: bool) -> Self {
         Self {
             actor: writer.actor,
             session: writer.session,
@@ -1333,6 +1358,23 @@ pub(super) fn issue_writers(
     Ok(writers)
 }
 
+/// Lets the writer who changed an event own it, or removes one that was
+/// withdrawn.
+pub(super) fn unpin_issues(database: &Path, targets: &[EventTarget]) -> HostResult<()> {
+    let mut connection = space_writer(database)?;
+    let tx = connection.transaction()?;
+    for target in targets {
+        for table in ["issue_writers", "issue_sources", "queued_issues"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE target=?"),
+                [target.encode()],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Gives up the pin of an event that waits for a space. If a later change takes
 /// the place of this cause meanwhile, the evaluation for that change can send
 /// the event.
@@ -1351,47 +1393,50 @@ pub(super) fn unpin_issue(database: &Path, cause: i64, target: EventTarget) -> H
     Ok(())
 }
 
-/// Records that a chain that `person` began waits for the answers to `requests`.
+/// Records that a chain waits for the answers to `requests`. `began` says who
+/// began it, and an act of that person counts more than a time that runs as them.
 /// A request is named by its stored response, or by the random seed of the event
 /// that made it. The record is written before the commit that makes a request, so
 /// the answer always finds it. If that commit fails, the record has no request.
 pub(super) fn record_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,
-    person: PrincipalId,
+    began: Began,
 ) -> HostResult<()> {
     let mut new = Vec::new();
     for request in requests {
-        if !store.request_causes(request)?.contains(&person) {
+        let known = store.request_causes(request)?;
+        let covers = |b: &Began| b.person == began.person && (began.by_time || !b.by_time);
+        if !known.iter().any(covers) {
             new.push(request);
         }
     }
-    write_causes(store, &new, Some(person), false)
+    write_causes(store, &new, Some(began), false)
 }
 
 /// As `record_causes`, for `requests` that have no stored response and so have
 /// not been made. What earlier attempts recorded under the same names is removed,
 /// because their commits failed. A person whose chain still wants the answer
-/// evaluates it again and is then recorded. `person` is None where only a view
+/// evaluates it again and is then recorded. `began` is None where only a view
 /// reads the request.
 pub(super) fn replace_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,
-    person: Option<PrincipalId>,
+    began: Option<Began>,
 ) -> HostResult<()> {
     let mut stale = Vec::new();
     for request in requests {
-        if store.request_causes(request)? != person.as_slice() {
+        if store.request_causes(request)? != began.as_slice() {
             stale.push(request);
         }
     }
-    write_causes(store, &stale, person, true)
+    write_causes(store, &stale, began, true)
 }
 
 fn write_causes(
     store: &binding::Store,
     requests: &[&[u8; 32]],
-    person: Option<PrincipalId>,
+    began: Option<Began>,
     replace: bool,
 ) -> HostResult<()> {
     if requests.is_empty() {
@@ -1403,11 +1448,14 @@ fn write_causes(
         if replace {
             tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
         }
-        if let Some(person) = person {
-            tx.execute(
-                "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
-                params![request, person.0],
-            )?;
+        if let Some(began) = began {
+            let row = params![request, began.person.0];
+            let new = tx.execute("INSERT OR IGNORE INTO request_causes VALUES(?,?)", row)? == 1;
+            if !began.by_time {
+                tx.execute("DELETE FROM timed_causes WHERE request=? AND person=?", row)?;
+            } else if new {
+                tx.execute("INSERT INTO timed_causes VALUES(?,?)", row)?;
+            }
         }
     }
     tx.commit()?;
@@ -2098,7 +2146,10 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let mut store = binding::Store::open(temp.path().join("space.sqlite"))?;
         store.install_origins()?;
-        let [first, second, third] = [3, 1, 2].map(|n| PrincipalId([n; 32]));
+        let [first, second, third] = [3, 1, 2].map(|n| Began {
+            person: PrincipalId([n; 32]),
+            by_time: false,
+        });
         let request = [7; 32];
         let requests = BTreeSet::from([request]);
         replace_causes(&store, &requests, Some(first))?;
@@ -2106,8 +2157,23 @@ mod tests {
         record_causes(&store, &requests, third)?;
         record_causes(&store, &requests, second)?;
         assert_eq!(store.request_causes(&request)?, [second, third]);
+        // An act of a person counts more than a time that runs as them.
+        let timed = |began: Began| Began {
+            by_time: true,
+            ..began
+        };
+        record_causes(&store, &requests, timed(second))?;
+        record_causes(&store, &requests, timed(first))?;
+        let causes = [second, third, timed(first)];
+        assert_eq!(store.request_causes(&request)?, causes);
+        record_causes(&store, &requests, first)?;
+        assert_eq!(store.request_causes(&request)?, [second, third, first]);
+        replace_causes(&store, &requests, Some(timed(second)))?;
+        assert_eq!(store.request_causes(&request)?, [timed(second)]);
         replace_causes(&store, &requests, None)?;
         assert!(store.request_causes(&request)?.is_empty());
+        replace_causes(&store, &requests, Some(second))?;
+        assert_eq!(store.request_causes(&request)?, [second]);
         Ok(())
     }
 

@@ -223,7 +223,8 @@ ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
 ```
 
 - A `once` call runs right after the commit that gives its event a value, and
-  before the next step. It runs as the creator of the instance, who is the
+  before the next step. A call whose event has a value from the start runs
+  before the first step. It runs as the creator of the instance, who is the
   first owner that the test names. A call in the user scope runs as each person
   for themselves: after a step of that person, or when that person first reads
   its value or a view that shows it. A step of another person does not start
@@ -235,9 +236,10 @@ ada.sees(shop.cards, [{ pending: false, result: { text: "Sweet and dark" } }]),
   for a call, for the person whose step started it, and any person in the test
   who may write can start it. What the step of somebody else makes due starts
   after the next step of a person who may write. With `agent<PerUser<Result>>`
-  each of them has a run. A test cannot show the label that a run's own reading
-  would add to its result, or that a deployment refuses to send a labeled prompt
-  to its harness.
+  each of them has a run. An event that a `wait` sends at its time starts the
+  runs that it makes due itself, and no earlier ones. A test cannot show the
+  label that a run's own reading would add to its result, or that a deployment
+  refuses to send a labeled prompt to its harness.
 - A refused event reads as `error` in the call's value and is not sent again.
   If the refusal depends on something that a person may not read, that person
   may not read the error either. If a later step of the test fails, its

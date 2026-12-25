@@ -832,6 +832,7 @@ impl binding::Writer<'_> {
         self.record_space_change(|| {
             crate::space::replay::Mutation::Merge(id, step, outcome.clone())
         });
+        self.note_restored()?;
         self.write_op(|db| {
             if db.execute(
                 "INSERT INTO merge_replay SELECT ?,?,? FROM meta WHERE k=?",

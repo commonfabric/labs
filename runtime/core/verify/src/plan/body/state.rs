@@ -122,13 +122,19 @@ impl InstructionCheck<'_, '_, '_> {
                 rule,
                 event,
                 key,
-                owner,
+                options: IssueOptions { owner, at },
             } => {
                 require(self.body.function.kind == FunctionKind::Pure, InvalidRule)?;
                 let rule = s.plan.rules.get(rule).ok_or(InvalidRule)?;
                 let RulePrincipal::Writer { output, .. } = rule.principal else {
                     return Err(InvalidRule);
                 };
+                // An instance has one event of a period, whatever the key is.
+                require(
+                    !matches!(rule.trigger, RuleTrigger::Schedule { .. })
+                        || owner.is_none() && at.is_none(),
+                    InvalidRule,
+                )?;
                 self.exact_result(Some(output))?;
                 let arg = s.durable_handler(rule.handler)?.argument_row_type;
                 require(
@@ -138,6 +144,14 @@ impl InstructionCheck<'_, '_, '_> {
                 )?;
                 require(s.plan.issue_key(self.value(*key)?.ty), OperandType)?;
                 self.owner(owner)?;
+                if let Some(at) = at {
+                    let time = |ty: &TypeDef| matches!(ty, TypeDef::Number | TypeDef::Int);
+                    let is_time = match self.ty(*at)? {
+                        TypeDef::Optional { value } => time(s.ty(*value)?),
+                        ty => time(ty),
+                    };
+                    require(is_time, OperandType)?;
+                }
                 0
             }
             Operation::Request {

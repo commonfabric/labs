@@ -18,7 +18,7 @@ parts of the format that few plans use:
 - every optional part of the interface
 - presence and collaborative text fields
 - the `Present` and `FirstRows` query operators
-- blob types, blob sources and operations 102 through 108
+- blob types, blob sources and operations 102 through 110
 - a component property with the names of its fields and cases
 - a guest row as an event argument
 - every form of a JSON shape

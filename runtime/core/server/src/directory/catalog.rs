@@ -462,6 +462,27 @@ impl Catalog {
         Ok(())
     }
 
+    /// Arms the durable wake for `at`, in milliseconds since the start of 1970,
+    /// and keeps an earlier one. People choose this time, so one outside the
+    /// range of the timer is moved into it.
+    pub fn wake_by(&self, id: SpaceId, at: i64) -> HostResult<()> {
+        wake_by(&self.db(), id, at)
+    }
+
+    /// Moves the wakes of these spaces to `next`.
+    pub fn postpone(&self, ids: &[SpaceId], next: SystemTime) -> HostResult<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for id in ids {
+            tx.execute(
+                "UPDATE next_due SET deadline=? WHERE space_id=?",
+                params![nanos(next)?, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn earliest(&self) -> HostResult<Option<SystemTime>> {
         let time: Option<u64> = self
             .db()
@@ -574,12 +595,37 @@ fn credit_charged(tx: &Connection, id: SpaceId) -> HostResult<bool> {
     Ok(true)
 }
 
+fn wake_by(db: &Connection, id: SpaceId, at: i64) -> HostResult<()> {
+    db.execute(
+        "INSERT INTO next_due VALUES(?,?) ON CONFLICT(space_id)
+         DO UPDATE SET deadline=excluded.deadline WHERE excluded.deadline<deadline",
+        params![id, at.max(0).saturating_mul(1_000_000)],
+    )?;
+    Ok(())
+}
+
+/// Reads when an event of the space whose files are in `root` is due, in
+/// milliseconds since the start of 1970. If that cannot be read, the space opens
+/// once.
+pub(super) fn stored_due(root: &Path, id: SpaceId) -> HostResult<Option<i64>> {
+    let file = layout::locate(&root.join("data"), id)?.join("space.sqlite");
+    if !file.try_exists()? {
+        return Ok(None);
+    }
+    Ok(commonfabric_core_store::binding::next_due_at(&file).unwrap_or(Some(0)))
+}
+
 /// Only catalog-less deployments need discovery. Schema and initial work
 /// commit together, so an interrupted import can start from the beginning.
 fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
     for id in entries(&root.join("records"))? {
         match read_registration(root, id)? {
-            Registration::Active { owner, .. } => charge(tx, id, owner, false)?,
+            Registration::Active { owner, .. } => {
+                charge(tx, id, owner, false)?;
+                if let Some(at) = stored_due(root, id)? {
+                    wake_by(tx, id, at)?;
+                }
+            }
             Registration::Deleted => {
                 let journal = layout::locate(&root.join("restore"), id)?;
                 if journal.try_exists()? {
@@ -918,7 +964,7 @@ impl Catalog {
         if targets.is_empty() {
             return Ok(());
         }
-        let bytes = rmp_serde::to_vec(writer)?;
+        let bytes = rmp_serde::to_vec_named(writer)?;
         let mut db = self.db();
         let tx = db.transaction()?;
         for target in targets {
@@ -1271,6 +1317,66 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server goes back to the program before this one when a release fails.
+    #[test]
+    fn an_older_server_reads_the_stored_writers() -> HostResult<()> {
+        use commonfabric_core_store::{
+            binding::{Began, Store},
+            events::PrincipalId,
+            space::Provenance,
+        };
+        #[derive(serde::Deserialize)]
+        struct Older {
+            actor: PrincipalId,
+            session: Option<SpaceId>,
+            proof: Option<Provenance>,
+        }
+        let dir = tempfile::tempdir()?;
+        let actor = PrincipalId([1; 32]);
+        let writer = super::super::routing::RuleWriter::of_chain(Began {
+            person: actor,
+            by_time: true,
+        });
+        let consumers = BTreeSet::from([[2; 32]]);
+        let mut store = Store::open(dir.path().join("space.sqlite"))?;
+        store.install_origins()?;
+        super::super::restore::stage_engine_intent(&store, &writer, &consumers)?;
+        let catalog = Catalog::open(dir.path(), false)?;
+        catalog.queue_rules([3; 32], (0, 1), &writer, &consumers)?;
+        let queued = "SELECT writer FROM rule_queue";
+        let queued: Vec<u8> = catalog.db().query_row(queued, [], |r| r.get(0))?;
+        for bytes in [store.engine_intent()?.unwrap().writer, queued] {
+            let older: Older = rmp_serde::from_slice(&bytes)?;
+            assert_eq!(older.actor, actor);
+            assert!(older.session.is_none() && older.proof.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wake_keeps_an_earlier_one_and_accepts_every_time() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = Catalog::open(dir.path(), false)?;
+        let millis = |ms| UNIX_EPOCH + Duration::from_millis(ms);
+        catalog.wake_by([1; 32], 50)?;
+        assert_eq!(catalog.earliest()?, Some(millis(50)));
+        catalog.wake_by([1; 32], 70)?;
+        assert_eq!(catalog.earliest()?, Some(millis(50)));
+        catalog.wake_by([1; 32], 20)?;
+        assert_eq!(catalog.earliest()?, Some(millis(20)));
+
+        catalog.wake_by([2; 32], i64::MIN)?;
+        assert_eq!(catalog.due(UNIX_EPOCH)?, [[2; 32]]);
+        catalog.schedule([1; 32], None)?;
+        catalog.schedule([2; 32], None)?;
+        catalog.wake_by([1; 32], i64::MAX)?;
+        assert!(catalog.earliest()? > Some(millis(8_000_000_000_000)));
+        // Only a space with a wake can be postponed.
+        catalog.postpone(&[[1; 32], [3; 32]], millis(90))?;
+        assert_eq!(catalog.due(millis(90))?, [[1; 32]]);
+        Ok(())
+    }
 
     /// Regression test for 1.A7: upgrading a pre-`charged` catalog that holds a
     /// parked space must not charge that space a second time when it wakes,

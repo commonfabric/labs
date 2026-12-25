@@ -3609,7 +3609,7 @@ const STORE_TOPICS: &str = r#"
       const answer = generateText({prompt: review.text});
       const topic = answer.error ? `error ${answer.error}` : answer.result;
       const event = topic ? {review, topic} : undefined;
-      return once(save, event, review.text).pending;
+      return once(save, event, { key: review.text }).pending;
     }),
     [UI]: <div>{s.reviews.map((review) => <p>{review.topic ?? "none"}</p>)}</div>
   };

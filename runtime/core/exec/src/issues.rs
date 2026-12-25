@@ -20,8 +20,16 @@ pub use rows::RowSteps;
 #[cfg(not(target_arch = "wasm32"))]
 pub use trigger::{Event, Failure, Sent, trigger};
 
-/// Each marker key selects one owning row and one event argument.
-type Events = PlanTable<Id, (Option<Id>, Datum)>;
+pub struct Candidate {
+    /// The row that the call site belongs to.
+    pub owner: Option<Id>,
+    /// The time before which the event is not sent, where the call states one.
+    pub at: Option<i64>,
+    pub event: Datum,
+}
+
+/// The candidates by the key of their marker.
+type Events = PlanTable<Id, Candidate>;
 
 #[derive(Clone)]
 pub struct Candidates {
@@ -36,6 +44,26 @@ impl Candidates {
             events: Default::default(),
         }
     }
+}
+
+/// The whole millisecond from which an event may be sent, or none where the
+/// value is not a time.
+pub(crate) fn time(value: &Value) -> Option<i64> {
+    match value {
+        Value::Some(value) => time(&value.value),
+        Value::Int(at) => Some(*at),
+        Value::Number(at) => {
+            let at = f64::from_bits(at.bits());
+            at.is_finite().then(|| at.ceil() as i64)
+        }
+        _ => None,
+    }
+}
+
+/// The marker of a call with a period. An instance has one, which holds the
+/// result of the latest event.
+pub fn periodic(space: &SpaceIdentity, instance: Id, site: SiteId) -> Result<Id, Refusal> {
+    marker(space, instance, site, None, None, &Value::Undefined)
 }
 
 pub fn marker(
