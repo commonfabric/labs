@@ -32,6 +32,12 @@ impl Faults {
     /// A space that has not failed for this long starts over at the first delay.
     const QUIET: Duration = Duration::from_secs(300);
 
+    /// How long to wait after a failure that follows `count` others.
+    pub fn delay(count: u32) -> Duration {
+        let delay = Self::FIRST_DELAY * 2_u32.pow(count.min(16));
+        delay.min(Self::LONGEST_DELAY)
+    }
+
     /// Notes why the space is fenced. A turn can report one failure more than
     /// once, and its first cause counts.
     pub fn record(&mut self, error: &(dyn Error + 'static), now: Instant) {
@@ -43,8 +49,7 @@ impl Faults {
         }
         self.corrupt = corrupt(error);
         if !self.corrupt {
-            let delay = Self::FIRST_DELAY * 2_u32.pow(self.count.min(16));
-            self.reopen_at = Some(now + delay.min(Self::LONGEST_DELAY));
+            self.reopen_at = Some(now + Self::delay(self.count));
         }
         self.count += 1;
         self.last = Some(now);
