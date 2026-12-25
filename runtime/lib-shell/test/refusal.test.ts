@@ -82,7 +82,7 @@ describe("RefusalNotice", () => {
       };
       const says = (what: string) =>
         expect(shown).toEqual([
-          `${what} not kept. This card runs an earlier version of its pattern.`,
+          `${what} not kept. The card you used runs an earlier version of its pattern.`,
         ]);
       const unnamed = "Something you entered or changed here is";
       settle("first", { fields: [], others: true });

@@ -23,7 +23,7 @@ function notKeptMessage({ fields, others }: NotKept): string {
     : lost.length
     ? `${lost.join(", ")} and ${last} are`
     : `${last} is`;
-  return `${what} not kept. This card runs an earlier version of its pattern.`;
+  return `${what} not kept. The card you used runs an earlier version of its pattern.`;
 }
 
 /** The message about the last action that failed, above the view it belongs to. */
