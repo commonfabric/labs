@@ -253,7 +253,7 @@ async function exerciseInstance(
       );
       try {
         const entry = "main.tsx";
-        const { result } = await driver.save(
+        const { result, revision } = await driver.save(
           {
             entry,
             modules: new Map([
@@ -273,13 +273,14 @@ async function exerciseInstance(
           },
         );
         if (
-          result.kind !== "accepted" || result.outcome.kind !== "committed"
+          result.kind !== "accepted" || result.outcome.kind !== "committed" ||
+          revision === undefined
         ) throw new Error("Save failed");
         const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
         const instance = await instantiate(driver, lineage, false);
         const update = async (edit: (text: string) => string) => {
           const text = edit(await Deno.readTextFile(source));
-          const { result: saved } = await driver.save(
+          const saved = await driver.save(
             {
               entry,
               modules: new Map([[entry, new TextEncoder().encode(text)]]),
@@ -287,10 +288,11 @@ async function exerciseInstance(
             },
             "update",
             undefined,
-            { condition: { kind: "expectedPlan", planHash: result.planHash } },
+            { condition: { kind: "expectedRevision", revision } },
           );
-          expect(saved.kind === "accepted" && saved.outcome.kind)
-            .toBe("committed");
+          expect(saved, Deno.inspect(saved, { depth: 6 })).toMatchObject({
+            result: { kind: "accepted", outcome: { kind: "committed" } },
+          });
         };
         const base = new URL(url);
         const did = didFromDigest(Uint8Array.fromHex(space));
