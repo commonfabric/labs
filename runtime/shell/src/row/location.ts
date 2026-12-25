@@ -81,7 +81,8 @@ export function readLocation(url: URL): RowLocation {
 /**
  * Records the tab's ID, so that it survives a reload, and gives the page's URL
  * the path `rowLocation()` writes, so that a link copied from the address bar is
- * the short one. The query and the fragment stay as the person opened them.
+ * the short one. Except for the URL `/`, the query and the fragment stay as the
+ * person opened them.
  *
  * Call this once the page is drawn. In Chrome, a change of the history entry can
  * delay the next connection by a tenth of a second.
