@@ -15,7 +15,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     demand::Consumer,
     firing::{self, Allowance, HOP_LIMIT, Marker, Outcome, Passes, Used},
-    issues::{self, Failure, Sent},
+    issues::{self, Failure, RowSteps, Sent, Turn},
     outbox::idempotency_key,
 };
 use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
@@ -29,7 +29,11 @@ use std::{
 
 mod round;
 mod settled;
+<<<<<<< HEAD
+use settled::{Cause, Due, Taken};
+=======
 use round::Round;
+>>>>>>> origin/claude/short-rounds
 pub(in crate::directory::application) use settled::{RuleKey, Settled};
 
 /// The identity, row, argument and label of each event, and the rows that failed,
@@ -62,6 +66,31 @@ struct LocalScan {
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
     failed: BTreeSet<u32>,
+    unfinished: restore::Unfinished,
+}
+
+/// A rule that takes the rows of `list` one at a time, during one evaluation.
+struct Listed {
+    list: RelationId,
+    begun: bool,
+    /// The rows with an event over its allowance.
+    held: BTreeSet<Id>,
+    /// The rows with an event that a later pass sends.
+    later: BTreeSet<Id>,
+    /// Where the list goes on, if the last turn did not reach its end.
+    left: Option<settled::After>,
+}
+
+impl Listed {
+    fn new(steps: RowSteps) -> Self {
+        Self {
+            list: steps.relation,
+            begun: false,
+            held: BTreeSet::new(),
+            later: BTreeSet::new(),
+            left: None,
+        }
+    }
 }
 
 /// The principal that a rule's events run as (VIEW-90).
@@ -278,6 +307,7 @@ impl Live {
                     .unwrap_or_default(),
                 retained,
                 deferred: Default::default(),
+                unfinished: Default::default(),
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
@@ -344,6 +374,7 @@ impl Live {
                             deadline,
                             targets: scan.deferred,
                             failed: scan.failed,
+                            unfinished: scan.unfinished,
                         },
                     )?;
                     self.application.issue_deadlines.insert(ingress, deadline);
@@ -717,15 +748,15 @@ impl Live {
         reported.insert(key, failure);
     }
 
-    /// The rows that the trigger query of `rule` reads, and what it sends. `whole`
-    /// loads all rows of the instance.
+    /// The rows that the trigger query of `rule` reads, and what it sends for the
+    /// rows of `turn`. `whole` loads all rows of the instance.
     fn rule_events(
         &self,
         verified: &VerifiedPlan<'_>,
         peer: Option<&Peer>,
         actor: PrincipalId,
         (instance, installed): ([u8; 32], &InstancePlan),
-        rule: RuleId,
+        (rule, turn): (RuleId, &Turn),
         whole: bool,
     ) -> Option<(Projection, Result<Sent, Failure>)> {
         let named = (!whole)
@@ -755,9 +786,51 @@ impl Live {
             &caller,
             &self.application.identity,
             rule,
+            turn,
             &mut projected.labels,
         );
+        #[cfg(feature = "measure")]
+        if let (false, Ok(sent)) = (whole, &sent) {
+            use crate::directory::measurement::{Observation, record};
+            record(Observation::RuleRows(sent.taken));
+        }
         Some((projected, sent))
+    }
+
+    /// Checks that `due` leaves out no row of the list with an event to send.
+    fn check_rows(
+        &self,
+        verified: &VerifiedPlan<'_>,
+        peer: Option<&Peer>,
+        actor: PrincipalId,
+        place @ (instance, _): ([u8; 32], &InstancePlan),
+        rule: RuleId,
+        due: &Due,
+    ) -> HostResult<()> {
+        let Some(owed) = self.owed_rows(instance, rule, actor, due) else {
+            return Ok(());
+        };
+        let relation = RelationKey {
+            lineage: verified.executable().header.lineage,
+            relation: RelationId(rule.0),
+        };
+        let mut turn = Turn::default();
+        while !turn.is_over() {
+            let rows = self.rule_events(verified, peer, actor, place, (rule, &turn), true);
+            let Some((_, Ok(sent))) = rows else {
+                return Ok(());
+            };
+            for event in sent.events {
+                let marker = event.marker.as_bytes();
+                let marked = self.reader.borrow_mut().read(|s| s.get(relation, marker))?;
+                assert!(
+                    marked.is_some() || event.owner.is_some_and(|row| owed.contains(&row)),
+                    "CF_CHECK_LOADS: no evaluation of {rule:?} is due for a row with an event"
+                );
+            }
+            turn = sent.left;
+        }
+        Ok(())
     }
 
     /// The creator of `instance` and the server's own session for them, while
@@ -796,6 +869,7 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         let source = local.as_ref().map(|scan| scan.batch);
+        let cause = remote.as_ref().map(|remote| remote.cause);
         let mut retry = None;
         let plan = &installed.plan;
         let verified = plan.verified();
@@ -814,9 +888,20 @@ impl Live {
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let mut incomplete = BTreeMap::new();
         let mut batches = settled::Batches::default();
+<<<<<<< HEAD
+        // The rules that take the rows of a list one at a time, with the rows that
+        // wait for an allowance or for a later pass, and whether they had a turn.
+        let mut lists: BTreeMap<RuleId, Option<Listed>> = BTreeMap::new();
+        let round = |actor| match (source, cause) {
+            (Some(batch), _) => Cause::Commit(batch),
+            (None, Some(id)) => Cause::Rule(id),
+            (None, None) => Cause::Read(actor),
+        };
+=======
         // The passes can last longer than an interval, and all of them hold the
         // space. So a rule has one allowance for all of them.
         let mut allowances = BTreeMap::new();
+>>>>>>> origin/claude/short-rounds
         let mut passes = if checking_withdrawal {
             Passes::retry(plan)
         } else {
@@ -844,11 +929,46 @@ impl Live {
                 let writer = RuleWriter::new(actor, peer);
                 // Some inputs load only for a session that acts as the person alone.
                 let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
-                // A retry owes the events that it was kept for.
-                let settled = if checking_withdrawal {
-                    None
-                } else {
-                    self.rule_settled((instance, installed), id, actor, &mut batches)?
+                let round = round(actor);
+                let listed = lists.entry(id);
+                let listed = listed.or_insert_with(|| RowSteps::new(plan, id).map(Listed::new));
+                if listed.is_some() && passes.depth() == 0 {
+                    // The rows that are left tell which events the retry is for.
+                    passes.leaves(1);
+                    continue;
+                }
+                let place = (instance, installed);
+                let due = match &mut *listed {
+                    // A retry owes the events that it was kept for.
+                    None if checking_withdrawal => Due::Rows(Turn::default(), None),
+                    listed => {
+                        let (mut first, mut later) = (false, BTreeSet::new());
+                        if let Some(listed) = listed {
+                            first = !std::mem::replace(&mut listed.begun, true);
+                            later.append(&mut listed.later);
+                        }
+                        let handler = EventTarget {
+                            instance,
+                            handler: rule.handler.0,
+                            owning_row: None,
+                        }
+                        .encode();
+                        let resumes = match (local.as_ref(), cause) {
+                            (Some(scan), _) => scan.retained.as_ref().and_then(|scan| {
+                                let held = scan.targets.iter().any(|key| key.starts_with(&handler));
+                                let after = scan.unfinished.get(&id.0);
+                                let after = after.map(|a| a.map(|id| id.map(Id::from_bytes)));
+                                after.or(held.then(Default::default))
+                            }),
+                            (None, Some(cause)) => {
+                                let held = self.core.store().queued_issues(cause)?;
+                                (!held.is_empty()).then(Default::default)
+                            }
+                            (None, None) => None,
+                        };
+                        let cause = (&writer, round);
+                        self.rule_due(place, id, cause, (first, resumes), later, &mut batches)?
+                    }
                 };
                 let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
                     live.report_trigger(instance, installed, id, (actor, full), cause, false);
@@ -856,14 +976,21 @@ impl Live {
                         scan.failed.insert(id.0);
                     }
                 };
-                if let Some(outcome) = settled
-                    && !crate::exec_core::cursor::check_loads()
-                {
-                    if let Err(failure) = outcome {
-                        failed(&mut self, &failure);
-                    }
-                    continue;
+                let checks = crate::exec_core::cursor::check_loads();
+                if checks && listed.is_some() {
+                    self.check_rows(&verified, peer, actor, place, id, &due)?;
                 }
+                let is_settled = matches!(due, Due::Nothing(_));
+                let (turn, state) = match due {
+                    Due::Nothing(_) if checks && listed.is_none() => (Turn::default(), None),
+                    Due::Nothing(outcome) => {
+                        if let Err(failure) = outcome {
+                            failed(&mut self, &failure);
+                        }
+                        continue;
+                    }
+                    Due::Rows(turn, state) => (turn, state),
+                };
                 let cut = self.cut()?;
                 // A durable target names the handler. Every writer rule sharing
                 // it must complete on every pass to establish withdrawal.
@@ -873,12 +1000,15 @@ impl Live {
                     count
                 });
                 let time = now() / 1000;
+                let mut elapsed = std::time::Duration::ZERO;
                 let before = self.application.busy_sources.take();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
-                    let place = (instance, installed);
+                    let turn = (id, &turn);
                     let evaluate =
-                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                        |whole| self.rule_events(&verified, peer, actor, place, turn, whole);
+                    let start = std::time::Instant::now();
                     let rows = evaluate(false);
+                    elapsed = start.elapsed();
                     if crate::exec_core::cursor::check_loads() {
                         let [some, all] = [&rows, &evaluate(true)].map(|rows| {
                             let (projected, sent) = rows.as_ref()?;
@@ -912,6 +1042,9 @@ impl Live {
                 let Sent {
                     events,
                     failed: rows,
+                    left,
+                    responses,
+                    ..
                 } = match sent {
                     Ok(sent) => sent,
                     Err(Failure::Waiting) => continue,
@@ -960,6 +1093,25 @@ impl Live {
                 let missing = requests
                     .as_ref()
                     .map_or_else(Vec::new, |r| r.take_missing());
+                if let Some(listed) = listed {
+                    listed.left = (!left.is_over()).then_some(left.after);
+                    let asked = missing.iter().filter_map(|m| responses.get(&m.response));
+                    let again = rows
+                        .iter()
+                        .filter(|(_, why)| matches!(why, Failure::Clearance | Failure::Waiting));
+                    let taken = Taken {
+                        cut,
+                        left,
+                        again: (asked.flatten().copied())
+                            .chain(again.map(|(row, _)| *row))
+                            .collect(),
+                        responses,
+                        elapsed,
+                    };
+                    let rule = (id, listed.list);
+                    self.settle_turn(place, rule, (&writer, round), state, taken, &projected)?;
+                }
+                let settles = settles && missing.is_empty();
                 // Nothing is asked for a creator who has lost access.
                 if !missing.is_empty() && !runner.stopped {
                     let reader = Reader {
@@ -1008,7 +1160,9 @@ impl Live {
                     {
                         let key = target.encode();
                         let held = retained.targets.contains(&key);
-                        if passes.excludes(marker, held) || !held && retained.failed.contains(&id.0)
+                        if listed.is_none()
+                            && (passes.excludes(marker, held)
+                                || !held && retained.failed.contains(&id.0))
                         {
                             continue;
                         }
@@ -1032,11 +1186,11 @@ impl Live {
                     unmarked.push((target, marker, event.owner, arg, shape));
                 }
                 assert!(
-                    settled.is_none() || unmarked.is_empty(),
+                    !is_settled || unmarked.is_empty(),
                     "CF_CHECK_LOADS: {id:?} was settled with an event to send"
                 );
                 if unmarked.is_empty() {
-                    if settles && !checking_withdrawal {
+                    if settles && listed.is_none() && !checking_withdrawal {
                         let rule = (instance, installed);
                         self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
                     }
@@ -1045,7 +1199,7 @@ impl Live {
                 let writers = crate::directory::restore::issue_writers(
                     self.core.store().path(),
                     source,
-                    remote.as_ref().map(|remote| remote.cause),
+                    cause,
                     (&writer, passes.depth(), !firing::personal(&rule.principal)),
                     unmarked.iter().map(|(target, ..)| *target),
                 )?;
@@ -1075,6 +1229,9 @@ impl Live {
                         {
                             scan.unseen.insert(key.clone());
                         }
+                        if let Some(listed) = listed {
+                            listed.later.extend(row_owner);
+                        }
                         continue;
                     }
                     let used = usage.entry(shape.clone()).or_default();
@@ -1082,6 +1239,9 @@ impl Live {
                         // The cause owns this key until a later interval or refusal.
                         if let Some(scan) = local.as_mut() {
                             scan.deferred.insert(target.encode());
+                        }
+                        if let Some(listed) = listed {
+                            listed.held.extend(row_owner);
                         }
                         retry = retry.into_iter().chain([allowance.renews_at()]).min();
                         continue;
@@ -1156,6 +1316,9 @@ impl Live {
                             let store = self.core.store();
                             restore::unpin_issue(store.path(), remote.cause, target)?;
                             *used -= 1;
+                            if let Some(listed) = listed {
+                                listed.held.extend(row_owner);
+                            }
                             break;
                         }
                         self.application.busy_sources.get_mut().extend(busy);
@@ -1297,6 +1460,35 @@ impl Live {
             }
             if !passes.advance() {
                 break;
+            }
+        }
+        for (id, listed) in lists {
+            let Some(listed) = listed else {
+                continue;
+            };
+            let rule = &plan.rules[&id];
+            let handler = rule.handler;
+            let Some(Runner { actor, .. }) = runner(&rule.principal, creator, person) else {
+                continue;
+            };
+            let cause = (actor, round(actor));
+            let Some((after, at)) = self.end_turn(instance, id, cause, listed) else {
+                incomplete.entry(handler).or_insert(0);
+                continue;
+            };
+            retry = retry.into_iter().chain(at).min();
+            if let Some(scan) = &mut local {
+                // Only the end of a round shows that an event is withdrawn.
+                let prefix = EventTarget {
+                    instance,
+                    handler: handler.0,
+                    owning_row: None,
+                }
+                .encode();
+                let waits = scan.unseen.extract_if(.., |key| key.starts_with(&prefix));
+                scan.deferred.extend(waits);
+                let after = after.map(|id| id.map(|id| *id.as_bytes()));
+                scan.unfinished.insert(id.0, after);
             }
         }
         if let Some(scan) = local

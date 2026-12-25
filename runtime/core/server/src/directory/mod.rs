@@ -355,6 +355,8 @@ mod work;
 pub mod measurement {
     pub enum Observation {
         Rows(usize),
+        /// The rows that one evaluation of a rule took from its list.
+        RuleRows(usize),
         DisclosureChanged,
         PlanVerification,
         Message(u8),

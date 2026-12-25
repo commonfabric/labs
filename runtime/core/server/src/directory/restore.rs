@@ -1135,7 +1135,14 @@ pub(super) struct DeferredScan {
     /// The rules whose trigger query failed in this scan.
     #[serde(default)]
     pub failed: BTreeSet<u32>,
+    /// The rules that have rows of their list left for a later turn, and where each
+    /// of them goes on.
+    #[serde(default)]
+    pub unfinished: Unfinished,
 }
+
+/// For each rule, the last common row and the last other row that had a turn.
+pub(super) type Unfinished = BTreeMap<u32, [Option<[u8; 32]>; 2]>;
 
 // Only a still-pending local source identifies a withdrawn candidate.
 // Refused events consume the source and retain their writer pin.

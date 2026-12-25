@@ -1,6 +1,29 @@
 //! Which rules take the rows of a list one at a time.
 use super::reads::{computes, markers, reachable};
-use commonfabric_core_ir::plan::*;
+use commonfabric_core_ir::{identity::Id, plan::*};
+use std::collections::BTreeSet;
+
+/// The rows of a list that one evaluation takes, from the default of the whole
+/// list to none.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Turn {
+    /// `None` stands for every row.
+    pub rows: Option<BTreeSet<Id>>,
+    /// The last row that each circle took. The first circle has the rows whose
+    /// existence every reader of the list may know, and the second the others.
+    pub after: [Option<Id>; 2],
+}
+
+impl Turn {
+    pub(crate) fn takes(&self, row: Id) -> bool {
+        self.rows.as_ref().is_none_or(|rows| rows.contains(&row))
+    }
+
+    /// Whether no row is left.
+    pub fn is_over(&self) -> bool {
+        self.rows.as_ref().is_some_and(BTreeSet::is_empty)
+    }
+}
 
 /// The steps of a trigger query that take each row of a relation on its own.
 pub struct RowSteps {
@@ -13,7 +36,7 @@ pub struct RowSteps {
 impl RowSteps {
     /// Returns `None` where the event of one row can depend on another row:
     /// a step looks at several rows, a callback reads a list or anything else
-    /// than single rows, or two rows can send under the same key.
+    /// than single rows for each row, or two rows can send under the same key.
     pub fn new(plan: &ExecutablePlan, rule: RuleId) -> Option<Self> {
         let query = plan.queries.get(&plan.rules.get(&rule)?.query)?;
         let end = query.output.node.0 as usize;
@@ -74,8 +97,8 @@ fn step(query: &QueryDef, at: usize) -> Option<(NodeId, FunctionId, bool)> {
     }
 }
 
-/// Whether `argument` is one value that is read before the rows. The label of
-/// what it reads is part of every event.
+/// Whether `argument` is one value that is computed before the rows, also from
+/// whole lists. The label of what it reads is part of every event.
 fn single(argument: &QueryArgument) -> bool {
     use QueryArgument::*;
     matches!(
@@ -85,6 +108,7 @@ fn single(argument: &QueryArgument) -> bool {
             | Constant { .. }
             | Compute { .. }
             | ComputeWithParameter { .. }
+            | Shared { .. }
     )
 }
 

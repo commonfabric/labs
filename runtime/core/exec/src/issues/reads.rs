@@ -4,8 +4,16 @@ use std::collections::BTreeSet;
 
 /// What decides the events that a query sends.
 pub struct Reads {
-    /// The relations whose rows decide them, with those of the markers.
+    /// The relations whose rows decide them, with those of the markers and
+    /// `responses`.
     pub relations: BTreeSet<RelationId>,
+    /// The relations of the responses that only the rows which asked for them
+    /// read. The key of a response tells which rows these are.
+    pub responses: BTreeSet<RelationId>,
+    /// The relations in which it follows a reference or looks up a key, and those
+    /// from which it computes a value that rows share. A row of such a list can
+    /// decide the event of another one.
+    pub referenced: BTreeSet<RelationId>,
     /// The bindings whose values decide them.
     pub inputs: BTreeSet<InputId>,
     /// Whether they also depend on who evaluates the query.
@@ -13,7 +21,7 @@ pub struct Reads {
 }
 
 /// Returns `None` where something else can decide the events: a clock, a wish,
-/// a response, or rows of another instance.
+/// or rows of another instance.
 pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
     let query = plan.queries.get(&query)?;
     let functions = query.dependencies(plan).functions;
@@ -29,6 +37,8 @@ pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
     }
     let mut reads = Reads {
         relations: BTreeSet::new(),
+        responses: BTreeSet::new(),
+        referenced: BTreeSet::new(),
         inputs: BTreeSet::new(),
         viewer: query.viewer_dependent,
     };
@@ -39,6 +49,7 @@ pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
             }
             ViewInput::ThroughField { field, target } => {
                 reads.relations.extend([field.relation, *target]);
+                reads.referenced.insert(*target);
             }
             ViewInput::Binding { input } => {
                 let mut rules = plan.rules.keys();
@@ -53,14 +64,88 @@ pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
             _ => return None,
         }
     }
+    // These run once, before the rows of a list.
+    let arguments = query.nodes.iter().flat_map(|node| match &node.operator {
+        Operator::Project { arguments, .. } => &arguments[..],
+        _ => &[],
+    });
+    let shared = reachable(plan, arguments.filter_map(QueryArgument::computation))?;
+    let mut everywhere = BTreeSet::new();
+    for id in &shared {
+        let function = plan.functions.get(id.0 as usize)?;
+        let declared = &function.effects.reads;
+        reads.referenced.extend(&declared.relations);
+        for read in &declared.queries {
+            for input in &plan.queries.get(read)?.inputs {
+                match input {
+                    ViewInput::Relation { relation } => reads.referenced.insert(*relation),
+                    ViewInput::ThroughField { field, .. } => {
+                        reads.referenced.insert(field.relation)
+                    }
+                    _ => continue,
+                };
+            }
+        }
+        function.body.contains_op(|op| {
+            if let Operation::Request { rule, .. } = op {
+                everywhere.insert(RelationId(rule.0));
+            }
+            false
+        });
+    }
+    let requests = std::cell::RefCell::new(BTreeSet::new());
+    let referenced = std::cell::RefCell::new(BTreeSet::new());
     for id in reachable(plan, functions.iter().copied())? {
         let body = &plan.functions.get(id.0 as usize)?.body;
-        if body.contains_op(|op| !computes(op)) {
+        if body.contains_op(|op| match op {
+            Operation::Request { rule, .. } => {
+                requests.borrow_mut().insert(*rule);
+                !answered_once(plan, *rule)
+            }
+            Operation::RowSeek { relation, .. } | Operation::RowResolve { relation, .. } => {
+                referenced.borrow_mut().insert(*relation);
+                false
+            }
+            op => !computes(op),
+        }) {
             return None;
         }
     }
+    let responses = requests.into_inner().into_iter().map(|id| RelationId(id.0));
+    reads.responses.extend(responses);
+    reads.relations.extend(&reads.responses);
+    reads
+        .responses
+        .retain(|relation| !everywhere.contains(relation));
+    reads.referenced.extend(referenced.into_inner());
     reads.relations.extend(markers(plan, functions)?);
     Some(reads)
+}
+
+/// Whether the request of `rule` has the same key at every time.
+fn answered_once(plan: &ExecutablePlan, rule: RuleId) -> bool {
+    let query = plan
+        .rules
+        .get(&rule)
+        .and_then(|r| plan.queries.get(&r.query));
+    let Some(QueryNode {
+        operator: Operator::ApplyWithArguments { arguments, .. },
+        ..
+    }) = query.and_then(|query| query.nodes.last())
+    else {
+        return false;
+    };
+    // The last argument is the freshness interval.
+    let Some(QueryArgument::Constant { id }) = arguments.last() else {
+        return false;
+    };
+    matches!(
+        plan.constants.get(id.0 as usize),
+        Some(Constant::Value {
+            value: Literal::Int { value: 0 },
+            ..
+        })
+    )
 }
 
 /// The marker relations of the calls that `functions` can reach. A plan does
@@ -233,15 +318,21 @@ mod tests {
     /// What decides the events of a `once` in a map over `tasks`. Its argument
     /// is `event`, which can use the names that `before` declares.
     fn once(before: &str, event: &str) -> (ExecutablePlan, Option<Reads>) {
+        once_after("", before, event)
+    }
+
+    /// The same, where `shared` declares names before the map.
+    fn once_after(shared: &str, before: &str, event: &str) -> (ExecutablePlan, Option<Reads>) {
         let source = format!(
             r#"
-import {{agent,decode,pattern,handler,once,type InstanceRef,type PatternState,type Default,type Wish}} from "@commonfabric/pattern-language";
+import {{agent,decode,fetchText,pattern,handler,once,type InstanceRef,type PatternState,type Default,type Wish}} from "@commonfabric/pattern-language";
 type Card={{title:string;items:{{name:string}}[];detail:(q:{{prefix:string}})=>string}};
 type Task={{text:string;card?:InstanceRef<Card>}};
-interface State {{pinned:InstanceRef<Card>; tasks:Default<Task[],[]>; names:Default<{{name:string}}[],[]>; saved:Default<{{note:string}}[],[]>; offer:Wish<string,"space","label">}}
+interface State {{pinned:InstanceRef<Card>; tasks:Default<Task[],[]>; names:Default<{{name:string}}[],[]>; greeting:Default<string,"">; saved:Default<{{note:string}}[],[]>; offer:Wish<string,"space","label">}}
 const save=handler<{{text:string}},State>(({{text}},s)=>{{s.saved.push({{note:text}});}});
 export const Tasks=pattern((s:PatternState<State>)=>{{
  const send=save(s);
+ {shared}
  return {{send, names:s.names.map(row=>row.name),
  tasks:s.tasks.map(task=>{{
   {before}
@@ -339,6 +430,60 @@ export const Tasks=pattern((s:PatternState<State>)=>{{
             },
         });
         assert!(reads(&plan, query).is_none());
+    }
+
+    #[test]
+    fn a_response_decides_the_events_of_the_rows_that_ask_for_it() {
+        let reply = |options: &str| {
+            let before = format!(
+                r#"const reply=fetchText({{url:"https://example.com/"+task.text{options}}});"#
+            );
+            once(&before, "reply.result?{text:reply.result}:undefined")
+        };
+        let (plan, reads) = reply("");
+        let reads = reads.unwrap();
+        let responses = Vec::from_iter(&reads.responses);
+        let [response] = responses[..] else {
+            panic!("{responses:?}")
+        };
+        assert!(plan.effects.contains_key(&EffectId(response.0)));
+        assert!(reads.relations.contains(response));
+        // Such a request asks again after a time.
+        assert!(reply(",freshness_interval_ms:60000").1.is_none());
+    }
+
+    /// A row of the list then decides the events of the others too, and so does
+    /// the answer to a request that they share.
+    #[test]
+    fn shared_values_decide_the_events_of_all_rows() {
+        let list = |reads: &Reads, plan: &ExecutablePlan| {
+            let rule = plan.rules.iter().find(|(_, rule)| {
+                matches!(rule.principal, RulePrincipal::Writer { agent: false, .. })
+            });
+            let steps = super::super::RowSteps::new(plan, *rule.unwrap().0);
+            reads.referenced.contains(&steps.unwrap().relation)
+        };
+        for (event, linked) in [
+            ("{text:`${task.text} ${s.names.length}`}", false),
+            (
+                "{text:`${task.text} ${s.names.map(row=>row.name).join()}`}",
+                false,
+            ),
+            ("{text:`${task.text} ${s.tasks.length}`}", true),
+            (
+                "{text:`${task.text} ${s.tasks.map(t=>t.text).join()}`}",
+                true,
+            ),
+        ] {
+            let (plan, reads) = once("", event);
+            assert_eq!(list(&reads.unwrap(), &plan), linked, "{event}");
+        }
+        let (_, reads) = once_after(
+            r#"const reply=fetchText({url:"https://example.com/"+s.greeting});"#,
+            "",
+            "reply.result?{text:task.text+reply.result}:undefined",
+        );
+        assert!(reads.is_none_or(|reads| reads.responses.is_empty()));
     }
 
     #[test]

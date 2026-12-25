@@ -431,8 +431,8 @@ impl Runner<'_> {
         sessions.find(is_creator).filter(writes)
     }
 
-    /// Evaluates the query of `rule` and sends the requests that it reads, as
-    /// the `runner` of its events.
+    /// Evaluates the query of `rule` for all rows and sends the requests that it
+    /// reads, as the `runner` of its events.
     fn rule_events(
         &mut self,
         cause: Causing,
@@ -447,14 +447,27 @@ impl Runner<'_> {
             snap.world.requests = host.clone().map(|host| host as Rc<dyn Host>);
             let plan = self.instances[index].plan.verified();
             let due = Allowance::at(&plan.rules[&rule].budget, self.time).renews_at();
-            let sent = issues::trigger(
-                &plan,
-                &mut snap.world,
-                &snap.session,
-                &snap.identity,
-                rule,
-                &mut self.labels,
-            );
+            let mut evaluate = |turn: &_| {
+                issues::trigger(
+                    &plan,
+                    &mut snap.world,
+                    &snap.session,
+                    &snap.identity,
+                    rule,
+                    turn,
+                    &mut self.labels,
+                )
+            };
+            // A server lets other events run between the turns of a long list.
+            let mut sent = evaluate(&Default::default());
+            while let Ok(rows) = &mut sent
+                && !rows.left.is_over()
+            {
+                match evaluate(&rows.left) {
+                    Ok(next) => rows.append(next),
+                    Err(failure) => sent = Err(failure),
+                }
+            }
             // The chain waits for these also where the query as a whole waits.
             for request in host.iter().flat_map(|host| host.pending.take()) {
                 self.rules.wait(request, cause.0);
@@ -505,7 +518,9 @@ impl Runner<'_> {
         let definition = &plan.rules[&rule];
         let handler = definition.handler;
         let name = call(&plan, rule);
-        let Sent { mut events, failed } = match sent {
+        let Sent {
+            mut events, failed, ..
+        } = match sent {
             Ok(sent) => sent,
             Err(Failure::Waiting) => return Ok(()),
             // Another member's commit can still send this event.

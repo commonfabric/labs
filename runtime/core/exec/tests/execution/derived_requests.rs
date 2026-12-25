@@ -83,6 +83,7 @@ impl Tasks {
             &alice,
             &self.identity,
             rule,
+            &Default::default(),
             &mut self.labels,
         )
     }

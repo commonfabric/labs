@@ -16224,6 +16224,197 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// The rows of a long list take turns after one commit, and each sends its event
+    /// once, also where the server stops between two turns.
+    async fn check_turns(restart: bool) -> HostResult<()> {
+        const ROWS: u64 = 24;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let mut directory = super::super::Directory::open(dir.path(), policy)?;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; greeting:PerSpace<Default<string,"">>; saved:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const greet=handler<void,State>((_,s)=>{s.greeting="hello";});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),greet:greet(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:s.greeting+task.text.repeat(100)}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &first, code, |plan| {
+            for rule in plan.rules.values_mut() {
+                rule.budget.fuel = QUERY_FUEL;
+            }
+        })
+        .await?;
+        let marker = space.key(space.plan.rules.keys().next().unwrap().0);
+        let sent = |turn: &Turn| -> HostResult<usize> {
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            Ok(core.store().read(|s| s.scan_relation(marker))?.len())
+        };
+        let mut turn = directory.shared.turn(space.id).await.unwrap();
+        turn.slot.wake(&directory.shared, space.id)?;
+        // The time stands still, so no turn starts before the test asks for it.
+        let mut time = crate::lifecycle::now();
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(time);
+        space.submit(&directory.shared, &mut turn, 1, &first, "add")?;
+        assert_eq!(sent(&turn)?, 1);
+        let tasks = space.relation("text");
+        space.copies(&directory.shared, &mut turn, tasks, 0..ROWS, true)?;
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(time);
+        space.submit(&directory.shared, &mut turn, 2, &first, "greet")?;
+        let mut counts = vec![sent(&turn)?];
+        assert!((2..ROWS as usize).contains(&counts[0]), "{counts:?}");
+        if restart {
+            directory.shutdown().await;
+            drop(turn);
+            drop(directory);
+            directory = super::super::Directory::open(dir.path(), Default::default())?;
+            directory.shared.tasks.close();
+            directory.shared.tasks.wait().await;
+            turn = directory.shared.turn(space.id).await.unwrap();
+            turn.slot.wake(&directory.shared, space.id)?;
+        }
+        loop {
+            let live = turn.slot.live.as_ref().unwrap();
+            let Some((&ingress, &at)) = live.application.issue_deadlines.first_key_value() else {
+                break;
+            };
+            assert!(counts.len() < 10, "{counts:?}");
+            time = time.max(at);
+            turn.slot.update(|mut live| {
+                live.application.issue_time = Some(time);
+                let policy = &directory.shared.policy;
+                Ok(live
+                    .drain_issue_scan(Some(ingress), Some(&first), policy)?
+                    .0)
+            })?;
+            counts.push(sent(&turn)?);
+        }
+        assert_eq!(sent(&turn)?, ROWS as usize + 1, "{counts:?}");
+        assert!(counts.is_sorted(), "{counts:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_rows_of_a_long_list_take_turns() -> HostResult<()> {
+        check_turns(false).await
+    }
+
+    #[tokio::test]
+    async fn the_turns_of_a_long_list_go_on_after_a_restart() -> HostResult<()> {
+        check_turns(true).await
+    }
+
+    /// After each of many random commits, an evaluation of the whole list finds no
+    /// event that the evaluation of the changed rows left out. The number of rows
+    /// that a commit evaluates does not grow with the list, unless it changes a
+    /// value that every row reads.
+    #[tokio::test]
+    async fn a_commit_evaluates_only_the_rows_that_it_changes() -> HostResult<()> {
+        use commonfabric_core_protocol::argument::Argument;
+        const ROWS: u64 = 40;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        // Compares each evaluation with that of the whole list.
+        crate::exec_core::cursor::CHECKS.set(true);
+        let own = "s.greeting";
+        for (steps, shared, alone) in [
+            (".filter(task=>task.text!==s.greeting)", own, true),
+            (
+                ".toSorted((a,b)=>a.text<b.text?-1:1).slice(0,3)",
+                own,
+                false,
+            ),
+            // The rows share a value that each of them can change.
+            ("", r#"s.tasks.filter(t=>t.text==="a").length"#, false),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let shared = &directory.shared;
+            let code = r#"
+import {pattern,handler,once,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; greeting:PerSpace<Default<string,"">>; other:PerSpace<Default<string,"">>; saved:Default<{note:string}[],[]>}
+const add=handler<{text:string},State>(({text},s)=>{s.tasks.push({text});});
+const edit=handler<{text:string},State>(({text},s)=>{for(const task of s.tasks) if(task.text===text) task.text=`${text}!`;});
+const remove=handler<{text:string},State>(({text},s)=>{for(const task of s.tasks) if(task.text===text) s.tasks.remove(task);});
+const greet=handler<{text:string},State>(({text},s)=>{s.greeting=text;});
+const write=handler<{text:string},State>(({text},s)=>{s.other=text;});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),edit:edit(s),remove:remove(s),greet:greet(s),write:write(s),send,
+ tasks:s.tasksSTEPS.map(task=>({pending:once(send,{text:`${SHARED} ${task.text}`},task.text).pending}))};
+});"#;
+            let code = code.replace("STEPS", steps).replace("SHARED", shared);
+            let space = RuleSpace::install(&directory, &first, &code, |_| {}).await?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            // Each commit has the whole allowance of a second.
+            let mut time = crate::lifecycle::now();
+            let mut submit = |turn: &mut Turn, n, verb: &str, text: &str| {
+                time += 2000;
+                turn.slot.live.as_mut().unwrap().application.issue_time = Some(time);
+                let text = Some(Argument::Text(text.into()));
+                rows_evaluated(|| space.submit_with(shared, turn, (n, &first), verb, text))
+            };
+            submit(&mut turn, 1, "add", "long")?;
+            let mut state = 1u64;
+            for n in 2..=80 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let (verb, text) = ((state >> 33) % 12, (state >> 40) % 4);
+                let verb = match verb {
+                    0..4 => "add",
+                    4..8 => "edit",
+                    8..10 => "remove",
+                    10 => "greet",
+                    _ => "write",
+                };
+                let text = ["a", "b", "a!", "b!"][text as usize];
+                let rows = submit(&mut turn, n, verb, text)?;
+                if verb == "write" {
+                    assert_eq!(rows, 0, "{n}");
+                }
+            }
+            if !alone {
+                continue;
+            }
+            let mut evaluated = vec![];
+            for (n, size) in [(100, 0), (110, ROWS)] {
+                let tasks = space.relation("text");
+                space.copies(shared, &mut turn, tasks, 0..size, true)?;
+                // The copies are no commit, so this one evaluates everything.
+                submit(&mut turn, n, "greet", "new")?;
+                let rows = [
+                    ("add", "one"),
+                    ("edit", "one"),
+                    ("remove", "one!"),
+                    ("greet", ""),
+                ];
+                let rows = (n + 1..).zip(rows);
+                let rows = rows.map(|(n, (verb, text))| submit(&mut turn, n, verb, text));
+                evaluated.push(rows.collect::<HostResult<Vec<_>>>()?);
+            }
+            let [small, large] = &evaluated[..] else {
+                unreachable!()
+            };
+            assert_eq!(small[..3], large[..3], "{evaluated:?}");
+            assert!(large[3] >= small[3] + ROWS as usize, "{evaluated:?}");
+        }
+        crate::exec_core::cursor::CHECKS.set(false);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_scan_that_waits_for_its_budget_remembers_a_failed_rule() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -16580,18 +16771,31 @@ export const Work=pattern((s:PatternState<State>)=>{
 
     thread_local! {
         static LOADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn observe_rows() {
+        use super::super::measurement::{OBSERVER, Observation};
+        OBSERVER.get_or_init(|| {
+            |event| match event {
+                Observation::Rows(rows) => LOADED.set(LOADED.get() + rows),
+                Observation::RuleRows(rows) => EVALUATED.set(EVALUATED.get() + rows),
+                _ => {}
+            }
+        });
+    }
+
+    /// The rows of lists that this thread's rules evaluate while `run` runs.
+    fn rows_evaluated(run: impl FnOnce() -> HostResult<()>) -> HostResult<usize> {
+        observe_rows();
+        EVALUATED.set(0);
+        run()?;
+        Ok(EVALUATED.get())
     }
 
     /// The rows that this thread's projections load while `run` runs.
     fn rows_loaded(run: impl FnOnce() -> HostResult<()>) -> HostResult<usize> {
-        use super::super::measurement::{OBSERVER, Observation};
-        OBSERVER.get_or_init(|| {
-            |event| {
-                if let Observation::Rows(rows) = event {
-                    LOADED.set(LOADED.get() + rows);
-                }
-            }
-        });
+        observe_rows();
         LOADED.set(0);
         run()?;
         Ok(LOADED.get())

@@ -376,7 +376,8 @@ impl QueryArgument {
         })
     }
 
-    fn computation(&self) -> Option<FunctionId> {
+    /// The function that computes this argument.
+    pub fn computation(&self) -> Option<FunctionId> {
         match self {
             Self::Compute { function }
             | Self::ComputeWithParameter { function, .. }
