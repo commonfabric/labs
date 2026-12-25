@@ -2,8 +2,12 @@
     "pull": 11210,
     "groups": [
         {
-            "name": "review press",
-            "files": "runtime/client/integration/review-press.browser.test.ts"
+            "name": "client browser",
+            "files": "runtime/client/integration/trusted.browser.test.ts,runtime/client/integration/parity-browser.test.ts,runtime/client/integration/review-press.browser.test.ts,runtime/client/integration/serve.test.ts"
+        },
+        {
+            "name": "shell",
+            "files": "runtime/shell/test/row-assets.test.ts,runtime/shell/test/row-shell-browser.test.ts,runtime/shell/test/row-auth-browser.test.ts,runtime/shell/test/row-shell-live.test.ts,runtime/shell/test/row-host-browser.test.ts,runtime/shell/test/row-entry.test.ts,runtime/shell/test/row-history-scrubber.test.ts"
         }
     ]
 }
