@@ -866,6 +866,9 @@ impl<'a> Lower<'a, '_> {
         let argument_row_type = self.ty(TypeDef::Row { fields });
         f.event = Some(f.param(argument_row_type));
         let mut state = Map::new();
+        // A pattern with a default reads its field, so it comes after the last
+        // parameter of the frame.
+        let mut patterns = vec![];
         for (i, p) in body.params.items.iter().enumerate() {
             if p.initializer.is_some() || p.optional {
                 return Err(self.graph.error(
@@ -878,9 +881,9 @@ impl<'a> Lower<'a, '_> {
             }
             match i {
                 0 if args[0].fields().is_none() && !event.is_empty() => {
-                    self.bind_fields(&mut f, &p.pattern, Binding::EventField("value".into()))?
+                    patterns.push((&p.pattern, Binding::EventField("value".into())))
                 }
-                0 => self.bind_fields(&mut f, &p.pattern, Binding::Event)?,
+                0 => patterns.push((&p.pattern, Binding::Event)),
                 1 => {
                     for name in args[1]
                         .fields()
@@ -979,12 +982,17 @@ impl<'a> Lower<'a, '_> {
                             }
                         }
                     }
-                    self.bind_fields(&mut f, &p.pattern, Binding::State)?;
-                    self.snapshot(&mut f, p.span)?;
+                    patterns.push((&p.pattern, Binding::State));
                 }
-                2 => self.bind_fields(&mut f, &p.pattern, Binding::Context)?,
+                2 => patterns.push((&p.pattern, Binding::Context)),
                 _ => return Err(f.fail("unsupported handler context")),
             }
+        }
+        for (pattern, binding) in patterns {
+            self.bind_fields(&mut f, pattern, binding)?;
+        }
+        if let Some(state) = body.params.items.get(1) {
+            self.snapshot(&mut f, state.span)?;
         }
         if let Some(Expression::CallExpression(call)) =
             body.last_returned().map(Expression::get_inner_expression)

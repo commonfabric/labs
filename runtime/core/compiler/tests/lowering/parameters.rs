@@ -100,6 +100,21 @@ export default pattern((s: PatternState<State>) => ({ text: text(s.html) }));"#,
     assert!(found[0].message.contains("only on the server"), "{found:?}");
 }
 
+/// The default of an event's field runs in a handler that also has a state.
+#[test]
+fn a_field_of_an_event_has_a_default() {
+    for event in ["{ size = 3 }", "{ size = 3, unit = `${size}` }"] {
+        accepted(&request(&format!(
+            r#"import {{ handler, pattern, type PatternState, type Default }} from '@commonfabric/pattern-language';
+type State = {{ size: Default<number, 0>; nums: Default<number[], []> }};
+const load = handler<{{ size?: number; unit?: string }}, State>(({event}, s) => {{
+  for (let i = 0; i < size; i++) s.size += i;
+}});
+export default pattern((s: PatternState<State>) => ({{ size: s.size, nums: s.nums, load: load(s) }}));"#
+        )));
+    }
+}
+
 /// Whether the copy of a record exists depends on what decided that the record
 /// does, also if the copy has no field of it.
 #[test]
