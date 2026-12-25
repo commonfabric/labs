@@ -219,7 +219,9 @@ pub(crate) trait Source {
     }
     fn assets(&mut self, hash: PlanHash) -> Option<Arc<PlanAssets>>;
     fn member(&mut self, id: Id, labels: &mut LabelDictionary, trail: &Trail) -> Option<Member>;
-    fn program(&mut self, id: [u8; 32], site: SubPlanUseId) -> Option<([u8; 32], Program)>;
+    /// Finds the program of the pattern that a reference names. The world of the
+    /// instance `id` knows the reference by `number`.
+    fn program(&mut self, id: [u8; 32], number: SubPlanUseId) -> Option<Arc<Program>>;
     /// Supplies the wishes `open` of a part, which its page does not bind. One
     /// without a value does not fail the page.
     fn look_up(
@@ -442,56 +444,34 @@ fn mount(
                     let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value else {
                         return Some(());
                     };
-                    let Some((origin, program)) =
+                    let Some(program) =
                         source.program(request.instance.as_slice().try_into().ok()?, *use_id)
                     else {
                         return Some(());
                     };
-                    let d = program.declaration();
-                    let Some(SubPlanTarget::Plan { hash }) =
-                        d.plan.sub_plans.get(use_id).map(|s| &s.target)
-                    else {
-                        return Some(());
-                    };
-                    let assets = source.assets(d.plan.hash())?;
-                    let Some(asset) = assets.entries.get(hash) else {
-                        return Some(());
-                    };
-                    let provider = asset.installed.verified();
-                    if !host.accepts_slot(interface, &provider) {
+                    let pattern = program.declaration();
+                    if !host.accepts_slot(interface, &pattern.plan) {
                         return Some(());
                     }
                     let mut mapped = BTreeMap::new();
                     for (id, binding) in &captures {
-                        let input =
-                            &host.interface.requires[&interface].inputs[&ExportFieldId(id.0)];
-                        let name = String::from_utf16(&input.name.current.to_utf16()).ok()?;
-                        let mut ids = d.lock.exports.active.iter().filter_map(|(path, n)| {
-                            let id = InputId(*n);
-                            (path.starts_with("input:")
-                                && path.ends_with(&format!(".{name}"))
-                                && provider.inputs.contains_key(&id))
-                            .then_some(id)
-                        });
-                        let Some(input) = ids.next() else {
-                            break;
+                        let Ok(input) = pattern.contract_input(ExportFieldId(id.0)) else {
+                            return Some(());
                         };
-                        if ids.next().is_some() {
-                            break;
-                        }
                         mapped.insert(input, binding.clone());
-                    }
-                    if mapped.len() != captures.len() {
-                        return Some(());
                     }
                     captures = mapped;
                     if let Some(v) = eval.world.configured.get(&(interface, *use_id))
                         && let Value::Reference(Reference::Pattern { bindings, .. }) = &*v.value
                     {
-                        configured = bindings.clone();
+                        for (id, value) in bindings {
+                            let Ok(input) = pattern.contract_input(ExportFieldId(id.0)) else {
+                                return Some(());
+                            };
+                            configured.insert(input, value.clone());
+                        }
                     }
-                    source.observe(origin);
-                    *hash
+                    pattern.plan.hash()
                 }
             };
             let assets = source.assets(if matches!(site.target, SubPlanTarget::Plan { .. }) {
@@ -1175,7 +1155,8 @@ impl Source for Windows<'_, '_> {
         })
     }
 
-    fn program(&mut self, id: [u8; 32], _: SubPlanUseId) -> Option<([u8; 32], Program)> {
+    fn program(&mut self, id: [u8; 32], number: SubPlanUseId) -> Option<Arc<Program>> {
+        self.observe(id);
         let host = self.read.host;
         let hash = host.resolve_root(self.read.store, &id).ok()?.plan;
         let lock = host
@@ -1186,7 +1167,8 @@ impl Source for Windows<'_, '_> {
             .as_ref()?
             .lock
             .as_deref()?;
-        Some((id, Program::installed(host.assets.clone(), hash, lock)?))
+        let program = Program::installed(host.assets.clone(), hash, lock)?;
+        Some(program.part(number)?.into())
     }
 
     fn look_up(
@@ -1331,7 +1313,7 @@ mod tests {
             None
         }
 
-        fn program(&mut self, _: [u8; 32], _: SubPlanUseId) -> Option<([u8; 32], Program)> {
+        fn program(&mut self, _: [u8; 32], _: SubPlanUseId) -> Option<Arc<Program>> {
             None
         }
 
