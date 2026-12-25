@@ -1631,14 +1631,14 @@ fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
     // The next fixture has the same directory.
     drop(fixture);
 
-    // The first row gets its value from the default of the plan.
+    // The first row has a label and no value, as where a wish supplied it, so
+    // the plan gives it the default.
     let fixture = Fixture::new();
     let mut store = populate(&fixture, &claimed);
     store
         .write(|w| {
             let mut row = w.get(KEY, &id(0))?.unwrap();
             row.fields.remove(&F.0);
-            row.field_labels.remove(&F.0);
             w.upsert(KEY, &row)
         })
         .unwrap();
@@ -1661,7 +1661,7 @@ fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
         "{refusal:?}"
     );
 
-    // The copy stores the default, which does not take over the evidence of its row.
+    // The copy stores the default, which does not take over any evidence.
     let next = check(&claimed, &next_claimed, &l, &l);
     finish(&mut space, next, event(1)).unwrap();
     assert_eq!(rows(&space), before);
