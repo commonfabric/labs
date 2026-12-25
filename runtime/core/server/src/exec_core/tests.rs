@@ -612,7 +612,20 @@ fn prepared_scan(
 ) {
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
-    let hash = write(dir, &plan);
+    prepared_plan(dir, &plan)
+}
+
+fn prepared_plan(
+    dir: &std::path::Path,
+    plan: &ExecutablePlan,
+) -> (
+    ExecSpaceCore,
+    Store,
+    LabelStore,
+    ActingSession,
+    SubscribeMessage,
+) {
+    let hash = write(dir, plan);
     let plans = Arc::new(PlanAssets::catalog(dir, hash, &[]).unwrap());
     let actor = ActingSession {
         id: SessionId(1),
@@ -706,6 +719,98 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
     )?;
     assert_eq!(frame.deltas.len(), 1);
     assert_eq!(count(&core), 2);
+    Ok(())
+}
+
+/// A page loads its rows only after a change to something that it shows, or
+/// when one of its rows expires.
+#[test]
+fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let hidden = RelationId(57);
+    let mut extra = plan.relations[&REL].clone();
+    extra.row_type = TypeId(plan.types.len() as u32);
+    plan.types.push(plan.types[ROW.0 as usize].clone());
+    plan.relations.insert(hidden, extra);
+    let (mut core, mut store, mut labels, actor, request) = prepared_plan(dir.path(), &plan);
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let hash = store
+        .read(|s| s.instance(Id::from_bytes(instance)))?
+        .unwrap()
+        .plan;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        hash,
+    ));
+    let write = |store: &mut Store, relation, id, expiry| -> HostResult<()> {
+        let relation = key(&plan, relation);
+        let mut row = empty([id; 32], instance, 0, &store.indexes(relation)?);
+        row.version = 1;
+        row.expiry = expiry;
+        row.fields.insert(KEY.0, Stored::Int(i64::from(id)));
+        store.write(|w| w.upsert(relation, &row))?;
+        Ok(())
+    };
+    let now = policy_time(&Sequencer::open(&mut store, Default::default())?)?;
+    write(&mut store, REL, 1, None)?;
+    write(&mut store, REL, 2, Some(now + 100))?;
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let read = CoreRead {
+        worlds: &mut Worlds::default(),
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let ViewReply::Delivery(_) = core.subscribe(read, actor, request)? else {
+        panic!("Missing delivery")
+    };
+    drop(sequencer);
+
+    let mut revision = 0;
+    for (change, time, loads, rows) in [
+        (Some((hidden, 3)), 0, 0, 2),
+        (Some((REL, 4)), 1, 1, 3),
+        (Some((hidden, 5)), 2, 0, 3),
+        (None, 2, 0, 3),
+        // The row can be read in the second in which it expires.
+        (Some((hidden, 6)), 100, 0, 3),
+        (Some((hidden, 7)), 101, 1, 2),
+        (Some((hidden, 8)), 102, 0, 2),
+    ] {
+        let mut changed = vec![];
+        if let Some((relation, id)) = change {
+            write(&mut store, relation, id, None)?;
+            revision += 1;
+            changed.push((key(&plan, relation), [id; 32]));
+            core.bindings
+                .revisions
+                .insert(key(&plan, relation), revision);
+        }
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        world::LOADS.set(0);
+        let frame = core.bindings.refresh(
+            actor.id,
+            &sequencer,
+            &mut labels,
+            now + time,
+            None,
+            vec![],
+            &changed,
+            // A worker of a batch starts without a copy.
+            &mut Worlds::default(),
+            &mut vec![],
+        )?;
+        let case = format!("{change:?} after {time} s");
+        if !cursor::check_loads() {
+            assert_eq!(world::LOADS.get().min(1), loads, "{case}");
+        }
+        assert_eq!(frame.deltas.len(), loads, "{case}");
+        let shown = &core.bindings.peers[&actor.id].recipient.views(1).unwrap()[&(VIEW, 0)];
+        assert_eq!(shown.rows.len(), rows, "{case}");
+    }
     Ok(())
 }
 

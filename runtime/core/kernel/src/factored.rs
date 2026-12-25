@@ -214,6 +214,12 @@ impl FactoredLabel {
         }
     }
 
+    /// Whether access depends only on the reader, and on no time and no policy
+    /// that is evaluated for each read.
+    pub fn is_static(&self) -> bool {
+        self.static_label().is_some()
+    }
+
     pub(crate) fn static_label(&self) -> Option<&Label> {
         (self.exchange_units.is_empty() && !needs_time(self.confidentiality()))
             .then_some(&self.plain)
