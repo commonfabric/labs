@@ -695,7 +695,7 @@ pub fn update_image(
     let public = &dictionary.public();
     let unsettled = decode_rows(world, policy, plan, rows, classes, public, targets)?;
     world.partial |= matches!(targets.missing, MissingTarget::Unknown);
-    settle_rows(world, policy, plan, unsettled, dictionary, targets).map(|_| ())
+    settle_rows(world, policy, plan, unsettled, dictionary, targets)
 }
 
 /// Decodes the changed rows of an image whose other rows can still follow.
@@ -789,8 +789,7 @@ pub fn decode_rows(
 
 /// Applies DATA-15 to the references of these rows. A reference can name a row
 /// that is decoded after it, so the image has to have every row that is loaded
-/// with them. Returns whether the result can differ at a later time, because a
-/// deadline decides who may know of one of the rows.
+/// with them.
 pub fn settle_rows(
     world: &mut World,
     policy: &super::BrowserPolicy,
@@ -798,11 +797,10 @@ pub fn settle_rows(
     unsettled: Vec<RowKey>,
     labels: &mut LabelDictionary,
     targets: Targets,
-) -> Result<bool, Refusal> {
+) -> Result<(), Refusal> {
     let MissingTarget::Gone { loaded, reader } = targets.missing else {
-        return Ok(false);
+        return Ok(());
     };
-    let mut timed = false;
     for key in unsettled {
         let definition = &plan.relations[&key.relation];
         let row = world.rows.get(&key).ok_or(Refusal::Refused)?;
@@ -816,7 +814,6 @@ pub fn settle_rows(
             shared: true,
             labels,
             gone: Gone::default(),
-            timed: false,
         };
         // Most references lead to a row that the reader may know of.
         let mut missing = false;
@@ -824,19 +821,17 @@ pub fn settle_rows(
             missing |= references.any_missing(value)?;
         }
         if !missing {
-            timed |= references.timed;
             continue;
         }
         let mut row = row.clone();
         for (id, value) in row.fields.iter_mut() {
             references.settle(&definition.fields[id].ty, value)?;
         }
-        timed |= references.timed;
         let gone = references.gone;
         bury(world, plan, policy, &gone);
         world.rows.insert(key, row);
     }
-    Ok(timed)
+    Ok(())
 }
 
 /// The rows that a reader does not find, each with the label of that read.
@@ -927,7 +922,6 @@ impl SessionValue {
             shared: false,
             labels,
             gone: Gone::default(),
-            timed: false,
         };
         references.settle(ty, &mut datum)?;
         let gone = references.gone;
@@ -1312,8 +1306,6 @@ struct References<'a> {
     labels: &'a mut LabelDictionary,
     /// The rows that a read does not find, each with the label of that read.
     gone: Gone,
-    /// Whether a deadline decided if the reader may know of a row.
-    timed: bool,
 }
 
 impl References<'_> {
@@ -1444,7 +1436,6 @@ impl References<'_> {
         let Some(row) = self.world.rows.get(key) else {
             return Ok(!(self.held)(key));
         };
-        self.timed |= row.existence.has_deadline();
         let known = self.labels.can_access_id(self.reader, &row.existence);
         Ok(!known.map_err(|_| Refusal::Refused)?)
     }

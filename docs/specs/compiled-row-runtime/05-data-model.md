@@ -206,10 +206,11 @@ A _reference_ is a value that names something. There are seven kinds:
   nothing in that one place, under the label of those collections. Either
   way, the outcome is the same for a row that exists and that this reader
   may not know of. The label of the row itself decides whether the reader
-  may, together with the evidence that releases it. A search of a
-  collection for the row that such a reference names has no match. The
-  list, the view and an event that does not read through the reference are
-  not affected (VIEW-79).
+  may, together with the evidence that releases it. The list, the view and
+  an event that does not read through the reference are not affected
+  (VIEW-79). A search of a collection does not read through the reference.
+  It has no match for a row that is gone, and as a read of the whole
+  collection it fails while one of the rows is withheld (LABEL-39).
 - **DATA-16.** A reference into another space names the space and the
   target. Reading through it follows
   [Across spaces and servers](12-across-spaces-and-servers.md).

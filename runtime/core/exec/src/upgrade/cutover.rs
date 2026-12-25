@@ -636,7 +636,9 @@ impl<'s> UpgradeSpace<'s> {
         };
         let mut report = sequencer.submit(events, &mut run, options)?;
         let mut changes: BTreeSet<_> = report.changed.into_iter().collect();
-        changes.extend(deletes.into_inner());
+        let deletes = deletes.into_inner();
+        report.reshaped.extend(deletes.iter().map(|&(key, _)| key));
+        changes.extend(deletes);
         report.changed = changes.into_iter().collect();
         Ok(report)
     }

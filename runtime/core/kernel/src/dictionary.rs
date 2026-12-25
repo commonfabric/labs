@@ -52,11 +52,6 @@ impl TimedLabel {
     pub fn class_id(&self) -> LabelId {
         self.class_id
     }
-
-    /// Whether a decision about this label can change as time passes.
-    pub fn has_deadline(&self) -> bool {
-        self.resolved.is_some()
-    }
 }
 
 /// Policy and grant revisions at which the current memo entries were computed.

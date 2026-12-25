@@ -64,14 +64,21 @@ impl Links {
             readers => format!("Confidential<Default<Task[], []>, {readers}>"),
         };
         let tasks = list(readers);
-        // With two lists of tasks, a reference has no list to search.
-        let (others, found) = match others {
-            Some(others) => (format!("others: {};", list(others)), ""),
-            None => (
-                String::new(),
-                r#"found: s.links.map((l) => ({ text: l.note, title: s.tasks.find((t) => t === l.task)?.title ?? "none" })),"#,
-            ),
+        // With two lists of tasks, a reference has no list to search. A search of
+        // a list that only Alice may read is no output for everybody.
+        let found = match (readers, others) {
+            (ALICE, _) | (_, Some(_)) => "",
+            _ => {
+                r#"found: s.links.map((l) => ({ text: l.note, title: s.tasks.find((t) => t === l.task)?.title ?? "none" })),"#
+            }
         };
+        let tested = match others {
+            Some(_) => "",
+            None => {
+                "tested: s.links.map((l) => ({ text: l.note, unread: isUnavailable(l.task.title) })),"
+            }
+        };
+        let others = others.map_or(String::new(), |others| format!("others: {};", list(others)));
         let compiled = compile_pattern(&format!(
             r#"import {{type Confidential, type CurrentPrincipal, type Default, isUnavailable, pattern, type PatternState}} from "@commonfabric/pattern-language";
 interface Task {{ title: string }}
@@ -85,7 +92,7 @@ export const Links = pattern((s: PatternState<State>) => ({{
   notes: s.links.map((l) => ({{ text: l.note }})),
   also: s.links.map((l) => ({{ text: l.note, title: l.also?.title ?? "none" }})),
   titles: s.links.map((l) => ({{ text: l.note, title: l.task.title }})),
-  tested: s.links.map((l) => ({{ text: l.note, unread: isUnavailable(l.task.title) }})),
+  {tested}
   {found}
 }}));"#
         ));
@@ -277,7 +284,7 @@ fn whoever_may_read_a_reference_learns_that_its_row_is_gone() {
 fn a_reader_who_may_not_see_the_row_does_not_learn_that_it_is_gone() {
     for readers in [ALICE, OWN] {
         let mut links = Links::new(readers);
-        for name in ["notes", "also", "titles", "tested", "found"] {
+        for name in ["notes", "also", "titles", "tested"] {
             let [before, after] = [true, false].map(|present| {
                 let world = links.world("bob", present, Reference::Public, Loaded::All);
                 links.row(name, "bob", &world.unwrap())
@@ -286,7 +293,6 @@ fn a_reader_who_may_not_see_the_row_does_not_learn_that_it_is_gone() {
             let expected = match name {
                 "notes" => vec![text("note")],
                 "tested" => vec![text("note"), Value::Bool(true)],
-                "found" => vec![text("note"), text("none")],
                 _ => vec![text("note"), failed()],
             };
             // Bob may not know what is in a list that is only for Alice. That
@@ -302,22 +308,39 @@ fn a_reader_who_may_not_see_the_row_does_not_learn_that_it_is_gone() {
 #[test]
 fn a_reference_to_another_persons_row_reads_as_absent_before_and_after() {
     let mut links = Links::new(OWN);
-    for name in ["notes", "also", "titles", "tested", "found"] {
-        let [before, after] = [true, false].map(|present| {
+    let [before, after] = [true, false].map(|present| {
+        ["notes", "also", "titles", "tested"].map(|name| {
             let world = links.world("bob", present, Reference::Bobs, Loaded::All);
-            links.row(name, "bob", &world.unwrap()).unwrap()
-        });
-        assert_eq!(before, after, "{name}");
-        if ["also", "found"].contains(&name) {
-            assert_eq!(after, [text("note"), text("none")]);
-        }
-    }
+            (name, links.row(name, "bob", &world.unwrap()))
+        })
+    });
+    assert_eq!(before, after);
+    let expected: [(_, Result<_, Refusal>); 4] = [
+        ("notes", Ok(vec![text("note")])),
+        ("also", Ok(vec![text("note"), text("none")])),
+        ("titles", Ok(vec![text("note"), failed()])),
+        ("tested", Ok(vec![text("note"), Value::Bool(true)])),
+    ];
+    assert_eq!(after, expected);
     // The same for a reference that Alice may read, which names Alice's row.
     let world = links
         .world("alice", true, Reference::Private, Loaded::All)
         .unwrap();
     let also = links.row("also", "alice", &world).unwrap();
     assert_eq!(also, [text("note"), text("Alice's")]);
+}
+
+/// A search reads the whole list, and the rule for that is another one: the
+/// read fails as long as the list has a row that Bob may not know of (LABEL-39).
+#[test]
+fn a_search_reads_the_list_and_not_the_reference() {
+    let mut links = Links::new(OWN);
+    let [before, after] = [true, false].map(|present| {
+        let world = links.world("bob", present, Reference::Bobs, Loaded::All);
+        links.row("found", "bob", &world.unwrap())
+    });
+    assert_eq!(before, Err(Refusal::Refused));
+    assert_eq!(after, Ok(vec![text("note"), text("none")]));
 }
 
 /// The task is not one of Bob's, but Bob may read it because of evidence. The
@@ -350,7 +373,7 @@ fn the_list_of_a_row_that_a_reader_may_not_know_of_stays_unknown() {
         for list in ["tasks", "others"] {
             links.task = (list, ALICES);
             for reference in [Reference::Public, Reference::Bobs] {
-                for name in ["notes", "also", "titles", "tested"] {
+                for name in ["notes", "also", "titles"] {
                     let [before, after] = [true, false].map(|present| {
                         let world = links.world("bob", present, reference, Loaded::All);
                         let list = links.list(name, "bob", &world.unwrap());

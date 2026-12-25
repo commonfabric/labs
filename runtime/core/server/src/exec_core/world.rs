@@ -155,9 +155,6 @@ pub(super) struct Projection {
     unsettled: Vec<RowKey>,
     /// Whether a decoded row refers to another one.
     refers: bool,
-    /// Whether a deadline decides if the reader may know of a row that another
-    /// one refers to.
-    timed: bool,
     // A session edit can retain its whole class set even when other
     // collections carry unrelated private labels.
     local_classes: BTreeMap<[u8; 32], BTreeSet<u32>>,
@@ -1052,8 +1049,7 @@ impl Worlds {
                 p.grants > policy.position.grants
                     || (p != policy.position && policy.position != labels.position())
             })
-            || entry.expiry.is_some_and(|t| t < policy.time as i64)
-            || (entry.timed && entry.time != policy.time);
+            || entry.expiry.is_some_and(|t| t < policy.time as i64);
         if rebuild {
             entry.dirty.clear();
             entry.dirty.extend(
@@ -1449,7 +1445,7 @@ impl Projection {
                 reader: reader.clearance(),
             },
         };
-        self.timed |= checked(client::settle_rows(
+        checked(client::settle_rows(
             &mut self.world,
             policy,
             plan,
@@ -2086,35 +2082,30 @@ export const Links = pattern((s: PatternState<State>) => ({
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().join("db"))?;
         let mut labels = LabelStore::open(&store)?;
-        let [others, until] = [Atom::User("others".into()), Atom::Expires(10)].map(|atom| {
-            let label = Label {
-                confidentiality: vec![vec![atom]],
-                ..Default::default()
-            };
-            labels.write(&mut store, |tx| tx.intern_class(label))
-        });
-        let (others, until) = (others?, until?);
+        let label = Label {
+            confidentiality: vec![vec![Atom::User("others".into())]],
+            ..Default::default()
+        };
+        let others = labels.write(&mut store, |tx| tx.intern_class(label))?;
         let target = RowKey {
             relation: fixture::REL,
             id: Id::from_bytes(fixture::confirmed(1, 1).row.id),
         };
         let mut cache = Worlds::default();
-        // The class of the target's readers, whether the batch wrote the target,
-        // the time, and whether the reader finds the target.
+        // The class of the target's readers, and whether this reader finds it.
         let steps = [
-            (Some(0), true, 5, true),
-            (None, true, 5, false),
-            (Some(0), true, 5, true),
-            (Some(others), true, 5, false),
+            (Some(0), true),
+            (None, false),
+            (Some(0), true),
+            (Some(others), false),
             // An edit of the target changes nothing for this reader.
-            (Some(others), true, 5, false),
-            (Some(until), true, 5, true),
-            (Some(until), false, 20, false),
+            (Some(others), false),
+            (Some(0), true),
         ];
-        for (batch, (class, written, time, found)) in (1..).zip(steps) {
+        for (batch, (class, found)) in (1..).zip(steps) {
             let policy = BrowserPolicy {
                 position: labels.position(),
-                time,
+                time: 5,
                 ..Default::default()
             };
             let head = image::Positions {
@@ -2133,10 +2124,8 @@ export const Links = pattern((s: PatternState<State>) => ({
                 fields: [(fixture::KEY.0, Stored::Ref(*target.id.as_bytes()))].into(),
                 ..Default::default()
             };
-            if written {
-                let target = (key(&source, fixture::REL), *target.id.as_bytes());
-                cache.mark_changed([target].into_iter());
-            }
+            let changed = (key(&source, fixture::REL), *target.id.as_bytes());
+            cache.mark_changed([changed].into_iter());
             cache.advance(0, batch);
             let rows = 1 + usize::from(row.is_some());
             for (r, row) in [(fixture::REL, row), (links, Some(link))] {
