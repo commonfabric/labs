@@ -235,7 +235,7 @@ fn source() {
                     generation: 1,
                     disposition: call::Disposition::Committed {
                         positions: call::Positions {
-                            space: 7,
+                            space: call::TOLD_POSITION,
                             user: None,
                         },
                         result: call::Shown::Value(call::Value::Bytes(vec![0, 255])),

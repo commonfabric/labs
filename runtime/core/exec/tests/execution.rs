@@ -4019,14 +4019,8 @@ fn reconnect_without_reads_for_installs_the_redacted_class_atomically() {
         core.first_with_labels(first.clone(), vec![(1, redacted.clone())])
             .is_err()
     );
-    first.session.id = vec![2];
-    first.space_position = 0;
-    assert!(
-        core.first_with_labels(first.clone(), vec![(1, redacted.clone())])
-            .is_err()
-    );
     core.install_label(1, delegated.clone()).unwrap();
-    first.space_position = 1;
+    first.session.id = vec![2];
     core.first_with_labels(first, vec![(1, redacted)]).unwrap();
     assert!(core.install_label(1, delegated).is_err());
 }

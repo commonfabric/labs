@@ -12,6 +12,7 @@ import {
 import type { SubmitGuest } from "../guest/compiled.ts";
 import { PresenceBridge } from "../presence/bridge.ts";
 import type { Bound } from "../protocol/outcome.ts";
+import { hasOnlyTabValues } from "../protocol/rows.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
 import {
   encodeSignedGestureEvidence,
@@ -237,12 +238,6 @@ interface EnteredPress {
   told?: boolean;
 }
 
-/** Whether a view at `held` contains what an event committed at `needed`. */
-function includes(held: Positions, needed: Positions): boolean {
-  return held.space >= needed.space &&
-    (held.user ?? needed.user ?? 0n) >= (needed.user ?? 0n);
-}
-
 type Request = SubscribeMessage | WindowMessage;
 type SubscriptionReply = Extract<
   KnownServerMessage,
@@ -255,6 +250,9 @@ interface Subscription {
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
   positions?: Positions;
+
+  /** Counts the deliveries that can hold the rows of an event (CLIENT-16). */
+  rowDeliveries: number;
 
   /**
    * The plans that the core held at the last baseline of this view. Of the
@@ -490,6 +488,7 @@ export class RowClientHost {
     const sub: Subscription = {
       view: { ...view, parameters: view.parameters.slice() },
       window: copyWindow(view.window),
+      rowDeliveries: 0,
       loading: false,
       includeChanges: view.includeChanges,
     };
@@ -1362,7 +1361,7 @@ export class RowClientHost {
     }
     // The initial subscription belongs to the journal's boot sequence.
     if (this.#recoveryEpoch > 1) {
-      // A sequence gap or a position reset keeps the socket session. Only
+      // A sequence gap or a restored space keeps the socket session. Only
       // a new socket retires the session ID before any catch-up can arrive.
       if (reason !== "positionReset") {
         this.#enqueue(() => {
@@ -1779,7 +1778,10 @@ export class RowClientHost {
       sub?.opened === reply.requestId;
   }
 
-  /** Matches a subscribe reply that continues a held image (SERVER-18). */
+  /**
+   * Matches a subscribe reply with only the changes since the stated positions,
+   * which a server of an earlier version sends.
+   */
   #catchUp(delta: SubscriptionDelta): boolean {
     const request = this.#subscriptions.get(delta.subId)?.request;
     return request?.kind === "subscribe" && request.positions !== undefined &&
@@ -2101,6 +2103,7 @@ export class RowClientHost {
           sub.render = render(message.rows);
           this.#renderer.validateReviewPresses();
           sub.positions = message.positions;
+          sub.rowDeliveries++;
           sub.heldPlanHashes = this.#heldPlanHashes;
           sub.includeChanges = false;
           if (
@@ -2114,6 +2117,7 @@ export class RowClientHost {
         break;
       }
       case "frame": {
+        const withRows = new Set<Subscription>();
         for (const delta of message.deltas) {
           const sub = this.#subscriptions.get(delta.subId);
           if (!sub) continue;
@@ -2128,6 +2132,10 @@ export class RowClientHost {
           sub.render = render(delta.delta, sub.render?.labels);
           this.#renderer.validateReviewPresses();
           sub.positions = delta.positions;
+          if (!hasOnlyTabValues(delta.delta)) {
+            sub.rowDeliveries++;
+            withRows.add(sub);
+          }
           if (
             delta.requestId !== undefined &&
             epoch === this.#recoveryEpoch &&
@@ -2142,16 +2150,19 @@ export class RowClientHost {
         this.#deliveringOutcomes = [];
         for (const outcome of message.outcomes) {
           if (outcome.kind !== "committed") continue;
-          const { clientEventId: id, positions } = outcome;
+          const id = outcome.clientEventId;
           const sub = this.#subscriptions.get(
             this.#pending.subscriptionOf(id) ?? 0,
           );
           if (!sub || sub.view.space !== this.#pending.spaceFor(id)) continue;
+          // The rows of an event come with its outcome or after it.
+          const came = withRows.has(sub);
+          const { rowDeliveries } = sub;
           this.#renderer.pendingEdits.committed(
             id,
             () =>
-              epoch !== this.#recoveryEpoch || !sub.positions ||
-              includes(sub.positions, positions),
+              came || epoch !== this.#recoveryEpoch ||
+              sub.rowDeliveries !== rowDeliveries,
           );
         }
         const reloads = this.#pending.settle(

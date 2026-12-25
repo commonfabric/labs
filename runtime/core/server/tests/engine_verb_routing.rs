@@ -625,6 +625,8 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     };
 
     let (mut reader, before) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+    let database = installed::path(dir.path(), 7);
+    let position = installed::position(&database);
     let denied = event(&reader, 1, HandlerId(verb));
     send(&mut reader, &denied).await;
     let outcome = receipt(&mut reader, &denied).await;
@@ -633,7 +635,8 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
         "{outcome:?}"
     );
     let (mut browser, after) = socket::connect_view(addr, 7, hash, 1, false, view).await;
-    assert_eq!(before.positions.space, after.positions.space);
+    assert_eq!(before.rows, after.rows);
+    assert_eq!(installed::position(&database), position);
 
     let (mut importer, token) = socket::open_engine(format!("ws://{addr}/ws"), 2).await;
     let (status, body) = socket::get_with_bearer(
@@ -1035,13 +1038,13 @@ async fn mixed_subscriptions_receive_the_directory_write_and_receipt_together() 
     send(&mut browser, &event).await;
     expect_subscription_update(&mut browser, &[2], Some(8), "Filed").await;
 
-    // The Inbox wish depends on the space root. A root write advances
-    // both subscriptions and settles the event once (CLIENT-16).
+    // The Inbox finds the root by a wish and shows nothing that this write
+    // changes. An empty update would show the write (CLIENT-15).
     let mut root = socket::browser_event(&browser, 7, root_hash, &[9; 32]);
     root.arguments.clear();
     root.handler = HandlerId(root_lock.exports.active["verb:entry#Topics.file"]);
     send(&mut browser, &root).await;
-    expect_subscription_update(&mut browser, &[1, 2], Some(9), "Filed").await;
+    expect_subscription_update(&mut browser, &[1], Some(9), "Filed").await;
 
     // Any extra delivery for either write would arrive before the retry.
     send(&mut browser, &event).await;
@@ -1120,13 +1123,8 @@ async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
     root.arguments.clear();
     root.handler = HandlerId(root_lock.exports.active["verb:entry#Topics.file"]);
     send(&mut browser, &root).await;
-    let frame = expect_subscription_update(&mut browser, &[1, 2], Some(9), "Filed").await;
-    let engine = frame.deltas.iter().find(|d| d.sub_id == 1).unwrap();
-    assert!(engine.positions.space > ui.positions.space);
-    let row = frame.deltas.iter().find(|d| d.sub_id == 2).unwrap();
-    assert!(row.positions.space > first.positions.space, "{row:?}");
-    assert!(listing(&frame).is_empty());
-
+    // The write changes no row of the exported list, so the list gets no update.
+    let frame = expect_subscription_update(&mut browser, &[1], Some(9), "Filed").await;
     deliver(ui, frame.clone());
 
     send(&mut browser, &root).await;

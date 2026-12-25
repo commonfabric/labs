@@ -1358,14 +1358,6 @@ pub(crate) fn readable_field(
     })
 }
 
-/// Whether a plan declares an input that names an instance. The answer does not
-/// tell whether such an input is set.
-pub(super) fn declares_instances(plan: &ExecutablePlan) -> bool {
-    let instance = commonfabric_core_exec::space_instance::instance_interface;
-    let mut slots = plan.inputs.values();
-    slots.any(|slot| instance(plan, slot).is_some())
-}
-
 /// Whether a plan declares an instance input that this reader may not read. The
 /// answer is the same while the input is empty.
 pub(super) fn hides_instance_input(

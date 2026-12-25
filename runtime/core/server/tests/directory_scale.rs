@@ -62,6 +62,10 @@ fn space_dir(root: &Path, target: Space) -> std::path::PathBuf {
     sharded_path(&root.join("data"), target.0)
 }
 
+fn position(root: &Path, target: Space) -> u64 {
+    installed::position(&space_dir(root, target).join("space.sqlite"))
+}
+
 // The store releases its exclusive lock after the readers and writer close.
 // Wait for that transition so the test never guesses when a sweep ran.
 async fn parked(root: &Path, targets: &[Space]) {
@@ -152,7 +156,6 @@ async fn history(s: &mut Socket, target: Space, sub_id: u32) -> FirstMessage {
     let ServerMessage::First(mut first) = ServerMessage::decode(&reply).unwrap() else {
         panic!("Missing membership history")
     };
-    assert_eq!(first.positions.space, 2);
     assert_eq!(first.sub_id, sub_id);
     first.seq = 0;
     first
@@ -207,10 +210,8 @@ async fn disconnect_parks_all_stores_and_wake_preserves_history_and_receipts() {
         assert!(invoke(&mut s, m).await.deltas.is_empty());
     }
     let mut reader = server.connect(2).await;
-    assert_eq!(
-        subscribe(&mut reader, targets[0], 1).await.positions.space,
-        2
-    );
+    subscribe(&mut reader, targets[0], 1).await;
+    assert_eq!(position(&root, targets[0]), 1);
     drop((s, reader));
     parked(&root, &targets).await;
     server.stop().await;
@@ -498,8 +499,8 @@ async fn neighbor_commits_and_reads_during_sustained_writes() {
             async { loaded.push(write_and_read(&mut neighbor, m).await) }
         );
     }
-    assert_eq!(subscribe(&mut hot, a, 3).await.positions.space, 61);
-    assert_eq!(subscribe(&mut neighbor, b, 3).await.positions.space, 41);
+    let root = dir.path().join("directory");
+    assert_eq!((position(&root, a), position(&root, b)), (60, 40));
     let idle = p95(&idle);
     let loaded = p95(&loaded);
     println!("Neighbor p95 (commit, receipt read), idle {idle:?}, hot {loaded:?}");
@@ -685,8 +686,8 @@ async fn a_read_wake_preserves_the_ingress_bound_until_the_next_event() {
     };
     let before = bound();
     let mut socket = server.connect(1).await;
-    let first = subscribe(&mut socket, target, fixture::VIEW.0).await;
-    assert_eq!(first.positions.space, 2);
+    subscribe(&mut socket, target, fixture::VIEW.0).await;
+    assert_eq!(position(&root, target), 2);
     drop(socket);
     parked(&root, &[target]).await;
     assert_eq!(bound(), before);
@@ -767,9 +768,9 @@ async fn single_wake_among_a_hundred_parked_spaces() {
         for &(target, plan) in &targets {
             let mut socket = server.connect(1).await;
             let start = Instant::now();
-            let first = subscribe(&mut socket, target, fixture::VIEW.0).await;
+            subscribe(&mut socket, target, fixture::VIEW.0).await;
             samples.push(start.elapsed());
-            assert_eq!(first.positions.space, round + 1);
+            assert_eq!(position(&root, target), round + 1);
             // Change the next baseline outside the timed read, then wait for
             // the production sweep to release the store before another wake.
             if round < 3 {

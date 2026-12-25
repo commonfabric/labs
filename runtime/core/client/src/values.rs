@@ -245,11 +245,7 @@ pub(super) fn observation(entry: &outcome::ObservationLabel) -> Json {
 
 pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
     let mut reply = match &r.disposition {
-        Disposition::Committed {
-            positions,
-            result,
-            minted,
-        } => {
+        Disposition::Committed { result, minted, .. } => {
             let rows = minted
                 .iter()
                 .map(|r| Ok(at(address, Entity::Row(r.id), vec![])?.to_string()))
@@ -258,7 +254,7 @@ pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
                 Shown::Withheld => ("withheld", json!("withheld")),
                 Shown::Value(v) => ("committed", output(v, address)?),
             };
-            json!({"status":status,"result":value,"minted":rows,"position":positions.space,"user_position":positions.user})
+            json!({"status":status,"result":value,"minted":rows})
         }
         Disposition::Refused { reason } => {
             json!({"status":"refused","class":reason.class().name(),"detail":reason.detail()})

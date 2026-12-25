@@ -383,7 +383,7 @@ struct Welcome {
   reason `expired`.
 - **CONN-15.** A new connection is a new session with a new challenge.
   Nothing of an earlier session is restored by the server. The client
-  subscribes again with the generation and the positions it last applied
+  subscribes again with the generation it last applied
   ([SERVER-18](11-server-host.md#sessions)); once it has excluded an
   unjournaled restore gap since `sent_generation` (from `first` or via
   `outcome` under CALL-18), it re-signs and resends its
@@ -427,7 +427,7 @@ struct Welcome {
   ([STORE-70](06-store-and-commit.md#positions)), and `first` also states any
   `journal_gap_gen` ([SERVER-49](11-server-host.md)). A client that holds
   rows of an earlier generation discards them and what it derived from them
-  and subscribes without positions; if a pending key cannot exclude a
+  and subscribes again; if a pending key cannot exclude a
   forced-restore gap (`journal_gap_gen` is set and either `sent_generation`
   is unknown or `sent_generation < journal_gap_gen`, checked via `first` or—for
   a sender-only session with no subscription—via `outcome` under CALL-18
@@ -438,9 +438,9 @@ struct Welcome {
   queries `outcome` first for any uncertain reviewed action without
   re-signing old gesture evidence (CONN-15, CLIENT-112, CALL-10, CALL-18:
   receiving `Settled` where `SERVER-49` restored the journaled retry record).
-  A client that holds rows at a later position than the server offers within
-  one generation treats the server as a different generation and reports it,
-  because a store has been replaced without its generation being raised.
+  The generation is the only sign of a restore. A client replaces the rows of
+  a subscription with each `first` it receives, so it does not mix two
+  histories, even where a store was replaced without raising its generation.
 
 ### Ending a session
 
@@ -510,7 +510,7 @@ struct Welcome {
   | A plan, a bundle, an interface, by plan hash | Always. A hash names one content |
   | A file of a build, by digest | Always |
   | The server description | The lifetime it states |
-  | Rows and positions of a subscription | The space's generation changes, the reader changes ([REPLICA-1](30-client-replica.md#one-file-per-principal-and-deployment)), or one of the causes of [REPLICA-40](30-client-replica.md#what-may-be-kept) removes them |
+  | Rows of a subscription | The space's generation changes, the reader changes ([REPLICA-1](30-client-replica.md#one-file-per-principal-and-deployment)), or one of the causes of [REPLICA-40](30-client-replica.md#what-may-be-kept) removes them |
 | Label entries, as the server sent them to the reader | A row that is kept refers to them (REPLICA-5) |
 | Session-scope rows of a client instance | The instance's person discards them (REPLICA-36) |
   | A resolved identifier | Always, as a designation ([ADDR-14](18-addresses.md#resolution)). What a name resolved to is not kept |
@@ -530,7 +530,7 @@ struct Welcome {
 | An open tab cannot load a file of its own build after the server is upgraded | CONN-20 | T-CONN-9 | E-002 |
 | An upgrade reloads a page and the person's unconfirmed actions are lost without notice | CONN-21 | T-CONN-10 | E-002 |
 | A store restored from a backup serves a client that holds later rows, and the client merges two histories | CONN-16 | T-CONN-6 | E-003 |
-| A server restart is taken for a resume, and the client's position is accepted without the rows that back it | CONN-15, CONN-16 | T-CONN-5 | E-003 |
+| A server restart is taken for a resume, and the client gets changes to rows that it does not hold | CONN-15, CONN-16 | T-CONN-5 | E-003 |
 | A client cannot tell that the server it reached holds the deployment's key | CONN-3, CONN-9 | T-CONN-4 | E-004 |
 | A request outside the socket carries no principal, or a signature with no protection against replay | CONN-13 | T-CONN-7 | E-005 |
 | A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
@@ -581,8 +581,8 @@ struct Welcome {
   in the ML-DSA context of the signer's identifier.
 - **T-CONN-5. Reconnection.** The connection is cut with subscriptions
   open and events unsettled, with and without a restart of the server.
-  On the new session the client receives the changes since its positions
-  or the window again, each event settles once, and the server holds no
+  On the new session the client receives each window again, each event
+  settles once, and the server holds no
   state of the earlier session, counted in its tables.
 - **T-CONN-6. A changed generation.** A space is restored from a backup
   while a client is connected and holds rows from after the backup. On
@@ -597,9 +597,9 @@ struct Welcome {
   retry record so `outcome` returns `Settled` on the new generation with no
   re-prompt and no second effect (whereas across an operator-forced restore
   with `journal_gap_gen` a missing earlier-generation key enters
-  `Unknowable`). A store file replaced by an older
-  copy without a raised generation is reported by the client and not
-  merged.
+  `Unknowable`). Where a store file is replaced by an
+  older copy without a raised generation, the client shows the rows of that
+  copy and none of its own.
 - **T-CONN-7. Renewal and the token.** A session renewed before its
   expiry keeps its subscriptions and its sequence. One that is not
   renewed receives `closing` with `expired`. A session's expiry is never

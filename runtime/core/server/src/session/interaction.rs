@@ -479,8 +479,18 @@ pub(crate) struct Renders {
 #[derive(Clone)]
 pub(crate) struct Render {
     pub view: u32,
+    /// The positions of this delivery. The client gets [`Positions::TOLD`] for
+    /// each (CLIENT-15).
     pub positions: Positions,
     pub at: u64,
+}
+
+impl Render {
+    /// The position field of the delivery as the client signs it.
+    fn delivered_positions(&self) -> Vec<u8> {
+        let fields = 1 + usize::from(self.positions.user.is_some());
+        Positions::TOLD.to_le_bytes().repeat(fields)
+    }
 }
 
 impl Renders {
@@ -553,10 +563,6 @@ impl Renders {
         let sub = u32::from_le_bytes(r.path.get(..4)?.try_into().ok()?);
         let (space, instance, view) = self.subscriptions.get(&sub)?;
         let render = self.history.get(&(r.render_seq, sub))?;
-        let mut pos = render.positions.space.to_le_bytes().to_vec();
-        if let Some(user) = render.positions.user {
-            pos.extend(user.to_le_bytes());
-        }
         (validity != 0
             && r.render_seq != 0
             && *space == event.space
@@ -564,7 +570,7 @@ impl Renders {
             && *instance == r.instance_handle
             && r.row_handle == event.owning_row.as_ref().unwrap_or(instance).as_slice()
             && r.path.get(4..8)? == view.to_le_bytes()
-            && pos == r.rendered_positions
+            && render.delivered_positions() == r.rendered_positions
             && now.checked_sub(render.at)? <= validity)
             .then(|| render.clone())
     }
@@ -639,7 +645,7 @@ mod tests {
             path: [SUB.to_le_bytes(), VIEW.to_le_bytes()].concat(),
             instance_handle: event.instance.clone(),
             row_handle: event.instance.clone(),
-            rendered_positions: POSITIONS.space.to_le_bytes().to_vec(),
+            rendered_positions: Positions::TOLD.to_le_bytes().to_vec(),
             render_seq,
             snapshot_digest: [0; 32],
             discloses_digest: [0; 32],

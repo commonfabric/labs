@@ -857,7 +857,7 @@ export const Counter = pattern((s: PatternState<State>) => ({increment: incremen
         .unwrap()
         .unwrap();
     assert_eq!(found["status"], "committed", "{found}");
-    assert_eq!(found["position"], result["position"]);
+    assert_eq!(found["minted"], result["minted"]);
     assert!(found["outcome_target"].is_string());
     assert!(lost_ack.pending().is_empty());
     drop((client, next, owner));

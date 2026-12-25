@@ -1,6 +1,6 @@
 /** Exercises the public row contracts against the native add fixture. */
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertNotEquals } from "@std/assert";
 
 import { formatAddress, parseAddressLenient } from "../src/address/mod.ts";
 import {
@@ -44,7 +44,6 @@ import {
   genesisSigningBytes,
   invitationKey,
   inviteArguments,
-  type Positions,
   type RowDelivery,
   spaceVerbs,
 } from "../src/protocol/mod.ts";
@@ -115,10 +114,13 @@ export interface Surface {
 
   /** Opens the fixture for the first writer and binds the selected interface. */
   open(d: Deployment, instance: string, description: Described): Promise<{
-    /** Reads one durable window and returns its field IDs and position. */
-    read(): Promise<
-      { positions: Positions; fields: number[][]; hasMore: boolean }
-    >;
+    /** Reads `count` rows and returns their field IDs and added integers. */
+    read(count: number): Promise<{
+      generation?: bigint;
+      fields: number[][];
+      values: bigint[];
+      hasMore: boolean;
+    }>;
 
     /** Returns the wire event ID and the surface's reference or handle. */
     add(
@@ -432,7 +434,15 @@ export function columns(rows: RowDelivery) {
   );
 }
 
-/** Requires an unsolicited row change at the committed position. */
+/** Returns the integer of each row that the fixture's `add` wrote. */
+export function integers(rows: RowDelivery) {
+  return rows.edits.flatMap((e) => {
+    const field = e.kind === "update" ? e.fields.get(0)?.value : undefined;
+    return field?.kind === "int" ? [field.value] : [];
+  });
+}
+
+/** Requires an unsolicited change with the committed row. */
 async function change(
   driver: Driver,
   index: number,
@@ -445,25 +455,23 @@ async function change(
   const delta = frame.deltas.find((item) => item.subId === 1);
   assert(delta && delta.requestId === undefined && delta.delta.length > 0);
   const rows = decodeRows(frame, 1, description);
-  assert(rows.edits.some((e) => {
-    const field = e.kind === "update" ? e.fields.get(0)?.value : undefined;
-    return field?.kind === "int" && field.value === BigInt(value);
-  }));
+  assert(integers(rows).includes(BigInt(value)));
   return delta.positions;
 }
 
-/** Replays the same bytes and verifies the durable position independently. */
+/** Replays the same bytes and reads the change with another subscription. */
 async function call(driver: Driver, value: number) {
   const first = await driver.subscribe(1);
   assert(first.kind === "first");
   const event = driver.event(0, addArguments(value));
   const result = committed(event, await driver.invoke(event));
-  assert(result.positions.space > first.positions.space);
+  assertEquals(result.positions, { space: BigInt(Number.MAX_SAFE_INTEGER) });
   assertEquals(result.generation, first.positions.generation);
   assertEquals(await driver.invoke(event), result);
   const after = await driver.subscribe(2);
   assert(after.kind === "first");
-  assertEquals(after.positions.space, result.positions.space);
+  assertEquals(after.positions, first.positions);
+  assertNotEquals(after.rows, first.rows);
   return after;
 }
 
@@ -488,7 +496,7 @@ async function recover(
         socket.close();
       });
       const positions = await change(observer, index, description, 30);
-      assert(positions.space > first.positions.space);
+      assertEquals(positions, first.positions);
       return { event, positions };
     },
   );
@@ -496,7 +504,6 @@ async function recover(
     const reply = await driver.queryOutcome(event);
     assert(reply.kind === "found");
     const result = committed(event, reply.outcome);
-    assertEquals(result.positions.space, positions.space);
     assertEquals(result.generation, positions.generation);
     assertEquals(await driver.invoke(event), result);
     return result;
@@ -532,22 +539,19 @@ async function restart(
     const resume = await driver.subscribe(1, held.positions);
     const incoming = driver.messages[0];
     assert(incoming.kind === "first", "A stale generation needs a baseline");
-    assertEquals(
-      discontinuity(held.positions, incoming.positions),
-      "generation",
-    );
+    assert(discontinuity(held.positions, incoming.positions));
     assert(resume.kind === "first", "Expected a replacement baseline");
     assertEquals(resume.positions, incoming.positions);
     driver.unsubscribe(1);
     const reply = await driver.subscribe(1);
     assert(reply.kind === "first");
-    assertEquals(discontinuity(held.positions, reply.positions), "generation");
+    assert(discontinuity(held.positions, reply.positions));
     assert(
       reply.positions.generation !== undefined &&
         reply.positions.generation > held.result.generation,
     );
-    assertEquals(reply.positions.space, held.positions.space);
     assertEquals(reply.positions, incoming.positions);
+    assertEquals(reply.rows, incoming.rows);
   });
 }
 
@@ -563,8 +567,8 @@ async function surface(
   assert(first.kind === "first", "Missing surface observation baseline");
   const session = await adapter.open(d, observer.root.instanceId, description);
   try {
-    const before = await session.read();
-    assertEquals(before.positions, first.positions);
+    const before = await session.read(1);
+    assertEquals(before.generation, first.positions.generation);
     assertEquals(before.fields, [adapter.projection]);
     if (adapter.mode === "once") {
       assert(before.hasMore, "Missing window lookahead");
@@ -578,18 +582,12 @@ async function surface(
     const settled = await observer.queryOutcome(event);
     assert(settled.kind === "found", "Missing surface receipt");
     const result = committed(event, settled.outcome);
-    const after = await session.read();
-    assert(
-      after.positions.space > before.positions.space,
-      "Write did not advance the view",
-    );
-    assertEquals(after.positions.space, result.positions.space);
-    assertEquals(
-      after.positions,
-      await change(observer, index, description, value),
-    );
+    const after = await session.read(100);
+    assertEquals(after.generation, result.generation);
+    assert(after.values.includes(BigInt(value)), "The window lacks the write");
+    await change(observer, index, description, value);
     assertEquals(await session.add(id, created, value), action);
-    assertEquals(await session.read(), after);
+    assertEquals(await session.read(100), after);
     assertEquals(await observer.queryOutcome(event), settled);
   } finally {
     await session.close();

@@ -1238,7 +1238,10 @@ describe("RowDriver", () => {
           kind: "value",
           value: { kind: "ref", value: result.minted[0].id },
         });
-        expect(result.positions.space > first.positions.space).toBe(true);
+        // Every position is the same number, above every real one.
+        const told = BigInt(Number.MAX_SAFE_INTEGER);
+        expect(result.positions).toEqual({ space: told });
+        expect(first.positions.space).toBe(told);
         const badArgs = driver.event(0, new Uint8Array());
         const badProof = {
           ...driver.event(0, argumentsForAdd()),
@@ -1278,8 +1281,8 @@ describe("RowDriver", () => {
           throw new Error("Expected a replacement baseline");
         }
         expect(resumed.seq).toBe(1n);
-        expect(resumed.positions.space).toBe(result.positions.space);
-        expect(resumed.rows.length).toBeGreaterThan(0);
+        expect(resumed.positions.space).toBe(told);
+        expect(resumed.rows).not.toEqual(first.rows);
         expect(await retry.invoke(event)).toEqual(result);
 
         const entry = "main.tsx";

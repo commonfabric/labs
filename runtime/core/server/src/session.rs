@@ -12,8 +12,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::protocol::{
-    FirstMessage, FrameMessage, Identifier, Positions, ServerMessage, SubscribeMessage,
-    WindowMessage,
+    FirstMessage, FrameMessage, Identifier, ServerMessage, SubscribeMessage, WindowMessage,
 };
 
 /// A connection identifier unique within the space worker.
@@ -45,7 +44,6 @@ pub(crate) struct Session {
 struct Subscription {
     request: SubscribeMessage,
     needs_resync: bool,
-    sent: Option<Positions>,
 }
 
 struct Output {
@@ -62,14 +60,6 @@ struct Output {
 }
 
 impl Output {
-    fn sent(&mut self, positions: impl IntoIterator<Item = (u32, Positions)>) {
-        for (id, position) in positions {
-            if let Some(sub) = self.subscriptions.get_mut(&id) {
-                sub.sent = Some(position);
-            }
-        }
-    }
-
     fn fits(&self, size: usize) -> bool {
         self.pending.len() - self.clearing < self.max_messages
             && size <= self.max_bytes - self.bytes
@@ -83,7 +73,7 @@ impl Output {
             .iter()
             .rposition(|packet| {
                 packet.kind == PacketKind::Terminal
-                    || packet.positions.iter().any(|(id, _)| ending.contains(id))
+                    || packet.views.iter().any(|id| ending.contains(id))
             })
             .map_or(0, |index| index + 1);
         self.pending.retain_mut(|packet| {
@@ -94,14 +84,14 @@ impl Output {
             if packet.kind == PacketKind::Delta {
                 return false;
             }
-            // A settlement can follow an earlier, discarded delta. Advancing
-            // its cursor would skip that hole when computing the catch-up.
-            if !packet.positions.is_empty()
+            // A settlement can follow an earlier, discarded delta. Its own
+            // deltas then apply to rows that the client does not hold.
+            if !packet.views.is_empty()
                 && let Ok(ServerMessage::Frame(frame)) = ServerMessage::decode(&packet.bytes)
                 && !frame.replies.is_empty()
             {
                 packet.bytes = outcomes_only(frame).encode().expect("Valid outcomes");
-                packet.positions.clear();
+                packet.views.clear();
             }
             true
         });
@@ -151,12 +141,9 @@ pub(crate) struct Packet {
     /// Local scheduling metadata for a contiguous delta from a UI commit.
     pub(crate) origin: DeliveryOrigin,
     pub bytes: Vec<u8>,
-
-    /// Checked head for a subscribe reply encoded as a catch-up frame.
-    pub baseline: Option<Box<crate::resolve::MountIdentity>>,
-
     kind: PacketKind,
-    positions: Vec<(u32, Positions)>,
+    /// The subscriptions that this packet changes.
+    views: Vec<u32>,
 }
 
 impl Packet {
@@ -166,19 +153,15 @@ impl Packet {
         if self.kind == PacketKind::Terminal {
             0
         } else {
-            self.bytes.len() + self.baseline.as_ref().map_or(0, |head| head.queued_bytes())
+            self.bytes.len()
         }
     }
 }
 
-fn positions(message: &ServerMessage) -> Vec<(u32, Positions)> {
+fn views(message: &ServerMessage) -> Vec<u32> {
     match message {
-        ServerMessage::First(first) => vec![(first.sub_id, first.positions)],
-        ServerMessage::Frame(frame) => frame
-            .deltas
-            .iter()
-            .map(|d| (d.sub_id, d.positions))
-            .collect(),
+        ServerMessage::First(first) => vec![first.sub_id],
+        ServerMessage::Frame(frame) => frame.deltas.iter().map(|d| d.sub_id).collect(),
         _ => vec![],
     }
 }
@@ -260,8 +243,7 @@ impl Session {
         self.output.lock().expect("session output lock").replies_due += 1;
     }
 
-    pub fn subscribed(&self, mut request: SubscribeMessage) {
-        request.positions = None;
+    pub fn subscribed(&self, request: SubscribeMessage) {
         self.output
             .lock()
             .expect("session output lock")
@@ -271,7 +253,6 @@ impl Session {
                 Subscription {
                     request,
                     needs_resync: false,
-                    sent: None,
                 },
             );
     }
@@ -306,7 +287,6 @@ impl Session {
         };
         sub.needs_resync = false;
         let mut request = sub.request.clone();
-        request.positions = sub.sent;
         request.request_id = request.request_id.saturating_add(1);
         output.replies_due += 1;
         Some(request)
@@ -331,36 +311,9 @@ impl Session {
         true
     }
 
-    /// Sends a checked catch-up to live hosts that correlate every `First`
-    /// to a pending subscribe. The replacement follows on the next drain.
-    pub fn catch_up(&self, frame: FrameMessage) -> bool {
-        let sub = frame.deltas[0].sub_id;
-        let message = ServerMessage::Frame(frame);
-        let Ok(bytes) = message.encode() else {
-            return false;
-        };
-        let mut output = self.output.lock().expect("session output lock");
-        output.replies_due -= 1;
-        output.subscriptions.get_mut(&sub).unwrap().needs_resync = true;
-        output.hand_off(Packet {
-            origin: DeliveryOrigin::Other,
-            bytes,
-            kind: PacketKind::Reply,
-            positions: positions(&message),
-            baseline: None,
-        });
-        true
-    }
-
     pub(crate) fn editor(&self, message: commonfabric_core_abi::collaborative::Delivery) {
         let mut output = self.output.lock().expect("session output lock");
-        self.deliver(
-            &mut output,
-            message.encode(),
-            PacketKind::Reply,
-            vec![],
-            None,
-        );
+        self.deliver(&mut output, message.encode(), PacketKind::Reply, vec![]);
     }
 
     // A waiter or retry can have different clearance from the session
@@ -408,24 +361,18 @@ impl Session {
     }
 
     pub fn send(&self, message: ServerMessage) {
-        self.enqueue(message, &[], None);
+        self.enqueue(message, &[]);
     }
 
     /// Keeps the checked removals for subscriptions the core has retired.
-    pub fn enqueue(
-        &self,
-        message: ServerMessage,
-        replacements: &[&FirstMessage],
-        baseline: Option<Box<crate::resolve::MountIdentity>>,
-    ) {
-        self.enqueue_with_origin(message, replacements, baseline, DeliveryOrigin::Other);
+    pub fn enqueue(&self, message: ServerMessage, replacements: &[&FirstMessage]) {
+        self.enqueue_with_origin(message, replacements, DeliveryOrigin::Other);
     }
 
     pub(crate) fn enqueue_with_origin(
         &self,
         mut message: ServerMessage,
         replacements: &[&FirstMessage],
-        baseline: Option<Box<crate::resolve::MountIdentity>>,
         origin: DeliveryOrigin,
     ) {
         let mut output = self.output.lock().expect("session output lock");
@@ -479,8 +426,7 @@ impl Session {
                         origin,
                         bytes,
                         kind,
-                        positions: positions(&message),
-                        baseline: None,
+                        views: views(&message),
                     });
                     return;
                 }
@@ -511,8 +457,7 @@ impl Session {
                         &mut output,
                         message.encode().ok(),
                         PacketKind::Terminal,
-                        positions(&message),
-                        None,
+                        views(&message),
                     );
                 }
             }
@@ -529,13 +474,7 @@ impl Session {
                 message = outcomes_only(frame);
             }
         }
-        self.deliver(
-            &mut output,
-            message.encode().ok(),
-            kind,
-            positions(&message),
-            baseline,
-        );
+        self.deliver(&mut output, message.encode().ok(), kind, views(&message));
     }
 
     fn deliver(
@@ -543,8 +482,7 @@ impl Session {
         output: &mut Output,
         bytes: Option<Vec<u8>>,
         kind: PacketKind,
-        positions: Vec<(u32, Positions)>,
-        baseline: Option<Box<crate::resolve::MountIdentity>>,
+        views: Vec<u32>,
     ) {
         if self.closed.is_cancelled() {
             return;
@@ -561,8 +499,7 @@ impl Session {
             origin: DeliveryOrigin::Other,
             bytes,
             kind,
-            positions,
-            baseline,
+            views,
         };
         if output.handoff.is_some() && kind == PacketKind::Reply {
             output.hand_off(packet);
@@ -581,15 +518,6 @@ impl Session {
         output.push(packet);
     }
 
-    /// A directory publication advances the same resync cursors as a
-    /// packet handed to the socket by this session.
-    pub(crate) fn published(&self, frame: &FrameMessage) {
-        self.output
-            .lock()
-            .expect("session output lock")
-            .sent(frame.deltas.iter().map(|d| (d.sub_id, d.positions)));
-    }
-
     /// Assigns the ordinal only when the socket owns the packet. A dropped
     /// delta therefore consumes no ordinal, even before a queued source reply.
     pub fn next_write(&self, wake: Option<Outbound>) -> Option<Packet> {
@@ -604,7 +532,6 @@ impl Session {
             }
             packet
         };
-        output.sent(std::mem::take(&mut packet.positions));
         if !output.pending.is_empty() {
             output.notify();
         }
@@ -621,76 +548,6 @@ mod tests {
     use super::*;
     use commonfabric_core_identity::SigningKey;
     use tokio::sync::Semaphore;
-
-    #[test]
-    fn reconnect_keeps_row_identities_within_the_reply_budget() {
-        use crate::{
-            protocol::SubscriptionDelta,
-            resolve::{MountIdentity, SessionIds},
-        };
-        use commonfabric_core_protocol::{payload::server::values, wire::Writer};
-        let principal = PrincipalId([1; 32]);
-        let (session, mut rx) = Session::authenticated(
-            ActingSession {
-                id: SessionId(1),
-                principal,
-            },
-            principal,
-            1,
-            96 * 1024,
-            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-        );
-        let mut rows = 1u32.to_le_bytes().to_vec();
-        rows.extend(1u32.to_le_bytes());
-        rows.extend([2; 32]);
-        rows.extend([0; 14]);
-        rows.extend(1u32.to_le_bytes());
-        rows.extend(1u32.to_le_bytes());
-        rows.extend(0u32.to_le_bytes());
-        rows.push(1);
-        let mut field = Writer::payload();
-        values(
-            &mut field,
-            &commonfabric_core_store::schema::Value::Bytes(vec![8; 64 * 1024]),
-            0,
-        )
-        .unwrap();
-        rows.extend(field.finish());
-        let first = FirstMessage {
-            seq: 1,
-            sub_id: 7,
-            request_id: 4,
-            positions: Default::default(),
-            dictionaries: Default::default(),
-            rows,
-            support_rows: vec![],
-            changes: None,
-        };
-        let mut delta = first.rows.clone();
-        delta.insert(4, 0);
-        session.enqueue(
-            ServerMessage::Frame(FrameMessage {
-                deltas: vec![SubscriptionDelta {
-                    sub_id: 7,
-                    request_id: Some(4),
-                    positions: first.positions,
-                    delta,
-                }],
-                ..Default::default()
-            }),
-            &[],
-            Some(Box::new(MountIdentity::new(&first))),
-        );
-        assert!(!session.closed.is_cancelled());
-        let packet = session.next_write(Some(rx.try_recv().unwrap())).unwrap();
-        assert!(packet.bytes.len() > 64 * 1024 && packet.queued_bytes() <= 96 * 1024);
-        let mut ids = SessionIds::default();
-        let head = *packet.baseline.unwrap();
-        assert_eq!(head.sub_id, 7);
-        ids.mount([1; 32], head);
-        assert!(ids.contains([1; 32], [2; 32]));
-        assert!(!ids.contains([1; 32], [8; 32]));
-    }
 
     #[test]
     fn protocol_resync_preserves_the_complete_reply() {

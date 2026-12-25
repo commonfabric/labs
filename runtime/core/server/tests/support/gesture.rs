@@ -896,8 +896,7 @@ impl Harness {
         viewer.connected = false;
     }
 
-    /// Continues the same page on a new session of its person. Returns the
-    /// answer: a frame has only what changed, and a first image the whole page.
+    /// Continues the same page on a new session of its person. Returns the answer.
     #[allow(dead_code)]
     pub async fn reconnect(&mut self, index: usize) -> ServerMessage {
         let held = self.viewers[index].held.clone();

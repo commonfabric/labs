@@ -108,12 +108,10 @@ pub enum TypedEdit {
     Update(TypedRow),
 }
 
-/// A baseline or delta with the positions released to this reader.
+/// A baseline or delta as released to this reader.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedDelivery {
     pub delta: bool,
-    pub position: u64,
-    pub user_position: Option<u64>,
     pub generation: Option<u64>,
     /// Each group is keyed by view and slot, in projection order.
     pub changes: std::collections::BTreeMap<(u32, u32), Vec<TypedEdit>>,
@@ -191,8 +189,6 @@ impl TypedDelivery {
         Ok(Self {
             changes,
             delta: packet.delta,
-            position: packet.positions.space,
-            user_position: packet.positions.user,
             generation: packet.generation,
         })
     }

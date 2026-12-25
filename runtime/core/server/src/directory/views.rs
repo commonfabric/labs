@@ -1062,8 +1062,9 @@ pub(super) struct Demand {
     pub branch: Option<u64>,
     presented: Option<commonfabric_core_exec::space_instance::Presentation>,
     row: Option<crate::describe::ReferencedRow>,
-    /// Whether the last release of the view `requests` changed nothing.
+    /// Whether the last release of this directory view changed nothing.
     pub(super) unchanged: bool,
+    /// Whether the last window ended before the last row.
     more: bool,
     pub(super) parameters: Vec<u8>,
     pub(super) application: Option<super::application::Subscription>,
@@ -1651,10 +1652,7 @@ impl Demand {
             edits.get(&slot).map_or(&[], Vec::as_slice),
             delta,
         )?;
-        self.unchanged = self.view == 18
-            && delta
-            && self.more == more
-            && edits.get(&slot).is_none_or(Vec::is_empty);
+        self.unchanged = delta && edits.values().all(Vec::is_empty) && more == self.more;
         self.more = more;
         self.image = next;
         tables.identifiers.extend(sub.to_le_bytes());

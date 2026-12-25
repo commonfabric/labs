@@ -37,7 +37,10 @@ describe("retention", () => {
     cache.remember("space", "view", { rows: bytes, positions });
     bytes.fill(3);
     expect(() => cache.keep(hash, bytes)).toThrow("digest");
+    // Only the generation names a history, so a smaller position is no change.
     expect(cache.resume("space", "view", { ...positions, space: 5n }))
+      .toBeDefined();
+    expect(cache.resume("space", "view", { ...positions, generation: 4n }))
       .toBeUndefined();
     cache.begin("second");
     cache.content(hash)!.fill(4);

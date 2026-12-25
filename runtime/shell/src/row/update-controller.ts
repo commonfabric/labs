@@ -103,7 +103,7 @@ export async function startSession(runtime: Runtime) {
     queryOutcome: peer.queryOutcome,
     report: peer.report,
     send: (bytes) => peer.send(bytes),
-    discard: (space, reason) => peer.discard(space, reason),
+    discard: (space) => peer.discard(space),
     buildScope: "startup",
     replace: (build) => peer.replace(build),
     warn: showUnconfirmed,

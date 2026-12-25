@@ -33,8 +33,8 @@ fn vectors() -> Vec<RowMessage> {
     let replies: Vec<_> = [
         Some(Disposition::Committed {
             positions: call::Positions {
-                space: positions.space,
-                user: positions.user,
+                space: Positions::TOLD,
+                user: None,
             },
             result: Shown::Value(call::Value::Bytes(bytes.clone())),
             minted: vec![],
@@ -448,7 +448,10 @@ fn delivery_matches_decoding_for_opened_receipts_and_predictions() {
             generation: 7,
             observation: None,
             disposition: Disposition::Committed {
-                positions: Default::default(),
+                positions: call::Positions {
+                    space: Positions::TOLD,
+                    user: None,
+                },
                 minted: vec![call::Minted {
                     site: [3; 32],
                     ordinal: 1,

@@ -155,8 +155,8 @@ async fn shows_what_it_missed(scope: &str, viewers: [u8; 2]) {
             assert_eq!(app.view(1).one("p").text, expected);
             let answer = app.reconnect(0).await;
             let shown = &app.view(0).one("p").text;
-            // Only changes arrive, and not the whole page.
-            if shown != expected || !matches!(answer, ServerMessage::Frame(_)) {
+            // The whole page arrives, and not only the changes.
+            if shown != expected || !matches!(answer, ServerMessage::First(_)) {
                 wrong.push(format!(
                     "{} {} {missed:?}: shows {shown}, received {answer:?}",
                     field.declare, field.show

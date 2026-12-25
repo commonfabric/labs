@@ -233,8 +233,6 @@ mod tests {
     fn delivery(delta: bool, edits: Vec<TypedEdit>) -> TypedDelivery {
         TypedDelivery {
             delta,
-            position: 1,
-            user_position: None,
             generation: None,
             changes: [((7, 0), edits)].into(),
         }

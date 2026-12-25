@@ -16,7 +16,6 @@ import { chrome, unitOnly, withShell } from "./browser.ts";
 /** Observes traffic across reloads, including the scope of every UI action. */
 function observe(page: Page, errors: string[]) {
   const subscriptions: (bigint | undefined)[] = [];
-  const positions: bigint[] = [];
   const events: (bigint | undefined)[] = [];
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
@@ -37,7 +36,6 @@ function observe(page: Page, errors: string[]) {
         return;
       }
       const message = decodeServerMessage(new Uint8Array(payload));
-      if (message.kind === "first") positions.push(message.positions.space);
       if (message.kind === "refusal") errors.push(message.reason);
       if (message.kind === "frame") {
         for (const denial of message.refusals ?? []) errors.push(denial.code);
@@ -47,7 +45,7 @@ function observe(page: Page, errors: string[]) {
       }
     });
   });
-  return { subscriptions, events, positions };
+  return { subscriptions, events };
 }
 
 const button = (page: Page, name: string) =>
@@ -97,8 +95,6 @@ async function exercise(owner: Page, origin: string) {
     expect(wire.subscriptions.length).toBe(count + 1);
     const branch = wire.subscriptions.at(-1);
     expect(typeof branch).toBe("bigint");
-    // A native branch starts its own clock at the empty overlay.
-    expect(wire.positions.at(-1)).toBe(0n);
     return branch;
   }
 
@@ -222,7 +218,6 @@ async function exercise(owner: Page, origin: string) {
     await resume.selectOption(String(vote));
     await text(owner, red).waitFor();
     expect(wire.subscriptions.at(-1)).toBe(vote);
-    expect(wire.positions.at(-1)).toBe(1n);
     await commitGesture(restored, () => click("red"));
     await text(owner, "Noodles: 0 green, 0 yellow, 0 red").waitFor();
     await text(peer, green).waitFor();

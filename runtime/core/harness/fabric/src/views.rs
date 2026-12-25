@@ -377,7 +377,7 @@ fn projection(
         // its own rows only.
         if !kept.is_empty() || raw.is_empty() {
             let mut page = json!({"edits":kept});
-            for key in ["address", "position", "user_position", "generation"] {
+            for key in ["address", "generation"] {
                 page[key] = delivery.json[key].clone();
             }
             raw.push(page);

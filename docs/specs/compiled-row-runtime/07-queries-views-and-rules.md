@@ -471,8 +471,9 @@ A view is in one of three states.
   together. The first rows are read at that position, and every later change
   is applied in order from it, so no change falls between the first rows
   and the stream.
-- **VIEW-46.** A subscriber is sent the changes to the output it holds and
-  never the whole result again. A delta says which rows entered the window
+- **VIEW-46.** A subscriber is sent the changes to the output it holds. It is
+  sent the whole window again only after a reconnect (VIEW-51) and after its
+  queue overflowed ([CONN-18](17-connection-and-compatibility.md)). A delta says which rows entered the window
   and where, which left, and which fields of which rows changed, with the
   values and labels of what entered or changed. Its size is proportional to
   the change.
@@ -491,9 +492,9 @@ A view is in one of three states.
 - **VIEW-50.** A commit that changes nothing a subscriber holds sends that
   subscriber nothing. The outcome of an event is reported by its own
   acknowledgment, and no client learns an outcome by waiting for a delta.
-- **VIEW-51.** A subscriber that reconnects presents the positions it
-  holds. If the change index reaches back to them, it is sent the changes in
-  its key ranges. If not, it is sent the window again.
+- **VIEW-51.** A subscriber that reconnects is sent the window again. An
+  answer with only the changes since a position would show whether something
+  that the subscriber may not see was written since then (CLIENT-15).
 
 ### Sharing across viewers
 
@@ -550,12 +551,13 @@ read or return a short page.
   at the current durable positions together with an optional
   `provisional_snapshot` tagged with the subscription's current
   `provisional_rev` whenever the speculative live root (STORE-88) differs in
-  that window (and on a reconnect or `CONN-18` resync from a prior position,
-  for each cleared `Text` field in the window that changed since that prior
-  position, either the committed `span_token` slice coordinate map from
-  `STORE-79`'s retained `text_ops` for all versions since that position or a
-  `HistoryUnavailable` mark when `text_ops` no longer retains all versions of
-  that field since that position or `generation` changed; an unchanged field
+  that window (and on a reconnect or
+  `CONN-18` resync, for each cleared `Text` field in the window that changed
+  since the text version the client last applied (DATA-81), either the committed
+  `span_token` slice coordinate map from
+  `STORE-79`'s retained `text_ops` for all later versions or a
+  `HistoryUnavailable` mark when `text_ops` no longer retains all of them or
+  `generation` changed; an unchanged field
   in the same generation has an empty map and is never `HistoryUnavailable`,
   CLIENT-82, CLIENT-114); a one-shot `subscribe` with
   `once` (READ-10, VIEW-10) returns the confirmed baseline alone with zero

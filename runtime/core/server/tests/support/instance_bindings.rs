@@ -521,7 +521,7 @@ async fn a_read_only_field_recovers_after_the_provider_restores_it() {
     link.server.stop().await;
 }
 
-/// What the server sends to a new session that continues a page from `positions`.
+/// What the server sends to a new session that continues a page.
 async fn resumed(
     server: &Server,
     viewer: u8,
@@ -545,13 +545,12 @@ fn drawn_by(page: &FirstMessage) -> [u8; 32] {
     page.dictionaries.plans[4..36].try_into().unwrap()
 }
 
-/// The rows of a whole page, or the changes to them.
+/// The rows of a whole page.
 fn delivered(reply: ServerMessage) -> Vec<u8> {
-    match reply {
-        ServerMessage::First(first) => first.rows,
-        ServerMessage::Frame(mut frame) => frame.deltas.remove(0).delta,
-        reply => panic!("{reply:?}"),
-    }
+    let ServerMessage::First(first) = reply else {
+        panic!("{reply:?}")
+    };
+    first.rows
 }
 
 /// SERVER-18: a page that a person creates stores no value for a field of its own
@@ -583,31 +582,24 @@ export const Page = pattern((s:PatternState<State>)=>({set:set(s), clear:clear(s
         let page = pattern(&mut owner, target, &SOURCE.replace("SCOPE", scope), 1).await;
         let app = instance(&mut owner, target, &page, 2, &[]).await;
         let first = shows(open(&server, 1, app, &page).await, cleared[0]);
-        let plan = drawn_by(&first);
-        let mut positions = first.positions;
+        let held = (first.positions, drawn_by(&first));
         let mut nonce = 3;
         for (missed, expected) in [
             (&["set"][..], &set[..]),
             (&["clear"][..], &cleared[..]),
             (&["set"][..], &set[..]),
-            // The page shows these values already.
-            (&["clear", "set"][..], &[] as &[&str]),
+            (&["clear", "set"][..], &set[..]),
         ] {
             for name in missed {
                 invoke_unit(&mut owner, app, name, nonce).await;
                 nonce += 1;
             }
-            let change = match resumed(&server, 1, app, &page, (positions, plan)).await {
-                ServerMessage::Frame(mut frame) => frame.deltas.remove(0),
-                whole => panic!("{scope} {missed:?}: {whole:?}"),
-            };
-            positions = change.positions;
-            let rows = change.delta;
+            let rows = delivered(resumed(&server, 1, app, &page, held).await);
             let absent: Vec<_> = expected
                 .iter()
                 .filter(|shown| !contains_value(&rows, text(shown)))
                 .collect();
-            if !absent.is_empty() || expected.is_empty() && !rows.is_empty() {
+            if !absent.is_empty() {
                 wrong.push(format!("{scope} {missed:?}: no {absent:?} in {rows:?}"));
             }
         }
@@ -616,8 +608,7 @@ export const Page = pattern((s:PatternState<State>)=>({set:set(s), clear:clear(s
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// SERVER-18: the history of the page's own rows does not hold the old value of
-/// a field that belongs to another instance.
+/// SERVER-18: the field belongs to another instance.
 #[tokio::test]
 async fn a_page_that_reconnects_shows_the_new_value_of_a_linked_field() {
     for label in [alice(), Label::default()] {
@@ -645,18 +636,9 @@ async fn a_page_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
     let card = pattern(&mut owner, target, CARD, 11).await;
     let app = instance(&mut owner, target, &card, 12, &[("title", text("bound"))]).await;
     let page = shows(open(&server, 1, app, &card).await, "bound");
-    let plan = drawn_by(&page);
+    let held = (page.positions, drawn_by(&page));
     bind_title(&mut owner, target, app.1, &card, 13, text("updated")).await;
-    let page = shows(
-        resumed(&server, 1, app, &card, (page.positions, plan)).await,
-        "updated",
-    );
-    // Only a page from before that change gets everything again.
-    instance(&mut owner, target, &card, 14, &[("title", text("other"))]).await;
-    match resumed(&server, 1, app, &card, (page.positions, plan)).await {
-        ServerMessage::Frame(frame) => assert!(frame.deltas[0].delta.is_empty(), "{frame:?}"),
-        whole => panic!("{whole:?}"),
-    }
+    shows(resumed(&server, 1, app, &card, held).await, "updated");
     server.stop().await;
 }
 
@@ -692,8 +674,7 @@ async fn a_home_that_reconnects_shows_the_value_that_an_input_was_bound_to() {
     server.stop().await;
 }
 
-/// Changes to rows belong to the version of the pattern that drew the page. An
-/// update leaves the space at its position, so another change has to follow it.
+/// SERVER-18: the page gets the version that runs now, and not the one that drew it.
 #[tokio::test]
 async fn a_page_that_reconnects_after_an_update_gets_the_new_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -708,7 +689,6 @@ async fn a_page_that_reconnects_after_an_update_gets_the_new_version() {
         matches!(updated, SaveResult::Accepted { .. }),
         "{updated:?}"
     );
-    instance(&mut owner, target, &card, 14, &[("title", text("other"))]).await;
     let held = (page.positions, drawn_by(&page));
     let reply = resumed(&server, 1, app, &card, held).await;
     shows(reply, "new bound");
@@ -2551,6 +2531,83 @@ async fn newly_granted_reader_sees_the_space_wish() {
     .await;
     shows(open(&server, 3, app, &page).await, "shared");
     server.stop().await;
+}
+
+/// T-LABEL-25. An empty update would tell a member that something was written
+/// which the member may not see.
+#[tokio::test]
+async fn a_hidden_write_of_the_root_sends_nothing_to_a_page_that_wishes_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let root = r#"
+import {pattern,handler,type PatternState,type Default,type Confidential} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {title:string; marks:Confidential<Default<number,0>,Owner>};
+const mark = handler<void,State>((_,s)=>{s.marks=1;});
+export const Page = pattern((s:PatternState<State>)=>({title:s.title,mark:mark(s)}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let (frame, _, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &root)], |lock| {
+            let title = lock.exports.active["input:entry#Page.title"];
+            [(title, text("shared"))].into()
+        })
+        .await;
+    let Value::Bytes(instance_id) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let root = (target.0, instance_id.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let page = pattern(&mut owner, target, SPACE_WISH, 12).await;
+    let app = instance(&mut owner, target, &page, 13, &[]).await;
+    let mut reader = watch(&server, 2, app, &page, "shared").await;
+
+    let mark = unit_event(&mut owner, root, "mark", 14).await;
+    let frame = invoke(&mut owner, mark).await;
+    assert_eq!(result(&frame), &Value::Unit);
+    sends_nothing(&mut reader).await;
+    server.stop().await;
+}
+
+/// T-LABEL-25. Only the owner knows of a private branch.
+#[tokio::test]
+async fn a_private_branch_sends_nothing_to_the_lists_of_a_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, target, 3, grant).await;
+    let card = pattern(&mut owner, target, CARD, 4).await;
+    instance(&mut owner, target, &card, 5, &[("title", text("shared"))]).await;
+    let mut member = server.connect(2).await;
+    for view in 1..=3 {
+        subscribe(&mut member, target, view).await;
+    }
+
+    let data = sharded_path(&dir.path().join("directory/data"), target.0);
+    let batch = installed::batch(&data.join("space.sqlite")).to_le_bytes();
+    let batch = arguments(&[(1, Value::Bytes(batch.into()))].into()).unwrap();
+    let forked = invoke(
+        &mut owner,
+        event(target, 6, SpaceVerbId::Branch, batch, None),
+    )
+    .await;
+    let Value::Bytes(branch) = result(&forked) else {
+        panic!("{forked:?}")
+    };
+    let branch = arguments(&[(1, Value::Bytes(branch.clone()))].into()).unwrap();
+    let discard = event(target, 7, SpaceVerbId::Discard, branch, None);
+    assert!(matches!(
+        invoke(&mut owner, discard).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    sends_nothing(&mut member).await;
+    server.stop().await;
+}
+
+async fn sends_nothing(socket: &mut Socket) {
+    let pushed = tokio::time::timeout(std::time::Duration::from_secs(1), socket.next()).await;
+    assert!(pushed.is_err(), "{pushed:?}");
 }
 
 #[tokio::test]
@@ -5017,7 +5074,6 @@ pub(super) fn list_reviewed(dir: &Path, verbs: &[([u8; 32], u32)]) {
 /// The evidence that a person pressed a listed verb without an argument. It is
 /// valid in the session of `socket`.
 pub(super) async fn pressed(
-    dir: &Path,
     socket: &mut Socket,
     signer: u8,
     (space, instance): Space,
@@ -5031,10 +5087,6 @@ pub(super) async fn pressed(
     };
     let request = request.encode_pattern(instance).unwrap();
     let challenge = Nonce::decode(&exchange(socket, request).await).unwrap();
-    // The evidence names the position at which the server issued the nonce.
-    let data = sharded_path(&dir.join("spaces/data"), space);
-    let stored = commonfabric_core_store::binding::ParkedRead::open(data.join("space.sqlite"));
-    let position = stored.unwrap().head().space_position;
     let instance = hex::encode(instance);
     let payload = serde_json::json!({
         "plan_hash": hex::encode(plan),
@@ -5042,7 +5094,7 @@ pub(super) async fn pressed(
         "action_node": "confirm",
         "instance": instance,
         "owning_row": instance,
-        "positions": {"space": position},
+        "positions": {"space": commonfabric_core_server::protocol::Positions::TOLD},
         "disclosed_digest": hex::encode(content_hash(b"[]")),
         "user_inputs": {},
         "nonce": hex::encode(challenge.nonce),
@@ -5153,7 +5205,7 @@ async fn a_reviewed_press_calls_a_verb_of_another_instance() {
 
         let without = invoke(&mut owner, call(30, None)).await;
         assert!(evidence(&without.outcomes[0].kind), "{without:?}");
-        let press = pressed(dir.path(), &mut owner, 1, app, send).await;
+        let press = pressed(&mut owner, 1, app, send).await;
         let first = invoke(&mut owner, call(31, Some(press.clone()))).await;
         let first = &first.outcomes[0].kind;
         let again = invoke(&mut owner, call(32, Some(press))).await;

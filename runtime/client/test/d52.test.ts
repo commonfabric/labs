@@ -1778,6 +1778,18 @@ describe("D52 session-bound interactions", () => {
     expect(rows.confirmed).toBe("ad");
   });
 
+  it("VIEW-93 drops late and repeated live edits by their revision alone", () => {
+    const rows = new VisibleRows("a");
+    rows.provisional(2n, { rows: "ab" });
+    for (const late of [1n, 2n]) {
+      expect(() => rows.provisional(late, { rows: "late" })).toThrow();
+      expect(rows.visible((r) => r)).toBe("ab");
+    }
+    rows.first("b", { rev: 4n, rows: "bc" });
+    expect(() => rows.provisional(3n, { rows: "late" })).toThrow();
+    expect(rows.visible((r) => r)).toBe("bc");
+  });
+
   it("CALL-10 holds uncertain actions across a restore gap and requires fresh review on a proven miss", async () => {
     const store = new PendingEventsStore("d52", "principal", "tab", {
       read: () => undefined,

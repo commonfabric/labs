@@ -39,7 +39,7 @@ struct List {
     page: Space,
     space: Space,
     lock: commonfabric_core_compiler::PlanLock,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 fn source(page: &str, field: &str, item: &str) -> String {
@@ -74,7 +74,7 @@ impl List {
             page,
             space,
             lock,
-            _dir: dir,
+            dir,
         };
         list.add(note).await;
         // The space's own position, from which `fork` starts, then includes the item.
@@ -104,8 +104,9 @@ impl List {
     /// A branch of this person. Nobody else can open its pages.
     async fn fork(&self, person: u8) -> u64 {
         let mut socket = self.server.connect(person).await;
-        let position = subscribe(&mut socket, self.space, 9).await.positions;
-        let base = one(position.space.to_le_bytes());
+        let data = self.dir.path().join("directory/data");
+        let database = sharded_path(&data, self.space.0).join("space.sqlite");
+        let base = one(installed::batch(&database).to_le_bytes());
         let fork = event(self.space, 20 + person, SpaceVerbId::Branch, base, None);
         let frame = invoke(&mut socket, fork).await;
         let Value::Bytes(id) = result(&frame) else {

@@ -805,14 +805,6 @@ impl Snapshot {
         Ok(Some(Arc::new(snapshot)))
     }
 
-    pub(super) fn lineage(&self) -> LineageId {
-        self.assets.entries[&self.hash]
-            .installed
-            .verified()
-            .header
-            .lineage
-    }
-
     #[cfg(test)]
     pub(crate) fn asset(&self) -> &Arc<crate::plans::verified::PlanAsset> {
         &self.assets.entries[&self.hash]

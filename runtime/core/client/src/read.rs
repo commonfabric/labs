@@ -787,7 +787,6 @@ impl FollowHandle {
                     .map_err(|_| "Invalid row binding")?,
                     rows: m.rows,
                     delta: false,
-                    positions: m.positions,
                     generation,
                     dictionaries: m.dictionaries,
                 })
@@ -808,7 +807,6 @@ impl FollowHandle {
                     binding,
                     rows: d.delta,
                     delta: true,
-                    positions: d.positions,
                     generation,
                     dictionaries: m.dictionaries,
                 })
@@ -822,7 +820,6 @@ pub(crate) struct Packet {
     binding: Option<RowBinding>,
     pub rows: Vec<u8>,
     pub delta: bool,
-    pub positions: commonfabric_core_protocol::protocol::Positions,
     pub generation: Option<u64>,
     dictionaries: Dictionaries,
 }
@@ -947,7 +944,6 @@ fn delivery(
 ) -> Result<Delivery> {
     let bytes = &packet.rows;
     let delta = packet.delta;
-    let positions = &packet.positions;
     let generation = packet.generation;
     let dictionaries = &packet.dictionaries;
     let changes = decode_projection(bytes, delta).ok_or("Invalid view projection")?;
@@ -961,8 +957,7 @@ fn delivery(
     let mut json = json!({
         "status": if delta { "delta" } else { "first" },
         "sub_id": sub_id,
-        "address": address.to_string(), "position": positions.space,
-        "user_position": positions.user, "generation": generation, "rows": rows,
+        "address": address.to_string(), "generation": generation, "rows": rows,
         "edits": edits(address, &changes, export)?,
         "projection": hex::encode(bytes), "identifiers": hex::encode(&dictionaries.identifiers),
         "labels": hex::encode(&dictionaries.labels)

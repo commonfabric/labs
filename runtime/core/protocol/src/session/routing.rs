@@ -2,7 +2,9 @@
 //! the payload types lets the same event be retried on a different session.
 
 use super::FURTHER;
-use crate::{Error, MAX_FRAME_BYTES, Result, source::SourceMessage, wire::Reader};
+use crate::{
+    Error, MAX_FRAME_BYTES, Result, source::SourceMessage, space::Positions, wire::Reader,
+};
 
 const SESSION: u8 = 13;
 const READS_FOR: u8 = 11;
@@ -68,9 +70,47 @@ impl<'a> Routing<'a> {
     }
 }
 
+/// Replaces every position in a `first` or a `frame` by [`Positions::TOLD`]
+/// (CLIENT-15). The fields and the length of the message stay the same. Other
+/// messages carry no position.
+pub fn hide_positions(bytes: &mut [u8]) -> Result<()> {
+    const LIVE_CHANGES: u8 = 8;
+
+    let (kind, mut r) = Reader::message(bytes)?;
+    if !matches!(kind, 4 | 5) {
+        return Ok(());
+    }
+    let mut starts = Vec::new();
+    let mut found = |r: &Reader| starts.push(bytes.len() - r.remaining().len());
+    skip_payload(kind, &mut r, &mut found)?;
+    if kind == 5 {
+        for _ in 0..r.count(65536, 5)? {
+            if r.byte()? != LIVE_CHANGES {
+                blob(&mut r)?;
+                continue;
+            }
+            r.u32()?;
+            for _ in 0..r.count(65536, 26)? {
+                r.take(13)?;
+                found(&r);
+                positions(&mut r)?;
+                blob(&mut r)?;
+            }
+        }
+    }
+    for start in starts {
+        let told = Positions::TOLD.to_le_bytes();
+        bytes[start..start + 8].copy_from_slice(&told);
+        if bytes[start + 8] == 1 {
+            bytes[start + 9..start + 17].copy_from_slice(&told);
+        }
+    }
+    Ok(())
+}
+
 fn inspect(bytes: &[u8]) -> Result<(usize, u32, Routing<'_>)> {
     let (kind, mut r) = Reader::message(bytes)?;
-    skip_payload(kind, &mut r)?;
+    skip_payload(kind, &mut r, &mut |_| {})?;
     let offset = bytes.len() - r.remaining().len();
     let count = r.count(65536, 5)?;
     let mut route = Routing::default();
@@ -118,7 +158,8 @@ fn positions(r: &mut Reader) -> Result<()> {
 
 // Walk the positional prefixes without allocating row data. Looking for a
 // tag from the end would mistake arbitrary bytes inside a blob for a route.
-fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
+// `found` gets the reader before each set of positions that the server sends.
+fn skip_payload(kind: u8, r: &mut Reader, found: &mut impl FnMut(&Reader)) -> Result<()> {
     match kind {
         0 => {
             r.take(8)?;
@@ -156,6 +197,7 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
         }
         4 => {
             r.take(16)?;
+            found(r);
             positions(r)?;
             for _ in 0..5 {
                 blob(r)?;
@@ -169,6 +211,7 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
             }
             for _ in 0..r.count(65536, 21)? {
                 r.take(8)?;
+                found(r);
                 positions(r)?;
                 blob(r)?;
             }

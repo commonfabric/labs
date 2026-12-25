@@ -432,7 +432,6 @@ async function reload(
   expect((await receipt(socket)).outcomes).toEqual([receipts[1]]);
   const again = await baseline(socket, root, 3);
   expect(again.counts).toEqual(after.counts);
-  expect(again.first.positions).toEqual(after.first.positions);
 }
 
 /** Keeps signing and directory files across process restarts. */

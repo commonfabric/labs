@@ -2,7 +2,12 @@
 //! Reviews are session-local and die with the signing connection.
 
 use super::{Peer, create::Live};
-use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
+use crate::{
+    auth::hex,
+    lifecycle::now,
+    plans::ReviewCrypto,
+    protocol::{EventMessage, Positions},
+};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
 use commonfabric_core_exec::{cfc::ReviewTarget, space_instance::SpaceVerbId};
 use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, VerbId, ViewId};
@@ -44,6 +49,19 @@ impl Surface {
 pub(super) struct ReviewNonce {
     kind: SurfaceKind,
     record: NonceRecord,
+    /// Where the disclosed values were read. The record holds only what the
+    /// client was told.
+    read_at: Positions,
+}
+
+/// The positions that evidence must name for a delivery at `positions`. The client
+/// was told [`Positions::TOLD`] for each (CLIENT-15).
+fn told(positions: Positions) -> std::collections::BTreeMap<String, u64> {
+    let user = positions.user.map(|_| ("user".into(), Positions::TOLD));
+    [("space".into(), Positions::TOLD)]
+        .into_iter()
+        .chain(user)
+        .collect()
 }
 
 impl ReviewNonce {
@@ -111,7 +129,10 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
         plan_hash: surface.plan.clone(),
         template_hash: surface.template.clone(),
         action_node: surface.action.clone(),
-        positions: [("space".into(), 1)].into(),
+        positions: told(Positions {
+            space: 1,
+            user: None,
+        }),
         disclosed_bindings: Default::default(),
     };
     let payload = serde_json::json!({
@@ -150,6 +171,7 @@ fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResul
             ReviewNonce {
                 kind,
                 record: record.clone(),
+                read_at: Default::default(),
             },
         );
         for commit_kind in [Verb, Template] {
@@ -305,15 +327,8 @@ impl Live {
         {
             return None;
         }
-        let mut positions = [(
-            "space".to_owned(),
-            self.reader
-                .borrow_mut()
-                .read(|s| Ok(s.image_positions()?.space_position))
-                .ok()?,
-        )]
-        .into_iter()
-        .collect::<std::collections::BTreeMap<_, _>>();
+        let mut read_at = Positions::default();
+        let mut positions = told(read_at);
         let mut disclosed_bindings = Values::new();
         let mut owning_row = instance;
         let surface;
@@ -323,17 +338,8 @@ impl Live {
             surface = settings
                 .surface(installed.hash, m.verb_id, Some((&a, &state)))?
                 .0;
-            if a.positions.space > state.positions.space
-                || a.positions
-                    .user
-                    .is_some_and(|u| state.positions.user.is_none_or(|v| u > v))
-            {
-                return None;
-            }
-            positions.insert("space".into(), a.positions.space);
-            if let Some(user) = a.positions.user {
-                positions.insert("user".into(), user);
-            }
+            read_at = state.positions;
+            positions = told(a.positions);
             owning_row = a.owning_row;
             disclosed_bindings = state.disclosed;
         } else {
@@ -390,6 +396,7 @@ impl Live {
             ReviewNonce {
                 kind: surface.kind,
                 record,
+                read_at,
             },
         );
         Nonce {
@@ -491,11 +498,12 @@ pub(super) fn original_slice(
 /// Reads the evidence signed with the event. `shown` names the view it must
 /// come from when no template contains the action.
 fn confirmation(
+    kind: SurfaceKind,
     peer: &Peer,
     message: &EventMessage,
     current: Option<&super::application::TemplateAction>,
     shown: Option<u32>,
-) -> Option<(SignedGesture, NonceRecord, Option<Vec<u8>>)> {
+) -> Option<(SignedGesture, ReviewNonce, Option<Vec<u8>>)> {
     use commonfabric_core_identity::sha256;
     use trusted::interaction::{Binding, discloses_digest};
     let (review, render) = rendered(peer, message)?;
@@ -510,11 +518,6 @@ fn confirmation(
     let evidence: trusted::Evidence = serde_json::from_str(&proof.payload).ok()?;
     if evidence.gesture_time as f64 != message.created_at_ms || evidence.nonce.len() != 64 {
         return None;
-    }
-    let mut positions =
-        std::collections::BTreeMap::from([("space".into(), render.positions.space)]);
-    if let Some(user) = render.positions.user {
-        positions.insert("user".into(), user);
     }
     let plan = message.plan?;
     let inputs = evidence
@@ -548,10 +551,15 @@ fn confirmation(
         plan_hash: hex(&plan),
         template_hash: hex(&review.template_hash),
         action_node: review.action_node.to_string(),
-        positions,
+        positions: told(render.positions),
         disclosed_bindings: current.map(|c| c.disclosed.clone()).unwrap_or_default(),
     };
-    Some((proof, record, slice))
+    let review = ReviewNonce {
+        kind,
+        record,
+        read_at: render.positions,
+    };
+    Some((proof, review, slice))
 }
 
 /// Resolves signed delivery handles or a legacy challenge.
@@ -573,9 +581,8 @@ pub(super) fn challenge(
     let payload = SignedGesture::evidence_payload(message.evidence.as_deref()?)?;
     let lookup: Lookup<'_> = serde_json::from_slice(&payload).ok()?;
     let records = peer.reviews.lock().ok()?;
-    let r = records
-        .get(lookup.nonce.as_ref())?
-        .claim(SurfaceKind::Template, message.handler)?;
+    let review = records.get(lookup.nonce.as_ref())?;
+    let r = review.claim(SurfaceKind::Template, message.handler)?;
     if r.instance != hex(&message.instance)
         || r.owning_row != hex(message.owning_row.as_deref().unwrap_or(&message.instance))
         || r.expires_at < now()
@@ -587,10 +594,7 @@ pub(super) fn challenge(
             owning_row: crate::auth::decode_hex(&r.owning_row)?,
             template_hash: crate::auth::decode_hex(&r.template_hash)?,
             action_node: r.action_node.parse().ok()?,
-            positions: crate::protocol::Positions {
-                space: *r.positions.get("space")?,
-                user: r.positions.get("user").copied(),
-            },
+            positions: review.read_at,
         },
         None,
     ))
@@ -664,16 +668,10 @@ pub(super) fn verify_gesture(
             Some(_) => None,
             None => Some(view.ok_or(Refusal::Missing)?),
         };
-        let (signed, record, slice) =
-            confirmation(peer, m, template.map(|t| t.0), shown).ok_or(Refusal::Binding)?;
-        (
-            signed,
-            Some(ReviewNonce {
-                kind: surface.kind,
-                record,
-            }),
-            Some(slice.ok_or(Refusal::Digest)?),
-        )
+        let (signed, review, slice) =
+            confirmation(surface.kind, peer, m, template.map(|t| t.0), shown)
+                .ok_or(Refusal::Binding)?;
+        (signed, Some(review), Some(slice.ok_or(Refusal::Digest)?))
     };
     let lookup: Lookup<'_> = serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
     let owning_row = match &direct {
@@ -765,15 +763,18 @@ impl Transaction for Approval<'_> {
         self.peer.reviews.lock().ok()?.get(nonce).and_then(claim)
     }
     fn current(&self, record: &NonceRecord) -> Option<ReviewState> {
-        let mut positions = std::collections::BTreeMap::from([("space".into(), self.position)]);
-        if let Some(current) = self.template {
-            if current.inputs != self.surface.inputs {
-                return None;
-            }
-            if let Some(user) = current.positions.user {
-                positions.insert("user".into(), user);
-            }
+        if self
+            .template
+            .is_some_and(|t| t.inputs != self.surface.inputs)
+        {
+            return None;
         }
+        // The kernel compares these with the positions in the record, which are
+        // those that the client was told.
+        let positions = told(Positions {
+            space: self.position,
+            user: self.template.and_then(|t| t.positions.user),
+        });
         let s = self.surface;
         Some(ReviewState {
             plan_hash: s.plan.clone(),

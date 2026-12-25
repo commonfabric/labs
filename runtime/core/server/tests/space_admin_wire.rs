@@ -7,6 +7,9 @@ mod first_view;
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
 #[path = "support/release_cli.rs"]
 mod release_cli;
 #[allow(dead_code)]
@@ -372,9 +375,10 @@ async fn t_space_12_native_client_requires_confirmation_and_records_membership_a
     server.stop().await;
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
-    assert_eq!(subscribe(&mut owner, target, 4).await.positions.space, 3);
-    server.stop().await;
+    subscribe(&mut owner, target, 4).await;
     let path = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+    assert_eq!(installed::position(&path), 2);
+    server.stop().await;
     let space = core::SpaceInstance::open(Store::open(path).unwrap(), true).unwrap();
     let changes = space.changes(PrincipalId(id(1))).unwrap();
     assert_eq!(changes.len(), 3);
@@ -825,7 +829,7 @@ async fn administration_branch_and_reviewed_recovery() {
     let reply = exchange(&mut owner, remove.encode_scoped(Some(branch_id)).unwrap()).await;
     let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
     assert_eq!(result(&frame), &Value::Unit);
-    assert_eq!(frame.deltas[0].positions.space, 1);
+    assert_eq!(frame.deltas.len(), 1);
     owner
         .send(Message::Binary(
             ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: 11 })
@@ -2532,8 +2536,7 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}
     drop(reader);
     server.stop().await;
 
-    // An authority projection advances the roster without an application
-    // write. The reconnect still names the last durable row positions.
+    // An authority projection advances the roster without an application write.
     let path = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
     commonfabric_core_store::binding::Store::open(path)
         .unwrap()
@@ -2746,8 +2749,8 @@ export const Page = pattern((s: PatternState<State>) => {
     };
     let app = (target.0, instance.as_slice().try_into().unwrap());
     let mut owner = server.connect(1).await;
-    let position = subscribe(&mut owner, target, 9).await.positions.space;
-    let position = one(position.to_le_bytes());
+    let path = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+    let position = one(installed::batch(&path).to_le_bytes());
     let fork = event(target, 5, SpaceVerbId::Branch, position, None);
     let frame = invoke(&mut owner, fork).await;
     let Value::Bytes(id) = result(&frame) else {
@@ -2787,12 +2790,12 @@ export const Page = pattern((s: PatternState<State>) => ({
     };
     let app = (target.0, instance.as_slice().try_into().unwrap());
     let mut owner = server.connect(1).await;
-    let position = subscribe(&mut owner, target, 9).await.positions.space;
+    let path = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
     let fork = event(
         target,
         5,
         SpaceVerbId::Branch,
-        one(position.to_le_bytes()),
+        one(installed::batch(&path).to_le_bytes()),
         None,
     );
     let frame = invoke(&mut owner, fork).await;
@@ -4923,7 +4926,7 @@ async fn binary_gesture_binds_the_signed_session_and_consumes_the_nonce() {
     request.extend(app.app.1);
     let challenge = Nonce::decode(&exchange(&mut owner, request).await).unwrap();
     let instance = hex::encode(app.app.1);
-    let payload=json!({"plan_hash":plan,"template_hash":template,"action_node":"confirm","instance":instance,"owning_row":instance,"positions":{"space":1},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(challenge.nonce),"gesture_time":now()}).to_string();
+    let payload=json!({"plan_hash":plan,"template_hash":template,"action_node":"confirm","instance":instance,"owning_row":instance,"positions":{"space":commonfabric_core_server::protocol::Positions::TOLD},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(challenge.nonce),"gesture_time":now()}).to_string();
     let proof = |signer| {
         let signature = key(signer)
             .try_sign(&commonfabric_core_kernel::trusted::SignedGesture::to_be_signed(&payload))
@@ -5456,14 +5459,13 @@ async fn membership_receipt_and_roster_precede_the_insertion_handler_delta() {
         panic!("{grant:?}")
     };
     assert_eq!(roster.sub_id, first.sub_id);
-    assert!(roster.positions.space > first.positions.space);
     let (follow, ended) = FrameMessage::decode_batch(&receive(&mut owner).await).unwrap();
     assert!(ended.is_empty() && follow.replies.is_empty());
     let [notice] = follow.deltas.as_slice() else {
         panic!("{follow:?}")
     };
     assert_eq!(notice.sub_id, first.sub_id);
-    assert!(notice.positions.space > roster.positions.space);
+    assert!(!notice.delta.is_empty());
     server.stop().await;
 }
 
@@ -6522,15 +6524,15 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
             ],
         )
     };
-    let start = follow(&s, space, source, lineage);
+    follow(&s, space, source, lineage);
+    let position = s.newest_position(1, space);
     s.wake(source, lineage, &serde_json::json!({"staged":1}));
-    let branch = |s: &Server<'_>, space: &str, start: &serde_json::Value| {
-        let id =
-            s.call(1, &["branch", space, &start["position"].to_string()])["branch"].to_string();
+    let branch = |s: &Server<'_>, space: &str, position: &str| {
+        let id = s.call(1, &["branch", space, position])["branch"].to_string();
         s.call(1, &["apply", space, lineage, "1", "--branch", &id]);
         id
     };
-    let save_branch = branch(&s, space, &start);
+    let save_branch = branch(&s, space, &position);
     drop(s);
     {
         let path = release_cli::database(root, space);
@@ -6635,8 +6637,9 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
         ],
     );
     s.call(1, &["publish", &source, consumer, "--audience", "everyone"]);
-    let start = follow(&s, &space, &source, consumer);
-    let apply_branch = branch(&s, &space, &start);
+    follow(&s, &space, &source, consumer);
+    let position = s.newest_position(1, &space);
+    let apply_branch = branch(&s, &space, &position);
     drop(s);
 
     let s = Server::start(root, &cli);
@@ -6655,6 +6658,247 @@ export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item
             .to_string()
             .contains(first["plan_hash"].as_str().unwrap())
     );
+}
+
+/// Everything that a member is sent while the owner of a space, and then the
+/// member, sends an event whose write, or whose refusal, depends on a value the
+/// member may not read.
+/// A first save gets a random lineage. The lock files of the first run, which
+/// `locks` collects, give the next runs the same ones.
+async fn sent_beside_a_hidden_event(
+    secret: &str,
+    act: &str,
+    locks: &mut Vec<Vec<u8>>,
+) -> Vec<(&'static str, Vec<u8>)> {
+    let start = std::time::SystemTime::now();
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let private = r#"
+import {pattern, handler, type PatternState, type Default, type Confidential}
+    from '@commonfabric/pattern-language';
+type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+type State = {
+    notes: Default<{text:string}[],[]>;
+    secret: Confidential<Default<string,"unset">, Owner>;
+    marks: Confidential<Default<number,0>, Owner>;
+};
+const yes = handler<void,State>((_,s)=>{s.secret="yes";});
+const no = handler<void,State>((_,s)=>{s.secret="no";});
+const mark = handler<void,State>((_,s)=>{if(s.secret==="yes"){s.marks=s.marks+1;}});
+const refuse = handler<void,State>((_,s)=>{
+    if(s.secret!=="yes"){throw new Error("no");}
+    s.marks=s.marks+1;
+});
+const note = handler<void,State>((_,s)=>{s.notes.push({text:"hello"});});
+export const Page = pattern((s: PatternState<State>) => ({
+    yes: yes(s), no: no(s), mark: mark(s), refuse: refuse(s), note: note(s), notes: s.notes
+}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let public = r#"
+import {pattern, handler, UI, type PatternState, type Default}
+    from '@commonfabric/pattern-language';
+type State = {notes: Default<{text:string}[],[]>};
+const note = handler<void,State>((_,s)=>{s.notes.push({text:"hello"});});
+export const Page = pattern((s: PatternState<State>) => ({
+    note: note(s), [UI]: <ul>{s.notes.map(n=><li>{n.text}</li>)}</ul>
+}));
+"#;
+    let (mut owner, target) = setup(&server).await;
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Writer),
+    )
+    .await;
+    let mut installed = vec![];
+    for (n, source) in [(31, private.as_str()), (32, public)] {
+        let held = locks.get(installed.len()).cloned();
+        let first = held.is_none();
+        let options = options(n, Condition::First);
+        let (saved, _) = save(&mut owner, target, source, held, options).await;
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        if first {
+            locks.push(lock.clone());
+        }
+        let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap())
+            .unwrap();
+        let mut create = instantiate(target, &lock, Default::default());
+        create.client_event_id = vec![n + 10; 32];
+        let created = invoke(&mut owner, create).await;
+        let Value::Bytes(id) = result(&created) else {
+            panic!("{created:?}")
+        };
+        installed.push(((target.0, id.as_slice().try_into().unwrap()), lock));
+    }
+    let [(hidden, first_lock), (page, second_lock)]: [(Space, _); 2] =
+        installed.try_into().ok().unwrap();
+    let notes = first_lock.views.active["entry#Page.notes"];
+    let ui = second_lock.views.active["entry#Page.[UI]"];
+    let open = || socket::authenticate_url(format!("ws://{}/ws", server.addr), 2);
+    let request = |instance: Space, view, held: Option<&FirstMessage>| {
+        let bytes = subscription(instance.0, instance.1, view);
+        let ClientMessage::Subscribe(mut m) = ClientMessage::decode(&bytes).unwrap() else {
+            panic!()
+        };
+        m.positions = held.map(|f| f.positions);
+        m.held_plan_hashes = held
+            .filter(|f| f.dictionaries.plans.len() >= 36)
+            .map(|f| f.dictionaries.plans[4..36].try_into().unwrap())
+            .into_iter()
+            .collect();
+        let options = ReadOptions {
+            generation: held.map(|_| 0),
+            ..Default::default()
+        };
+        m.encode_read(&options).unwrap()
+    };
+    let first = |bytes: &[u8]| {
+        let ServerMessage::First(first) = ServerMessage::decode(bytes).unwrap() else {
+            panic!()
+        };
+        first
+    };
+
+    let mut seen = vec![];
+    invoke_unit(&mut owner, hidden, secret, 5).await;
+    let mut list = server.connect(2).await;
+    let held_list = exchange(&mut list, request(hidden, notes, None)).await;
+    let (mut browser, held_page) =
+        socket::subscription(open().await, page.0.to_vec(), page.1.to_vec(), false, ui).await;
+
+    let verb = unit_event(&mut owner, hidden, act, 6).await;
+    invoke(&mut owner, verb).await;
+    for socket in [&mut list, &mut *browser] {
+        let pushed = timeout(std::time::Duration::from_secs(1), socket.next()).await;
+        assert!(pushed.is_err(), "{act}: {pushed:?}");
+    }
+
+    let held_list = first(&held_list);
+    for (what, view, held) in [
+        ("a new read", (hidden, notes), None),
+        (
+            "a list that connects again",
+            (hidden, notes),
+            Some(&held_list),
+        ),
+    ] {
+        let mut socket = server.connect(2).await;
+        let bytes = exchange(&mut socket, request(view.0, view.1, held)).await;
+        seen.push((what, bytes));
+    }
+    for (what, held) in [
+        ("a new page", None),
+        ("a page that connects again", Some(&held_page)),
+    ] {
+        let mut socket = open().await;
+        seen.push((what, exchange(&mut socket, request(page, ui, held)).await));
+    }
+    let describe = Describe {
+        space: hidden.0,
+        instance: hidden.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let mut member = server.connect(2).await;
+    seen.push(("the description", exchange(&mut member, describe).await));
+
+    let mut random = vec![target.1, hidden.1, page.1];
+    // The instance gives the row that holds a list its identifier. A page is
+    // told the identifier of its session first.
+    random.extend(ids(&held_list.rows));
+    for (what, bytes) in &seen {
+        if what.contains("page") {
+            let first = first(bytes);
+            let (length, rest) = first.dictionaries.identifiers.split_first_chunk().unwrap();
+            assert_eq!(u32::from_le_bytes(*length), 32);
+            random.push(rest[..32].try_into().unwrap());
+            random.extend(ids(&first.rows));
+        }
+    }
+    let mut minted = |frame: &FrameMessage| {
+        for reply in &frame.replies {
+            if let Outcome::Receipt(receipt) = &reply.kind
+                && let Disposition::Committed { minted, .. } = &receipt.disposition
+            {
+                random.extend(minted.iter().map(|m| m.id));
+            }
+        }
+    };
+    for (n, instance) in [(7, hidden), (8, page)] {
+        let verb = unit_event(&mut owner, instance, "note", n).await;
+        minted(&invoke(&mut owner, verb).await);
+    }
+    seen.push(("a change of the list", receive(&mut list).await));
+    // The member may not read the value, so the event is refused whatever it is.
+    let verb = unit_event(&mut list, hidden, act, 10).await;
+    let event = ClientMessage::Event(verb).encode().unwrap();
+    seen.push((
+        "the refusal of an own event that reads the value",
+        exchange(&mut list, event).await,
+    ));
+    seen.push(("a change of the page", receive(&mut browser).await));
+    let verb = unit_event(&mut member, hidden, "note", 9).await;
+    let bytes = exchange(&mut member, ClientMessage::Event(verb).encode().unwrap()).await;
+    minted(&FrameMessage::decode_batch(&bytes).unwrap().0);
+    seen.push(("the outcome of an own event", bytes));
+    server.stop().await;
+
+    // The answers have the time at which each run gave them.
+    let end = std::time::SystemTime::now();
+    let ms = |t: std::time::SystemTime| {
+        let since = t.duration_since(std::time::UNIX_EPOCH).unwrap();
+        since.as_millis() as u64
+    };
+    let run = ms(start)..=ms(end);
+    for (_, bytes) in &mut seen {
+        for at in 0..bytes.len().saturating_sub(7) {
+            let time = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            if run.contains(&time) || (run.start() / 1000..=run.end() / 1000).contains(&time) {
+                bytes[at..at + 8].fill(0xee);
+            }
+        }
+        for (n, id) in random.iter().enumerate() {
+            while let Some(at) = bytes.windows(32).position(|w| w == id) {
+                bytes[at..at + 32].fill(0xf0 + n as u8);
+            }
+        }
+    }
+    seen
+}
+
+/// T-LABEL-25. The position of a space would show a member how many events were
+/// committed between two reads, and with that whether a hidden value made one of
+/// them write. An answer to a page that connects again would show the same if it
+/// depended on that position.
+#[tokio::test]
+async fn hidden_writes_change_nothing_that_a_member_is_sent() {
+    let mut locks = vec![];
+    for act in ["mark", "refuse"] {
+        let yes = sent_beside_a_hidden_event("yes", act, &mut locks).await;
+        let no = sent_beside_a_hidden_event("no", act, &mut locks).await;
+        assert_eq!(yes.len(), no.len());
+        for ((what, yes), (_, no)) in yes.iter().zip(&no) {
+            if let Some(at) = (0..yes.len().max(no.len())).find(|&at| yes.get(at) != no.get(at)) {
+                let near = |bytes: &[u8]| {
+                    bytes[at.saturating_sub(24)..]
+                        .iter()
+                        .take(72)
+                        .copied()
+                        .collect::<Vec<_>>()
+                };
+                panic!(
+                    "{act}: {what} differs at {at}:\n{:?}\n{:?}",
+                    near(yes),
+                    near(no)
+                );
+            }
+        }
+    }
 }
 
 /// A space where an older compiler installed `Notes`. Two stored fields name a
@@ -6767,13 +7011,8 @@ impl Notes {
             panic!("{frame:?}")
         };
         notes.app = (target.0, instance.as_slice().try_into().unwrap());
-        let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
-            panic!("{frame:?}")
-        };
-        let Disposition::Committed { positions, .. } = &receipt.disposition else {
-            panic!("{receipt:?}")
-        };
-        notes.position = positions.space;
+        let data = notes.dir.path().join("directory/data");
+        notes.position = installed::batch(&sharded_path(&data, target.0).join("space.sqlite"));
         notes
     }
 

@@ -8,8 +8,11 @@ import { dirname, join } from "@std/path";
 import { didFromDigest } from "@commonfabric/lib-shell/row";
 
 import {
+  decodeMessage,
   decodeServerMessage,
+  encodeMessage,
   FrameReader,
+  type Positions,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -167,7 +170,12 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               await counter(1).waitFor();
 
               expect(firsts).toHaveLength(1);
-              expect(firsts[0]).toMatchObject({ principal, space, instance });
+              expect(firsts[0]).toEqual({
+                principal,
+                space,
+                instance,
+                position: BigInt(Number.MAX_SAFE_INTEGER),
+              });
               const tab = await page.evaluate(() => history.state.cfTab);
               expect(tab).toBeTruthy();
               for (const count of [1, 2, 3]) {
@@ -176,15 +184,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               }
               await page.reload();
               await counter(4).waitFor();
-              expect(firsts).toEqual([
-                firsts[0],
-                {
-                  principal,
-                  space,
-                  instance,
-                  position: firsts[0].position + 3n,
-                },
-              ]);
+              expect(firsts).toEqual([firsts[0], firsts[0]]);
               expect(await page.evaluate(() => history.state.cfTab)).toBe(tab);
               expect(await storage()).toEqual(saved);
               expect(prompts).toBe(1);
@@ -429,6 +429,57 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await kept.count()).toBe(1);
         await page.reload();
         await page.locator('p:text-is("Bread")').waitFor();
+      },
+    );
+  });
+  it("keeps unsent text when a server that hides its positions takes over", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        let earlier: WebSocketRoute | undefined;
+        let counted = 0;
+        await page.routeWebSocket(/\/ws$/, (route) => {
+          const server = route.connectToServer();
+          if (earlier) return;
+          earlier = route;
+          // The earlier server counts the writes of the space.
+          server.onMessage((data) => {
+            const message = decodeMessage(Uint8Array.from(data as Buffer));
+            const count = <T extends { positions: Positions }>(update: T) => {
+              counted++;
+              const { user, generation } = update.positions;
+              const positions = {
+                space: 7n,
+                user: user === undefined ? user : 7n,
+                generation,
+              };
+              return { ...update, positions };
+            };
+            if (message.kind === "first") {
+              route.send(Buffer.from(encodeMessage(count(message))));
+            } else if (message.kind === "frame") {
+              const deltas = message.deltas.map(count);
+              route.send(Buffer.from(encodeMessage({ ...message, deltas })));
+            } else route.send(data);
+          });
+        });
+        await page.reload();
+        await draft.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        expect(counted).toBeGreaterThan(0);
+        const interruption = page.getByText("Connection interrupted.");
+        await earlier!.close();
+        await interruption.waitFor();
+        // These keys go to the field only while it keeps the focus.
+        await page.keyboard.type(" and br");
+        await interruption.waitFor({ state: "detached" });
+        await page.keyboard.type("ead");
+        await page.locator('span:text-is("Milk and bread")').waitFor();
+        expect(await draft.inputValue()).toBe("Milk and bread");
+        await page.getByRole("button", { name: "Save draft" }).click();
+        await page.locator('p:text-is("Milk and bread")').waitFor();
       },
     );
   });

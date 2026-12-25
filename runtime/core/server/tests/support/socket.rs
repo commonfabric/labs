@@ -163,10 +163,10 @@ pub(super) async fn request(
 }
 
 pub(super) async fn receive(socket: &mut Socket) -> ServerMessage {
-    let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() else {
-        panic!("Expected binary reply")
-    };
-    ServerMessage::decode(&bytes).unwrap()
+    match socket.next().await.unwrap().unwrap() {
+        Message::Binary(bytes) => ServerMessage::decode(&bytes).unwrap(),
+        other => panic!("Expected binary reply, got {other:?}"),
+    }
 }
 
 #[allow(dead_code)]

@@ -2223,7 +2223,7 @@ fn t_view_28_loaded_handle_leases_follow_committed_rows() -> HostResult<()> {
 }
 
 #[test]
-fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<()> {
+fn space_reader_browser_applies_first_window_and_reconnect() -> HostResult<()> {
     use commonfabric_core_ir::plan::{ExchangeRule, ModulePolicy};
     use commonfabric_core_server::protocol::{FrameMessage, ServerMessage, WindowMessage};
     let dir = tempfile::tempdir()?;
@@ -2315,7 +2315,6 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     assert_eq!(placed, 1);
     assert!(first.changes.is_some());
     let mut browser = commonfabric_core_abi::Core::default();
-    let positions = first.positions;
     let message = ServerMessage::First(first);
     let reply = browser.deliver(&message.encode()?);
     assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
@@ -2330,7 +2329,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
         WindowMessage {
             sub_id: 1,
             request_id: 2,
-            window: req.window,
+            window: req.window.clone(),
         },
     )?
     else {
@@ -2385,20 +2384,23 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     )?;
     assert_eq!(report.changed.len(), 1);
     assert!(delivery.disconnect.is_empty());
-    let mut resumed = engine.resume(
+    // A connection that starts again gets the whole window, which the page
+    // applies over the one that it holds.
+    req.request_id = 3;
+    let ViewReply::Delivery(mut first) = engine.subscribe(
         CoreRead {
             sequencer: &seq,
             labels: &mut labels,
             worlds: &mut worlds,
         },
         actor,
-        1,
-        positions,
-        &[executable_hash(&plan).unwrap().0],
-    )?;
-    resumed.seq = 3;
-    assert!(resumed.deltas[0].positions.space > positions.space);
-    let bytes = ServerMessage::Frame(resumed).encode()?;
+        req,
+    )?
+    else {
+        panic!("reader refused")
+    };
+    first.seq = 3;
+    let bytes = ServerMessage::First(first).encode()?;
     assert!(browser.deliver(&bytes).starts_with(b"CRAB\x01\x00"));
     let render = browser.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
     assert!(render.starts_with(b"CRAB\x01\x00"));

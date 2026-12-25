@@ -60,10 +60,10 @@ checks the server's handling of duplicates. It does not exercise the standalone
 
 Import [mod.ts](mod.ts) from a Deno script. Implement [Surface](matrix.ts) using
 the [RowDriver and CLI adapters](conformance.test.ts) as examples. Each adapter
-opens a signed session, reads a one-row window, calls `add` with the supplied
-integer and stable action ID, and returns the wire event ID and reference or
-handle. An independent driver checks the delta and receipt. Replaying the action
-must preserve both the result and the read position.
+opens a signed session, reads a window, calls `add` with the supplied integer
+and stable action ID, and returns the wire event ID and reference or handle. The
+next window must have the integer. An independent driver checks the delta and
+receipt. Replaying the action must preserve both the result and the window.
 
 ```ts
 import { runMatrix, withDeployment } from "./mod.ts";

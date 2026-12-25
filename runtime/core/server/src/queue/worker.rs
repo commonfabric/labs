@@ -791,27 +791,13 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                             active.insert(sub_id);
                             first.sub_id = sub_id;
                             first.request_id = request_id;
-                            let frame = self.resume(acting, &message, &first, replacement);
-                            if replacement {
-                                if frame.is_some_and(|frame| session.catch_up(frame)) {
-                                    return Ok(());
-                                }
-                                ServerMessage::First(first)
-                            } else {
+                            if !replacement {
                                 // A later baseline takes the values that the
                                 // session holds by then.
                                 message.session_values.clear();
                                 session.subscribed(message);
-                                if let Some(frame) = frame {
-                                    session.enqueue(
-                                        ServerMessage::Frame(frame),
-                                        &[],
-                                        Some(Box::new(crate::resolve::MountIdentity::new(&first))),
-                                    );
-                                    return Ok(());
-                                }
-                                ServerMessage::First(first)
                             }
+                            ServerMessage::First(first)
                         }
                         ViewReply::Refusal(reason) => {
                             if replacement {
@@ -878,73 +864,6 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
         };
         session.send(reply);
         Ok(())
-    }
-
-    /// A successful subscribe has already checked and registered the current
-    /// image. Keep that baseline whenever the old one cannot be established.
-    fn resume(
-        &mut self,
-        actor: ActingSession,
-        request: &SubscribeMessage,
-        first: &FirstMessage,
-        replacement: bool,
-    ) -> Option<FrameMessage> {
-        // The client can have changed these values since its last delivery, so
-        // the views that it holds need not agree with them.
-        if !request.session_values.is_empty() {
-            return None;
-        }
-        let last = request.positions?;
-        let head = first.positions;
-        // A live cursor belongs to this writer. A reconnect supplies only
-        // counters, so after a restore its generation is ambiguous (STORE-70).
-        if (!replacement && self.sequencer.durable().generation != 0)
-            || last.space > head.space
-            || last.user.is_some() != head.user.is_some()
-            || last.user > head.user
-        {
-            return None;
-        }
-        let mut frame = if last == head {
-            // Durable counters cannot identify the browser's checked policy,
-            // session columns or mounted child windows across connections.
-            if replacement
-                || (self.core as &dyn std::any::Any).is::<crate::exec_core::ExecSpaceCore>()
-            {
-                return None;
-            }
-            FrameMessage {
-                deltas: vec![SubscriptionDelta {
-                    sub_id: request.sub_id,
-                    positions: head,
-                    request_id: None,
-                    delta: vec![],
-                }],
-                ..FrameMessage::default()
-            }
-        } else {
-            // Only the browser adapter owns the checked projection history.
-            let core = (self.core as &dyn std::any::Any)
-                .downcast_ref::<crate::exec_core::ExecSpaceCore>()?;
-            core.resume_window(
-                CoreRead {
-                    worlds: self.worlds,
-                    sequencer: self.sequencer,
-                    labels: self.labels,
-                },
-                actor,
-                request.sub_id,
-                last,
-                (!replacement).then_some(request.held_plan_hashes.as_slice()),
-            )
-            .ok()?
-        };
-        frame
-            .dictionaries
-            .plans
-            .clone_from(&first.dictionaries.plans);
-        frame.deltas[0].request_id = (!replacement).then_some(request.request_id);
-        Some(frame)
     }
 
     fn release(&mut self, id: SessionId) {
@@ -1143,7 +1062,6 @@ impl Subscriptions {
                 session.enqueue_with_origin(
                     ServerMessage::Frame(frame),
                     ended.get(&id).map_or(&[], Vec::as_slice),
-                    None,
                     origin,
                 );
             }

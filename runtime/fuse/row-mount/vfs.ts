@@ -645,11 +645,13 @@ export class RowMountVfs {
         view.error = new MountError("EAGAIN");
         this.#options.invalidate?.(path);
       };
-      // One live window per page. A change can move the next boundary, so
-      // discard a paged image as a unit before exposing any mixed positions.
+      // Each page stays subscribed. A change in a loaded page can move the next
+      // boundary, so it discards all pages. Without one, the loaded pages are
+      // still current when the next page arrives. A restored space has another
+      // generation, and its pages do not fit the earlier ones.
       const load = async () => {
         let cursor: Bytes = new Uint8Array();
-        let position: string | undefined;
+        let generation: bigint | undefined;
         let paged = false;
         do {
           const after = cursor;
@@ -681,12 +683,12 @@ export class RowMountVfs {
               if (initial) {
                 if (message.kind !== "first") throw new MountError("EIO");
                 initial = false;
-                const current = json(message.positions);
-                if (position !== undefined && current !== position) {
+                const current = message.positions.generation;
+                if (paged && current !== generation) {
                   reset();
                   return;
                 }
-                position = current;
+                generation = current;
                 const count = new Set(packet.edits.flatMap((e) =>
                   e.kind === "place" || e.kind === "update" ? [e.id] : []
                 )).size;

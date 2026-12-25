@@ -1371,7 +1371,10 @@ impl Outcome {
             Self::Rejected { reason } => return call::Response::Rejected { reason },
             Self::Busy { retry_after_ms } => return call::Response::Busy { retry_after_ms },
             Self::Committed { allocations } => Disposition::Committed {
-                positions: call::Positions::default(),
+                positions: call::Positions {
+                    space: call::TOLD_POSITION,
+                    user: None,
+                },
                 result: Shown::Value(call::Value::Bytes(allocations)),
                 minted: vec![],
             },

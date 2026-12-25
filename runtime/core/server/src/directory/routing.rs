@@ -4431,19 +4431,6 @@ impl Shared {
                     event.plan = Some(hash.0);
                     event.arguments = arguments;
                 }
-                if let ClientMessage::Subscribe(m) = &mut message
-                    && (options.generation.is_some_and(|g| g != live.generation)
-                        || m.positions.is_some_and(|p| {
-                            p.space
-                                > live
-                                    .reader
-                                    .borrow_mut()
-                                    .read(|s| Ok(s.image_positions()?.space_position))
-                                    .unwrap_or_default()
-                        }))
-                {
-                    m.positions = None;
-                }
                 // The queue delivers the view. The directory sends the events
                 // of the calls that the view reads for this person. The queue
                 // refuses a single read that finds no place in the session.
@@ -5912,11 +5899,10 @@ impl Live {
                         demand.release(self, &peer, sub, &mut tables, true)
                     };
                     if let Some(delta) = released {
-                        // Do not announce writes that changed no visible row.
-                        // Of a request, not even the sender may know them.
-                        if (outcome.is_none() || demand.view == 18)
-                            && demand.suppress_unchanged(self, &peer, sub)
-                        {
+                        // Do not announce writes that changed no visible row,
+                        // not even to the sender of the event (VIEW-50). The
+                        // sender of a request may not know that it committed.
+                        if demand.suppress_unchanged(self, &peer, sub) {
                             return true;
                         }
                         let deltas = if demand.application.as_ref().is_some_and(|r| r.is_browser())
@@ -6154,12 +6140,6 @@ impl Live {
             _ => false,
         };
         peer.enqueue_for(Some(space), bytes, wait);
-        if let Some(engine) = &self.engine
-            && let ServerMessage::Frame(batch) = &message
-            && !batch.deltas.is_empty()
-        {
-            engine.published(peer, batch);
-        }
         if !rebased.is_empty() {
             peer.enqueue_for(
                 Some(self.core.space_id()),
@@ -12541,6 +12521,51 @@ export const Page = pattern((s: PatternState<PageState>) => ({
             assert_eq!(step("too large")?, (LiveKind::Reverted, 2));
             drop(occupied);
             assert_eq!(step("next")?, (LiveKind::Provisional, 3));
+            Ok(())
+        })
+    }
+
+    /// T-LABEL-25. A write to another instance advances the position of the space.
+    /// Ending a preview for that would show the viewer that somebody wrote there.
+    #[test]
+    fn a_write_to_another_instance_leaves_a_preview_in_place() -> HostResult<()> {
+        with_live_previews(1, |shared, id, writer, output, opening| {
+            preview_step(shared, writer, &opening, "first", output)?;
+            let mut turn = shared.available(id).unwrap();
+            let live = turn.slot.live.as_mut().unwrap();
+            let plan = live.instance_plan(writer, opening.target.instance, None);
+            let lineage = plan.unwrap().plan.header.lineage;
+            let created = live
+                .core
+                .instantiate_event(
+                    writer.session,
+                    lineage,
+                    &Default::default(),
+                    false,
+                    crate::lifecycle::now() as i64,
+                    Some((&[34; 32], live.position + 1)),
+                )
+                .unwrap();
+            live.position += 1;
+            let mut other = opening.clone();
+            other.target.instance = *created.instance_id.as_bytes();
+            other.burst_id = [8; 16];
+            writer.ids.lock().unwrap().sent(id, other.target.instance);
+            let event = shared
+                .micro(turn, writer, &other, &preview_arguments("elsewhere"))
+                .unwrap();
+            let mut turn = shared.available(id).unwrap();
+            turn.slot.update(|live| {
+                let effects = live.application.effects.clone();
+                let (mut live, outcome, publication) =
+                    live.application_event(writer, &event, &shared.policy, &effects, None)?;
+                assert!(publication.is_some(), "{outcome:?}");
+                live.release(None, true, None, publication.unwrap())?;
+                Ok(live)
+            })?;
+            drop(turn);
+            assert!(output.try_recv().is_err());
+            preview_step(shared, writer, &opening, "second", output)?;
             Ok(())
         })
     }

@@ -47,7 +47,7 @@ const base = prefix + "/orders",
   row = view + "/cfrow1:" + first,
   verb = base + "/add";
 const empty = new Uint8Array();
-const positions = { space: 1n, generation: 1n };
+const positions = { space: 0n, generation: 1n };
 
 const common = {
   parameters: [],
@@ -156,7 +156,11 @@ function setup(
   reopen?: () => Promise<RowPeer>,
   options: {
     journalDirectory?: string;
-    pages?: boolean;
+    /**
+     * "changed" sends a change in the first page before the third one, and
+     * "restored" gives the second page another generation.
+     */
+    pages?: true | "changed" | "restored";
     links?: boolean;
     source?: boolean;
   } = {},
@@ -197,6 +201,7 @@ function setup(
   let seq = 0n;
   let send: (bytes: Bytes) => void, close: () => void;
   const subscriptions = new Map<number, SubscribeMessage>();
+  let firstPage: SubscribeMessage | undefined;
   const sent = Promise.withResolvers<EventMessage>();
   const invalidated: string[] = [];
   const peer: RowPeer = {
@@ -322,7 +327,13 @@ function setup(
       } else if (m.kind === "event") sent.resolve(m);
       else if (m.kind === "subscribe") {
         subscriptions.set(m.view, m);
-        if (options.pages) pages.push(m.window.cursor);
+        if (options.pages) {
+          pages.push(m.window.cursor);
+          firstPage ??= m;
+          if (options.pages === "changed" && pages.length === 3) {
+            update(false, "changed", firstPage);
+          }
+        }
         const more = options.pages && pages.length === 1;
         const page = () => {
           const writer = new FrameWriter("payload");
@@ -343,7 +354,9 @@ function setup(
           subId: m.subId,
           requestId: m.requestId,
           identifiers: ids(m, more),
-          positions,
+          positions: options.pages === "restored" && pages.length === 2
+            ? { ...positions, generation: 2n }
+            : positions,
           plans: empty,
           labels: empty,
           supportRows: empty,
@@ -383,8 +396,11 @@ function setup(
       }),
     );
   }
-  function update(replacement = false, title: string | null = "changed") {
-    const sub = subscriptions.get(2)!;
+  function update(
+    replacement = false,
+    title: string | null = "changed",
+    sub = subscriptions.get(2)!,
+  ) {
     const shared = {
       seq: ++seq,
       plans: empty,
@@ -462,6 +478,18 @@ describe("RowMountVfs", () => {
       ...[16383, 32767, 49151, 65535].map((i) => result[i].slice(7)),
     ]);
     expect(new Set(result).size).toBe(65537);
+  });
+
+  it("discards all pages when a loaded page changes before the last one arrives", async () => {
+    const { mount, pages } = setup("owner", undefined, { pages: "changed" });
+    await expect(mount.readdir(view)).rejects.toThrow("EAGAIN");
+    expect(pages.length).toBe(3);
+  });
+
+  it("discards all pages when the space is restored between two of them", async () => {
+    const { mount, pages } = setup("owner", undefined, { pages: "restored" });
+    await expect(mount.readdir(view)).rejects.toThrow("EAGAIN");
+    expect(pages.length).toBe(2);
   });
 
   it("resolves a reference link and queries the referenced row outside its view", async () => {

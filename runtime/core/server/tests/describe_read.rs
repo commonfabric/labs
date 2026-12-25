@@ -704,10 +704,6 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
         panic!("Expected the attached browser to receive the row write")
     };
     assert_eq!(peer.deltas.len(), 1);
-    assert_eq!(
-        peer.deltas[0].positions.space,
-        frame.deltas[0].positions.space
-    );
     assert_eq!(frame.deltas[0].delta, exported(&peer.deltas[0].delta, true));
     drop(browser);
     let mut browser = server.connect_kind(engine_kind()).await;
@@ -972,7 +968,8 @@ async fn t_read_5_listings_are_indistinguishable_across_hidden_values() {
             match ServerMessage::decode(&bytes).unwrap() {
                 ServerMessage::First(read) if skip => {
                     assert_eq!(read.dictionaries.identifiers.last(), Some(&1));
-                    assert_eq!(read.positions, Positions::default());
+                    assert_eq!(read.positions.space, Positions::TOLD);
+                    assert_eq!(read.positions.user, None);
                 }
                 ServerMessage::Refusal(_) if !skip => {}
                 result => panic!("Unexpected listing {result:?} skip={skip} private={secret:?}"),

@@ -127,10 +127,10 @@ export function holderLocation({ guestHolder }: PatternAssets) {
  * asked for a fresh subscription before the first screen.
  *
  * The page moves the view to another connection with `reconnect`, after a
- * renewal or a lost connection. The view subscribes from the positions it
- * holds, and keeps its drawing and the values that belong to this tab. Where
- * the server refuses that subscription, the view removes what it has drawn and
- * calls `onWithdrawn`.
+ * renewal or a lost connection. The view subscribes again. It keeps its drawing
+ * until its rows arrive, and the values that belong to this tab after that too.
+ * Where the server refuses that subscription, the view removes what it has drawn
+ * and calls `onWithdrawn`.
  */
 export async function mountPattern(
   root: HTMLElement,

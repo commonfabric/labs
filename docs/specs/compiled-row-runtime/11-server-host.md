@@ -125,17 +125,15 @@ whole life.
   keep the time of the last commit until the clock reaches it again. The
   clock itself decides whether a fetched value is still fresh.
 - **SERVER-17.** A session's state is its principal, its subscriptions, the
-  position each subscription was last sent, and its rate buckets. When a
+  positions of the deliveries an action can still name
+  ([CLIENT-80](09-client-and-rendering.md)), and its rate buckets. When a
   connection closes, its subscriptions are removed, so demand it held ends.
-- **SERVER-18.** A reconnecting client sends, for each subscription, the last
-  position it applied and the plans it holds. Of the pattern that the view
-  shows, it names only the version that the view shows. The server answers
-  with the changes since that position where the change index still holds
-  them, and otherwise with the window again. The changes are those of the
-  version that runs now, so a client that does not name this version gets
-  the window again. To find the changes to a view, the server needs the
-  value that each input of the view had at that position. If it does not
-  know one of them, it sends the window again.
+- **SERVER-18.** A reconnecting client sends its subscriptions again, each with
+  the plans it holds. Of the pattern that the view shows, it names only the
+  version that the view shows. The server answers each with the whole window. It
+  does not send only the changes since an earlier delivery: an answer without
+  any would show that something else in the space was written
+  ([LABEL-81](08-labels-and-policy.md)).
 - **SERVER-19.** Evidence that a person made a gesture is passed through to
   the core as the client supplied it. The host constructs none and fills in
   no default

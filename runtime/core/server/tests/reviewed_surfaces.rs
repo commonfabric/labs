@@ -640,22 +640,13 @@ async fn reconnect_after_review_receives_the_committed_value() {
     let proof = sign(&action.payload(&mut browser).await, 1);
     let frame = invoke(&mut browser, action.message(10, Some(proof))).await;
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
-    let prior = action.binding.positions;
     let (_, reply) = action.resume(server.addr).await;
-    let (positions, rows) = match reply {
-        ServerMessage::First(first) => (first.positions, first.rows),
-        ServerMessage::Frame(mut frame) => {
-            let change = frame.deltas.remove(0);
-            (change.positions, change.delta)
-        }
-        other => panic!("{other:?}"),
+    let ServerMessage::First(first) = reply else {
+        panic!("{reply:?}")
     };
-    assert!(
-        positions.space > prior.space,
-        "{positions:?} after {prior:?}"
-    );
     let encoded = arguments(&[(1, Value::text(&"committed".into()))].into()).unwrap();
-    assert!(rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..]));
+    let mut rows = first.rows.windows(encoded.len() - 8);
+    assert!(rows.any(|v| v == &encoded[8..]));
     server.stop().await;
 }
 
@@ -907,7 +898,7 @@ export default pattern((s: PatternState<State>) => ({
     for (n, signer, partition) in [(2, 1, 1), (3, 2, 1), (4, 1, 2), (5, 1, 1), (6, 1, 1)] {
         let payload = json!({"plan_hash":hex::encode(hash),"template_hash":template,"action_node":"RenameEvent",
         "instance":hex::encode(instance),"owning_row":hex::encode(row(partition).id.as_bytes()),
-        "positions":{"space":if n==2 {2} else {1}},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(nonce.nonce),"gesture_time":now()});
+        "positions":{"space":if n==2 {1} else {commonfabric_core_server::protocol::Positions::TOLD}},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(nonce.nonce),"gesture_time":now()});
         let mut m = event(
             (target.0, instance),
             n,

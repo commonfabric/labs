@@ -1,13 +1,21 @@
 //! Signed genesis and review on an authenticated CRAB session.
 //! The server sequence stays outside the tagged fields on both replies.
 
-use crate::wire::{Reader, Writer};
+use crate::{
+    outcome,
+    wire::{Reader, Writer},
+};
 
 /// Durable positions for a space and the viewer's optional user partition.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Positions {
     pub space: u64,
     pub user: Option<u64>,
+}
+
+impl Positions {
+    /// The number that a client gets, [`TOLD_POSITION`](outcome::TOLD_POSITION).
+    pub const TOLD: u64 = outcome::TOLD_POSITION;
 }
 use commonfabric_core_ir::plan::LineageId;
 

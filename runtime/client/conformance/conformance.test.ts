@@ -16,6 +16,7 @@ import {
   check,
   columns,
   committed,
+  integers,
   requireLiveRoster,
   runMatrix,
   type Surface,
@@ -34,17 +35,18 @@ const surfaces: Surface[] = [
       let subId = 0;
       return {
         close: () => driver.close(),
-        async read() {
+        async read(count) {
           expect(driver.root.instanceId).toBe(instance);
           const first = await driver.subscribe(++subId, undefined, {
-            window: { count: 1, cursor: new Uint8Array() },
+            window: { count, cursor: new Uint8Array() },
           });
           if (first.kind !== "first") throw new Error("Expected baseline");
           const rows = decodeRows(first, subId, description);
           driver.unsubscribe(subId);
           return {
-            positions: first.positions,
+            generation: first.positions.generation,
             fields: columns(rows),
+            values: integers(rows),
             hasMore: rows.hasMore,
           };
         },
@@ -125,17 +127,17 @@ function commandLine(dir: string, key: string): Surface {
       let previous: string | undefined;
       return {
         close: () => replay.close(),
-        async read() {
+        async read(count) {
           const result = await cli(
             "read",
             address,
             "--count",
-            "1",
+            String(count),
             "--projection",
             "0",
           );
           if (
-            result.status !== "first" || typeof result.position !== "number" ||
+            result.status !== "first" ||
             typeof result.generation !== "number" ||
             typeof result.sub_id !== "number" ||
             typeof result.identifiers !== "string" ||
@@ -144,11 +146,9 @@ function commandLine(dir: string, key: string): Surface {
           ) {
             throw new Error("Missing CLI baseline");
           }
-          expect(result.user_position).toBeNull();
-          const positions = {
-            space: BigInt(result.position),
-            generation: BigInt(result.generation),
-          };
+          expect(result).not.toHaveProperty("position");
+          expect(result).not.toHaveProperty("user_position");
+          const generation = BigInt(result.generation);
           // The CLI exposes the dictionaries and projection of its one subscription.
           const rows = decodeRows(
             {
@@ -156,7 +156,10 @@ function commandLine(dir: string, key: string): Surface {
               seq: 1n,
               requestId: result.sub_id,
               subId: result.sub_id,
-              positions,
+              positions: {
+                space: BigInt(Number.MAX_SAFE_INTEGER),
+                generation,
+              },
               identifiers: Uint8Array.fromHex(result.identifiers),
               labels: Uint8Array.fromHex(result.labels),
               rows: Uint8Array.fromHex(result.projection),
@@ -167,7 +170,12 @@ function commandLine(dir: string, key: string): Surface {
             description,
           );
           expect(rows.instance).toBe(instance);
-          return { positions, fields: columns(rows), hasMore: rows.hasMore };
+          return {
+            generation,
+            fields: columns(rows),
+            values: integers(rows),
+            hasMore: rows.hasMore,
+          };
         },
         async add(id, _createdAtMs, value) {
           if (previous === id) {
