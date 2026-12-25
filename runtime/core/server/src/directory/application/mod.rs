@@ -1276,7 +1276,7 @@ impl Execution<'_> {
                         )
                         .inspect_err(|error| {
                             if let commonfabric_core_store::binding::Error::Format(why) = error {
-                                let what = event::Lack::Unread(*why);
+                                let what = event::Lack::Unread(why);
                                 self.report_refused((instance, installed), (relation, None), what);
                             }
                         })?;
