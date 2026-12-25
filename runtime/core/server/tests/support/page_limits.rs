@@ -9,14 +9,15 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::plan::Number;
 use commonfabric_core_protocol::argument::Argument;
 
-/// The view makes a text whose length is a stored number.
+/// The view makes a text whose length is a stored number. `NOTES` can add a
+/// private list, whose readers alone may know that it is empty.
 const PAGE: &str = r#"
 import {handler,pattern,UI,type Default,type PatternState,type Confidential} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
 type Note = {text:string};
-type State = {size:Default<number,3>; notes:Confidential<Default<Note[],[]>,Owner>};
+type State = {size:Default<number,3>; notes:NOTES};
 const resize = handler<{size:number},Pick<State,"size">>(({size},s)=>{s.size=size;});
-const keep = handler<{text:Confidential<string,Owner>},Pick<State,"notes">>(({text},s)=>{s.notes.push({text});});
+const keep = handler<{text:TEXT},Pick<State,"notes">>(({text},s)=>{s.notes.push({text});});
 export const Page = pattern((s:PatternState<State>)=>({
     resize:resize(s), keep:keep(s),
     [UI]: <main><h1>{`size ${"x".repeat(s.size).length}`}</h1><p>{s.notes.length}</p></main>
@@ -34,16 +35,33 @@ async fn answer(server: &Server, viewer: u8, app: Space, lock: &PlanLock) -> Ser
 }
 
 /// The first visit names the limit, for the root of a space and for any other
-/// instance. It names it only for a person who may see what the page was given.
+/// instance.
 #[tokio::test]
 async fn a_page_that_needs_too_much_names_the_limit_that_it_reached() {
+    names_the_limit("Default<Note[],[]>", "string", true).await;
+}
+
+/// Which limit a view reached can depend on data that the reader may not see.
+#[tokio::test]
+async fn a_limit_is_not_named_to_a_reader_of_a_page_with_private_data() {
+    names_the_limit(
+        "Confidential<Default<Note[],[]>,Owner>",
+        "Confidential<string,Owner>",
+        false,
+    )
+    .await;
+}
+
+/// The owner is always told the limit, and the other reader if `named`.
+async fn names_the_limit(notes: &str, text: &str, named: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
     let space = space_for_root(&mut owner).await;
     let grant = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut owner, space, 10, grant).await;
-    let source = PAGE.replace("OWNER", &did(&id(1)));
+    let source = PAGE.replace("NOTES", notes).replace("TEXT", text);
+    let source = source.replace("OWNER", &did(&id(1)));
     let lock = PlanLock::new(hex::encode([42; 32])).unwrap();
     let root_lock = save_with(&mut owner, space, &source, 1, lock).await;
     let root = instance(&mut owner, space, &root_lock, 2, &[]).await;
@@ -53,28 +71,28 @@ async fn a_page_that_needs_too_much_names_the_limit_that_it_reached() {
     for (n, (app, lock)) in [(root, &root_lock), (other, &lock)].into_iter().enumerate() {
         let nonce = 50 + 10 * n as u8;
         call(&mut owner, app, "resize", nonce, size(2e7)).await;
-        for viewer in [1, 2] {
-            let reply = answer(&server, viewer, app, lock).await;
-            let ServerMessage::Refusal(refusal) = reply else {
-                panic!("{reply:?}")
-            };
-            let Refusal::Limit { limit, .. } = refusal.reason else {
-                panic!("{refusal:?}")
-            };
-            assert!(
-                matches!(limit, call::Limit::ValueBytes | call::Limit::Fuel),
-                "{limit:?}"
-            );
-        }
-        let text = vec![("text", Argument::Text("private".into()))];
-        call(&mut owner, app, "keep", nonce + 1, text).await;
-        for (viewer, named) in [(1, true), (2, false)] {
-            let reply = answer(&server, viewer, app, lock).await;
-            let ServerMessage::Refusal(refusal) = reply else {
-                panic!("{reply:?}")
-            };
-            let limit = matches!(refusal.reason, Refusal::Limit { .. });
-            assert_eq!(limit, named, "{viewer} {refusal:?}");
+        for step in ["empty", "one note"] {
+            if step == "one note" {
+                let text = vec![("text", Argument::Text("a note".into()))];
+                call(&mut owner, app, "keep", nonce + 1, text).await;
+            }
+            for (viewer, named) in [(1, true), (2, named)] {
+                let reply = answer(&server, viewer, app, lock).await;
+                let ServerMessage::Refusal(refusal) = reply else {
+                    panic!("{step} {viewer} {reply:?}")
+                };
+                if named {
+                    let Refusal::Limit { limit, .. } = refusal.reason else {
+                        panic!("{step} {viewer} {refusal:?}")
+                    };
+                    assert!(
+                        matches!(limit, call::Limit::ValueBytes | call::Limit::Fuel),
+                        "{limit:?}"
+                    );
+                } else {
+                    assert_eq!(refusal.reason, Refusal::Refused, "{step} {viewer}");
+                }
+            }
         }
         call(&mut owner, app, "resize", nonce + 2, size(3.0)).await;
         let reply = answer(&server, 1, app, lock).await;
