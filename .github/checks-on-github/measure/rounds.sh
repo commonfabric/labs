@@ -29,7 +29,7 @@ main_program=$(build "$main")
 code=0
 measure() { # NAME CHECKOUT PROGRAM ROUND
   [ -x "$3" ] || return 0
-  echo "== $1, run $4, load before it: $(cut -d' ' -f1-3 /proc/loadavg)"
+  echo "== $1 $(git -C "$2" rev-parse --short=10 HEAD), program $(sha256sum "$3" | cut -c1-16), run $4, load before it: $(cut -d' ' -f1-3 /proc/loadavg)"
   (cd "$2/runtime/core/server" && CARGO_MANIFEST_DIR=$PWD \
     timeout 1500 "$3" --nocapture "$name") ||
     { echo "== $1, run $4 failed"; code=1; }
