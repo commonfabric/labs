@@ -1197,7 +1197,7 @@ impl<'a> Checker<'a, '_> {
                 T::Optional(item) => item.wide().optional(),
                 t => t.wide(),
             };
-            types.push((ty, el.as_expression().map(written).unwrap_or_default()));
+            types.push((ty, el.as_expression().map(in_place).unwrap_or_default()));
         }
         if let Some(T::Tuple(ts)) = expected {
             if ts.len() != types.len() {

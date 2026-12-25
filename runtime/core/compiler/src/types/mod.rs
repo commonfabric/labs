@@ -1101,7 +1101,7 @@ pub(crate) fn check<'a>(
 type Written<'e, 'a> = Vec<&'e Expression<'a>>;
 
 /// The expressions of which `e` gives one. `null` and `undefined` count too.
-fn written<'e, 'a>(e: &'e Expression<'a>) -> Written<'e, 'a> {
+fn in_place<'e, 'a>(e: &'e Expression<'a>) -> Written<'e, 'a> {
     let mut found = vec![];
     let mut open = vec![e];
     while let Some(e) = open.pop() {
@@ -1152,7 +1152,7 @@ fn field_of<'e, 'a>(records: &[&'e Expression<'a>], name: &str) -> Written<'e, '
         let Some(ObjectPropertyKind::ObjectProperty(property)) = last else {
             return vec![];
         };
-        found.extend(written(&property.value));
+        found.extend(in_place(&property.value));
     }
     found
 }
@@ -1170,7 +1170,7 @@ fn items_of<'e, 'a>(lists: &[&'e Expression<'a>], place: Option<usize>) -> Writt
                 return vec![];
             };
             if place.is_none_or(|place| place == n) {
-                found.extend(written(item));
+                found.extend(in_place(item));
             }
         }
     }
@@ -1575,7 +1575,7 @@ impl<'a> Checker<'a, '_> {
         expected: Option<&Ty>,
         s: Span,
     ) -> Result<Ty> {
-        let (wrote_a, wrote_b) = (written(left), written(right));
+        let (wrote_a, wrote_b) = (in_place(left), in_place(right));
         let joined = self.join_values((a.clone(), &wrote_a), (b.clone(), &wrote_b), s);
         let Some(declared) = expected else {
             return joined;

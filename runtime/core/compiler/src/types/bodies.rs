@@ -499,7 +499,7 @@ impl<'a> Checker<'a, '_> {
             && let [Statement::ExpressionStatement(st)] = body.statements.as_slice()
         {
             let ty = self.expr(&st.expression, expected.as_ref())?;
-            results.push((ty, written(&st.expression)));
+            results.push((ty, in_place(&st.expression)));
             true
         } else {
             self.block(&body.statements, expected.as_ref(), &mut results)?
@@ -787,7 +787,7 @@ impl<'a> Checker<'a, '_> {
                     if let Some(w) = expected {
                         c.require(&t, w, r.span)?
                     }
-                    results.push((t, r.argument.as_ref().map(written).unwrap_or_default()));
+                    results.push((t, r.argument.as_ref().map(in_place).unwrap_or_default()));
                     return Ok(true);
                 }
                 ThrowStatement(t) => {
