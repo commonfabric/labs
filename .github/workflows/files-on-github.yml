@@ -1,0 +1,65 @@
+# Runs the test files in .github/checks-on-github/files.env of one commit. This
+# file is on a branch of its own and is not for main.
+name: Test files on GitHub
+
+on:
+  push:
+    branches: [claude/checks-on-github]
+    paths: [.github/checks-on-github/files.env]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: 📥 Check out the checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🗺️ Read the list
+        id: list
+        run: |
+          grep -E '^(PULL|FILES)=' .github/checks-on-github/files.env >> "$GITHUB_OUTPUT"
+          cp -R .github/checks-on-github "$RUNNER_TEMP/checks"
+
+      - name: 📥 Check out the pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/pull/${{ steps.list.outputs.PULL }}/head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 🦕 Set up Deno
+        timeout-minutes: 10
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - name: 🔍 Install the dependencies
+        timeout-minutes: 10
+        uses: ./.github/actions/deno-install
+
+      - name: 🔧 Prepare the runner for every kind of test
+        timeout-minutes: 30
+        run: deno run -A --no-check --config deno.jsonc "$RUNNER_TEMP/checks/runner.ts"
+
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+
+      - name: 🧪 Run the test files
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FILES: ${{ steps.list.outputs.FILES }}
+        run: |
+          git log -1 --oneline
+          exec deno run -A --no-check --unstable-lazy-dynamic-imports \
+            --config deno.jsonc "$RUNNER_TEMP/checks/tests.ts" files origin/main "$FILES"

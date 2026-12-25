@@ -11,6 +11,7 @@
  *                                      crates in the variable LEAVE_OUT
  *   tests.ts again BASE FILE           the failed tests that an earlier call
  *                                      wrote to FILE, on the checkout of BASE
+ *   tests.ts files BASE FILE,...       every test in these test files
  *
  * With `--dry-run` it names the tests and does not run them.
  */
@@ -33,8 +34,10 @@ const { pinShuffleSeed } = await load("base/test-support/src/shuffle.ts");
 pinShuffleSeed();
 const githubToken = takeGithubToken();
 const [kind, base, detail, dryRun] = Deno.args;
-if (!["typescript", "rust", "again"].includes(kind!) || !base || !detail) {
-  throw new Error("tests.ts typescript|rust|again BASE DETAIL");
+if (
+  !["typescript", "rust", "again", "files"].includes(kind!) || !base || !detail
+) {
+  throw new Error("tests.ts typescript|rust|again|files BASE DETAIL");
 }
 const budget = kind === "typescript" ? Number(detail) : Infinity;
 
@@ -88,6 +91,8 @@ const reached: Map<string, number> = kind === "typescript"
     entries.filter((it) =>
       kind === "again"
         ? failedBefore.has(nameOf(it.test))
+        : kind === "files"
+        ? detail.split(",").some((file) => file.endsWith(it.unit))
         : it.suite === "cargo" && crates.some((dir) => it.unit.startsWith(dir))
     ).map((it) => [keyOf(it), 0]),
   );
@@ -131,6 +136,7 @@ const listed = (units: Unit[]) =>
 const titles: Record<string, string> = {
   typescript: "Tests that the pull request's CI leaves out, without Rust",
   rust: `Rust tests, part ${detail}`,
+  files: `The tests of ${detail}`,
   again: `The failed tests on main \`${base}\``,
 };
 const lines = [
