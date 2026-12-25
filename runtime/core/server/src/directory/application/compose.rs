@@ -1708,9 +1708,9 @@ impl Live {
     }
 }
 
-/// The most instances that one read composes through another instance. An
-/// instance counts once for each result that depends on the path to it, and
-/// instances that all refer to each other can have many of those.
+/// The most references that one read follows from other instances than its page.
+/// One that leads to a kept result counts too, because its reader still takes the
+/// values from that result.
 const MAX_INDIRECT: usize = 16_384;
 
 /// The most results that one read keeps for one instance.
@@ -1925,6 +1925,7 @@ impl Trail {
         fits: impl FnOnce(&T) -> bool,
         compose: impl FnOnce() -> Option<T>,
     ) -> Option<T> {
+        outer.count()?;
         let id = *self.levels.last()?;
         let known = kept.borrow().get(&id).and_then(|kept| {
             let mut same = kept.iter().filter(|kept| kept.holds(&self.levels));
@@ -1935,7 +1936,6 @@ impl Trail {
             self.pass_on(&reach);
             return composed;
         }
-        outer.count()?;
         let depth = self.levels.len();
         self.reaches.borrow_mut().push((depth, Reach::default()));
         let composed = compose();
@@ -2129,11 +2129,14 @@ fn a_read_keeps_a_result_that_is_whole_at_the_last_count() {
     let trail = Trail::new([0; 32]).enter([1; 32]).unwrap();
     let kept = KeptInstances::default();
     let next = trail.follow([2; 32]).unwrap();
-    trail.indirect.set(MAX_INDIRECT - 1);
     for _ in 0..2 {
+        trail.indirect.set(MAX_INDIRECT - 1);
         let found = next.once(&trail, &kept, |_| true, |_| true, || Some(2));
         assert_eq!(found, Some(2));
     }
+    // A reader takes the values of a kept result, so that counts too.
+    let found = next.once(&trail, &kept, |_| true, |_| true, || Some(2));
+    assert_eq!(found, None);
 
     // Instance 3 cannot read instance 4 here, but another path may.
     let next = trail.follow([3; 32]).unwrap();
@@ -2180,6 +2183,42 @@ fn read_text(edges: &[(u8, u8)], reuse: bool) -> (std::rc::Rc<str>, usize) {
         count: Default::default(),
     };
     (text(&read, 0, &Trail::new([0; 32])), read.count.get())
+}
+
+/// Fifty notes, of which each links to three others and these back. Most results
+/// hold for few paths, so the read reaches its limit.
+#[test]
+fn a_read_of_many_links_ends_at_its_limit_with_kept_results_too() {
+    struct Read {
+        kept: KeptInstances<()>,
+        composed: std::cell::Cell<usize>,
+        followed: std::cell::Cell<usize>,
+    }
+    fn walk(read: &Read, id: u8, trail: &Trail) {
+        read.composed.set(read.composed.get() + 1);
+        for to in [1, 5, 11, 49, 45, 39].map(|step| (id + step) % 50) {
+            let Some(next) = trail.follow([to; 32]) else {
+                continue;
+            };
+            let compose = || {
+                walk(read, to, &next);
+                Some(())
+            };
+            let found = next.once(trail, &read.kept, |_| true, |_| true, compose);
+            if found.is_some() {
+                read.followed.set(read.followed.get() + 1);
+            }
+        }
+    }
+    let read = Read {
+        kept: Default::default(),
+        composed: Default::default(),
+        followed: Default::default(),
+    };
+    walk(&read, 0, &Trail::new([0; 32]));
+    // The six links of the page itself do not count.
+    assert_eq!(read.followed.get(), MAX_INDIRECT + 6);
+    assert!(read.composed.get() * 3 < MAX_INDIRECT);
 }
 
 #[test]
