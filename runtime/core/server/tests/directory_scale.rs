@@ -1250,6 +1250,41 @@ fn a_damaged_journal_does_not_keep_the_data_of_a_deleted_space() {
     }
 }
 
+/// The stop came after the data of a deleted space moved away and before its
+/// files were gone. The start finds them with its catalog and without one.
+#[test]
+fn a_start_removes_the_moved_files_of_a_deleted_space() {
+    for import in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let space = genesis(10, 1, 7).genesis;
+        let directory = Directory::open(root, policy()).unwrap();
+        directory.create(PrincipalId(id(1)), &space).unwrap();
+        drop(directory);
+        let [records, data] =
+            ["records", "data"].map(|tree| sharded_path(&root.join(tree), space.space_id));
+        let moved = root
+            .join("data")
+            .join(format!(".tmp-{}", hex(&space.space_id)));
+        fs::write(&records, br#""Deleted""#).unwrap();
+        fs::rename(&data, &moved).unwrap();
+        let catalog = root.join("catalog.sqlite");
+        if import {
+            fs::remove_file(&catalog).unwrap();
+        } else {
+            rusqlite::Connection::open(&catalog)
+                .unwrap()
+                .execute(
+                    "INSERT OR IGNORE INTO active(space_id,owner) VALUES(?,?)",
+                    [space.space_id, id(1)],
+                )
+                .unwrap();
+        }
+        drop(Directory::open(root, policy()).unwrap());
+        assert!(!moved.exists(), "import {import}");
+    }
+}
+
 /// Creates the journal's entries. A new space has none before it needs them.
 fn write_entries(path: &Path) -> rusqlite::Connection {
     let log = rusqlite::Connection::open(path).unwrap();

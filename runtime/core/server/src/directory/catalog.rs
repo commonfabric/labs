@@ -645,6 +645,7 @@ fn credit_charged(tx: &Connection, id: SpaceId) -> HostResult<bool> {
 /// Only catalog-less deployments need discovery. Schema and initial work
 /// commit together, so an interrupted import can start from the beginning.
 fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
+    let mut deleted = BTreeSet::new();
     for id in entries(&root.join("records"))? {
         match read_registration(root, id)? {
             Registration::Active { owner, .. } => charge(tx, id, owner, false)?,
@@ -653,12 +654,15 @@ fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
                 if journal.try_exists()? {
                     index_proofs(tx, id, &read_restore(&journal)?.revocations)?;
                 }
+                // The walk over the data leaves these out.
+                if super::create::moved_data(root, id).try_exists()? {
+                    deleted.insert(id);
+                }
             }
             _ => return Err("Missing imported record".into()),
         }
     }
     let mut unpublished = vec![];
-    let mut deleted = vec![];
     for id in entries(&root.join("data"))? {
         match read_registration(root, id)? {
             Registration::Active { .. } => {}
@@ -666,7 +670,9 @@ fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
             Registration::Unknown => {
                 return Err(unregistered(root)?.ok_or("Missing registration")?.into());
             }
-            _ => deleted.push(id),
+            _ => {
+                deleted.insert(id);
+            }
         }
     }
     // Every space with content is registered, so the rest can go.

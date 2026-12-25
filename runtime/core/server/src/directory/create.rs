@@ -1685,13 +1685,30 @@ pub(super) fn remove_deleted(
     cleared
 }
 
+/// Removes the directory of a space, which moves away first. Another space can
+/// read the database at this moment, and SQLite then makes a file beside it.
 pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
     let path = layout::locate(&root.join("data"), id)?;
+    let moved = moved_data(root, id);
+    let tree = root.join("data");
+    // A stop can have left the files of an earlier removal.
+    if moved.try_exists()? {
+        fs::remove_dir_all(&moved)?;
+        File::open(&tree)?.sync_all()?;
+    }
     if path.try_exists()? {
-        fs::remove_dir_all(&path)?;
+        fs::rename(&path, &moved)?;
         File::open(path.parent().unwrap())?.sync_all()?;
+        File::open(&tree)?.sync_all()?;
+        fs::remove_dir_all(&moved)?;
+        File::open(&tree)?.sync_all()?;
     }
     Ok(())
+}
+
+/// Where the directory of a space is during its removal.
+pub(super) fn moved_data(root: &Path, id: SpaceId) -> PathBuf {
+    root.join("data").join(format!(".tmp-{}", hex(&id)))
 }
 
 /// Rewinds the rows in `id`'s files under `root`, the server's root or one
@@ -3281,6 +3298,7 @@ fn the_files_of_a_space_go_while_others_open_its_database() -> HostResult<()> {
                 std::thread::yield_now();
                 remove_data(dir.path(), id)?;
                 assert_eq!(fs::read_dir(data.parent().unwrap())?.count(), 0);
+                assert!(!moved_data(dir.path(), id).exists());
             }
             Ok(())
         };
