@@ -1701,10 +1701,12 @@ impl Shared {
         {
             let mut pending = self.pending.lock().unwrap();
             let lane = pending.entry(id).or_default();
+            let order = ORDER.fetch_add(1, Ordering::Relaxed);
             let Some(bytes) = lane.charge(&peer, m) else {
                 if lane.idle() {
                     pending.remove(&id);
                 }
+                peer.await_repeat_at(id, &m.client_event_id, order);
                 peer.defer(&request);
                 return Ok(());
             };
@@ -1716,7 +1718,7 @@ impl Shared {
                 extensions,
                 done,
                 bytes,
-                order: ORDER.fetch_add(1, Ordering::Relaxed),
+                order,
                 fetches: Fetches::default(),
                 log_waits: 0,
             };
