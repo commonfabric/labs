@@ -885,10 +885,9 @@ async fn t_store_34_a_large_event_waits_for_the_log_without_the_turn() -> HostRe
     late.peer.await_repeat(&admission, host.home, &[4; 32]);
     host.send(&late, host.sign(&"b".repeat(40_000), 5))
         .await??;
-    let ServerMessage::Refusal(refusal) = late.next().await else {
-        panic!("the event did not wait for the repeat");
-    };
-    assert!(matches!(refusal.reason, Refusal::Busy { .. }));
+    let (event, outcome) = late.outcome().await;
+    assert_eq!(event, [5; 32]);
+    assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
 
     drop(held);
     for id in [1, 2] {

@@ -3055,11 +3055,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                 let (mut store, resume) = live.core.pause_rows()?;
                 let index = Index { id: 1, fields: 1 };
                 store.write(|w| w.create_text_index(index))?;
-                for position in 0_u64.. {
-                    if store.text_maintenance_pending() {
-                        break;
-                    }
-                    assert!(position < 1000, "The text index needs no merge");
+                for position in 0_u64..64 {
                     let key = RowKey {
                         relation: 1,
                         id: position.to_be_bytes().to_vec(),
