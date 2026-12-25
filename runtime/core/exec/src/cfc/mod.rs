@@ -802,6 +802,10 @@ pub use diagnostics::{Cause, SinkKind, diagnose};
 mod exchange;
 #[cfg(not(target_arch = "wasm32"))]
 pub use exchange::{reader_fact, records as exchange_records, with_release_reader};
+
+mod parts;
+pub use parts::{PartPolicies, integrity_floor, meets_requirements, unwrap_singleton};
+
 mod sinks;
 pub use sinks::sink_allowed;
 pub(crate) use sinks::sink_at;
