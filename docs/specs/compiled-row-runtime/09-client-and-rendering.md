@@ -1532,17 +1532,23 @@ LANG-140](02-pattern-language.md#views)).
 - **CLIENT-110.** The `href` hole of an outside link has a sink class of its
   own. The value is read as a URL (CLIENT-63), and it is refused unless its
   scheme is `http`, `https`, `mailto`, or `tel`. An `http` or `https` location
-  also names a host and holds no user name and no password. The server sends
-  the value only where [LABEL-109](08-labels-and-policy.md#observations)
-  admits its release to the destination, and the host decides nothing about it
-  (CLIENT-2). A refused link is drawn as its children, and the client is sent
-  no URL for it. The client requests nothing from the location before the
-  person activates the link: no preview, no icon, and no load ahead of the
-  gesture. On the person's trusted activation the host application opens an
-  `http` or `https` location in a new browsing context that has no opener and
-  is sent no referrer, and never in the page or in a frame of the page. It
-  hands a `mailto` or `tel` location to the device's program for that scheme.
-  No surface of the host reviews a URL.
+  also names a host and holds no user name and no password. The server sends the
+  value only where [LABEL-109](08-labels-and-policy.md#observations) admits its
+  release to the destination, and the host decides nothing about it (CLIENT-2).
+  A refused link is drawn as its children, and the client is sent no URL for it.
+  The anchor has the URL as its `href`, with `rel="noopener noreferrer"` and
+  `target="_blank"`, so that the browser can show, copy and open it. A link in
+  Markdown text has the same two attributes and no title, because a title could
+  name another location. The client requests nothing from the location before
+  the person activates the link: no preview, no icon, no load ahead of the
+  gesture, and no lookup of its host (CLIENT-133). A browser can load a preview
+  when the person holds the link down to look at it, which is an act of theirs
+  too. A press on a control inside the link is no activation of the link. On the
+  person's trusted activation the host application opens an `http` or `https`
+  location in a new browsing context that has no opener and is sent no referrer,
+  and never in the page or in a frame of the page. It hands a `mailto` or `tel`
+  location to the device's program for that scheme. No surface of the host
+  reviews a URL.
 - **CLIENT-111.** The title of the instance the address designates is sent
   with the first screen and with each change, checked as a hole of the sink
   class of text is (CLIENT-62). The host application shows it as plain text
@@ -1615,7 +1621,10 @@ presence.
   element that changes the page's address, and no form target. It names no
   exception for a development server. A host that serves the shell's build from
   its own origin sets its own policy. The policy does not protect the page
-  from a script the server itself serves.
+  from a script the server itself serves. The page is also sent with
+  `Referrer-Policy: no-referrer` and `X-DNS-Prefetch-Control: off`. The
+  requests of `cf-map` for its background name the page's origin, because the
+  site that serves it asks for one.
 - **CLIENT-75.** To the engine a guest is an opaque function. The host keeps
   one label per frame, which is the join of the labels of everything delivered
   to the frame since it was made and only grows
@@ -2376,13 +2385,12 @@ session's signing key by the shell. The last is
 evidence at the assurance of the client shell and the session's key, and the
 server never mints it.
 
-Three items remain open in that table.
+Two items remain open in that table.
 
 | Item | Why it needs a ruling |
 | --- | --- |
 | Comparing hidden atoms across sessions | CLIENT-20 and CLIENT-89 allow comparisons across sessions of the same issuer on one deployment. |
 | Session-scope values carried in an event and recorded as its inputs | A value that is never stored on the server by its scope is stored in the batch log when a handler reads it. |
-| The exchange rules that release a link's URL | LABEL-109 releases a composed URL only by an exchange rule guarded by intent stated upstream, and the specification has yet to state those rules for a person's own browser. |
 
 ## Open questions
 
