@@ -124,6 +124,15 @@ describe("startEarly()", () => {
     sockets.close();
   });
 
+  it("starts the worker alone for a page that opens no device session", () => {
+    using started = page();
+    const { sockets } = startEarly(base, assets, false);
+
+    expect(started.sockets).toEqual([]);
+    expect(started.workers).toHaveLength(1);
+    sockets.close();
+  });
+
   it("hands the worker to one view", () => {
     using _ = page();
     const early = startEarly(base, assets);

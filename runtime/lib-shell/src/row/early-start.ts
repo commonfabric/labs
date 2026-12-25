@@ -18,13 +18,20 @@ export interface EarlyStart {
 /**
  * Starts the connection to the deployment at `base`, the key storage and the
  * worker at once. The connection goes to the address that servers state in
- * their description, and closes where the verified one states another.
+ * their description, and closes where the verified one states another. A page
+ * that does not open a device's session passes false for `connect`.
  */
-export function startEarly(base: URL, assets: PatternAssets): EarlyStart {
+export function startEarly(
+  base: URL,
+  assets: PatternAssets,
+  connect = true,
+): EarlyStart {
   const sockets = new SessionSockets();
-  const socket = new URL("/ws", base);
-  socket.protocol = base.protocol === "https:" ? "wss:" : "ws:";
-  sockets.prepare(socket);
+  if (connect) {
+    const socket = new URL("/ws", base);
+    socket.protocol = base.protocol === "https:" ? "wss:" : "ws:";
+    sockets.prepare(socket);
+  }
   // The browser keeps the database ready for a moment after a first read.
   // This key holds nothing, and a failure shows again where a record is read.
   binaryRecords(localStorage).read("").catch(() => {});
