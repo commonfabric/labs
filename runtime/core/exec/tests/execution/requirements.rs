@@ -6,7 +6,7 @@ use super::{
     *,
 };
 use commonfabric_core_exec::eval::EventOrigin;
-use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
+use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern, TimedLabel};
 
 const FLOOR: PolicyId = PolicyId(0);
 const ARGUMENT: InputId = InputId(0);
