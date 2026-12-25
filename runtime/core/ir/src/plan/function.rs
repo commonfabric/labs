@@ -172,6 +172,13 @@ impl Operation {
         false
     }
 
+    /// The values that [`Self::visit_operands`] visits.
+    pub fn operands(&self) -> Vec<ValueId> {
+        let mut operands = Vec::new();
+        self.clone().visit_operands(|value| operands.push(*value));
+        operands
+    }
+
     /// Visits the values an operation takes from its own block. These include
     /// the arguments of nested blocks, but not what those blocks use.
     pub fn visit_operands(&mut self, mut visit: impl FnMut(&mut ValueId)) {
@@ -639,9 +646,7 @@ impl Block {
                     }
                     used.insert(*value);
                 }
-                operation => operation.clone().visit_operands(|id| {
-                    used.insert(*id);
-                }),
+                operation => used.extend(operation.operands()),
             }
         }
         match &self.exit {

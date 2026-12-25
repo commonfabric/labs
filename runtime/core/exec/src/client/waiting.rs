@@ -363,9 +363,7 @@ impl Sources {
                 Operation::RecordGet { record, field } => {
                     from.insert(Node::Part(*record, *field));
                 }
-                operation => operation.clone().visit_operands(|slot| {
-                    from.insert(Node::Slot(*slot));
-                }),
+                operation => from.extend(operation.operands().into_iter().map(Node::Slot)),
             }
             if let Some(ty) = instruction.result {
                 let slot = ValueId(types.len() as u32);
