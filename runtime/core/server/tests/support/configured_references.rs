@@ -636,10 +636,11 @@ type Label = PatternRef<{who:InstanceRef<Named>},{title:string}>;
 const TABLE_PAGE: &str = r#"
 const Card = pattern((s:PatternState<{name:string}>)=>({name:s.name,[UI]:<p>{s.name}</p>}));
 type State = {rows:Default<{who:InstanceRef<Named>;label:Label}[],[]>;labels:Default<{label:Label}[],[]>};
-const fill = handler<{names:string[]},State>(({names},s)=>{
+const fill = handler<{name:string},State>(({name},s)=>{
     const first = s.labels[0];
     if (first===undefined) throw new Error("Missing label.");
-    for (const name of names) { const who:InstanceRef<Named> = Card({name}); s.rows.push({who,label:first.label}); }
+    const who:InstanceRef<Named> = Card({name});
+    s.rows.push({who,label:first.label});
 });
 const use = handler<{label:Label},State>(({label},s)=>{s.labels.push({label});});
 export const Page = pattern((s:PatternState<State>)=>({
@@ -673,11 +674,11 @@ async fn each_row_shows_a_field_of_its_own_instance() {
     let n = room.next();
     call(&mut room.owner, label, "offer", n, vec![]).await;
     let names: Vec<_> = (100..140).map(|n| format!("Card {n}")).collect();
-    for some in names.chunks(10) {
+    // One event creates at most one instance.
+    for name in &names {
         let n = room.next();
-        let some = some.iter().map(|name| Argument::Text(name.as_str().into()));
-        let arguments = vec![("names", Argument::Array(some.collect()))];
-        call(&mut room.owner, table, "fill", n, arguments).await;
+        let name = vec![("name", Argument::Text(name.as_str().into()))];
+        call(&mut room.owner, table, "fill", n, name).await;
     }
     let (_, render) = Tab::open(&room.server, "the table", table, &lock).await;
     for name in &names {
