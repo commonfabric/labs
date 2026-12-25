@@ -741,7 +741,7 @@ ada.sends(main.open,{{text:"Late"}}){steps}"#
     ] {
         let report = run(
             looped,
-            r#".refused("policy"),ada.sees(main.lines,[]),ada.sees(main.shared,0)"#,
+            r#".refused("unsupported"),ada.sees(main.lines,[]),ada.sees(main.shared,0)"#,
         );
         assert!(report.contains("PASS"), "{looped}: {report}");
     }
@@ -811,7 +811,7 @@ ada.sees(main.lines,["Rye 1: Good 3 -","Oat 1: Fair 3 -"])"#,
     // One event can create only one instance.
     run(
         format!(r#"{push}add("Rye");add("Oat");"#),
-        r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
+        r#"ada.sends(main.open,{text:"Good"}).refused("unsupported"),ada.sees(main.lines,[])"#,
     );
 }
 
@@ -1220,6 +1220,127 @@ export const sends = test("sends", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+#[test]
+fn a_button_sends_a_draft_that_only_its_author_reads() {
+    let main = r##"import {type CurrentPrincipal, type Confidential, type Default, handler, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>;
+type State = { note: Default<string, "">; draft: PerSession<Private<Default<string, "">>> };
+const edit = handler<{ value: string }, State>(({ value }, s) => { s.draft = value; });
+const post = handler<{ parts: { text: string }[] }, State>(({ parts }, s) => {
+  for (const part of parts) s.note = part.text;
+});
+const copy = handler<void, State>((_, s) => { s.note = s.draft; });
+export const App = pattern((s: PatternState<State>) => {
+  const send = post(s);
+  return {
+    note: s.note,
+    [UI]: <div>
+      <input aria-label="Draft" value={s.draft} onInput={edit(s)} />
+      <button onClick={() => send({ parts: [{ text: s.draft }] })}>Post</button>
+      <button onClick={copy(s)}>Copy</button>
+    </div>,
+  };
+});"##;
+    let tests = r##"import {button, field, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const posts = test("posts", t => {
+  const ada = t.owner("Ada"), ben = t.writer("Ben");
+  const app = App({});
+  return [
+    ada.fills(field("Draft"), "plum"),
+    ada.presses(button("Copy")).refused("policy"),
+    ada.presses(button("Post")),
+    ben.sees(app.note, "plum"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// Ada wrote the note. Ben sends its text on with a button, and the server knows
+/// only that Ben sent it.
+#[test]
+fn a_text_that_a_person_sends_on_names_that_person() {
+    let main = r##"import {handler, pattern, principalOf, UI, type Principal, type AuthoredByCurrentUser, type Default, type PatternState, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+interface Note { text: AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof add>> }
+type State = { notes: Default<Note[], []> };
+const add = handler<{ text: string }, State>(({ text }, s) => { s.notes.push({ text }); });
+export const App = pattern((s: PatternState<State>, ctx) => {
+  const send = add(s);
+  const first = s.notes.at(0)?.text ?? "";
+  const same = (a?: Principal, b?: Principal) => a !== undefined && a === b;
+  return {
+    add: send,
+    first,
+    own: s.notes.map((note) => same(principalOf(note.text, "authored-by"), ctx.viewer)),
+    [UI]: <button onClick={() => send({ text: first })}>Repeat</button>,
+  };
+});"##;
+    let tests = r##"import {button, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const repeats = test("repeats", t => {
+  const ada = t.owner("Ada"), ben = t.writer("Ben");
+  const app = App({});
+  return [
+    ada.sends(app.add, { text: "plum" }),
+    ada.presses(button("Repeat")),
+    ben.presses(button("Repeat")),
+    ada.sees(app.own, [true, true, false]),
+    ben.sees(app.own, [false, false, true]),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The page shows the items that a private field selects, so what it shows of an
+/// item is private too. The press of a button in it is the person's own event.
+#[test]
+fn a_button_in_a_private_list_leaves_the_fields_that_it_sets_usable() {
+    let main = r##"import {type CurrentPrincipal, type Confidential, type Default, handler, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>;
+type Item = { n: number; note: string };
+type State = {
+  items: Default<Item[], []>;
+  shown: PerSession<Private<Default<number, 9>>>;
+  chosen: PerSession<Private<Default<number, 0>>>;
+  draft: PerSession<Private<Default<string, "">>>;
+};
+const add = handler<{ n: number }, State>(({ n }, s) => { s.items.push({ n, note: "" }); });
+const choose = handler<{ n: number }, State>(({ n }, s) => { s.chosen = n; s.draft = ""; });
+const post = handler<{ n: number; note: string }, State>(({ n, note }, s) => {
+  for (const item of s.items) if (item.n === n) item.note = note;
+  s.draft = "";
+});
+export const App = pattern((s: PatternState<State>) => {
+  const open = choose(s);
+  return {
+    add: add(s),
+    post: post(s),
+    notes: s.items.map((item) => item.note),
+    [UI]: <ul>
+      {s.items.filter((item) => item.n < s.shown).map((item) => (
+        <li><button onClick={() => open({ n: item.n })}>Open</button></li>
+      ))}
+    </ul>,
+  };
+});"##;
+    let tests = r##"import {button, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const comments = test("comments", t => {
+  const ada = t.owner("Ada"), ben = t.writer("Ben");
+  const app = App({});
+  return [
+    ada.sends(app.add, { n: 1 }),
+    ada.presses(button("Open")),
+    ada.sends(app.post, { n: 1, note: "plum" }),
+    ben.sees(app.notes, ["plum"]),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 fn compile_list(source: &str, tests: &str) -> commonfabric_core_ir::pattern_test::TestPlan {
     compile_test_bundle(&CompileRequest {
         entry: "main.test.tsx".into(),
@@ -1266,6 +1387,54 @@ export const selection=test("passes a nested handle to a verb",t=>{
         ada.sees(board.chosen,"two")];
 });"#;
     let report = list_test(main, test);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn an_event_arrow_sends_what_the_person_entered_with_the_shown_value() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+interface Item { title: string }
+type State = { round: Default<number, 47>; items: Default<Item[], []> };
+const add = handler<{ round: number; text: string }, State>((e, s) => {
+  s.items.push({ title: `${e.round} ${e.text}` });
+});
+const rename = handler<{ item: Item; title: string }, State>((e, s) => {
+  const row = s.items.find((r) => r === e.item);
+  if (row !== undefined) row.title = e.title;
+});
+const next = handler<void, State>((_, s) => { s.round = s.round + 1; });
+export default pattern((s: PatternState<State>) => {
+  const send = add(s);
+  const name = rename(s);
+  return {
+    items: s.items.map((item) => ({ title: item.title })),
+    [UI]: <main>
+      <button onClick={next(s)}>Next</button>
+      <cf-message-input aria-label="Note" buttonText="Pin"
+        oncf-send={(e) => send({ round: s.round, text: e.message })} />
+      <ul>{s.items.map((item) => <li>
+        <input aria-label={`Name ${item.title}`} onChange={(e) => name({ item, title: e.value })} />
+      </li>)}</ul>
+    </main>,
+  };
+});"#;
+    let tests = r#"import {button, control, test} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const joined = test("joined", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.fills(control("textbox", "Note"), "fig"),
+    ada.presses(control("textbox", "Note")),
+    ada.presses(button("Next")),
+    ada.fills(control("textbox", "Note"), "pear"),
+    ada.presses(control("textbox", "Note")),
+    ada.sees(page.items, [{ title: "47 fig" }, { title: "48 pear" }]),
+    ada.fills(control("textbox", "Name 48 pear"), "plum"),
+    ada.sees(page.items, [{ title: "47 fig" }, { title: "plum" }]),
+  ];
+});"#;
+    let report = list_test(main, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
@@ -2849,7 +3018,7 @@ export const rules = test("rules", t => {
   return [
     ada.sends(app.makeCard, { title: "One" }),
     ada.sends(app.add, { name: "Two" }),
-    ada.sees(app.sent, [{ error: "policy" }]),
+    ada.sees(app.sent, [{ error: "unsupported" }]),
     ada.sees(app.titles, ["One"]),
   ];
 });"#;
@@ -3065,7 +3234,12 @@ export const items = test("items", t => {
 fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     let body =
         r#"return { addItem, runs: s.items.map(item => agent<string>({ prompt: item.name })) };"#;
-    for reply in [r#"{ error: "Timeout" }"#, r#"{ ok: "not JSON" }"#] {
+    for (reply, error) in [
+        (r#"{ error: "Timeout" }"#, "Agent request failed"),
+        (r#"{ ok: "" }"#, "Agent request failed"),
+        (r#"{ ok: "7" }"#, "Agent request failed"),
+        (r#"{ ok: "No agent ran." }"#, "No agent ran."),
+    ] {
         let report = rule_test(
             "",
             body,
@@ -3076,7 +3250,7 @@ fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     mock("harness", {reply}),
     ada.sees(app.runs, [{{ pending: true, error: undefined }}]),
     wait(1),
-    ada.sees(app.runs, [{{ pending: false, error: "Agent request failed" }}])"#
+    ada.sees(app.runs, [{{ pending: false, error: "{error}" }}])"#
             ),
         );
         assert_eq!(report.kind, ResultKind::Passed, "{report}");

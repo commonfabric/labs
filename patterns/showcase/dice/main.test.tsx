@@ -51,7 +51,7 @@ export const buttons =
         control("status", "Result").textContent,
         ({ read }) => "Current value: " + read(die.face),
       ),
-      reader.sends(die.roll, { sides: 20 }).refused("policy"),
+      reader.sends(die.roll, { sides: 20 }).refused("role"),
     ];
   });
 

@@ -359,10 +359,12 @@ pub(super) fn declarations<'a>(
                     .calls
                     .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
                 {
+                    let place = (module.clone(), *start, *end);
                     if matches!(method,Ty::Method(_,name) if name=="map")
-                        && let Some(Ty::Array(item, _)) =
-                            graph.facts.expressions.get(&(module.clone(), *start, *end))
-                        && (matches!(&**item, Ty::View | Ty::Instance(_)) || item.nullable_view())
+                        && let Some(Ty::Array(item, _)) = graph.facts.expressions.get(&place)
+                        && (matches!(&**item, Ty::View)
+                            || item.nullable_view()
+                            || graph.facts.shown.contains(&place))
                     {
                         let list = format!("{path}/list/{list_index}");
                         list_index += 1;
@@ -493,6 +495,7 @@ pub(super) fn declarations<'a>(
             file: &body_file,
             body: span,
             state: sites::parameter(body.params, 0),
+            params: body.params,
         };
         let static_application = |position: &(String, u32)| {
             graph.facts.applications.get(position).is_some_and(|key| {
@@ -808,6 +811,7 @@ pub(super) fn declarations<'a>(
                 file: module,
                 body: callback.body.span,
                 state: sites::parameter(callback.params, 1),
+                params: callback.params,
             };
             let mut instances = Vec::new();
             let mut fetches = Vec::new();
@@ -921,18 +925,20 @@ pub(super) fn declarations<'a>(
                     && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Collection)))
                     && graph.writes(module, site)
                 {
-                    let target = site
-                        .callee
-                        .as_member_expression()
-                        .and_then(|m| m.object().as_member_expression())
-                        .and_then(|m| m.static_property_info())
-                        .map(|(_, n)| n)
+                    let list = site.callee.as_member_expression();
+                    let target = list
+                        .and_then(|m| {
+                            sites::state_field(graph, module, callback.params, m.object())
+                        })
                         .ok_or_else(|| {
                             graph.error(
                                 module,
                                 site.span,
                                 "PLAN-12",
-                                "name the allocated relation directly",
+                                "Add the row to a list of the state, as in `s.items.push(...)`, or \
+                                 as in `items.push(...)` in a handler that starts with \
+                                 `({ title }, { items }) =>`. A constant such as \
+                                 `const items = s.items` holds the rows that the list had then",
                             )
                         })?;
                     // Each row takes the next number of the site (DATA-17),

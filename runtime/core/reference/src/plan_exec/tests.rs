@@ -989,6 +989,100 @@ fn a_record_holds_the_value_of_an_optional_field() {
     assert_eq!(fields[&1], present);
 }
 
+/// The engine's tests compare more cases with this interpreter
+/// (`exec/tests/execution/lookups.rs`).
+#[test]
+fn a_value_that_is_too_deep_fails_with_the_label_of_what_is_nested_in_it() {
+    use commonfabric_core_oplib::collections::MAX_DEPTH;
+
+    let mut fixture = Fixture::new();
+    // Public arrays around a private number.
+    let nested = |fixture: &Fixture, levels| {
+        (0..levels).fold(fixture.hidden(Value::Int(3)), |inner, _| {
+            fixture.public(Value::Array(vec![inner]))
+        })
+    };
+    let array = |elements| Operation::ArrayNew { elements };
+    for push in [false, true] {
+        let mut plan = plan();
+        let mut body = Body::new(&[OTHER]);
+        let first = if push { vec![] } else { vec![v(0)] };
+        let outer = body.add(array(first), Some(OTHER));
+        if push {
+            body.add(
+                Operation::ArrayPush {
+                    array: outer,
+                    value: v(0),
+                },
+                Some(NUMBER),
+            );
+        }
+        let main = handler(&mut plan, body.finish(ret(outer.0)), &[]);
+        let fits = nested(&fixture, MAX_DEPTH - 1);
+        let run = fixture.run(&plan, main, vec![fits.clone()], 1_000);
+        let result = run.result.unwrap();
+        let Value::Array(items) = &*result.value else {
+            panic!("expected an array")
+        };
+        assert_eq!(items[0], fits, "{push}");
+        let deeper = nested(&fixture, MAX_DEPTH);
+        let run = fixture.run(&plan, main, vec![deeper], 1_000);
+        let expected = FaultObservation {
+            fault: RunFault::ResourceLimit,
+            label: fixture.secret.clone(),
+        };
+        assert_eq!(run.result.unwrap_err(), expected, "{push}");
+    }
+}
+
+#[test]
+fn a_pattern_reference_keeps_each_argument_with_its_label() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let used = SubPlanUseId(0);
+    let target = SubPlanTarget::Reference {
+        interface: InterfaceId(0),
+    };
+    plan.sub_plans.insert(
+        used,
+        SubPlanUse {
+            site: SiteId([4; 32]),
+            target,
+            bindings: BTreeMap::new(),
+            mode: SubPlanMode::Once,
+        },
+    );
+    let input = InputId(0);
+    // The number is how often the handler gives the same argument.
+    let mut run = |times| {
+        let mut body = Body::new(&[INT]);
+        let mut reference = body.add(Operation::PatternRef { sub_plan: used }, Some(OTHER));
+        for _ in 0..times {
+            let bindings = [(input, v(0))].into();
+            reference = body.add(
+                Operation::PatternBind {
+                    reference,
+                    bindings,
+                },
+                Some(OTHER),
+            );
+        }
+        let main = handler(&mut plan, body.finish(ret(reference.0)), &[]);
+        let argument = fixture.hidden(Value::Int(3));
+        fixture.run(&plan, main, vec![argument], 128).result
+    };
+    let bound = run(1).unwrap();
+    let twice = run(2).unwrap_err();
+    let Value::Reference(Reference::Pattern { use_id, bindings }) = &*bound.value else {
+        panic!("expected a pattern reference")
+    };
+    assert_eq!(*use_id, used);
+    assert_eq!(bindings[&input], fixture.hidden(Value::Int(3)));
+    assert_eq!(bound.label, fixture.secret);
+    assert_eq!(twice.fault, RunFault::InvalidValue);
+    assert_eq!(twice.label, fixture.secret);
+}
+
 #[test]
 fn kernel_refusals_discard_changes_and_enforce_integrity_and_deadlines() {
     use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};

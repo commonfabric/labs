@@ -12,9 +12,9 @@ import {
 
 import { Topics } from "./ui.tsx";
 
-/** A refused filing leaves the shared count and the author's drafts alone. */
+/** Only a filing that succeeds changes the list. Ada's drafts stay. */
 export const filing =
-  test("refuses an untitled or unsigned filing and keeps its drafts", (t) => {
+  test("files a topic from its drafts once it has a title and a name", (t) => {
     const ada = t.owner("Ada");
     const ben = t.writer("Ben");
     const eve = t.stranger("Eve");
@@ -34,6 +34,11 @@ export const filing =
       ben.sees(control("li", "", board).count, 0),
       ada.sees(field("Title", board).value, " Alpha "),
       ada.sees(field("Body", board).value, "    garden notes\nline two\n"),
+      ada.fills(field("Display name", board), "Ada"),
+      ada.presses(button("File Topic", board)),
+      ben.sees(control("li", "", board).all.textContent, [
+        "#1 Alpha · 0 comments",
+      ]),
     ];
   });
 

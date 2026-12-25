@@ -28,7 +28,7 @@ use commonfabric_core_server::{
     connectors::{Connector, Delivery, Frame, OutboxDispatcher, Progress, Registry, Reply},
 };
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{self, Store},
     events::{
         Admission, AdmissionConfig, EventAdmission, EventTarget, PrincipalId, pending_internal,
     },
@@ -1148,6 +1148,51 @@ fn a_refusal_by_another_commit_check_discards_the_outbox_entry() {
         .unwrap();
     assert_eq!(report.refused, 1);
     assert!(d.outbox().ready().unwrap().is_empty());
+}
+
+/// The batch commits without an event that does not fit into the log, and
+/// without its requests. The events before it keep theirs.
+#[test]
+fn an_event_that_does_not_fit_takes_only_its_own_requests_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let mut d = open(dir.path(), spec(true));
+    let sinks = BTreeMap::from([(SINK, spec(true))]);
+    let check = OutboxCheck { sinks: &sinks };
+    let mut seq = Sequencer::open(d.store_mut(), BatchLimits::default()).unwrap();
+    let report = check
+        .submit(
+            &mut seq,
+            vec![event(1), event(2)],
+            BatchOptions {
+                coarse_time_ms: 1000,
+                ..Default::default()
+            },
+            |event, _| {
+                let large = (0..=binding::COMMIT_PAGES as u64 / 256).map(|ordinal| OutboxRequest {
+                    ordinal,
+                    payload_bytes: [b"/".as_slice(), &[b'a'; 1024 * 1024]].concat(),
+                    ..request()
+                });
+                Ok((
+                    EventOverlay::new(EventOutcome::Accepted(vec![])),
+                    if event.ingress == 1 {
+                        vec![request()]
+                    } else {
+                        large.collect()
+                    },
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        report.outcomes[1].1,
+        EventOutcome::Refused(RefusalReason::CommitPages)
+    );
+    let [entry] = report.outbox.as_slice() else {
+        panic!("{} requests", report.outbox.len());
+    };
+    assert_eq!(d.outbox().ready().unwrap(), [entry.idempotency_key]);
 }
 
 #[test]

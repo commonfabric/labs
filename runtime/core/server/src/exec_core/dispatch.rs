@@ -434,6 +434,24 @@ impl Edits {
             if session_only {
                 continue;
             }
+            let def = &plan.relations[&r];
+            let lacks = |(id, column): (&FieldId, &FieldDef)| {
+                !column.ty.optional
+                    && !row.fields.contains_key(&id.0)
+                    && !row.field_labels.contains_key(&id.0)
+            };
+            if def.fields.iter().any(lacks) {
+                let lock = state.selection.directory.as_ref();
+                let lock = lock.and_then(|directory| directory.lock.as_deref());
+                let wished = crate::directory::application::wish_columns(plan, lock);
+                let labeled: BTreeSet<_> = row.field_labels.keys().copied().collect();
+                crate::directory::application::label_absent(def, &mut row, |field| {
+                    let column = FieldUse { relation: r, field };
+                    labeled.contains(&field.0)
+                        || wished.contains(&column)
+                        || state.external(r, field)
+                });
+            }
             index_classes(&mut row, &plan.relations[&r], labels)?;
             result.upserts.push((k, row));
         }
@@ -565,8 +583,8 @@ fn sends(
 
 impl Transaction<'_, '_> {
     /// Runs the member calls of `run`, and those that they cause. Returns the
-    /// disposition of an event that it refuses because a called verb needs a
-    /// reviewed press, or for a file of another space.
+    /// disposition of an event that it refuses because a called verb needs an
+    /// owner or a reviewed press, or for a file of another space.
     pub fn deliver(
         &self,
         worlds: &mut Worlds,
@@ -637,10 +655,11 @@ impl Transaction<'_, '_> {
             let (handler, argument) = checked(
                 Member { instance, plan }.resolve_send(&reader, &provider, &entry, source),
             )?;
-            if definition.interface.owner_handlers.contains(&handler)
-                && role(actor.principal, &host.roots.roles) != Some(Role::Owner)
+            let person = role(actor.principal, &host.roots.roles);
+            if definition.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner)
             {
-                return Err("Member verb requires an owner".into());
+                let class = ReasonClass::missing_role(person, Role::Owner);
+                return Ok(Some(refused(class)));
             }
             let verb = definition.handlers[&handler].exported_verb;
             if verb.is_some_and(|verb| host.reviewed.contains(&(plan, verb))) {
@@ -694,11 +713,7 @@ impl Transaction<'_, '_> {
             fuel = fuel
                 .checked_sub(next.fuel_used.max(1))
                 .ok_or("Member fuel exhausted")?;
-            if next
-                .observations
-                .fields
-                .keys()
-                .any(|(k, _)| definition.relations[&k.relation].scope == Scope::PerSession)
+            if !client::tab_lists::knew_reads(definition, &next, &Default::default())
                 || next.changes.iter().any(|entry| match &entry.change {
                     Change::Set(k, ..)
                     | Change::Remove(k)

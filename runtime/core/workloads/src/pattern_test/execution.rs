@@ -26,7 +26,7 @@ use commonfabric_core_store::{
     log::{EventOutcome, LoggedArgument},
     schema::{
         RelationKey, Value as Stored,
-        outcome::{Outcome as Receipt, Reason},
+        outcome::{Outcome as Receipt, Reason, Unsupported},
     },
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
@@ -43,7 +43,7 @@ fn refused_style(
 ) -> Option<String> {
     let rows = |view: ViewId, slot| {
         let output = delivered.get(&(plan.views[&view].query, slot));
-        output.into_iter().flat_map(|output| &output.rows)
+        output.into_iter().flatten().flat_map(|output| &output.rows)
     };
     let root = plan.views[&view].template?;
     let mut shown: Vec<_> = rows(view, 0).map(|row| (row, root)).collect();
@@ -93,8 +93,12 @@ fn refused_style(
 
 /// Whose event `execute` runs.
 pub(super) enum Cause<'a> {
-    /// A session's own, with the surface it was reviewed on, if any.
-    Session(Option<gesture::Surface<'a>>),
+    /// A press or an edit on a page that a session shows.
+    Page,
+    /// An action that a session reviewed on this surface.
+    Reviewed(gesture::Surface<'a>),
+    /// A session's call of an exported verb, as from the command line.
+    Verb,
     Rule(&'a rules::Firing),
 }
 
@@ -851,6 +855,7 @@ impl Runner<'_> {
         let query = self.instances[index].plan.verified().views[&view].query;
         projection
             .remove(&(query, 0))
+            .and_then(|delivered| delivered.ok())
             .map(|output| (output, snapshot))
             .ok_or_else(|| "missing delivered view".into())
     }
@@ -953,7 +958,7 @@ impl Runner<'_> {
             existence: self.labels.public(),
         };
         let mut image = views::Image::new();
-        let mut counters = Default::default();
+        let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
         let mut read = |id: ViewId, window: Option<&Window>| {
             let slot = window
                 .map(|w| views::window_id(&plan, w))
@@ -978,19 +983,32 @@ impl Runner<'_> {
                 }
             }
             evaluator.query_bindings = Some(&inputs);
-            let mut output =
-                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters)?;
-            if let Some(window) = window {
-                output = evaluator.template_window(
-                    query,
-                    window,
-                    &args,
-                    &output,
-                    &mut self.labels,
-                    FUEL,
-                    &mut counters,
-                )?;
-            }
+            let output =
+                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters);
+            let mut output = if let Some(window) = window {
+                let output = output.and_then(|rows| {
+                    evaluator.template_window(
+                        query,
+                        window,
+                        &args,
+                        &rows,
+                        &mut self.labels,
+                        FUEL,
+                        &mut counters,
+                    )
+                });
+                let readers = [snap.session.clearance(), &snap.display];
+                match counters.listed(output, readers, &mut self.labels)? {
+                    Ok(output) => output,
+                    Err(failure) => {
+                        let failed = views::Output::failed(&failure, &self.labels)?;
+                        image.insert((id, slot), failed);
+                        return Ok(Err(failure));
+                    }
+                }
+            } else {
+                output?
+            };
             for row in &mut output.rows {
                 value::normalize_fields(
                     &plan,
@@ -1001,7 +1019,7 @@ impl Runner<'_> {
             }
             let packed = views::pack(&evaluator, &snap.display, id, &output, &mut self.labels)?;
             image.insert((id, slot), packed);
-            Ok(output.rows)
+            Ok(Ok(output.rows))
         };
         if plan.views[&view].template.is_some() {
             let request = client::BrowserSubscription {
@@ -1031,7 +1049,9 @@ impl Runner<'_> {
                 });
             }
         } else {
-            read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
+            read(view, None)
+                .map(drop)
+                .map_err(|e| format!("query refused: {e:?}"))?;
         }
         views::restore(&plan, &image, &mut self.labels).map_err(debug)
     }
@@ -1462,9 +1482,9 @@ impl Runner<'_> {
         index: usize,
         handler: HandlerId,
         arg: Datum,
-        review: Option<gesture::Surface>,
+        cause: Cause<'_>,
     ) -> Result<Disposition> {
-        let disposition = self.execute(actor, index, handler, arg, Cause::Session(review))?;
+        let disposition = self.execute(actor, index, handler, arg, cause)?;
         if !matches!(
             disposition,
             Disposition::Refused { .. } | Disposition::Fault
@@ -1472,6 +1492,14 @@ impl Runner<'_> {
             self.fire(actor, index, None)?;
         }
         Ok(disposition)
+    }
+
+    /// The label that the server gives to everything that a page sends for a
+    /// person.
+    pub(super) fn supplier(&mut self, actor: usize) -> Result<TimedLabel> {
+        let person = &self.actors[self.session_principals[actor]].key;
+        let label = client::supplied_label(person.did().to_string());
+        self.labels.intern(label).map_err(debug)
     }
 
     /// Runs one event against the current snapshot and commits it. A rule's
@@ -1484,8 +1512,18 @@ impl Runner<'_> {
         mut arg: Datum,
         cause: Cause<'_>,
     ) -> Result<Disposition> {
+        // The server gives all arguments of an event one label. It names the
+        // person for an event of a page, and nobody for a call of a verb. What a
+        // reviewed action shows comes from the view again and keeps its labels,
+        // and a rule sends what it read.
+        let supplied = match cause {
+            Cause::Page => Some(self.supplier(actor)?),
+            Cause::Verb => Some(self.labels.public()),
+            Cause::Reviewed(_) | Cause::Rule(_) => None,
+        };
         let (review, firing) = match cause {
-            Cause::Session(review) => (review, None),
+            Cause::Page | Cause::Verb => (None, None),
+            Cause::Reviewed(review) => (Some(review), None),
             Cause::Rule(firing) => (None, Some(firing)),
         };
         let Some(role) = self.role(actor) else {
@@ -1501,11 +1539,15 @@ impl Runner<'_> {
                 .then_some(space::Role::Sender)
         };
         if !space::admit_sender_verb(role, declared, true) {
-            return Ok(refused(ReasonClass::Policy));
+            let required = declared.unwrap_or(space::Role::Writer);
+            return Ok(refused(ReasonClass::missing_role(Some(role), required)));
         }
         // An event with an unavailable argument is refused (VIEW-84).
         if arg.reason().is_some() {
             return Ok(refused(ReasonClass::Invalid));
+        }
+        if let Some(label) = &supplied {
+            value::relabel(&mut arg, label);
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
@@ -1820,10 +1862,12 @@ impl Runner<'_> {
         let child = if let Some(staged) = creations.next() {
             // The directory admits one checked creation per invocation, and
             // none for a rule's event.
-            if firing.is_none()
-                && creations.next().is_none()
-                && let Ok((pending, state)) =
-                    instance.stage_child(staged, &snap.world, &self.labels, &self.store)
+            if firing.is_some() || creations.next().is_some() {
+                changes.clear();
+                disposition = refused(ReasonClass::Unsupported(Unsupported::Instance));
+                None
+            } else if let Ok((pending, state)) =
+                instance.stage_child(staged, &snap.world, &self.labels, &mut self.store)
             {
                 match pending.prepare(&mut self.store, principal).map_err(debug)? {
                     Ok(rows) => {
@@ -2461,7 +2505,7 @@ export default pattern((s: PatternState<State>) => ({ add: add(s), totals: s.car
         );
     // The host admits one creation in an event.
     let (refused, totals) = if created > 1 {
-        (r#".refused("policy")"#, "[]")
+        (r#".refused("unsupported")"#, "[]")
     } else {
         ("", "[2]")
     };

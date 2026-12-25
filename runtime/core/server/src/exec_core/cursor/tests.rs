@@ -1092,6 +1092,9 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
         }),
         ..window()
     };
+    // The first sequencer of a store adds a table, and a change of the tables
+    // builds the order again.
+    Sequencer::open(&mut store, Default::default()).unwrap();
     let mut connection = store.reader().unwrap();
     connection.take_work();
     for turn in 0..2 {

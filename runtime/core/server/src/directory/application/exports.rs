@@ -206,7 +206,7 @@ impl Shared {
         let Some(live) = turn.slot.live.as_deref() else {
             return Ok(None);
         };
-        if !peer.access(live).is_some_and(|role| role.can_read()) {
+        if !peer.direct_read(live).is_some_and(|role| role.can_read()) {
             return Ok(None);
         }
         let head = self.heads.get(id).ok_or("Unpublished space")?;
@@ -289,7 +289,7 @@ impl SourceRead<'_> {
             .iter()
             .map(|(&id, observed)| (id, observed.cut.clone()))
             .collect();
-        heads.insert(space, SourceCut::Local(Arc::downgrade(&head)));
+        heads.insert(space, SourceCut::local(&head));
         Some(Exports {
             plan: installed.hash,
             audience,

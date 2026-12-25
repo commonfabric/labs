@@ -224,9 +224,8 @@ impl UnsentRequests {
 
     pub(crate) fn contains(&self, instance: &[u8; 32], response: &[u8; 32]) -> bool {
         let instances = self.instances();
-        instances
-            .get(instance)
-            .is_some_and(|unsent| unsent.contains_key(response))
+        let at = instances.get(instance).and_then(|u| u.get(response));
+        at.is_some_and(|at| at.elapsed() < Self::KEPT)
     }
 
     pub(crate) fn remove(&self, instance: &[u8; 32], response: &[u8; 32]) {
@@ -248,8 +247,12 @@ impl UnsentRequests {
             });
         }
         let unsent = instances.entry(instance).or_default();
-        if unsent.contains_key(&response) {
-            return false;
+        if let Some(at) = unsent.get_mut(&response) {
+            let forgotten = at.elapsed() >= Self::KEPT;
+            if forgotten {
+                *at = Instant::now();
+            }
+            return forgotten;
         }
         if unsent.len() >= Self::LIMIT {
             forget(unsent);

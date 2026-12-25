@@ -42,7 +42,7 @@ as one person with all other visitors of the space.
 wherever its answer is written.
 
 **No request of `agent()` is stored.** The call fails at once with
-`unavailable` (`Execution::service` in `event.rs`), because nothing could take
+`unsupported` (`Execution::service` in `event.rs`), because nothing could take
 the request. Only tests call `register_harness`.
 
 **No server can ask for an embedding.** Nothing in `server/src` fills

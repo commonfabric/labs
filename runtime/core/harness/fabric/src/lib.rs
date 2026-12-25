@@ -13,6 +13,7 @@
 mod catalog;
 mod events;
 mod proposals;
+mod readers;
 mod views;
 
 use std::{
@@ -35,6 +36,8 @@ use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use catalog::{Catalog, effect};
+pub use readers::floor;
+use readers::reads;
 
 type Result<T> = client::Result<T>;
 
@@ -63,11 +66,25 @@ struct Engine {
     signer: String,
     scope: Scope,
     ceiling: Label,
+    settings: Settings,
+    bound: Vec<MlDsa65Did>,
+    /// The label of what governs the outcome of the call in progress: the
+    /// space it reads or changes, and the existence of the instance.
+    governed: Label,
+    /// A session with a public bound, for writes that need no floor.
+    writer: Option<Client>,
     target: Address,
     catalog: Catalog,
     others: BTreeMap<String, Described>,
     run: Option<RunId>,
 }
+
+/// The server gives one answer for an instance that is absent and for one the
+/// session may not see, so this names both.
+const PRIVATE_SPACE: &str = "The Fabric instance does not exist, or not everyone can read its \
+    space. A session with a public ceiling is shown nothing of such a space. To work there, name \
+    the person in the profile's `ceiling` and in the gateway's `service` label, which \
+    `cf-harness config person` does.";
 
 fn fault(class: Class, detail: impl ToString) -> Fault {
     Fault {
@@ -104,21 +121,6 @@ fn failure(error: Box<dyn std::error::Error + Send + Sync>) -> Fault {
         },
         error,
     )
-}
-
-/// IDENT-17 accepts a conjunction of user atoms. Refuse ceilings the
-/// session cannot express, including a disjunction or an opaque atom.
-fn reads(label: &Label) -> Result<Vec<MlDsa65Did>> {
-    let mut bound = vec![];
-    for clause in &label.0.confidentiality {
-        let [Atom::User(user)] = clause.as_slice() else {
-            return Err("The ceiling is not an engine read bound".into());
-        };
-        bound.push(user.parse()?);
-    }
-    bound.sort();
-    bound.dedup();
-    Ok(bound)
 }
 
 fn export(base: &Address, name: &str) -> Result<Address> {
@@ -168,9 +170,10 @@ impl Fabric {
             }
             engine.run = Some(call.context.run.clone());
         }
+        engine.governed = engine.known(call);
         let result = tokio::select! {
             result = engine.execute(call, phase) => result,
-            () = call.canceled.canceled(), if phase == Phase::Invoke => return Ok(Some(events::pending(PendingOn::Provider, &engine.ceiling))),
+            () = call.canceled.canceled(), if phase == Phase::Invoke => return Ok(Some(events::pending(PendingOn::Provider, &engine.governed))),
         };
         match result {
             Ok(out) => Ok(out),
@@ -186,7 +189,7 @@ impl Fabric {
                         // The message is the client's or this provider's own.
                         // It names an argument or a type, and holds no address
                         // and no value.
-                        let mut out = events::failed(Class::invalid(), true, &engine.ceiling);
+                        let mut out = events::failed(Class::invalid(), true, &engine.governed);
                         let message = status["message"].as_str().unwrap_or_default();
                         let view = out.view.get_or_insert_default();
                         view.text.push(Span::Text(message.into()));
@@ -229,6 +232,16 @@ pub struct Delegated {
 }
 
 impl Settings {
+    /// The person the agent acts for: the issuer of the first link.
+    pub fn person(&self) -> Result<MlDsa65Did> {
+        let path = self.delegation.first().ok_or("Missing delegation")?;
+        let read = || Result::Ok(Delegation::decode(&fs::read(path)?)?.issuer);
+        read().map_err(|error| {
+            let path = path.display();
+            format!("The delegation {path} cannot be used: {error}.").into()
+        })
+    }
+
     /// Whether a provider opens on the same deployment with this signing
     /// key and chain, independently of its target and journal.
     pub fn same_authority(&self, settings: &Map<String, Value>) -> bool {
@@ -342,9 +355,16 @@ impl Engine {
             issuer,
             delegate,
             signer,
-        } = settings.open(bound, opening.session.as_str()).await?;
-        let catalog = Catalog::open(&mut client, &target, &scope).await?;
+        } = settings
+            .open(bound.clone(), opening.session.as_str())
+            .await?;
+        let governed = readers::label_of(&mut client, &bound, &target, &issuer).await?;
+        let catalog = Catalog::open(&mut client, &target, &scope, &governed).await?;
         Ok(Self {
+            settings: settings.clone(),
+            bound,
+            governed,
+            writer: None,
             client,
             scope,
             issuer,
@@ -379,9 +399,20 @@ impl Provider for Fabric {
                 message: "The Fabric session cannot express this read ceiling.".into(),
                 detail: Some(e.to_string()),
             })?;
+            let public = bound.is_empty();
             let engine = Engine::connect(&self.settings, opening, bound)
                 .await
-                .map_err(failure)?;
+                .map_err(|error| {
+                    if public && readers::not_found(&*error) {
+                        return Fault {
+                            boundary: Boundary::Configuration,
+                            class: Class::configuration(),
+                            message: PRIVATE_SPACE.into(),
+                            detail: Some(error.to_string()),
+                        };
+                    }
+                    failure(error)
+                })?;
             let tools = engine.catalog.tools.values().cloned().collect();
             *self.engine.lock().await = Some(engine);
             Ok(tools)
@@ -459,5 +490,387 @@ impl Provider for Fabric {
         Box::pin(async {
             *self.engine.lock().await = None;
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_identity::Kind;
+    use commonfabric_core_ir::plan::{LineageId, PlanHash, WorkCounts};
+    use commonfabric_core_protocol::describe::{Field, Type};
+    use harness_loop::{Canceled, Files, Progress};
+
+    pub(super) fn key(n: u8) -> SigningKey {
+        SigningKey::from_seed(&[n; 32])
+    }
+
+    /// The instance `row` in the space of `key(space)`.
+    pub(super) fn row(space: u8, row: u8) -> Address {
+        let space = format!("cf://127.0.0.1:1/{}", key(space).did());
+        let space = parse_lenient(&space, None).unwrap();
+        client::at(&space, Entity::Row([row; 32]), vec![]).unwrap()
+    }
+
+    /// A label with one clause that names `people` as alternatives.
+    pub(super) fn people(people: &[&str]) -> Label {
+        let mut label = Label::default();
+        let clause = people.iter().map(|p| Atom::User((*p).into())).collect();
+        label.0.confidentiality.push(clause);
+        label
+    }
+
+    pub(super) fn field(id: u32, name: &str, ty: Type) -> Field {
+        Field {
+            id,
+            name: name.into(),
+            optional: false,
+            label: String::new(),
+            ty,
+        }
+    }
+
+    pub(super) fn text(id: u32, name: &str) -> Field {
+        field(id, name, Type::Scalar("text".into()))
+    }
+
+    /// An export with no parameters, rows, event or result.
+    pub(super) fn sample(name: &str, kind: ExportKind) -> Export {
+        Export {
+            id: 1,
+            name: name.into(),
+            kind,
+            description: None,
+            parameters: vec![],
+            rows: None,
+            event: None,
+            result: None,
+            effects: vec![],
+            requirements: vec![],
+            work: WorkCounts {
+                rows_returned: true,
+                changes_since_read: false,
+                relations_scanned: Default::default(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 1,
+            },
+            needs_person: false,
+            callable: None,
+        }
+    }
+
+    pub(super) fn described(exports: Vec<Export>) -> Described {
+        Described {
+            origins: None,
+            existence: None,
+            seq: 1,
+            request_id: 1,
+            lineage: LineageId([4; 32]),
+            plan_hash: PlanHash([5; 32]),
+            system: false,
+            exports,
+            indexes: vec![],
+        }
+    }
+
+    struct Unused;
+
+    impl Files for Unused {
+        fn put(
+            &self,
+            _: Vec<u8>,
+            _: Option<String>,
+        ) -> BoxFuture<'_, std::result::Result<FileRef, Fault>> {
+            unreachable!()
+        }
+
+        fn read(&self, _: &Digest) -> std::result::Result<Vec<u8>, Fault> {
+            unreachable!()
+        }
+    }
+
+    impl Progress for Unused {
+        fn report(&self, _: &str) {}
+    }
+
+    /// The files of a provider that acts as key 2 for the person with key 1.
+    /// No server listens at the address of its target.
+    struct Configured {
+        dir: tempfile::TempDir,
+        settings: Map<String, Value>,
+    }
+
+    impl Configured {
+        fn new(expires: u64) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let link = Delegation::issue(
+                &key(1),
+                key(2).did().clone(),
+                Some(key(99).did().clone()),
+                Kind::ActsFor,
+                Scope::ALL,
+                0,
+                Some(expires),
+            )
+            .unwrap();
+            let path = dir.path();
+            fs::write(path.join("agent"), [2; 32]).unwrap();
+            fs::write(path.join("link"), link.encode().unwrap()).unwrap();
+            let settings = json!({
+                "target":row(10, 3).to_string(),"identity":path.join("agent"),
+                "delegation":[path.join("link")],"deployment":key(99).did().as_str(),
+                "journal":path.join("journal"),
+            });
+            let settings = settings.as_object().unwrap().clone();
+            Self { dir, settings }
+        }
+
+        fn valid() -> Self {
+            Self::new(client::now() + 600_000)
+        }
+
+        fn with(&self, name: &str, value: Value) -> Map<String, Value> {
+            let mut settings = self.settings.clone();
+            settings.insert(name.into(), value);
+            settings
+        }
+
+        fn profile(&self, ceiling: Label) -> SnapshotProfile {
+            let mut snapshot: Value =
+                serde_json::from_str(include_str!("../../records/examples/Snapshot.session.json"))
+                    .unwrap();
+            let mut profile = snapshot["profile"].take();
+            profile["providers"] = json!([{
+                "name":"work","trust":"mediator","mediator":"server","required":true,
+                "tools":["note"],
+                "source":{"built_in":{"provider":"fabric","settings":self.settings}},
+            }]);
+            let mut profile: SnapshotProfile = serde_json::from_value(profile).unwrap();
+            profile.ceiling = ceiling;
+            profile
+        }
+
+        /// The fault that keeps a provider with `profile` closed.
+        async fn refused(&self, profile: &SnapshotProfile) -> Fault {
+            let provider = Fabric::new(&self.settings).unwrap();
+            let opened = provider
+                .open(Opening {
+                    entry: &profile.providers[0],
+                    profile,
+                    session: &"session_1".into(),
+                    workspace: "/workspace",
+                    parent: None,
+                })
+                .await;
+            assert!(!provider.health().await.reachable);
+            opened.unwrap_err()
+        }
+    }
+
+    fn settings(settings: Map<String, Value>) -> Settings {
+        serde_json::from_value(Value::Object(settings)).unwrap()
+    }
+
+    #[test]
+    fn t_tool_13_settings_name_every_file_and_nothing_else() {
+        let configured = Configured::valid();
+        assert!(Fabric::new(&configured.settings).is_ok());
+        let mut missing = configured.settings.clone();
+        missing.remove("journal");
+        for wrong in [missing, configured.with("secret", json!("seed"))] {
+            let Err(fault) = Fabric::new(&wrong) else {
+                panic!("accepted {wrong:?}")
+            };
+            assert_eq!(fault.boundary, Boundary::Configuration);
+            assert_eq!(fault.class, Class::configuration());
+        }
+    }
+
+    #[test]
+    fn the_same_key_and_chain_on_one_deployment_are_the_same_authority() {
+        let configured = Configured::valid();
+        let own = settings(configured.settings.clone());
+        for name in ["target", "journal"] {
+            assert!(own.same_authority(&configured.with(name, json!("other"))));
+        }
+        for name in ["deployment", "identity"] {
+            assert!(!own.same_authority(&configured.with(name, json!("other"))));
+        }
+        assert!(!own.same_authority(&configured.with("delegation", json!([]))));
+        assert!(!own.same_authority(&Map::new()));
+    }
+
+    #[test]
+    fn credentials_bound_the_scope_that_the_last_link_grants() {
+        let configured = Configured::valid();
+        let person = key(1).did().clone();
+        let own = settings(configured.settings.clone());
+        let (target, credentials, scope) = own.credentials(vec![person.clone()]).unwrap();
+        assert_eq!(target, row(10, 3));
+        assert_eq!(credentials.signer.did(), key(2).did());
+        assert_eq!(credentials.deployment.as_ref(), Some(key(99).did()));
+        assert_eq!(scope.reads, Some(vec![person.clone()]));
+        assert!(!scope.further);
+
+        // A seed may be stored as text.
+        let hex = configured.dir.path().join("hex");
+        fs::write(&hex, format!("{}\n", hex::encode([2; 32]))).unwrap();
+        let (_, credentials, _) = settings(configured.with("identity", json!(hex)))
+            .credentials(vec![])
+            .unwrap();
+        assert_eq!(credentials.signer.did(), key(2).did());
+
+        let (address, issuer) = own.request_queue(&people(&[person.as_str()])).unwrap();
+        assert_eq!(address, target.to_string());
+        assert_eq!(issuer, person.to_string());
+        assert!(configured.dir.path().join("journal").is_dir());
+
+        let verb = export(&target, "save").unwrap().to_string();
+        for wrong in [
+            configured.with("target", json!(verb)),
+            configured.with("delegation", json!([])),
+            configured.with("identity", json!("/missing/seed")),
+        ] {
+            assert!(settings(wrong).request_queue(&Label::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn exports_and_the_space_are_addressed_from_an_instance() {
+        let instance = row(10, 3);
+        let verb = export(&instance, "save").unwrap();
+        assert_eq!(verb.entity(), instance.entity());
+        assert_eq!(verb.tokens().len(), 1);
+        let space = space(&instance).unwrap();
+        assert!(matches!(space.entity(), Some(Entity::SpaceInstance)));
+        assert_eq!(space.space(), instance.space());
+    }
+
+    #[test]
+    fn t_tool_18_only_refused_credentials_are_an_authority_fault() {
+        use commonfabric_core_identity::IdentityError;
+
+        let refused = |class: Option<&str>| ClientError::Refused {
+            class: class.map(Into::into),
+            message: "Refused".into(),
+        };
+        for error in [
+            ClientError::Unreachable("expired".into()).into(),
+            refused(Some("authority")).into(),
+            client::Failure(json!({"status":"refused","reason":"authentication"})).into(),
+            IdentityError::InvalidDelegation.into(),
+        ] {
+            let fault = failure(error);
+            assert_eq!(fault.class, Class::authority(), "{fault:?}");
+            assert_eq!(fault.boundary, Boundary::Mediator);
+        }
+        for error in [
+            ClientError::Unreachable("restart".into()).into(),
+            ClientError::Timeout.into(),
+            refused(None).into(),
+            client::Failure(json!({"status":"refused"})).into(),
+            "Missing outcome".into(),
+        ] {
+            let fault = failure(error);
+            assert_eq!(fault.class, Class::fault(), "{fault:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_needs_the_server_as_its_mediator() {
+        let configured = Configured::valid();
+        let mut profile = configured.profile(Label::default());
+        profile.providers[0].mediator = Some("bakery-server".into());
+        let fault = configured.refused(&profile).await;
+        assert_eq!(fault.class, Class::configuration());
+        assert_eq!(fault.boundary, Boundary::Mediator);
+    }
+
+    #[tokio::test]
+    async fn t_ident_17_a_ceiling_that_is_no_read_bound_opens_nothing() {
+        let configured = Configured::valid();
+        let ceiling = people(&["did:ada", "did:ben"]);
+        let fault = configured.refused(&configured.profile(ceiling)).await;
+        assert_eq!(fault.class, Class::configuration());
+        assert_eq!(fault.boundary, Boundary::Configuration);
+    }
+
+    #[tokio::test]
+    async fn an_ended_delegation_and_an_unreachable_server_are_different_faults() {
+        let ceiling = || people(&[key(1).did().as_str()]);
+        let ended = Configured::new(1000);
+        let fault = ended.refused(&ended.profile(ceiling())).await;
+        assert_eq!(fault.class, Class::authority(), "{fault:?}");
+        let away = Configured::valid();
+        for ceiling in [ceiling(), Label::default()] {
+            let fault = away.refused(&away.profile(ceiling)).await;
+            assert_eq!(fault.class, Class::fault(), "{fault:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_session_reports_an_unreachable_server() {
+        let own = settings(Configured::valid().settings);
+        // The files are gone, so no session reaches the connection.
+        assert!(own.connect(&Label::default(), "queue").await.is_err());
+        let configured = Configured::valid();
+        let own = settings(configured.settings.clone());
+        let ceiling = people(&[key(1).did().as_str()]);
+        let target = row(10, 3);
+        let opened = [
+            own.connect(&ceiling, "queue").await.err(),
+            own.connect_queue(&ceiling, "queue", &target).await.err(),
+            own.connect_private(&ceiling, "queue", &target).await.err(),
+        ];
+        for error in opened {
+            let error = error.expect("no server listens");
+            assert!(!readers::not_found(&*error), "{error}");
+            assert!(!authority_error(&*error), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_provider_answers_no_call() {
+        let configured = Configured::valid();
+        let provider = Fabric::new(&configured.settings).unwrap();
+        let authority = provider.authority().unwrap();
+        assert!(authority.contains(key(99).did().as_str()));
+        let tool = ToolName::new("fabric_call").unwrap();
+        let input = json!({"instance":row(10, 3).to_string(),"verb":"save","args":{}});
+        // An unknown verb may reach outside the deployment.
+        assert_eq!(provider.effect_of(&tool, &input), EffectClass::External);
+        let context = CallContext {
+            call: "call_1".into(),
+            session: "session_1".into(),
+            run: "run_1".into(),
+            ceiling: Label::default(),
+            conversation: Label::default(),
+            evidence: vec![],
+            delegate: None,
+            deadline: Timestamp(client::now() + 60_000),
+        };
+        let canceled = Canceled::new();
+        let call = Call {
+            observations: None,
+            ifc: None,
+            context: &context,
+            tool: &tool,
+            input: &input,
+            references: &[],
+            canceled: &canceled,
+            files: &Unused,
+            progress: &Unused,
+        };
+        provider.cancel(&context.call).await;
+        provider.close().await;
+        for fault in [
+            provider.invoke(call).await.unwrap_err(),
+            provider.outcome(call).await.unwrap_err(),
+            provider.settled(call).await.unwrap_err(),
+        ] {
+            assert_eq!(fault.class, Class::fault());
+            assert_eq!(fault.detail.as_deref(), Some("Closed session"));
+        }
     }
 }

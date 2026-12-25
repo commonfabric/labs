@@ -50,10 +50,12 @@ limit", or none.
 **The reviewed path already has real labels.** `verify_gesture`
 (`server/src/directory/gesture.rs`) compares the signed digests with the
 server's own, and refuses a session that acts for somebody. `review_action`
-(`server/src/directory/application/windows.rs`) evaluates the view again, and
-the server's `captures` replace the sent arguments. A press on "Post" with a
-private draft is therefore refused today: the evidence is valid, and nothing
-releases. Nothing checks that the person could see the control.
+(`server/src/directory/application/windows.rs`) evaluates the view again. The
+arguments that come from rows have to equal the server's `captures`, which then
+replace them. What the person entered is checked against its signed digest.
+A press on "Post" with a private draft is therefore refused today: the evidence
+is valid, and nothing releases. Nothing checks that the person could see the
+control.
 
 **Four rules compensate:**
 
@@ -250,7 +252,9 @@ plan 5 lands first, `exec_core.rs` drops out.
    label per value in `pending_arguments` and `session_inputs`. Their callers
    are in `event.rs`, `event/calls.rs`, `exec_core.rs`, `resolve/session.rs`,
    `application/bindings.rs` (`checked_controls`) and
-   `workloads/src/pattern_test/execution.rs`. `resume_fields`
+   `workloads/src/pattern_test/execution.rs`. `relabel` in
+   `workloads/src/pattern_test/value.rs` does the same for an event in
+   `cf test`. Remove it in the same change. `resume_fields`
    (`exec/src/client/mod.rs`) sends values with limits too, in place of
    forgetting them. Set `trigger`. Return every tab value with its limits. A
    private argument must not decide by its size whether the event runs. So the

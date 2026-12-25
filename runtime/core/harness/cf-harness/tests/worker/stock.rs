@@ -4,6 +4,8 @@ use super::support::{LIMIT, World, calls, held, says};
 #[allow(dead_code)]
 #[path = "../../../../server/tests/support/installed.rs"]
 pub(super) mod installed;
+#[path = "private_space.rs"]
+mod private_space;
 #[path = "../../../../server/tests/support/request_queue.rs"]
 pub(super) mod request_queue;
 
@@ -18,6 +20,7 @@ use commonfabric_core_server::{
     connectors::{Harness, Registry},
     directory::Directory,
     http::serve,
+    protocol::ReasonClass,
 };
 use commonfabric_core_store::{binding::Store, events::PrincipalId};
 use harness_kit::wire::{Item, read_request};
@@ -49,7 +52,16 @@ pub(super) async fn connect(
     issuer: u8,
     readers: &[u8],
 ) -> Client {
-    scoped(dir, addr, signer, issuer, readers, Scope::ALL).await
+    scoped(dir, addr, signer, issuer, Some(readers), Scope::ALL).await
+}
+
+/// A client that reads as the issuer and writes with a public bound, as the
+/// harness does in a space that not everyone can read.
+pub(super) async fn writes_openly(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8) -> Client {
+    let mut client = connect(dir, addr, signer, issuer, &[issuer]).await;
+    let writer = connect(dir, addr, signer, issuer, &[]).await;
+    client.submit_through(Some(writer)).unwrap();
+    client
 }
 
 pub(super) async fn scoped(
@@ -57,7 +69,7 @@ pub(super) async fn scoped(
     addr: SocketAddr,
     signer: u8,
     issuer: u8,
-    readers: &[u8],
+    readers: Option<&[u8]>,
     grant: Scope,
 ) -> Client {
     let start = commonfabric_core_client::now() - 1000;
@@ -75,15 +87,15 @@ pub(super) async fn scoped(
             Some(start + 120_000),
         )
         .unwrap();
-        let mut reads = readers
-            .iter()
-            .map(|&n| key(n).did().clone())
-            .collect::<Vec<_>>();
-        reads.sort();
-        let scope = Scope {
-            reads: Some(reads),
-            ..grant
-        };
+        let reads = readers.map(|readers| {
+            let mut reads = readers
+                .iter()
+                .map(|&n| key(n).did().clone())
+                .collect::<Vec<_>>();
+            reads.sort();
+            reads
+        });
+        let scope = Scope { reads, ..grant };
         (vec![link], Some(scope))
     };
     let limited = scope.is_some();
@@ -163,6 +175,8 @@ enum Scenario {
     /// As `Delegated`, where the server records who wrote the text.
     Recorded,
     Canceled,
+    /// The profile admits only what everyone can read.
+    PublicProfile,
     /// The topic decides which profile the request names.
     Profiles,
 }
@@ -211,6 +225,11 @@ async fn another_authors_task_is_quoted() {
 #[tokio::test]
 async fn missing_tool_settles_without_a_model_request() {
     run_stock(Scenario::MissingTool).await;
+}
+
+#[tokio::test]
+async fn a_public_profile_ends_a_request_of_a_private_space() {
+    run_stock(Scenario::PublicProfile).await;
 }
 
 #[tokio::test]
@@ -575,7 +594,8 @@ export const Work=pattern((s:PatternState<State>)=>{
     let Deployment { addr, stop, task } = serve_work(dir, instance, policy).await;
 
     let mut owner = connect(dir, addr, 1, 1, readers).await;
-    let mut worker = connect(dir, addr, 2, 1, readers).await;
+    // The space's readers are persons 1 and 4, so its queue is read as one.
+    let mut worker = connect(dir, addr, 2, 1, &[1]).await;
     let requests = address(addr, instance, "requests");
     let base = owner.home_address().unwrap();
     if scenario != Scenario::NoHome {
@@ -606,7 +626,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         assert_eq!(fields(&copies)["0"], expected, "{copies}");
     } else if matches!(scenario, Scenario::Delegated | Scenario::Recorded) {
         // The harness's tools send events through a session like this one.
-        let mut agent = connect(dir, addr, 2, 1, &[]).await;
+        let mut agent = writes_openly(dir, addr, 2, 1).await;
         let added = call(&mut agent, view("add"), json!({"text":"first"}), 20).await;
         assert_eq!(added["status"], "committed", "{added}");
     } else {
@@ -728,9 +748,17 @@ export const Work=pattern((s:PatternState<State>)=>{
     assert!(announcement.to_string().contains(id), "{announcement}");
     assert!(!announcement.to_string().contains("Summarize"));
     // Both signing keys are configured workers. Neither a chain for
-    // another writer nor an unnecessarily broad read bound may claim it.
-    for (signer, issuer, reads) in [(3, 4, &[][..]), (2, 1, &[1][..])] {
-        let mut denied = connect(dir, addr, signer, issuer, reads).await;
+    // another writer nor an unnecessarily broad read bound may claim it. The
+    // other writer gets the answer for a request that does not exist (DATA-61).
+    for (signer, issuer, open, class) in [
+        (3, 4, true, ReasonClass::NotFound),
+        (2, 1, false, ReasonClass::Policy),
+    ] {
+        let mut denied = if open {
+            writes_openly(dir, addr, signer, issuer).await
+        } else {
+            connect(dir, addr, signer, issuer, &[issuer]).await
+        };
         let result = call(
             &mut denied,
             address(addr, instance, "claim"),
@@ -742,11 +770,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             matches!(result["status"].as_str(), Some("refused" | "rejected")),
             "{result}"
         );
-        assert_eq!(
-            result["class"],
-            commonfabric_core_server::protocol::ReasonClass::Policy.name(),
-            "{result}"
-        );
+        assert_eq!(result["class"], class.name(), "{result}");
     }
     let read_note = matches!(scenario, Scenario::Authored | Scenario::Private);
     let mut steps = vec![
@@ -788,9 +812,13 @@ export const Work=pattern((s:PatternState<State>)=>{
     }
     // The model service accepts private data, but a declared public
     // ceiling must still prevent a private read.
-    let accepts = json!({"ceiling":Label {
-        confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
-    }});
+    let accepts = if scenario == Scenario::PublicProfile {
+        json!({})
+    } else {
+        json!({"ceiling":Label {
+            confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
+        }})
+    };
     let mut world = if composed {
         World::with_changed_bakery(steps, accepts)
     } else {
@@ -849,12 +877,25 @@ export const Work=pattern((s:PatternState<State>)=>{
     let mut stream = owner.follow_handle(&run, Read::default()).await.unwrap();
     let serving = world.serve_command(command);
     use commonfabric_core_client::{TypedEdit, TypedValue as V};
-    if scenario == Scenario::MissingTool {
+    let reason = match scenario {
+        Scenario::MissingTool => {
+            Some("Your agent did not run. Its profile lacks a tool that this asks for.")
+        }
+        Scenario::PublicProfile => Some(
+            "Your agent did not run. Not everyone can read this space, and your agent's settings \
+             admit only what everyone can read. To let it work here, name yourself in the \
+             profile's `ceiling` and in the gateway's `service` label. The command `cf-harness \
+             config person` does both.",
+        ),
+        _ => None,
+    };
+    if let Some(reason) = reason {
+        let reason = V::Text(reason.into());
         timeout(LIMIT,async {
             loop {
                 let delivery=stream.next().await.unwrap();
                 for edit in delivery.changes.into_values().flatten(){
-                    if let TypedEdit::Update(row)=edit && row.fields.iter().any(|f| matches!(&f.value,Some(V::Record(v)) if v.contains_key(&0)&&v.get(&1)==Some(&V::Bool(false)))) {return;}
+                    if let TypedEdit::Update(row)=edit && row.fields.iter().any(|f| matches!(&f.value,Some(V::Record(v)) if v.get(&0)==Some(&reason)&&v.get(&1)==Some(&V::Bool(false)))) {return;}
                 }
             }
         }).await.unwrap();
@@ -960,7 +1001,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         };
         status(Some("claimed")).await;
         let request = json!({"requestId":id});
-        // The agent that works for the requester cannot end its own run.
+        // The agent that works for the requester cannot end its own run yet.
         let agent = call(
             &mut worker,
             address(addr, instance, "cancel"),
@@ -968,7 +1009,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             90,
         )
         .await;
-        assert_eq!(agent["class"], "policy", "{agent}");
+        assert_eq!(agent["class"], "unsupported", "{agent}");
         let canceled = call(
             &mut owner,
             address(addr, instance, "cancel"),
@@ -1056,7 +1097,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         }
         if expected != "done" {
             if index == 0 {
-                let mut other = connect(dir, addr, 3, 1, &[]).await;
+                let mut other = writes_openly(dir, addr, 3, 1).await;
                 let late = call(
                     &mut other,
                     address(addr, instance, "recordProgress"),
@@ -1344,7 +1385,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         addr,
         2,
         6,
-        &[],
+        None,
         Scope {
             verbs: commonfabric_core_identity::Covered::Only(vec![(
                 plan.header.lineage.0,
@@ -1373,7 +1414,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         role: Role::Reader,
         ..Scope::ALL
     };
-    let mut capped = scoped(dir, addr, 2, 7, &[], limits).await;
+    let mut capped = scoped(dir, addr, 2, 7, None, limits).await;
     for _ in 0..2 {
         let own = capped.read(&view("mine"), Read::default()).await.unwrap();
         assert_ne!(fields(&own).get("2"), Some(&json!(true)), "{own}");
