@@ -4381,6 +4381,37 @@ export const App=pattern((s:PatternState<Input>)=>({
     );
 }
 
+/// A page shows one place for each row of a list, so a method that gives another
+/// number of places, or a place for an index, is refused with what to write.
+#[test]
+fn a_list_on_a_page_names_the_methods_that_it_does_not_have() {
+    for (list, message) in [
+        (
+            "s.rows.flatMap(row=>row.tags).map(tag=><li>{tag}</li>)",
+            "flatten values outside JSX",
+        ),
+        (
+            "s.rows.map(row=>row.tags).flat().map(tag=><li>{tag}</li>)",
+            "flatten values outside JSX",
+        ),
+        (
+            "s.rows.entries().map(([i,row])=><li>{row.text}</li>)",
+            "use entries on an array snapshot outside JSX",
+        ),
+        (
+            "s.rows.toSorted().map(row=><li>{row.text}</li>)",
+            "provide a sorting comparator",
+        ),
+    ] {
+        let source = format!(
+            r#"import {{pattern,UI,type Default,type PatternState}} from "@commonfabric/pattern-language";
+type State={{rows:Default<{{text:string;tags:string[]}}[],[]>}};
+export default pattern((s:PatternState<State>)=>({{[UI]:<ul>{{{list}}}</ul>}}));"#
+        );
+        refused_with(&request(&source), message, list);
+    }
+}
+
 /// A list callback runs in a query of its own, which gets the guarded input as an
 /// argument.
 #[test]
