@@ -847,6 +847,7 @@ mod tests {
 
     /// A certificate of each kind. The match has no case for the rest, so a new
     /// kind of certificate does not compile without an example here.
+    #[cfg(not(target_arch = "wasm32"))]
     fn every_certificate() -> Vec<crate::IntegrityAtom> {
         use crate::{ExternalIngest, IntegrityAtom, Operation, TransformedBy};
         fn next(after: Option<&IntegrityAtom>) -> Option<IntegrityAtom> {
@@ -911,6 +912,7 @@ mod tests {
 
     /// Labels with each certificate alone, with each pair and with none, for
     /// everybody, for one person, under a module's policy and with a deadline.
+    #[cfg(not(target_arch = "wasm32"))]
     fn every_label(labels: &mut LabelDictionary) -> Vec<TimedLabel> {
         let certificates = every_certificate();
         let mut integrity = vec![vec![]];
@@ -945,6 +947,7 @@ mod tests {
         all
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn passing_on_and_computing_give_the_labels_of_the_joins_that_they_replace() {
         let mut labels = LabelDictionary::new();
