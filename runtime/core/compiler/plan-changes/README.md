@@ -24,6 +24,14 @@ compiler has a higher version than the one that made the plan (LIFE-99).
 - When in doubt, add a file. Equal plans for the patterns in this repository do
   not show that every plan stays the same.
 
+Before the merge, answer one question in the pull request: can the compiler now
+make a plan that the verifier of the published browser module refuses? An open
+tab keeps the module that it loaded, and a page whose plan that module refuses
+ends until the tab loads the new one. A new tag, a new section and a use of an
+existing operation that the verifier did not allow before all count. Compare
+`runtime/core/verify`, `runtime/core/ir` and `runtime/core/abi` with the
+published commit, and name the place if the answer is yes.
+
 Never remove, rename or change a file that is on `main`. Stored plans name the
 versions, and a lower count would give a version out a second time. A revert
 keeps the file of the change it takes back and adds one of its own.
