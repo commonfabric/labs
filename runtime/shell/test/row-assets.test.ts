@@ -2394,7 +2394,7 @@ describe("row-assets", () => {
 
   for (const mode of ["root", "rootless"] as const) {
     it(`uses the Home profile for FabriChat and Lunch Poll and clears a submitted draft (${mode})`, () =>
-      withPatterns(async ({ page, cli, install, open }) => {
+      withPatterns(async ({ page, cli, install, open, secondDevice }) => {
         const chat = await install(
           chatRoom,
           mode,
@@ -2508,6 +2508,16 @@ describe("row-assets", () => {
         expect(await pending.count()).toBe(0);
         expect(await posted.count()).toBe(1);
         expect(await composer.inputValue()).toBe("Next draft");
+
+        // The open room follows a name that the person changes in Home.
+        const other = await secondDevice(home.instance);
+        await other.getByRole("button", { name: "Profile", exact: true })
+          .click();
+        await input(other, "Profile name").fill("Samira");
+        await settled(other);
+        await other.getByRole("button", { name: "Save name", exact: true })
+          .click();
+        await page.getByText("Samira", { exact: true }).first().waitFor();
       }));
   }
 
