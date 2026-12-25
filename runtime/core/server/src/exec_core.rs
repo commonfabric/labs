@@ -1193,7 +1193,7 @@ impl BrowserBindings {
         self.bind_local_roles(
             plan,
             &policy,
-            &browser(&self.connections, actor),
+            (actor, &browser(&self.connections, actor)),
             projection,
             labels,
             columns::Source::Overlay(overlay),

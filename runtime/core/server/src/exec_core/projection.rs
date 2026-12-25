@@ -484,7 +484,7 @@ impl Read<'_> {
         self.host.bind_local_roles(
             plan,
             self.policy,
-            self.session,
+            (self.actor, self.session),
             projection,
             self.labels,
             columns::Source::Store(self.store),

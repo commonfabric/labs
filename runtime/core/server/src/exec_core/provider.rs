@@ -728,7 +728,7 @@ impl BrowserBindings {
         &self,
         plan: &ExecutablePlan,
         policy: &BrowserPolicy,
-        reader: &BrowserSession,
+        (actor, reader): (ActingSession, &BrowserSession),
         projection: &mut world::Projection,
         classes: &LabelStore,
         source: columns::Source,
@@ -740,6 +740,7 @@ impl BrowserBindings {
         let Some(role) = policy.viewer_role.filter(|r| r.can_read()) else {
             return Ok(());
         };
+        let role = self.roots.usable(actor, role);
         if !plan.reads_membership() || plan.interface.requires.is_empty() {
             return Ok(());
         }
@@ -1269,7 +1270,9 @@ impl BrowserBindings {
                     selected,
                     audience: audience.clone(),
                     path: path.clone(),
-                    role: nested.viewer_role.ok_or("Missing reader role")?,
+                    role: self
+                        .roots
+                        .usable(actor, nested.viewer_role.ok_or("Missing reader role")?),
                 };
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.

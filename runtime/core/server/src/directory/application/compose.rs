@@ -1188,6 +1188,7 @@ impl Live {
             let passed = self
                 .member_owner(peer, &person, instance, &required.name)
                 .ok()?;
+            wrapper.2.extend(&passed.path);
             let Some((owner, installed)) = passed.owner else {
                 continue;
             };
@@ -1205,6 +1206,7 @@ impl Live {
             let passed = self
                 .member_owner(peer, &person, instance, &required.name)
                 .ok()?;
+            wrapper.2.extend(&passed.path);
             let Some((owner, installed)) = passed.owner else {
                 let slot = (site.handle, site.interface, Some(field));
                 let audience = passed_on(labels, &site.audience, passed.label).ok()?;
@@ -1287,6 +1289,7 @@ impl Live {
             former: Default::default(),
         };
         let passed = self.member_owner(peer, &person, instance, &name).ok()?;
+        wrapper.2.extend(&passed.path);
         let view = passed
             .owner
             .filter(|(owner, p)| *owner == instance || p.existence == Default::default())
@@ -2676,6 +2679,12 @@ impl Live {
         let mut counters = Default::default();
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
+        // A reference shows the role that this session may use. An audit shows the
+        // one that the drawn page had.
+        let role = match current.historical {
+            Some(_) => current.policy.viewer_role,
+            None => peer.access(self),
+        };
         for (id, edges) in targets {
             // Nothing on the page may tell where a reference leads that this
             // person may not read. The page is as if the reference were empty.
@@ -2740,16 +2749,10 @@ impl Live {
             // it too, so what is read of it carries the label of its existence.
             let existence = current.labels.intern(target.existence.clone()).ok()?;
             if installed.plan.reads_membership() {
-                // instance_plan checks live access. Same-space handles display
-                // the session's role and use its member snapshot at render time.
-                host.world.instance_roles.insert(
-                    id,
-                    (
-                        current.session.principal.as_str().into(),
-                        current.policy.viewer_role?,
-                        existence.clone(),
-                    ),
-                );
+                // instance_plan checks live access.
+                let viewer = current.session.principal.as_str().into();
+                let roles = &mut host.world.instance_roles;
+                roles.insert(id, (viewer, role?, existence.clone()));
             }
             if edges.iter().all(|(row, field, interface)| {
                 matches!(
@@ -2764,15 +2767,8 @@ impl Live {
             }) {
                 continue;
             }
-            // A read of the role does not count as a read through the reference.
-            // It shows the role that this session may use, as a reference that
-            // is followed does.
+            // The role above does not count as a value read through the reference.
             if trail.alone {
-                if current.historical.is_none()
-                    && let Some(shown) = host.world.instance_roles.get_mut(&id)
-                {
-                    shown.1 = peer.access(self)?;
-                }
                 continue;
             }
             let provider = Program::load(self, &target)?;
@@ -3028,7 +3024,7 @@ impl Live {
                         );
                     }
                     if current.historical.is_some() && installed.plan.reads_membership() {
-                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role?;
+                        host.world.instance_roles.get_mut(&id)?.1 = role?;
                     }
                     continue;
                 }
@@ -3064,7 +3060,7 @@ impl Live {
                     // project_reference installs the role it checked for access.
                     // Only the audit projection needs the earlier display role.
                     if current.historical.is_some() && installed.plan.reads_membership() {
-                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role?;
+                        host.world.instance_roles.get_mut(&id)?.1 = role?;
                     }
                     continue;
                 }
@@ -3080,7 +3076,7 @@ impl Live {
                                     interface,
                                     audience: existence.clone(),
                                     path: Label::default(),
-                                    role: current.policy.viewer_role?,
+                                    role: role?,
                                 },
                                 &provider,
                                 frame,

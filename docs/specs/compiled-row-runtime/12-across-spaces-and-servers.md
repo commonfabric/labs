@@ -134,8 +134,9 @@ cross-space queries (D51).
   out, only these fields are unavailable.
   A read can use the result for an instance again on every path that would
   give the same result. A cycle or the number of levels that are left can make
-  results differ. A read does not follow the references of an instance if the
-  values that its reader takes do not depend on them. A read computes at
+  results differ. A read does not follow the references of an instance to
+  others in its space if the values that its reader takes do not depend on
+  them. A read computes at
   most 16,384 results for instances that the page does not refer to
   directly, and a reference beyond that is unavailable with reason
   `Error`.

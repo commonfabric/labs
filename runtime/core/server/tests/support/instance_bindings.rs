@@ -9161,6 +9161,69 @@ async fn client_of(server: &Server, dir: &Path, viewer: u8) -> commonfabric_core
         .unwrap()
 }
 
+// LANG-125. A session with a limited role sees that role for every instance of the
+// space, however the page reaches it: `alone` reads only the role, `followed` a
+// field too, and `named` names an instance of which it reads nothing.
+#[tokio::test]
+async fn a_reference_shows_the_role_that_the_session_may_use() {
+    use commonfabric_core_identity::{Ceiling, Scope};
+    let between = r#"
+import {myRole,pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type State = {card:InstanceRef<{title:string}>;any:InstanceRef<{}>};
+export const Page = pattern((s:PatternState<State>)=>({
+    alone:myRole(s.card)==="owner"?"alone: owner":"alone: less",
+    followed:`${s.card.title}: ${myRole(s.card)==="owner"?"owner":"less"}`,
+    named:myRole(s.any)==="owner"?"named: owner":"named: less"
+}));
+"#;
+    let source = r#"
+import {myRole,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type State = {card:InstanceRef<{title:string}>;between:InstanceRef<{EXPORT:string}>;body:Default<Text,"">};
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<div>EDITOR<p>{s.between.EXPORT}</p><p>{myRole(s.card)==="owner"?"page: owner":"page: less"}</p></div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let card = pattern(&mut owner, space, CARD, 1).await;
+    let card = instance(&mut owner, space, &card, 2, &[("title", text("first"))]).await;
+    let card = Value::Ref(card.1);
+    let between = pattern(&mut owner, space, between, 3).await;
+    let named = [("card", card.clone()), ("any", card.clone())];
+    let between = instance(&mut owner, space, &between, 4, &named).await;
+    let bound = [("card", card), ("between", Value::Ref(between.1))];
+    let mut wrong = vec![];
+    let mut n = 5;
+    for (export, shown) in [
+        ("alone", "alone"),
+        ("followed", "first"),
+        ("named", "named"),
+    ] {
+        for editor in ["", "<cf-code-editor $value={s.body}/>"] {
+            let source = source.replace("EXPORT", export).replace("EDITOR", editor);
+            let page = pattern(&mut owner, space, &source, n).await;
+            let app = instance(&mut owner, space, &page, n + 1, &bound).await;
+            n += 2;
+            for (role, expected) in [(Ceiling::Owner, "owner"), (Ceiling::Reader, "less")] {
+                let scope = Scope { role, ..Scope::ALL };
+                let scope = scope.encode().unwrap();
+                let (mut tab, _) = server.scoped(1, vec![], Some(scope)).await;
+                let view = page.views.active["entry#Page.[UI]"];
+                let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+                let texts = [shown, "page"].map(|of| text(&format!("{of}: {expected}")));
+                if !matches!(&reply, ServerMessage::First(first)
+                    if texts.iter().all(|t| contains_value(&first.rows, t.clone())))
+                {
+                    wrong.push((export, editor, expected, format!("{reply:?}")));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
 // LABEL-32, DATA-12. An instance does not pass on the fields of one that only some
 // people may know of, not even to them. If its own input is private, then only the
 // input's readers learn that it passes on nothing. The role that a person has in the

@@ -1039,6 +1039,13 @@ impl Roots {
         })
     }
 
+    /// What the session may use of `role`, the role of its principal in the space.
+    /// References show this role.
+    pub(super) fn usable(&self, actor: ActingSession, role: Role) -> Role {
+        let auth = self.sessions.get(&actor.id);
+        auth.map_or(role, |auth| role.min(auth.cap()))
+    }
+
     /// The person whom the session reads for, if the person may read the space.
     pub(super) fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
         let person = self.sessions.get(&actor.id)?.reader(&self.space)?;
