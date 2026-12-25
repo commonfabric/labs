@@ -3907,8 +3907,8 @@ export const List = pattern((s: PatternState<State>) => ({
         .get(&store, actor, &clearance, relation, &row.id)
         .unwrap()
         .unwrap();
-    assert_eq!(saved.visibility, row.visibility);
-    assert_eq!(saved.fields, row.fields);
+    assert_eq!(saved.visibility, main.visibility);
+    assert_eq!(saved.fields, main.fields);
 }
 
 #[tokio::test]
