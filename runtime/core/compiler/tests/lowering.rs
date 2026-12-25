@@ -11840,7 +11840,7 @@ export default pattern((s: PatternState<{{ rows: {{ n: number }}[] }}>) => {{
     let d = refused(&request(&stored), "PLAN-61");
     assert!(
         d.message
-            .contains("changes an array that this function made"),
+            .contains("can change only an array that this function made"),
         "{d:?}"
     );
     let keep = "function keep(m: Map<string, number>): number { m.set('a', 1); return 1; }";
@@ -11895,7 +11895,7 @@ export default pattern((s: PatternState<State>) => {{
     let d = refused(&request(&source(stored, "f(s.tags)")), "PLAN-61");
     assert!(
         d.message
-            .contains("changes an array that this function made"),
+            .contains("can change only an array that this function made"),
         "{d:?}"
     );
 }
@@ -13353,7 +13353,7 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
     assert!(
         error
             .message
-            .contains("changes an array that this function made"),
+            .contains("can change only an array that this function made"),
         "{error:?}"
     );
 }
@@ -13771,7 +13771,7 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         assert!(
             error
                 .message
-                .contains("changes an array that this function made"),
+                .contains("can change only an array that this function made"),
             "{error:?}"
         );
     }
