@@ -253,7 +253,8 @@ describe("Session interactions", () => {
         );
         const delivery = {
           expected: msg.authority,
-          renderedAtMs: 100n,
+          renderedAtMs: 90n,
+          replacedAtMs: 100n,
           validityMs: 10n,
           actsFor: false,
         };

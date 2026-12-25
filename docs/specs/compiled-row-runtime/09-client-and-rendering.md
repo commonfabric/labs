@@ -1185,24 +1185,34 @@ collaboration were compared against the real-time targets:
   `render_seq` for a space to the delivery's server timestamp
   `rendered_at_ms` (on SERVER-16's clock) and internal durable batch number
   $B_{\text{render}}$ without exposing that batch number on the wire
-  (STORE-44). Rebuilding the state after $B_{\text{render}}$ under STORE-31
-  reads only `Prior values` of batches $B > B_{\text{render}}$ (all committed
-  at or after `rendered_at_ms`), and STORE-64 and STORE-65 retain every batch
-  within `history_window_ms >= render_validity_ms` (`CONN-9`) and never trim
-  any batch $B > B_{\text{render}}$ of an open session's still-valid delivery,
-  even when $B_{\text{render}}$ itself committed before an idle span older
-  than `history_window_ms`. Private writes by other principals therefore
-  never shorten a confirmed render's lifetime. In valid gesture evidence,
-  `rendered_positions` is no later than the space's current durable positions
-  and `commit_time_ms - rendered_at_ms <= render_validity_ms` (with no
-  separate `history_floor` check on $B_{\text{render}}$); if `commit_time_ms -
-  rendered_at_ms > render_validity_ms` while the surface sat open, the action
-  settles as `Refused` with reason class `stale-render`
+  (STORE-44). A delivery is valid for as long as it is the latest one of its
+  subscription, because the page shows it for all of that time. A person may
+  think about a message for an hour before they send it. Once the server has
+  sent the next delivery, at `replaced_at_ms`, the earlier one stays valid for
+  `render_validity_ms` (CONN-9), the time in which the next one can reach the
+  page. In valid gesture evidence, `rendered_positions` is no later than the
+  space's current durable positions, and the delivery is valid when the
+  action commits. An action on a delivery that is no longer valid settles as
+  `Refused` with reason class `stale-render`
   ([CALL-14](20-invocation-and-outcomes.md))—identically whether other
   principals were idle or active before or after delivery (CALL-13,
   T-CALL-1)—so the shell refreshes the subscription's confirmed state at a
-  new `render_seq` and asks for a fresh gesture. Both times are the
-  server's. The `created_at_ms` that the evidence signs is the device's. It
+  new `render_seq` and asks for a fresh gesture. The age of a delivery does
+  not show that anything changed. The server can also fail to send a change,
+  because the connection is gone or the session is asleep, and the page then
+  still shows a valid delivery. What the action discloses and what the person
+  may do are therefore checked against current state at commit (CLIENT-72).
+  A refused action is recorded with the state that its delivery showed.
+  Rebuilding the state after $B_{\text{render}}$ under STORE-31 reads only
+  `Prior values` of batches $B > B_{\text{render}}$ (all committed at or after
+  `rendered_at_ms`). It is done only for a delivery no older than
+  `render_validity_ms`, and STORE-64 and STORE-65 retain every batch within
+  `history_window_ms >= render_validity_ms` and never trim any batch
+  $B > B_{\text{render}}$ of such a delivery in an open session, even when
+  $B_{\text{render}}$ itself committed before an idle span older than
+  `history_window_ms`. For an older one the record holds no such state.
+  `rendered_at_ms` and `replaced_at_ms` are the server's times.
+  The `created_at_ms` that the evidence signs is the device's. It
   is within the bounds of [CALL-6](20-invocation-and-outcomes.md), as for
   every event, and is compared with neither of them. It can be earlier than the
   delivery, because a press right after typing waits for the delivery that
@@ -1227,9 +1237,7 @@ collaboration were compared against the real-time targets:
 - **CLIENT-71.** A policy that requires a further proof of presence refuses
   the action when no verifier for that proof is configured.
 - **CLIENT-72.** Authorization, grants, and labels are evaluated at commit
-  against current state. Requiring `render_seq`'s delivery age to lie within
-  `render_validity_ms` so every batch $B > B_{\text{render}}$ needed by
-  STORE-31 is retained under STORE-64 and STORE-65 (CLIENT-68),
+  against current state. For an action on a valid delivery (CLIENT-68),
   the core reconstructs the action's labeled render slice from
   `(template_hash, action_node, instance, owning_row)` in the memory image
   (retrieving historical values at that batch from retained `batch_log`
@@ -2078,15 +2086,17 @@ run in a native application in place of a browser.
   user-partition writes at the same render age—as well as delivering at the
   end of an idle span older than `history_window_ms` versus after a recent
   private write, followed in both runs by another private write and a trim
-  before acting within `render_validity_ms`—gives equal outcome bytes
-  (apart from CALL-13 visible positions) both before `render_validity_ms`
-  (both gestures commit) and after `render_validity_ms` (both gestures
-  settle as `Refused` with class `stale-render`, after which refreshing the
-  subscription at a new `render_seq` and confirming with a fresh gesture
-  commits). A gesture commits on a device whose clock is five minutes behind
-  the server's and on one whose clock is ahead by less than the bound of
-  CALL-6. On one that is further ahead it is `rejected` as `expired`, as any
-  event is.
+  before acting—gives equal outcome bytes (apart from CALL-13 visible
+  positions) both within `render_validity_ms` of the delivery and later: all
+  of these gestures commit, because no later delivery replaced theirs. A
+  gesture that names a replaced delivery commits within `render_validity_ms`
+  of the next one if the disclosed value is what it was, and settles after it
+  as `Refused` with class `stale-render`. A fresh gesture on the latest
+  delivery then commits. A person who lost the right to act since the delivery
+  is refused for that. A gesture commits on a device whose clock is five
+  minutes behind the server's and on one whose clock is ahead by less than the
+  bound of CALL-6. On one that is further ahead it is `rejected` as `expired`,
+  as any event is.
 - **T-CLIENT-25. A principal in a view.** `cf-principal` bound to the
   viewer shows the identifier IDENT-1 gives and copies that text.
   `cf-principal-input` sends an event that carries a `Principal` for a

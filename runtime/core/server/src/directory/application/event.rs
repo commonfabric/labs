@@ -1266,6 +1266,7 @@ impl Live {
                     let slice = execution.render_slice.take().or_else(|| {
                         if branch.is_some()
                             || !installed.plan.interface.reviewed_writers.contains(&handler)
+                            || !crate::directory::gesture::recent(peer, message)
                         {
                             return None;
                         }

@@ -881,9 +881,9 @@ Every table that only grows has a rule that shortens it.
 - **STORE-64.** The space has a _history floor_: the oldest batch whose
   record is kept. A trim advances the floor by age on SERVER-16's clock
   (never by batch count alone, and never past any batch $B > B_{\text{render}}$
-  needed under STORE-31 by an open session's still-valid `render_seq`
-  delivery within `render_validity_ms`, CLIENT-68, so another principal's
-  private writes cannot shorten a confirmed render's lifetime, and never past
+  needed under STORE-31 by an open session's `render_seq` delivery no older
+  than `render_validity_ms`, CLIENT-68, so another principal's private writes
+  cannot take away the state that the record of a refusal holds, and never past
   the oldest batch that sent a request which has not expired and whose answer
   is not applied, since the answer runs in the plan that this batch records)
   and removes,

@@ -224,22 +224,28 @@ fn c1_interactions() {
                         provenance: b"provenance",
                         threshold: b"threshold",
                     };
-                    let delivery = Delivery {
+                    let mut delivery = Delivery {
                         expected: r,
                         rendered_at_ms: 100,
+                        replaced_at_ms: None,
                         validity_ms: 10,
                         acts_for: false,
                     };
+                    let current = std::slice::from_ref(&b);
+                    let at = |now| delivery.check(r, now, current, sha256);
+                    assert_eq!(at(99), Err(Refusal::Invalid));
+                    assert_eq!(at(9000), Ok(()));
+                    delivery.replaced_at_ms = Some(9000);
                     let check = |review, now, b: &Binding<'_>| {
                         delivery.check(review, now, std::slice::from_ref(b), sha256)
                     };
-                    assert_eq!(check(r, 110, &b), Ok(()));
-                    assert_eq!(check(r, 111, &b), Err(Refusal::StaleRender));
+                    assert_eq!(check(r, 9010, &b), Ok(()));
+                    assert_eq!(check(r, 9011, &b), Err(Refusal::StaleRender));
                     let mut changed = r.clone();
                     changed.render_seq += 1;
-                    assert_eq!(check(&changed, 110, &b), Err(Refusal::Invalid));
+                    assert_eq!(check(&changed, 9010, &b), Err(Refusal::Invalid));
                     b.label = b"changed";
-                    assert_eq!(check(r, 110, &b), Err(Refusal::Invalid));
+                    assert_eq!(check(r, 9010, &b), Err(Refusal::Invalid));
                 }
                 msg.encode().unwrap()
             }

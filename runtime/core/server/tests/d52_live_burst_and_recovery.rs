@@ -2133,7 +2133,7 @@ async fn t_client_24_a_press_is_judged_by_what_is_true_when_it_commits() {
     let returned = after(&[Meanwhile::Title("Hall"), Meanwhile::Title("Room")]).await;
     assert_committed(&returned.unwrap());
     let reader = after(&[Meanwhile::Role(Some(Role::Reader))]).await;
-    assert_refused(&reader.unwrap(), ReasonClass::Policy);
+    assert_refused(&reader.unwrap(), ReasonClass::NotFound);
     let removed = after(&[Meanwhile::Role(None)]).await;
     assert_refused(&removed.unwrap(), ReasonClass::NotFound);
 }

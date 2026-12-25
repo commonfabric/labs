@@ -479,6 +479,14 @@ fn signed_slice(
         .then_some(slice)
 }
 
+/// Whether the state at the delivery that a refused press names is rebuilt for
+/// the record. A page can stand for hours, and history is walked back to its
+/// delivery on the space's own turn (CLIENT-68).
+pub(super) fn recent(peer: &Peer, message: &EventMessage) -> bool {
+    rendered(peer, message)
+        .is_some_and(|(_, render)| now().saturating_sub(render.at) <= peer.verified.validity)
+}
+
 pub(super) fn original_slice(
     peer: &Peer,
     message: &EventMessage,
@@ -542,7 +550,7 @@ fn confirmation(
         claim_class: message.handler,
         nonce: evidence.nonce,
         issued_at: render.at,
-        expires_at: render.at.checked_add(peer.verified.validity)?,
+        expires_at: render.until,
         instance: hex(&review.instance_handle),
         owning_row: hex(&review.row_handle),
         plan_hash: hex(&plan),

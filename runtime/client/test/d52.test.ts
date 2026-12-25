@@ -1751,12 +1751,15 @@ describe("D52 session-bound interactions", () => {
       key,
     );
     expect(verify(event, binding, publicKey, space)).toBe(true);
-    const delivery = {
+    const latest = {
       expected: review,
-      renderedAtMs: 10n,
+      renderedAtMs: 5n,
       validityMs: binding.welcome.renderValidityMs,
       actsFor: false,
     };
+    expect(checkDelivery(latest, review, 4n, current)).toBe("invalid");
+    expect(checkDelivery(latest, review, 9000n, current)).toBe("valid");
+    const delivery = { ...latest, replacedAtMs: 10n };
     expect(checkDelivery(delivery, review, 110n, current)).toBe("valid");
     expect(checkDelivery(delivery, review, 111n, current)).toBe("stale-render");
     expect(checkDelivery(delivery, { ...review, renderSeq: 6n }, 110n, current))

@@ -93,6 +93,11 @@ pub enum Refusal {
 pub struct Delivery<'a> {
     pub expected: &'a Review,
     pub rendered_at_ms: u64,
+
+    /// When the server sent the next delivery of the same subscription.
+    pub replaced_at_ms: Option<u64>,
+
+    /// How long a delivery stays valid after the next one (CLIENT-68).
     pub validity_ms: u64,
     pub acts_for: bool,
 }
@@ -105,13 +110,12 @@ impl Delivery<'_> {
         current: &[Binding<'_>],
         hash: Hash,
     ) -> Result<(), Refusal> {
-        if self.acts_for || self.expected != review {
+        if self.acts_for || self.expected != review || now_ms < self.rendered_at_ms {
             return Err(Refusal::Invalid);
         }
-        if now_ms
-            .checked_sub(self.rendered_at_ms)
-            .ok_or(Refusal::Invalid)?
-            > self.validity_ms
+        if self
+            .replaced_at_ms
+            .is_some_and(|at| now_ms.saturating_sub(at) > self.validity_ms)
         {
             return Err(Refusal::StaleRender);
         }

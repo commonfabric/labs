@@ -863,6 +863,11 @@ export function checkDelivery(
   delivery: {
     expected: Review;
     renderedAtMs: bigint;
+
+    /** When the server sent the next delivery of the same subscription. */
+    replacedAtMs?: bigint;
+
+    /** How long a delivery stays valid after the next one (CLIENT-68). */
     validityMs: bigint;
     actsFor: boolean;
   },
@@ -874,9 +879,10 @@ export function checkDelivery(
     delivery.actsFor || nowMs < delivery.renderedAtMs ||
     !same(review(delivery.expected, true), review(evidence, true))
   ) return "invalid";
-  if (nowMs - delivery.renderedAtMs > delivery.validityMs) {
-    return "stale-render";
-  }
+  const { replacedAtMs } = delivery;
+  if (
+    replacedAtMs !== undefined && nowMs - replacedAtMs > delivery.validityMs
+  ) return "stale-render";
   return same(snapshotDigest(current), evidence.snapshotDigest) &&
       same(disclosesDigest(current), evidence.disclosesDigest)
     ? "valid"
