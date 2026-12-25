@@ -6704,7 +6704,7 @@ fn exchange_verifies_the_policy_reference_and_bound_code_after_round_trip() {
     assert!(!installed.endorses_operations());
     installed.endorse_operations(hash, &[binding]).unwrap();
     assert!(installed.endorses_operations());
-    assert!(installed.endorsed_operation(id).is_some());
+    assert!(installed.verified().endorsed_operation(id).is_some());
     let other = installed.endorse_operations(PlanHash([0; 32]), &[binding]);
     assert!(matches!(other, Err(PlanRejection::HashMismatch)));
     assert!(!installed.endorses_operations());
