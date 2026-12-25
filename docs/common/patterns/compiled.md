@@ -400,9 +400,11 @@ when two pages in different spaces read each other, each page shows the
 other's own fields, and what the other reads back from it is unavailable.
 
 The root of a space and a page with a text editor cannot read an instance of
-another pattern from their own source, such as one that their handler made. Its
-members are unavailable there, while an ordinary page shows them. Save such a
-pattern as a lineage of its own to read it from a root.
+another pattern from their own source, such as one that their handler made. The
+same holds for any instance of the space that a handler made of a pattern other
+than the first one in its source, or that stays on an earlier version. Its members
+are unavailable there, while an ordinary page shows them. Save such a pattern as a
+lineage of its own to read it from a root.
 
 When the instances on such a page read further instances, the server makes at
 most 2,048 of these further reads for one update of the page. It follows a chain

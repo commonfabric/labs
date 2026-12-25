@@ -9235,16 +9235,18 @@ async fn a_root_reads_the_fields_that_a_later_version_added() {
         let dir = tempfile::tempdir().unwrap();
         let note = r#"
 import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
-type Item = {name:string};
+type Item = {name:string;former:string};
 type State = {title:string;items:Default<Item[],[]>};
-const add = handler<{name:string},State>(({name},s)=>{s.items.push({name});});
+const add = handler<{name:string},State>(({name},s)=>{s.items.push({name,former:"former"});});
 export const Page = pattern((s:PatternState<State>)=>({
     title:s.title+s.items.map(i=>" "+i.name).join(""), add:add(s)
 }));
 "#;
+        // The save also removes a field.
         let later = note
+            .replace(",former:\"former\"", "")
             .replace(
-                "{name:string};",
+                "{name:string;former:string};",
                 "{name:string;kind:Default<string,\"plain\">};",
             )
             .replace(
@@ -9268,6 +9270,68 @@ export const Page = pattern((s:PatternState<State>)=>({
         }
     })
     .await;
+}
+
+/// The page of an earlier card, which a handler of the note made. The note has the
+/// title that [`Front::new`] gives it.
+fn listing(field: &str, value: &str) -> String {
+    let source = super::older_fields::page(field, value);
+    assert_eq!(source.matches("type State = {").count(), 1);
+    source.replace("type State = {", "type State = {title:string; ")
+}
+
+// A handler made the card, and it stays on its plan when a save changes the fields
+// of its lines. The engine of a root and of a page with a text editor holds one plan
+// of each lineage, so such a page has no values of a card of its own space. It has
+// them of a card in another space, and its other parts stay in any case.
+#[tokio::test]
+async fn a_page_shows_a_card_on_an_earlier_version_after_a_save_changed_its_lines() {
+    for elsewhere in [false, true] {
+        each_case("text editor", |rooted, editing| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let shown = r#"<p>{isUnavailable(s.shown.lines)?"gone":s.shown.lines.map(line=>line.text).join(" ")}</p><b>{isUnavailable(s.shown.turns)?"gone":`turns ${s.shown.turns}`}</b>"#;
+            let guard = r#"<p>{isUnavailable(s.shown.title)?"gone":s.shown.title}</p>"#;
+            let contract = "type Titled = {title:string};";
+            let source = guarded(front_page(editing));
+            assert!(source.contains(guard) && source.contains(contract));
+            let source = source.replace(guard, &format!("<div>{shown}</div>")).replace(
+                contract,
+                "type Titled = {turns:number;lines:{text:string;rank:number}[]};",
+            );
+            let earlier = listing("; note:string", r#", note:"n""#);
+            let mut front = Front::new(dir.path(), &source, &earlier, rooted, elsewhere).await;
+            let place = front.spaces[1];
+            let mut owner = front.server.connect(1).await;
+            let before = ids(&rows(&mut owner, place, 9, None).await);
+            invoke_unit(&mut owner, front.note, "keep", 60).await;
+            let after = ids(&rows(&mut owner, place, 9, None).await);
+            let mut made = after.into_iter().filter(|id| !before.contains(id));
+            let card = (place.0, made.next().unwrap());
+            assert_eq!(made.next(), None);
+            front.show(front.app, card, 20).await;
+
+            let has_values = elsewhere || !(rooted || editing);
+            let check = |page: ServerMessage, values: [&str; 2]| {
+                let page = shows(page, "mine");
+                for value in if has_values { values } else { ["gone"; 2] } {
+                    assert_value(&page.rows, text(value));
+                }
+            };
+            check(front.open(2).await, ["first", "turns 0"]);
+            let later = listing(r#"; color:Default<string,"red">"#, "");
+            let saved = upgrade(&mut owner, place, &later, &front.card, 30, 1).await;
+            assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+            check(front.open(2).await, ["first", "turns 0"]);
+            invoke_unit(&mut owner, card, "add", 61).await;
+            invoke_unit(&mut owner, card, "change", 62).await;
+            drop(owner);
+            check(front.open(2).await, ["first added", "turns 1"]);
+            for page in front.restarted(dir.path(), [1, 2]).await {
+                check(page, ["first added", "turns 1"]);
+            }
+        })
+        .await;
+    }
 }
 
 // The note takes its title from an instance that one of its inputs names.
