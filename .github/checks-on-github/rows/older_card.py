@@ -73,7 +73,19 @@ def serve(which):
 
 def stop(process): process.terminate(); process.wait()
 
-def lines(): return json.dumps(cf("read", card + "/lines"))
+def lines():
+    """The lines of the card as (text, rank), or the reply of a refused read."""
+    reply = cf("read", card + "/lines")
+    if "edits" not in reply: return reply
+    fields = (value for edit in reply["edits"] for value in edit.get("fields", {}).values())
+    return [(line["1"], line["0"]) for line in fields]
+
+def kept(when):
+    """The line that the release before stored is there, with its value."""
+    shown = lines()
+    check(f"the first line can be read {when}", isinstance(shown, list), shown)
+    if isinstance(shown, list): check(f"the first line has its rank {when}", shown.count(("first", 7)) == 1, f"DATA LOST: {shown}")
+    return shown if isinstance(shown, list) else []
 
 did = json.loads(subprocess.run([OLD, "identity"], env=SEED, capture_output=True, check=True).stdout)["did"]
 deployment = json.loads(subprocess.run([OLD, "init", str(ROOT), "--creator-key", did, "--any-creator-limit", "3"], env=SEED, capture_output=True, check=True).stdout)["deployment"]
@@ -93,25 +105,21 @@ made = instances() - before - {page}
 check("the page made one card", len(made) == 1, (made, cf("instances", space)))
 if failed: sys.exit(1)
 card = made.pop()
-check("the card shows its line", "first" in lines(), lines())
+kept("before the save")
 source.write_text(PAGE.replace("FIELD", '; color:Default<string,"red">'))
 done("save", space, str(source), "--lock", "page.lock", "--update-lock")
-print("   The card after the save, in the release before:", lines()[:300], flush=True)
+print("   The card after the save, in the release before:", lines(), flush=True)
 print("   The release before adds a line:", str(cf("call", card + "/add"))[:400], flush=True)
 stop(server)
 
 print("== The new cf goes on", flush=True)
 server = serve(NEW)
-shown = lines()
-check("the space opens again", "first" in shown, shown)
-count = shown.count("added")
+count = kept("in the new cf").count(("added", 5))
 done("call", card + "/add")
-shown = lines()
-check("the card has one more line", shown.count("added") == count + 1, shown)
+check("the card has one more line", kept("after another line").count(("added", 5)) == count + 1)
 stop(server)
 server = serve(NEW)
-shown = lines()
-check("the lines are there after another start", shown.count("added") == count + 1 and "first" in shown, shown)
+check("the added line is there after another start", kept("after another start").count(("added", 5)) == count + 1)
 stop(server)
 print("FAILED:" if failed else "ALL OK", *failed)
 sys.exit(bool(failed))
