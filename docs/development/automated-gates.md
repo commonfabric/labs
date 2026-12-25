@@ -82,8 +82,8 @@ Three cases are not covered. A deployment can run a version from before the base
 commit, for example where its last releases failed. It then skips the versions
 between, and an update that the check accepts can be refused there. And a Home
 can hold data that the calls of the check do not make, and that does not fit the
-update. No verb of Proposals takes only plain values, so its instance has no
-rows in the check. The output says how many relations of each pattern had rows.
+update. The calls give an instance of Proposals no rows yet. The output says how
+many relations of each pattern had rows.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:

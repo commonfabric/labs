@@ -1571,14 +1571,19 @@ fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
         [&claimed, &private, &stricter, &next[0], &next[1]].map(|plan| verify_plan(plan).unwrap());
 
     let populate = |fixture: &Fixture, plan: &VerifiedPlan<'_>| {
-        let mut store = fixture.populate(plan, 2);
+        let mut store = fixture.populate(plan, 3);
         let mut labels = LabelStore::open(&store).unwrap();
-        for (n, name) in [(0, "Ada"), (1, "Bo")] {
+        for (n, name) in [(0, "Ada"), (1, "Bo"), (2, "Cy")] {
+            let mut integrity = vec![IntegrityAtom::RepresentsPrincipal {
+                subject: name.into(),
+            }];
+            // The last row lacks the evidence, and must not gain it.
+            if n == 2 {
+                integrity.clear();
+            }
             let label = Label {
                 confidentiality: vec![vec![Atom::User(name.into())]],
-                integrity: vec![IntegrityAtom::RepresentsPrincipal {
-                    subject: name.into(),
-                }],
+                integrity,
             };
             let class = labels
                 .write(&mut store, |tx| tx.intern_class(label))
@@ -1596,7 +1601,7 @@ fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
         store
     };
     let rows = |space: &UpgradeSpace<'_>| {
-        [0, 1].map(|n| {
+        [0, 1, 2].map(|n| {
             let row = space.row(R, id(n)).unwrap().unwrap();
             (row.labels, row.field_labels)
         })
@@ -1606,6 +1611,8 @@ fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
     let mut store = populate(&fixture, &private);
     let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
     let before = rows(&space);
+    // If this release is accepted one day, that change must raise `COMPARISON`.
+    // Spaces that recorded the refusal do not try the release again otherwise.
     let refusal = refused(&mut space, check(&private, &stricter, &l, &l), SECOND);
     assert!(
         matches!(refusal, Error::UnsupportedPolicy(Q)),
