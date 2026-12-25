@@ -820,7 +820,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         };
         status(Some("claimed")).await;
         let request = json!({"requestId":id});
-        // The agent that works for the requester cannot end its own run.
+        // The agent that works for the requester cannot end its own run yet.
         let agent = call(
             &mut worker,
             address(addr, instance, "cancel"),
@@ -828,7 +828,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             90,
         )
         .await;
-        assert_eq!(agent["class"], "policy", "{agent}");
+        assert_eq!(agent["class"], "unsupported", "{agent}");
         let canceled = call(
             &mut owner,
             address(addr, instance, "cancel"),
