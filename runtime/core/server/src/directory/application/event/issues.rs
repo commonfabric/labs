@@ -87,8 +87,8 @@ enum Again {
     Rules(SpaceId),
 }
 
-/// The requests over the rate that people wait to ask for. Another evaluation can
-/// make one of them first (VIEW-90).
+/// The requests over the rate that people wait to ask for, by their names in every
+/// freshness interval. Another evaluation can make one of them first (VIEW-90).
 #[derive(Default)]
 pub(in crate::directory) struct Asking(BTreeMap<Again, (PrincipalId, BTreeSet<[u8; 32]>)>);
 
@@ -101,12 +101,15 @@ impl Asking {
         }
     }
 
-    /// Who waits to ask for which of `requests`.
+    /// Who waits to ask for which of `requests`, which are given by name.
     pub(in crate::directory) fn of(
         &self,
-        requests: &BTreeSet<[u8; 32]>,
+        requests: &BTreeMap<[u8; 32], [u8; 32]>,
     ) -> Vec<(PrincipalId, BTreeSet<[u8; 32]>)> {
-        let asked = |(person, asked): &(PrincipalId, BTreeSet<_>)| (*person, asked & requests);
+        let asked = |(person, asked): &(PrincipalId, BTreeSet<_>)| {
+            let own = requests.iter().filter(|(name, _)| asked.contains(*name));
+            (*person, own.map(|(_, request)| *request).collect())
+        };
         self.0.values().map(asked).collect()
     }
 }
@@ -716,8 +719,11 @@ impl Live {
                 self.publish_response(target)?;
             }
         }
-        let by = Again::Rules(cause.cut.source);
-        self.application.asking.set(by, actor, asking);
+        // Nothing else ends what the last person's change waits for.
+        if current && !writer.by_time {
+            let by = Again::Rules(cause.cut.source);
+            self.application.asking.set(by, actor, asking);
+        }
         if let Some(at) = retry {
             return Ok((self, Some(RuleRetry::At(at)), busy));
         }
@@ -1336,10 +1342,6 @@ impl Live {
                 if let Some(count) = attempt {
                     *count -= 1;
                 }
-                // Those that are under way were taken out above.
-                let asked = requests
-                    .as_ref()
-                    .map_or_else(BTreeSet::new, |r| r.waiting());
                 let missing = requests
                     .as_ref()
                     .map_or_else(Vec::new, |r| r.take_missing());
@@ -1356,6 +1358,8 @@ impl Live {
                         self.send_for_rule(&reader, (instance, installed), &missing, settings)?;
                     changed |= sent;
                     if held.is_some() {
+                        let space = &self.application.identity;
+                        let asked = missing.iter().map(|request| request.name(space));
                         match (&mut local, &mut remote) {
                             (Some(scan), _) if !began.by_time => scan.asking.extend(asked),
                             (Some(scan), _) if agent => scan.requests.extend(waiting),

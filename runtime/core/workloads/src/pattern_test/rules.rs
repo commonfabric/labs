@@ -448,7 +448,7 @@ impl Runner<'_> {
     }
 
     /// The chain that goes on with the answer to `request`: that of the first
-    /// person who may write, else one that a time began, else the first. A
+    /// person who may write, else of the first person, else of a time. A
     /// request that only views read belongs to nobody's act and counts for its
     /// own principal.
     pub(super) fn began(&mut self, request: &Request) -> Result<Began> {
@@ -459,7 +459,7 @@ impl Runner<'_> {
         }
         let writes = |b: &Began| self.role(b.session).is_some_and(space::Role::can_write);
         let person = causes.iter().find(|b| !b.by_time && writes(b));
-        let began = person.or_else(|| causes.iter().find(|b| b.by_time));
+        let began = person.or_else(|| causes.iter().find(|b| !b.by_time));
         if let Some(&began) = began.or(causes.first()) {
             return Ok(began);
         }

@@ -24,7 +24,10 @@ use commonfabric_core_exec::{
     requests::{Asked, Classes, Host},
     space_instance::{PrincipalId, SpaceInstance},
 };
-use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_ir::{
+    identity::{Id, SpaceIdentity},
+    plan::*,
+};
 use commonfabric_core_kernel::{Clearance, Label, LabelDictionary};
 use commonfabric_core_store::{
     binding::{Began, Store},
@@ -41,12 +44,29 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Missing {
     pub rule: RuleId,
+    key: DerivedRequestKey,
     /// The caller arguments of the rule's query.
     pub rows: Vec<RowKey>,
     /// Covers the control flow that reached the request.
     pub label: Label,
     /// When the rate of EFFECT-29 next admits a request of this label class.
     pub held_until: Option<u64>,
+}
+
+impl Missing {
+    /// Names the request in every freshness interval.
+    pub(super) fn name(&self, space: &SpaceIdentity) -> [u8; 32] {
+        name(&self.key, space)
+    }
+}
+
+fn name(key: &DerivedRequestKey, space: &SpaceIdentity) -> [u8; 32] {
+    let freshness_bucket = 0;
+    DerivedRequestKey {
+        freshness_bucket,
+        ..*key
+    }
+    .row_id(space)
 }
 
 /// Who reads the values that need the requests.
@@ -638,6 +658,7 @@ impl Live {
         {
             let mut derived = DerivedRequests::new(call.site.clone(), call.binding.clone());
             let mut unanswered = BTreeSet::new();
+            let mut names = BTreeMap::new();
             for request in requests {
                 let key = DerivedRequestKey {
                     instance: target.instance,
@@ -657,6 +678,7 @@ impl Live {
                     continue;
                 }
                 unanswered.insert(row);
+                names.insert(name(&key, &self.application.identity), row);
                 derived.demand(
                     Demand {
                         consumer: reader.consumer,
@@ -672,13 +694,15 @@ impl Live {
                 super::event::record_classes(&mut store, &effects.staged_labels)?;
                 let act = reader.cause.filter(|began| !began.by_time);
                 restore::replace_causes(&store, &unanswered, act)?;
-                // The answer to what no person's act asks for now goes on with the
-                // chains of the people who still wait to ask (VIEW-90).
-                if let Some(began) = reader.cause.filter(|began| began.by_time) {
-                    for (person, requests) in self.application.asking.of(&unanswered) {
+                // Where no person's change asks now, the answer goes on with the
+                // chains of the people whose changes wait to ask (VIEW-90).
+                if act.is_none() {
+                    for (person, requests) in self.application.asking.of(&names) {
                         let by_time = false;
                         restore::record_causes(&store, &requests, Began { person, by_time })?;
                     }
+                }
+                if let Some(began) = reader.cause.filter(|began| began.by_time) {
                     restore::record_causes(&store, &unanswered, began)?;
                 }
                 let mut outbox = outbox(store)?;
@@ -929,6 +953,7 @@ impl Host for Requests {
             asked.response,
             Missing {
                 rule: asked.rule,
+                key: asked.key,
                 rows: asked.rows,
                 label,
                 held_until: admitted

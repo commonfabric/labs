@@ -787,21 +787,23 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   `agent` calls due for that person and not for the creator. An evaluation
   starts every `agent` call that is due in the instance for one person, also a
   call that somebody else's event made due and that has not started. Where
-  several people's chains wait for one answer, that person is the first of them
-  who may write. The answer to a request that only a view reads begins a chain
-  of its own, for the principal of the request. A harness takes a run, and
-  records its result, in a session of the person whom the run works for and with
-  verbs that need the role `writer`. A chain that was begun by someone who may
-  not write to the space therefore sends no event of an `agent` call in it. The
-  next evaluation that a person who may write causes sends it for that person.
-  Where a time began the chain (VIEW-71), no person did. An event of an `agent`
-  call that the chain makes due, also through an answer, has the principal of
-  the event at that time. Every other `agent` call that is due then waits for a
-  person's change. So does one that the chain makes due in another space. An
-  evaluation that the creation or another change of an instance started
-  (VIEW-63) sends the events of the creator, and those of a person wait for a
-  commit or a read of theirs. An evaluation that no person's act started can make
-  a request that is held after such an act (VIEW-69). The answer then goes on
+  several people's chains wait for one answer, that person is the first of
+  them who may write. If none of them may write, the answer starts no `agent`
+  call, also where a time's chain (VIEW-71) waits for it. The answer to a
+  request that only a view reads begins a chain of its own, for the principal
+  of the request. A harness takes a run, and records its result, in a session
+  of the person whom the run works for and with verbs that need the role
+  `writer`. A chain that was begun by someone who may not write to the space
+  therefore sends no event of an `agent` call in it. The next evaluation that
+  a person who may write causes sends it for that person. Where a time began
+  the chain (VIEW-71), no person did. An event of an `agent` call that the
+  chain makes due, also through an answer, has the principal of the event at
+  that time. Every other `agent` call that is due then waits for a person's
+  change. So does one that the chain makes due in another space. An evaluation
+  that the creation or another change of an instance started (VIEW-63) sends
+  the events of the creator, and those of a person wait for a commit or a read
+  of theirs. A view, or an evaluation that no person's act started, can make a
+  request that is held after such an act (VIEW-69). The answer then goes on
   with the chain of the person whose act it was.
   The record that fixes the principal (LABEL-99) is the record of the
   instance's creation, or the causing event's own record, beside which the

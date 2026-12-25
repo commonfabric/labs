@@ -3406,6 +3406,56 @@ export const rules = test("rules", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// The event of a period adds a row whose question a sender's row has asked. The
+/// runs that the answer makes due wait for the next change of a member.
+#[test]
+fn an_answer_for_a_sender_and_a_time_starts_no_agent() {
+    let source = r#"import {agent, every, generateText, handler, once, pattern, type AdmitsSender, type Default, type PatternState} from "@commonfabric/pattern-language";
+interface Task { text: string; topic?: string }
+type State = { tasks: Default<Task[], []> };
+const add = handler<AdmitsSender<{ text: string }>, State>(({ text }, s) => { s.tasks.push({ text }); });
+const check = handler<{}, State>((_, s) => { s.tasks.push({ text: "fig" }); });
+const save = handler<{ task: Task; topic: string }, State>(({ task, topic }) => { task.topic = topic; });
+export default pattern((s: PatternState<State>) => {
+  const checkAll = check(s);
+  const setTopic = save(s);
+  return { add: add(s), checkAll, setTopic, topics: s.tasks.map(task => task.topic ?? "none"),
+    checked: every({ minutes: 1 }, checkAll, {}).pending,
+    asked: s.tasks.map(task => {
+      const topic = generateText({ prompt: task.text, maxRequests: 1 }).result;
+      return once(setTopic, topic ? { task, topic } : undefined, { key: task.text }).pending;
+    }),
+    runs: s.tasks.map(task => agent<string>(task.topic ? { prompt: task.topic } : undefined).result ?? "none") };
+});"#;
+    let tests = r#"import {mock, test, wait} from "@commonfabric/pattern-language/test";
+import Rules from "./main.tsx";
+export const rules = test("rules", t => {
+  const ada = t.owner("Ada");
+  const eve = t.sender("Eve");
+  const app = Rules({});
+  return [
+    mock("model", { ok: "fruit" }), mock("model", { ok: "fruit" }),
+    mock("harness", { ok: '"done"' }), mock("harness", { ok: '"done"' }),
+    mock("harness", { ok: '"done"' }), mock("harness", { ok: '"done"' }),
+    wait(59_000),
+    eve.sends(app.add, { text: "plum" }),
+    // The rate admits this question in the second in which the period ends.
+    eve.sends(app.add, { text: "fig" }),
+    wait(1000),
+    wait(1),
+    wait(1),
+    ada.sees(app.topics, ["fruit", "fruit", "fruit"]),
+    ada.sees(app.runs, ["none", "none", "none"]),
+    ada.sends(app.add, { text: "plum" }),
+    wait(1),
+    wait(1),
+    ada.sees(app.runs, ["done", "done", "done", "done"]),
+  ];
+});"#;
+    let report = list_test(source, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 /// The event of a period makes 66 runs due, and 64 may start in a second. The
 /// others start when the allowance renews, with no change of a member.
 #[test]

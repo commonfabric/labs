@@ -17697,7 +17697,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// agent that the answers make due works for the person who added the row. The
     /// run for a sender's row waits for the next change of a member. Where several
     /// people wait for the same answer, the first of them who may write when it
-    /// arrives starts it.
+    /// arrives starts it, and nothing does where none of them may.
     #[test]
     fn an_answer_starts_an_agent_only_for_the_person_who_began() {
         /// The stack of a directory worker. An evaluation nests deeply.
@@ -17712,11 +17712,29 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             };
             let writers = [first, second].map(|seed| (seed, Role::Writer));
             for people in [&[writer][..], &[sender], &[sender, writer], &writers] {
-                check_agent_after_answers(people, false, false).await?;
+                check_agent_after_answers(people, Answers::default()).await?;
             }
-            check_agent_after_answers(&writers, false, true).await?;
-            check_agent_after_answers(&[writer], true, false).await?;
-            check_agent_after_answers(&writers, true, true).await
+            let leaves = |over_rate| Answers {
+                over_rate,
+                leaves: true,
+                ..Default::default()
+            };
+            check_agent_after_answers(&writers, leaves(false)).await?;
+            let held = Answers {
+                over_rate: true,
+                ..Default::default()
+            };
+            for people in [writer, sender] {
+                check_agent_after_answers(&[people], held).await?;
+            }
+            for people in [&writers[..], &[writer]] {
+                check_agent_after_answers(people, leaves(true)).await?;
+            }
+            let elsewhere = Answers {
+                elsewhere: true,
+                ..held
+            };
+            check_agent_after_answers(&[sender, writer], elsewhere).await
         };
         let mut runtime = tokio::runtime::Builder::new_current_thread();
         let runtime = runtime.enable_all().thread_stack_size(STACK).build();
@@ -17728,14 +17746,19 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         });
     }
 
-    /// Each of `people` adds a row with the same text. With `over_rate`, each adds
-    /// another one at once, while the call may ask the model once in an interval.
-    /// `leaves` takes the first person's right to write before the answers arrive.
-    async fn check_agent_after_answers(
-        people: &[(u8, Role)],
+    #[derive(Clone, Copy, Default)]
+    struct Answers {
+        /// Each person adds another row at once, while the call may ask the model
+        /// once in an interval.
         over_rate: bool,
+        /// The first person may no longer write when the answers arrive.
         leaves: bool,
-    ) -> HostResult<()> {
+        /// The last person changes only another space, which the rules read.
+        elsewhere: bool,
+    }
+
+    /// Each of `people` adds a row with the same text.
+    async fn check_agent_after_answers(people: &[(u8, Role)], case: Answers) -> HostResult<()> {
         use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
         use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
         use commonfabric_core_ir::{identity::SiteId, plan::RuleId};
@@ -17746,6 +17769,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         };
         /// The seconds in which the call may ask once.
         const INTERVAL: u64 = 3;
+        let Answers {
+            over_rate,
+            leaves,
+            elsewhere,
+        } = case;
         struct Service([u8; 32], Arc<Mutex<Vec<u8>>>);
         impl Connector for Service {
             fn sink_id(&self) -> [u8; 32] {
@@ -17781,7 +17809,7 @@ import {pattern,handler,once,agent,fetch,generateText,type AdmitsSender,type Pat
 interface Task {text:string; kind?:string}
 interface State {tasks:Default<Task[],[]>}
 const add=handler<AdmitsSender<void>,State>((_,s)=>{s.tasks.push({text:"fig"});});
-const plum=handler<void,State>((_,s)=>{s.tasks.push({text:"plum"});});
+const plum=handler<AdmitsSender<void>,State>((_,s)=>{s.tasks.push({text:"plum"});});
 const save=handler<{task:Task;kind:string},State>(({task,kind})=>{
  task.kind=kind;
  fetch({method:"POST",url:"/save",body:kind,sink:"save"});
@@ -17878,10 +17906,41 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
         }
         let mut steps = 1..;
-        for ((_, person, _), _) in &sessions {
+        let here = &sessions[..people.len() - usize::from(elsewhere)];
+        for ((_, person, _), _) in here {
             for verb in ["add", "plum"].iter().take(1 + usize::from(over_rate)) {
                 let step = steps.next().unwrap();
                 space.submit(shared, &mut turn, step, person, verb)?;
+            }
+        }
+        if elsewhere {
+            // A period of the other space changes it after the person did.
+            let ((_, person, _), _) = &sessions[here.len()];
+            let period = commonfabric_core_store::binding::Began {
+                person: creator.session.principal,
+                by_time: true,
+            };
+            let writers = [
+                RuleWriter::new(person.session.principal, None),
+                RuleWriter::of_chain(period),
+            ];
+            for (position, writer) in (1..).zip(writers) {
+                let cause = super::super::catalog::PendingRule {
+                    id: position as i64,
+                    consumer: space.id,
+                    cut: RuleCut {
+                        source: [9; 32],
+                        generation: 0,
+                        position,
+                    },
+                    writer,
+                };
+                turn.slot.update(|live| {
+                    let held = BTreeSet::new();
+                    Ok(live
+                        .fire_space_issues(&cause, None, true, &held, &shared.policy)?
+                        .0)
+                })?;
             }
         }
         // Nobody is recorded for a request that was not sent.
@@ -17900,11 +17959,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let (_, &at) = live.application.issue_deadlines.first_key_value().unwrap();
             let wait = at.saturating_sub(crate::lifecycle::now()) + 1;
             tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-            // After a restart, who waits to ask is read from the store.
             turn.slot.update(|mut live| {
-                live.application.issue_deadlines.clear();
-                live.application.asking = Default::default();
-                let live = live.drain_issues(None, &shared.policy)?.0;
+                if !elsewhere {
+                    // After a restart, who waits to ask is read from the store.
+                    live.application.issue_deadlines.clear();
+                    live.application.asking = Default::default();
+                    live = live.drain_issues(None, &shared.policy)?.0;
+                }
                 Ok(live.evaluate_instances(&shared.policy)?.0)
             })?;
         }
@@ -17921,7 +17982,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         tokio::time::timeout(std::time::Duration::from_secs(60), shared.tasks.wait()).await?;
         // The model is asked once for each text, also after a sender's change.
         let texts = 1 + usize::from(over_rate);
-        let rows = people.len() * texts;
+        let rows = here.len() * texts;
         let mut expected = vec![7; texts];
         expected.extend(vec![8; rows]);
         asked.lock().unwrap().sort();
@@ -17944,8 +18005,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         };
         let actor = |peer: &Peer| Value::Bytes(peer.session.principal.0.to_vec());
         assert_eq!(sent(false)?, vec![actor(&creator); rows]);
-        let here = sessions.iter().skip(usize::from(leaves));
-        let mut writers = here.filter(|(_, role)| role.can_write());
+        let present = sessions.iter().skip(usize::from(leaves));
+        let mut writers = present.filter(|(_, role)| role.can_write());
         let runs = writers
             .next()
             .map_or(vec![], |((_, writer, _), _)| vec![actor(writer); rows]);

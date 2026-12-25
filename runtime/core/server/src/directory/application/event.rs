@@ -4791,11 +4791,12 @@ impl Live {
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
             // The answer starts what is due as a change of one person does: the
-            // first who may write of those who waited for it.
+            // first who may write of those who waited for it. If none of them may,
+            // it starts no `agent` call, also where a time waited for it.
             let causes = &reply.causes;
             let role = |b: &Began| self.core.role(b.person).is_some_and(Role::can_write);
             let began = (causes.iter().find(|b| !b.by_time && role(b)))
-                .or_else(|| causes.iter().find(|b| b.by_time))
+                .or_else(|| causes.iter().find(|b| !b.by_time))
                 .or(causes.first());
             let began = began.copied().unwrap_or(Began {
                 person: reply.request.principal,
