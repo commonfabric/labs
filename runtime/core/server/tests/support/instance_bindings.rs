@@ -10087,7 +10087,7 @@ async fn made(
 const SHOWS_A_CARD: &str = r#"
 import {handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 type State = {card:InstanceRef<{author:string}>;note:Default<string,"">};
-const copy = handler<{},State>((_,s)=>{s.note=s.card.author;});
+const copy = handler<{},State>((_,s)=>{s.note=isUnavailable(s.card.author) ? "nothing" : s.card.author;});
 export const Page = pattern((s:PatternState<State>)=>({
     copy:copy(s), [UI]:<p>{isUnavailable(s.card.author) ? "nothing" : s.card.author}</p>
 }));
