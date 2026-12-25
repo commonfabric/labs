@@ -397,6 +397,8 @@ pub fn filter_plan(text: &str) -> ExecutablePlan {
     predicate.signature = signature;
     predicate.body.parameters = vec![REF];
     predicate.effects.reads.relations.insert(REL);
+    let through = &mut predicate.effects.reads.through_parameters;
+    through.insert(ParameterId(0), [KEY].into());
     predicate.effects.reads.fields.insert(FieldUse {
         relation: REL,
         field: KEY,
