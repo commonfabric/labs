@@ -617,7 +617,7 @@ fn selector_arm(value: &Datum) -> Option<u32> {
 }
 
 mod targets;
-pub(crate) use targets::{Target, bound_text, content, hole_targets, knows_writes};
+pub(crate) use targets::{Target, bound_text, hole_targets, knows_writes, wrapped_label};
 
 fn collect_constants(
     plan: &ExecutablePlan,

@@ -665,7 +665,7 @@ fn pack_output(
                     // and without a stored text.
                     let mut label = labels.public();
                     if edited.contains(&FieldId(id)) {
-                        label = render::content(datum, labels)?.1;
+                        label = render::wrapped_label(datum, labels)?;
                     }
                     blank = Datum::new(value, label);
                     &blank
