@@ -935,3 +935,119 @@ fn repeated_names_share_the_wire_limit_and_fall_back_together() {
     assert_eq!(result, Some(false));
     assert_eq!(Names::project(|_| None::<()>), None);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
+    };
+    use commonfabric_core_exec::Value;
+    use commonfabric_core_kernel::LabelDictionary;
+    use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+
+    /// Compiles a pattern whose only verb has these arguments.
+    fn version(arguments: &str, lock: Option<PlanLock>) -> (ExecutablePlan, PlanLock) {
+        let source = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State = {n:Default<number,0>};
+const move = handler<ARGUMENTS,State>((_,s)=>{s.n=s.n+1;});
+export const Page = pattern((s:PatternState<State>)=>({move:move(s)}));
+"#;
+        let response = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [(
+                "main.tsx".into(),
+                source.replace("ARGUMENTS", arguments).into(),
+            )]
+            .into(),
+            lock_mode: match lock {
+                Some(_) => LockMode::Update,
+                None => LockMode::Init,
+            },
+            lock,
+            edits: Default::default(),
+            limits: Default::default(),
+        });
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        (plan, compiled.updated_lock)
+    }
+
+    /// The numbers that an event with the texts "a", "b", … has under `next`.
+    fn moved(old: &ExecutablePlan, next: &ExecutablePlan) -> Option<Vec<(u32, String)>> {
+        let (&verb, export) = old.interface.verbs.first_key_value().unwrap();
+        let TypeDef::Row { fields } = &old.types[export.argument_row_type.0 as usize] else {
+            panic!()
+        };
+        let texts = ["a", "b", "c"].map(|text| Argument::Text(text.into()));
+        let arguments = (0..).zip(texts).take(fields.len()).collect();
+        let bytes = encode_arguments(&arguments).unwrap();
+        let moved = moved_arguments(old, next, verb, &bytes)?;
+        let public = LabelDictionary::new().public();
+        let Value::Record(fields) = &*Core::pending_arguments(&moved, &public).unwrap().value
+        else {
+            panic!()
+        };
+        let fields = fields.iter().map(|(&id, field)| {
+            let Value::Text(text) = &*field.value else {
+                panic!("{field:?}")
+            };
+            (id, String::from_utf16(&text.to_utf16()).unwrap())
+        });
+        Some(fields.collect())
+    }
+
+    #[test]
+    fn an_event_of_an_earlier_plan_moves_its_arguments_by_name() {
+        let (old, lock) = version("{from:string;to:string}", None);
+        let next = |arguments| version(arguments, Some(lock.clone())).0;
+        let unnamed = |plan: &ExecutablePlan| {
+            let mut plan = plan.clone();
+            plan.interface.verb_arguments.clear();
+            plan
+        };
+        let texts = |fields: [(u32, &str); 2]| {
+            let fields = fields.map(|(id, text)| (id, text.to_string()));
+            Some(fields.to_vec())
+        };
+        let same = next("{to:string;from:string}");
+        let renamed = next("{sender:string;receiver:string}");
+        let wider = next("{amount?:number;from:string;to:string}");
+        let stricter = next("{amount:number;from:string;to:string}");
+        let unlike = next("{from:string;to:number}");
+        let swapped = next("{from:string;until:string}");
+        assert_eq!(moved(&old, &same), texts([(0, "a"), (1, "b")]));
+        assert_eq!(moved(&old, &wider), texts([(1, "a"), (2, "b")]));
+        for next in [&renamed, &stricter, &unlike, &swapped] {
+            assert_eq!(moved(&old, next), None);
+        }
+        // Without names only the numbers and types can be compared. A verb
+        // with a further argument has other numbers.
+        for next in [&same, &renamed] {
+            let kept = texts([(0, "a"), (1, "b")]);
+            assert_eq!(moved(&unnamed(&old), next), kept);
+            assert_eq!(moved(&old, &unnamed(next)), kept);
+        }
+        for next in [&wider, &stricter, &unlike] {
+            assert_eq!(moved(&unnamed(&old), next), None);
+            assert_eq!(moved(&old, &unnamed(next)), None);
+        }
+    }
+
+    #[test]
+    fn an_event_without_arguments_reaches_a_verb_that_got_an_optional_one() {
+        let (old, lock) = version("void", None);
+        let (wider, _) = version("{amount?:number}", Some(lock.clone()));
+        let (stricter, _) = version("{amount:number}", Some(lock));
+        assert_eq!(moved(&old, &wider), Some(vec![]));
+        assert_eq!(moved(&old, &stricter), None);
+    }
+}

@@ -2,9 +2,10 @@
 
 use super::*;
 use super::{
-    cross_space_verbs::{holds, refused},
+    cross_space_verbs::{holds, plan_changed, refused, reply},
     observations::created,
 };
+use commonfabric_core_abi::source::Diagnostic;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{
     identity::Id,
@@ -789,6 +790,149 @@ export const Page = pattern((s:PatternState<State>)=>({send:send(s), clear:clear
     invoke_unit(&mut owner, app, "send", 7).await;
     shows(open(&server, 1, app, &page).await, "a none none none");
     server.stop().await;
+}
+
+/// The verb numbers its arguments in the order of their names.
+const TRANSFERS: &str = r#"
+import {pattern,handler,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State = {shown:Default<string,"none">};
+const transfer = handler<{from:string;to:string},State>(({from,to},s)=>{
+    s.shown = `${from} to ${to}`;
+});
+export const Page = pattern((s:PatternState<State>)=>({transfer:transfer(s), shown:s.shown}));
+"#;
+
+/// Calls `transfer` of another instance. `names` are those of the sender and
+/// of the receiver.
+fn transferring(names: [&str; 2]) -> String {
+    r#"
+import {pattern,handler,UI,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Board = {shown:string;transfer:Verb<{FROM:string;TO:string}>};
+type State = {board:InstanceRef<Board>};
+const send = handler<void,State>((_,s)=>{s.board.transfer({FROM:"Ann", TO:"Bob"});});
+export const Page = pattern((s:PatternState<State>)=>({send:send(s), [UI]:<p>{s.board.shown}</p>}));
+"#
+    .replace("FROM", names[0])
+    .replace("TO", names[1])
+}
+
+/// Two connected instances: the one with `transfer`, and the one that calls it.
+struct Connected {
+    _dir: tempfile::TempDir,
+    server: Server,
+    owner: Socket,
+    target: Space,
+    board: PlanLock,
+    page: PlanLock,
+    app: Space,
+}
+
+impl Connected {
+    async fn new(names: [&str; 2]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut owner, target) = setup(&server).await;
+        let board = pattern(&mut owner, target, TRANSFERS, 1).await;
+        let page = pattern(&mut owner, target, &transferring(names), 2).await;
+        let source = instance(&mut owner, target, &board, 3, &[]).await;
+        let bindings = [("board", Value::Ref(source.1))];
+        let app = instance(&mut owner, target, &page, 4, &bindings).await;
+        Self {
+            _dir: dir,
+            server,
+            owner,
+            target,
+            board,
+            page,
+            app,
+        }
+    }
+
+    async fn send(&mut self, n: u8) -> Outcome {
+        let send = unit_event(&mut self.owner, self.app, "send", n).await;
+        reply(&mut self.owner, send).await
+    }
+
+    async fn shows(&self, text: &str) {
+        shows(open(&self.server, 1, self.app, &self.page).await, text);
+    }
+
+    /// Saves a new version of one of the two patterns. Returns the notices.
+    async fn save(&mut self, lock: &PlanLock, source: &str, n: u8) -> Vec<Diagnostic> {
+        let saved = upgrade(&mut self.owner, self.target, source, lock, n, 1).await;
+        let SaveResult::Accepted { diagnostics, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        diagnostics
+    }
+}
+
+/// XSPACE-37, XSPACE-38. The renamed arguments have the numbers and types of
+/// the earlier ones, but in the other order.
+#[tokio::test]
+async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
+    let mut connected = Connected::new(["from", "to"]).await;
+    assert_eq!(refused(&connected.send(5).await), None);
+    connected.shows("Ann to Bob").await;
+
+    let renamed = TRANSFERS
+        .replace("{from:string;to:string}", "{receiver:string;sender:string}")
+        .replace("({from,to},s)", "({receiver,sender},s)")
+        .replace("${from} to ${to}", "${sender} sent to ${receiver}");
+    let board = connected.board.clone();
+    let mut check = options(6, Condition::ExpectedRevision(1));
+    check.check = true;
+    let (owner, target) = (&mut connected.owner, connected.target);
+    let (_, checked) = upgrade_with(owner, target, &renamed, &board, check).await;
+    let saved = connected.save(&board, &renamed, 7).await;
+    for notices in [&checked.check_notices, &saved] {
+        let [notice] = notices.as_slice() else {
+            panic!("{notices:?}")
+        };
+        assert_eq!(notice.rule, "XSPACE-38");
+        assert!(
+            notice.message.contains("'transfer' in 'Page'"),
+            "{notice:?}"
+        );
+    }
+    let called = connected.send(8).await;
+    assert!(plan_changed(&called), "{called:?}");
+    connected.shows("Ann to Bob").await;
+
+    let page = connected.page.clone();
+    let caller = transferring(["sender", "receiver"]);
+    assert_eq!(connected.save(&page, &caller, 9).await, []);
+    assert_eq!(refused(&connected.send(10).await), None);
+    connected.shows("Ann sent to Bob").await;
+    connected.server.stop().await;
+}
+
+/// XSPACE-38. The new argument sorts before the others, so each number of the
+/// caller belongs to another argument.
+#[tokio::test]
+async fn a_call_goes_on_when_its_verb_gets_an_optional_argument() {
+    let mut connected = Connected::new(["from", "to"]).await;
+    let wider = TRANSFERS
+        .replace("{from:string;", "{amount?:number;from:string;")
+        .replace("({from,to},s)", "({amount,from,to},s)")
+        .replace("${from} to ${to}", "${from} to ${to} ${amount ?? 0}");
+    let board = connected.board.clone();
+    assert_eq!(connected.save(&board, &wider, 5).await, []);
+    assert_eq!(refused(&connected.send(6).await), None);
+    connected.shows("Ann to Bob 0").await;
+    connected.server.stop().await;
+}
+
+/// XSPACE-38. Two patterns whose arguments agree only in number and type can be
+/// connected, and the page opens. The call does not guess what goes where.
+#[tokio::test]
+async fn a_call_with_other_argument_names_than_its_verb_fails() {
+    let mut connected = Connected::new(["a", "b"]).await;
+    connected.shows("none").await;
+    let called = connected.send(5).await;
+    assert!(plan_changed(&called), "{called:?}");
+    connected.shows("none").await;
+    connected.server.stop().await;
 }
 
 // A computed value has no author, even if it equals the stored one.
@@ -5403,7 +5547,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
 }));
 "#;
 
-async fn upgrade(
+pub(super) async fn upgrade(
     owner: &mut Socket,
     target: Space,
     source: &str,
@@ -5411,20 +5555,31 @@ async fn upgrade(
     n: u8,
     revision: u64,
 ) -> SaveResult {
+    let options = options(n, Condition::ExpectedRevision(revision));
+    let (saved, _) = upgrade_with(owner, target, source, lock, options).await;
+    saved
+}
+
+async fn upgrade_with(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    lock: &PlanLock,
+    options: Options,
+) -> (SaveResult, Options) {
     let bundle = SourceBundle {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: Some(lock.to_json().unwrap().into_bytes()),
     };
     let save = SourceMessage::SavePattern {
-        request_id: n.into(),
+        request_id: 4,
         space: target.0.to_vec(),
         expected_plan_hash: None,
         lock_mode: LockMode::Update,
         bundle,
     };
-    let condition = Condition::ExpectedRevision(revision);
-    save_message(owner, save, options(n, condition)).await.0
+    save_message(owner, save, options).await
 }
 
 async fn call_connect(server: &Server, dir: &Path, space: Space, app: Space, card: Space) {

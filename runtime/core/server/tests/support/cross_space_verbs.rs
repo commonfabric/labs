@@ -170,6 +170,7 @@ struct Spaces {
     view_home: Space,
     board_shape: Described,
     view_shape: Described,
+    board_lock: PlanLock,
     view_lock: PlanLock,
     nonce: u8,
 }
@@ -194,7 +195,7 @@ impl Spaces {
         settings["creators"] = serde_json::json!({(did(&id(1))): 4});
         fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
         let server = Server::start(dir.path(), 99).await;
-        let (home, board, _) = installed(&server, 10, board, &[]).await;
+        let (home, board, board_lock) = installed(&server, 10, board, &[]).await;
         let (view_home, view, view_lock) = installed(&server, 11, source, inputs).await;
         let mut owner = server.connect(1).await;
         let mut tab = server.connect(2).await;
@@ -223,6 +224,7 @@ impl Spaces {
             view_home,
             board_shape,
             view_shape,
+            board_lock,
             view_lock,
             nonce: 20,
         };
@@ -424,7 +426,7 @@ impl Spaces {
     }
 }
 
-async fn reply(socket: &mut Socket, event: EventMessage) -> Outcome {
+pub(super) async fn reply(socket: &mut Socket, event: EventMessage) -> Outcome {
     answer(socket, event).await.1
 }
 
@@ -504,6 +506,15 @@ pub(super) fn refused(outcome: &Outcome) -> Option<ReasonClass> {
             other => panic!("{other:?}"),
         },
         other => panic!("{other:?}"),
+    }
+}
+
+/// Whether the called verb no longer takes the arguments of the call.
+pub(super) fn plan_changed(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::PlanChanged => true,
+        Outcome::Receipt(receipt) => matches!(receipt.disposition, Disposition::PlanChanged),
+        _ => false,
     }
 }
 
@@ -1997,6 +2008,85 @@ async fn a_call_waits_while_the_other_space_fails_and_then_runs_once() {
     assert!(matches!(state, SettledState::Found(_)), "{state:?}");
     spaces.count(1.0).await;
     spaces.stop().await;
+}
+
+const TRANSFERS: &str = r#"
+import {pattern,handler,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
+type State = {shown:Default<string,"none">};
+const transfer = handler<{from:string;to:string},State>(({from,to},s)=>{
+    s.shown=`${from} to ${to}`;
+});
+export const Board = pattern((s:PatternState<State>)=>({
+    shown:s.shown,transfer:transfer(s),[UI]:<p>{s.shown}</p>
+}));
+"#;
+
+const TRANSFERRING: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,UI}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{shown:string;transfer:Verb<{from:string;to:string}>}>;
+type State = {board?:Board};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const send = handler<void,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.transfer({from:"Ann",to:"Bob"});
+});
+export const View = pattern((s:PatternState<State>)=>({
+    connect:connect(s),send:send(s),[UI]:<p>{s.board?.shown}</p>
+}));
+"#;
+
+/// CALL-8, XSPACE-38. An update gives each number of the caller's arguments to
+/// another argument. A call finds its arguments by name, whether it is made
+/// after the update or waited across it.
+#[tokio::test]
+async fn a_call_into_another_space_finds_its_arguments_by_name() {
+    let wider = TRANSFERS
+        .replace("{from:string;", "{amount?:number;from:string;")
+        .replace("({from,to},s)", "({amount,from,to},s)")
+        .replace("${from} to ${to}", "${from} to ${to} ${amount ?? 0}");
+    let renamed = TRANSFERS
+        .replace("{from:string;to:string}", "{receiver:string;sender:string}")
+        .replace("({from,to},s)", "({receiver,sender},s)")
+        .replace("${from} to ${to}", "${sender} to ${receiver}");
+    for (board, shown) in [(&wider, "Ann to Bob 0"), (&renamed, "none")] {
+        let mut spaces = Spaces::with(TRANSFERS, TRANSFERRING).await;
+        let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
+        spaces.restart(broken).await;
+        let waiting = spaces.exported("send", []);
+        send(&mut spaces, &waiting).await;
+        assert_eq!(settled(&mut spaces, &waiting).await, SettledState::Admitted);
+        let repaired = |s: &Spaces| {
+            repair(&s.database(s.board));
+            // The call runs when the view opens. A server opens the spaces at
+            // its start that were open when it stopped.
+            let catalog = s.dir.path().join("spaces/catalog.sqlite");
+            let catalog = rusqlite::Connection::open(catalog).unwrap();
+            let parked = "DELETE FROM active WHERE space_id=?";
+            catalog.execute(parked, [s.view.0]).unwrap();
+        };
+        spaces.restart(repaired).await;
+        let (owner, target, lock) = (&mut spaces.owner, spaces.board, &spaces.board_lock);
+        let saved = super::instance_bindings::upgrade(owner, target, board, lock, 90, 1).await;
+        assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+
+        let waited = reply(&mut spaces.tab, waiting).await;
+        let later = spaces.verb("send", []).await;
+        for called in [&waited, &later] {
+            if shown == "none" {
+                assert!(plan_changed(called), "{called:?}");
+            } else {
+                assert_eq!(refused(called), None, "{called:?}");
+            }
+        }
+        let value = Value::text(&shown.into());
+        spaces.board_shows("shown", value).await;
+        // Somebody who may not see the board learns as much as of a removed one.
+        spaces.role(None).await;
+        let hidden = spaces.verb("send", []).await;
+        assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
+        spaces.stop().await;
+    }
 }
 
 /// LIFE-98. A call ends as unavailable, whether the plan that does not run is
