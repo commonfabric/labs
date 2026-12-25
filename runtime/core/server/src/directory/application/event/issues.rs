@@ -600,6 +600,7 @@ impl Live {
         (instance, installed, view): ([u8; 32], &InstancePlan, ViewId),
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
+        eprintln!("DIAG read of view {view:?}, role {:?}", peer.access(&self));
         // A refusal would be recorded, and the person could write later.
         if !peer.access(&self).is_some_and(Role::can_write) {
             return Ok((self, false, None));
@@ -858,7 +859,10 @@ impl Live {
                     failed: rows,
                 } = match sent {
                     Ok(sent) => sent,
-                    Err(Failure::Waiting) => continue,
+                    Err(Failure::Waiting) => {
+                        eprintln!("DIAG rule {id:?} waits");
+                        continue;
+                    }
                     Err(failure) => {
                         failed(&mut self, &failure);
                         // The rows that the query reads decide what it costs.
@@ -872,6 +876,14 @@ impl Live {
                 // A person can become able to read a row without a change to it.
                 // What a row costs stays the same until its rows change.
                 let settles = (rows.iter()).all(|(_, why)| matches!(why, Failure::Bound(..)));
+                for event in &events {
+                    let label = projected.labels.resolve(&event.value.label);
+                    eprintln!(
+                        "DIAG rule {id:?} sends {:?} under {label:?}",
+                        event.value.value
+                    );
+                }
+                eprintln!("DIAG rule {id:?}: {} events, failed {rows:?}", events.len());
                 // A row that failed says nothing about the events of the others.
                 // The bound of a row changes with the length of the list, which
                 // is no new cause.
@@ -1093,6 +1105,10 @@ impl Live {
                             }
                             Err(reason) => *reason,
                         };
+                        eprintln!(
+                            "DIAG event of rule {id:?}: {:?}",
+                            prepared.as_ref().map(|p| p.0.commit_decision.applied())
+                        );
                         let mut prepared = prepared.unwrap_or_else(|reason| {
                             (
                                 EventOverlay::new(EventOutcome::Refused(RefusalReason::class(

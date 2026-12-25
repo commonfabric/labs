@@ -1553,6 +1553,27 @@ fn carries(message: &ServerMessage, part: &str) -> bool {
     sent.windows(part.len()).any(|bytes| bytes == part)
 }
 
+/// The texts in a message, for the report of a failure.
+fn texts_of(message: &ServerMessage) -> Vec<String> {
+    let bytes = message.encode().unwrap();
+    let mut texts = vec![String::new()];
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at..] {
+            [ch @ b' '..=b'~', 0, ..] => {
+                texts.last_mut().unwrap().push(ch.into());
+                at += 2;
+            }
+            _ => {
+                texts.push(String::new());
+                at += 1;
+            }
+        }
+    }
+    texts.retain(|text| text.len() > 3);
+    texts
+}
+
 /// What the page shows for each name, or why the server does not open it.
 fn private_texts(reply: &ServerMessage) -> String {
     if let ServerMessage::Refusal(refusal) = reply {
@@ -1915,9 +1936,10 @@ async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
         assert!(carries(&frame, &page), "{page}: {frame:?}");
         let limit = std::time::Duration::from_secs(8);
         while !carries(&frame, &sent) {
-            assert!(!carries(&frame, "sent "), "{page}: {frame:?}");
+            let last = texts_of(&frame);
+            assert!(!carries(&frame, "sent "), "{page}: {last:?}");
             let next = tokio::time::timeout(limit, socket::receive(&mut tab)).await;
-            frame = next.expect("the rule sends its event");
+            frame = next.unwrap_or_else(|_| panic!("{page}: the rule sends no event: {last:?}"));
         }
 
         let call = unit_event(&mut member, app, "note", n).await;
