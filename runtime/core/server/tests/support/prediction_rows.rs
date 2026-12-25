@@ -199,7 +199,7 @@ async fn another_person_does_not_get_a_row_that_lacks_its_private_field() {
 #[tokio::test]
 async fn a_branch_sends_a_row_only_to_a_person_who_may_read_each_field() {
     // The state lacks its private note, or has one that equals the title.
-    for item in ["s.title = note", "s.title = note; s.note = note"] {
+    for item in ["s.title = note", "s.note = note"] {
         let list = List::start(&source(STATE, "note?: Private<string>", item), "same").await;
         for (person, stored) in [(1, 1), (2, 0)] {
             let branch = list.fork(person).await;
