@@ -509,8 +509,9 @@ struct Welcome {
   were not confirmed and waits for the person. It never discards an
   unsettled event without one of the two. An engine client whose core
   cannot read a plan the server sends does the same, if the newest build
-  has another core. It does so at most once for each build, and otherwise
-  tells the person that the page needs a newer version.
+  has another core. Each page does so at most once for each build, and
+  otherwise tells the person that it needs another version. A page that
+  embeds a pattern gets this message as an error and shows it itself.
 - **CONN-22.** What a client keeps between sessions, and when it stops
   being usable, is this and nothing more:
 
@@ -524,6 +525,7 @@ struct Welcome {
 | Session-scope rows of a client instance | The instance's person discards them (REPLICA-36) |
   | A resolved identifier | Always, as a designation ([ADDR-14](18-addresses.md#resolution)). What a name resolved to is not kept |
   | The principal's role, and what a refusal said | Never. Each is asked again |
+  | Which builds a page loaded because its core could not read a plan | The tab closes |
   | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
 
   An engine client keeps these in its replica, which
@@ -633,7 +635,7 @@ struct Welcome {
   once. With storage unavailable, the client shows the three actions and
   does not reload until the person chooses. A client whose core refuses a
   plan with a section it does not know loads the newest build once. It
-  stays and shows a message when that build has the same core, or when the
+  stays and reports a message when that build has the same core, or when the
   build cannot read the plan either.
 - **T-CONN-11. A slow session.** A session stops reading while a space
   commits past the session's buffer. The session stays open, commits and

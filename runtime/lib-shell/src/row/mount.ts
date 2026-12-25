@@ -491,8 +491,9 @@ export interface MountOptions extends MountCallbacks {
   assets: PatternAssets;
 
   /**
-   * Receives a failure that does not end the mount, such as a render error.
-   * It defaults to `reportError`.
+   * Receives a failure that does not end the mount, such as a render error. If
+   * no build can read the pattern's plan, the element stays empty and only this
+   * error says why. It defaults to `reportError`.
    */
   onError?: (error: unknown) => void;
 

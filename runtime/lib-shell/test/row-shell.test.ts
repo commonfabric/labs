@@ -1430,8 +1430,11 @@ describe("Compiled-row shell", () => {
     });
 
     it("does nothing for a page that has closed", async () => {
-      expect(await handled(run(disk()).original, old, unreadable, false))
-        .toEqual([]);
+      const { original } = run(disk());
+      expect(await handled(original, old, unreadable, false)).toEqual([]);
+      // The page that follows it can still load the build.
+      expect(await handled(original)).toEqual(["update"]);
+      sessionStorage.clear();
       expect(await handled(run(disk(), true).original, old, unreadable, false))
         .toEqual([]);
     });

@@ -212,7 +212,7 @@ export class RowSession {
   readonly #principal: string;
   readonly #peer: RecoveryPeer;
   readonly #store: PendingEventsStore;
-  /** Names the builds that this tab has loaded to read a plan. */
+  /** Where the page keeps which builds it has loaded to read a plan. */
   readonly #tried: string;
   readonly #receipts = new Map<string, PromiseWithResolvers<EventOutcome>>();
   readonly #recovered = new Set<Recovered>();
@@ -466,37 +466,39 @@ export class RowSession {
         return report(error);
       }
       try {
-        const newer = await this.#hasNewerCore(core);
+        const build = await this.#newerBuild(core);
         if (!open()) return;
-        if (newer) await update();
-        else report(new Error(UNREADABLE));
+        if (!build) return report(new Error(UNREADABLE));
+        // A plan that no build can read must not reload the page forever.
+        sessionStorage.setItem(
+          this.#tried,
+          [...this.#builds(), build].join(" "),
+        );
+        await update();
       } catch (cause) {
         if (open()) report(new Error(UNREADABLE, { cause }));
       }
     };
   }
 
-  /**
-   * Whether the newest build has another browser core than the one at `core`.
-   * The answer is yes once for each build, so that a plan that no build can
-   * read does not reload the page forever.
-   */
-  async #hasNewerCore(core: string) {
+  /** The newest build, if it has another browser core and was not tried yet. */
+  async #newerBuild(core: string) {
     const { manifest } = await verifiedBuild(
       this.#deployment,
       this.#peer.buildScope,
     );
     const { pathname } = new URL(core, this.#deployment.base);
-    if (manifest.files.some((f) => f.name === CORE && f.path === pathname)) {
-      return false;
-    }
-    const tried = sessionStorage.getItem(this.#tried)?.split(" ") ?? [];
-    if (tried.includes(manifest.identifier)) return false;
-    sessionStorage.setItem(
-      this.#tried,
-      [...tried, manifest.identifier].join(" "),
+    const same = manifest.files.some((f) =>
+      f.name === CORE && f.path === pathname
     );
-    return true;
+    if (!same && !this.#builds().includes(manifest.identifier)) {
+      return manifest.identifier;
+    }
+  }
+
+  /** The builds that this page has loaded to read a plan. */
+  #builds() {
+    return sessionStorage.getItem(this.#tried)?.split(" ") ?? [];
   }
 
   /** Freezes submissions until replacement or a failed verification. */
