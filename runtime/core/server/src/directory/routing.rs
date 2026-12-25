@@ -17032,13 +17032,13 @@ export const Marks=pattern((s:PatternState<State>)=>{
     }
 
     /// The instance of another space that the tests of a list of instances name.
-    const BOARD: &str = r#"
+    const SIGN: &str = r#"
 import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
 interface State {n:Default<number,3>}
 const add=handler<void,State>((_,s)=>{s.n+=1;});
 export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
 
-    /// Installs `code` in one space and `BOARD` in another one, and calls `hang`
+    /// Installs `code` in one space and `SIGN` in another one, and calls `hang`
     /// with a reference to the board.
     async fn install_wall(
         directory: &super::super::Directory,
@@ -17046,7 +17046,7 @@ export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
         code: &str,
     ) -> HostResult<(RuleSpace, RuleSpace)> {
         let wall = RuleSpace::install(directory, peer, code, |_| {}).await?;
-        let board = RuleSpace::install_seeded(directory, peer, 9, BOARD, |_| {}).await?;
+        let board = RuleSpace::install_seeded(directory, peer, 9, SIGN, |_| {}).await?;
         let shared = &directory.shared;
         let mut turn = shared.turn(board.id).await?;
         turn.slot.wake(shared, board.id)?;
