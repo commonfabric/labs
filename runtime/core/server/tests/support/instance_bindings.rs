@@ -9597,6 +9597,12 @@ const rename = handler<AdmitsSender<{}>,State>((_,s)=>{s.renamed="yes";});
 export const Page = pattern((s:PatternState<State>)=>({title:s.title,renamed:s.renamed,rename:rename(s)}));
 "#;
 
+/// A card that says which role its viewer has. A handler cannot ask for a role itself.
+const RANKED: &str = r#"
+import {myRole,pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title,role:""+myRole()}));
+"#;
+
 /// A bound on what a session reads limits what the server sends it, and not what its
 /// handler reads, because the result stays in the space (IDENT-17). The handler can also
 /// decide with what it reads whether it calls a verb of another space. A session whose
@@ -9618,7 +9624,10 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
         SpaceVerb::Grant(person(3), Role::Reader),
     )
     .await;
-    // The third person reads the space of the page and not the other one.
+    // The second person may only send to the other space, and the third one reads the
+    // space of the page alone.
+    let grant = SpaceVerb::Grant(person(2), Role::Sender);
+    commit(&mut owner, middle, 200, grant).await;
     let bounds = [None, Some(vec![key(3).did().clone()]), Some(vec![])];
     let mut tabs = vec![];
     for reads in bounds {
@@ -9635,7 +9644,7 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
     let mut n = 4;
     let mut seen = vec![];
     for (name, space) in [("near", near), ("other space", middle)] {
-        let lock = pattern(&mut owner, space, PASSED, n).await;
+        let lock = pattern(&mut owner, space, RANKED, n).await;
         let card = instance(&mut owner, space, &lock, n + 1, &[("title", text("first"))]).await;
         let card = if space == near {
             Value::Ref(card.1)
@@ -9646,18 +9655,18 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
         let copies = |read| format!("s.log=isUnavailable({read})?\"withheld\":{read};");
         for (read, runs) in [
             ("title", copies("s.card.title")),
-            ("role", copies("myRole(s.card)")),
+            ("role", copies("s.card.role")),
             (
                 "call",
-                "if(!isUnavailable(myRole(s.card))) s.far.rename({});".into(),
+                "if(!isUnavailable(s.card.role)) s.far.rename({});".into(),
             ),
         ] {
             for editing in [false, true] {
-                let state = "card:InstanceRef<{title:string}>;
+                let state = "card:InstanceRef<{title:string;role:string}>;
                     far:InstanceRef<{renamed:string;rename:Verb<{}>}>";
                 let content = r#"<p>{s.log}</p><p>{s.far.renamed==="yes"?"called":"not yet"}</p>"#;
                 let page = owned_page(state, content, editing)
-                    .replace("import {", "import {type Verb,myRole,")
+                    .replace("import {", "import {type Verb,")
                     .replace("s.log=\"none\";", &runs);
                 let page = pattern(&mut owner, near, &page, n).await;
                 n += 1;
@@ -9681,7 +9690,7 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         shown = open(&server, 1, app, &page).await;
                     }
-                    let texts = ["first", "reader", "writer", "withheld", "empty", "called"];
+                    let texts = ["first", "sender", "writer", "withheld", "empty", "called"];
                     let mut texts: Vec<_> = texts
                         .into_iter()
                         .filter(|text| gives(&shown, text))
