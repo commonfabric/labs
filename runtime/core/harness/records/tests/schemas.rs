@@ -14,14 +14,16 @@ use std::{
 use commonfabric_core_address as address;
 use commonfabric_core_kernel as kernel;
 use harness_records::{
-    BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, CapturedCommand, Class, Confidentiality,
-    ConnectParams, ConnectionSecret, ContextReplacement, DescribedContextReplacement,
-    DescribedLimits, DescribedNetwork, Digest, EffectClass, Ending, Event, INDEX_FILE, Label,
-    Limits, LoopClass, LoopTool, METHODS, Message, NetworkPosture, Owed, PartContent, Profile,
-    ProfileOwed, PromptEvidence, PromptPart, PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS,
-    Request, ResultSchema, RunOutcome, SchemaPlace, SecretDigest, SentEvent, SentReport,
-    SentRunOutcome, ShownEvent, Snapshot, TerminalReport, ToolEffect, ToolOutcome, WithheldEvent,
-    WorkerResult, bundle, index, label::KERNEL_FORMS, reencode, schema_revisions,
+    Attachment, BUNDLE_FILE, CALLER_RECORD_MAX_BYTES, CallError, CapturedCommand, Class,
+    Confidentiality, ConnectParams, ConnectionSecret, ContextReplacement, Cut,
+    DescribedContextReplacement, DescribedLimits, DescribedNetwork, Digest, Disposition,
+    EffectClass, Ending, Event, INDEX_FILE, Label, Limits, LoopClass, LoopTool, METHODS, Message,
+    ModelView, NetworkPosture, Owed, PartContent, Profile, ProfileOwed, PromptEvidence, PromptPart,
+    PromptRole, RECORDS, REPEATABLE_PROFILE_FIELDS, ReportedSource, ReportedSources, Request,
+    ResultSchema, RunOutcome, SchemaPlace, SecretDigest, SentEvent, SentReport, SentRunOutcome,
+    ShownEvent, ShownOutcome, ShownView, Snapshot, SourceRead, TerminalReport, ToolCallOutcome,
+    ToolEffect, ToolOutcome, WithheldEvent, WorkerResult, bundle, index, label::KERNEL_FORMS,
+    reencode, schema_revisions,
 };
 use serde_json::{Value, json};
 use support::{Marks, Validator};
@@ -823,14 +825,15 @@ fn t_run_6_a_sent_event_is_the_stored_event_without_what_a_caller_is_never_sent(
         kinds.insert(event.body.kind());
 
         // The members the stored record has and the sent one lacks: the
-        // labels, each raw record, how a resource is found, the operator's
-        // detail of a failure, and the stamps of the event and of a report
-        // in it.
+        // labels, each raw record, how a resource is found, what a run read,
+        // the operator's detail of a failure, and the stamps of the event and
+        // of a report in it.
         let mut expected = document.clone();
         without_members(&mut expected, &["raw", "labels", "locator", "detail"]);
         expected.as_object_mut().unwrap().remove("schema");
         if let Some(report) = expected.pointer_mut("/body/report") {
             report.as_object_mut().unwrap().remove("schema");
+            report.as_object_mut().unwrap().remove("sources");
         }
         let sent = serde_json::to_value(SentEvent::Shown(Box::new(ShownEvent::from(&event))));
         let sent = sent.unwrap();
@@ -1068,11 +1071,12 @@ fn t_run_6_no_message_of_the_control_protocol_can_hold_what_an_export_alone_hold
 }
 
 #[test]
-fn t_run_6_a_sent_report_cannot_say_how_a_resource_is_found() {
+fn t_run_6_a_sent_report_cannot_say_how_a_resource_is_found_or_what_a_run_read() {
     let bundle = committed(BUNDLE_FILE);
     let reached = reachable(&bundle, &["SentEvent", "SentReport", "SessionResult"]);
     assert!(reached.contains("SentResource"));
     assert!(!reached.contains("Resource") && !reached.contains("CallResource"));
+    assert!(!reached.contains("ReportedSources") && !reached.contains("SourceRead"));
     let (_, members) = label_positions(&bundle, &reached);
     assert!(!members.contains("locator"));
 
@@ -1096,6 +1100,9 @@ fn t_run_6_a_sent_report_cannot_say_how_a_resource_is_found() {
         .map(String::as_str)
         .collect();
     assert_eq!(members, ["kind", "removal", "retention"]);
+    // It does not say what the run read.
+    assert!(event_with("/body/report/sources/listed/0")["body"]["report"].is_object());
+    assert_eq!(sent.pointer("/body/report/sources"), None);
 }
 
 //
@@ -2558,4 +2565,167 @@ fn agent_16_submit_result_says_that_it_ends_the_run_where_nothing_else_does() {
     let beside = LoopTool::SubmitResult.descriptor(&LoopTool::ALL);
     assert!(!beside.description.contains(ends));
     assert_eq!(alone.input_schema, beside.input_schema);
+}
+
+//
+// What a run read (TOOL-6, T-TOOL-18)
+//
+
+/// The outcome of the call `call`, which read `sources` and showed the model
+/// all that it returned.
+fn call_that_read(call: &str, label: &Label, sources: Vec<SourceRead>) -> ToolCallOutcome {
+    let event = event_with("/body/raw/outcome");
+    let mut outcome: ToolCallOutcome = serde_json::from_value(event["body"].clone()).unwrap();
+    outcome.record.call = call.into();
+    outcome.record.outcome = ShownOutcome {
+        disposition: Disposition::Ok,
+        view: Some(ShownView {
+            text: String::new(),
+            fields: None,
+            attachments: vec![],
+            cut: None,
+        }),
+    };
+    let raw = outcome.raw.as_mut().unwrap();
+    raw.label = Some(label.clone());
+    raw.outcome = Some(ToolOutcome {
+        view: Some(ModelView::default()),
+        sources,
+        ..ToolOutcome::of(Disposition::Ok)
+    });
+    outcome
+}
+
+/// Compares the list and not `left_out`, which counts the reads after the
+/// thousandth source. No example has that many, and one states a count only
+/// so that an example uses the member.
+#[test]
+fn t_tool_18_an_example_report_lists_what_the_outcomes_of_its_run_showed() {
+    let mut listed = 0;
+    for (session, events) in sessions() {
+        let mut runs: BTreeMap<&str, ReportedSources> = BTreeMap::new();
+        for event in &events {
+            let Some(run) = event["run"].as_str() else {
+                continue;
+            };
+            let read = runs.entry(run).or_default();
+            if event["kind"] == "tool-call-outcome" {
+                read.add(&serde_json::from_value(event["body"].clone()).unwrap());
+            }
+            if let Some(report) = event.pointer("/body/report") {
+                let report: TerminalReport = serde_json::from_value(report.clone()).unwrap();
+                assert_eq!(report.sources.listed, read.listed, "{session} {run}");
+                listed += read.listed.len();
+            }
+        }
+    }
+    assert!(listed >= 4);
+}
+
+#[test]
+fn t_tool_18_a_source_is_listed_once_for_each_label_with_the_calls_that_read_it() {
+    let hours = SourceRead::page("https://mill.example/hours".into(), Digest::of(b"07:00"));
+    let part = SourceRead {
+        whole: false,
+        ..hours.clone()
+    };
+    let notes = SourceRead::file("notes.md".into(), b"Twelve loaves of rye.");
+    let public = Label::default();
+    let private: Label = serde_json::from_value(json!({
+        "confidentiality": [[{ "user": "ada" }]], "integrity": []
+    }))
+    .unwrap();
+    let mut sources = ReportedSources::default();
+    assert!(sources.is_empty());
+
+    for (call, label, read) in [
+        ("first", &public, vec![part.clone()]),
+        ("second", &public, vec![hours.clone(), hours.clone()]),
+        ("third", &private, vec![part.clone(), notes.clone()]),
+    ] {
+        sources.add(&call_that_read(call, label, read));
+    }
+
+    let listed = |read: &SourceRead, label: &Label, calls: &[&str]| ReportedSource {
+        read: read.clone(),
+        label: Some(label.clone()),
+        calls: calls.iter().map(|call| (*call).into()).collect(),
+    };
+    assert_eq!(
+        sources,
+        ReportedSources {
+            listed: vec![
+                listed(&hours, &public, &["first", "second"]),
+                listed(&part, &private, &["third"]),
+                listed(&notes, &private, &["third"]),
+            ],
+            left_out: 0,
+        }
+    );
+}
+
+#[test]
+fn t_tool_18_a_source_is_whole_only_where_the_model_was_shown_all_that_was_read() {
+    type Change = fn(&mut ToolCallOutcome);
+    let cases: [(&str, Change, Option<bool>); 7] = [
+        ("all of it", |_| {}, Some(true)),
+        (
+            "a view that was cut",
+            |call| {
+                let view = call.record.outcome.view.as_mut().unwrap();
+                view.cut = Some(Cut {
+                    shown_bytes: 6,
+                    whole_bytes: 21,
+                });
+            },
+            Some(false),
+        ),
+        (
+            "an attachment that was left out",
+            |call| {
+                let returned = call.raw.as_mut().unwrap().outcome.as_mut().unwrap();
+                returned.view.as_mut().unwrap().attachments = vec![Attachment {
+                    digest: Digest::of(b"a photo"),
+                    media_type: "image/png".into(),
+                    bytes: 7,
+                }];
+            },
+            Some(false),
+        ),
+        (
+            "an outcome that was withheld",
+            |call| {
+                call.record.outcome.disposition = Disposition::Withheld {
+                    class: Class::authority(),
+                };
+            },
+            None,
+        ),
+        ("no view", |call| call.record.outcome.view = None, None),
+        ("no raw record", |call| call.raw = None, None),
+        (
+            "no provider that was invoked",
+            |call| call.raw.as_mut().unwrap().outcome = None,
+            None,
+        ),
+    ];
+    for (case, change, whole) in cases {
+        let notes = SourceRead::file("notes.md".into(), b"Twelve loaves of rye.");
+        let mut call = call_that_read("read", &Label::default(), vec![notes]);
+        change(&mut call);
+        let mut sources = ReportedSources::default();
+        sources.add(&call);
+        let listed: Vec<_> = sources.listed.iter().map(|s| s.read.whole).collect();
+        assert_eq!(listed, Vec::from_iter(whole), "{case}");
+    }
+}
+
+#[test]
+fn t_tool_18_a_report_counts_the_reads_after_its_thousandth_source() {
+    let read = (0..1002)
+        .map(|n| SourceRead::file(format!("{n}.md"), b"rye"))
+        .collect();
+    let mut sources = ReportedSources::default();
+    sources.add(&call_that_read("read", &Label::default(), read));
+    assert_eq!((sources.listed.len(), sources.left_out), (1000, 2));
 }
