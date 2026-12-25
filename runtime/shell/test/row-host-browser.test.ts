@@ -233,10 +233,7 @@ interface Network {
   /** Sessions that opened with this chain receive nothing more. */
   silent?: string;
 
-  /**
-   * The server is lost as soon as a session that opened with this chain sends
-   * its first request.
-   */
+  /** Each session that opens with this chain is lost at its first request. */
   lost?: string;
 
   /** Called for each socket that closed for that reason. */
@@ -286,7 +283,6 @@ async function routeSessions(page: Page, server: string, network: Network) {
     };
     route.onMessage((message) => {
       if (session.kind && session.chain === network.lost) {
-        network.down = true;
         closed();
         route.close();
         upstream.close();
@@ -589,7 +585,6 @@ async function drive(page: Page) {
           );
         await heard(false);
         network.lost = undefined;
-        network.down = false;
         await heard(true);
         await kept(6);
         expect(await page.evaluate(() => host.errors)).toEqual([]);
