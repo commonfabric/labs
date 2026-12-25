@@ -1,16 +1,16 @@
 [
     {
         "pulls": [
-            11334
+            11064
         ],
         "kinds": [
-            "clippy",
             "previous deployment",
+            "clippy",
             "rust 1/2",
             "rust 2/2"
         ],
         "previous": [
-            "ca9613eeaa"
+            "a138c4a3e7"
         ]
     }
 ]
