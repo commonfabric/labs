@@ -595,12 +595,13 @@ describe("run", () => {
       const reported: string[] = [];
       deps.spawn = ((spawn) => (command, options) => {
         // An instrumented test binary writes its profile as it runs. This one
-        // also builds a program again, as Cargo does it.
+        // also builds a program again, as Cargo does it, and removes another.
         if (command === binaryOf(LIB) && options.args?.[0] === "adds") {
           Deno.mkdirSync(profiles, { recursive: true });
           Deno.writeTextFileSync(path.join(profiles, "1.profraw"), "");
           Deno.removeSync(programOf(machine, "server"));
           Deno.writeTextFileSync(programOf(machine, "server"), "server again");
+          Deno.removeSync(programOf(machine, "helper"));
         }
         if (command.endsWith("llvm-cov")) {
           for (const arg of options.args?.slice(-7) ?? []) {
@@ -614,7 +615,8 @@ describe("run", () => {
       const plan = await planFile(machine, {
         targets: [planned(LIB), planned(OTHER)],
         coverage: [{ directory, units: [LIB] }],
-        builds: [{ bins: ["helper"], units: [LIB] }],
+        // Two steps can build the same program.
+        builds: [1, 2].map(() => ({ bins: ["helper"], units: [LIB] })),
       });
       expect(await main([plan], deps)).toBe(0);
       const wrapper = path.join(machine.work, "target/instrument-coverage");
@@ -649,7 +651,7 @@ describe("run", () => {
         [binaryOf(LIB), path.join(profiles, "%p-%m.profraw")],
         [binaryOf(OTHER), unmeasured],
       ]));
-      // A program that a test builds itself is the measured one too.
+      // A program that a test builds itself is instrumented too.
       for (const { env } of tests) {
         expect(env.RUSTC_WORKSPACE_WRAPPER).toBe(wrapper);
       }

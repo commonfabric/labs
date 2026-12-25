@@ -173,8 +173,9 @@ interface Program {
   serves: ReadonlySet<string>;
 
   /**
-   * The binary as the build left it. A later build that a test runs, or
-   * another step of the plan, can put a different one at `executable`.
+   * Another link to the binary as the build left it, where the batch measures
+   * anything. A later build, by the plan or by a test, can put a different
+   * binary at `executable`.
    */
   kept?: string;
 }
@@ -287,6 +288,10 @@ class Batch {
    */
   #unmeasured: string | undefined;
 
+  /** The links `#keep()` made, by the file each names, and their directory. */
+  readonly #kept = new Map<string, string>();
+  #keptIn: string | undefined;
+
   /** How the batch runs a command to completion, as an `Exec` does. */
   readonly #exec: Exec = async (command, args, options = {}) => {
     const result = await this.#output(command, {
@@ -359,6 +364,10 @@ class Batch {
       }
     } catch (error) {
       if (this.#stopped === undefined) throw error;
+    } finally {
+      if (this.#keptIn !== undefined) {
+        await Deno.remove(this.#keptIn, { recursive: true });
+      }
     }
     if (this.#stopped !== undefined) return 128 + SIGNAL_NUMBERS[this.#stopped];
     const { passed, failed, skipped } = this.#tally;
@@ -583,7 +592,7 @@ class Batch {
           serves,
           ...wrapper === undefined
             ? {}
-            : { kept: await this.#keep(executable) },
+            : { kept: await this.#keep(executable, toolchain) },
         });
       }
     }
@@ -603,7 +612,8 @@ class Batch {
     }
     const build = builtFrom(this.#plan.targets, messages, exited, {
       CARGO: cargo,
-      // A program that a test builds itself is measured too.
+      // A program that a test builds itself is instrumented too, so the report
+      // can read it where the batch built one there before.
       ...instrumented(wrapper),
       ...rustupToolchain(toolchain.sysroot),
       ...this.#searchPath(
@@ -613,7 +623,7 @@ class Batch {
     });
     if (wrapper !== undefined) {
       for (const program of build.started) {
-        program.kept = await this.#keep(program.executable);
+        program.kept = await this.#keep(program.executable, toolchain);
       }
     }
     for (const step of started) build.started.push(step);
@@ -621,19 +631,22 @@ class Batch {
   }
 
   /**
-   * Keeps `executable` for the coverage report as it is now, and returns where.
-   * Cargo replaces a binary by removing it, so a link goes on naming the one it
-   * was made of.
+   * Links to `executable` as it is now, for the coverage report, and returns
+   * the link's path. Cargo replaces a binary by removing it, so the link goes
+   * on naming this one. It is in the target directory, because no link reaches
+   * across file systems, or across two mounts of one.
    */
-  async #keep(executable: string): Promise<string> {
-    const kept = path.join(this.#scratch, "programs", crypto.randomUUID());
-    await Deno.mkdir(path.dirname(kept), { recursive: true });
-    try {
-      await Deno.link(executable, kept);
-    } catch {
-      // The scratch directory may be on another file system.
-      await Deno.copyFile(executable, kept);
-    }
+  async #keep(executable: string, toolchain: Toolchain): Promise<string> {
+    const { ino, dev } = await Deno.stat(executable);
+    const known = this.#kept.get(`${dev}/${ino}`);
+    if (known !== undefined) return known;
+    this.#keptIn ??= await Deno.makeTempDir({
+      dir: toolchain.targetDirectory,
+      prefix: "kept-programs-",
+    });
+    const kept = path.join(this.#keptIn, String(this.#kept.size));
+    await Deno.link(executable, kept);
+    this.#kept.set(`${dev}/${ino}`, kept);
     return kept;
   }
 
@@ -839,9 +852,7 @@ class Batch {
       for (const { executable, serves, kept } of build.started) {
         if (!units.some((unit) => serves.has(unit))) continue;
         if (kept !== undefined) objects.add(kept);
-        if (kept === undefined || !await sameFile(executable, kept)) {
-          objects.add(executable);
-        }
+        if (await replaced(executable, kept)) objects.add(executable);
       }
       const written: string[] = [];
       for (const unit of units) {
@@ -889,10 +900,21 @@ function rustupToolchain(sysroot: string): Record<string, string> {
     : {};
 }
 
-/** Whether two paths name one file. */
-async function sameFile(a: string, b: string): Promise<boolean> {
-  const [one, other] = await Promise.all([Deno.stat(a), Deno.stat(b)]);
-  return one.ino === other.ino && one.dev === other.dev;
+/**
+ * Whether `executable` is there and is another file than `kept`. A test that
+ * was stopped while Cargo built can leave none.
+ */
+async function replaced(
+  executable: string,
+  kept: string | undefined,
+): Promise<boolean> {
+  if (!await exists(executable, { isFile: true })) return false;
+  if (kept === undefined) return true;
+  const [now, before] = await Promise.all([
+    Deno.stat(executable),
+    Deno.stat(kept),
+  ]);
+  return now.ino !== before.ino || now.dev !== before.dev;
 }
 
 /** What makes Cargo instrument the workspace's crates, where there is a wrapper. */
