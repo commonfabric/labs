@@ -809,7 +809,7 @@ impl BrowserBindings {
                     continue;
                 }
                 if self.installations.contains_key(&edge.instance)
-                    && let Some(provider) = self.programs.get(&PlanHash(edge.provider))
+                    && let Some(provider) = self.programs.get(PlanHash(edge.provider))
                 {
                     self.promote_exports(
                         store,
@@ -824,31 +824,24 @@ impl BrowserBindings {
         Ok(())
     }
 
-    /// Loads the state of this space's instances that references of these
-    /// pages can lead to, for the pages that show a value of another instance.
+    /// Loads the state of this space's instances that references of a page can
+    /// lead to, if the page shows a value of another instance.
     /// A projection reads an ordinary list from the store, but only the image
     /// completes inputs and personal or collaborative fields. An instance of any
     /// accepted pattern can be the next target, if its plan is the one that this
     /// engine holds for its lineage.
-    pub(super) fn promote_neighbors<'a>(
+    pub(super) fn promote_neighbors(
         &self,
         image: &mut MemoryImage,
         store: &Store,
-        demands: impl IntoIterator<Item = &'a Demand>,
+        demand: &Demand,
     ) -> HostResult<()> {
-        let mut pending = BTreeSet::new();
-        for demand in demands {
-            let page = &demand.subscription;
-            if demand.reads_members {
-                pending.extend(&demand.children);
-            } else if !demand.shows_exports
-                || !self.has_instances(page.instance.as_slice().try_into()?)
-            {
-                continue;
-            }
-            pending.insert(page.plan);
-        }
-        if pending.is_empty() {
+        let page = &demand.subscription;
+        let mut pending = BTreeSet::from([page.plan]);
+        if demand.reads_members {
+            pending.extend(&demand.children);
+        } else if !demand.shows_exports || !self.has_instances(page.instance.as_slice().try_into()?)
+        {
             return Ok(());
         }
         let mut inputs = BTreeMap::<_, BTreeSet<_>>::new();
@@ -925,7 +918,7 @@ impl BrowserBindings {
             }
             let (Some(state), Some(program)) = (
                 self.installations.get(&edge.instance),
-                self.programs.get(&PlanHash(edge.provider)),
+                self.programs.get(PlanHash(edge.provider)),
             ) else {
                 break None;
             };
@@ -1228,7 +1221,7 @@ impl BrowserBindings {
         for edge in self.instance_inputs(policy.instance) {
             let reader = self
                 .programs
-                .get(&PlanHash(edge.consumer))
+                .get(PlanHash(edge.consumer))
                 .ok_or("Missing consumer declaration")?;
             let input = InputId(edge.input);
             let name = reader.input_name(input).ok_or("Missing instance input")?;
@@ -1265,7 +1258,7 @@ impl BrowserBindings {
             if !parent.dictionary.can_access_id(caller.clearance(), &mark)? {
                 continue;
             }
-            if depth >= 12 {
+            if depth >= DEPTH {
                 return Err("Instance reference depth exceeded".into());
             }
             // The readers of the instance's space or the label of its existence,
@@ -1366,7 +1359,7 @@ impl BrowserBindings {
             let contract = &consumer.interface.requires[&interface];
             let delegated = self
                 .programs
-                .get(&PlanHash(edge.provider))
+                .get(PlanHash(edge.provider))
                 .is_some_and(|p| p.declaration().plan.interface.delegate.is_some());
             let mut sources = BTreeMap::new();
             let unavailable_field = |parent: &mut world::Projection, field, path| {
@@ -1384,7 +1377,7 @@ impl BrowserBindings {
                 let passed = self.field_provider(edge, "[UI]", &reach)?;
                 let view = passed
                     .owner
-                    .and_then(|owner| self.programs.get(&PlanHash(owner.provider)))
+                    .and_then(|owner| self.programs.get(PlanHash(owner.provider)))
                     .map(|p| crate::http::web_view(&p.declaration().plan).is_some());
                 let known = passed_on(&mut parent.dictionary, &audience, passed.label)?;
                 composition::Frame::project_view(&mut parent.world, id, interface, &known, view);
@@ -1417,7 +1410,7 @@ impl BrowserBindings {
                     HostResult::Ok(())
                 };
                 let provider_id = Id::from_bytes(edge.instance);
-                let Some(provider) = self.programs.get(&PlanHash(edge.provider)).filter(|_| {
+                let Some(provider) = self.programs.get(PlanHash(edge.provider)).filter(|_| {
                     self.directory_instances
                         .as_ref()
                         .is_some_and(|live| live.contains(&provider_id))
@@ -1643,13 +1636,58 @@ impl projection::Read<'_> {
     }
 }
 
+/// Instances between a page and the last one that it reads through the others.
+const DEPTH: usize = 12;
+
+/// The declarations of the installed plans. A lock is parsed when a page first
+/// reads an instance of its plan.
+#[derive(Default)]
+pub(super) struct Programs(BTreeMap<PlanHash, InstalledProgram>);
+
+struct InstalledProgram {
+    assets: Arc<PlanAssets>,
+    lock: Arc<[u8]>,
+    program: std::sync::OnceLock<Option<crate::directory::application::Program>>,
+}
+
+impl Programs {
+    pub fn get(&self, hash: PlanHash) -> Option<&crate::directory::application::Program> {
+        let declared = self.0.get(&hash)?;
+        let parse = || {
+            crate::directory::application::Program::installed(
+                declared.assets.clone(),
+                hash,
+                &declared.lock,
+            )
+        };
+        declared.program.get_or_init(parse).as_ref()
+    }
+
+    /// Takes the installed plans with their locks. A plan that stays with the
+    /// same lock is not parsed again.
+    pub fn replace(&mut self, assets: &Arc<PlanAssets>, current: BTreeMap<PlanHash, Arc<[u8]>>) {
+        let mut before = std::mem::take(&mut self.0);
+        self.0 = current
+            .into_iter()
+            .map(|(hash, lock)| {
+                let kept = before.remove(&hash).filter(|d| d.lock == lock && Arc::ptr_eq(&d.assets, assets));
+                let declared = kept.unwrap_or_else(|| InstalledProgram {
+                    assets: assets.clone(),
+                    lock,
+                    program: Default::default(),
+                });
+                (hash, declared)
+            })
+            .collect();
+    }
+}
+
 /// Reads the instances of the reader's own space for one projection.
 pub(super) struct Neighbors<'a, 'r> {
     read: &'a projection::Read<'r>,
     worlds: &'a mut Worlds,
     demand: &'a mut Demand,
     depth: usize,
-    programs: BTreeMap<PlanHash, crate::directory::application::Program>,
 }
 
 impl<'a, 'r> Neighbors<'a, 'r> {
@@ -1669,7 +1707,6 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             worlds,
             demand,
             depth,
-            programs: BTreeMap::new(),
         }
     }
 
@@ -1738,14 +1775,15 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             worlds,
             demand,
             depth,
-            programs,
-            ..
         } = self;
         let host = read.host;
         let visible =
             |id| crate::describe::visible(read.store, read.actor.principal, read.labels, id);
-        if *depth >= 12 || !visible(id) {
+        if !visible(id) {
             return Ok(false);
+        }
+        if *depth >= DEPTH {
+            return Err("Instance reference depth exceeded".into());
         }
         let contract = &reader.interface.requires[&interface];
         if contract.outputs.is_empty() && !contract.has_member_queries() {
@@ -1762,14 +1800,6 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             return Ok(false);
         };
         let hash = directory.plan;
-        if !host.programs.contains_key(&hash) && !programs.contains_key(&hash) {
-            let lock = directory.lock.as_deref().ok_or("Missing provider lock")?;
-            let program =
-                crate::directory::application::Program::installed(host.assets.clone(), hash, lock)
-                    .ok_or("Missing provider declaration")?;
-            programs.insert(hash, program);
-        }
-        let program = |hash: &PlanHash| host.programs.get(hash).or_else(|| programs.get(hash));
         let source = columns::Source::Store(read.store);
         let existence = instance_existence(source, read.labels, id, labels)?;
         let reach = host.reach(read.actor, read.policy.time, read.labels, source, &visible);
@@ -1781,7 +1811,8 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             interface: interface.0,
             label: 0,
         };
-        let plan = program(&hash).ok_or("Missing provider")?.declaration().plan;
+        let program = host.programs.get(hash).ok_or("Missing provider")?;
+        let plan = program.declaration().plan;
         let mut missing = Vec::new();
         let owners = if plan.interface.delegate.is_some() {
             let owners = host.member_owners(&edge, contract, reader, &reach)?;
@@ -1798,7 +1829,8 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         };
         world.member_queries.remove(&(id, interface));
         for (owner, path, members) in owners {
-            let provider = program(&PlanHash(owner.provider)).ok_or("Missing provider")?;
+            let provider = host.programs.get(PlanHash(owner.provider));
+            let provider = provider.ok_or("Missing provider")?;
             let declaration = provider.declaration();
             let projected = host.provider_frame(
                 &declaration.plan,
@@ -1816,6 +1848,18 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 Some(read),
             )?;
             let Some((frame, mut guard, role)) = projected else {
+                if plan.interface.delegate.is_none() {
+                    // A contract with nothing but methods has no field that says so.
+                    crate::directory::application::unavailable_instance(
+                        world,
+                        reader,
+                        id,
+                        interface,
+                        existence,
+                        UnavailableReason::Refused,
+                    );
+                    return Ok(true);
+                }
                 missing.extend(
                     members
                         .fields
@@ -1866,7 +1910,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             let passed = host.field_provider(&edge, "[UI]", &reach)?;
             let owner = passed
                 .owner
-                .and_then(|owner| program(&PlanHash(owner.provider)));
+                .and_then(|owner| host.programs.get(PlanHash(owner.provider)));
             let shown = owner.map(|p| crate::http::web_view(&p.declaration().plan).is_some());
             (passed_on(labels, &existence, passed.label)?, shown)
         } else {

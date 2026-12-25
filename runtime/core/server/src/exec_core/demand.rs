@@ -765,7 +765,7 @@ impl Demand {
 /// the view that is drawn of it and all the views that this one can show.
 fn drawn_parts(
     assets: &PlanAssets,
-    page: &VerifiedPlan,
+    page: &commonfabric_core_exec::VerifiedPlan,
     places: BTreeSet<SubPlanUseId>,
 ) -> HostResult<BTreeMap<(PlanHash, ViewId), BTreeSet<ViewId>>> {
     let mut drawn = BTreeMap::new();
@@ -797,7 +797,7 @@ fn drawn_parts(
 /// The patterns that a page can draw at one place, each with its view there.
 fn drawn_at(
     assets: &PlanAssets,
-    plan: &VerifiedPlan,
+    plan: &commonfabric_core_exec::VerifiedPlan,
     place: SubPlanUseId,
 ) -> HostResult<Vec<(PlanHash, ViewId)>> {
     let mut drawn = Vec::new();

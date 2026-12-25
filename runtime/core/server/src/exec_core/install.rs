@@ -578,7 +578,6 @@ impl BrowserBindings {
             state.bound = seed::bound_columns(&state.inputs, &bindings.unwrap_or_default());
         }
         self.reference_consumers.clear();
-        self.programs.clear();
         let mut locks = BTreeMap::new();
         for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
             let Some(instance) = store.read(|s| s.instance(view.instance_id))? else {
@@ -686,22 +685,27 @@ impl BrowserBindings {
             .values()
             .filter_map(|s| s.selection.directory.as_ref())
             .flat_map(|d| {
-                d.instances()
+                let bound = d.instances();
+                bound
                     .flat_map(|e| [PlanHash(e.consumer), PlanHash(e.provider)])
+                    .chain([d.plan])
             })
             .collect::<BTreeSet<_>>();
+        let mut current = BTreeMap::new();
         for hash in plans {
-            if let Some(asset) = self.assets.root(hash)
-                && let Some(lock) = space.lineage_lock(asset.installed.verified().header.lineage)?
-                && let Some(program) = crate::directory::application::Program::installed(
-                    self.assets.clone(),
-                    hash,
-                    &lock,
-                )
-            {
-                self.programs.insert(hash, program);
+            let Some(asset) = self.assets.root(hash) else {
+                continue;
+            };
+            let lineage = asset.installed.verified().header.lineage;
+            let lock = match locks.get(&lineage) {
+                Some(lock) => lock.clone(),
+                None => space.lineage_lock(lineage)?.map(Into::into),
+            };
+            if let Some(lock) = lock {
+                current.insert(hash, lock);
             }
         }
+        self.programs.replace(&self.assets, current);
         Ok(())
     }
 
