@@ -551,16 +551,18 @@ impl Peer {
     }
 
     /// Makes the events after place `order` wait until `event` comes again. If
-    /// they wait for an earlier event already, it stays that one.
-    fn await_repeat_at(&self, space: SpaceId, event: &[u8], order: u64) {
+    /// they wait for an earlier event already, it stays that one. An event that
+    /// came again and has to wait once more keeps its first place.
+    fn await_repeat_at(&self, space: SpaceId, event: &[u8], mut order: u64) {
         let now = std::time::Instant::now();
         let mut repeats = self.repeats.lock().unwrap();
         repeats.retain(|_, repeat| now < repeat.until);
-        if repeats
-            .get(&space)
-            .is_some_and(|repeat| repeat.event != event && repeat.order < order)
-        {
-            return;
+        if let Some(repeat) = repeats.get(&space) {
+            if repeat.event == event {
+                order = order.min(repeat.order);
+            } else if repeat.order < order {
+                return;
+            }
         }
         let repeat = Repeat {
             event: event.to_vec(),
@@ -7244,8 +7246,11 @@ pub(super) mod tests {
         peer.await_repeat_at(space, &first, 11);
         peer.await_repeat_at(space, &later, 12);
         assert!(peer.awaits_repeat(space, &later, 13));
-        assert!(!peer.awaits_repeat(space, &first, 14));
-        assert!(!peer.awaits_repeat(space, &later, 15));
+        // It keeps its place if it comes again and finds no room.
+        peer.await_repeat_at(space, &first, 14);
+        assert!(peer.awaits_repeat(space, &later, 13));
+        assert!(!peer.awaits_repeat(space, &first, 15));
+        assert!(!peer.awaits_repeat(space, &later, 16));
         Ok(())
     }
 
