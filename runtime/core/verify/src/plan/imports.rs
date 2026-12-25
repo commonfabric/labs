@@ -196,6 +196,9 @@ fn compatible(
 #[derive(Clone, Copy, PartialEq)]
 enum Contracts {
     Compare,
+    /// Compares what a pattern reference asks of whoever gets it. Each use of an
+    /// instance checks what it needs of it.
+    Patterns,
     /// Each use of a stored reference checks what it needs of it (XSPACE-37).
     CheckAtUse,
 }
@@ -341,8 +344,8 @@ fn shape(
             TypeDef::Reference {
                 kind: RefKind::Instance { .. },
             },
-        )
-        | (
+        ) if pairs.contracts != Contracts::Compare => {}
+        (
             TypeDef::Reference {
                 kind: RefKind::PatternRef { .. },
             },
@@ -933,17 +936,35 @@ impl PlanSchema<'_> {
         .unwrap_or(false)
     }
 
+    /// Checks that a verb which takes the type `local` can take an argument of the
+    /// type `remote` from `sender`. The interface that the sender names for an
+    /// instance can lack a field that this plan reads: the instance can give it all
+    /// the same, and otherwise only that field is missing.
+    pub fn accepts_argument(&self, local: TypeId, sender: &PlanSchema<'_>, remote: TypeId) -> bool {
+        self.compares(local, sender, remote, Contracts::Patterns)
+    }
+
     /// Checks that a stored value of the type `local` is one of the type `remote`
     /// of the next version. The contract of an instance or a pattern that the value
     /// refers to can be another one.
     pub fn keeps_stored(&self, local: TypeId, next: &PlanSchema<'_>, remote: TypeId) -> bool {
+        self.compares(local, next, remote, Contracts::CheckAtUse)
+    }
+
+    fn compares(
+        &self,
+        local: TypeId,
+        other: &PlanSchema<'_>,
+        remote: TypeId,
+        contracts: Contracts,
+    ) -> bool {
         alike(
             &mut TypePairs::new(),
             &schema::Budget::default(),
             (self.plan, local),
-            (next.plan, remote),
+            (other.plan, remote),
             true,
-            Contracts::CheckAtUse,
+            contracts,
         )
         .unwrap_or(false)
     }

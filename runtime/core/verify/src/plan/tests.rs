@@ -7670,6 +7670,10 @@ fn what_a_reader_supplies_is_compared_the_other_way_round() {
         assert_eq!(accepts(card), gives, "{fields:?}");
         assert_eq!(accepts(kind), takes, "{fields:?} {note:?}");
         assert_eq!(accepts(peer), takes || note.is_some(), "{fields:?}");
+        // A verb can be sent any instance, and a pattern whose inputs it can name.
+        let takes = |ty| reader.accepts_argument(ty, &other, ty);
+        assert!(takes(card) && takes(peer), "{fields:?}");
+        assert_eq!(takes(kind), note != Some(false), "{fields:?} {note:?}");
     }
 }
 

@@ -1079,7 +1079,7 @@ impl Declaration<'_> {
             |field, other| {
                 field.requires_integrity.is_none()
                     && other.requires_integrity.is_none()
-                    && self.plan.accepts_export(field.ty, &source.plan, other.ty)
+                    && self.plan.accepts_argument(field.ty, &source.plan, other.ty)
             },
         )
     }

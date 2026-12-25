@@ -207,6 +207,35 @@ async fn a_stored_instance_can_give_less_than_its_page_asks() {
     assert_eq!(room.page(["Ann", "Bob"]).await, [2, 2]);
 }
 
+/// Another source can declare less of a card than the page asks for, when it calls
+/// a verb of the page with one. The call does not compare the two declarations.
+#[tokio::test]
+async fn a_call_can_bring_an_instance_that_gives_less() {
+    const SENDER: &str = r#"
+import {handler,pattern,UI,type InstanceRef,type JSX,type PatternState,type Verb} from "@commonfabric/pattern-language";
+interface Shown {title:string;[UI]:JSX.Element}
+type State = {to:InstanceRef<{keep:Verb<{card:InstanceRef<Shown>}>}>;card:InstanceRef<Shown>};
+const send = handler<void,State>((_,{to,card})=>{to.keep({card});});
+export const Page = pattern((s:PatternState<State>)=>({send:send(s),[UI]:<p>{s.card}</p>}));
+"#;
+    let less = PEER.replace("note:\"note of \"+s.name,", "");
+    let mut room = Room::new(PEER).await;
+    assert!(room.save(&with_notes()).await);
+    let n = room.next();
+    let lock = pattern(&mut room.owner, room.space, SENDER, n).await;
+    // The second card has the note, although the sender does not declare it.
+    for (source, name) in [(less.as_str(), "Bob"), (PEER, "Ann")] {
+        let card = room.peer(room.space, source, name).await;
+        let n = room.next();
+        let bound = [("to", Value::Ref(room.app.1)), ("card", Value::Ref(card.1))];
+        let sender = instance(&mut room.owner, room.space, &lock, n, &bound).await;
+        let n = room.next();
+        call(&mut room.owner, sender, "send", n, vec![]).await;
+        assert_eq!(room.read("cards", [name]).await, [1]);
+    }
+    assert_eq!(room.page(["Ann", "Bob"]).await, [2, 2]);
+}
+
 #[tokio::test]
 async fn a_source_cannot_ask_more_than_a_bound_instance_gives() {
     let less = PEER.replace("note:\"note of \"+s.name,", "");

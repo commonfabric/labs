@@ -1270,7 +1270,7 @@ pub fn accepts_arguments(
     received: Arguments<'_>,
 ) -> bool {
     accepts_arguments_with(old, sent, next, received, |other, ty| {
-        accepts_field(next, other, old, ty)
+        presence_and_evidence(next, other, old, ty) && next.accepts_argument(other.ty, old, ty.ty)
     })
 }
 
