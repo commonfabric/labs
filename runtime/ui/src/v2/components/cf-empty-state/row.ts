@@ -26,10 +26,6 @@ export class RowCFEmptyState extends BaseElement {
       [name="icon"] {
         font-size: var(--cf-font-size-2xl, 1.5rem);
       }
-
-      :host([hidden]) {
-        display: none;
-      }
     `,
   ];
 
