@@ -13057,6 +13057,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         };
         let deadline = crate::lifecycle::now() / 1000 + 60;
         let receipt = call::Outcome {
+            not_kept: false,
             observation: matches!(change, BranchChange::Timed).then(|| {
                 Box::new(call::ObservationLabel {
                     id: 0,
