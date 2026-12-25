@@ -2254,15 +2254,16 @@ impl BrowserBindings {
                     });
                     // An event can bring a value of the tab and change no row.
                     let named = self.names_removed(peer.actor);
-                    let moved = moved || named && demand.chosen != demand.chosen(plan);
-                    // The person may have got or lost access to such a row.
-                    let moved = moved
-                        || named
-                            && !demand.chosen.is_empty()
-                            && peer.recipient.policy(sub).is_none_or(|shown| {
-                                shown.viewer_role != policy.viewer_role
-                                    || shown.position != policy.position
-                            });
+                    let mut moved = moved || named && demand.chosen != demand.chosen(plan);
+                    // What the person may read can change without a change of a row.
+                    if named && !moved && !demand.chosen.is_empty() {
+                        let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
+                        let knows = self.knows(peer.actor, &peer.session, &policy, labels)?;
+                        for id in &demand.chosen {
+                            let gone = shown.removed.contains(&Id::from_bytes(*id));
+                            moved |= gone == demand.finds(root, plan, &viewer, &knows, id)?;
+                        }
+                    }
                     if !demand.targets.is_empty() && !moved {
                         let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
                         policy.removed.clone_from(&shown.removed);

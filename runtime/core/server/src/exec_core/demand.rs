@@ -915,6 +915,29 @@ impl Demand {
         named.chain(carried).copied().collect()
     }
 
+    /// Whether this reader finds the row `id` through a reference.
+    pub fn finds(
+        &self,
+        root: &image::Root,
+        plan: &ExecutablePlan,
+        reader: &Reader,
+        knows: &impl Fn(u32) -> bool,
+        id: &[u8; 32],
+    ) -> HostResult<bool> {
+        for &relation in self.targets.iter().chain(&self.relations) {
+            let source = root
+                .relation(key(plan, relation))
+                .ok_or("Missing support relation")?;
+            let row = source.slot(id).and_then(|slot| source.row(slot));
+            if row.is_some_and(|row| {
+                reader.visible(plan, relation, &row) && knows(row.labels.existence)
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The rows that optional references in `rows` and in the values of the
     /// tab name and that this reader does not find. Only the browser evaluates
     /// some views, and it lacks a row for other reasons too.
@@ -945,17 +968,7 @@ impl Demand {
         }
         let mut removed = vec![];
         for id in named {
-            let mut found = false;
-            for &relation in self.targets.iter().chain(&self.relations) {
-                let source = root
-                    .relation(key(plan, relation))
-                    .ok_or("Missing support relation")?;
-                let row = source.slot(&id).and_then(|slot| source.row(slot));
-                found |= row.is_some_and(|row| {
-                    reader.visible(plan, relation, &row) && knows(row.labels.existence)
-                });
-            }
-            if !found {
+            if !self.finds(root, plan, reader, &knows, &id)? {
                 removed.push(Id::from_bytes(id));
             }
         }
