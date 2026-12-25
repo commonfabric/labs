@@ -212,11 +212,24 @@ pub(super) async fn open_with_features(
     (socket, token)
 }
 
+/// Opens a session whose signer acts through the encoded delegations.
+#[allow(dead_code)]
+pub(super) async fn open_with_chain(
+    url: String,
+    signer: u8,
+    kind: ClientKind,
+    chain: &[Vec<u8>],
+) -> (Socket, [u8; 32]) {
+    let understands = vec!["base".into()];
+    let (socket, token, _) = open_session(url, signer, kind, chain, None, understands).await;
+    (socket, token)
+}
+
 async fn open_session(
     url: String,
     signer: u8,
     kind: ClientKind,
-    delegations: &[Vec<u8>],
+    chain: &[Vec<u8>],
     reads_for: Option<&[u8]>,
     understands: Vec<String>,
 ) -> (
@@ -242,7 +255,7 @@ async fn open_session(
         chain,
         grant: reads_for,
         keys,
-    } = detach(delegations, reads_for);
+    } = detach(chain, reads_for);
     let reads_for = reads_for.as_deref();
     let open = Control::Open(Open {
         kind,
