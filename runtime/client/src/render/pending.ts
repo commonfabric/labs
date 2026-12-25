@@ -78,19 +78,24 @@ export class PendingDisplays {
     };
   }
 
-  /** Captures checked hole values before a review can outlive the gesture. */
+  /**
+   * Captures checked hole values before a review can outlive the gesture, and
+   * returns whether the control supplies a display.
+   */
   capture(event: RenderEvent, element: DomElement) {
     const source = this.#controls.get(element);
-    if (!source || !this.#ordinary(element)) return;
+    if (!source || !this.#ordinary(element)) return false;
     const group = source.read("data-pending-group");
     const text = source.read("data-pending-text");
-    if (!group || text === undefined) return;
+    if (!group || text === undefined) return false;
     const scope = source.scope();
     const outputs = [...this.#outputs].filter((o) =>
       o.scope() === scope &&
       o.read("data-pending-output") === group
     );
-    if (outputs.length !== 1 || !this.#ordinary(outputs[0].element)) return;
+    if (outputs.length !== 1 || !this.#ordinary(outputs[0].element)) {
+      return false;
+    }
     const pressed = new Map<Display, string>();
     for (const control of this.#controls.values()) {
       if (
@@ -110,6 +115,7 @@ export class PendingDisplays {
       text,
       pressed,
     });
+    return true;
   }
 
   /** Shows a dispatched gesture and adopts its event ID when the core replies. */
