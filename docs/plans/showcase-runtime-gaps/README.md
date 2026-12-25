@@ -928,10 +928,13 @@ of the child reads the text. Found by the builder, reproduced with a build of `e
 Test pattern: [`cases/48-object-for-child`](cases/48-object-for-child).
 
 **Fault.** `<Pair both={{ title: s.title, price: "x" }} />` is refused with PLAN-61, "invalid executable:
-Invalid(InvalidBinding)", when a handler of `Pair` reads the object. When only the view of `Pair` reads it, it compiles. The
-message says nothing that helps an author. Passing the fields one by one works.
+Invalid(InvalidBinding)", when a handler of `Pair` reads the object. When only the view of `Pair` reads it, it
+compiles if the type of the input is a `type`. An `interface` is a reference to a stored row, so an object in its place is refused
+in every case. The message says nothing that helps an author.
 
-**Build.** The compiler passes the fields. If that is much work, the message says "Pass the fields one by one" and names the line.
+**Build.** The compiler passes the fields. If that is much work, the message names the line, the input
+and the way that works. A handler of the child cannot take a value that the page computes, so the message says to send it with the
+event. For an `interface` it says to declare a `type`, or to pass a row.
 
 **Confirm.**
 - [ ] The test pattern compiles, and a press counts. Or the message shows the way that works.
@@ -1159,7 +1162,8 @@ session.
 
 **Fault.** Ten people have a page open that shows 20 of 2,000 rows. One of them presses a button that changes only a count of their
 own. The server computes the pages of the ten others again and finds that nothing changed. The press costs the server 56 ms instead
-of 17 (labs#11399, on a busy Mac).
+of 17 on a busy Mac, and 18 ms instead of 3 on GitHub. The page `long-list` of the page benchmark measures it (labs#11399). The
+number of rows read does not show it.
 **Build.** Before a page is computed again, compare what changed with what the page read. A value that belongs to one person or one
 session can change only that person's pages.
 **Confirm.** With ten visitors, "Count for me" costs the server as much as without them. A change that the others do see still
