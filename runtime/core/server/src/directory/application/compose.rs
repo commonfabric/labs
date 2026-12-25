@@ -1734,7 +1734,7 @@ eprintln!("NF compose none {}", line!()); return None;
                         name,
                         shape,
                         &mut counters,
-                    ).or_else(|| { eprintln!("NF compose {}", line!()); None })?;
+                    )?;
                     let export = match transfer_export(export, &nested.labels, labels, &audience)? {
                         Ok(export) => export,
                         // The cache holds values. It has no reason labels.
