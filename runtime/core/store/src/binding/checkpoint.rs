@@ -6,7 +6,7 @@ use std::{
     cell::RefCell,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
     },
     thread,
@@ -28,9 +28,36 @@ struct Connection {
     error: Option<Error>,
 }
 
+/// What to call when a checkpoint has ended. `None` from then on. Only the job
+/// owns it, so a job that ends in a panic drops the callbacks.
+type Waiting = Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>;
+
 struct Job {
     connection: Box<Connection>,
     reply: SyncSender<Box<Connection>>,
+    waiting: Arc<Waiting>,
+    #[cfg(feature = "test-support")]
+    hold: Arc<Hold>,
+}
+
+/// Whether a test keeps passive checkpoints of a space from starting.
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct Hold {
+    held: Mutex<bool>,
+    released: std::sync::Condvar,
+}
+
+/// Keeps passive checkpoints of a space from starting until it drops.
+#[cfg(feature = "test-support")]
+pub struct HeldCheckpoints(Arc<Hold>);
+
+#[cfg(feature = "test-support")]
+impl Drop for HeldCheckpoints {
+    fn drop(&mut self) {
+        *self.0.held.lock().expect("checkpoint hold") = false;
+        self.0.released.notify_all();
+    }
 }
 
 /// Only the store holding a connection can enqueue it, bounding the queue to
@@ -51,9 +78,21 @@ fn pool() -> Result<Sender<Job>> {
                 loop {
                     let next = queue.lock().expect("checkpoint queue").recv();
                     let Ok(mut job) = next else { break };
+                    #[cfg(feature = "test-support")]
+                    drop(
+                        job.hold
+                            .released
+                            .wait_while(job.hold.held.lock().expect("checkpoint hold"), |held| {
+                                *held
+                            }),
+                    );
                     job.connection.error =
                         checkpoint(&job.connection.db, "PRAGMA wal_checkpoint(PASSIVE)").err();
+                    let waiting = job.waiting.lock().expect("checkpoint waiters").take();
                     let _ = job.reply.send(job.connection);
+                    for ended in waiting.into_iter().flatten() {
+                        ended();
+                    }
                 }
             })?;
     }
@@ -63,12 +102,14 @@ fn pool() -> Result<Sender<Job>> {
 
 enum State {
     Ready(Box<Connection>),
-    Running(Receiver<Box<Connection>>),
+    Running(Receiver<Box<Connection>>, Weak<Waiting>),
 }
 
 pub(super) struct Checkpointer {
     queue: Sender<Job>,
     state: RefCell<State>,
+    #[cfg(feature = "test-support")]
+    hold: Arc<Hold>,
 }
 
 impl Checkpointer {
@@ -82,32 +123,66 @@ impl Checkpointer {
         Ok(Self {
             queue: pool()?,
             state: RefCell::new(State::Ready(Box::new(Connection { db, error: None }))),
+            #[cfg(feature = "test-support")]
+            hold: Default::default(),
         })
     }
 
     /// Coalesces requests while the connection is queued or in use.
-    pub(super) fn passive(&mut self) {
-        let state = self.state.get_mut();
-        if let State::Running(receiver) = state {
+    pub(super) fn passive(&self) {
+        let mut state = self.state.borrow_mut();
+        if let State::Running(receiver, _) = &*state {
             match receiver.try_recv() {
                 Ok(connection) => *state = State::Ready(connection),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
             }
         }
         let (reply, receiver) = mpsc::sync_channel(1);
-        let State::Ready(connection) = std::mem::replace(state, State::Running(receiver)) else {
+        let waiting = Arc::new(Mutex::new(Some(vec![])));
+        let running = State::Running(receiver, Arc::downgrade(&waiting));
+        let State::Ready(connection) = std::mem::replace(&mut *state, running) else {
             unreachable!()
         };
         // A disconnected pool drops the reply sender, so the next barrier
         // reports CheckpointClosed without failing an already durable commit.
-        let _ = self.queue.send(Job { connection, reply });
+        let _ = self.queue.send(Job {
+            connection,
+            reply,
+            waiting,
+            #[cfg(feature = "test-support")]
+            hold: self.hold.clone(),
+        });
+    }
+
+    /// Requests a passive checkpoint, or uses the one that is queued or
+    /// running. Calls `ended` when it has ended, or drops it if the checkpoint
+    /// panics.
+    pub(super) fn passive_then(&self, ended: impl FnOnce() + Send + 'static) {
+        self.passive();
+        let waiting = match &*self.state.borrow() {
+            State::Running(_, waiting) => waiting.upgrade(),
+            State::Ready(_) => None,
+        };
+        if let Some(waiting) = waiting
+            && let Some(waiting) = &mut *waiting.lock().expect("checkpoint waiters")
+        {
+            waiting.push(Box::new(ended));
+            return;
+        }
+        ended();
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn hold(&self) -> HeldCheckpoints {
+        *self.hold.held.lock().expect("checkpoint hold") = true;
+        HeldCheckpoints(self.hold.clone())
     }
 
     /// Waits only for this store. Synchronous work uses its separate
     /// connection directly so a busy reader cannot tie up a pool worker.
     fn with_connection<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut state = self.state.borrow_mut();
-        if let State::Running(receiver) = &*state {
+        if let State::Running(receiver, _) = &*state {
             *state = State::Ready(receiver.recv().map_err(|_| Error::CheckpointClosed)?);
         }
         let State::Ready(connection) = &mut *state else {
@@ -144,7 +219,7 @@ impl Checkpointer {
 
 impl Drop for Checkpointer {
     fn drop(&mut self) {
-        if let State::Running(receiver) = self.state.get_mut() {
+        if let State::Running(receiver, _) = self.state.get_mut() {
             let _ = receiver.recv();
         }
     }

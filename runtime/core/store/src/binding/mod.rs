@@ -101,7 +101,7 @@ const FORMAT: &[u8] = b"6";
 pub const COMMIT_PAGES: i32 = 12_288;
 
 /// Recovery must accept the largest commit starting just below high water.
-pub const WAL_PAGE_BOUND: u64 = 2 * COMMIT_PAGES as u64;
+pub const WAL_PAGE_BOUND: u64 = 3 * COMMIT_PAGES as u64;
 
 /// The WAL sizes, in pages, that decide when a write transaction checkpoints.
 #[derive(Clone, Copy)]
@@ -119,10 +119,12 @@ impl WalLimits {
     };
     /// A single bulk event can cross the ordinary checkpoint threshold many
     /// times. These limits leave room for a full commit while the
-    /// checkpointer drains the preceding frames on its own connection.
+    /// checkpointer drains the preceding frames on its own connection. The
+    /// host starts no large commit above half the high water (`log_is_full`),
+    /// so the other half has room for the small commits of that time.
     const BULK: Self = Self {
         checkpoint: COMMIT_PAGES as u32 * 2 / 3,
-        high_water: COMMIT_PAGES as u32,
+        high_water: 2 * COMMIT_PAGES as u32,
     };
 }
 
@@ -1811,22 +1813,46 @@ impl Store {
         Ok(self.wal_bytes()? >= wal_high_water_bytes(self.page_size, BACKPRESSURE_PAGES))
     }
 
-    fn reset_wal(&self) -> Result<()> {
+    /// Whether a large commit should wait until the log is copied into the
+    /// database file. Smaller commits still have room in the log.
+    pub fn log_is_full(&self) -> Result<bool> {
+        let full = wal_high_water_bytes(self.page_size, COMMIT_PAGES as u32);
+        Ok(self.checkpointer.is_some() && self.wal_bytes()? >= full)
+    }
+
+    /// Copies the log into the database file on another connection, while
+    /// reads and commits go on, and calls `copied` when that has ended. If a
+    /// copy is already running, waits for that one, which can leave out the
+    /// last commits. `copied` is dropped if the copy panics.
+    pub fn copy_log(&self, copied: impl FnOnce() + Send + 'static) -> Result<()> {
+        self.checkpointer()?.passive_then(copied);
+        Ok(())
+    }
+
+    /// Copies the rest of the log and empties it. Reads wait meanwhile.
+    pub fn reset_wal(&self) -> Result<()> {
         let _pause = self.readers.pause()?;
         self.checkpointer()?.truncate()
     }
 
-    /// Commits bulk transactions until the next one would drain the WAL.
+    /// Keeps passive copies of the log from starting until the result drops.
     #[cfg(feature = "test-support")]
-    pub fn fill_wal_for_test(&mut self) -> Result<()> {
+    pub fn hold_log_copies_for_test(&self) -> Result<checkpoint::HeldCheckpoints> {
+        Ok(self.checkpointer()?.hold())
+    }
+
+    /// Commits bulk transactions until the WAL has at least `pages`.
+    #[cfg(feature = "test-support")]
+    pub fn fill_wal_for_test(&mut self, pages: u32) -> Result<()> {
         let bytes = self.page_size * COMMIT_PAGES as u64 * 3 / 4;
+        let full = wal_high_water_bytes(self.page_size, pages);
         // A snapshot keeps the WAL from restarting between the transactions.
         // SQLite writes no page whose content stays the same.
         self.reader()?.read(|snapshot| {
             snapshot
                 .db
                 .query("SELECT count(*) FROM meta", [], |_| Ok(()))?;
-            for _ in 0..2 {
+            while self.wal_bytes()? < full {
                 self.transact_bounded(COMMIT_PAGES, |db, _| {
                     db.execute(
                         "INSERT OR REPLACE INTO meta VALUES ('test/wal', randomblob(?))",
@@ -1835,10 +1861,7 @@ impl Store {
                 })?;
             }
             Ok(())
-        })?;
-        let full = wal_high_water_bytes(self.page_size, WalLimits::BULK.high_water);
-        assert!(self.wal_bytes()? >= full);
-        Ok(())
+        })
     }
 
     fn transact<T>(&mut self, f: impl FnOnce(&Database, &Catalog) -> Result<T>) -> Result<T> {
@@ -1879,7 +1902,7 @@ impl Store {
         }
         if probe::take_wal_frames() >= limits.checkpoint {
             self.checkpointer
-                .as_mut()
+                .as_ref()
                 .expect("writer connection")
                 .passive();
         }

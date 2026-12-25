@@ -851,6 +851,53 @@ async fn a_stalled_peer_holds_up_neither_other_sessions_nor_a_seal() -> HostResu
     Ok(())
 }
 
+/// A copy of the log can take seconds, and a person who saves meanwhile must
+/// not wait for it because somebody imports into the same space.
+#[tokio::test]
+async fn t_store_33_a_large_event_waits_for_the_log_without_the_turn() -> HostResult<()> {
+    use commonfabric_core_store::binding::COMMIT_PAGES;
+
+    let host = Host::new(RemoteLookup::Refused).await?;
+    let (mut importer, mut other) = (host.connect(), host.connect());
+    let mut held = None;
+    let mut turn = host.directory.shared.turn(host.home).await?;
+    turn.slot.update(|mut live| {
+        let (mut store, resume) = live.core.pause_rows()?;
+        held = Some(store.hold_log_copies_for_test()?);
+        store.fill_wal_for_test(COMMIT_PAGES as u32)?;
+        live.core = resume(store)?;
+        Ok(live)
+    })?;
+    drop(turn);
+
+    let import = host.send(&importer, host.sign(&"a".repeat(40_000), 1));
+    let after = host.send(&importer, host.sign("after", 2));
+    let position = committed(host.settle(&mut other, host.sign("small", 3)).await?);
+    assert!(!import.is_finished() && !after.is_finished());
+    assert!(importer.is_silent());
+
+    drop(held);
+    for id in [1, 2] {
+        let (settled, outcome) = importer.outcome().await;
+        assert_eq!(settled, [id; 32]);
+        assert_eq!(committed(outcome), position + u64::from(id));
+    }
+    import.await??;
+    after.await??;
+    let turn = host.directory.shared.turn(host.home).await?;
+    assert!(
+        !turn
+            .slot
+            .live
+            .as_ref()
+            .unwrap()
+            .core
+            .store()
+            .log_is_full()?
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_arriving_image_commits_the_event_once_and_updates_live_views() -> HostResult<()> {
     let mut host = Host::new(RemoteLookup::Pending).await?;

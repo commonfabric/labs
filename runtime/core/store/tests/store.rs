@@ -1993,11 +1993,9 @@ fn t_store_8_rejects_a_transaction_over_the_frame_budget_and_reopens() {
     ));
     let work = store.take_work();
     assert_eq!(work.transactions, 0);
-    // Half of the frame allowance plus one WAL header.
-    assert!(
-        work.bytes_written <= (store.wal_bound_bytes() + 32) / 2,
-        "{work:?}"
-    );
+    // The frames of one commit plus one WAL header.
+    let commit = store.wal_bound_bytes() * binding::COMMIT_PAGES as u64 / binding::WAL_PAGE_BOUND;
+    assert!(work.bytes_written <= commit + 32, "{work:?}");
     assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
     assert_eq!(
         store

@@ -3031,7 +3031,7 @@ fn checkpoint_delay_survives_writers_before_and_after_the_busy_turn() {
 #[tokio::test]
 async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult<()> {
     use commonfabric_core_store::{
-        binding::WAL_PAGE_BOUND,
+        binding::{COMMIT_PAGES, WAL_PAGE_BOUND},
         events::reserved_bound,
         search::{Document, Index, RowKey},
     };
@@ -3077,7 +3077,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                 }
                 assert!(store.text_maintenance_pending());
                 // Merge steps have the larger WAL limits of bulk commits.
-                store.fill_wal_for_test()?;
+                store.fill_wal_for_test(2 * COMMIT_PAGES as u32)?;
                 live.core = resume(store)?;
                 Ok(live)
             })

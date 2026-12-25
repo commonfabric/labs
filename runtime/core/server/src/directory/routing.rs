@@ -1357,6 +1357,16 @@ struct Waiting {
     done: tokio::sync::oneshot::Sender<HostResult<()>>,
     bytes: usize,
     fetches: Fetches,
+    /// How often this event has waited for a copy of the space's log.
+    log_waits: usize,
+}
+
+/// What an event waits for without holding its space's turn.
+enum Aside {
+    /// Images of instances on other servers.
+    Images(super::remote::Missing),
+    /// The end of a copy of the log, which also drops the sender if it fails.
+    Log(tokio::sync::oneshot::Receiver<()>),
 }
 
 #[derive(Default)]
@@ -1406,6 +1416,13 @@ struct SetAside {
 }
 
 impl Pending {
+    /// An event above this size can fill the log by itself or with others like
+    /// it. Smaller ones are what people cause by hand.
+    const LARGE: usize = 32 * 1024;
+    /// The copy that is running can leave out the last large commit, and the
+    /// next one leaves out what others save meanwhile. A third leaves so
+    /// little that the event copies the rest in its turn.
+    const MAX_LOG_WAITS: usize = 3;
     const MAX_ASIDE_PER_SESSION: usize = 8;
     const MAX_ASIDE: usize = 64;
 
@@ -1648,6 +1665,7 @@ impl Shared {
                 done,
                 bytes,
                 fetches: Fetches::default(),
+                log_waits: 0,
             };
             if lane.aside.contains_key(&item.peer.id) {
                 if let Some(item) = lane.hold(item) {
@@ -1678,18 +1696,24 @@ impl Shared {
         }
     }
 
-    /// Waits for the images `item` lacks without holding the space's turn or
-    /// a permit. Later events of its session wait behind it.
+    /// Waits for what `item` lacks without holding the space's turn or a
+    /// permit. Later events of its session wait behind it.
     fn set_aside(
         self: &Arc<Self>,
         id: SpaceId,
         mut item: Waiting,
-        missing: super::remote::Missing,
+        lacks: Aside,
         lookups: &Arc<crate::http::LookupPool>,
     ) {
-        let Some(deadline) = item.fetches.next() else {
-            item.unavailable();
-            return;
+        let deadline = match lacks {
+            Aside::Images(_) => {
+                let Some(deadline) = item.fetches.next() else {
+                    item.unavailable();
+                    return;
+                };
+                Some(deadline)
+            }
+            Aside::Log(_) => None,
         };
         let session = item.peer.id;
         let mut deferred = Vec::new();
@@ -1710,6 +1734,18 @@ impl Shared {
                 let shared = self.clone();
                 let lookups = lookups.clone();
                 self.tasks.spawn(async move {
+                    let wait = async {
+                        match lacks {
+                            Aside::Images(missing) => shared.images(missing).await,
+                            Aside::Log(copied) => drop(copied.await),
+                        }
+                    };
+                    let late = async {
+                        match deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    };
                     let arrived = tokio::select! {
                         biased;
                         _ = shared.stop.cancelled() => {
@@ -1717,8 +1753,8 @@ impl Shared {
                             pending.get_mut(&id).map(|lane| lane.unhold(session));
                             return;
                         }
-                        () = shared.images(missing) => true,
-                        () = tokio::time::sleep_until(deadline) => false,
+                        () = wait => true,
+                        () = late => false,
                     };
                     shared.resume_aside(id, session, arrived, &lookups);
                 });
@@ -1801,8 +1837,8 @@ impl Shared {
             let shared = self.clone();
             let result = lookups.lookup(move || shared.drain_pending(turn)).await;
             let ended = result.is_err();
-            if let Ok(Some((item, missing))) = result {
-                self.set_aside(id, item, missing, &lookups);
+            if let Ok(Some((item, lacks))) = result {
+                self.set_aside(id, item, lacks, &lookups);
             }
             let mut pending = self.pending.lock().unwrap();
             let lane = pending.get_mut(&id).expect("running lane");
@@ -1835,13 +1871,47 @@ impl Shared {
         release.and(sources)
     }
 
-    // Returns the event that has to wait for remote images, if any.
-    fn drain_pending(
-        self: &Arc<Self>,
-        mut turn: Turn,
-    ) -> Option<(Waiting, super::remote::Missing)> {
+    /// If the first event of the queue is large and the log is full, takes the
+    /// event out of the queue to wait until the log is copied. Copying it can
+    /// take seconds, and small commits of others go on meanwhile.
+    fn await_log(&self, turn: &Turn) -> Option<(Waiting, Aside)> {
+        let store = turn.slot.live.as_ref()?.core.store();
+        let large = |lane: &Pending| {
+            let item = lane.queue.front()?;
+            (item.bytes > Pending::LARGE).then_some(item.log_waits)
+        };
+        let waits = large(self.pending.lock().unwrap().get(&turn.id)?)?;
+        // An error of the log shows in the commit, which reports it.
+        if !store.log_is_full().unwrap_or_default() {
+            return None;
+        }
+        if waits >= Pending::MAX_LOG_WAITS {
+            let _ = store.reset_wal();
+            return None;
+        }
+        let (done, copied) = tokio::sync::oneshot::channel();
+        store
+            .copy_log(move || {
+                let _ = done.send(());
+            })
+            .ok()?;
+        let mut pending = self.pending.lock().unwrap();
+        let lane = pending.get_mut(&turn.id)?;
+        // An event that waited for an image can have come to the front.
+        large(lane)?;
+        let mut item = lane.queue.pop_front()?;
+        lane.bytes -= item.bytes;
+        item.log_waits += 1;
+        Some((item, Aside::Log(copied)))
+    }
+
+    // Returns the event that has to wait outside the turn, if any.
+    fn drain_pending(self: &Arc<Self>, mut turn: Turn) -> Option<(Waiting, Aside)> {
         let id = turn.id;
-        let mut batch = Vec::new();
+        if let Some(aside) = self.await_log(&turn) {
+            return Some(aside);
+        }
+        let mut batch: Vec<Waiting> = Vec::new();
         let mut deferred = Vec::new();
         {
             let mut pending = self.pending.lock().unwrap();
@@ -1854,7 +1924,11 @@ impl Shared {
                     deferred.extend(lane.queue.pop_front());
                     continue;
                 }
-                if !batch.is_empty() && (item.bytes > remaining || batch.len() >= limits.max_events)
+                if let Some(first) = batch.first()
+                    && (item.bytes > remaining
+                        || batch.len() >= limits.max_events
+                        // `await_log` looks only at the first event.
+                        || (first.bytes <= Pending::LARGE && item.bytes > Pending::LARGE))
                 {
                     break;
                 }
@@ -1986,6 +2060,7 @@ impl Shared {
                 done,
                 bytes,
                 fetches,
+                log_waits,
                 ..
             } = batch.pop().unwrap();
             let aside = Arc::new(Mutex::new(None));
@@ -2022,8 +2097,9 @@ impl Shared {
                         done,
                         bytes,
                         fetches,
+                        log_waits,
                     };
-                    return Some((item, missing));
+                    return Some((item, Aside::Images(missing)));
                 }
                 _ => {
                     let _ = done.send(result);
