@@ -168,16 +168,13 @@ the final version once #11176 and #11200 have merged." (#11176 is closed, becaus
   goes before #11165.
 - **#11510**: the stop still happens if a space is free at the first computation
   and busy at the second.
-- **#11144**: the session "Fix two browser-button bugs in the row server" resolved
-  the conflicts in the local commit bbc92d4772 and was asked to push it. The newest
-  `main` is still missing there. It merges without a text conflict, but a new test
-  in `routing.rs` builds a browser event without the field that this change adds,
-  so add the field. The session reports: `gesture_delivery` passed except for one
-  test that hung (`rows_over_the_rate_are_asked_for_when_the_next_interval_starts`,
-  SIDE-178, known without this change); `space_admin_wire` had not finished; the
-  tests of `abi` and `exec` had not started. When reading, check that a skipped
-  projection keeps the notice in `members_changed` (`projection.rs`), and count the
-  size of the browser module.
+- **#11144** (bbc92d4772, pushed): its description lists the open work, namely the
+  newest `main` with one test field, `rustfmt`, most of the test suites, Clippy,
+  the size of the browser module, and the unexplained timing failure
+  `ninety_three_creation_spaces_bound_neighbor_p95_under_full_fuel_load`. The rule
+  for the values that an event names (CLIENT-53) changed since the last review.
+  When reading, check that a skipped projection keeps the notice in
+  `members_changed` (`projection.rs`).
 - **#11166**, **#11270**, **#11204**, **#11192**: wait for a new head
   from their sessions.
 
