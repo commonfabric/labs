@@ -43,7 +43,7 @@ export const Page = pattern((s:PatternState<State>)=>({
             let cards = pattern(&mut owner, near, provider, 1).await;
             let mut card = instance(&mut owner, near, &cards, 2, &[("title", text("first"))]).await;
             if kind != "card" {
-                let source = wrapping("{title:string}", kind == "private wrapper");
+                let source = probe_wrapping("{title:string}", kind == "private wrapper");
                 let wrapper = pattern(&mut owner, near, &source, 5).await;
                 let named = [("card", Value::Ref(card.1))];
                 card = instance(&mut owner, near, &wrapper, 6, &named).await;
@@ -78,4 +78,22 @@ export const Page = pattern((s:PatternState<State>)=>({
             server.stop().await;
         }
     }
+}
+
+fn probe_wrapping(fields: &str, private: bool) -> String {
+    let source = r#"
+import {pattern,type Confidential,type InstanceRef,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type Card = InstanceRef<FIELDS>;
+export const Page = pattern(({card}:PatternState<{card:DECLARED}>)=>({...card}));
+"#;
+    let declared = if private {
+        "Confidential<Card,Owner>"
+    } else {
+        "Card"
+    };
+    source
+        .replace("OWNER", &did(&id(1)))
+        .replace("DECLARED", declared)
+        .replace("FIELDS", fields)
 }
