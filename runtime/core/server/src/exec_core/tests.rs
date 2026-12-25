@@ -849,7 +849,7 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
             &changed,
             // A worker of a batch starts without a copy.
             &mut Worlds::default(),
-            &mut vec![],
+            &mut BatchDelivery::default(),
         )?;
         let case = format!("{change:?} after {time} s");
         if !cursor::check_loads() {
