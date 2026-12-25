@@ -77,7 +77,7 @@ pub use links::{LinkResolver, LinkWindow};
 mod projection;
 pub(crate) use projection::restore_editor;
 mod provider;
-pub(crate) use provider::{Handles, Provider, wished_handles};
+pub(crate) use provider::{Handles, Provider, readable_field, wished_handles};
 mod text;
 pub(crate) use text::Checked;
 pub(crate) use text::PublishedText;
@@ -799,11 +799,18 @@ impl BrowserBindings {
         let mut policy = self.base_policy(instance, labels, actor, time);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
-            if !directory.readable(actor.principal, labels, policy.time) {
+            let person = self.roots.reader(actor);
+            if !directory.readable(actor.principal, person, labels, policy.time) {
                 return Ok(None);
             }
-            self.roots
-                .check_shapes(actor, labels, directory.reference_labels().map(Some))?;
+            self.roots.check_shapes(
+                actor,
+                labels,
+                directory
+                    .reference_labels(actor.principal)
+                    .iter()
+                    .map(Option::as_ref),
+            )?;
         }
         if let Some(directory) = &state.selection.directory
             && !directory.roles.is_empty()
@@ -953,7 +960,7 @@ fn row_classes(row: &image::Row) -> impl Iterator<Item = u32> + '_ {
         .filter(|&id| id != 0)
 }
 
-fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
+pub(crate) fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
     if id == 0 {
         return Ok(Label::default());
     }
