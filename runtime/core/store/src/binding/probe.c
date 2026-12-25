@@ -194,10 +194,33 @@ static int Close(sqlite3_file *file) {
     return observed->methods->xClose(underlying(file));
 }
 
+/* STORE-93. SQLite keeps the number of frames that are in the database file at
+ * byte 96 of its index, in the format that it documents. Reads take the pages of
+ * those frames from the database file, and the next checkpoint starts after
+ * them. SQLite's own recovery also starts with 0.
+ *
+ * Inside a checkpoint, the caller fails a write or sync before SQLite raises the
+ * number. So a frame was left to copy, and no writer could start the log again:
+ * that needs every frame copied, which only a checkpoint with a successful sync
+ * reaches. SQLite holds its checkpoint lock, under which alone the number rises,
+ * and the lock that keeps out readers of the database file alone. Other readers
+ * read the number once, when they start. With 0 they take every page of their
+ * snapshot that the log has from the log.
+ *
+ * Outside a checkpoint, only the log is written or synced, or a database without
+ * a log. Both have no index here. */
+static void forget_copied_frames(ObservedFile *file) {
+    enum { COPIED_FRAMES = 96 };
+    if (file->log_index != NULL)
+        *(uint32_t volatile *)((char volatile *)file->log_index + COPIED_FRAMES) = 0;
+}
+
 static int Truncate(sqlite3_file *file, sqlite3_int64 size) {
     /* A negative count marks a file mutation without a byte payload. */
     observe(file, 0, -1);
-    return ((ObservedFile *)file)->methods->xTruncate(underlying(file), size);
+    int result = ((ObservedFile *)file)->methods->xTruncate(underlying(file), size);
+    if (result != SQLITE_OK) forget_copied_frames((ObservedFile *)file);
+    return result;
 }
 FORWARD(FileSize, (sqlite3_file *file, sqlite3_int64 *size),
         (underlying(file), size))
@@ -308,24 +331,6 @@ static uint32_t big_endian(const unsigned char *bytes) {
 
 static void put_big_endian(unsigned char *bytes, uint32_t value) {
     for (int i = 0; i < 4; i++) bytes[i] = (unsigned char)(value >> (24 - 8 * i));
-}
-
-/* STORE-93. SQLite keeps the number of frames that are in the database file at
- * byte 96 of its index, in the format that it documents. Reads take the pages of
- * those frames from the database file, and the next checkpoint starts after
- * them. SQLite's own recovery also starts with 0.
- *
- * The caller fails a write or sync inside a checkpoint, before SQLite raises the
- * number. So a frame was left to copy, and no writer could start the log again:
- * that needs every frame copied, which only a checkpoint with a successful sync
- * reaches. SQLite holds its checkpoint lock, under which alone the number rises,
- * and the lock that keeps out readers of the database file alone. Other readers
- * read the number once, when they start. With either value they find the pages
- * of their snapshot, with 0 all of them in the log. */
-static void forget_copied_frames(ObservedFile *file) {
-    enum { COPIED_FRAMES = 96 };
-    if (file->log_index != NULL)
-        *(uint32_t volatile *)((char volatile *)file->log_index + COPIED_FRAMES) = 0;
 }
 
 /* Encodes the synced record (STORE-62): a mark, the WAL salts, the end of the
@@ -450,6 +455,7 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
 #endif
     }
     int result = observed->methods->xWrite(inner, buffer, size, offset);
+    if (result != SQLITE_OK) forget_copied_frames(observed);
     if (result == SQLITE_OK) {
         observed->has_written = 1;
         bytes_written += (uint64_t)size;

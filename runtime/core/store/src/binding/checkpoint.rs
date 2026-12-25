@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -25,6 +25,7 @@ const WORKERS: usize = 2;
 
 struct Connection {
     db: Database,
+    /// Why the last passive checkpoint failed, until the store reads it.
     error: Option<Error>,
 }
 
@@ -52,7 +53,9 @@ fn pool() -> Result<Sender<Job>> {
                     let next = queue.lock().expect("checkpoint queue").recv();
                     let Ok(mut job) = next else { break };
                     job.connection.error =
-                        checkpoint(&job.connection.db, "PRAGMA wal_checkpoint(PASSIVE)").err();
+                        checkpoint(&job.connection.db, "PRAGMA wal_checkpoint(PASSIVE)")
+                            .err()
+                            .filter(|error| !matches!(error, Error::CheckpointBusy));
                     let _ = job.reply.send(job.connection);
                 }
             })?;
@@ -69,6 +72,7 @@ enum State {
 pub(super) struct Checkpointer {
     queue: Sender<Job>,
     state: RefCell<State>,
+    failed: Cell<bool>,
 }
 
 impl Checkpointer {
@@ -82,7 +86,33 @@ impl Checkpointer {
         Ok(Self {
             queue: pool()?,
             state: RefCell::new(State::Ready(Box::new(Connection { db, error: None }))),
+            failed: Cell::new(false),
         })
+    }
+
+    /// Fails once a checkpoint has failed, and from then on (STORE-93). The
+    /// store's connections can then keep outdated pages in memory, and a write
+    /// would save them.
+    pub(super) fn check(&self) -> Result<()> {
+        if self.failed.get() {
+            return Err(Error::CheckpointClosed);
+        }
+        let mut state = self.state.borrow_mut();
+        if let State::Running(receiver) = &*state {
+            match receiver.try_recv() {
+                Ok(connection) => *state = State::Ready(connection),
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return Err(Error::CheckpointClosed),
+            }
+        }
+        let State::Ready(connection) = &mut *state else {
+            unreachable!()
+        };
+        let Some(error) = connection.error.take() else {
+            return Ok(());
+        };
+        self.failed.set(true);
+        Err(error)
     }
 
     /// Coalesces requests while the connection is queued or in use.
@@ -93,6 +123,9 @@ impl Checkpointer {
                 Ok(connection) => *state = State::Ready(connection),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
             }
+        }
+        if matches!(state, State::Ready(connection) if connection.error.is_some()) {
+            return;
         }
         let (reply, receiver) = mpsc::sync_channel(1);
         let State::Ready(connection) = std::mem::replace(state, State::Running(receiver)) else {
@@ -133,12 +166,17 @@ impl Checkpointer {
     }
 
     fn reset(&self, sql: &str) -> Result<()> {
-        self.with_connection(|connection| {
-            match (checkpoint(&connection.db, sql), connection.error.take()) {
-                (Err(Error::CheckpointBusy), Some(error)) => Err(error),
-                (result, _) => result,
-            }
-        })
+        if self.failed.get() {
+            return Err(Error::CheckpointClosed);
+        }
+        let result = self.with_connection(|connection| match connection.error.take() {
+            Some(error) => Err(error),
+            None => checkpoint(&connection.db, sql),
+        });
+        if !matches!(result, Ok(()) | Err(Error::CheckpointBusy)) {
+            self.failed.set(true);
+        }
+        result
     }
 }
 
