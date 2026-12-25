@@ -628,6 +628,14 @@ impl Subscription {
             principal: did(&peer.session.principal.0),
             id: peer.id.to_vec(),
         };
+        // The page can show the value already. The space is free in a moment.
+        if !delta
+            && demand.resumed
+            && !live.application.busy_sources.borrow().is_empty()
+            && rendered.as_ref().is_some_and(Rendered::syncing)
+        {
+            return None;
+        }
         if self.defer(live, delta, &dependencies) {
             let policy = current.take()?;
             let release = Release {

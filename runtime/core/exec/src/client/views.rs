@@ -40,6 +40,21 @@ pub fn has_reason(image: &Image) -> bool {
     image.values().any(|output| output.reason.is_some())
 }
 
+/// Whether a value or the rows of a list can still arrive (VIEW-79).
+pub fn syncing(image: &Image, mounts: &[Mount]) -> bool {
+    const SYNCING: Option<UnavailableReason> = Some(UnavailableReason::Syncing);
+    let missing = |row: &Row| row.fields.values().any(|field| field.reason == SYNCING);
+    let mut parts = (mounts.iter()).flat_map(|part| part.changes.values().flatten());
+    image.values().any(|output| {
+        let mut rows = output.rows.iter().chain(output.support.values());
+        output.reason == SYNCING || rows.any(missing)
+    }) || parts.any(|edit| match edit {
+        Edit::Reason(reason) => *reason == SYNCING,
+        Edit::Update { fields, .. } => fields.values().flatten().any(|f| f.reason == SYNCING),
+        _ => false,
+    })
+}
+
 /// Zero is the subscription window. Positive ordinals identify distinct
 /// list windows in the verified template table, shared by both builds.
 pub type Slot = (ViewId, u32);
