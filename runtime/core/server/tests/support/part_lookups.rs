@@ -699,3 +699,241 @@ export default Page;"
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+const GREETING: &str = r#"
+import {pattern,handler,UI,type Default,type InstanceRef,type JSX,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+const Greeting = pattern((s:PatternState<{name:string}>)=>({result:`Hello ${s.name}`}));
+type Greets = InstanceRef<{result:string;[UI]?:JSX.Element}>;
+const Shown = pattern((s:PatternState<{greeting:Greets}>)=>({[UI]:<p>{s.greeting.result}</p>}));
+const Around = pattern((s:PatternState<{greeting:Greets}>)=>({[UI]:<section><Shown greeting={s.greeting}/></section>}));
+const Card = pattern((s:PatternState<{name:string}>)=>{
+    const greeting = Greeting({name:s.name});
+    return {[UI]:<li><Shown greeting={greeting}/></li>};
+});
+type State = {name:Default<string,"Ada">;mine:PerUser<Default<string,"nobody">>;people:Default<{name:string}[],[{name:"Bea"},{name:"Cyd"}]>};
+const rename = handler<{name:string},State>(({name},s)=>{s.name=name;});
+const own = handler<{name:string},State>(({name},s)=>{s.mine=name;});
+const hire = handler<{name:string},State>(({name},s)=>{s.people.push({name});});
+"#;
+
+/// A page creates an instance that has only computed values, and passes it to a
+/// part. The part can pass it on, or can itself be the one that creates it.
+#[tokio::test]
+async fn a_part_shows_what_an_instance_without_a_page_computes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let reader = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 80, reader).await;
+    // The person who renames sees the third column. Everybody else sees the last one.
+    let pages = [
+        (
+            "<Shown greeting={shared}/>",
+            "Hello Ada",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Around greeting={shared}/>",
+            "Hello Ada",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Card name={s.name}/>",
+            "Hello Ada",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Shown greeting={private_}/>",
+            "Hello nobody",
+            "Hello Eve",
+            "Hello nobody",
+        ),
+        (
+            "<ul>{s.people.map((one)=><Card name={one.name}/>)}</ul>",
+            "Hello Cyd",
+            "Hello Eve",
+            "Hello Eve",
+        ),
+        (
+            "<Shown greeting={shared}/><Shown greeting={private_}/>",
+            "Hello nobody",
+            "Hello Eve",
+            "Hello nobody",
+        ),
+    ];
+    let mut failed = vec![];
+    for (n, (content, before, after, others)) in pages.into_iter().enumerate() {
+        let n = 10 * n as u8 + 20;
+        let created = ["shared", "private_"].into_iter().zip(["name", "mine"]);
+        let created: String = created
+            .filter(|(name, _)| content.contains(name))
+            .map(|(name, field)| format!("const {name} = Greeting({{name:s.{field}}});"))
+            .collect();
+        let source = format!(
+            "{GREETING}export const Page = pattern((s:PatternState<State>)=>{{{created}\
+             return {{rename:rename(s),own:own(s),hire:hire(s),[UI]:<main>{content}</main>}};}});\
+             export default Page;"
+        );
+        println!("Page {content}");
+        let page = async {
+            let lock = pattern(&mut owner, space, &source, n).await;
+            let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+            let (mut tab, first) = Tab::open(&server, content, app, &lock).await;
+            assert_eq!(times(&first, before), 1, "{content}");
+            let verb = if content.contains("people") {
+                "hire"
+            } else if content.contains("private_") {
+                "own"
+            } else {
+                "rename"
+            };
+            let name = Argument::Text("Eve".into());
+            call(&mut owner, app, verb, n + 2, vec![("name", name)]).await;
+            tab.follow(content, vec![after]).await;
+
+            let url = format!("ws://{}/ws", server.addr);
+            let socket = socket::authenticate_url(url, 2).await;
+            let (_, first) = Tab::show(socket, content, app, &lock).await;
+            assert_eq!(times(&first, others), 1, "{content}");
+        };
+        if attempt(page).await.is_err() {
+            failed.push(content);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Several instances of one pattern, created by parts of one pattern or by the page.
+/// Each part shows what its own instance computes.
+#[tokio::test]
+async fn parts_show_their_own_instances_of_one_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let cards = "<Card name={s.name}/>{s.people.map((one)=><Card name={one.name}/>)}";
+    let two = "<Shown greeting={shared}/><Shown greeting={private_}/>";
+    let created =
+        "const shared = Greeting({name:s.name}); const private_ = Greeting({name:s.mine});";
+    for (n, (created, content, before, after)) in [
+        (
+            "",
+            cards,
+            vec!["Ada", "Bea", "Cyd"],
+            vec!["Eve", "Bea", "Cyd"],
+        ),
+        (created, two, vec!["Ada", "nobody"], vec!["Eve", "nobody"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = 10 * n as u8 + 20;
+        let source = format!(
+            "{GREETING}export const Page = pattern((s:PatternState<State>)=>{{{created}\
+             return {{rename:rename(s),[UI]:<main>{content}</main>}};}});\
+             export default Page;"
+        );
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        for names in [before, after] {
+            let (_, painted) = Tab::open(&server, content, app, &lock).await;
+            for name in &names {
+                let text = format!("Hello {name}");
+                assert_eq!(times(&painted, &text), 1, "{text}: {content}");
+            }
+            assert_eq!(times(&painted, "Hello "), names.len(), "{content}");
+            if names[0] == "Ada" {
+                let name = Argument::Text("Eve".into());
+                call(&mut owner, app, "rename", n + 2, vec![("name", name)]).await;
+            }
+        }
+    }
+}
+
+/// Reports a panic, so that a test can go on with its next page.
+async fn attempt<T>(page: impl Future<Output = T>) -> std::thread::Result<T> {
+    futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(page)).await
+}
+
+/// A link that a person may not follow does not take the rest of such a page away.
+#[tokio::test]
+async fn a_private_link_beside_an_instance_without_a_page_withholds_only_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let reader = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 80, reader).await;
+    let link = r#"link:Confidential<Default<string,"mailto:hidden@example.org">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}]>"#
+        .replace("OWNER", &did(&id(1)));
+    let greeting = GREETING.replace("type Default,", "type Confidential,type Default,");
+    let address = "hidden@example.org";
+    let mut failed = vec![];
+    for (n, content) in [
+        "<a href={s.link}>Link</a><p>Hello {s.name}</p>",
+        "<Shown greeting={greeting}/>",
+        "<Shown greeting={greeting}/><a href={s.link}>Link</a>",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = 10 * n as u8 + 20;
+        let created = match content.contains("{greeting}") {
+            true => "const greeting = Greeting({name:s.name});",
+            false => "",
+        };
+        let source = format!(
+            "{greeting}export const Page = pattern((s:PatternState<{{name:Default<string,\"Ada\">;{link}}}>)=>{{\
+             {created}return {{[UI]:<main>{content}</main>}};}});\
+             export default Page;"
+        );
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        for person in [1, 2] {
+            println!("Page {content} for {person}");
+            let page = async {
+                let url = format!("ws://{}/ws", server.addr);
+                let socket = socket::authenticate_url(url, person).await;
+                let (_, first) = Tab::show(socket, "a private link", app, &lock).await;
+                assert_eq!(times(&first, "Ada"), 1);
+                let mut parts = first.windows(address.len());
+                let found = paints(&first, address) || parts.any(|part| part == address.as_bytes());
+                assert_eq!(found, person == 1 && content.contains("link"));
+            };
+            if attempt(page).await.is_err() {
+                failed.push((content, person));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The server reads the instances of a space for such a page. The identity of the
+/// instance that the page makes comes from the query all the same.
+#[tokio::test]
+async fn an_instance_without_a_page_works_beside_a_list_of_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let greeting = GREETING
+        .replace("type Default,", "type Default,type Members,")
+        .replace(
+            "type State = {",
+            "interface Named {label:string}\ntype State = {cards:Members<Named>;",
+        );
+    let source = format!(
+        "{greeting}export const Page = pattern((s:PatternState<State>)=>{{\
+         const greeting = Greeting({{name:s.name}});\
+         return {{[UI]:<main><Shown greeting={{greeting}}/>\
+         {{s.cards.map(card=><b>{{card.label}}</b>)}}</main>}};}});export default Page;"
+    );
+    let modules = [("main.tsx", source.as_str())];
+    let (made, lock, space) =
+        install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
+    let Value::Bytes(root) = result(&made) else {
+        panic!("{made:?}")
+    };
+    let app = (space.0, root.as_slice().try_into().unwrap());
+    let (_, first) = Tab::open(&server, "a page with a list", app, &lock).await;
+    assert_eq!(times(&first, "Hello Ada"), 1);
+}

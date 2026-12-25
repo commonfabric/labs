@@ -2983,7 +2983,12 @@ impl<'a> Lower<'a, '_> {
             );
             for (i, (sub_plan, ty)) in bound.into_iter().enumerate() {
                 let owner = RelationId(self.lock.relations.active[&format!("{root}/PerSpace")]);
-                let row_type = self.plan.relations[&owner].row_type;
+                // Only the identity of the row counts. A part has no values in it.
+                let row_type = self.ty(TypeDef::Reference {
+                    kind: RefKind::RowRef {
+                        row_type: self.plan.relations[&owner].row_type,
+                    },
+                });
                 inputs.insert(ViewInput::Relation { relation: owner });
                 let node = NodeId(nodes.len() as u32);
                 let scan = QueryNode {

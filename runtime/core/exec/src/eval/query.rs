@@ -7,7 +7,7 @@ use std::{cmp::Ordering, rc::Rc};
 
 use crate::runtime::{ExecutionOrigin, Limit, Positions, QueryCursor, QueryInputs, QueryOrder};
 use commonfabric_core_ir::{
-    identity::{Cause, Derivation, Id, SpaceIdentity, mint},
+    identity::{Cause, Derivation, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
@@ -1734,6 +1734,32 @@ impl Read<'_, '_> {
                     search::index(query, from, *index, self.evaluator.plan())?,
                     &target,
                 )
+            }
+            // The page has computed the values of the instance. The identity only
+            // names it within this page: two places of one part can give the same.
+            Operator::PerRow { from, sub_plan }
+                if !self
+                    .evaluator
+                    .query_bindings
+                    .is_some_and(|host| host.identifies_instances()) =>
+            {
+                let site = self.evaluator.plan().sub_plans[sub_plan].site;
+                let mut output = Vec::new();
+                for row in rows(from) {
+                    self.charge(1)?;
+                    let cause = Cause::State {
+                        owner: row.id,
+                        site,
+                        partition: Partition::Space,
+                    };
+                    let id = mint(self.evaluator.identity, &cause);
+                    let value = Value::Reference(Reference::Handle(id));
+                    let record = Datum::new(value, row.record.label.clone());
+                    let order = row.order.clone();
+                    let id = row.id;
+                    self.push_row(&mut output, OutputRow { id, order, record })?;
+                }
+                Ok(output)
             }
             Operator::PerRow { from, .. }
             | Operator::PerRowRef { from, .. }

@@ -353,6 +353,43 @@ impl World {
     }
 }
 
+impl World {
+    /// Adds the rows that own the instances which a query of `plan` creates.
+    /// A part has no stored row of its own, so `owner` is the place that shows
+    /// the part. A relation without a declared label gets `public`.
+    pub fn own_created_instances(&mut self, plan: &ExecutablePlan, owner: Id, public: &TimedLabel) {
+        if plan.sub_plans.is_empty() {
+            return;
+        }
+        for query in plan.queries.values() {
+            for node in &query.nodes {
+                let Operator::PerRow { from, .. } = &node.operator else {
+                    continue;
+                };
+                let source = query.nodes.get(from.node.0 as usize);
+                let Some(&Operator::Scan { relation }) = source.map(|node| &node.operator) else {
+                    continue;
+                };
+                let label = self.existence.get(&relation).unwrap_or(public).clone();
+                self.existence.insert(relation, label.clone());
+                let key = RowKey {
+                    relation,
+                    id: owner,
+                };
+                // A change of the table clears what it has indexed.
+                let known = self.rows.contains_key(&key);
+                if !known {
+                    let row = Row {
+                        existence: label,
+                        fields: Default::default(),
+                    };
+                    self.rows.insert(key, row);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl World {
     /// Estimated size of the decoded rows, text history and indexes after evaluation.

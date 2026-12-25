@@ -121,6 +121,12 @@ pub trait QueryBindings {
     fn collection_point(&self, field: &FieldUse, reference: &Datum)
     -> Result<QueryOutput, Refusal>;
 
+    /// Whether this host supplies the identity of an instance that a row creates.
+    /// The query makes the identity itself if not.
+    fn identifies_instances(&self) -> bool {
+        true
+    }
+
     /// Resolves sub-pattern and member projections for the supplied input rows.
     fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal>;
 }

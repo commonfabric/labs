@@ -60,6 +60,9 @@ impl QueryBindings for Context {
     fn collection_point(&self, _: &FieldUse, _: &Datum) -> Result<QueryOutput, Refusal> {
         Err(Refusal::Missing)
     }
+    fn identifies_instances(&self) -> bool {
+        false
+    }
     fn project(&self, _: &Operator, _: &[OutputRow]) -> Result<QueryOutput, Refusal> {
         Err(Refusal::Missing)
     }
@@ -358,6 +361,7 @@ pub(super) struct Library<'a> {
     minimum: PlanTable<(InterfaceId, Id), (ExportFieldId, Datum)>,
     pages: Vec<Page>,
     count: Cell<usize>,
+    public: TimedLabel,
 }
 
 type MemberText = ((InterfaceId, Id), (ExportFieldId, Datum));
@@ -547,6 +551,7 @@ impl<'a> Library<'a> {
             minimum: crate::table(minimum),
             pages: crate::map_vec(0..256, |_| OnceCell::new()),
             count: Cell::new(0),
+            public: labels.public(),
         })
     }
     fn into_contexts(self) -> Vec<Rc<Context>> {
@@ -759,6 +764,9 @@ impl render::Snapshot for Library<'_> {
                     .insert(row.clone(), self.policy.partition.to_le_bytes().to_vec());
                 world.inputs.insert(input, (row, field.field));
             }
+        }
+        if matches!(key, ChildKey::Application { .. }) {
+            world.own_created_instances(plan, collection, &self.public);
         }
         apply_session(
             &mut world,
