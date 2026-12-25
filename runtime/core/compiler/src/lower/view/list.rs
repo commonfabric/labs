@@ -97,18 +97,9 @@ impl Frame {
     }
 }
 
-/// The object and the field that `e` reads, as in `s.mine.items` or
-/// `s.mine?.items`.
-fn member_of<'e, 'a>(e: &'e Expression<'a>) -> Option<(&'e Expression<'a>, &'e str)> {
-    let member = match e.get_inner_expression() {
-        Expression::StaticMemberExpression(member) => member,
-        Expression::ChainExpression(chain) => match &chain.expression {
-            ChainElement::StaticMemberExpression(member) => member,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    Some((&member.object, &member.property.name))
+/// Whether `e` is `[]`.
+fn empty(e: &Expression) -> bool {
+    matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty())
 }
 
 impl<'a> Lower<'a, '_> {
@@ -1899,7 +1890,6 @@ impl<'a> Lower<'a, '_> {
     /// instance that a call gives, such as a part, because a page cannot pass
     /// that to a pattern.
     fn list_of_instance(&self, file: &str, e: &'a Expression<'a>) -> Option<String> {
-        let empty = |e: &Expression| matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
         let mut test = None;
         let list = match e.get_inner_expression() {
             Expression::LogicalExpression(either)
@@ -2045,13 +2035,24 @@ impl<'a> Lower<'a, '_> {
         if depth > 64 {
             return Err(self.plan_error(&file, site, "list pipeline too deep"));
         }
+        // The query reads no rows from an absent list, so `?? []` adds nothing.
+        if let Expression::LogicalExpression(either) = e.get_inner_expression()
+            && either.operator.as_str() != "&&"
+            && empty(&either.right)
+        {
+            return self.list_source(pipe, &either.left, site, depth + 1);
+        }
         // A direct array member already has a named binding. Feed it to
         // the keyed list so its provider occurrences survive reordering.
-        if let Expression::StaticMemberExpression(member) = e.get_inner_expression()
-            && let Some(Binding::Field(name)) = self.binding(base, &member.object)
+        if let Some((object, list)) = member_of(e)
+            && let Some(Binding::Field(name)) = self
+                .binding(base, object)
+                .or_else(|| self.binding(base, self.list_initializer(&file, object)))
+            && let field = (name.clone(), list.to_owned())
             && let Some(&input) = self
                 .projections
-                .get(&(name.clone(), member.property.name.to_string()))
+                .get(&field)
+                .or_else(|| self.optional_lists.get(&field))
         {
             let ty = self.plan.inputs[&input].ty;
             let ty = match self.plan.types[ty.0 as usize] {

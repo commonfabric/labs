@@ -638,9 +638,12 @@ impl Schema<'_> {
             require(interface.outputs.contains_key(view), InvalidBinding)?;
         }
         for (&id, member) in &interface.member_inputs {
-            let RefKind::Instance { interface } =
-                self.reference(self.input(member.instance)?.ty)?
-            else {
+            // An instance that can be absent has no value for its export then.
+            let (instance, absent) = match self.ty(self.input(member.instance)?.ty)? {
+                TypeDef::Optional { value } => (*value, true),
+                _ => (self.input(member.instance)?.ty, false),
+            };
+            let RefKind::Instance { interface } = self.reference(instance)? else {
                 return Err(InvalidReferenceKind);
             };
             // The engine projects only the contracts a plan requires.
@@ -656,8 +659,8 @@ impl Schema<'_> {
                 .ty;
             let input = self.input(id)?;
             let ty = match self.ty(input.ty)? {
-                TypeDef::Optional { value } if export.optional => *value,
-                _ if export.optional => return Err(InvalidBinding),
+                TypeDef::Optional { value } if export.optional || absent => *value,
+                _ if export.optional || absent => return Err(InvalidBinding),
                 _ => input.ty,
             };
             require(

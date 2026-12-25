@@ -16,8 +16,9 @@ use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
     ast::{
-        Argument, BindingPattern, ComputedMemberExpression, Expression, MemberExpression,
-        PropertyKey, StringLiteral, SwitchCase, SwitchStatement, TemplateElement,
+        Argument, BindingPattern, CallExpression, ChainElement, ComputedMemberExpression,
+        Expression, MemberExpression, PropertyKey, StringLiteral, SwitchCase, SwitchStatement,
+        TemplateElement,
     },
 };
 use oxc_parser::{ParseOptions, Parser};
@@ -1094,6 +1095,32 @@ pub(crate) fn first_segment(m: &ComputedMemberExpression) -> bool {
 
 /// The first optional access starts the short-circuit region. A nested
 /// chain expression is a separate receiver.
+/// The object and the field that `e` reads, as in `s.mine.items` or
+/// `s.mine?.items`.
+pub(crate) fn member_of<'e, 'a>(e: &'e Expression<'a>) -> Option<(&'e Expression<'a>, &'e str)> {
+    let member = match e.get_inner_expression() {
+        Expression::StaticMemberExpression(member) => member,
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::StaticMemberExpression(member) => member,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((&member.object, &member.property.name))
+}
+
+/// The call that an expression is, also at the end of an optional chain.
+pub(crate) fn called<'e, 'a>(e: &'e Expression<'a>) -> Option<&'e CallExpression<'a>> {
+    match e.get_inner_expression() {
+        Expression::CallExpression(call) => Some(call),
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::CallExpression(call) => Some(call),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn chain_links<'a>(
     mut member: &'a MemberExpression<'a>,
 ) -> Vec<&'a MemberExpression<'a>> {

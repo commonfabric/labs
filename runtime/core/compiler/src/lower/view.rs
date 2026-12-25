@@ -1135,10 +1135,12 @@ impl<'a> Lower<'a, '_> {
                     children: self.children(f, p, &x.children)?,
                 })
             }
-            Some(Expression::CallExpression(c))
-                if self.lists.contains_key(&(f.file.clone(), c.span.start)) =>
+            Some(e)
+                if self.lists.contains_key(&(f.file.clone(), e.span().start))
+                    && crate::frontend::called(e).is_some() =>
             {
-                self.list(f, p, c)
+                let call = crate::frontend::called(e).ok_or_else(|| f.fail("expected a list"))?;
+                self.list(f, p, call)
             }
             None => {
                 p.nodes += 1;
@@ -2259,7 +2261,11 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn member_inputs(&mut self, root: &str) -> Result<()> {
         for (name, slot) in &self.state {
-            let ty = self.plan.inputs[&slot.input].ty;
+            let slot_ty = self.plan.inputs[&slot.input].ty;
+            let (ty, absent) = match self.plan.types[slot_ty.0 as usize] {
+                TypeDef::Optional { value } => (value, true),
+                _ => (slot_ty, false),
+            };
             if let TypeDef::Reference {
                 kind: RefKind::Instance { interface },
             } = self.plan.types[ty.0 as usize]
@@ -2267,9 +2273,15 @@ impl<'a> Lower<'a, '_> {
                 for (&export, field) in &self.plan.interface.requires[&interface].outputs {
                     let label = String::from_utf16(&field.name.current.to_utf16())
                         .map_err(|_| Error::error("", "PLAN-14", "invalid output name"))?;
-                    let input =
-                        InputId(self.lock.exports.active[&format!("member:{root}.{name}.{label}")]);
-                    let ty = if field.ty.optional {
+                    let path = format!("member:{root}.{name}.{label}");
+                    let input = match self.lock.exports.active.get(&path) {
+                        Some(&id) => InputId(id),
+                        // Only a list that the page shows has a name where the
+                        // instance can be absent.
+                        None if absent => continue,
+                        None => return Err(Error::error("", "PLAN-14", "unnamed instance field")),
+                    };
+                    let ty = if field.ty.optional || absent {
                         let ty = TypeDef::Optional { value: field.ty.ty };
                         TypeId(
                             self.plan
@@ -2314,7 +2326,11 @@ impl<'a> Lower<'a, '_> {
                             },
                         );
                     }
-                    self.projections.insert((name.clone(), label), input);
+                    let fields = match absent {
+                        true => &mut self.optional_lists,
+                        false => &mut self.projections,
+                    };
+                    fields.insert((name.clone(), label), input);
                 }
             }
         }

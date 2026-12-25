@@ -2,7 +2,7 @@
 
 use super::sites::{self, Owner, Site};
 use super::*;
-use crate::frontend::Origin;
+use crate::frontend::{Origin, called, member_of};
 
 /// The authoring functions that make a request in a pattern body.
 const REQUESTS: [&str; 9] = [
@@ -189,6 +189,111 @@ pub(super) fn order(patterns: &Map<String, Pattern>, selected: &str) -> Result<V
     Ok(sequence)
 }
 
+/// What `e` in a pattern's body reads: its whole state for `Some("")`, or the
+/// field of the state with this name.
+fn state_field<'a>(
+    graph: &Graph<'a, '_>,
+    parameter: &BindingPattern<'a>,
+    file: &str,
+    e: &Expression<'a>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 64 {
+        return None;
+    }
+    let field = |pattern, symbol| {
+        let path = sites::path_in(pattern, symbol)?;
+        Some(path.strip_prefix('.').unwrap_or_default().to_owned())
+    };
+    if let Some((object, name)) = member_of(e) {
+        let whole = state_field(graph, parameter, file, object, depth + 1)?;
+        return whole.is_empty().then(|| name.to_owned());
+    }
+    let Expression::Identifier(id) = e.get_inner_expression() else {
+        return None;
+    };
+    let (file, symbol) = graph.symbol(file, id)?;
+    if let Some(field) = field(parameter, symbol) {
+        return Some(field);
+    }
+    let source = &graph.sources[file.as_str()];
+    let AstKind::VariableDeclarator(constant) = source.decls.get(&symbol)? else {
+        return None;
+    };
+    if !source.constant.contains(&symbol) {
+        return None;
+    }
+    let from = state_field(graph, parameter, &file, constant.init.as_ref()?, depth + 1)?;
+    match field(&constant.id, symbol)? {
+        name if name.is_empty() => Some(from),
+        name => from.is_empty().then_some(name),
+    }
+}
+
+/// The lists that `source` takes from instances which can be absent, as
+/// `topic.items`. Each needs a name, by which the server supplies it.
+fn lists_of_optional_instances<'a>(
+    graph: &mut Graph<'a, '_>,
+    state: &Fields,
+    parameter: Option<&BindingPattern<'a>>,
+    (file, source): (&str, &'a Expression<'a>),
+) -> Result<Vec<String>> {
+    let mut found = vec![];
+    let Some(parameter) = parameter else {
+        return Ok(found);
+    };
+    let mut pending = vec![(file.to_owned(), source)];
+    while let Some((file, e)) = pending.pop() {
+        // A name can stand for a list more than once, also in itself.
+        graph.budget.charge(&file, 1)?;
+        if let Some((object, list)) = member_of(e) {
+            if let Some(name) = state_field(graph, parameter, &file, object, 0)
+                && let Some(field) = state.get(&name)
+                && let Ty::Optional(instance) = &field.ty
+                && let Ty::Instance(instance) = &**instance
+                && schema::wish(field).is_none()
+                && let Some(field) = instance.fields().and_then(|fields| fields.get(list))
+                && matches!(field.ty.present(), Ty::Array(..))
+            {
+                found.push(format!("{name}.{list}"));
+            }
+            continue;
+        }
+        if let Some(call) = called(e) {
+            if let Some(member) = call.callee.as_member_expression() {
+                pending.push((file, member.object()));
+            }
+            continue;
+        }
+        match e.get_inner_expression() {
+            Expression::Identifier(id) => {
+                if let Some(key) = graph.symbol(&file, id)
+                    && let Some(init) = graph.initializer(&key)
+                {
+                    pending.push((key.0, init));
+                }
+            }
+            Expression::ArrayExpression(items) => {
+                for item in &items.elements {
+                    if let ArrayExpressionElement::SpreadElement(spread) = item {
+                        pending.push((file.clone(), &spread.argument));
+                    }
+                }
+            }
+            Expression::ConditionalExpression(choice) => {
+                pending.push((file.clone(), &choice.consequent));
+                pending.push((file, &choice.alternate));
+            }
+            Expression::LogicalExpression(either) => {
+                pending.push((file.clone(), &either.left));
+                pending.push((file, &either.right));
+            }
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
 pub(super) fn declarations<'a>(
     graph: &mut Graph<'a, '_>,
     mut owners: PatternHandlers,
@@ -263,6 +368,7 @@ pub(super) fn declarations<'a>(
         let mut delegate = None;
         let mut regions = Map::new();
         let mut lists = Map::new();
+        let mut named = Set::new();
         for prop in &record.properties {
             let p = match prop {
                 ObjectPropertyKind::ObjectProperty(p) => p,
@@ -361,8 +467,9 @@ pub(super) fn declarations<'a>(
                 {
                     let place = (module.clone(), *start, *end);
                     if matches!(method,Ty::Method(_,name) if name=="map")
-                        && let Some(Ty::Array(item, _)) = graph.facts.expressions.get(&place)
-                        && (matches!(&**item, Ty::View)
+                        && let Some(Ty::Array(item, _)) =
+                            graph.facts.expressions.get(&place).map(Ty::present)
+                        && (matches!(&*item, Ty::View)
                             || item.nullable_view()
                             || graph.facts.shown.contains(&place))
                     {
@@ -371,6 +478,17 @@ pub(super) fn declarations<'a>(
                         decl.views.push(list.clone());
                         decl.templates.push(list.clone());
                         if let Some(member) = call.callee.as_member_expression() {
+                            let parameter = body.params.items.first().map(|p| &p.pattern);
+                            for name in lists_of_optional_instances(
+                                graph,
+                                &state,
+                                parameter,
+                                (module, member.object()),
+                            )? {
+                                if named.insert(name.clone()) {
+                                    decl.exports.push(format!("member:{root}.{name}"));
+                                }
+                            }
                             let mut source = member.object().get_inner_expression();
                             for _ in 0..64 {
                                 let Expression::Identifier(id) = source else {
