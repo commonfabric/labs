@@ -977,7 +977,7 @@ export const nested = test("nested providers", t=>{
         ada.sees(book.count, 1),
         ada.sends(book.read, {piece:note}),
         ada.sees(book.count, 11),
-        ada.sends(book.read, {piece:book}).refused("not-found"),
+        ada.sends(book.read, {piece:book}).refused("handler"),
         ada.sees(book.count, 11)
     ];
 });"#;
