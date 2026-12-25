@@ -338,8 +338,10 @@ and no event.
 
 A follow that states a ceiling is sent an event without its content where the
 event's label is above the ceiling. An event with no label of its own is tested
-by the conversation's label as it stood at the event. Such a follow is sent
-notices only where the session's ceiling is within its own.
+by the conversation's label as it stood at the event. The outcome of a tool call
+is tested by both labels, because it names the tool and the input that the model
+chose from the conversation. Such a follow is sent notices only where the
+session's ceiling is within its own.
 
 ## Processes and sessions
 

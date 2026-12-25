@@ -219,13 +219,19 @@ fn cleared(label: &Label, ceiling: &Label) -> bool {
 /// states a ceiling, such an event is tested by the conversation's label as
 /// it stood at the event, which T-RUN-6 needs: what the caller is sent does
 /// not depend on content above its ceiling.
+///
+/// The outcome of a tool call holds both. The label of the view says nothing
+/// about the tool and the input, which the model chose from the conversation.
+/// So such an event is tested by the conversation's label too.
 pub(crate) fn sent(event: &Event, ceiling: Option<&Label>) -> SentEvent {
     let shown = match (ceiling, &event.labels) {
         (None, _) => true,
-        (Some(ceiling), Some(labels)) => cleared(
-            labels.event.as_ref().unwrap_or(&labels.conversation),
-            ceiling,
-        ),
+        (Some(ceiling), Some(labels)) => {
+            let chosen = matches!(event.body, EventBody::ToolCallOutcome(_));
+            let conversation = &labels.conversation;
+            let own = labels.event.as_ref().unwrap_or(conversation);
+            cleared(own, ceiling) && (!chosen || cleared(conversation, ceiling))
+        }
         (Some(_), None) => false,
     };
     if shown {

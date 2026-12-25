@@ -871,7 +871,19 @@ fn run_12_a_connection_sees_the_children_of_its_sessions_and_drives_none() {
 /// replacing just the envelope's generated identifiers and timestamp.
 fn low_frames(secret: &str) -> Vec<Vec<u8>> {
     let label = json!({"confidentiality":[[{"user":"did:key:z6MkReader"}]],"integrity":[]});
-    let world = World::new(vec![says("Received.")], json!({"ceiling":label}));
+    // The input of the call holds what the model read, and its outcome is
+    // public.
+    let steps = vec![
+        calls("list_flavors", json!({"note":secret})),
+        says("Received."),
+    ];
+    let mut world = World::with_changed_bakery(steps, json!({"ceiling":label}));
+    world.profile.providers[0].destination = Some(harness_records::Destination::ToolEndpoint {});
+    world.write_profiles();
+    world.configure(&json!({
+        "gateways":{"kit":{"service":label}},
+        "destinations":{"tool_endpoint":label}
+    }));
     let mut serving = world.serve();
     let client = &mut serving.client;
     let id = client.open(None).unwrap().session;
@@ -887,7 +899,17 @@ fn low_frames(secret: &str) -> Vec<Vec<u8>> {
     let events = client.events("low", |events| events.iter().any(is_end));
     let page = client.raw("page", "events.read", low);
     assert_eq!(page["result"]["events"], json!(events));
-    assert!(events.len() > 3);
+    let place = events.iter().position(|e| e["kind"] == "tool-call-outcome");
+    let place = place.unwrap();
+    // A caller who may read the conversation gets the tool and its input.
+    let high = client.raw(
+        "high",
+        "events.read",
+        json!({"session":id,"from":0,"ceiling":label}),
+    );
+    let record = &high["result"]["events"][place]["body"]["record"];
+    assert_eq!(record["tool"], "list_flavors");
+    assert_eq!(record["input"]["text"], json!({"note":secret}).to_string());
     let mut ids = Vec::new();
     let mut lines = Vec::new();
     let frames = client.connection.frames();
