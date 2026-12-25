@@ -3084,28 +3084,12 @@ mod recovery {
 
     async fn panics_in_a_delivery(used: bool) -> HostResult<()> {
         use super::super::routing::tests::{connect, create_space, fork_form};
-        use crate::connectors::{Connector, Delivery, Registry, Reply, test_service};
+        use crate::connectors::{Registry, test_service};
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
         use commonfabric_core_store::events::pending_internal;
 
-        /// A space looks for unfinished work only on a server with a service.
-        struct Service;
-        impl Connector for Service {
-            fn sink_id(&self) -> [u8; 32] {
-                [1; 32]
-            }
-            fn accepts(&self, _: &[u8]) -> bool {
-                false
-            }
-            fn decodes(&self, _: &[u8]) -> bool {
-                false
-            }
-            fn send(&mut self, _: Delivery<'_>) -> Reply {
-                unreachable!()
-            }
-        }
         let source = r#"
             import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
             export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Page</p>}));
@@ -3185,6 +3169,87 @@ mod recovery {
         let live = turn.slot.live.as_ref().unwrap();
         assert_eq!(live.core.store().read(pending_internal)?.len(), 0);
         Ok(())
+    }
+
+    /// The server panics each time it takes in the first of two answers, which
+    /// closes the space. After two tries it gives up that answer, and the space
+    /// stays open and stores the other one.
+    #[tokio::test]
+    async fn an_answer_that_panics_twice_does_not_close_the_space_again() -> HostResult<()> {
+        use super::super::routing::tests::{connect, create_space};
+        use crate::connectors::{Registry, test_service};
+        use commonfabric_core_store::events::pending_internal;
+
+        let host =
+            crate::lifecycle::Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let tries = Arc::new(Mutex::new(vec![]));
+        let seen = tries.clone();
+        let policy = CreationPolicy {
+            default: Some(1),
+            before_answer: Some(Arc::new(move |request| {
+                let first = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(request);
+                    seen[0]
+                };
+                assert_ne!(request, first, "injected panic");
+            })),
+            ..Default::default()
+        };
+        let mut services = Registry::default();
+        let minute = std::time::Duration::from_secs(60);
+        services.register("http", minute, test_service(1, false), Service)?;
+        let directory =
+            super::super::Directory::with_effects(dir.path(), policy, Arc::new(services))?;
+        let (id, instance) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        // The test reopens the space itself.
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        shared.tasks.close();
+        let mut turn = shared.turn(id).await.unwrap();
+        queue_responses(&mut turn, shared, &peer, instance, 2)?;
+        shared.deliver(turn);
+        for panics in 1..=2 {
+            tokio::time::timeout(minute, shared.tasks.wait()).await?;
+            let turn = shared.turn(id).await.unwrap();
+            assert!(turn.slot.fenced());
+            assert_eq!(tries.lock().unwrap().len(), panics);
+            shared.reopen_fenced(turn);
+        }
+        tokio::time::timeout(minute, shared.tasks.wait()).await?;
+        let turn = shared.turn(id).await.unwrap();
+        assert!(!turn.slot.fenced());
+        let live = turn.slot.live.as_ref().unwrap();
+        assert_eq!(live.core.store().read(pending_internal)?.len(), 0);
+        let tries = tries.lock().unwrap();
+        assert!(
+            matches!(tries[..], [a, b, c] if a == b && b != c),
+            "{tries:?}"
+        );
+        assert!(shared.interrupted_answers.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    /// A space looks for unfinished work only on a server with a service.
+    struct Service;
+
+    impl crate::connectors::Connector for Service {
+        fn sink_id(&self) -> [u8; 32] {
+            [1; 32]
+        }
+        fn accepts(&self, _: &[u8]) -> bool {
+            false
+        }
+        fn decodes(&self, _: &[u8]) -> bool {
+            false
+        }
+        fn send(&mut self, _: crate::connectors::Delivery<'_>) -> crate::connectors::Reply {
+            unreachable!()
+        }
     }
 
     /// Leaves `count` responses that the space has not stored yet.

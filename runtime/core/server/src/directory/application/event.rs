@@ -8,7 +8,7 @@ use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     auth::did,
-    connectors::{AGENTS, OutboxDispatcher, Registry, Service, note_refusal},
+    connectors::{AGENTS, OutboxDispatcher, Registry, Service, note, note_refusal},
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
@@ -4449,6 +4449,42 @@ impl Response {
     }
 }
 
+/// One try to take in an answer. A panic closes the space, which finds the same
+/// answer first when it reopens.
+struct Attempt {
+    directory: std::sync::Arc<crate::directory::create::Shared>,
+    request: [u8; 32],
+}
+
+impl Attempt {
+    /// An event that panics twice gets no third try, and neither does an answer.
+    const LIMIT: u32 = 2;
+
+    /// Whether the answer has no try left.
+    fn is_spent(&self) -> bool {
+        let interrupted = self.interrupted();
+        interrupted.get(&self.request) >= Some(&Self::LIMIT)
+    }
+
+    /// Ends the try once the answer is stored.
+    fn finish(self) {
+        self.interrupted().remove(&self.request);
+    }
+
+    fn interrupted(&self) -> std::sync::MutexGuard<'_, BTreeMap<[u8; 32], u32>> {
+        let interrupted = self.directory.interrupted_answers.lock();
+        interrupted.unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            *self.interrupted().entry(self.request).or_default() += 1;
+        }
+    }
+}
+
 /// What work that was admitted earlier finds on its instance.
 enum Delayed {
     Ready(Box<InstancePlan>),
@@ -4848,11 +4884,22 @@ impl Live {
             self.publish_response(instance)?;
         }
         self.application.response_writer = None;
+        let directory = self.application.directory.upgrade();
+        let directory = directory.ok_or("Directory stopped")?;
         let start = std::time::Instant::now();
         for (index, mut reply) in replies.into_iter().enumerate() {
             if index > 0 && start.elapsed() >= settings.response_share() {
                 self.application.pending = true;
                 break;
+            }
+            let attempt = Attempt {
+                directory: directory.clone(),
+                request: reply.request.request_id,
+            };
+            let spent = attempt.is_spent();
+            #[cfg(test)]
+            if !spent && let Some(hook) = &settings.before_answer {
+                hook(attempt.request);
             }
             // A fetched value is read by the clock that decides its freshness.
             reply.queued.admitted_at_ms = (now() / 1000 * 1000) as i64;
@@ -4864,9 +4911,17 @@ impl Live {
             let person = person.copied().unwrap_or(reply.request.principal);
             self.application.response_writer = Some(RuleWriter::new(person, None));
             let mut installed = reply.installation(&self)?.ready();
-            let lost = installed.is_none() && reply.target.owning_row.is_some();
+            let mut lost = installed.is_none() && reply.target.owning_row.is_some();
             if lost {
                 installed = reply.lose(&self)?.ready();
+            }
+            if spent {
+                note(
+                    "Gave up an answer to a stored request, because the server failed twice \
+                     while it took it in"
+                        .into(),
+                );
+                lost = reply.target.owning_row.is_some();
             }
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
@@ -4883,16 +4938,18 @@ impl Live {
             {
                 self = self.with_ingress()?;
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
-                let staged = self.stage_issues(
-                    &reply.queued,
-                    (person, None),
-                    reply.target.instance,
-                    installed,
-                    &mut overlay,
-                )?;
+                let staged = !spent
+                    && self.stage_issues(
+                        &reply.queued,
+                        (person, None),
+                        reply.target.instance,
+                        installed,
+                        &mut overlay,
+                    )?;
                 let mut outbox = super::demand::outbox(self.core.into_store()?)?;
                 let report =
                     site.receive(&mut outbox, reply.queued, &overlay.rule_firings, lost)?;
+                attempt.finish();
                 let store = Self::install_batch(
                     &mut self.engine,
                     &mut self.application,
@@ -4915,6 +4972,7 @@ impl Live {
                 Some(installed) if reply.target.owning_row.is_some() => {
                     reply.finish_agent(&self, installed, lost)
                 }
+                Some(_) if spent => Err(ReasonClass::Handler),
                 Some(installed) => self.execution().run(
                     Input::Response(&reply.result),
                     installed,
@@ -4934,7 +4992,7 @@ impl Live {
             });
             self = self.with_ingress()?;
             let mut staged = false;
-            if let Some(plan) = &installed {
+            if !spent && let Some(plan) = &installed {
                 staged = self.stage_issues(
                     &reply.queued,
                     (person, None),
@@ -4982,6 +5040,7 @@ impl Live {
                 prepared,
                 None,
             )?;
+            attempt.finish();
             self.application.pending |= !report.outbox.is_empty();
             let store =
                 Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
