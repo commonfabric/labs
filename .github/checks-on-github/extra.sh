@@ -111,6 +111,8 @@ for name in "$@"; do
       run=(damaged "${name#open-tab-}" "^== RESULT: [0-9]* faults" "$old" "$cf" "$out") ;;
     open-tab-reload) what="The same with a tab that is loaded again"
       run=(damaged reload "the tab was RELOADED" "$old" "$cf" "$out") ;;
+    branch-older) what="A branch of the newer program in $commit, with differences reported"
+      run=(deno run -A "$here/branch-older/branch_older_server.ts" "$old" "$cf" "$out" --report) ;;
     *) echo "No check has the name $name"; exit 2 ;;
   esac
   echo "::group::$what"
