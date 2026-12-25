@@ -262,6 +262,15 @@ fn limited(message: ServerMessage) {
     );
 }
 
+/// The refusal that names no limit.
+#[track_caller]
+fn refused(message: ServerMessage, sub_id: u32) {
+    let ServerMessage::Refusal(refusal) = message else {
+        panic!("{message:?}")
+    };
+    assert_eq!((refusal.sub_id, refusal.reason), (sub_id, Refusal::Refused));
+}
+
 #[track_caller]
 fn opened(message: ServerMessage, sub_id: u32) {
     let ServerMessage::First(first) = message else {
@@ -335,7 +344,7 @@ async fn a_refused_page_that_nobody_waits_for_is_forgotten() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
-    let source = page(PRIVATE_TEXTS.0, PRIVATE_TEXTS.1);
+    let source = page(PRIVATE.0, PRIVATE.1);
     let pages = pages(&mut owner, &source).await;
     let (page, _) = pages[0];
     let mut tabs = vec![];
@@ -353,16 +362,13 @@ async fn a_refused_page_that_nobody_waits_for_is_forgotten() {
     limited(tabs[0].open(0, 1, 11).await);
     let end = UnsubscribeMessage { sub_id: 1 };
     tabs[0].send(ClientMessage::Unsubscribe(end)).await;
-    let reply = tabs[1].open(0, 1, 11).await;
-    let ServerMessage::Refusal(refusal) = reply else {
-        panic!("{reply:?}")
-    };
-    assert!(matches!(refusal.reason, Refusal::Refused), "{refusal:?}");
+    // The other person may not know how long the list is.
+    refused(tabs[1].open(0, 1, 11).await, 1);
     // An answer to the owner's session shows that it has unsubscribed.
     opened(tabs[0].open(1, 2, 12).await, 2);
     call(&mut owner, page, "resize", 52, size(3.0)).await;
-    for tab in &mut tabs {
-        opened(tab.open(1, 3, 13).await, 3);
-    }
+    // Nobody is asked to subscribe before the answer to another request.
+    opened(tabs[0].open(1, 3, 13).await, 3);
+    refused(tabs[1].open(1, 3, 13).await, 3);
     server.stop().await;
 }
