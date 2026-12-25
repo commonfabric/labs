@@ -11,6 +11,7 @@ import {
   decodeControl,
   decodeServerMessage,
   encodeControl,
+  encodeMessage,
   type EndSession,
   FrameReader,
 } from "@commonfabric/client/protocol";
@@ -27,7 +28,11 @@ import {
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
-import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
+import {
+  decodeDelegation,
+  didFromPublicKey,
+  SigningKey,
+} from "../../client/src/identity/mod.ts";
 import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { rowLocation } from "../src/row/mod.ts";
 import {
@@ -121,14 +126,14 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
             }));
           const saved = await storage();
           const device = await page.evaluate(readBrowserDevice);
-          expect(new SigningKey(Uint8Array.fromHex(device.deviceSeed)).did)
+          expect(didFromPublicKey(Uint8Array.fromHex(device.publicKey!)))
             .toBe(delegation.delegate);
           expect(Object.keys(saved.local)).toEqual([]);
           expect(saved.session).toEqual({});
           expect(saved.databases.map((d) => d.name)).toContain("cf.row");
           expect(device).toEqual({
             principal,
-            deviceSeed: device.deviceSeed,
+            publicKey: device.publicKey,
             chain: records,
           });
           for (
@@ -344,13 +349,27 @@ type Cut =
    */
   | { after: "welcome"; message?: Extract<EndSession, { kind: "closing" }> };
 
+/** Removes the server's drawing of the first screen from a message. */
+function withoutDrawing(bytes: string | Buffer) {
+  if (typeof bytes === "string") return bytes;
+  const message = decodeServerMessage(new Uint8Array(bytes));
+  return message.kind === "first" && message.changes
+    ? Buffer.from(encodeMessage({ ...message, changes: undefined }))
+    : bytes;
+}
+
 /**
  * Ends the page's connections one after the other as `cuts` says, and passes
- * the later ones to the server. The lists that this returns get the time at
- * which each connection opened, its socket, and the identifier and the target
- * instance of each action that the page sent on any of them.
+ * the later ones to the server. `edit` can change what the server sends. The
+ * lists that this returns get the time at which each connection opened, its
+ * socket, and the identifier and the target instance of each action that the
+ * page sent on any of them.
  */
-async function cutConnections(page: Page, cuts: Iterable<Cut> = []) {
+async function cutConnections(
+  page: Page,
+  cuts: Iterable<Cut> = [],
+  edit = (bytes: string | Buffer) => bytes,
+) {
   const next = cuts[Symbol.iterator]();
   const opened: number[] = [];
   const sockets: WebSocketRoute[] = [];
@@ -379,7 +398,9 @@ async function cutConnections(page: Page, cuts: Iterable<Cut> = []) {
       const reply = !cut || typeof bytes === "string"
         ? undefined
         : decodeControl(new Uint8Array(bytes));
-      if (!cut || reply?.kind !== "welcome") return socket.send(bytes);
+      if (!cut || reply?.kind !== "welcome") {
+        return socket.send(edit(bytes));
+      }
       ended = true;
       if ("after" in cut) socket.send(bytes);
       if (cut.message) socket.send(Buffer.from(encodeControl(cut.message)));
@@ -549,8 +570,9 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       await input.waitFor();
       expect(await shown()).toEqual(["shell", "interrupted", "shell"]);
 
-      // The rows are there, and the page cannot draw them yet.
-      const { sockets } = await cutConnections(page);
+      // The rows are there without a drawing, and the page cannot draw them
+      // yet.
+      const { sockets } = await cutConnections(page, [], withoutDrawing);
       const core = Promise.withResolvers<void>();
       await page.route("**/*.wasm", async (route) => {
         await core.promise;
@@ -568,6 +590,75 @@ describe("a page without its first content", { ignore: unavailable }, () => {
       expect((await shown()).filter((s) => s.includes("loading"))).toEqual([]);
     });
   });
+
+  for (const first of ["connection", "worker"]) {
+    it(`keeps the server's drawing when the connection is cut before the worker is ready, and the ${first} is there first`, async () => {
+      await exerciseInstance(draft, async (page) => {
+        const input = page.locator("cf-input input");
+        const interruption = page.getByText("Connection interrupted.");
+        await input.waitFor();
+        const shown = await recordPage(page);
+        let workers = 0;
+        page.on("worker", () => workers++);
+        let redrawn = 0;
+        page.on("console", (message) => {
+          if (message.text().includes("was drawn again")) redrawn++;
+        });
+        const core = Promise.withResolvers<void>();
+        await page.route("**/*.wasm", async (route) => {
+          await core.promise;
+          await route.continue();
+        });
+        const back = Promise.withResolvers<void>();
+        let discoveries = 0;
+        await page.route("**/.well-known/cf-server", async (route) => {
+          // The page itself needs the first one.
+          if (++discoveries === 2) await back.promise;
+          await route.continue();
+        });
+        const { opened, sockets } = await cutConnections(page);
+        await page.reload();
+
+        // Only the server can have drawn this, since the core has not loaded.
+        await input.waitFor();
+        await page.locator("section:has(cf-input) > span").evaluate((span) =>
+          span.dataset.drawn = "once"
+        );
+        const kept = page.locator("span[data-drawn=once]");
+        await sockets[0].close();
+        await interruption.waitFor();
+        expect(await input.isVisible()).toBe(true);
+        expect([opened.length, workers]).toEqual([1, 1]);
+
+        if (first === "connection") {
+          back.resolve();
+          await interruption.waitFor({ state: "detached" });
+        }
+        core.resolve();
+        // The session has no draft yet, so only the server can apply this one.
+        await input.pressSequentially("Milk");
+        await page.waitForFunction(() =>
+          performance.getEntriesByName("row-tick").length > 0
+        );
+        if (first === "worker") {
+          expect(await input.inputValue()).toBe("Milk");
+          expect(await interruption.count()).toBe(1);
+          expect(await page.getByText("Reload to try again.").count()).toBe(0);
+          back.resolve();
+          await interruption.waitFor({ state: "detached" });
+        }
+        await kept.and(page.locator('span:text-is("Milk")')).waitFor();
+        expect(await input.inputValue()).toBe("Milk");
+
+        await page.getByRole("button", { name: "Save draft" }).click();
+        await page.locator('p:text-is("Milk")').waitFor();
+        expect(await kept.count()).toBe(1);
+        expect([opened.length, workers, redrawn]).toEqual([2, 1, 0]);
+        expect(await page.getByText("Reload to try again.").count()).toBe(0);
+        expect(await shown()).toEqual(["shell", "shell interrupted", "shell"]);
+      });
+    });
+  }
 
   it("asks for the key again when the first sign-in on a device is cut", async () => {
     await exerciseInstance(draft, async (page, key) => {
@@ -1001,21 +1092,46 @@ describe("directory instances", { ignore: unavailable }, () => {
       new URL("./covering-view.fixture.tsx", import.meta.url),
       async (page) => {
         await page.getByRole("button", { name: "grant…" }).press("Enter");
-        const message = page.locator("body > p");
+        const messages = page.locator(".row-messages");
+        const message = messages.getByRole("alert").locator("p");
         await message.waitFor();
-        await message.scrollIntoViewIfNeeded();
-        for (const own of [message, page.locator("nav a").first()]) {
-          expect(
-            await own.evaluate((element) => {
-              const { x, y, width, height } = element.getBoundingClientRect();
-              const top = document.elementFromPoint(
-                x + width / 2,
-                y + height / 2,
-              );
-              return element.contains(top);
-            }),
-          ).toBe(true);
-        }
+        const inSight = async () => {
+          for (const own of [message, page.locator("nav a").first()]) {
+            expect(
+              await own.evaluate((element) => {
+                const { x, y, width, height } = element.getBoundingClientRect();
+                const top = document.elementFromPoint(
+                  x + width / 2,
+                  y + height / 2,
+                );
+                return element.contains(top);
+              }),
+            ).toBe(true);
+          }
+        };
+        await inSight();
+        expect(await page.evaluate(() => scrollY)).toBe(0);
+        const scrolled = await page.evaluate(() => {
+          document.querySelector<HTMLElement>(".row-shell > main")!.style
+            .minHeight = "3000px";
+          scrollTo(0, 1000);
+          return scrollY;
+        });
+        expect(scrolled).toBe(1000);
+        await inSight();
+        // While a notice hides the page, a message stands beside it.
+        const hidden = await page.evaluate(() => {
+          const notice = document.createElement("section");
+          notice.className = "row-interruption";
+          document.body.append(notice);
+          const selector = ".row-shell:not(:has(~ .row-interruption)) > nav";
+          const found = document.body.querySelector(selector);
+          notice.remove();
+          return !found && !!document.body.querySelector(selector);
+        });
+        expect(hidden).toBe(true);
+        await messages.getByRole("button", { name: "Dismiss" }).click();
+        await message.waitFor({ state: "detached" });
       },
     );
   });
