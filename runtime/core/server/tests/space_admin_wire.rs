@@ -6373,10 +6373,15 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
         senders.push((socket, m));
     }
     let (mut warm, m) = senders.pop().unwrap();
-    assert_eq!(
-        result(&invoke(&mut warm, m).await),
-        &Value::Number(1f64.to_bits())
-    );
+    // The server writes the line of an event into its work log when the event's
+    // turn ends, which can be after the answer. The space handles its events one
+    // turn after the other, so the answer to a repeat follows that line.
+    for _ in 0..2 {
+        assert_eq!(
+            result(&invoke(&mut warm, m.clone()).await),
+            &Value::Number(1f64.to_bits())
+        );
+    }
     let path = dir.path().join("work.jsonl");
     fs::write(&path, "").unwrap();
     let retry = senders[0].1.clone();
@@ -6402,7 +6407,6 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     .await;
     let mut values = replies.into_iter().flatten().collect::<Vec<_>>();
     assert_eq!(values.len(), usize::from(N) - usize::from(disconnect));
-    let work = fs::read_to_string(path).unwrap();
     if disconnect {
         // Replay covers both disconnects before admission and lost replies.
         // In either case every increment must appear exactly once.
@@ -6415,6 +6419,12 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     let expected = values[0];
     values.sort();
     assert_eq!(values, (2..=N + 1).collect::<Vec<_>>());
+    assert_eq!(
+        result(&invoke(&mut warm, retry).await),
+        &Value::Number(f64::from(expected).to_bits())
+    );
+    // The answer to the repeat follows the lines of all the calls before it.
+    let work = fs::read_to_string(path).unwrap();
     let syncs = work
         .lines()
         .map(|l| {
@@ -6425,10 +6435,6 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
         .sum::<u64>();
     eprintln!("{N} concurrent calls used {syncs} writer syncs");
     assert!(syncs > 0 && syncs < u64::from(N), "{work}");
-    assert_eq!(
-        result(&invoke(&mut warm, retry).await),
-        &Value::Number(f64::from(expected).to_bits())
-    );
 }
 
 #[path = "support/configured_references.rs"]
