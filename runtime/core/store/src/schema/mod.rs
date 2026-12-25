@@ -35,6 +35,20 @@ pub enum Role {
     Owner = 3,
 }
 
+impl Role {
+    pub const ALL: [Self; 4] = [Self::Sender, Self::Reader, Self::Writer, Self::Owner];
+
+    /// The static identifier used by text presentation surfaces.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sender => "sender",
+            Self::Reader => "reader",
+            Self::Writer => "writer",
+            Self::Owner => "owner",
+        }
+    }
+}
+
 /// A relation identifier within its plan lineage.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RelationKey {
