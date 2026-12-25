@@ -1378,58 +1378,44 @@ impl BrowserBindings {
         } else {
             None
         };
-        let Some(values) = commonfabric_core_abi::Core::session_inputs(
-            &message.session_values,
-            &supplied,
-            &created,
-        ) else {
+        let Some(values) =
+            commonfabric_core_abi::Core::tab_values(&message.session_values, &supplied, &created)
+        else {
             return unnamed(ReasonClass::Invalid);
         };
         let definition = &plan.handlers[&handler];
-        let declared = client::session_reads(plan, definition, &policy);
-        for ((row, field), value) in &values {
-            let use_field = FieldUse {
-                relation: row.relation,
-                field: *field,
-            };
-            if !declared.contains(&use_field)
-                || !plan
-                    .relations
-                    .get(&row.relation)
-                    .is_some_and(|r| r.scope == Scope::PerSession)
-                || !world
-                    .inputs
-                    .values()
-                    .any(|pair| pair == &(row.clone(), *field))
-                || !crate::resolve::valid_principals(value)
-                || !client::valid_input(
-                    plan,
-                    &plan.relations[&row.relation].fields[field].ty,
-                    value,
-                )
-            {
-                return decline(ReasonClass::Invalid);
-            }
+        if !crate::resolve::valid_tab_values(plan, definition, &policy, world, &values) {
+            return decline(ReasonClass::Invalid);
+        }
+        // Later events of the batch find a projection without these rows.
+        let mut stated = std::borrow::Cow::Borrowed(&*world);
+        if !values.lists.is_empty() {
+            let world = stated.to_mut();
+            client::tab_lists::state_lists(world, &values.lists, &session, &supplied);
         }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let allocations = Default::default();
         let mut evaluator = Evaluator::new(
             &verified,
-            world,
+            &stated,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
             &bindings,
             &authority,
         );
-        if owner.is_some_and(|id| !evaluator.may_name_owner(&id, dictionary)) {
+        if owner.is_some_and(|id| {
+            client::tab_lists::has_row(&values.lists, &id)
+                || !evaluator.may_name_owner(&id, dictionary)
+        }) || !client::tab_lists::may_name(&evaluator, &values.lists, dictionary)
+        {
             return decline(ReasonClass::NotFound);
         }
         if rule.is_none() {
             evaluator.origin = EventOrigin::Session;
         }
         evaluator.allocations = Some(&allocations);
-        evaluator.session_inputs = Some(&values);
+        evaluator.session_inputs = Some(&values.fields);
         let mut fuel = request.fuel();
         let event = if let Some(rule) = rule {
             let mut counters = Default::default();
@@ -1493,9 +1479,9 @@ impl BrowserBindings {
         )) {
             return decline(ReasonClass::Unsupported(Unsupported::Linked));
         }
-        if run.observations.fields.keys().any(|key| {
-            plan.relations[&key.0.relation].scope == Scope::PerSession && !values.contains_key(key)
-        }) {
+        if !client::tab_lists::knew_reads(plan, &run, &values)
+            || client::tab_lists::leaves_row(plan, &run)
+        {
             return decline(ReasonClass::Invalid);
         }
         if let Some(disposition) =

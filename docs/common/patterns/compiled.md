@@ -1174,6 +1174,19 @@ the wish shows nothing until then, and the rest of the page stays. A page with a
 list that is filtered by the wish shows nothing at all until then. An event
 whose handler reads the wish waits.
 
+A handler can read a `PerSession` list and store what it finds there, as in
+`s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
+of the list to the server, with the fields that the handler reads. A long list
+or long texts can therefore make a press too large. It then changes nothing, and
+the person sees `budget`. A press is also refused if the handler reads a list
+with a value that not everybody may read, or stores a reference to a row of the
+list. Store the texts and numbers of the row instead. If a handler reads a
+stored value as well, as in `s.count = s.count + 1`, the page can lose what the
+handler changes in the list. Change the list in a handler that reads no stored
+value. A page cannot show a `PerSession` list of objects yet: in a view it has
+no rows, and its length is 0. Keep a list that people need to see in a `PerUser`
+field.
+
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
 handler can give it a value in `push` or assign it later. The value then belongs

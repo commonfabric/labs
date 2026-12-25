@@ -30,6 +30,9 @@ JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
 The home is private to you, so the provider opens there only when the profile's
 `ceiling` names you, and the gateway's `service` label has to admit that ceiling.
+`cf-harness config person` sets both, and `cf-harness config init --fabric FILE`
+does so in new files. What the agent reads of your data then goes to the
+gateway's model provider, unless its label excludes the provider.
 The object names the agent's key and link by path. Keep the personal key out
 of the agent's environment. Run the command again to renew the link; the
 provider entry stays valid while the port and the deployment are the same.

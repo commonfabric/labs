@@ -713,11 +713,7 @@ impl Transaction<'_, '_> {
             fuel = fuel
                 .checked_sub(next.fuel_used.max(1))
                 .ok_or("Member fuel exhausted")?;
-            if next
-                .observations
-                .fields
-                .keys()
-                .any(|(k, _)| definition.relations[&k.relation].scope == Scope::PerSession)
+            if !client::tab_lists::knew_reads(definition, &next, &Default::default())
                 || next.changes.iter().any(|entry| match &entry.change {
                     Change::Set(k, ..)
                     | Change::Remove(k)

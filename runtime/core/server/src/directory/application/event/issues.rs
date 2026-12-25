@@ -2198,6 +2198,7 @@ mod tests {
             let scan = |held: &[Vec<u8>]| {
                 let mut scan = LocalScan {
                     batch: 1,
+                    writer: RuleWriter::ended(PrincipalId([4; 32])),
                     retained: retained.clone(),
                     held: held.iter().cloned().collect(),
                     unseen: Default::default(),
