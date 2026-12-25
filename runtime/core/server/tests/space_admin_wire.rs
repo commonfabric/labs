@@ -2,6 +2,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+#[path = "support/first_drawing.rs"]
+mod first_drawing;
 #[path = "support/first_view.rs"]
 mod first_view;
 #[allow(dead_code)]
