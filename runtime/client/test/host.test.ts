@@ -1693,6 +1693,7 @@ describe("host", () => {
           ...item("new", 2, "New"),
           ...item("a", 3, "A"),
           ...item("b", 4, "B"),
+          { kind: "Baseline" },
         ]);
         f.submit(
           { event: event("press"), changes: [] },
@@ -1701,6 +1702,8 @@ describe("host", () => {
         );
         expect(f.text()).toBe("rendered");
         expect(f.named).toEqual([3]);
+        // The number belongs to the screen after the new baseline.
+        expect(f.overtaken).toEqual([0]);
         expect(f.transport.events()).toHaveLength(1);
         expect(f.notices).toEqual([]);
         expect(f.errors).toEqual([]);

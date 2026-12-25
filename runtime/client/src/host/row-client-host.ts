@@ -1071,19 +1071,20 @@ export class RowClientHost {
       }
       // The same number can be another row on the screen that the core drew
       // instead of the server's.
-      const instance = drawing?.replaced
-        ? this.#renderer.find(place)
-        : event.instance;
+      const replaced = drawing?.replaced;
+      const instance = replaced ? this.#renderer.find(place) : event.instance;
       if (instance === undefined) {
         edits.finish(event);
         submitted?.();
-        return this.#refuseChanged();
+        // A person who left the view needs no message about it.
+        if (this.#subscriptions.size) this.#refuseChanged();
+        return;
       }
       let bytes: Bytes;
       try {
         bytes = codec.encodeGesture(
           { ...event, instance },
-          this.#baselines - baselines,
+          replaced ? 0 : this.#baselines - baselines,
         );
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
