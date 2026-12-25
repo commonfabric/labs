@@ -635,14 +635,19 @@ impl Engine {
             }
             after = Some(next);
         }
-        projection(
+        let mut out = projection(
             &address,
             pages,
             e.rows.as_ref(),
             listing.then_some(self.delegate),
             &self.ceiling,
             reading,
-        )
+        )?;
+        // Ask after the rows arrived, so that a space that was closed while
+        // they were read is not taken for an open one.
+        let governed = self.space_label(base).await?;
+        readers::govern(&mut out, &governed);
+        Ok(out)
     }
 
     pub async fn generic_read(&mut self, call: Call<'_>) -> Result<ToolOutcome> {
