@@ -2975,7 +2975,6 @@ impl Live {
                         let passed = self
                             .member_owner(peer, &person, *id.as_bytes(), &required.name)
                             .ok()?;
-                        current.dependencies.extend(&passed.path);
                         if let Some((owner, installed)) = passed.owner {
                             groups
                                 .entry(owner)
@@ -2991,7 +2990,6 @@ impl Live {
                         let passed = self
                             .member_owner(peer, &person, *id.as_bytes(), &required.name)
                             .ok()?;
-                        current.dependencies.extend(&passed.path);
                         let Some((owner, installed)) = passed.owner else {
                             let slot = (id, interface, Some(export));
                             let labels = &mut current.labels;
@@ -3019,7 +3017,6 @@ impl Live {
                     let passed = self
                         .member_owner(peer, &person, *id.as_bytes(), &view)
                         .ok()?;
-                    current.dependencies.extend(&passed.path);
                     let available = passed.owner.map(|(owner, installed)| {
                         current.dependencies.insert(owner);
                         crate::http::web_view(&installed.plan).is_some()
