@@ -1362,6 +1362,7 @@ impl ExecSpaceCore {
         if let Some(states) = host.call_states(release, actor, read.labels, &calls)? {
             // The positions do not say which limits an earlier session had. What
             // this session may not know of must not decide the answer.
+            let same_session = held.is_none();
             if !same_session && host.roots.has_read_grant(actor) {
                 return Err("The page can hold states of calls outside a limit".into());
             }
