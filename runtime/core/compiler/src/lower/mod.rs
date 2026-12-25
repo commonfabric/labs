@@ -100,6 +100,9 @@ struct Lower<'a, 'b> {
     named_groups: Map<TypeId, Vec<bool>>,
     row_types: Map<Key, (TypeId, Fields)>,
     handlers: Map<(String, u32), HandlerId>,
+    /// The handlers of every pattern in the bundle. One pattern can have a field
+    /// that only a handler of another one may write.
+    writers: Rc<Map<(String, u32), HandlerId>>,
     events: Map<HandlerId, Map<String, FieldId>>,
     event_names: Map<(InterfaceId, VerbId), Vec<String>>,
     member_records: Set<TypeId>,
@@ -460,6 +463,10 @@ pub(crate) fn build(
     let mut passed = Map::<InputId, Trace>::new();
     let mut policies = Map::new();
     let mut providers = schema::Providers::default();
+    let writers = patterns.values().flat_map(|pattern| &pattern.handlers);
+    let writers =
+        writers.map(|(key, name, ..)| (key.clone(), HandlerId(lock.handlers.active[name])));
+    let writers = Rc::new(writers.collect::<Map<_, _>>());
     let mut style_work = view::STYLE_WORK;
     let mut share_work = view::SHARE_WORK;
     for root in sequence.into_iter().rev() {
@@ -503,6 +510,7 @@ pub(crate) fn build(
             named_groups: Map::new(),
             row_types: Map::new(),
             handlers: Map::new(),
+            writers: writers.clone(),
             events: Map::new(),
             event_names: Map::new(),
             member_records: Set::new(),
@@ -589,6 +597,9 @@ pub(crate) fn build(
                 );
             }
             let writes = &l.sinks[start..];
+            if let Some(error) = writes.iter().find_map(|sink| l.foreign_write(id, sink)) {
+                return Err(error);
+            }
             if !writes.is_empty() {
                 let report = handler.and_then(|h| h.body.as_ref().ok());
                 let batch = flow::Batch::new(report, &branch, writes, &inputs, l.graph.budget)?;

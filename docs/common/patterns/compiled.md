@@ -374,6 +374,12 @@ may be optional or allow `null`, and the list of the parent may not be a `Wish`.
 If the patterns are in two files, export the `interface` from one and import it
 in the other.
 
+A child can also take a field that only one handler may write, such as a title
+of the type `WriteAuthorizedBy<string, typeof rename>`. The child's view can
+read it. To change it, the child takes a verb that the page binds to `rename`.
+Its view calls the verb, as in `onClick={() => s.rename({ text: "Pear" })}`. If
+another handler assigns the field in the child, the pattern does not compile.
+
 A new instance starts with public data only:
 
 - When an argument or a row contains a private value, or when a private value

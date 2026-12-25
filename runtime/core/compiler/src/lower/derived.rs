@@ -272,6 +272,7 @@ impl Lower<'_, '_> {
             earlier: Rc::default(),
             destination: Trace::new(),
             ceiling: vec![],
+            writers: None,
             dynamic: true,
         });
         let published = receive.push(

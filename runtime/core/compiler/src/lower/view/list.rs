@@ -2691,6 +2691,7 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             earlier: f.earlier.clone(),
             ceiling: vec![],
+            writers: None,
             dynamic: true,
         });
         let from = pipe

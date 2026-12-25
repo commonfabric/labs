@@ -91,7 +91,10 @@ impl Schema<'_> {
             for clause in policy.authorized_writers.iter().flat_map(|w| &w.clauses) {
                 for atom in &clause.alternatives {
                     if atom.kind == atom_kind::REVIEWED_HANDLER {
-                        writers.insert(self.writer_id(atom).ok_or(InvalidPolicy)?);
+                        let writer = self.writer_id(atom).ok_or(InvalidPolicy)?;
+                        if self.plan.handlers.contains_key(&writer) {
+                            writers.insert(writer);
+                        }
                     }
                 }
             }
@@ -2795,8 +2798,10 @@ impl Schema<'_> {
             )?;
         }
         if matches!(atom.kind, atom_kind::HANDLER | atom_kind::REVIEWED_HANDLER) {
-            let handler = self.writer_id(atom).ok_or(InvalidPolicy)?;
-            require(self.plan.handlers.contains_key(&handler), InvalidPolicy)?;
+            // The writer can belong to another plan of the bundle, because a child
+            // has the field that its page passes with the policy of the page. No
+            // handler of this plan has its number, so none of them may write.
+            self.writer_id(atom).ok_or(InvalidPolicy)?;
         }
         if matches!(
             atom.kind,

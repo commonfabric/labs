@@ -487,6 +487,37 @@ export default pattern((s: PatternState<State>) => ({
     app.shutdown().await;
 }
 
+/// Only `rename` writes the title. A child shows it, and changes it through the
+/// verb that the page passes.
+#[tokio::test]
+async fn a_child_uses_a_field_that_only_its_page_writes() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, UI, type Verb, type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+interface State { title: WriteAuthorizedBy<Default<string, "">, typeof rename> }
+const rename = handler<{ text: string }, State>(({ text }, s) => { s.title = text; });
+const Eat = pattern((s: PatternState<{ text: string; rename: Verb<{ text: string }> }>) => ({
+  [UI]: <div>
+    <h4>{s.text || "nothing"}</h4>
+    <button onClick={() => s.rename({ text: `${s.text} core` })}>Eat</button>
+  </div>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={() => rename(s)({ text: "Pear" })}>Pear</button>
+    <Eat text={s.title} rename={rename(s)} />
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    assert_eq!(app.view(0).one("h4").text, "nothing");
+    for (press, shown) in [("Pear", "Pear"), ("Eat", "Pear core")] {
+        app.fire(0, click(press)).await;
+        assert_eq!(app.view(0).one("h4").text, shown, "{press}");
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_stored_list_keeps_fields_that_a_child_does_not_show_on_the_server() {
     let owner = socket::key(1).did().to_string();

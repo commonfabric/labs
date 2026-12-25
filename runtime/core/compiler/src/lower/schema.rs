@@ -937,10 +937,9 @@ impl Lower<'_, '_> {
             let Some(Expression::CallExpression(call)) = self.graph.initializer(key) else {
                 return Err(fail());
             };
-            let handler = self
-                .handlers
-                .get(&(key.0.clone(), call.span.start))
-                .ok_or_else(fail)?;
+            let place = (key.0.clone(), call.span.start);
+            let own = self.handlers.contains_key(&place);
+            let handler = *self.writers.get(&place).ok_or_else(fail)?;
             let mut parameters = vec![AtomParameter::Int {
                 value: i64::from(handler.0),
             }];
@@ -948,7 +947,9 @@ impl Lower<'_, '_> {
                 let action = write_condition("uiContract", contract)
                     .ok_or_else(|| policy_error(&format!("invalid UI contract on {path}")))?;
                 parameters.extend(action.parameters);
-                self.plan.interface.reviewed_writers.insert(*handler);
+                if own {
+                    self.plan.interface.reviewed_writers.insert(handler);
+                }
                 atom_kind::REVIEWED_HANDLER
             } else {
                 atom_kind::HANDLER
@@ -981,6 +982,38 @@ impl Lower<'_, '_> {
             clauses: [PolicyClause { alternatives }].into(),
         });
         Ok(Some(self.install_policy(path, "authorizedWriters", policy)))
+    }
+
+    /// The error for a write to a field that only handlers of other patterns may
+    /// write, such as one that a page passes to its child. A handler of the
+    /// pattern itself that may not write is refused when it runs.
+    pub(super) fn foreign_write(&self, id: HandlerId, sink: &Sink) -> Option<Error> {
+        let policies = sink.ceiling.iter().chain(&sink.writers);
+        let conditions =
+            policies.filter_map(|id| self.plan.policies[id].authorized_writers.as_ref());
+        let writers = conditions.flat_map(|c| &c.clauses).find_map(|clause| {
+            let writers = clause.alternatives.iter().filter_map(PolicyAtom::writer);
+            let writers: Vec<_> = writers.map(|(writer, _)| writer).collect();
+            let foreign = |id| !self.handlers.values().any(|own| own == id);
+            (!writers.contains(&id) && writers.iter().any(foreign)).then_some(writers)
+        })?;
+        let name = |id: &HandlerId| {
+            let mut names = self.lock.handlers.active.iter();
+            let name = names.find_map(|(name, number)| (*number == id.0).then_some(name));
+            let name = name.map_or("", String::as_str);
+            format!("`{}`", name.rsplit('#').next().unwrap_or(name))
+        };
+        let allowed = writers.iter().map(name).collect::<Vec<_>>().join(" or ");
+        let field = sink.name.strip_prefix("write to ").unwrap_or(&sink.name);
+        let mut error = sink.at.clone();
+        error.rule = "PLAN-50".into();
+        error.message = format!(
+            "{} may not write `{field}`. Only {allowed} may write this field, which another \
+             pattern passes here. Take a verb of that pattern as an input, and call it from \
+             the view.",
+            name(&id)
+        );
+        Some(error)
     }
 
     fn install_policy(&mut self, path: &str, role: &str, mut policy: PolicyDef) -> PolicyId {

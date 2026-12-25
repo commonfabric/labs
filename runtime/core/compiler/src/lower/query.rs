@@ -434,6 +434,7 @@ impl<'a> Lower<'a, '_> {
             branch: membership,
             earlier: Rc::default(),
             ceiling: vec![],
+            writers: None,
             dynamic: false,
         });
         let row = frame.push(

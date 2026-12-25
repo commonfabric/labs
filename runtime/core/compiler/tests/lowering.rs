@@ -2419,6 +2419,53 @@ export const App=pattern((s:PatternState<Counter>)=>({[UI]:<Button count={s.coun
     );
 }
 
+/// The page alone may write its title. Its child reads the title in the view and
+/// in a handler, and writes it only through a verb of the page.
+#[test]
+fn a_child_reads_a_field_that_only_its_page_writes() {
+    let source = |policy: &str, body: &str| {
+        request(
+            &r#"
+import {UI,pattern,handler,type Default,type PatternState,type PerSession,type Verb,type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+interface Row {name:WriteAuthorizedBy<string,typeof add>}
+interface Plain {name:string}
+interface State {title:POLICY; rows:Default<Row[],[]>; list:WriteAuthorizedBy<Default<Plain[],[]>,typeof add>}
+const add=handler<void,State>((_,s)=>{s.title="Pear";s.rows.push({name:"Pear"});s.list.push({name:"Pear"});});
+interface Part {text:string; rows:Row[]; list:Plain[]; save:Verb<void>; presses:PerSession<Default<number,0>>}
+const use=handler<void,Part>((_,s)=>{BODY});
+const Memo=pattern((s:PatternState<Part>)=>({
+    [UI]:<button onClick={use(s)}>{s.text} {s.rows.length} {s.list.length} {s.presses}</button>
+}));
+export const App=pattern((s:PatternState<State>)=>({
+    add:add(s), [UI]:<div><Memo text={s.title} rows={s.rows} list={s.list} save={add(s)}/></div>
+}));
+"#
+            .replace("POLICY", policy)
+            .replace("BODY", body),
+        )
+    };
+    let one = r#"WriteAuthorizedBy<Default<string,"">,typeof add>"#;
+    let several = r#"WriteAuthorizedBy<Default<string,"">,readonly [typeof add]>"#;
+    for policy in [one, several] {
+        linked(&source(policy, r#"if(s.text==="Pear") s.presses+=1;"#));
+        linked(&source(policy, r#"if(s.text==="") s.save();"#));
+        // The list says who adds and removes its rows, and not who changes a field.
+        linked(&source(
+            policy,
+            r#"for(const row of s.list) row.name="Plum";"#,
+        ));
+        for (body, field) in [
+            (r#"s.text="Plum";"#, "text"),
+            (r#"for(const row of s.rows) row.name="Plum";"#, "name"),
+            (r#"s.list.push({name:"Plum"});"#, "list"),
+        ] {
+            let request = source(policy, body);
+            let message = format!("`use` may not write `{field}`. Only `add` may write");
+            refused_with(&request, &message, body);
+        }
+    }
+}
+
 #[test]
 fn child_handler_omits_a_field_it_does_not_use() {
     use commonfabric_core_ir::plan::{Binding, InputId, TemplateNode};
