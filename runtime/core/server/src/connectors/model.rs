@@ -380,9 +380,10 @@ impl Stream {
                 self.data.push('\n');
             }
             self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
-        } else if ![":", "id:", "event:", "retry:"]
-            .iter()
-            .any(|field| line.starts_with(field))
+        } else if line.strip_prefix("event:").map(str::trim) == Some("error")
+            || ![":", "id:", "event:", "retry:"]
+                .iter()
+                .any(|field| line.starts_with(field))
         {
             return Err(ExchangeFailure::DecodeError);
         }
