@@ -153,6 +153,20 @@ bash wasm/build-browser.sh target/row-browser.wasm
 ./check-wasm-size.sh --enforce --browser-abi target/row-browser.wasm
 ```
 
+The final build has no code that writes the text of a panic, because a module
+without imports cannot show it. When the core stops, the error's cause in the
+browser's console holds a stack such as `wasm-function[1234]:0x5a3c1`. To find
+the place:
+
+1. Check out the commit that made the module and run `build-browser.sh` with
+   Binaryen on `PATH`. The build gives the same bytes (CORE-18).
+2. Find the line of `1234` in `target/row-browser.wasm.names`, which names each
+   function by its number. `rustfilt` makes the name readable.
+3. Repeat the steps that led to the panic in a native test, which prints its
+   text and its place in the source.
+
+A published `cf` has this file beside it in the artifact of its workflow run.
+
 ## Measuring floors
 
 From `runtime/core`, the following commands emit JSON Lines. Use a Chromium

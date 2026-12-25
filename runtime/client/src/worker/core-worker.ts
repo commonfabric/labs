@@ -91,8 +91,13 @@ function execute(core: CoreBridge, call: WorkerCall) {
   }
 }
 
-function fail(): void {
+function fail(error?: unknown): void {
   if (failed) return;
   failed = true;
-  scope.postMessage({ failed: true });
+  // Any other error may contain input data.
+  scope.postMessage(
+    error instanceof WebAssembly.RuntimeError
+      ? { failed: true, trap: error }
+      : { failed: true },
+  );
 }

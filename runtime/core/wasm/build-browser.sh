@@ -17,6 +17,12 @@ fi
 logical_core=$(cd "$(dirname "$0")/.." && pwd -L)
 core=$(cd "$logical_core" && pwd -P)
 target="${CARGO_TARGET_DIR:-$core/target}/browser"
+# The steps after Cargo need the names of the functions. Without their tools,
+# Cargo removes the names.
+strip=symbols
+if command -v wasm-opt >/dev/null 2>&1 && command -v python3 >/dev/null; then
+  strip=debuginfo
+fi
 (
   cd "$core"
   # Cargo can pass either spelling of a source path to rustc. Map both
@@ -35,7 +41,7 @@ target="${CARGO_TARGET_DIR:-$core/target}/browser"
   # Resolve LEB128 relocations at their final widths in the stripped module.
   cargo rustc "${flags[@]}" --lib --locked --package commonfabric-core-wasm --no-default-features \
     --target-dir "$target" --target wasm32-unknown-unknown --profile wasm-release \
-    -- -C link-arg=--compress-relocations
+    --config "profile.wasm-release.strip=\"$strip\"" -- -C link-arg=--compress-relocations
 )
 
 input="$target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm"
@@ -57,12 +63,15 @@ select_smaller() {
   fi
 }
 
-if command -v wasm-opt >/dev/null 2>&1; then
+named=
+if [[ $strip == debuginfo ]]; then
+  # Nobody can read the text of a panic in a module without imports.
+  python3 "$core/wasm/panics.py" "$input" "$scratch/panics.wasm"
   # Keep merged functions on the browser's existing instruction set.
   # With all features enabled Binaryen can introduce typed call_ref.
   # Inline only tiny wrappers before merging common bodies, then remove
   # the unused arguments exposed by the merge.
-  wasm-opt --mvp-features --enable-bulk-memory --enable-sign-ext \
+  wasm-opt --debuginfo --mvp-features --enable-bulk-memory --enable-sign-ext \
     --enable-nontrapping-float-to-int --enable-reference-types \
     --enable-multivalue --enable-mutable-globals --shrink-level=2 \
     --duplicate-function-elimination --precompute-propagate --vacuum \
@@ -76,17 +85,26 @@ if command -v wasm-opt >/dev/null 2>&1; then
     --merge-similar-functions --duplicate-function-elimination \
     --dae-optimizing --remove-unused-module-elements \
     --coalesce-locals --reorder-locals --optimize-stack-ir \
-    "$input" -o "$scratch/dedup.wasm"
+    "$scratch/panics.wasm" -o "$scratch/named.wasm"
+  named="$scratch/named.wasm"
+  python3 "$core/wasm/layout.py" "$named" "$scratch/dedup.wasm" --strip
   select_smaller "$scratch/dedup.wasm" "wasm-opt dedup"
 fi
 
 # Score the final bodies and assign short indices after deduplication.
 if command -v python3 >/dev/null; then
-  python3 "$core/wasm/layout.py" "$input" "$scratch/layout.wasm"
+  python3 "$core/wasm/layout.py" "${named:-$input}" "$scratch/layout.wasm"
   if command -v wasm-tools >/dev/null; then
     wasm-tools validate "$scratch/layout.wasm"
   fi
   select_smaller "$scratch/layout.wasm" layout
+fi
+
+# The error of a stopped module names its functions by number. This file has a
+# line with the name of each.
+rm -f "$1.names"
+if [[ -f $input.names ]]; then
+  mv "$input.names" "$1.names"
 fi
 
 cp "$input" "$output"

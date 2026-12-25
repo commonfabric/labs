@@ -37,4 +37,8 @@ export interface WorkerResult {
 export type WorkerReply =
   | { readonly ready: true; readonly canPrepare?: true }
   | WorkerResult
-  | { readonly failed: true };
+  | {
+    readonly failed: true;
+    /** The core's trap. Its stack names functions by number, without data. */
+    readonly trap?: Error;
+  };

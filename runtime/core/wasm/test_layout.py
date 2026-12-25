@@ -100,6 +100,22 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(layout.deduplicate(source), expected)
         self.assertEqual(layout.deduplicate(expected), expected)
 
+    def test_names_follow_their_functions(self):
+        # The functions differ in their constants. Two of them are equal.
+        constants = [5, 6, 5, 7]
+        count = layout.leb(len(constants))
+        bodies = [b"\x00\x41" + bytes([n]) + b"\x1a\x0b" for n in constants]
+        source = (
+            layout.HEADER + b"\x01\x04\x01\x60\x00\x00"
+            + b"\x03" + layout.frame(count + bytes(len(bodies)))
+            + b"\x0a" + layout.frame(count + b"".join(map(layout.frame, bodies)))
+        )
+        names = ["a", "b", "c", "d"]
+        result = layout.deduplicate(source, names)
+        self.assertEqual(names, ["a", "b", "d"])
+        layout.reorder(result, lambda refs, bodies: [2, 0, 1], names)
+        self.assertEqual(names, ["d", "a", "b"])
+
     def test_indices_crossing_one_byte_boundary(self):
         # Both the call index and the size of the caller change LEB widths.
         types = b"\x01\x04\x01\x60\x00\x00"

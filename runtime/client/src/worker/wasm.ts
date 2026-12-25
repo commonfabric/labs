@@ -76,7 +76,10 @@ export function bindWasmCore(exports: WebAssembly.Exports): CoreBridge & {
       packed = entry(address, length);
       if (packed === 0n) throw new Error("Core ABI exchange failed");
     } catch (error) {
-      wasm.dealloc(address, length);
+      // After a trap this call would trap too, and hide the first error.
+      if (!(error instanceof WebAssembly.RuntimeError)) {
+        wasm.dealloc(address, length);
+      }
       throw error;
     }
 
