@@ -373,9 +373,9 @@ that holds its plan's hash and its owner.
   write through it is decided as any other write. Otherwise the reader gets
   the row's fields with it, each with its own label, and a write through the
   reference is refused. A record with a computed field, or with a field under
-  the name of another, does not fit. No registry of field identifiers is shared between patterns. The
-  binding stores the map from each of the reader's field identifiers to
-  the source's, and from then on the two agree by identifier, so a rename
+  the name of another, does not fit. No registry of field identifiers is
+  shared between patterns. The binding stores the map from each of the
+  reader's field identifiers to the source's, and from then on the two agree by identifier, so a rename
   that either lock records keeps the binding. A binding that fails the
   check is refused when it is made.
 - **DATA-35.** A read through a binding whose source refuses, and a read
