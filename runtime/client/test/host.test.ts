@@ -39,7 +39,11 @@ import {
 } from "../src/mod.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
 import { EVENT_WINDOW } from "../src/host/pending-events.ts";
-import { baselineMode, readEnvelope } from "../src/protocol/binary.ts";
+import {
+  baselineMode,
+  readCoreReply,
+  readEnvelope,
+} from "../src/protocol/binary.ts";
 import { editorCodec } from "../src/boot/editors.ts";
 import {
   decodeSpaceMessage,
@@ -48,6 +52,7 @@ import {
 } from "../src/protocol/space.ts";
 import { ReviewLabels, templateEvidence } from "../src/trusted/interaction.ts";
 import { testDom } from "./dom.ts";
+import { refusingCore } from "./refusing-core.fixture.ts";
 import {
   binding,
   element,
@@ -373,6 +378,7 @@ function fixture(
   }
   let heldPlanHashes = [oldHash];
   let releases = 0;
+  let redrawn = 0;
   const resumed = new Map<number, Bytes>();
   let onDeliver = (_message: KnownServerMessage): CoreReply => success();
   let onSessionUnsubscribe = (): CoreReply => success();
@@ -388,7 +394,8 @@ function fixture(
       0,
       true,
     );
-    const batch = batches.get(id)!;
+    const batch = batches.get(id);
+    if (!batch) return browserCoreCodec.decodeChanges(payload);
     batches.delete(id);
     return batch;
   }
@@ -516,6 +523,7 @@ function fixture(
       for (const issue of batch) issues.push(issue);
     },
     onError: (error) => errors.push(error),
+    onRedrawn: () => redrawn++,
     ...limits,
     releaseCore: callerOwnedCore ? undefined : () => {
       releases++;
@@ -597,6 +605,9 @@ function fixture(
     get releases() {
       return releases;
     },
+    get redrawn() {
+      return redrawn;
+    },
     stage(batch: Change[]) {
       for (const change of batch) changes.push(change);
     },
@@ -627,6 +638,14 @@ function fixture(
         definition: rootTemplate,
         constants: new Map(),
       });
+    },
+    /** Sends a first view that carries the changes it leads to. */
+    paint(changes: Change[]) {
+      transport.receive({
+        ...first(transport.subscriptions()[0]!),
+        changes: readCoreReply(reply({ templates, changes })),
+      });
+      templates = [];
     },
     text: () => root.elements("span")[0]?.textContent,
   };
@@ -1420,6 +1439,53 @@ describe("host", () => {
   });
 
   describe("gestures and frames", () => {
+    it("draws a first view that carries its changes before the worker replies", async () => {
+      const delivered = Promise.withResolvers<void>();
+      const f = fixture(undefined, {
+        paired: true,
+        onLoadingChange: (_, loading) => loading || delivered.resolve(),
+      });
+      const worker = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => worker.promise);
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "sent")]);
+      expect(f.text()).toBe("sent");
+      // Unchanged state gives the worker nothing to draw again.
+      const drawn = f.root.elements("span")[0];
+      worker.resolve(success());
+      await delivered.promise;
+      f.scheduler.paint();
+      expect(f.text()).toBe("sent");
+      expect(f.root.elements("span")[0]).toBe(drawn);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("lets the core draw a first view whose changes it cannot read", async () => {
+      const f = fixture();
+      f.open();
+      const list = new FrameWriter("payload");
+      list.u32(0);
+      list.u32(2);
+      list.u8(13);
+      list.u8(0xff);
+      f.stage([mountScreen, setHole(1, 0, "rendered"), { kind: "Baseline" }]);
+      f.transport.receive({
+        ...first(f.transport.subscriptions()[0]!),
+        changes: list.finish(),
+      });
+      expect(f.root.elements()).toEqual([]);
+      expect(f.deliveries).toEqual([
+        expect.not.objectContaining({ changes: expect.anything() }),
+      ]);
+      f.scheduler.paint();
+      expect(f.text()).toBe("rendered");
+      expect(f.redrawn).toBe(0);
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
     it("renders an isolated worker delivery before the next animation frame", async () => {
       const painted = Promise.withResolvers<void>();
       const f = fixture(undefined, {
@@ -1439,6 +1505,48 @@ describe("host", () => {
       expect(f.times.at(-1)).toEqual({ entry: "tick", now: 1005 });
       f.scheduler.paint();
       expect(f.entries).toEqual(["deliver", "tick"]);
+      await f.host.close();
+    });
+
+    it("replaces the server's first view if the worker renders another one", async () => {
+      const f = fixture();
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "sent"), { kind: "Baseline" }]);
+      expect(f.text()).toBe("sent");
+      f.install(oldHash);
+      f.stage([
+        { kind: "Unmount", instance: 0 },
+        mountScreen,
+        setHole(1, 0, "rendered"),
+        { kind: "Baseline" },
+      ]);
+      f.scheduler.paint();
+      expect(f.root.elements("span")).toHaveLength(1);
+      expect(f.text()).toBe("rendered");
+      expect(f.redrawn).toBe(1);
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("keeps the server's first view if a later delivery removes a part of it", async () => {
+      const f = fixture();
+      f.open();
+      f.paint([
+        mountScreen,
+        setHole(1, 0, "sent"),
+        ...item("a", 2, "row"),
+        { kind: "Baseline" },
+      ]);
+      const shown = f.root.textContent;
+      // The delivery arrives before the core has painted for the first time.
+      f.stage([{ kind: "Unmount", instance: 2 }]);
+      f.scheduler.paint();
+      expect(f.text()).toBe("sent");
+      expect(f.root.textContent).toBe(shown.replace("row", ""));
+      expect(f.redrawn).toBe(0);
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
       await f.host.close();
     });
 
@@ -3030,6 +3138,18 @@ describe("host", () => {
         } finally {
           worker.close();
         }
+      }
+    });
+
+    it("tells the host why the core refused a delivery", async () => {
+      const worker = openWorkerCore(refusingCore("invalid_plan"));
+      try {
+        await expect(
+          worker.core.deliverAndTick!(Uint8Array.of(67, 82, 65, 66, 1), 1),
+        )
+          .rejects.toMatchObject({ cause: "invalid_plan" });
+      } finally {
+        worker.close();
       }
     });
 

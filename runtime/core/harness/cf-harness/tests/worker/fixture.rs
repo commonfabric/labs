@@ -45,6 +45,11 @@ pub const RENEW: u32 = 2;
 pub const RESULT: u32 = 3;
 pub const PROGRESS: u32 = 4;
 pub const PROMPT: &str = "Order two loaves.";
+/// The reason that ends a request whose profile may not see its space.
+pub const PRIVATE_SPACE: &str = "Your agent did not run. Not everyone can read this space, and \
+    your agent's settings admit only what everyone can read. To let it work here, name yourself \
+    in the profile's `ceiling` and in the gateway's `service` label. The command `cf-harness \
+    config person` does both.";
 const INSTANCE: [u8; 32] = [9; 32];
 const SPACE: [u8; 32] = [8; 32];
 const PLAN: PlanHash = PlanHash([7; 32]);
@@ -67,6 +72,10 @@ pub struct Pattern {
     pub author: Option<u8>,
     pub response: Option<Label>,
     trigger: Option<Label>,
+    /// The deployment signs the queue's plan as its own request pattern.
+    pub connector: bool,
+    /// The queue gets another plan after its description was read.
+    pub replaced: bool,
     /// The label the server states for the space of the queue.
     pub space: Label,
     pub progress: bool,
@@ -89,6 +98,8 @@ impl Pattern {
             author: Some(1),
             response: None,
             trigger: None,
+            connector: true,
+            replaced: false,
             space: Label::default(),
             progress: false,
             history: vec![],
@@ -191,9 +202,11 @@ impl Pattern {
             seq: 0,
             sub: 0,
             space: self.space.clone(),
+            replaced: self.replaced,
+            resolved: 0,
         };
         worker.subscribe(self);
-        if self.trigger.is_some() {
+        if self.trigger.is_some() || !self.space.confidentiality.is_empty() {
             // Keep the subscription alive while the worker uses its
             // response-bound session for the result.
             let (ws, elevated, anchor) = self.open(signer);
@@ -394,6 +407,8 @@ impl Pattern {
     }
     fn discover(&self, offers: &[&str]) {
         let mut body = json!({"identity":key(99).did().as_str(),"socket":"/ws","offers":offers,"requires":["base"]});
+        let plan = if self.connector { PLAN.0 } else { [6; 32] };
+        body["system_patterns"] = json!({"harness_requests_plan": hex::encode(plan)});
         let host = self.listener.local_addr().unwrap().to_string();
         sign_description(&key(99), &host, &mut body).unwrap();
         let (mut stream, _) = self.listener.accept().unwrap();
@@ -552,6 +567,9 @@ pub struct Worker {
     seq: u64,
     sub: u32,
     space: Label,
+    replaced: bool,
+    /// How often the worker resolved the address of the queue.
+    resolved: u32,
 }
 
 impl Drop for Worker {
@@ -622,18 +640,30 @@ impl Worker {
         panic!("the worker never reported {text:?}, only {said:#?}");
     }
 
+    /// The plan of the queue's instance. The worker resolves the queue when it
+    /// connects, when it describes it and when it subscribes. A `replaced` one
+    /// changes before the last of these.
+    fn plan(&self) -> PlanHash {
+        if self.replaced && self.resolved > 2 {
+            PlanHash([5; 32])
+        } else {
+            PLAN
+        }
+    }
+
     fn next(&mut self) -> ClientMessage {
         loop {
             let bytes = self.ws.read().unwrap().into_data();
             let seq = self.seq + 1;
             let reply = if let Some(r) = Resolve::decode(&bytes) {
+                self.resolved += u32::from(!r.address.ends_with("/~space"));
                 ResolvedMessage {
                     seq,
                     request_id: r.request_id,
                     result: Resolved::Found {
                         kind: resolve::Kind::Instance {
                             lineage: LineageId(INSTANCE),
-                            plan: PLAN,
+                            plan: self.plan(),
                         },
                         space: key(1).did().digest(),
                         entity: if r.address.ends_with("/~space") {
@@ -652,7 +682,7 @@ impl Worker {
                     seq,
                     request_id: d.request_id,
                     lineage: LineageId(INSTANCE),
-                    plan_hash: PLAN,
+                    plan_hash: self.plan(),
                     system: false,
                     exports: exports(),
                     existence: Some(ObservationLabel {
