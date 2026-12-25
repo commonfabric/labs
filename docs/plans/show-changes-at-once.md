@@ -60,9 +60,9 @@ board and chat that somebody adds to a space. A root page does too if the
 pattern has one private field per person, one computed link, title or image, or
 one trusted control.
 
-There is one exception, on such a root page: `prediction_rows` sends a stored
-row of a list that has an index and a fixed length, if every field of the row is
-already on the page.
+There is one exception, only on such a root page (`!directory` in
+`demand.rs`): `prediction_rows` sends a stored row of a list that has an index
+and a fixed length, if every field of the row is already on the page.
 
 ## How many controls each step covers
 
@@ -87,9 +87,11 @@ count.
 ### 0. A sign without work by the author
 
 If a press has no answer after 150 ms and the page shows no result, the pressed
-control pulses and gets `aria-busy`. The answer, a refusal or the end of the
-view removes it. The rules are in the [client
-specification](../specs/compiled-row-runtime/09-client-and-rendering.md).
+control pulses and gets `aria-busy`. The sign ends when every press of the
+control has its answer or its refusal, or when the view ends. While the server is
+busy or the connection is lost, an open press keeps it. A control that asks for
+a separate confirmation gets the sign only after that. The full rules are in the
+[client specification](../specs/compiled-row-runtime/09-client-and-rendering.md).
 
 ### 1. Send the rows of a short list
 
@@ -163,8 +165,8 @@ the text that somebody typed there. So the values that the page predicted are
 compared with those of the confirmed row before the element is kept. This part
 comes first, on its own.
 
-**A view that the server evaluates**, such as a search, keeps its confirmed rows
-until the answer (CLIENT-49).
+**A view that the server evaluates** and that has no incremental form, such as a
+search, keeps its confirmed rows until the answer (CLIENT-49).
 
 A smaller step without rows is possible: the browser removes a row from the
 finished view, or keeps the ticked box. It is not planned. The box would be
