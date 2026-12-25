@@ -679,7 +679,9 @@ impl Projected<'_> {
                     fallback.insert(r);
                     continue;
                 }
-                s.projection_admitted(k, &owner, |id| {
+                let fields = &self.plan.relations[&r].fields;
+                let reads = |id| fields.contains_key(&FieldId(id));
+                s.projection_admitted(k, &owner, reads, |id| {
                     classes.borrow_mut().insert(id);
                     true
                 })?;
@@ -1151,7 +1153,12 @@ impl Worlds {
             entry.register(&changed)?;
             entry.update(plan, policy, labels, changed, true)?;
             if let Some(directory) = directory {
-                directory.apply_references(plan, &mut entry.world, &mut entry.dictionary)?;
+                directory.apply_references(
+                    plan,
+                    reader.principal,
+                    &mut entry.world,
+                    &mut entry.dictionary,
+                )?;
                 crate::directory::application::inputs::attach(plan, policy, &mut entry.world)
                     .ok_or("Invalid collection binding")?;
             }
@@ -1293,7 +1300,12 @@ impl Projection {
                 false,
             )?;
             self.update(plan, policy, labels, headers, true)?;
-            directory.apply_references(plan, &mut self.world, &mut self.dictionary)?;
+            directory.apply_references(
+                plan,
+                reader.principal,
+                &mut self.world,
+                &mut self.dictionary,
+            )?;
             crate::directory::application::inputs::attach(plan, policy, &mut self.world)
                 .ok_or("Invalid collection binding")?;
         } else {
@@ -1701,7 +1713,7 @@ mod tests {
         let labels = LabelStore::default();
         let mut policy = BrowserPolicy {
             position: labels.position(),
-            floors: [(id, integrity_floor(&integrity, "reader")?)].into(),
+            floors: [(id, integrity_floor(&integrity, "reader").unwrap())].into(),
             ..Default::default()
         };
         source.policies.insert(
