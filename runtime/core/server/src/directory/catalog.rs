@@ -8,7 +8,10 @@ use super::{
     layout,
     restore::read_restore,
 };
-use crate::lifecycle::{Sessions, chain::Revocations};
+use crate::lifecycle::{
+    Sessions,
+    chain::{Revocations, SessionLimits},
+};
 use crate::peers::watch::RuleWatch;
 use crate::{HostResult, auth::decode_hex};
 use commonfabric_core_identity::{DelegationId, MlDsa65Did, Revocation, Target};
@@ -70,6 +73,8 @@ impl PendingRule {
             let mut writer: super::routing::RuleWriter =
                 rmp_serde::from_slice(&row.get::<_, Vec<u8>>(5)?)?;
             writer.presses = stored_presses(row.get(7)?)?;
+            let limits = writer.session.zip(row.get(8)?);
+            writer.limits = limits.and_then(|(name, bytes)| SessionLimits::read(name, bytes));
             rules.push(Self {
                 id: row.get(0)?,
                 consumer: row.get(1)?,
@@ -209,12 +214,12 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS rule_intents(
                 consumer BLOB NOT NULL, source BLOB NOT NULL, generation INTEGER NOT NULL,
                 position INTEGER NOT NULL, writer BLOB NOT NULL,
-                depth INTEGER NOT NULL DEFAULT 0, presses BLOB,
+                depth INTEGER NOT NULL DEFAULT 0, presses BLOB, limits BLOB,
                 UNIQUE(consumer,source,generation,position));
             CREATE TABLE IF NOT EXISTS rule_queue(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, consumer BLOB NOT NULL, source BLOB NOT NULL,
                 generation INTEGER NOT NULL, position INTEGER NOT NULL, writer BLOB NOT NULL,
-                depth INTEGER NOT NULL DEFAULT 0, presses BLOB,
+                depth INTEGER NOT NULL DEFAULT 0, presses BLOB, limits BLOB,
                 UNIQUE(consumer,source,generation,position));
             CREATE INDEX IF NOT EXISTS pending_rules ON rule_queue(consumer,id);
             CREATE TABLE IF NOT EXISTS rule_cuts(
@@ -224,13 +229,14 @@ impl Catalog {
                 peer BLOB,source_space BLOB,consumer BLOB,watch BLOB,registration BLOB NOT NULL,upstream INTEGER NOT NULL,
                 PRIMARY KEY(peer,source_space,consumer,watch,upstream)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS watched_sources ON rule_watches(source_space);
-            CREATE TABLE IF NOT EXISTS session_limits(
-                id BLOB PRIMARY KEY, limits BLOB NOT NULL, used_at INTEGER NOT NULL) WITHOUT ROWID;
         ")?;
         for table in ["rule_intents", "rule_queue"] {
-            let named = "SELECT 1 FROM pragma_table_info(?) WHERE name='presses'";
-            if !tx.prepare(named)?.exists([table])? {
-                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN presses BLOB"))?;
+            for column in ["presses", "limits"] {
+                let named = "SELECT 1 FROM pragma_table_info(?) WHERE name=?";
+                if !tx.prepare(named)?.exists([table, column])? {
+                    let add = format!("ALTER TABLE {table} ADD COLUMN {column} BLOB");
+                    tx.execute_batch(&add)?;
+                }
             }
         }
         if migrate {
@@ -1084,40 +1090,6 @@ impl Catalog {
         Ok(self.db().query_row("SELECT count(DISTINCT consumer) FROM dep_edges WHERE source_space=? AND NOT EXISTS (SELECT 1 FROM active WHERE space_id=consumer)",[source],|r|r.get(0))?)
     }
 
-    /// Keeps the limits of a session under their name. A session that is opened
-    /// later with the same limits renews them.
-    pub(super) fn keep_limits(
-        &self,
-        id: &SpaceId,
-        limits: &crate::lifecycle::chain::SessionLimits,
-        time: u64,
-    ) -> HostResult<()> {
-        /// How long limits are kept after a session last used them. A request
-        /// expires long before that.
-        const KEPT_MS: u64 = 90 * 86_400_000;
-        let mut db = self.db();
-        let tx = db.transaction()?;
-        let end = time.saturating_sub(KEPT_MS);
-        tx.execute("DELETE FROM session_limits WHERE used_at<?", [end])?;
-        tx.execute(
-            "INSERT OR REPLACE INTO session_limits(id,limits,used_at) VALUES(?,?,?)",
-            params![id, rmp_serde::to_vec(limits)?, time],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub(super) fn limits(
-        &self,
-        id: &SpaceId,
-    ) -> HostResult<Option<crate::lifecycle::chain::SessionLimits>> {
-        let limits = "SELECT limits FROM session_limits WHERE id=?";
-        let limits: Option<Vec<u8>> = self.db().query_row(limits, [id], |r| r.get(0)).optional()?;
-        Ok(limits
-            .map(|bytes| rmp_serde::from_slice(&bytes))
-            .transpose()?)
-    }
-
     pub(super) fn queue_rules(
         &self,
         source: SpaceId,
@@ -1142,14 +1114,16 @@ impl Catalog {
         }
         let bytes = rmp_serde::to_vec(writer)?;
         let presses = presses_to_store(&writer.presses)?;
+        let limits = writer.limits.as_ref().map(|limits| &limits.bytes);
         let mut db = self.db();
         let tx = db.transaction()?;
         for target in targets {
             tx.execute(
-                "INSERT INTO rule_intents(consumer,source,generation,position,writer,depth,presses)
-                 VALUES(?,?,?,?,?,?,?)
+                "INSERT INTO rule_intents(
+                    consumer,source,generation,position,writer,depth,presses,limits)
+                 VALUES(?,?,?,?,?,?,?,?)
                  ON CONFLICT(consumer,source,generation,position) DO NOTHING",
-                params![target, source, cut.0, cut.1, bytes, depth, presses],
+                params![target, source, cut.0, cut.1, bytes, depth, presses, limits],
             )?;
             record_cut(&tx, *target, source, cut)?;
         }
@@ -1181,10 +1155,12 @@ impl Catalog {
         let mut presses = stored_presses(waiting.flatten())?;
         add_presses(&mut presses, &writer.presses);
         tx.execute(
-            "INSERT INTO rule_queue(consumer,source,generation,position,writer,depth,presses)
-             VALUES(?,?,?,?,?,?,?)
+            "INSERT INTO rule_queue(
+                consumer,source,generation,position,writer,depth,presses,limits)
+             VALUES(?,?,?,?,?,?,?,?)
              ON CONFLICT(consumer,source,generation,position) DO UPDATE
-             SET writer=excluded.writer,depth=min(depth,excluded.depth),presses=excluded.presses",
+             SET writer=excluded.writer,depth=min(depth,excluded.depth),presses=excluded.presses,
+                limits=excluded.limits",
             params![
                 consumer,
                 cut.source,
@@ -1192,7 +1168,8 @@ impl Catalog {
                 cut.position,
                 rmp_serde::to_vec(writer)?,
                 depth,
-                presses_to_store(&presses)?
+                presses_to_store(&presses)?,
+                writer.limits.as_ref().map(|limits| &limits.bytes)
             ],
         )?;
         record_cut(&tx, consumer, cut.source, (cut.generation, cut.position))?;
@@ -1233,8 +1210,9 @@ impl Catalog {
     fn enqueue_intents(db: &mut Connection, source: Option<SpaceId>) -> HostResult<()> {
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT INTO rule_queue(consumer,source,generation,position,writer,depth,presses)
-             SELECT consumer,source,generation,position,writer,depth,presses FROM rule_intents
+            "INSERT INTO rule_queue(
+                consumer,source,generation,position,writer,depth,presses,limits)
+             SELECT consumer,source,generation,position,writer,depth,presses,limits FROM rule_intents
              WHERE ?1 IS NULL OR source=?1 ORDER BY rowid
              ON CONFLICT(consumer,source,generation,position) DO NOTHING",
             [source],
@@ -1250,7 +1228,7 @@ impl Catalog {
     pub(super) fn pending_rules(&self, cut: Option<RuleCut>) -> HostResult<Vec<PendingRule>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(
-            "SELECT id,consumer,source,generation,position,writer,depth,presses FROM rule_queue
+            "SELECT id,consumer,source,generation,position,writer,depth,presses,limits FROM rule_queue
              WHERE ?1 IS NULL OR (source=?1 AND generation=?2 AND position=?3) ORDER BY id",
         )?;
         PendingRule::read(stmt.query(params![
@@ -1269,7 +1247,7 @@ impl Catalog {
     ) -> HostResult<Vec<PendingRule>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(
-            "SELECT id,consumer,source,generation,position,writer,depth,presses FROM rule_queue
+            "SELECT id,consumer,source,generation,position,writer,depth,presses,limits FROM rule_queue
              WHERE consumer=? AND source=? ORDER BY generation,position",
         )?;
         PendingRule::read(stmt.query([consumer, source])?)
@@ -1893,7 +1871,9 @@ mod tests {
         let (source, consumer) = ([2; 32], [[3; 32]].into());
         let catalog = Catalog::open(dir.path(), false).unwrap();
         let old = "ALTER TABLE rule_queue DROP COLUMN presses;
-            ALTER TABLE rule_intents DROP COLUMN presses;";
+            ALTER TABLE rule_intents DROP COLUMN presses;
+            ALTER TABLE rule_queue DROP COLUMN limits;
+            ALTER TABLE rule_intents DROP COLUMN limits;";
         catalog.db().execute_batch(old).unwrap();
         let bytes = rmp_serde::to_vec(&writer).unwrap();
         let insert = "INSERT INTO rule_queue(consumer,source,generation,position,writer)

@@ -5425,7 +5425,7 @@ fn commit_batch(
                     writer.record_provenance(ingress, &proof)?;
                 }
                 for (scan, limits) in &scans {
-                    writer.record_scan_limits(*scan, limits)?;
+                    writer.record_scan_limits(*scan, &limits.name, &limits.bytes)?;
                 }
                 effects.commit(writer, ingress, actor, creator_delegate)?;
                 if let Some(settled) = &effects.settles {

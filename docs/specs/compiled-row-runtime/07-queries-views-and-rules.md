@@ -811,7 +811,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   request makes due, where such a session made the request. The server stores
   the limits of the session, and neither its keys nor its chain. They hold for
   a retry, after the session has ended, and after a restart. The person's own
-  access is checked when the firing runs.
+  access is checked when the firing runs. A server that cannot read the stored
+  limits sends nothing for that session.
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an

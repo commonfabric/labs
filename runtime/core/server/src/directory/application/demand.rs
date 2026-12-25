@@ -5,8 +5,8 @@ use super::{
     BrowserPolicy, Execution, InstancePlan, Live, Peer, Projection, ProviderExpiry, Subscription,
 };
 use crate::{
-    HostResult, auth::did, connectors::Registry, directory::CreationPolicy, lifecycle::now,
-    protocol::ReasonClass, queue::journal,
+    HostResult, auth::did, connectors::Registry, directory::CreationPolicy,
+    lifecycle::chain::SessionLimits, lifecycle::now, protocol::ReasonClass, queue::journal,
 };
 use commonfabric_core_exec::{
     Datum, Reference, Refusal, RowKey, Value, World,
@@ -52,8 +52,9 @@ pub(in crate::directory) struct Reader<'a> {
     pub actor: PrincipalId,
     pub peer: Option<&'a Peer>,
     pub consumer: Consumer,
-    /// The person whose event began the chain in which a rule reads them.
-    pub cause: Option<PrincipalId>,
+    /// The person whose event began the chain in which a rule reads them, or the
+    /// name of the limits that their session had, with these limits.
+    pub cause: Option<(PrincipalId, Option<&'a SessionLimits>)>,
 }
 
 impl<'a> Reader<'a> {

@@ -348,12 +348,12 @@ impl Writer<'_> {
         })
     }
 
-    /// Records the name of the limits with which the scan `ingress` runs.
-    pub fn record_scan_limits(&self, ingress: u64, limits: &[u8; 32]) -> Result<()> {
+    /// Records the limits with which the scan `ingress` runs.
+    pub fn record_scan_limits(&self, ingress: u64, name: &[u8; 32], limits: &[u8]) -> Result<()> {
         self.write_op(|db| {
             db.execute(
-                "INSERT OR REPLACE INTO scan_limits VALUES(?,?)",
-                params![ingress as i64, limits],
+                "INSERT OR REPLACE INTO scan_limits VALUES(?,?,?)",
+                params![ingress as i64, name, limits],
             )?;
             Ok(())
         })

@@ -1,7 +1,7 @@
 //! SERVER-48 recovery information survives replacing the database with an
 //! older backup. SQLite remains the authority during ordinary execution.
 use super::create::replace;
-use crate::HostResult;
+use crate::{HostResult, lifecycle::chain::SessionLimits};
 use commonfabric_core_exec::outbox::RequestId;
 use commonfabric_core_store::{
     binding::{self, Error},
@@ -14,6 +14,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1279,6 +1280,8 @@ pub(super) fn pinned_writer(
         session: pin.session,
         proof: pin.proof,
         presses: vec![],
+        // Only a refusal is recorded for this writer.
+        limits: None,
     }))
 }
 
@@ -1377,7 +1380,7 @@ pub(super) fn unpin_issue(database: &Path, cause: i64, target: EventTarget) -> H
 /// where no batch can record more. The record is then written before the commit.
 pub(super) fn record_scan_limits(
     database: &Path,
-    scans: &[(u64, super::SpaceId)],
+    scans: &[(u64, Arc<SessionLimits>)],
 ) -> HostResult<()> {
     if scans.is_empty() {
         return Ok(());
@@ -1385,22 +1388,23 @@ pub(super) fn record_scan_limits(
     let mut db = space_writer(database)?;
     let tx = db.transaction()?;
     for (ingress, limits) in scans {
-        let row = params![ingress, limits];
-        tx.execute("INSERT OR REPLACE INTO scan_limits VALUES(?,?)", row)?;
+        let row = params![ingress, limits.name, limits.bytes];
+        tx.execute("INSERT OR REPLACE INTO scan_limits VALUES(?,?,?)", row)?;
     }
     tx.commit()?;
     Ok(())
 }
 
 /// Records that a chain that `person` began waits for the answers to `requests`.
-/// `person` can be the name of the limits of the session that began it.
+/// `person` can be the name of `limits`, those of the session that began it. The
+/// limits are stored with the record.
 /// A request is named by its stored response, or by the random seed of the event
 /// that made it. The record is written before the commit that makes a request, so
 /// the answer always finds it. If that commit fails, the record has no request.
 pub(super) fn record_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,
-    person: PrincipalId,
+    (person, limits): (PrincipalId, Option<&SessionLimits>),
 ) -> HostResult<()> {
     let mut new = Vec::new();
     for request in requests {
@@ -1408,7 +1412,7 @@ pub(super) fn record_causes(
             new.push(request);
         }
     }
-    write_causes(store, &new, Some(person), false)
+    write_causes(store, &new, Some((person, limits)), false)
 }
 
 /// As `record_causes`, for `requests` that have no stored response and so have
@@ -1419,11 +1423,11 @@ pub(super) fn record_causes(
 pub(super) fn replace_causes(
     store: &binding::Store,
     requests: &BTreeSet<[u8; 32]>,
-    person: Option<PrincipalId>,
+    person: Option<(PrincipalId, Option<&SessionLimits>)>,
 ) -> HostResult<()> {
     let mut stale = Vec::new();
     for request in requests {
-        if store.request_causes(request)? != person.as_slice() {
+        if store.request_causes(request)? != person.map(|(person, _)| person).as_slice() {
             stale.push(request);
         }
     }
@@ -1433,7 +1437,7 @@ pub(super) fn replace_causes(
 fn write_causes(
     store: &binding::Store,
     requests: &[&[u8; 32]],
-    person: Option<PrincipalId>,
+    person: Option<(PrincipalId, Option<&SessionLimits>)>,
     replace: bool,
 ) -> HostResult<()> {
     if requests.is_empty() {
@@ -1441,11 +1445,17 @@ fn write_causes(
     }
     let mut connection = space_writer(store.path())?;
     let tx = connection.transaction()?;
+    if let Some((_, Some(limits))) = person {
+        tx.execute(
+            "INSERT OR IGNORE INTO cause_limits VALUES(?,?)",
+            params![limits.name, limits.bytes],
+        )?;
+    }
     for request in requests {
         if replace {
             tx.execute("DELETE FROM request_causes WHERE request=?", [request])?;
         }
-        if let Some(person) = person {
+        if let Some((person, _)) = person {
             tx.execute(
                 "INSERT OR IGNORE INTO request_causes VALUES(?,?)",
                 params![request, person.0],
@@ -2143,10 +2153,10 @@ mod tests {
         let [first, second, third] = [3, 1, 2].map(|n| PrincipalId([n; 32]));
         let request = [7; 32];
         let requests = BTreeSet::from([request]);
-        replace_causes(&store, &requests, Some(first))?;
-        replace_causes(&store, &requests, Some(second))?;
-        record_causes(&store, &requests, third)?;
-        record_causes(&store, &requests, second)?;
+        replace_causes(&store, &requests, Some((first, None)))?;
+        replace_causes(&store, &requests, Some((second, None)))?;
+        record_causes(&store, &requests, (third, None))?;
+        record_causes(&store, &requests, (second, None))?;
         assert_eq!(store.request_causes(&request)?, [second, third]);
         replace_causes(&store, &requests, None)?;
         assert!(store.request_causes(&request)?.is_empty());

@@ -21,7 +21,8 @@ impl Store {
                 'deferred_issue_scans','finish_deferred_scan','issue_writers',
                 'queued_issues','issue_cause','consume_queued_issue',
                 'issue_sources','issue_source','consume_issue_source',
-                'request_causes','scan_limits','finish_limited_scan'))=18
+                'request_causes','scan_limits','finish_limited_scan',
+                'cause_limits'))=19
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN
             ('remember_issue_scan','remember_deferred_issue_source','remember_issue_source',
              'issue_scans','consume_issue_writer'))
@@ -107,10 +108,17 @@ impl Store {
             .pop())
     }
 
-    /// The name of the limits that the event which asked for this scan had.
-    pub fn scan_limits(&self, ingress: u64) -> Result<Option<[u8; 32]>> {
-        let limits = "SELECT limits FROM scan_limits WHERE ingress=?";
-        Ok(self.db.query(limits, [ingress], |r| r.get(0))?.pop())
+    /// The limits, and their name, of the event which asked for this scan.
+    pub fn scan_limits(&self, ingress: u64) -> Result<Option<([u8; 32], Vec<u8>)>> {
+        let limits = "SELECT name,limits FROM scan_limits WHERE ingress=?";
+        let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?));
+        Ok(self.db.query(limits, [ingress], row)?.pop())
+    }
+
+    /// The limits that [`Self::request_causes`] calls `name`.
+    pub fn cause_limits(&self, name: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        let limits = "SELECT limits FROM cause_limits WHERE name=?";
+        Ok(self.db.query(limits, [name], |r| r.get(0))?.pop())
     }
 
     /// The people whose chains wait for the answer to a request, in the order in
@@ -323,7 +331,9 @@ const ORIGINS: &str = "
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS issue_source ON issue_sources(source);
       CREATE TABLE IF NOT EXISTS request_causes(request BLOB, person BLOB, PRIMARY KEY(request, person));
-      CREATE TABLE IF NOT EXISTS scan_limits(ingress INTEGER PRIMARY KEY, limits BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS scan_limits(
+        ingress INTEGER PRIMARY KEY, name BLOB NOT NULL, limits BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS cause_limits(name BLOB PRIMARY KEY, limits BLOB NOT NULL) WITHOUT ROWID;
       CREATE TRIGGER IF NOT EXISTS finish_limited_scan AFTER UPDATE OF outcome ON events
       WHEN OLD.outcome IS NULL AND NEW.outcome IS NOT NULL AND OLD.retry_key IS NULL
       BEGIN DELETE FROM scan_limits WHERE ingress=NEW.ingress; END;

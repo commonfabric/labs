@@ -10,6 +10,7 @@ use crate::{
         routing::{HeldBy, RuleWriter, press_id},
     },
     exec_core::reads_call,
+    lifecycle::chain::{SessionLimits, names_limits},
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
@@ -203,23 +204,18 @@ impl Live {
         }
         // The answer to a request that nobody waits for lends no authority.
         let answer = self.application.response_writer.as_ref();
-        let limits = match peer {
-            Some(_) => RuleWriter::new(person, peer).session,
-            None => answer.and_then(|writer| writer.session),
-        };
-        let handler = match limits {
-            Some(_) => RESTRICTED_SCAN,
-            None => ISSUE_SCAN,
+        let own = peer.map(|peer| RuleWriter::new(person, Some(peer)));
+        let writer = own.as_ref().or(answer);
+        let limits = writer.and_then(|writer| writer.limits.clone());
+        let handler = match writer.is_some_and(|writer| writer.session.is_some()) {
+            true => RESTRICTED_SCAN,
+            false => ISSUE_SCAN,
         };
         let scan = self.stage_internal((source, person), instance, hash.0, handler, overlay)?;
-        if let (Some(scan), Some(limits)) = (scan, limits) {
-            if let (Some(peer), Some(directory)) = (peer, self.application.directory.upgrade()) {
-                directory.keep_limits(peer)?;
-            }
-            let limits = Some(limits).filter(crate::lifecycle::chain::names_limits);
-            let named = limits.map(|limits| (scan, limits));
-            self.application.sequencing.scan_limits.extend(named);
-        }
+        self.application
+            .sequencing
+            .scan_limits
+            .extend(scan.zip(limits));
         Ok(true)
     }
 
@@ -299,26 +295,27 @@ impl Live {
             }
             let peer = peer.filter(|p| p.session.principal == actor && p.active());
             // The session can have ended. Its limits still hold for what it caused.
-            let limits = match &retained {
-                Some(scan) => scan.writer.session,
-                None if target.handler == RESTRICTED_SCAN => {
-                    self.core.store().scan_limits(ingress)?
-                }
-                None => None,
+            // An earlier server did not store them, and then nothing runs.
+            let limits = match target.handler {
+                RESTRICTED_SCAN => self.core.store().scan_limits(ingress)?,
+                _ => None,
             };
+            let limits = limits.and_then(|(name, bytes)| SessionLimits::read(name, bytes));
             let kept;
-            let peer = match limits {
-                Some(id) if RuleWriter::new(actor, peer).session != limits => {
-                    kept = self.limited(id)?;
-                    kept.as_deref()
+            let peer = match &limits {
+                Some(limits) if RuleWriter::new(actor, peer).session != Some(limits.name) => {
+                    kept = Peer::limited(limits)?;
+                    Some(&*kept)
                 }
-                // An earlier server did not store the limits.
                 None if target.handler == RESTRICTED_SCAN => None,
                 _ => peer,
             };
             let writer = RuleWriter::new(actor, peer);
             // A retry keeps the limits of the session that caused the scan.
-            let cause = retained.as_ref().map(|scan| scan.writer.clone());
+            let cause = retained.as_ref().map(|scan| RuleWriter {
+                limits: limits.clone(),
+                ..scan.writer.clone()
+            });
             let ended = target.handler == RESTRICTED_SCAN && writer.session.is_none();
             let mut scan = LocalScan {
                 batch,
@@ -715,9 +712,6 @@ impl Live {
             return Ok((self, false, None));
         }
         let actor = peer.session.principal;
-        if let Some(directory) = self.application.directory.upgrade() {
-            directory.keep_limits(peer)?;
-        }
         let began = RuleWriter::new(actor, Some(peer)).began();
         let (mut live, changed, held) = self.evaluate_issues(
             (began, Some((actor, Some(peer)))),
@@ -822,16 +816,6 @@ impl Live {
         Some((projected, sent))
     }
 
-    /// The server's own session with the limits of this name, or None if the
-    /// server does not know them.
-    pub(in crate::directory) fn limited(&self, limits: SpaceId) -> HostResult<Option<Arc<Peer>>> {
-        let Some(directory) = self.application.directory.upgrade() else {
-            return Ok(None);
-        };
-        let limits = directory.catalog.limits(&limits)?;
-        limits.map(|limits| Peer::limited(&limits)).transpose()
-    }
-
     /// For whom a chain goes on that `began` names, with their limits. None if the
     /// limits are not known.
     pub(super) fn continues(
@@ -841,11 +825,13 @@ impl Live {
         if began == NOBODY {
             return Ok(None);
         }
-        if !crate::lifecycle::chain::names_limits(&began.0) {
+        if !names_limits(&began.0) {
             return Ok(Some((began, None)));
         }
-        let limited = self.limited(began.0)?;
-        Ok(limited.map(|peer| (peer.session.principal, Some(peer))))
+        let limits = self.core.store().cause_limits(&began.0)?;
+        let limits = limits.and_then(|bytes| SessionLimits::read(began.0, bytes));
+        let peer = limits.map(|limits| Peer::limited(&limits)).transpose()?;
+        Ok(peer.map(|peer| (peer.session.principal, Some(peer))))
     }
 
     /// The creator of `instance` and the server's own session for them, while
@@ -886,6 +872,14 @@ impl Live {
         let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.writer.clone()));
         // A run that starts because a page is read has no press.
         let presses = causer.as_ref().map(|writer| writer.presses.clone());
+        let limits = match &causer {
+            Some(writer) => writer.limits.clone(),
+            None => {
+                let peer = person.and_then(|(_, peer)| peer);
+                peer.and_then(|peer| peer.verified.limits()).cloned()
+            }
+        };
+        let began = (began, limits.as_deref());
         let presses = presses.unwrap_or_default();
         let mut retry = None;
         let plan = &installed.plan;

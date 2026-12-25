@@ -159,7 +159,7 @@ impl Sessions {
 
     /// As [`Self::detached`], with the limits that a session had.
     pub(crate) fn limited(
-        limits: &chain::SessionLimits,
+        limits: &std::sync::Arc<chain::SessionLimits>,
     ) -> HostResult<(Self, chain::Verified, [u8; 32])> {
         Self::of_server(|redaction| chain::limited(limits, redaction))
     }

@@ -10,7 +10,10 @@ use std::{
     },
 };
 
-use crate::{lifecycle::chain::Verified, protocol::call};
+use crate::{
+    lifecycle::chain::{SessionLimits, Verified, names_limits},
+    protocol::call,
+};
 use commonfabric_core_abi::{
     administration::Options,
     outcome_query::{OutcomeQuery, Settled},
@@ -172,8 +175,6 @@ pub(crate) struct Peer {
     held_reads: Mutex<std::collections::BTreeSet<(SpaceId, u32)>>,
     pub(super) rooms:
         Mutex<std::collections::BTreeSet<commonfabric_core_abi::collaborative::Editor>>,
-    /// Set once the catalog has the session's limits.
-    limits_kept: std::sync::OnceLock<()>,
     /// How many refused events the session has logged. The streams of a
     /// routed session share one count.
     refusals_logged: std::sync::OnceLock<Arc<AtomicUsize>>,
@@ -279,7 +280,6 @@ impl Peer {
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
                 held_reads: Mutex::default(),
-                limits_kept: Default::default(),
                 rooms: Mutex::default(),
                 refusals_logged: Default::default(),
             }),
@@ -299,9 +299,7 @@ impl Peer {
 
     /// As [`Self::detached`], for work that a session with these limits left. It
     /// has the narrower of these limits and what the person may do now.
-    pub(super) fn limited(
-        limits: &crate::lifecycle::chain::SessionLimits,
-    ) -> HostResult<Arc<Self>> {
+    pub(super) fn limited(limits: &Arc<SessionLimits>) -> HostResult<Arc<Self>> {
         Self::of_server(crate::lifecycle::Sessions::limited(limits)?)
     }
 
@@ -1227,15 +1225,17 @@ pub(super) const NOBODY: PrincipalId = PrincipalId([0; 32]);
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct RuleWriter {
     pub actor: PrincipalId,
-    /// The name of the session's limits, which the catalog keeps. An earlier
-    /// server stored the number of the session, whose limits nobody knows once
-    /// the session has ended.
+    /// The name of the session's limits. An earlier server stored the number of
+    /// the session, whose limits nobody knows once the session has ended.
     pub session: Option<SpaceId>,
     pub proof: Option<commonfabric_core_store::space::Provenance>,
     /// The presses that began the chain of the change, by their `press_id`.
     /// The rule queue stores them in a column of their own.
     #[serde(skip)]
     pub presses: Vec<String>,
+    /// The limits that `session` names. They are stored in a column too.
+    #[serde(skip)]
+    pub limits: Option<Arc<SessionLimits>>,
 }
 
 /// Two are equal if the changes came from the same person with the same limits,
@@ -1256,11 +1256,13 @@ pub(super) fn press_id(space: SpaceId, ingress: u64) -> String {
 
 impl RuleWriter {
     pub(super) fn new(actor: PrincipalId, peer: Option<&Peer>) -> Self {
+        let limits = peer.and_then(|peer| peer.verified.limits());
         Self {
             actor,
-            session: peer.and_then(|p| p.verified.limits()).map(|(id, _)| *id),
+            session: limits.map(|limits| limits.name),
             proof: peer.and_then(Peer::provenance),
             presses: vec![],
+            limits: limits.cloned(),
         }
     }
 
@@ -1272,6 +1274,7 @@ impl RuleWriter {
             session: Some(Self::ENDED),
             proof: None,
             presses: vec![],
+            limits: None,
         }
     }
 
@@ -1283,7 +1286,7 @@ impl RuleWriter {
     pub(super) fn began(&self) -> PrincipalId {
         match self.session {
             None => self.actor,
-            Some(id) if crate::lifecycle::chain::names_limits(&id) => PrincipalId(id),
+            Some(id) if names_limits(&id) => PrincipalId(id),
             Some(_) => NOBODY,
         }
     }
@@ -3113,9 +3116,6 @@ impl Shared {
         mut writer: Option<RuleCause>,
     ) -> HostResult<()> {
         let cut = self.unpublished_cut(home);
-        if let Some(peer) = writer.as_ref().and_then(|cause| cause.peer.as_ref()) {
-            self.keep_limits(peer)?;
-        }
         let presses = self.pressed.lock().unwrap().remove(&home);
         if let (Some(cause), Some(presses)) = (&mut writer, presses) {
             // The readers already know the changes up to this position.
@@ -3162,20 +3162,6 @@ impl Shared {
         if cut.is_some() {
             self.push_watches(home);
             self.cold.lock().unwrap().advanced(home, &self.catalog)?;
-        }
-        Ok(())
-    }
-
-    /// Keeps the limits of a session before anything is stored that names them.
-    pub(super) fn keep_limits(&self, peer: &Peer) -> HostResult<()> {
-        // The server's own session has them from the catalog.
-        if !peer.detached
-            && peer.limits_kept.get().is_none()
-            && let Some((id, limits)) = peer.verified.limits()
-        {
-            self.catalog
-                .keep_limits(id, limits, crate::lifecycle::now())?;
-            let _ = peer.limits_kept.set(());
         }
         Ok(())
     }
@@ -3723,8 +3709,8 @@ impl Shared {
             .filter(|p| RuleWriter::new(p.session.principal, Some(p)) == *writer)
             .cloned();
         // The session can have ended. Its limits still hold for what it caused.
-        let peer = match (peer, writer.session) {
-            (None, Some(limits)) => live.limited(limits)?,
+        let peer = match (peer, &writer.limits) {
+            (None, Some(limits)) => Some(Peer::limited(limits)?),
             (peer, _) => peer,
         };
         let peer = peer.as_ref();
@@ -18738,6 +18724,7 @@ export const Reader=pattern((s:PatternState<State>)=>{
             session: Some([9; 32]),
             proof: None,
             presses: vec![],
+            limits: None,
         };
         type Writer<'a> = &'a dyn Fn(&Peer) -> RuleWriter;
         let writers: [(Writer<'_>, usize); 3] = [
@@ -18778,7 +18765,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
     /// The answer to a request makes events due for the person who began the
     /// chain. If a delegate began it, they have the delegate's limits (VIEW-90),
     /// also if its session has ended or the server has restarted in the meantime.
-    /// Nothing runs once the person may not write to the space.
+    /// Nothing runs once the person may not write to the space, or if the server
+    /// cannot read the limits.
     #[tokio::test]
     async fn what_follows_an_answer_keeps_the_limits_of_the_session_that_asked() -> HostResult<()> {
         use commonfabric_core_store::members::Subject;
@@ -18789,6 +18777,8 @@ export const Reader=pattern((s:PatternState<State>)=>{
             SessionEnds,
             Restart,
             PersonRemoved,
+            /// As after a rollback, from a server with another version of the limits.
+            LimitsUnknown,
         }
         use Before::*;
         let code = r#"
@@ -18810,7 +18800,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
   kept:once<PerUser<boolean>>(store,text?{text}:undefined,task.text).pending};
  })};
 });"#;
-        for case in [Answer, SessionEnds, Restart, PersonRemoved] {
+        for case in [Answer, SessionEnds, Restart, PersonRemoved, LimitsUnknown] {
+            let runs = !matches!(case, PersonRemoved | LimitsUnknown);
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (_lease, person, _output) = connect(&host);
             let (_owner_lease, owner, _owner_output) = connect_as(&host, AuthorityCase::Direct, 6);
@@ -18843,13 +18834,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 drop(lease);
                 assert!(!delegate.active());
             }
-            if matches!(case, Restart | PersonRemoved) {
+            if !matches!(case, Answer | SessionEnds) {
                 drop(turn);
                 directory.shutdown().await;
                 drop(directory);
                 assert!(asked.lock().unwrap().is_empty());
                 if case == PersonRemoved {
                     set_role(None)?;
+                }
+                if case == LimitsUnknown {
+                    let db = rusqlite::Connection::open(path.join("space.sqlite"))?;
+                    let later = "UPDATE cause_limits SET limits=CAST(x'09' AS BLOB)";
+                    assert_eq!(db.execute(later, [])?, 1);
                 }
                 directory = open_watched(dir.path())?;
                 turn = directory.shared.turn(space.id).await.unwrap();
@@ -18870,7 +18866,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     .iter()
                     .any(|row| row.fields.values().any(|v| *v == text)))
             };
-            assert_eq!(holds("answer", "fruit")?, case != PersonRemoved, "{case:?}");
+            assert_eq!(holds("answer", "fruit")?, runs, "{case:?}");
             let secrets = store.read(|s| s.scan_relation(space.relation("secret")))?;
             let secret = Value::text(&"private".into());
             let fields = secrets.iter().flat_map(|row| row.fields.values());
@@ -18882,7 +18878,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             for ingress in events {
                 recorded += usize::from(store.event_provenance(ingress)?.is_some());
             }
-            let least = if case == PersonRemoved { 1 } else { 2 };
+            let least = if runs { 2 } else { 1 };
             assert!(recorded >= least, "{case:?}: {recorded}");
         }
         Ok(())
@@ -19034,10 +19030,10 @@ export const Page=pattern((s:PatternState<State>)=>({
 
         let (lease, delegate, _replies) = connect_writer(&host, AuthorityCase::DelegateToPublic);
         let writer = RuleWriter::new(actor, Some(&delegate));
-        let (id, limits) = delegate.verified.limits().unwrap().clone();
-        assert_eq!(writer.began(), PrincipalId(id));
+        let limits = delegate.verified.limits().unwrap().clone();
+        assert_eq!(writer.began(), PrincipalId(limits.name));
         drop(lease);
-        let kept = rmp_serde::from_slice(&rmp_serde::to_vec(&*limits)?)?;
+        let kept = SessionLimits::read(limits.name, limits.bytes.clone()).unwrap();
         let later = Peer::limited(&kept)?;
         assert!(later.active() && later.detached && later.session.acts_for);
         assert_eq!(later.session.principal, actor);
@@ -19053,10 +19049,21 @@ export const Page=pattern((s:PatternState<State>)=>({
         assert!(person.verified.admits_label(&own));
         assert!(!later.verified.admits_label(&own));
 
+        let dir = tempfile::tempdir()?;
+        let catalog = &open_watched(dir.path())?.shared.catalog;
+        catalog.queue_rules([2; 32], (0, 1), &writer, &[[3; 32]].into())?;
+        let waiting = catalog.pending_rules(None)?.pop().unwrap().writer;
+        assert!(waiting == writer);
+        assert!(waiting.limits.unwrap().bytes == limits.bytes);
+
         // An earlier server stored the number of the session.
         let session = Some(delegate.id);
         let older = RuleWriter { session, ..writer };
         assert_eq!(older.began(), NOBODY);
+        // A later server can store limits that this one does not know.
+        let mut later = limits.bytes.clone();
+        later[0] += 1;
+        assert!(SessionLimits::read(limits.name, later).is_none());
         assert_eq!(RuleWriter::ended(actor).began(), NOBODY);
         Ok(())
     }
@@ -20078,7 +20085,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             panic!("{} causes", causes.len())
         };
         assert!(cause.writer.actor == other.session.principal);
-        let limits = other.verified.limits().map(|(id, _)| *id);
+        let limits = other.verified.limits().map(|limits| limits.name);
         let limited = limits.filter(|_| role == Role::Writer);
         assert_eq!(cause.writer.session, limited);
         assert_eq!(cause.writer.proof.is_some(), limited.is_some());
