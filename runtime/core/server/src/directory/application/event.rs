@@ -1409,33 +1409,44 @@ impl Live {
                             value: crate::persistence::encode(&candidates)?,
                             label: 0,
                         });
-                        let committed = self.core.branch_event_with_signer(
-                            peer.session,
-                            id,
-                            queued,
-                            overlay,
-                            signed,
-                            peer.provenance(),
-                        );
-                        // A branch holds no row of a relation that declares
-                        // authorship or writers. The check precedes any write.
-                        // The server may not know the declarations of a row
-                        // (LIFE-100).
-                        let refused = match &committed {
-                            Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
-                                Some(ReasonClass::Unsupported(Unsupported::Branch))
-                            }
-                            Err(AdminError::History(
-                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
-                            )) => Some(ReasonClass::Unavailable),
-                            _ => None,
+                        let mut decision = overlay.commit_decision.clone();
+                        let provenance = peer.provenance();
+                        let mut record = |queued, overlay| {
+                            self.core.branch_event_with_signer(
+                                peer.session,
+                                id,
+                                queued,
+                                overlay,
+                                signed.clone(),
+                                provenance.clone(),
+                            )
                         };
-                        if let Some(class) = refused {
-                            release(&mut self.application)?;
-                            return Ok((self, Some(rejected(class)), None));
+                        let mut recorded = record(queued.clone(), overlay);
+                        if let Err(error) = &recorded
+                            && let Some(class) = unrecorded(error)
+                        {
+                            // The refusal can depend on what the handler read,
+                            // so it is delivered like any outcome (CALL-15).
+                            decision.refuse(match class {
+                                ReasonClass::Budget => RefusalReason::CommitPages,
+                                class => RefusalReason::class(class),
+                            });
+                            if !undisclosed(&decision) {
+                                crate::auth::log_error("Refused event on a branch", error);
+                            }
+                            recorded = record(queued, EventOverlay::new(decision));
                         }
+                        // Without the writes, only the branch can be at fault.
                         // The store can refuse a proposed overlay under live floors.
-                        let decision = committed.map_err(|_| "Branch commit failed")?;
+                        let decision = match recorded {
+                            Ok(decision) => decision,
+                            Err(error) => {
+                                let class = unrecorded(&error)
+                                    .ok_or_else(|| format!("Branch commit failed: {error}"))?;
+                                release(&mut self.application)?;
+                                return Ok((self, Some(rejected(class)), None));
+                            }
+                        };
                         let EventOutcome::Invocation { receipt, .. } = decision else {
                             return Err("Missing branch receipt".into());
                         };
@@ -5795,6 +5806,50 @@ fn commit_batch(
         store.write(|w| w.retire_text_sites(0))?;
     }
     report
+}
+
+/// Why a branch did not take an event. Nothing of the event remains, and the
+/// space goes on. Returns nothing for a fault of the store.
+fn unrecorded(error: &AdminError) -> Option<ReasonClass> {
+    let exceeded = |error: &binding::Error| {
+        matches!(error, binding::Error::WalBudgetExceeded).then_some(ReasonClass::Budget)
+    };
+    let history = match error {
+        AdminError::Refused(class) => return Some(*class),
+        AdminError::Save(refusal) => return Some(refusal.class()),
+        AdminError::Store(error) => return exceeded(error),
+        AdminError::History(error) => error,
+    };
+    match history {
+        // A branch holds no row of a relation that declares authorship or
+        // writers. The check precedes any write.
+        HistoryError::PolicyUnavailable(_) => Some(ReasonClass::Unsupported(Unsupported::Branch)),
+        HistoryError::PolicyLoosening(_)
+        | HistoryError::WriteDenied(_)
+        | HistoryError::Unauthorized(_)
+        | HistoryError::Floors(_) => Some(ReasonClass::Policy),
+        // The table lacks the field (STORE-23), or the server does not know
+        // the declarations of a row (LIFE-100).
+        HistoryError::Undeclared(_)
+        | HistoryError::Undecoded(_)
+        | HistoryError::AmbiguousPlan(_)
+        | HistoryError::InvalidBranch => Some(ReasonClass::Unavailable),
+        HistoryError::StaleBranch => Some(ReasonClass::NotFound),
+        HistoryError::Store(error) => exceeded(error),
+        HistoryError::Labels(_)
+        | HistoryError::OutsideHistory { .. }
+        | HistoryError::NoEventAtGenesis
+        | HistoryError::RecoveryRefused(_) => None,
+    }
+}
+
+/// Whether the sender may not learn what became of the event.
+fn undisclosed(decision: &EventOutcome) -> bool {
+    matches!(
+        decision,
+        EventOutcome::Invocation { receipt, .. }
+            if matches!(receipt.disposition, Disposition::Undisclosed)
+    )
 }
 
 impl super::Worker {

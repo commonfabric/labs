@@ -8425,7 +8425,7 @@ async fn fork(owner: &mut Socket, target: Space, batch: u64, n: u8) -> u64 {
 
 /// Makes each of these statements write more than a commit may, in a space of
 /// a server that has stopped. The statements of an earlier call end.
-fn limit_commits(dir: &Path, space: Space, statements: &[&str]) {
+pub(super) fn limit_commits(dir: &Path, space: Space, statements: &[&str]) {
     let data = sharded_path(&dir.join("directory/data"), space.0);
     let db = rusqlite::Connection::open(data.join("space.sqlite")).unwrap();
     let mut old = db

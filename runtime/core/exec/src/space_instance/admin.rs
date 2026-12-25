@@ -64,6 +64,17 @@ pub enum AdminError {
     History(history::Error),
 }
 
+impl std::fmt::Display for AdminError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(class) => f.write_str(class.name()),
+            Self::Save(refusal) => write!(f, "Save refused ({})", refusal.class().name()),
+            Self::Store(error) => error.fmt(f),
+            Self::History(error) => error.fmt(f),
+        }
+    }
+}
+
 impl From<ReasonClass> for AdminError {
     fn from(reason: ReasonClass) -> Self {
         Self::Refused(reason)
