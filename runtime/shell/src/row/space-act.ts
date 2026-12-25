@@ -467,7 +467,7 @@ export function isRecompiled(succession: string, plan: string): boolean {
  * Whether the space runs `plan`, or what its server made from the same source.
  * Returns nothing if `lineage` is not installed.
  */
-async function runs(
+export async function runs(
   connection: DeviceConnection,
   lineage: string,
   plan: string,
