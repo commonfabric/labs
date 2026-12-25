@@ -6,7 +6,7 @@ name: Short checks on GitHub
 
 on:
   push:
-    branches: [claude/checks-on-github]
+    branches: [claude/measure-previous-deployment]
     paths: [.github/checks-on-github/short.json]
 
 # These few jobs run beside the long list.
