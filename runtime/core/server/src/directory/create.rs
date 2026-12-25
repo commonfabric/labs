@@ -2218,14 +2218,32 @@ impl Shared {
         Ok(turn)
     }
 
-    /// Opens the spaces that are free, several at a time, and returns their
-    /// turns. It leaves out a space that it could not open, and every cold
+    /// Opens the spaces that are free, several at a time, and returns the turns
+    /// of those that are open and still free. It leaves out every cold
     /// projection. Opening a projection takes the turns of the projections in
-    /// its chain, so a caller that kept one could not open the next. The calling
-    /// thread opens spaces too, so it needs no helper to finish.
+    /// its chain, so a caller that kept one could not open the next.
     pub(super) fn wake_together(&self, ids: &[SpaceId]) -> Vec<Turn> {
+        // No space is kept while the others open, which can take seconds. An
+        // event for one of them runs meanwhile.
+        self.wake_each(ids, |_| ())
+            .into_iter()
+            .filter_map(|id| {
+                let turn = self.available(id).ok()?;
+                turn.slot.live.is_some().then_some(turn)
+            })
+            .collect()
+    }
+
+    /// Opens the spaces that are free, several at a time, and returns those that
+    /// it opened. It gives each back before it calls `opened` for it. The calling
+    /// thread opens spaces too, so it needs no helper to finish.
+    pub(super) fn wake_each(
+        &self,
+        ids: &[SpaceId],
+        opened: impl Fn(SpaceId) + Sync,
+    ) -> Vec<SpaceId> {
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let opened = Mutex::new(Vec::with_capacity(ids.len()));
+        let done = Mutex::new(Vec::with_capacity(ids.len()));
         // Opening a space can start tasks, which belong to the host's runtime.
         let host = tokio::runtime::Handle::try_current().ok();
         let open = || {
@@ -2237,7 +2255,9 @@ impl Shared {
                     && turn.slot.wake(self, id).is_ok()
                     && turn.slot.live.is_some()
                 {
-                    opened.lock().unwrap().push(turn);
+                    drop(turn);
+                    opened(id);
+                    done.lock().unwrap().push(id);
                 }
             }
         };
@@ -2259,7 +2279,7 @@ impl Shared {
             }
             open();
         });
-        opened.into_inner().unwrap()
+        done.into_inner().unwrap()
     }
 
     fn published(&self, id: SpaceId) -> HostResult<Turn> {

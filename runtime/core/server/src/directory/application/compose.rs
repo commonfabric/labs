@@ -765,9 +765,9 @@ impl Drop for SourceTurn<'_> {
     }
 }
 
-/// The spaces that a view opened together before it reads them. Each stays
-/// reserved for the view until its last read, so that no other work on the
-/// space can make it busy in between.
+/// The spaces that a view opened together before it reads them. Each is
+/// reserved from the time all are open until its last read, so that no other
+/// work on the space can make it busy in between.
 struct OpenedSources<'a> {
     worker: &'a Worker,
     /// How many reads of each space are still to come.
@@ -3458,6 +3458,34 @@ async fn spaces_opened_together_stay_reserved_until_their_last_read() {
     drop(opened);
     assert!(shared.available(twice).is_ok());
     drop(held);
+}
+
+/// A view that reads many spaces can take seconds to open them. A press in one
+/// that is already open must not wait for the others.
+#[tokio::test]
+async fn an_open_space_is_free_while_the_others_open() {
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    let (directory, spaces) = some_spaces(root.path(), [1, 2, 3]);
+    let shared = &directory.shared;
+    directory.park_idle(Duration::ZERO).unwrap();
+    let free = std::sync::Mutex::new(vec![]);
+    let opened = shared.wake_each(&spaces, |id| {
+        let turn = shared.available(id);
+        free.lock().unwrap().push(turn.is_ok_and(|turn| turn.slot.live.is_some()));
+    });
+    assert_eq!(opened.len(), spaces.len());
+    assert_eq!(free.into_inner().unwrap(), [true; 3]);
+
+    // An event that still runs keeps its space. The view gets the others.
+    let running = shared.available(spaces[1]).unwrap();
+    let turns = shared.wake_together(&spaces);
+    let mut kept: Vec<_> = turns.iter().map(|turn| turn.id).collect();
+    let mut others = vec![spaces[0], spaces[2]];
+    kept.sort_unstable();
+    others.sort_unstable();
+    assert_eq!(kept, others);
+    drop(running);
 }
 
 /// Opening a cold projection takes the turns of the projections in its chain. A
