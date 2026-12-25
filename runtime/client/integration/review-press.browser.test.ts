@@ -550,6 +550,20 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     for (const text of texts) await press.apply([setHole(1, 0, text)]);
     await page.locator(share).press("Enter");
     await press.expect({ pressed: ["Send 105 euros to Ana"] });
+    // The page can still show a text that the person has typed further.
+    await press.wait(SETTLED);
+    for (const text of texts) await page.locator("main > input").fill(text);
+    await press.apply([setHole(1, 0, texts[1])]);
+    await press.click(share);
+    await press.expect(changed);
+    // A text that the person has removed comes back.
+    await press.wait(SETTLED);
+    await page.locator("main > input").fill(texts[1]);
+    await page.locator("main > input").fill("");
+    await press.apply([setHole(1, 0, "")]);
+    await press.apply([setHole(1, 0, texts[1])]);
+    await press.click(share);
+    await press.expect(changed);
   },
 
   async "fields whose text the button confirms"(press, page) {

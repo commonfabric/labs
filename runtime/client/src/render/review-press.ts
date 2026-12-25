@@ -89,7 +89,7 @@ const events = ["pointerdown", "pointercancel", "click", "keydown", "keyup"];
 const MOVING_KEYS =
   /^(?:Tab|Home|End|PageUp|PageDown|Arrow(?:Up|Down|Left|Right))$/;
 
-/** Texts that a person typed and that the page can show later. */
+/** Fields whose last text the page can show later. */
 const TYPED_KEPT = 32;
 
 /** How long, in milliseconds, a person knows what they typed without a look. */
@@ -130,10 +130,12 @@ export class ReviewPresses {
   #spaceDown?: KeyboardEvent;
 
   readonly #ended = new WeakMap<EventTarget, number>();
-  #typed: { text: string; time: number }[] = [];
 
-  /** The text that a person entered last into each field. */
-  readonly #entered = new WeakMap<EventTarget, string>();
+  /**
+   * The text that a person entered last into each field. A text that they have
+   * replaced or removed since is not what they mean.
+   */
+  readonly #typed = new Map<EventTarget, { text: string; time: number }>();
   #past: Past[] = [];
   #movedAt = -Infinity;
   #pressed?: { time: number; at?: { x: number; y: number } };
@@ -183,20 +185,18 @@ export class ReviewPresses {
   }
 
   /**
-   * Returns when a person typed this text, if that was just now, so that they
-   * know it already. Otherwise returns `-Infinity`.
+   * Returns when a person typed this text, if that was just now and the text
+   * is the last one of its field, so that they know it already. Otherwise
+   * returns `-Infinity`.
    */
   typedAt(value: string): number {
-    const typed = this.#typed.find(({ text }) => text === value);
-    return typed && performance.now() - typed.time < TYPED_KNOWN
-      ? typed.time
-      : -Infinity;
-  }
-
-  /** Returns whether this is the last text that a person typed just now. */
-  isTypedLast(value: string): boolean {
-    return this.#typed.at(-1)?.text === value &&
-      this.typedAt(value) > -Infinity;
+    if (!value) return -Infinity;
+    const since = performance.now() - TYPED_KNOWN;
+    let last = -Infinity;
+    for (const { text, time } of this.#typed.values()) {
+      if (text === value && time > since) last = Math.max(last, time);
+    }
+    return last;
   }
 
   /** Keeps where the controls are, before the page changes. */
@@ -288,13 +288,13 @@ export class ReviewPresses {
         field instanceof HTMLSelectElement) || field.type === "password"
     ) return;
     const text = field.value.trim();
-    if (event.type === "input") this.#entered.set(field, text);
     // The page can have written another text into the field since.
-    if (!text || this.#entered.get(field) !== text) return;
-    this.#typed = [
-      ...this.#typed.filter((typed) => typed.text !== text),
-      { text, time: performance.now() },
-    ].slice(-TYPED_KEPT);
+    if (event.type !== "input" && this.#typed.get(field)?.text !== text) return;
+    this.#typed.delete(field);
+    this.#typed.set(field, { text, time: performance.now() });
+    if (this.#typed.size > TYPED_KEPT) {
+      this.#typed.delete(this.#typed.keys().next().value!);
+    }
   };
 
   /** Whether the template lets a transition move, resize or fade the node. */

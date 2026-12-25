@@ -1308,16 +1308,9 @@ export class Renderer {
     if (this.#presses && mounted.describe.length) {
       const text = String(next ?? "").trim();
       const before = String(mounted.shown.get(hole) ?? "").trim();
-      // An older text of the person can also replace a newer one, or come back
-      // after a text of somebody else. Then they do not expect it.
-      const known = Math.max(
-        mounted.changedAt.get(hole) ?? -Infinity,
-        text === before ? -Infinity : this.#presses.typedAt(before),
-      );
-      if (
-        this.#presses.typedAt(text) > known || this.#presses.isTypedLast(text)
-      ) mounted.changedAt.delete(hole);
-      else if (text !== before) {
+      if (this.#presses.typedAt(text) > -Infinity) {
+        mounted.changedAt.delete(hole);
+      } else if (text !== before) {
         // A value that disappears is a change too.
         mounted.changedAt.set(hole, performance.now());
       }
