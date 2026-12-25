@@ -102,6 +102,54 @@ async fn a_counter_predicts_clicks_alongside_a_sorted_list() {
     check_counter(&source, true).await;
 }
 
+/// Bob adds a note while Alice closes the list, so his page still shows it as
+/// open. A page does not predict a row of a shared list. It gets the rows of the
+/// branch that the server runs.
+#[tokio::test]
+async fn a_page_shows_only_the_rows_of_the_branch_that_the_server_ran() {
+    let source = r#"
+import { handler, pattern, UI, type PatternState, type PerSpace, type Default } from "@commonfabric/pattern-language";
+interface State {
+  open: PerSpace<Default<boolean, true>>;
+  notes: PerSpace<Default<{ text: string }[], []>>;
+}
+const close = handler<void, State>((_, s) => { s.open = false; });
+const add = handler<void, State>((_, s) => {
+  if (s.open) {
+    s.notes.push({ text: "first" });
+    s.notes.push({ text: "second" });
+  } else {
+    s.notes.push({ text: "late" });
+  }
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <em>{s.open ? "open" : "closed"}</em>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={close(s)}>Close</button>
+    {s.notes.map((note) => <p>{note.text}</p>)}
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let added = app.submit(1, click("Add"));
+    assert_eq!(added.predicted.one("em").text, "open");
+    assert!(texts(&added.predicted, "p").is_empty());
+    app.fire(0, click("Close")).await;
+    assert_eq!(app.view(1).one("em").text, "closed");
+    let added = app.settle(added).await;
+    assert!(
+        matches!(added.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        added.outcome
+    );
+    for viewer in 0..2 {
+        assert_eq!(texts(app.view(viewer), "p"), ["late"]);
+        app.reload(viewer).await;
+        assert_eq!(texts(app.view(viewer), "p"), ["late"]);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_session_condition_hides_a_child_that_the_server_composes() {
     let source = r#"
@@ -4757,5 +4805,42 @@ async fn a_returned_tab_value_preserves_newer_typing() {
     app.fire(0, click("Save")).await;
     app.fire(0, click("Start")).await;
     assert_eq!(app.view(0).one("cf-input").value, "Rolls");
+    app.shutdown().await;
+}
+
+/// A press can add rows to one list in several places. The answer brings all of
+/// them to each page at once.
+#[tokio::test]
+async fn a_press_adds_a_row_in_each_place_that_it_reaches() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+interface Line { text: string; kind: Default<string, ""> }
+interface State { lines: Default<Line[], []> }
+const add = handler<void, State>((_, s) => {
+  const note = (text: string) => { s.lines.push({ text, kind: "note" }); };
+  const count = s.lines.length;
+  s.lines.push({ text: `first ${count}` });
+  if (count === 0) note("empty"); else s.lines.push({ text: `more ${count}` });
+  note("last");
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    {s.lines.map((line) => <p>{line.kind}:{line.text}</p>)}
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let first = [":first 0", "note:empty", "note:last"];
+    let second = [":first 3", ":more 3", "note:last"];
+    for shown in [first.to_vec(), [first, second].concat()] {
+        let answer = app.fire(0, click("Add")).await;
+        assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+        for viewer in 0..2 {
+            assert_eq!(texts(app.view(viewer), "p"), shown, "viewer {viewer}");
+        }
+    }
+    let shown = texts(app.view(0), "p");
+    app.reload(1).await;
+    assert_eq!(texts(app.view(1), "p"), shown);
     app.shutdown().await;
 }

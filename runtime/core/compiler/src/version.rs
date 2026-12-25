@@ -47,6 +47,7 @@ const PLAN_CHANGES: &[&str] = &[
     "Names in a contract's shape are quoted as JSON.",
     "Casing follows Unicode 18.",
     "A name in the lock keeps every character of an identifier.",
+    "A handler can add to one list in several places.",
     "A changed interface needs no decision about its name in the lock.",
 ];
 
