@@ -2023,19 +2023,7 @@ impl BrowserCore {
             .values()
             .filter_map(|snapshot| {
                 let time = now.max(i64::try_from(snapshot.policy.time).ok()?);
-                snapshot
-                    .deadlines
-                    .rows
-                    .iter()
-                    .map(|(_, end)| end)
-                    .chain(&snapshot.deadlines.labels)
-                    .filter_map(|end| end.checked_add(1))
-                    .filter(|end| *end > time)
-                    .chain(periods.iter().filter_map(|period| {
-                        let start = time.checked_sub(time.checked_rem_euclid(*period)?)?;
-                        start.checked_add(*period)
-                    }))
-                    .min()
+                snapshot.deadlines.after(time, &periods)
             })
             .min()
     }
@@ -2531,10 +2519,8 @@ impl BrowserCore {
                 let result = if let Some(mounts) = &snapshot.policy.mounts {
                     let time = policy.time as i64;
                     let ended_since = |from: i64| {
-                        snapshot.deadlines.ended(from, time)
-                            || self.periods().into_iter().any(|period| {
-                                from.checked_div_euclid(period) != time.checked_div_euclid(period)
-                            })
+                        let next = snapshot.deadlines.after(from, &self.periods());
+                        next.is_some_and(|end| end <= time)
                     };
                     // `delivery_policy` replaced the delivered revisions.
                     policy.position = snapshot.policy.position;
@@ -2697,16 +2683,30 @@ impl Deadlines {
     fn needs_refresh(&self, now: i64) -> bool {
         // A replacement delivered since the last paint may remove the
         // selected mount and its deadlines together.
-        self.painted_at.is_none_or(|at| self.ended(at, now))
-    }
-
-    /// Whether a row or a label expired since `from`. Its last second is `end`.
-    fn ended(&self, from: i64, now: i64) -> bool {
+        let Some(painted_at) = self.painted_at else {
+            return true;
+        };
         self.rows
             .iter()
             .map(|(_, end)| end)
             .chain(&self.labels)
-            .any(|&end| from <= end && end < now)
+            .any(|&end| painted_at <= end && end < now)
+    }
+
+    /// The first second after `time` at which a row or a label has expired, or
+    /// one of the `periods` has ended.
+    fn after(&self, time: i64, periods: &PlanKeys<i64>) -> Option<i64> {
+        self.rows
+            .iter()
+            .map(|(_, end)| end)
+            .chain(&self.labels)
+            .filter_map(|end| end.checked_add(1))
+            .filter(|end| *end > time)
+            .chain(periods.iter().filter_map(|period| {
+                let start = time.checked_sub(time.checked_rem_euclid(*period)?)?;
+                start.checked_add(*period)
+            }))
+            .min()
     }
 
     fn include_fields<'a>(&mut self, fields: impl Iterator<Item = &'a views::Field>) {
