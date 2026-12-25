@@ -974,11 +974,10 @@ impl BrowserCore {
         let pending = &self.pending;
         let mut lost = PlanTable::new();
         for local in &mut self.session_local {
-            if local.plan == request.plan
-                || !local.belongs(&request.space, &request.instance, plan.header.lineage)
-            {
+            if !local.belongs(&request.space, &request.instance, plan.header.lineage) {
                 continue;
             }
+            let current = local.plan == request.plan;
             // A press can have saved the text. If the server refuses it, the
             // page says so.
             let sent: PlanKeys<FieldUse> = (pending.iter())
@@ -988,8 +987,8 @@ impl BrowserCore {
                 .collect();
             let typed = local.typed;
             local.edits.retain(|edit| {
-                let keep = fits(plan, edit);
-                if !keep && let RowChange::Set(key, field, value) = &edit.change {
+                let keep = current || fits(plan, edit);
+                if let RowChange::Set(key, field, value) = &edit.change {
                     let slot = FieldUse {
                         relation: key.relation,
                         field: *field,
@@ -998,7 +997,8 @@ impl BrowserCore {
                         Value::Some(content) => content,
                         _ => value,
                     };
-                    let text = matches!(&*value.value, Value::Text(text)
+                    let text = !keep
+                        && matches!(&*value.value, Value::Text(text)
                         if !text.index_key().is_empty())
                         && !sent.contains(&slot);
                     // Only the last edit of a field had an effect.
