@@ -302,13 +302,14 @@ impl LabelDictionary {
         Ok((subject.filter(|_| !ambiguous), label))
     }
 
-    /// Removes authorship from the shape of a value that is assembled again.
+    /// Removes the claims about one value, such as its author, from the shape
+    /// of a value that is assembled again.
     pub fn without_authorship(&mut self, label: &TimedLabel) -> Result<TimedLabel, KernelFault> {
         let original = self.resolve(label)?;
         if !original
             .integrity()
             .iter()
-            .any(crate::IntegrityAtom::is_authorship)
+            .any(crate::IntegrityAtom::is_of_one_value)
         {
             return Ok(label.clone());
         }
@@ -318,7 +319,7 @@ impl LabelDictionary {
                 integrity: original
                     .integrity()
                     .iter()
-                    .filter(|atom| !atom.is_authorship())
+                    .filter(|atom| !atom.is_of_one_value())
                     .cloned()
                     .collect(),
             },
