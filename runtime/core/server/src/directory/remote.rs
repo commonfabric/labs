@@ -206,9 +206,12 @@ impl ExportImage {
                     return Ok(Err(Unreadable::Syncing(labels.public())));
                 }
                 let value = self.export(&plan, name, ty, shape, labels);
-                let export = value.map(|value| Exported {
-                    value,
-                    plain: false,
+                let export = value.map(|mut value| {
+                    member::rename(&mut value, handle);
+                    Exported {
+                        value,
+                        plain: false,
+                    }
                 });
                 Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },

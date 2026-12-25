@@ -2,7 +2,8 @@
 //! and results cross a dictionary boundary independently.
 
 use super::*;
-use crate::{across::transfer_observing, runtime::join_nested_labels};
+use crate::{Reference, across::transfer_observing, runtime::join_nested_labels};
+use commonfabric_core_ir::identity::{Cause, Id, mint};
 use commonfabric_core_verify::{MemberResult, Translation};
 use std::{cell::RefCell, rc::Rc};
 
@@ -588,6 +589,51 @@ impl Selection {
     }
 }
 
+/// Whether a value refers to a stored row, or to a field of one.
+fn names_row(value: &Datum) -> bool {
+    let mut stack = vec![value];
+    while let Some(item) = stack.pop() {
+        if let Value::Reference(Reference::Row(_) | Reference::Field { .. }) = &*item.value {
+            return true;
+        }
+        stack.extend(item.value.children());
+    }
+    false
+}
+
+/// Gives the rows that a value of another server names identities of their own. That
+/// server chooses the identities, and one of them could be that of a row of the
+/// reader. `handle` is the reader's name for the instance that gave the value.
+pub fn rename(value: &mut Datum, handle: Id) {
+    if !names_row(value) {
+        return;
+    }
+    match Rc::make_mut(&mut value.value) {
+        Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) => {
+            let cause = Cause::Occurrence {
+                collection: key.id,
+                ingress: 0,
+                ordinal: 0,
+            };
+            key.id = mint(&SpaceIdentity::new(handle.as_bytes()), &cause);
+        }
+        Value::Record(fields) => fields.values_mut().for_each(|v| rename(v, handle)),
+        Value::Object(fields) => fields.iter_mut().for_each(|(_, v)| rename(v, handle)),
+        Value::Array(items) | Value::Set(items) => {
+            items.iter_mut().for_each(|v| rename(v, handle));
+        }
+        Value::Map(items) => items.iter_mut().for_each(|(k, v)| {
+            rename(k, handle);
+            rename(v, handle);
+        }),
+        Value::Union { payload, .. } | Value::Some(payload) => rename(payload, handle),
+        Value::Reference(Reference::Pattern { bindings, .. }) => {
+            bindings.values_mut().for_each(|v| rename(v, handle));
+        }
+        _ => {}
+    }
+}
+
 /// A cross-space transfer rebuilds nested values, even where the provider
 /// shared a child. Count each occurrence before copying the result.
 fn transfer_size(value: &Datum) -> Result<usize, Refusal> {
@@ -830,6 +876,53 @@ mod tests {
         let unknown = FailedRead::after(Refusal::Refused, Err(Refusal::Refused));
         let unknown = unknown.beside(&mut labels, &audience);
         assert_eq!(unknown.label, Err(Refusal::Refused));
+    }
+
+    /// The new identity depends on the row and on the instance that gave the value.
+    #[test]
+    fn a_row_that_another_server_names_gets_an_identity_of_its_own() {
+        let public = LabelDictionary::new().public();
+        let datum = |value| Datum::new(value, public.clone());
+        let key = |n: u8| crate::RowKey {
+            relation: RelationId(1),
+            id: Id::from_bytes([n; 32]),
+        };
+        let row = |n| datum(Value::Reference(Reference::Row(key(n))));
+        let field = datum(Value::Reference(Reference::Field {
+            row: key(1),
+            field: FieldId(0),
+            writable: true,
+        }));
+        let record = datum(Value::Record([(0, row(1))].into_iter().collect()));
+        let value = datum(Value::Array(vec![
+            row(1),
+            row(2),
+            field,
+            datum(Value::Some(row(1))),
+            record,
+        ]));
+        let named = |handle: u8| {
+            let mut value = value.clone();
+            rename(&mut value, Id::from_bytes([handle; 32]));
+            let (mut keys, mut stack) = (vec![], vec![&value]);
+            while let Some(item) = stack.pop() {
+                if let Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) =
+                    &*item.value
+                {
+                    assert_eq!(key.relation, RelationId(1));
+                    keys.push(key.id);
+                }
+                stack.extend(item.value.children());
+            }
+            keys.sort();
+            keys.dedup();
+            assert_eq!(keys.len(), 2, "{keys:?}");
+            keys
+        };
+        let mut all = [named(8), named(9), vec![key(1).id, key(2).id]].concat();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 6, "{all:?}");
     }
 
     #[test]
