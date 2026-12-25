@@ -803,6 +803,46 @@ async fn a_page_after_a_removed_row_is_refused() {
     server.stop().await;
 }
 
+/// READ-21. A change of a role moves nobody in the list, so a reader who goes
+/// through its pages meanwhile meets each member once.
+#[tokio::test]
+async fn a_member_keeps_their_place_when_their_role_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    for n in 2..8 {
+        let grant = SpaceVerb::Grant(person(n), Role::Reader);
+        commit(&mut owner, target, 40 + n, grant).await;
+    }
+    let who = |rows: &[u8]| {
+        let mut people = 1..8;
+        people.find(|&n| contains_value(rows, Value::Bytes(id(n).to_vec())))
+    };
+    let mut listed: Vec<([u8; 32], u8)> = vec![];
+    let everybody = loop {
+        let after = listed.last().map(|(row, _)| *row);
+        let first = page(&mut owner, target, 3, after, 1).await.unwrap();
+        listed.push((ids(&first.rows)[0], who(&first.rows).unwrap()));
+        if first.dictionaries.identifiers.last() == Some(&0) {
+            break listed.iter().map(|(_, n)| *n).collect::<Vec<_>>();
+        }
+        // The roles of the member just read and of one further on change.
+        if listed.len() == 3 {
+            let next = listed[2].1;
+            let unread = (2..8).filter(|n| listed.iter().all(|(_, read)| read != n));
+            for n in unread.take(1).chain([next]).filter(|&n| n != 1) {
+                let grant = SpaceVerb::Grant(person(n), Role::Writer);
+                commit(&mut owner, target, 60 + n, grant).await;
+            }
+        }
+    };
+    let mut expected: Vec<_> = (1..8).map(|n| (id(n), n)).collect();
+    expected.sort();
+    let expected: Vec<_> = expected.into_iter().map(|(_, n)| n).collect();
+    assert_eq!(everybody, expected);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn administration_branch_and_reviewed_recovery() {
     let dir = tempfile::tempdir().unwrap();
@@ -2378,15 +2418,17 @@ export const Home = pattern((s: PatternState<State>) => ({
     let source = r#"
 import {handler, isUnavailable, pattern, UI, type Default, type PatternState, type PerSpace,
     type Wish} from '@commonfabric/pattern-language';
-type State = {count: PerSpace<Default<number,0>>; profile?: Wish<{name: string},"home","profile">};
-const add = handler<void,State>((_, s) => { s.count = s.count + 1; });
+type State = {count: PerSpace<Default<number,0>>; people: PerSpace<Default<{name: string}[],[]>>;
+    profile?: Wish<{name: string},"home","profile">};
+const add = handler<void,State>((_, s) => { s.count = s.count + 1; s.people.push({name: "Ada"}); });
 const greet = handler<void,State>((_, s) => {
     if (s.profile !== undefined) s.count = s.count + s.profile.name.length;
 });
 export const Page = pattern((s: PatternState<State>) => ({
     add: add(s), greet: greet(s), count: s.count,
     offer: isUnavailable(s.profile) ? "Not readable" : s.profile === undefined ? "Make one" : s.profile.name,
-    [UI]: <main><p>Rehearsal {s.count}</p><b>{s.profile?.name}</b></main>
+    [UI]: <main><p>Rehearsal {s.count}</p><b>{s.profile?.name}</b>
+        <ul>{s.people.filter((p) => p.name !== s.profile?.name).map((p) => <li>{p.name}</li>)}</ul></main>
 }));
 "#;
     let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
@@ -2418,6 +2460,22 @@ export const Page = pattern((s: PatternState<State>) => ({
     assert_wish_refused(&refused, "profile");
     let count = rows(&mut owner, app, view("count"), None).await;
     assert_value(&count, Value::Number(1.0_f64.to_bits()));
+    // The list of the person whose home does not fit has a reason, which only a
+    // page that can show it receives.
+    for (person, understands, shown) in [
+        (1, vec!["base", "list-reason"], true),
+        (1, vec!["base"], false),
+        (2, vec!["base"], true),
+    ] {
+        let url = format!("ws://{}/ws", server.addr);
+        let features = understands.iter().map(|name| name.to_string()).collect();
+        let browser = socket::browser();
+        let (mut page, _) = socket::open_with_features(url, person, browser, None, features).await;
+        let request = subscription(app.0, app.1, view("[UI]"));
+        let reply = instance_bindings::open_view(&mut page, request).await;
+        let first = matches!(reply, ServerMessage::First(_));
+        assert_eq!(first, shown, "{person} {understands:?} {reply:?}");
+    }
     server.stop().await;
 }
 
@@ -6319,10 +6377,15 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
         senders.push((socket, m));
     }
     let (mut warm, m) = senders.pop().unwrap();
-    assert_eq!(
-        result(&invoke(&mut warm, m).await),
-        &Value::Number(1f64.to_bits())
-    );
+    // The server writes the line of an event into its work log when the event's
+    // turn ends, which can be after the answer. The space handles its events one
+    // turn after the other, so the answer to a repeat follows that line.
+    for _ in 0..2 {
+        assert_eq!(
+            result(&invoke(&mut warm, m.clone()).await),
+            &Value::Number(1f64.to_bits())
+        );
+    }
     let path = dir.path().join("work.jsonl");
     fs::write(&path, "").unwrap();
     let retry = senders[0].1.clone();
@@ -6348,7 +6411,6 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     .await;
     let mut values = replies.into_iter().flatten().collect::<Vec<_>>();
     assert_eq!(values.len(), usize::from(N) - usize::from(disconnect));
-    let work = fs::read_to_string(path).unwrap();
     if disconnect {
         // Replay covers both disconnects before admission and lost replies.
         // In either case every increment must appear exactly once.
@@ -6361,6 +6423,12 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     let expected = values[0];
     values.sort();
     assert_eq!(values, (2..=N + 1).collect::<Vec<_>>());
+    assert_eq!(
+        result(&invoke(&mut warm, retry).await),
+        &Value::Number(f64::from(expected).to_bits())
+    );
+    // The answer to the repeat follows the lines of all the calls before it.
+    let work = fs::read_to_string(path).unwrap();
     let syncs = work
         .lines()
         .map(|l| {
@@ -6371,10 +6439,6 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
         .sum::<u64>();
     eprintln!("{N} concurrent calls used {syncs} writer syncs");
     assert!(syncs > 0 && syncs < u64::from(N), "{work}");
-    assert_eq!(
-        result(&invoke(&mut warm, retry).await),
-        &Value::Number(f64::from(expected).to_bits())
-    );
 }
 
 #[path = "support/configured_references.rs"]
@@ -6382,6 +6446,8 @@ mod configured_references;
 #[path = "support/cross_space_verbs.rs"]
 mod cross_space_verbs;
 
+#[path = "support/absent_instances.rs"]
+mod absent_instances;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
 #[path = "support/instance_bindings.rs"]
@@ -6392,6 +6458,8 @@ mod named_readers;
 mod older_fields;
 #[path = "support/older_indexes.rs"]
 mod older_indexes;
+#[path = "support/page_limits.rs"]
+mod page_limits;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]

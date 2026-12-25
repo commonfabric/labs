@@ -21,6 +21,8 @@ mod gesture;
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "gesture_delivery/reviewed_arguments.rs"]
+mod reviewed_arguments;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
@@ -1900,6 +1902,102 @@ export default pattern((s: PatternState<State>) => {
     );
     for viewer in 0..2 {
         assert_eq!(app.view(viewer).one("span").text, "7");
+    }
+    app.shutdown().await;
+}
+
+/// What a page shows in the place of a list that could not be computed.
+const FAILED_LIST: &str = "This list is not available.";
+
+// VIEW-79. A list whose filter fails takes only itself away. It is not an empty
+// list, and it comes back when its filter has a value again.
+#[tokio::test]
+async fn a_list_that_fails_leaves_the_rest_of_the_page() {
+    let source = r#"import { type Default, handler, isUnavailable, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+type State = { orders: Default<Order[], []>; least: Default<number, 0> };
+const priced = (n: number): number => { if (n < 0) throw new Error("negative"); return n * 2; };
+const add = handler<void, State>((_, s) => { s.orders.push({ name: "Rye", loaves: 3 }); });
+const lower = handler<void, State>((_, s) => { s.least = -1; });
+const raise = handler<void, State>((_, s) => { s.least = 1; });
+const top = handler<void, State>((_, s) => { s.least = 5; });
+export default pattern((s: PatternState<State>) => {
+  const least = priced(s.least);
+  return { [UI]: <main>
+    <button onClick={add(s)}>Add</button><button onClick={lower(s)}>Lower</button><button onClick={raise(s)}>Raise</button><button onClick={top(s)}>Top</button>
+    <span>{s.least}</span>
+    <ol>{s.orders.map((o) => <li>{o.name}</li>)}</ol>
+    <ul>{s.orders.filter((o) => o.loaves > least).map((o) => <i>{o.name}</i>)}</ul>
+    {isUnavailable(least) ? <b>Check the amount</b> : <b>Fine</b>}
+  </main> };
+});"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    for (press, least, shown, guard) in [
+        ("Add", "0", "Rye", "Fine"),
+        ("Lower", "-1", FAILED_LIST, "Check the amount"),
+        ("Raise", "1", "Rye", "Fine"),
+        ("Lower", "-1", FAILED_LIST, "Check the amount"),
+        ("Top", "5", "", "Fine"),
+    ] {
+        let pressed = app.fire(0, click(press)).await;
+        assert!(
+            matches!(pressed.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            pressed.outcome
+        );
+        for viewer in 0..2 {
+            let view = app.view(viewer);
+            assert!(!view.refused, "{press}");
+            assert_eq!(view.one("span").text, least, "{press}");
+            assert_eq!(view.one("li").text, "Rye", "{press}");
+            assert_eq!(view.one("ul").text, shown, "{press}");
+            assert_eq!(view.all("i").count(), usize::from(shown == "Rye"));
+            assert_eq!(view.one("b").text, guard, "{press}");
+        }
+    }
+    app.shutdown().await;
+}
+
+// VIEW-79. The order and the number of rows can fail as a filter can, and one
+// new row can make a filter fail.
+#[tokio::test]
+async fn an_order_a_count_and_a_new_row_can_make_a_list_fail() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+type Order = { name: string; loaves: number };
+type State = { orders: Default<Order[], []>; least: Default<number, 1> };
+const priced = (n: number): number => { if (n < 0) throw new Error("negative"); return n * 2; };
+const add = handler<void, State>((_, s) => { s.orders.push({ name: "Rye", loaves: 3 }); });
+const wrong = handler<void, State>((_, s) => { s.orders.push({ name: "Oat", loaves: -3 }); });
+const lower = handler<void, State>((_, s) => { s.least = -1; });
+const raise = handler<void, State>((_, s) => { s.least = 1; });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button><button onClick={wrong(s)}>Wrong</button><button onClick={lower(s)}>Lower</button><button onClick={raise(s)}>Raise</button>
+  <ol>{s.orders.map((o) => <li>{o.name}</li>)}</ol>
+  <ul>{s.orders.slice(0, priced(s.least)).map((o) => <i>{o.name}</i>)}</ul>
+  <section>{s.orders.toSorted((a, b) => priced(a.loaves) - priced(b.loaves)).map((o) => <b>{o.name}</b>)}</section>
+  <article>{s.orders.filter((o) => priced(o.loaves) > 0).map((o) => <p>{o.name}</p>)}</article>
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    for (press, all, counted, ordered, filtered) in [
+        ("Add", "Rye", "Rye", "Rye", "Rye"),
+        ("Lower", "Rye", FAILED_LIST, "Rye", "Rye"),
+        ("Raise", "Rye", "Rye", "Rye", "Rye"),
+        ("Wrong", "RyeOat", "RyeOat", FAILED_LIST, FAILED_LIST),
+    ] {
+        let pressed = app.fire(0, click(press)).await;
+        assert!(
+            matches!(pressed.outcome, Some(Outcome::Committed { .. })),
+            "{:?}",
+            pressed.outcome
+        );
+        for viewer in 0..2 {
+            let view = app.view(viewer);
+            assert!(!view.refused, "{press}");
+            assert_eq!(view.one("ol").text, all, "{press}");
+            assert_eq!(view.one("ul").text, counted, "{press}");
+            assert_eq!(view.one("section").text, ordered, "{press}");
+            assert_eq!(view.one("article").text, filtered, "{press}");
+        }
     }
     app.shutdown().await;
 }
@@ -5112,5 +5210,138 @@ export default pattern((s: PatternState<State>) => ({
     let shown = texts(app.view(0), "p");
     app.reload(1).await;
     assert_eq!(texts(app.view(1), "p"), shown);
+    app.shutdown().await;
+}
+
+/// A handler sets a field of the tab and then reads it. The press takes the
+/// value to the server that the field had before. The second page of the pair
+/// is served by the directory, which gives the browser no stored field.
+#[tokio::test]
+async fn a_handler_that_sets_a_field_of_the_tab_and_reads_it_counts_once() {
+    let source = r#"
+import { type Default, generateText, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Entry { step: number; shown: boolean; title: string }
+interface State {
+  entries: Default<Entry[], []>;
+  total: Default<number, 0>;
+  step: PerSession<Default<number, 0>>;
+  shown: PerSession<Default<boolean, false>>;
+  title?: PerSession<string>;
+}
+const next = handler<void, State>((_, s) => {
+  s.step = s.step + 1;
+  s.shown = !s.shown;
+  s.title = `${s.title ?? ""}x`;
+  s.total = s.total + s.step;
+  s.entries.push({ step: s.step, shown: s.shown, title: s.title ?? "" });
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={next(s)}>Next</button><i>{s.step}</i><b>{s.total}</b>
+  {s.entries.map((entry) => <p>{entry.step} {entry.shown ? "on" : "off"} {entry.title}</p>)}ANSWER
+</main> }));"#;
+    let answer = r#"<em>{generateText({ prompt: "" }).result ?? "idle"}</em>"#;
+    for (page, answer) in [("engine", ""), ("directory", answer)] {
+        let plan = compile(&source.replace("ANSWER", answer));
+        let mut app = Harness::install(plan, &[1, 2]).await;
+        for press in 1..=2 {
+            let answer = app.fire(0, click("Next")).await.outcome;
+            assert!(
+                matches!(answer, Some(Outcome::Committed { .. })),
+                "{page}: {answer:?}"
+            );
+            assert_eq!(app.view(0).one("i").text, press.to_string(), "{page}");
+        }
+        // The other person sees what the space has stored.
+        assert_eq!(app.view(1).one("b").text, "3", "{page}");
+        let entries = texts(app.view(1), "p");
+        assert_eq!(entries, ["1 on x", "2 off xx"], "{page}");
+        app.shutdown().await;
+    }
+}
+
+/// A field of the tab names a row that another person has removed. The handler
+/// replaces it before it reads it, so the press must not name the removed row.
+/// The handler reads no field of the row, so the page can run it.
+#[tokio::test]
+async fn a_press_replaces_a_field_of_the_tab_that_names_a_removed_row() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Row { name: string }
+interface State {
+  rows: Default<Row[], []>;
+  notes: Default<{ text: string }[], []>;
+  chosen?: PerSession<Row>;
+}
+const add = handler<void, State>((_, s) => {
+  s.rows.push({ name: s.rows.length === 0 ? "a" : "b" });
+});
+const choose = handler<{ row: Row }, State>(({ row }, s) => {
+  s.chosen = row;
+  s.notes.push({ text: s.chosen === undefined ? "none" : "one" });
+});
+const remove = handler<{ row: Row }, State>(({ row }, s) => { s.rows.remove(row); });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  {s.rows.map((row) => <div>
+    <button onClick={() => choose(s)({ row })}>Choose</button>
+    <button onClick={() => remove(s)({ row })}>Remove</button>
+  </div>)}
+  {s.notes.map((note) => <p>{note.text}</p>)}
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    app.fire(1, click("Add")).await;
+    app.fire(1, click("Add")).await;
+    for (viewer, press) in [(0, "Choose"), (1, "Remove"), (0, "Choose")] {
+        let answer = app.fire(viewer, click(press).nth(0)).await.outcome;
+        assert!(
+            matches!(answer, Some(Outcome::Committed { .. })),
+            "{press}: {answer:?}"
+        );
+    }
+    assert_eq!(texts(app.view(1), "p"), ["one", "one"]);
+    app.shutdown().await;
+}
+
+/// The press sets one field and only reads the other. A field that had no value
+/// before the press has none on the server either.
+#[tokio::test]
+async fn a_press_states_each_field_of_the_tab_as_it_was_before_the_handler() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface State {
+  notes: Default<{ text: string }[], []>;
+  kept: PerSession<Default<number, 7>>;
+  changed: PerSession<Default<number, 1>>;
+  first?: PerSession<string>;
+}
+const note = handler<void, State>((_, s) => {
+  const before = s.first ?? "missing";
+  s.changed = s.changed * 2;
+  s.first = "set";
+  s.notes.push({ text: `${s.kept} ${s.changed} ${before} ${s.first ?? ""}` });
+});
+const begin = handler<void, State>((_, s) => {
+  const missing = s.first === undefined;
+  if (missing) s.first = "begun";
+  s.notes.push({ text: `${missing ? "new" : "old"} ${s.first ?? ""}` });
+});
+const set = handler<void, State>((_, s) => {
+  s.first = "other";
+  s.notes.push({ text: s.first === "other" ? "own" : "found" });
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={note(s)}>Note</button><button onClick={begin(s)}>Begin</button>
+  <button onClick={set(s)}>Set</button>{s.notes.map((note) => <p>{note.text}</p>)}
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let notes = |app: &Harness| texts(app.view(1), "p");
+    app.fire(0, click("Note")).await;
+    app.fire(0, click("Note")).await;
+    assert_eq!(notes(&app), ["7 2 missing set", "7 4 set set"]);
+    app.reload(0).await;
+    app.fire(0, click("Begin")).await;
+    app.fire(0, click("Begin")).await;
+    app.fire(0, click("Set")).await;
+    assert_eq!(notes(&app)[2..], ["new begun", "old begun", "own"]);
     app.shutdown().await;
 }

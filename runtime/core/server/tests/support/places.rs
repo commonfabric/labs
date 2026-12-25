@@ -796,6 +796,7 @@ impl Rows {
                     self.fields.entry(*id).or_default().extend(shown);
                 }
                 Edit::Existence(_) => {}
+                Edit::Reason(reason) => assert_eq!(*reason, None, "a list failed"),
             }
         }
     }

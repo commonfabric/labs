@@ -17,6 +17,12 @@ const sign = handler<void, Signed>((_, s) => { s.signed.push({url: "signed"}); }
 const SIGNED: &str = "signed: Default<{url: WriteAuthorizedBy<string, typeof sign>}[], []>;";
 const AUTHORED: &str = "own: Default<{url: AuthoredByCurrentUser<string>}[], []>;";
 
+/// The people of a role, which an input of the instance names.
+const ROLE: &str = r#"
+import {type Principal, type UserRole} from "@commonfabric/pattern-language";
+"#;
+const TEAM: &str = "team: Principal[];";
+
 const ANA: u8 = 1;
 const OUTSIDER: u8 = 9;
 
@@ -92,12 +98,21 @@ async fn one_of_two_named_readers_writes_before_anyone_opens_the_page() {
             pair("CurrentPrincipal", 5),
             ("", ""),
         ),
+        (
+            "current person and a role",
+            r#"AnyOf<readonly [Person<CurrentPrincipal>, UserRole<"team">]>"#.into(),
+            (ROLE, TEAM),
+        ),
     ];
     let mut refusals = Vec::new();
     for (index, (name, readers, more)) in cases.iter().enumerate() {
         let nonce = 30 + 10 * index as u8;
         let lock = pattern(&mut ana, space, &shared(readers, *more), nonce).await;
-        let app = instance(&mut ana, space, &lock, nonce + 1, &[]).await;
+        // The second person of the case is the one who has the role.
+        let team = Value::Array(vec![Some(text(&did(&id(1 + index as u8))))]);
+        let inputs = [("team", team)];
+        let inputs = &inputs[..usize::from(more.1 == TEAM)];
+        let app = instance(&mut ana, space, &lock, nonce + 1, inputs).await;
         for (n, verb) in ["readAndCount", "readAndPush", "push", "count"]
             .iter()
             .enumerate()
