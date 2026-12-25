@@ -1,19 +1,56 @@
 [
     {
         "pulls": [
-            11208
+            11341
         ],
         "kinds": [
+            "rust 1/2",
+            "rust 2/2",
+            "clippy"
+        ]
+    },
+    {
+        "pulls": [
+            11266
+        ],
+        "kinds": [
+            "previous deployment",
+            "rust 1/2",
+            "rust 2/2",
+            "clippy"
+        ],
+        "previous": [
+            "ca9613eeaa"
+        ]
+    },
+    {
+        "pulls": [
+            11308,
+            11097
+        ],
+        "kinds": [
+            "previous deployment",
+            "rust 1/2",
+            "rust 2/2",
             "clippy",
-            "suites",
             "own checks"
         ],
         "previous": [
             "ca9613eeaa"
         ],
-        "suites": [
-            "workloads/tests",
-            "gesture_delivery space_admin_wire places"
+        "extra": [
+            "way-back"
+        ]
+    },
+    {
+        "pulls": [
+            11222
+        ],
+        "kinds": [
+            "own checks"
+        ],
+        "previous": [
+            "ca9613eeaa"
         ],
         "extra": [
             "patterns"
