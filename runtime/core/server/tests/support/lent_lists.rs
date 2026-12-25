@@ -506,6 +506,8 @@ async fn a_card_keeps_the_list_when_its_page_adds_a_field_for_a_team() {
         panic!("{saved:?}")
     };
     desk.add(card, "Bread").await;
+    // As in a browser, the person opens the page before they use it.
+    assert_eq!(desk.read(1, page, ["Bread"]).await, [1]);
     assert_eq!(desk.press(1, page, "own", "Salt").await, None);
     for (person, target) in [(1, card), (2, card), (3, card), (1, page)] {
         let shown = desk.read(person, target, ["Milk", "Bread", "Salt", "For the team"]);
