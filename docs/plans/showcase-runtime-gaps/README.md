@@ -27,7 +27,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 6 | An event arrow can use what the event sends |  | Showcase builder | `claude/showcase-event-arrow` | ☐ | #11259 | | ☐ | ☐ | building: CI is green with `main` at `f3e0bf32b5`; the plan's cases in `cf test` and Chrome are left and wait for builds on the Mac; merges after item 5 |
 | 7 | Where a press or a drop happened |  | Showcase builder | `claude/showcase-event-place` | ☐ | #11291 | | ☐ | ☐ | building on top of item 6: draft pull request, CI is its first Rust build; `x` and `y` are gone |
 | 33 | A drop says which row was dropped, and where |  | Showcase builder | `claude/showcase-drop-row` | ☐ | #11300 | | ☐ | ☐ | building on top of item 7: draft pull request, CI is its first Rust build |
-| – | A message field has a name for a screen reader | SHOW-52 | Showcase builder | `claude/message-field-name` | ✅ | #11302 | `ff47c6680d` | ✅ | ☐ | confirmed in Chrome with the change on `e9e0837d5d` |
+| – | A message field has a name for a screen reader | SHOW-52 | Showcase builder | `claude/message-field-name` | ✅ | #11302 | `ff47c6680d` | ✅ | ✅ | merged as `ecdc203f2a` |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
 | 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ✅ | #11024 | `a8dd398ca1` | ✅ | ✅ | works at `db9bcb85f0` |
 | 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | #11018 is merged, so it can start; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
