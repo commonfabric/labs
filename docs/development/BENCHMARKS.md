@@ -183,9 +183,9 @@ that the server takes to open and read other spaces, but not the rows that it
 reads there. So the line "first" of `many-spaces` shows the cost of opening 20
 spaces in its times only, and `--check`, which compares counts, does not notice
 when that cost grows. For a press that changes a source, "server" and "rows" are
-those of the source's space, and "answer" and "shown" include the way back to
-the page. Rows count only what is read from the store, so a page that is
-computed again from rows in memory adds to the time and not to the rows.
+those of the source's space. Only "shown" and "finished" include the change of
+the page's own view. Rows count only what is read from the store, so a page that
+is computed again from rows in memory adds to the time and not to the rows.
 
 `--output` also writes counts that are the same on a slow or busy machine: the
 bytes on the socket, the rows that the server read, its transactions and syncs,
