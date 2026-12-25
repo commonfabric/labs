@@ -1104,6 +1104,7 @@ impl World {
             idempotency_key: None,
             credential_owner: None,
             attribution: Attribution::default(),
+            hops: 0,
             caller: None,
             workspace: "/workspace".into(),
             salt: Some([9; 32]),

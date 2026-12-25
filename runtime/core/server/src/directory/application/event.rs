@@ -12,7 +12,7 @@ use crate::{
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
-        routing::{Publication, RuleWriter},
+        routing::{NOBODY, Publication, RuleWriter},
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
@@ -50,8 +50,8 @@ use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
-pub(in crate::directory) use issues::RuleRetry;
-pub(super) use issues::{RuleKey, Settled};
+pub(super) use issues::Settled;
+pub(in crate::directory) use issues::{RuleKey, RuleRetry};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
@@ -69,7 +69,8 @@ pub(super) enum Input<'a> {
     Issue(
         Option<&'a Peer>,
         RuleId,
-        [u8; 32],
+        /// The marker of the firing and its number in the chain (VIEW-70).
+        ([u8; 32], u32),
         &'a Datum,
         &'a commonfabric_core_kernel::LabelDictionary,
     ),
@@ -3698,7 +3699,7 @@ impl Execution<'_> {
                         site: binding.site,
                         ordinal: *ordinal,
                         payload_bytes: if registry.is_harness(&sink.sink_id) {
-                            if let Input::Issue(_, rule, ..) = input
+                            if let Input::Issue(_, rule, (_, hops), ..) = input
                                 && rule.0 == id.0
                                 && matches!(
                                     plan.rules[&rule].principal,
@@ -3713,6 +3714,7 @@ impl Execution<'_> {
                                         plan.rules[&rule].principal,
                                         RulePrincipal::Writer { ceiling: None, .. }
                                     ),
+                                    hops,
                                 )
                                 .ok_or(ReasonClass::Invalid)?
                             } else {
@@ -3807,7 +3809,9 @@ impl Execution<'_> {
                             instance,
                             handler: effect.receiver.0,
                             owning_row: match input {
-                                Input::Issue(_, rule, marker, ..) if rule.0 == id.0 => Some(marker),
+                                Input::Issue(_, rule, (marker, _), ..) if rule.0 == id.0 => {
+                                    Some(marker)
+                                }
                                 _ => None,
                             },
                         },
@@ -4722,9 +4726,9 @@ impl Live {
                 .application
                 .directory
                 .upgrade()
-                .map(|d| d.catalog.rule_wakes(space, true))
+                .map(|d| d.catalog.causes_rules(space))
                 .transpose()?
-                .is_some_and(|ids| !ids.is_empty())
+                .unwrap_or_default()
         {
             replies.truncate(1);
             more = true;
@@ -4809,9 +4813,15 @@ impl Live {
             // first who may write of those who waited for it.
             let writes =
                 |person: &&PrincipalId| self.core.role(**person).is_some_and(Role::can_write);
-            let person = reply.causes.iter().find(writes).or(reply.causes.first());
-            let person = person.copied().unwrap_or(reply.request.principal);
-            self.application.response_writer = Some(RuleWriter::new(person, None));
+            let mut people = reply.causes.iter().filter(|&&person| person != NOBODY);
+            let first = people.clone().next();
+            let person = people.find(writes).or(first).copied();
+            let nobody = person.is_none() && !reply.causes.is_empty();
+            let person = person.unwrap_or(reply.request.principal);
+            self.application.response_writer = Some(match nobody {
+                true => RuleWriter::ended(person),
+                false => RuleWriter::new(person, None),
+            });
             let mut installed = reply.installation(&self, registry)?.ready();
             let lost = installed.is_none() && reply.target.owning_row.is_some();
             if lost {

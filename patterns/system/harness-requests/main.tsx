@@ -23,6 +23,11 @@ interface Request {
   profile?: string;
   resultSchema?: string;
   progress?: boolean;
+  /**
+   * How many events of rules lead from an act of a person to this request. The
+   * worker states it when it opens the sessions of the run.
+   */
+  hops?: number;
   milestone?: { message: string; sequence: number; time: number };
   claimants: { claimant: Principal; at: number }[];
   status: string;
@@ -176,6 +181,11 @@ export const HarnessRequests = pattern((state: PatternState<Queue>) => ({
     claimedAt: r.claimedAt,
     result: r.result,
   })),
+  // Apart from the requests, because a worker accepts only a request that has
+  // the fields it knows. It reads one request and no field that a result labels,
+  // so a worker can read it wherever it can claim the request.
+  hops: (requestId: string) =>
+    state.requests.find((r) => r.requestId === requestId)?.hops ?? 0,
   claim: claim(state),
   renew: renew(state),
   reportProgress: reportProgress(state),

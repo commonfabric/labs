@@ -31,6 +31,7 @@ commonfabric-core-client = { path = "../../client" }
 commonfabric-core-identity = { path = "../../identity" }
 commonfabric-core-ir = { path = "../../ir" }
 commonfabric-core-kernel = { path = "../../kernel", features = ["serde"] }
+commonfabric-core-protocol = { path = "../../protocol" }
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 harness-audit = { path = "../audit" }
@@ -63,5 +64,4 @@ harness-kit = { path = "../kit" }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 # A signed, scripted protocol peer controls completion and disconnection.
 commonfabric-core-address = { path = "../../address" }
-commonfabric-core-protocol = { path = "../../protocol" }
 tungstenite = "0.29"

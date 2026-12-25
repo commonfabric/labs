@@ -103,6 +103,27 @@ async fn call(client: &mut Client, addr: Address, args: Json, n: u8) -> Json {
         .unwrap()
 }
 
+/// Reads the count that the queue states for a request.
+async fn hops(client: &Client, counts: &Address, request: &str) -> f64 {
+    use commonfabric_core_client::{TypedEdit, TypedValue};
+    use commonfabric_core_protocol::argument::{Argument, encode_parameters};
+    let read = Read {
+        parameters: encode_parameters(&[Argument::Text(request.into())]).unwrap(),
+        ..Read::default()
+    };
+    let count = client.read_typed(counts, read).await.unwrap();
+    let mut edits = count.changes.into_values().flatten();
+    edits
+        .find_map(|edit| match edit {
+            TypedEdit::Update(row) => row.fields.into_iter().find_map(|field| match field.value {
+                Some(TypedValue::Number(hops)) => Some(hops),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("the queue states a count")
+}
+
 fn fields(j: &Json) -> &serde_json::Map<String, Json> {
     j["edits"]
         .as_array()
@@ -143,6 +164,8 @@ enum Scenario {
     /// As `Delegated`, where the server records who wrote the text.
     Recorded,
     Canceled,
+    /// Each task starts a run, and the first run adds a task.
+    Chained,
 }
 
 /// The held step can only be awaited while another thread serves the space.
@@ -224,6 +247,13 @@ async fn per_user_agent_issues_on_demand() {
 #[tokio::test]
 async fn reads_collection_by_handle_and_refuses_unavailable_row() {
     run_stock(Scenario::Inputs).await;
+}
+
+/// The harness states the count of its request when it opens a session, so the
+/// run that it causes is one step further from the person's act (VIEW-70).
+#[tokio::test]
+async fn a_run_counts_on_from_the_request_of_the_run_that_caused_it() {
+    run_stock(Scenario::Chained).await;
 }
 
 // The model learns both opaque handles only from this turn's prompt.
@@ -333,7 +363,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             | Scenario::PrivateKey
     );
     let request = match scenario {
-        Scenario::Inputs => r#"const run=s.tasks.map(task=>{
+        Scenario::Inputs | Scenario::Chained => r#"const run=s.tasks.map(task=>{
  const answer=agent<{answer:string}>({prompt:["Summarize",task.text,task.text+"!"],inputs:{list:s.tasks,task:task},progress:true,ceiling:[]});
  return {pending:answer.pending};});"#.to_owned(),
         Scenario::AboveCeiling => r#"const task=s.notes.at(0);
@@ -352,7 +382,8 @@ export const Work=pattern((s:PatternState<State>)=>{
             format!(r#"const run=agent<{result}>({{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}});"#)
         }
     };
-    let follow = !per_user && scenario != Scenario::Inputs;
+    let each_task = matches!(scenario, Scenario::Inputs | Scenario::Chained);
+    let follow = !per_user && !each_task;
     let source = source
         .replace("FOLLOW_OUTPUT", if follow { "follow" } else { "" })
         .replace(
@@ -473,6 +504,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     let mut worker = connect(dir, addr, 2, 1, readers).await;
     use commonfabric_core_server::directory::system::HOME_ROOT;
     let requests = address(addr, instance, "requests");
+    let counts = address(addr, instance, "hops");
     let base = owner.home_address().unwrap();
     let slot = HOME_ROOT
         .compiled
@@ -547,7 +579,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         task.await.unwrap().unwrap();
         return;
     }
-    if scenario != Scenario::Inputs {
+    if !each_task {
         assert_eq!(fields(&pending)["1"], true, "{pending}");
     }
     let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
@@ -675,6 +707,13 @@ export const Work=pattern((s:PatternState<State>)=>{
     if read_note {
         steps.insert(0, calls("notes", json!({})));
     }
+    if scenario == Scenario::Chained {
+        steps = vec![
+            calls("add", json!({"text":"next"})),
+            held(says("finished")),
+            held(says("finished")),
+        ];
+    }
     let change = matches!(
         scenario,
         Scenario::Authored
@@ -704,12 +743,12 @@ export const Work=pattern((s:PatternState<State>)=>{
         World::new(steps, accepts)
     };
     let endpoint = std::mem::take(&mut world.profile.providers);
-    if composed {
-        world.profile.enforcement = if scenario == Scenario::Observed {
-            EnforcementMode::Observe
-        } else {
-            EnforcementMode::EnforceExplicit
-        };
+    // Under a mode that enforces, a chained run without a command of a person
+    // changes nothing.
+    if matches!(scenario, Scenario::Observed | Scenario::Chained) {
+        world.profile.enforcement = EnforcementMode::Observe;
+    } else if composed {
+        world.profile.enforcement = EnforcementMode::EnforceExplicit;
     }
 
     let path = world.place.home();
@@ -734,7 +773,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         vec![],
     )
     .unwrap();
-    world.profile.providers=serde_json::from_value(json!([{"name":"work","trust":"mediator","mediator":"server","required":true,"tools":["send","notes","fabric_read"],"source":{"built_in":{"provider":"fabric","settings":{
+    world.profile.providers=serde_json::from_value(json!([{"name":"work","trust":"mediator","mediator":"server","required":true,"tools":[if scenario == Scenario::Chained { "add" } else { "send" },"notes","fabric_read"],"source":{"built_in":{"provider":"fabric","settings":{
         "target":app.to_string(),"identity":path.join("agent"),"delegation":[path.join("link")],"deployment":key(99).did().as_str(),"journal":path.join("tool-journal")
     }}}}])).unwrap();
     world.profile.providers.extend(endpoint);
@@ -761,6 +800,36 @@ export const Work=pattern((s:PatternState<State>)=>{
     let mut stream = owner.follow_handle(&run, Read::default()).await.unwrap();
     let serving = world.serve_command(command);
     use commonfabric_core_client::{TypedEdit, TypedValue as V};
+    if scenario == Scenario::Chained {
+        let mut listed = (owner.follow_handle(&requests, Read::default()).await).unwrap();
+        let ids = timeout(LIMIT, async {
+            let mut ids = std::collections::BTreeSet::new();
+            while ids.len() < 2 {
+                let delivery = listed.next().await.unwrap();
+                for edit in delivery.changes.into_values().flatten() {
+                    let TypedEdit::Update(row) = edit else {
+                        continue;
+                    };
+                    for field in row.fields {
+                        if let Some(V::Record(mut request)) = field.value
+                            && let Some(V::Text(id)) = request.remove(&11)
+                        {
+                            ids.insert(id);
+                        }
+                    }
+                }
+            }
+            ids
+        });
+        for request in ids.await.expect("the run causes a second request") {
+            let expected = if request == id { 1. } else { 2. };
+            assert_eq!(hops(&owner, &counts, &request).await, expected);
+        }
+        drop((listed, stream, serving, worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
     if scenario == Scenario::MissingTool {
         timeout(LIMIT,async {
             loop {
@@ -975,6 +1044,10 @@ export const Work=pattern((s:PatternState<State>)=>{
             })
             .collect();
         assert_eq!(holders, ["user"], "{:?}", view.items);
+    }
+    if scenario == Scenario::Private {
+        // Somebody else, who cannot read the result, still reads the count.
+        assert_eq!(hops(&outsider, &counts, id).await, 1.);
     }
     if scenario != Scenario::Private {
         let mut other = outsider.read(&run, Read::default()).await.unwrap();

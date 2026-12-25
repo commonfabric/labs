@@ -2,7 +2,7 @@
   "prompt_from_request": true,
   "schema": {
     "name": "Snapshot",
-    "revision": 7
+    "revision": 8
   },
   "session": "ses_7f3a",
   "opened": 1797238800000,
@@ -382,6 +382,7 @@
       "source": "caller"
     }
   },
+  "hops": 2,
   "caller": {
     "ticket": 4412,
     "shop": "north"

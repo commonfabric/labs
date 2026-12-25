@@ -151,7 +151,7 @@ records!(
     SentEvent = 5,
     Notice = 1,
     // The records of a session.
-    Snapshot = 7,
+    Snapshot = 8,
     TerminalReport = 2,
     Failure = 2,
     HandleTable = 2,

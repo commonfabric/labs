@@ -326,6 +326,37 @@ fn run_25_run_resumes_a_session_and_starts_its_next_turn() {
     assert!(text(&last.body).contains("Say hello."));
 }
 
+/// The snapshot of a run that an earlier harness started has no count of the
+/// run's request.
+#[test]
+fn run_25_run_resumes_a_run_whose_snapshot_has_an_earlier_revision() {
+    let world = World::new(vec![held(says("Hello.")), says("Hello.")], json!({}));
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    serving.client.say(&session, "Say hello.").unwrap();
+    assert!(world.gateway.wait_for_requests(1, LIMIT));
+    serving.kill();
+    let store = rusqlite::Connection::open(world.store()).unwrap();
+    let snapshot: Vec<u8> = store
+        .query_row("SELECT snapshot FROM session", [], |row| row.get(0))
+        .unwrap();
+    let mut snapshot: Value = serde_json::from_slice(&snapshot).unwrap();
+    assert_eq!(snapshot["schema"]["revision"], 8);
+    assert_eq!(snapshot.get("hops"), None);
+    snapshot["schema"]["revision"] = 7.into();
+    store
+        .execute(
+            "UPDATE session SET snapshot=?1",
+            [serde_json::to_vec(&snapshot).unwrap()],
+        )
+        .unwrap();
+    drop(store);
+
+    let ended = resumed(&world, session.as_str());
+
+    assert_eq!(text(&ended.stdout), "Hello.\n", "{}", text(&ended.stderr));
+}
+
 #[test]
 fn run_25_run_reports_the_run_it_ended_as_interrupted() {
     let world = World::new(vec![held(says("Never sent."))], json!({}));

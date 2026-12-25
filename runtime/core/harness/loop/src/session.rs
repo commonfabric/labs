@@ -69,6 +69,9 @@ pub struct OpenRequest {
     pub credential_owner: Option<String>,
     /// The attribution the session's model requests carry (AGENT-24).
     pub attribution: Attribution,
+    /// How many firings of rules lead from an act of a person to the session's
+    /// request (VIEW-70), or zero for a session that has none.
+    pub hops: u32,
     /// The caller's record, which the loop stores and never reads (RUN-11).
     pub caller: Option<CallerRecord>,
     /// The directory on the host that the profile's working directory
@@ -481,7 +484,7 @@ impl Harness {
                 &profile,
                 &digests,
                 &request.workspace,
-                parent,
+                (parent, request.hops),
                 request.credential_owner.as_deref(),
             )
             .await?;
@@ -613,6 +616,7 @@ impl Harness {
                 .collect(),
             reduced_assurance,
             attribution: request.attribution,
+            hops: request.hops,
             parent,
             caller: request.caller,
             profile: digests,
@@ -708,7 +712,7 @@ impl Harness {
         profile: &Profile,
         digests: &SnapshotProfile,
         workspace: &str,
-        parent: Option<&ParentRef>,
+        (parent, hops): (Option<&ParentRef>, u32),
         credential_owner: Option<&str>,
     ) -> Result<Assembled, Failure> {
         let setup = self.setup();
@@ -731,6 +735,7 @@ impl Harness {
                         entry: digest_entry,
                         workspace,
                         parent,
+                        hops,
                     };
                     match provider.open(opening).await {
                         Ok(described) => Ok((provider, described)),
@@ -913,7 +918,7 @@ impl Harness {
                 &profile,
                 &snapshot.profile,
                 &snapshot.workspace,
-                snapshot.parent.as_ref(),
+                (snapshot.parent.as_ref(), snapshot.hops),
                 Some(owner),
             )
             .await?;
@@ -2443,6 +2448,7 @@ mod tests {
                 idempotency_key: None,
                 credential_owner: None,
                 attribution: Attribution::default(),
+                hops: 0,
                 caller: None,
                 workspace: "/workspace".into(),
                 salt: Some([1; 32]),

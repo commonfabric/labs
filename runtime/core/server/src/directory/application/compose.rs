@@ -328,6 +328,8 @@ struct PreparedExports {
     /// Spaces read through images. A new image reaches this reader, but the
     /// prepared fields answer no later read.
     remote: std::collections::BTreeSet<Space>,
+    /// All spaces that the provider read, also where it got no value.
+    read: std::collections::BTreeSet<Space>,
     /// The number of edges on the longest path the provider followed.
     height: usize,
     #[cfg(test)]
@@ -754,6 +756,13 @@ impl Live {
         })
     }
 
+    /// A commit in one of `spaces`, which a provider has read, changes what this
+    /// space reads from the provider too.
+    fn read_through(&self, spaces: &std::collections::BTreeSet<Space>) {
+        let mut asked = self.application.remote_dependencies.borrow_mut();
+        asked.extend(spaces);
+    }
+
     /// Marks a provider as busy if a space it asked for could not be read, and
     /// returns whether it did.
     fn blocked_by(&self, provider: Space, read: &Attempt) -> bool {
@@ -778,7 +787,7 @@ impl Live {
         self.application.record_observation(
             space,
             Observation {
-                cut: SourceCut::Local(Arc::downgrade(head)),
+                cut: SourceCut::local(head),
                 basis: head.basis(),
             },
         )
@@ -856,6 +865,9 @@ impl Live {
                 };
                 if let Some(exports) = &source.exports {
                     exports.record_sources(worker, address.space)?;
+                    let mut dependencies = worker.remote_dependencies.borrow_mut();
+                    dependencies.extend(&exports.read);
+                    drop(dependencies);
                     worker.rise(exports.height);
                     #[cfg(test)]
                     if let Some(write) = exports.after_read.take() {
@@ -1440,6 +1452,8 @@ impl Live {
             exports.height = live.application.height.replace(height);
             self.application.rise(exports.height);
             exports.sources = live.application.observed.replace(previous);
+            exports.read.extend(attempt.all());
+            self.read_through(&exports.read);
             if self.blocked_by(address.space, &attempt) {
                 return None;
             }
@@ -1528,6 +1542,8 @@ impl Live {
             exports
                 .sources
                 .extend(live.application.observed.replace(previous));
+            exports.read.extend(attempt.all());
+            self.read_through(&exports.read);
             if self.blocked_by(live.core.space_id(), &attempt) {
                 return None;
             }
@@ -3599,6 +3615,8 @@ enum Check {
     Diamond,
     Triangle,
     Between,
+    /// As above, where a rule of the space in the middle copies the title.
+    Rule,
     /// Presses `verb` while another request uses the person's home.
     Home {
         verb: &'static str,
@@ -3648,6 +3666,12 @@ fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
 async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome() -> HostResult<()>
 {
     foreign_windows(RENAMED, Check::Press { rule: true }).await
+}
+
+/// Nobody has a page of the space in the middle open. Its rule copies the title.
+#[tokio::test]
+async fn a_page_follows_what_a_rule_of_another_space_changes() -> HostResult<()> {
+    foreign_windows(RENAMED, Check::Rule).await
 }
 
 #[tokio::test]
@@ -4246,7 +4270,7 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         server.await??;
         return Ok(());
     }
-    if matches!(check, Check::Between | Check::Press { .. }) {
+    if matches!(check, Check::Between | Check::Rule | Check::Press { .. }) {
         async fn install_bound(
             client: &mut Client,
             n: u8,
@@ -4267,6 +4291,18 @@ export const Rooms = pattern((s:PatternState<State>)=>{
             Ok((instance, lock))
         }
 
+        if matches!(check, Check::Rule) {
+            use commonfabric_core_store::{members::Subject, schema::Role};
+            // The rule stores the title in a public field.
+            let mut turn = shared.turn(space(&note)?).await.unwrap();
+            turn.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+                live.core =
+                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+                Ok(live)
+            })?;
+        }
         if let Check::Press { rule } = check {
             use commonfabric_core_exec::{Datum, client as browser};
             use commonfabric_core_kernel::LabelDictionary;
@@ -4469,12 +4505,29 @@ export const Page=pattern((s:PatternState<State>)=>({
         let (between, _) = install_bound(
             &mut client,
             20,
-            r#"
+            match check {
+                Check::Rule => {
+                    r#"
+import {pattern, handler, once, type PatternState, type InstanceRef, type Default} from "@commonfabric/pattern-language";
+interface State {card?:InstanceRef<{title:string}>; saved:Default<string,"">}
+const save=handler<{text:string},State>(({text},s)=>{s.saved=text;});
+export const Page=pattern((s:PatternState<State>)=>{
+    const {card}=s;
+    const send=save(s);
+    const title=card===undefined?"":card.title;
+    return {title:s.saved, send, saving:once(send,title!==""?{text:title}:undefined,`${title}`).pending};
+});
+"#
+                }
+                _ => {
+                    r#"
 import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
 export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
     title:s.card.title+" here"
 }));
-"#,
+"#
+                }
+            },
             &note,
         )
         .await?;
@@ -4493,6 +4546,16 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
         let Some(Entity::Row(instance)) = page.entity() else {
             panic!()
         };
+        if matches!(check, Check::Rule) {
+            // The first commit after the one that made the instance runs its rule.
+            let send = parse_lenient(&format!("{between}/send"), None)?;
+            let reply = client
+                .call(&send, json!({"text": "Before"}), [59; 32], &mut |_| {
+                    Ok(false)
+                })
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+        }
         let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
         let (mut reader, first) = socket::subscription(
             reader,
@@ -4502,11 +4565,35 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             lock.views.active["entry#Page.[UI]"],
         )
         .await;
+        let rename = parse_lenient(&format!("{note}/rename"), None)?;
+        if matches!(check, Check::Rule) {
+            assert!(has_text(&first.rows, false, "Before"));
+            // The rule runs after the wave of the new title has reached the page.
+            let all = shared.rule_runs.available_permits() as u32;
+            let permits = shared.rule_runs.acquire_many(all).await?;
+            let reply = client
+                .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            drop(shared.turn(space(&note)?).await.unwrap());
+            drop(permits);
+            loop {
+                let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                    panic!("Expected the renamed title")
+                };
+                let mut deltas = update.deltas.iter();
+                if deltas.any(|delta| has_text(&delta.delta, true, "After")) {
+                    break;
+                }
+            }
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         assert!(has_text(&first.rows, false, "Before here"));
 
         let held = shared.turn(space(&between)?).await.unwrap();
         let mut consumer = shared.turn(space(&page)?).await.unwrap();
-        let rename = parse_lenient(&format!("{note}/rename"), None)?;
         let reply = client
             .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
             .await?;

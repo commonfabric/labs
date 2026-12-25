@@ -155,6 +155,44 @@ fn t_run_1_a_pattern_job_and_run_have_the_same_events_and_export() {
     assert_eq!(records(&job), records(&batch));
 }
 
+/// The run keeps the count, so what it causes is further from the act of a person
+/// than its request (VIEW-70).
+#[test]
+fn a_run_keeps_the_count_that_the_queue_states() {
+    let mut pattern = Pattern::new();
+    (pattern.counted, pattern.count) = (true, Some(3.));
+    let world = World::new(vec![says("done")], json!({}));
+    let mut worker = pattern.start(&world, 2, 10_000);
+    worker.count(&pattern);
+    let claim = worker.event(CLAIM);
+    assert!(pattern.apply(&mut worker, &claim, ""));
+    let done = worker.event(RESULT);
+    assert!(pattern.apply(&mut worker, &done, "done"));
+
+    let snapshot: Vec<u8> = rusqlite::Connection::open(world.store())
+        .unwrap()
+        .query_row("SELECT snapshot FROM session", [], |row| row.get(0))
+        .unwrap();
+    let snapshot: Value = serde_json::from_slice(&snapshot).unwrap();
+    assert_eq!(snapshot["hops"], 3);
+}
+
+#[test]
+fn a_request_without_a_count_stays_open_for_another_worker() {
+    let mut pattern = Pattern::new();
+    pattern.counted = true;
+    let world = World::new(vec![], json!({}));
+    let mut worker = pattern.start(&world, 2, 10_000);
+    worker.count(&pattern);
+    worker.reports("request failed: The queue does not state the count of a request");
+
+    let sessions: i64 = rusqlite::Connection::open(world.store())
+        .unwrap()
+        .query_row("SELECT count(*) FROM session", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(sessions, 0);
+}
+
 #[test]
 fn t_run_12_two_delegates_race_then_only_the_claimant_renews_and_submits() {
     let mut pattern = Pattern::new();

@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "Snapshot",
-    "revision": 7
+    "revision": 8
   },
   "session": "ses_91c2",
   "opened": 1797238825800,
@@ -351,6 +351,7 @@
     }
   ],
   "attribution": {},
+  "hops": 2,
   "parent": {
     "session": "ses_7f3a",
     "run": "run_1",

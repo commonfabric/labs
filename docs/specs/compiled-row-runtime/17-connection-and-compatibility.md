@@ -219,6 +219,13 @@ reads them only after it has sent `welcome`.
   2,048 UTF-8 bytes). This requests reads on the authenticated session.
   The address grants no authority and does not enter the signature or
   the session anchor.
+  A harness that opens a session for a run puts the number of the firing that
+  started the run (VIEW-70) into tag 17 of `open`, as an unsigned 32-bit number
+  that is not zero. The server takes a number above the limit as the limit. The
+  number grants no authority and is not covered by the signature. A session
+  without it counts from zero. That holds as well where a router or another
+  server passes the session on, because the routing header has no field for the
+  number yet.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,

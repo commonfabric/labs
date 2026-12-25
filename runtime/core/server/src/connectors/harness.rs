@@ -69,6 +69,11 @@ pub struct AgentPayload {
     pub progress: bool,
     pub schema: serde_json::Value,
     pub inputs: BTreeMap<String, serde_json::Value>,
+    /// How many firings of rules lead from an act of a person to this request
+    /// (VIEW-70). The session that works on it states the number when it opens,
+    /// so what an agent does continues the chain that started it.
+    #[serde(default)]
+    pub hops: u32,
 }
 
 impl AgentPayload {
@@ -85,6 +90,7 @@ pub fn agent_bytes(
     labels: &LabelDictionary,
     space: [u8; 32],
     unbounded: bool,
+    hops: u32,
 ) -> Option<Vec<u8>> {
     use commonfabric_core_exec::{Datum, Reference, Value as V};
     let V::Record(fields) = &*payload.value else {
@@ -164,6 +170,7 @@ pub fn agent_bytes(
         progress: *progress,
         schema: serde_json::from_str(&string(field(4)?)?).ok()?,
         inputs,
+        hops,
     };
     let mut bytes = vec![2];
     serde_json::to_writer(&mut bytes, &task).ok()?;
@@ -622,6 +629,7 @@ impl OutboxDispatcher {
                     },
                 ),
                 ("resultSchema", text(&a.schema.to_string())),
+                ("hops", Value::number(f64::from(a.hops))),
             ]);
         }
         let row = Row {
@@ -647,7 +655,8 @@ impl OutboxDispatcher {
                         match *name {
                             "prompt" => prompt_class,
                             "requestId" | "requester" | "promptParts" | "readCeiling"
-                            | "inputs" | "tools" | "profile" | "progress" | "resultSchema" => stamp,
+                            | "inputs" | "tools" | "profile" | "progress" | "resultSchema"
+                            | "hops" => stamp,
                             _ => mutable,
                         },
                     )
@@ -767,7 +776,7 @@ mod tests {
             payload(vec![], labels.public()),
             payload(vec![text("Summarize")], trigger),
         ] {
-            assert!(agent_bytes(&request, &labels, [1; 32], true).is_none());
+            assert!(agent_bytes(&request, &labels, [1; 32], true, 1).is_none());
         }
     }
 
@@ -809,7 +818,7 @@ mod tests {
             ]
             .into(),
         ));
-        let bytes = agent_bytes(&payload, &labels, [1; 32], true).unwrap();
+        let bytes = agent_bytes(&payload, &labels, [1; 32], true, 0).unwrap();
         let task = AgentPayload::decode(&bytes).unwrap();
         assert_eq!(task.parts[0].1.integrity, [author]);
     }
@@ -836,8 +845,9 @@ mod tests {
             .into(),
         ));
         let space = [1; 32];
-        let bytes = agent_bytes(&payload, &labels, space, true).unwrap();
+        let bytes = agent_bytes(&payload, &labels, space, true, 3).unwrap();
         let task = AgentPayload::decode(&bytes).unwrap();
+        assert_eq!(task.hops, 3);
         assert_eq!(
             task.inputs["task"],
             serde_json::json!({

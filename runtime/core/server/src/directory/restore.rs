@@ -1087,7 +1087,7 @@ pub(super) fn stage_engine_intent(
         params![
             head.generation,
             head.space_position,
-            rmp_serde::to_vec(writer)?,
+            writer.encode()?,
             rmp_serde::to_vec(targets)?
         ],
     )?;
@@ -1258,6 +1258,28 @@ pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostRes
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Whose act `target` waits for.
+pub(super) fn pinned_writer(
+    database: &Path,
+    target: EventTarget,
+) -> HostResult<Option<super::routing::RuleWriter>> {
+    use rusqlite::OptionalExtension;
+    let query = "SELECT writer FROM issue_writers WHERE target=?";
+    let pin: Option<Vec<u8>> = reader(database)?
+        .query_row(query, [target.encode()], |r| r.get(0))
+        .optional()?;
+    let Some(pin) = pin else {
+        return Ok(None);
+    };
+    let pin: IssueWriter = rmp_serde::from_slice(&pin)?;
+    Ok(Some(super::routing::RuleWriter {
+        actor: pin.actor,
+        session: pin.session,
+        proof: pin.proof,
+        hops: pin.depth.saturating_sub(1),
+    }))
 }
 
 /// Gives up the pin of an event that runs as the creator where a server stored

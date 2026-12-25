@@ -55,6 +55,17 @@ impl Passes {
         }
     }
 
+    /// The passes after a change that a chain of `depth` firings in other spaces
+    /// caused.
+    pub fn after(plan: &ExecutablePlan, depth: u32) -> Self {
+        let first = Self::new(plan);
+        Self {
+            depth: first.depth + depth,
+            last: first.last.max(first.last - HOP_LIMIT + depth),
+            ..first
+        }
+    }
+
     /// The passes of a retry, which sends the events that a commit left held
     /// and what they cause. A held event has a depth of at least one, so the
     /// pass before that sends nothing. It only finds the other events.
@@ -287,6 +298,11 @@ pub fn personal(rule: &RulePrincipal) -> bool {
 /// The error of a call whose event would run as a creator without access.
 pub const CREATOR_LOST_ACCESS: &str = "creator-lost-access";
 
+/// The error of a call that is past [`HOP_LIMIT`]. A pattern shows it to the
+/// person, who can start new calls.
+pub const CHAIN_ENDED: &str = "Not started, because 32 calls already followed from one another \
+without an act of a person. The count starts again when a person acts.";
+
 /// The row that records an event sent under its key. While it exists, the
 /// call sends nothing more under that key.
 pub struct Marker {
@@ -313,7 +329,11 @@ impl Marker {
         match self.outcome {
             Outcome::Pending => {}
             Outcome::Failed(reason, label) => {
-                output.insert(0, Stored::text(&reason.name().into()));
+                // Past the limit the handler does not run, so the budget that
+                // the refusal names is the limit.
+                let ended = reason == ReasonClass::Budget && self.depth > HOP_LIMIT;
+                let error = if ended { CHAIN_ENDED } else { reason.name() };
+                output.insert(0, Stored::text(&error.into()));
                 result_class = label;
             }
             Outcome::Stopped(label) => {

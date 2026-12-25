@@ -7539,6 +7539,12 @@
           "$ref": "#/$defs/CredentialBinding",
           "description": "The credential's owner and where the credential came from."
         },
+        "hops": {
+          "description": "How many firings of rules lead from an act of a person to the session's request (VIEW-70). A child has the count of its parent.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "idempotency_key": {
           "anyOf": [
             {

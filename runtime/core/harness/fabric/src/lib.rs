@@ -23,7 +23,9 @@ use std::{
 };
 
 use commonfabric_core_address::{Address, Entity, parse_lenient};
-use commonfabric_core_client::{self as client, Client, ClientError, Credentials, Id, Journal};
+use commonfabric_core_client::{
+    self as client, Client, ClientConfig, ClientError, Credentials, Id, Journal,
+};
 use commonfabric_core_identity::{Delegation, MlDsa65Did, Scope, SigningKey, verify_chain};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::describe::{Described, Export, ExportKind};
@@ -242,7 +244,7 @@ impl Settings {
     /// Opens a client with a separate journal for each consumer. The scope
     /// signed at session opening is bounded even for a public ceiling.
     pub async fn connect(&self, ceiling: &Label, journal_name: &str) -> Result<Delegated> {
-        self.open(reads(ceiling)?, journal_name).await
+        self.open(reads(ceiling)?, journal_name, 0).await
     }
 
     /// Reads the local configuration independently of the current validity
@@ -288,7 +290,14 @@ impl Settings {
         Ok((target, credentials, scope))
     }
 
-    async fn open(&self, bound: Vec<MlDsa65Did>, journal_name: &str) -> Result<Delegated> {
+    /// `hops` is the count of the request that the connection works on
+    /// (VIEW-70), or zero.
+    async fn open(
+        &self,
+        bound: Vec<MlDsa65Did>,
+        journal_name: &str,
+        hops: u32,
+    ) -> Result<Delegated> {
         let (target, credentials, scope) = self.credentials(bound)?;
         let actor = verify_chain(
             &credentials.chain,
@@ -309,11 +318,15 @@ impl Settings {
             "localhost" | "127.0.0.1" | "[::1]" => "ws",
             _ => "wss",
         };
-        let mut client = Client::connect(
+        let mut client = Client::connect_with_config(
             &format!("{scheme}://{}", target.authority()),
             Arc::new(credentials),
             journal,
             None,
+            ClientConfig {
+                hops,
+                ..ClientConfig::default()
+            },
         )
         .await?;
         client.manual_recovery();
@@ -342,7 +355,9 @@ impl Engine {
             issuer,
             delegate,
             signer,
-        } = settings.open(bound, opening.session.as_str()).await?;
+        } = settings
+            .open(bound, opening.session.as_str(), opening.hops)
+            .await?;
         let catalog = Catalog::open(&mut client, &target, &scope).await?;
         Ok(Self {
             client,
@@ -459,5 +474,72 @@ impl Provider for Fabric {
         Box::pin(async {
             *self.engine.lock().await = None;
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_identity::{Covered, IdentityError, Kind};
+    use tempfile::TempDir;
+
+    /// The settings of an agent that acts for a person in the spaces of
+    /// `spaces`. Their target is an instance in the person's own space.
+    fn settings(files: &TempDir, spaces: Covered<MlDsa65Did>) -> (Settings, String, String) {
+        let person = SigningKey::from_seed(&[1; 32]);
+        let agent = SigningKey::from_seed(&[2; 32]);
+        let deployment = SigningKey::from_seed(&[3; 32]);
+        let link = Delegation::issue(
+            &person,
+            agent.did().clone(),
+            Some(deployment.did().clone()),
+            Kind::ActsFor,
+            Scope {
+                spaces,
+                ..Scope::ALL
+            },
+            client::now() - 1000,
+            Some(client::now() + 600_000),
+        )
+        .unwrap();
+        let path = files.path();
+        fs::write(path.join("agent"), hex::encode([2; 32])).unwrap();
+        fs::write(path.join("link"), link.encode().unwrap()).unwrap();
+        let person = person.did().to_string();
+        let target = format!("cf://127.0.0.1:1/{person}/{}", Entity::Row([7; 32]));
+        let settings = Settings {
+            target: target.clone(),
+            deployment: deployment.did().to_string(),
+            identity: path.join("agent"),
+            delegation: vec![path.join("link")],
+            journal: path.join("journal"),
+        };
+        (settings, target, person)
+    }
+
+    #[test]
+    fn a_request_queue_has_the_target_and_the_person_of_its_settings() {
+        let files = TempDir::new().unwrap();
+        let (mut settings, target, person) = settings(&files, Covered::All);
+        let queue = settings.request_queue(&Label::default()).unwrap();
+        assert_eq!(queue, (target, person.clone()));
+        assert!(settings.journal.is_dir());
+
+        settings.target = format!("cf://127.0.0.1:1/{person}");
+        let refused = settings.request_queue(&Label::default()).unwrap_err();
+        assert_eq!(refused.to_string(), "Expected a Fabric instance address");
+    }
+
+    #[tokio::test]
+    async fn a_delegation_for_another_space_opens_no_connection() {
+        let files = TempDir::new().unwrap();
+        let other = SigningKey::from_seed(&[4; 32]).did().clone();
+        let (settings, ..) = settings(&files, Covered::Only(vec![other]));
+        let refused = settings.connect(&Label::default(), "worker").await;
+        let refused = refused.err().unwrap();
+        assert!(matches!(
+            refused.downcast_ref(),
+            Some(IdentityError::InvalidDelegation)
+        ));
     }
 }

@@ -267,6 +267,7 @@ impl Delivery {
                 actor: self.principal(),
                 session: None,
                 proof: self.call.provenance.clone(),
+                hops: 0,
             }),
         }
     }
