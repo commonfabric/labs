@@ -178,6 +178,30 @@ describe("DeviceIdentity", () => {
     expect((await DeviceIdentity.restore(port))?.did).toBe(current.did);
   });
 
+  it("says that a page shows the failed parts that the server names", async () => {
+    const root = new SigningKey();
+    const start = BigInt(Date.now());
+    const device = await DeviceIdentity.link(
+      { getItem: () => null, removeItem: () => {} },
+      () => Promise.resolve(root),
+      server.did,
+      start + 86_400_000n,
+      () => Promise.resolve(),
+      () => start,
+    );
+    const open = (core?: Parameters<typeof device.open>[3]) =>
+      device.open(new URL("https://example.org"), server.did, {
+        kind: "challenge",
+        nonce: new Uint8Array(16),
+        identity: server.did,
+        time: start,
+        offers: ["base"],
+        requires: [],
+      }, core).message.understands;
+    expect(open({ formats: [1], profiles: [] })).toContain("failed-parts");
+    expect(open()).not.toContain("failed-parts");
+  });
+
   it("applies server time to renewal deadlines only after welcome verification", async () => {
     const root = new SigningKey();
     const start = BigInt(Date.now());
