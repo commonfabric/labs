@@ -3,7 +3,7 @@
 //! can change.
 use super::*;
 use commonfabric_core_exec::issues::Turn;
-use commonfabric_core_store::log::{PlaneRecord, read_batch};
+use commonfabric_core_store::log::{PlaneRecord, PriorRowState, read_batch};
 
 /// The batches that one check reads before it evaluates the query instead.
 const LIMIT: u64 = 256;
@@ -134,7 +134,8 @@ impl Settled {
 /// A rule of an instance, and the person whose rows or identity it reads.
 pub(in crate::directory) type RuleKey = ([u8; 32], RuleId, Option<PrincipalId>);
 
-type Changes = BTreeMap<RelationKey, BTreeSet<Id>>;
+/// The changed rows of each relation, with the owner that a row had before.
+type Changes = BTreeMap<RelationKey, BTreeMap<Id, Option<[u8; 32]>>>;
 
 /// The rows that each batch changed, for the batches that a scan has read.
 /// `None` marks a batch that can change more than rows, or that the log no
@@ -162,7 +163,11 @@ impl Batches {
                         let mut changes = Changes::new();
                         for row in &r.prior_rows {
                             let rows = changes.entry(row.relation).or_default();
-                            rows.insert(Id::from_bytes(row.id));
+                            let owner = match &row.prior {
+                                PriorRowState::Existed(row) => Some(row.prior_header.owner),
+                                PriorRowState::Absent => None,
+                            };
+                            rows.insert(Id::from_bytes(row.id), owner);
                         }
                         changes
                     }),
@@ -242,29 +247,34 @@ impl Settled {
                 if rows.linked {
                     return Ok(None);
                 }
-                found.extend(changed);
+                found.extend(changed.keys());
             } else if rows.responses.0.contains(&key.relation) {
-                let asked = changed.iter().filter_map(|id| rows.responses.1.get(id));
+                let asked = changed.keys().filter_map(|id| rows.responses.1.get(id));
                 found.extend(asked.flatten());
             } else if (plan.rules.get(&RuleId(key.relation.0)))
                 .is_some_and(|rule| matches!(rule.principal, RulePrincipal::Writer { .. }))
             {
-                // A marker names the row whose call sent the event.
+                // A marker names the row whose call sent the event. It goes with
+                // that row, and then the log still names the row.
                 let list = RelationKey {
                     relation: rows.list,
                     ..*key
                 };
-                for id in changed {
+                let removed = changes.get(&list);
+                for (id, prior) in changed {
                     let owner = reader.read(|s| {
-                        let Some(marker) = s.get(*key, id.as_bytes())? else {
-                            return Ok(None);
-                        };
-                        Ok(s.get(list, &marker.owner)?.map(|row| row.id))
+                        let marker = s.get(*key, id.as_bytes())?;
+                        Ok(marker.map(|marker| marker.owner).or(*prior))
                     })?;
-                    let Some(owner) = owner else {
+                    // The batch that removed a marker since is one of the later ones.
+                    let Some(owner) = owner else { continue };
+                    let id = Id::from_bytes(owner);
+                    if !removed.is_some_and(|rows| rows.contains_key(&id))
+                        && reader.read(|s| s.get(list, &owner))?.is_none()
+                    {
                         return Ok(None);
-                    };
-                    found.insert(Id::from_bytes(owner));
+                    }
+                    found.insert(id);
                 }
             } else {
                 return Ok(None);
