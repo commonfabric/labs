@@ -1,18 +1,15 @@
 [
     {
         "pulls": [
-            "11475"
+            "11200"
         ],
-        "commit": "03863f8b6c82aad453d465114b2e6a008c5a0c9d",
+        "commit": "854943b5f8767329cc7be4ae209c9492a526187b",
+        "main": "325c85e95ec6771839f46d75b9be8540f46a327a",
         "kinds": [
-            "own checks"
+            "previous deployment"
         ],
         "previous": [
             "31261e72ff"
-        ],
-        "extra": [
-            "device-back",
-            "open-tab"
         ]
     }
 ]
