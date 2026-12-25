@@ -864,8 +864,7 @@ async fn a_query_and_a_list_are_missing_alone_where_the_trail_ends() {
         r#"
         <li>{ABSENT ? "nothing" : "asked "+CARD.title+", "+(isUnavailable(CARD.hit({of:"hit "})) ? "." : CARD.hit({of:"hit "}))}</li>
         <li>{ABSENT ? "nothing" : "answer "+CARD.hit({of:"hit "})}</li>
-        <li>{ABSENT ? "nothing" : isUnavailable(CARD.names) ? "no list" : "a list"}</li>
-        {ABSENT ? <li>nothing</li> : <ul>{CARD.names.map(row=><li>{"entry "+row.name}</li>)}</ul>}"#
+        <li>{ABSENT ? "nothing" : isUnavailable(CARD.names) ? "no list" : "a list"}</li>"#
             .replace("ABSENT", "CARD===undefined")
             .replace("CARD", card)
     };
@@ -907,7 +906,6 @@ export const Page = pattern((s:PatternState<State>)=>({
         ("asked Grace, .", 2),
         ("no list", 2),
         ("answer ", 0),
-        ("entry ", 0),
         ("hit ", 0),
         ("nothing", 0),
         ("Ada", 1),
@@ -920,7 +918,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 
 /// The same for cards that are bound when they are made. The last but one of the levels
 /// asks a wrapper on the last one, whose query comes from the level below. It keeps its
-/// title. What it exports of the answer is unavailable as a whole.
+/// title, and without a guard only what it exports of the answer is unavailable.
 #[tokio::test]
 async fn a_query_below_the_last_level_leaves_the_page_that_asks_for_it() {
     let source = r#"
@@ -958,7 +956,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
     let guarded =
         r#"s.card.title+(isUnavailable(s.card.hit({of:"hit"})) ? "," : s.card.hit({of:"hit"}))"#;
     let open = r#"s.card.title+s.card.hit({of:"hit"})"#;
-    for (n, read) in [(30, guarded), (60, open)] {
+    for (n, read, end) in [(30, guarded, "qqw,"), (60, open, "q.")] {
         let asks = source.replace("CARD", answers).replace("READ", read);
         let asks = pattern(owner, space, &asks, n).await;
         let bindings = [("card", Value::Ref(wrapper.1)), title("q")];
@@ -973,8 +971,10 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
         }
         let (_, page) = Tab::open(&cards.server, "levels", app, &step).await;
         // Each step shows its title, and the next one's before what that finds.
-        let shown = format!("{}q.", "aa".repeat(MOST - 2).split_off(1));
-        assert_eq!(times(&page, &shown), 1, "{read}");
+        let shown = format!("{}{end}", "aa".repeat(MOST - 2).split_off(1));
+        let painted = page.iter().copied().filter(u8::is_ascii_graphic);
+        let painted = String::from_utf8(painted.collect()).unwrap();
+        assert_eq!(times(&page, &shown), 1, "{read}: {painted}");
         assert_eq!(times(&page, "end"), 1);
     }
 }

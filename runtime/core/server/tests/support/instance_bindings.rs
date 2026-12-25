@@ -6777,6 +6777,58 @@ export const Page = pattern((s:PatternState<State>)=>{
     server.stop().await;
 }
 
+// VIEW-80. A list whose rows come from a missing value has no rows, and the rest of the
+// page stays.
+#[tokio::test]
+async fn a_page_stays_when_it_shows_a_list_that_its_provider_drops() {
+    let (_dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let topic = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+type State = {title:string;items:{title:string}[]};
+export const Page = pattern((s:PatternState<State>)=>({heading:s.title, items:s.items}));
+"#;
+    let topics = pattern(&mut owner, near, topic, 1).await;
+    let inputs = [("title", text("Tea")), ("items", items(&topics, "cup"))];
+    let app = instance(&mut owner, near, &topics, 2, &inputs).await;
+    let source = r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Topic = {heading:string;items:{title:string}[]};
+export const Page = pattern((s:PatternState<{topic:InstanceRef<Topic>}>)=>({
+    [UI]: <div><i>{s.topic.heading}</i><b>{isUnavailable(s.topic.items) ? "gone" : "list"}</b>
+        <ul>{s.topic.items.map(item=><li>{item.title}</li>)}</ul></div>
+}));
+"#;
+    let address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&near.0),
+        hex::encode(app.1)
+    );
+    let mut pages = vec![];
+    for (n, space, topic) in [(3, near, Value::Ref(app.1)), (5, far, text(&address))] {
+        let lock = pattern(&mut owner, space, source, n).await;
+        let page = instance(&mut owner, space, &lock, n + 1, &[("topic", topic)]).await;
+        let live = watch(&server, 1, page, &lock, "cup").await;
+        pages.push((live, page, lock));
+    }
+    let without = topic.replace(", items:s.items", "");
+    let updated = upgrade(&mut owner, near, &without, &topics, 20, 1).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    for (live, page, lock) in &mut pages {
+        follows(&server, live, *page, lock, "gone").await;
+        let ServerMessage::First(first) = open(&server, 1, *page, lock).await else {
+            panic!("no page")
+        };
+        let table = [first.rows, first.dictionaries.identifiers].concat();
+        assert!(contains_value(&table, text("Tea")));
+        assert!(!contains_value(&table, text("cup")));
+    }
+    server.stop().await;
+}
+
 // VIEW-80, DATA-12. That an instance behind a private input lacks an export tells
 // where the input leads. The input's reader sees it but cannot make it public, and a
 // page looks to everyone else as it did before.
