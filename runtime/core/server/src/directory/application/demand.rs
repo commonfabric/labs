@@ -95,6 +95,7 @@ pub(in crate::directory) struct Activation {
     parameters: Vec<Literal>,
     asked: Vec<Missing>,
     binding: Binding,
+    limits: [Limit; 2],
     time: i64,
     /// Whether one of the requests can pass in a later interval.
     waits: Cell<bool>,
@@ -107,13 +108,14 @@ pub(super) fn resolve(
     instance: [u8; 32],
     id: RuleId,
     time: i64,
-) -> Option<(Site, Binding)> {
+) -> Option<(Site, Binding, [Limit; 2])> {
     let roles = SpaceRoles::new(live.core.store().members());
     let verified = installed.plan.verified();
     let (site, service) = find_site(&verified, instance, id, &live.application.effects).ok()?;
-    let rate = verified.executable().rules[&id].budget.effects;
+    let budget = &verified.executable().rules[&id].budget;
+    let limits = Limit::of(&site, service.spec, budget);
     let sends = service.spec.repeatable && service.spec.serves(&roles);
-    sends.then(|| (site, bind(&service, rate, time)))
+    sends.then(|| (site, bind(&service, budget.effects, time), limits))
 }
 
 /// Finds the site whose requests this handler answers. The service is not needed
@@ -221,7 +223,8 @@ impl Subscription {
             if !direct && asked.is_empty() {
                 continue;
             }
-            let Some((site, binding)) = resolve(live, &installed, instance, id, time) else {
+            let resolved = resolve(live, &installed, instance, id, time);
+            let Some((site, binding, limits)) = resolved else {
                 continue;
             };
             calls.push(Activation {
@@ -231,6 +234,7 @@ impl Subscription {
                 parameters: if direct { parameters.clone() } else { vec![] },
                 asked,
                 binding,
+                limits,
                 time,
                 waits: Cell::new(false),
             });
@@ -239,16 +243,35 @@ impl Subscription {
     }
 }
 
-fn budget_interval_ms(budget: &RuleBudget) -> u64 {
-    budget.interval_seconds.saturating_mul(1000).max(1)
+/// How many requests of one person something takes in an interval.
+pub(super) struct Limit {
+    what: Counted,
+    requests: u32,
+    interval_ms: u64,
 }
 
-/// The limits under which a request of this call is counted.
-fn counted(site: &Site, sink: &[u8; 32]) -> [Counted; 2] {
-    [
-        Counted::Call(site.instance, site.call_site),
-        Counted::Service(*sink),
-    ]
+impl Limit {
+    /// The limits under which a request of this call is counted. The plan states
+    /// the interval of the call, and only that one.
+    fn of(site: &Site, sink: &SinkSpec, budget: &RuleBudget) -> [Self; 2] {
+        [
+            Self {
+                what: Counted::Call(site.instance, site.call_site),
+                requests: budget.effects,
+                interval_ms: budget.interval_seconds.saturating_mul(1000).max(1),
+            },
+            Self {
+                what: Counted::Service(sink.sink_id),
+                requests: sink.max_requests,
+                interval_ms: Rates::SERVICE_INTERVAL_MS,
+            },
+        ]
+    }
+
+    /// When the interval that contains `time` ends.
+    fn end(&self, time: u64) -> u64 {
+        (time / self.interval_ms + 1).saturating_mul(self.interval_ms)
+    }
 }
 
 // Scalar bindings acquire their field addresses from the installed interface.
@@ -563,25 +586,22 @@ impl Live {
                     continue;
                 }
             }
-            let next = interval_end(&call.installed.plan.rules[&call.id].budget, time);
-            let (changed, complete);
-            (self, changed, complete) = self.send_one(reader, call, settings)?;
+            let (changed, later);
+            (self, changed, later) = self.send_one(reader, call, settings)?;
             sent |= changed;
-            if !complete {
-                held = held.into_iter().chain([next]).min();
-            }
+            held = held.into_iter().chain(later).min();
         }
         Ok((self, sent, held))
     }
 
     /// Sends the requests of one rule in one commit (EFFECT-28). The result
-    /// says whether one was sent, and whether none is left for a later try.
+    /// says whether one was sent, and when to try again if one is left.
     fn send_one(
         mut self,
         reader: &Reader,
         call: Activation,
         settings: &CreationPolicy,
-    ) -> HostResult<(Self, bool, bool)> {
+    ) -> HostResult<(Self, bool, Option<u64>)> {
         let target = call.site.target();
         let time = call.time;
         self = self.with_ingress()?;
@@ -623,7 +643,15 @@ impl Live {
             && !requests.is_empty()
             && reader.reads()
         {
-            let mut derived = DerivedRequests::new(call.site.clone(), call.binding.clone());
+            // Another page of this person can have sent since this one counted.
+            let mut binding = call.binding.clone();
+            let left = call.limits.iter().map(|limit| {
+                let rates = self.application.effects.rates();
+                let sent = rates.sent(limit.what, asking.payer, time as u64);
+                limit.requests.saturating_sub(sent)
+            });
+            binding.max_requests = left.min().unwrap_or(0);
+            let mut derived = DerivedRequests::new(call.site.clone(), binding);
             let mut unanswered = BTreeSet::new();
             let mut keys = vec![];
             for request in requests {
@@ -668,11 +696,11 @@ impl Live {
                     let report = derived.fire(&mut outbox, &check, queued)?;
                     self.application.pending |= !report.outbox.is_empty();
                     changed = !report.changed.is_empty();
-                    let interval = (time as u64, interval_end(&call.site.budget, time as u64));
                     let sent = u32::try_from(report.outbox.len())?;
-                    for what in counted(&call.site, &call.binding.sink_id) {
+                    for limit in &call.limits {
+                        let interval = (time as u64, limit.end(time as u64));
                         let rates = self.application.effects.rates();
-                        rates.add(what, asking.payer, interval, sent);
+                        rates.add(limit.what, asking.payer, interval, sent);
                     }
                     complete &= !keys
                         .iter()
@@ -714,7 +742,17 @@ impl Live {
         if changed || failed {
             self.publish_response(target.instance)?;
         }
-        Ok((self, changed, complete))
+        let later = (!complete).then(|| {
+            let rates = self.application.effects.rates();
+            let time = time as u64;
+            let full = call
+                .limits
+                .iter()
+                .filter(|limit| rates.sent(limit.what, asking.payer, time) >= limit.requests);
+            let end = full.map(|limit| limit.end(time)).max();
+            end.unwrap_or(time + Rates::SERVICE_INTERVAL_MS)
+        });
+        Ok((self, changed, later))
     }
 
     /// When the first request over the rate can be sent.
@@ -722,11 +760,6 @@ impl Live {
         let first = self.application.held_demand.values().min()?;
         Some(*first as i64)
     }
-}
-
-fn interval_end(budget: &RuleBudget, time: u64) -> u64 {
-    let interval = budget_interval_ms(budget);
-    (time / interval + 1).saturating_mul(interval)
 }
 
 // Request keys use millisecond buckets. The directory samples them at
@@ -744,21 +777,10 @@ struct Route {
     /// An error says why no request can be sent now. A page still shows the
     /// stored answers.
     open: Result<(), &'static str>,
-    budget: RuleBudget,
+    limits: [Limit; 2],
     /// The end of the date or period that the request reads. A view that shows
     /// the response does not declare that input.
     clock: ProviderExpiry,
-}
-
-impl Route {
-    /// How many requests of one person the call and the service take in an
-    /// interval.
-    fn limits(&self) -> impl Iterator<Item = (Counted, u32)> {
-        let limits = [self.budget.effects, self.sink.max_requests];
-        counted(&self.site, &self.sink.sink_id)
-            .into_iter()
-            .zip(limits)
-    }
 }
 
 /// Names the responses that one viewer's projection reads, and collects the
@@ -819,10 +841,10 @@ impl Requests {
                         Ok(())
                     };
                     Ok(Route {
+                        limits: Limit::of(&site, &sink, &rule.budget),
                         site,
                         sink,
                         open,
-                        budget: rule.budget.clone(),
                         clock: ProviderExpiry::clock(
                             &plan.queries[&rule.query].inputs,
                             policy.time,
@@ -863,11 +885,10 @@ impl Requests {
             if let Some(period) = route.site.freshness_period_ms() {
                 expiry.include(bucket_expiry(self.time as u64, period));
             }
-            if route.limits().any(|(what, limit)| self.sent(what) >= limit) {
-                expiry.include(bucket_expiry(
-                    self.time as u64,
-                    budget_interval_ms(&route.budget),
-                ));
+            for limit in &route.limits {
+                if self.sent(limit.what) >= limit.requests {
+                    expiry.include(bucket_expiry(self.time as u64, limit.interval_ms));
+                }
             }
         }
         expiry
@@ -897,13 +918,16 @@ impl Requests {
     }
 
     /// Counts one more request in the current interval of the person who asks.
-    fn reserve(&self, rule: RuleId) -> Result<(), &'static str> {
-        let route = self.route(rule)?;
-        if route.limits().any(|(what, limit)| self.sent(what) >= limit) {
-            return Err("Budget");
+    /// The error is the time at which the limits admit the next one.
+    fn reserve(&self, limits: &[Limit]) -> Result<(), u64> {
+        let full = limits
+            .iter()
+            .filter(|limit| self.sent(limit.what) >= limit.requests);
+        if let Some(end) = full.map(|limit| limit.end(self.time as u64)).max() {
+            return Err(end);
         }
-        for (what, _) in route.limits() {
-            *self.sent.borrow_mut().entry(what).or_default() += 1;
+        for limit in limits {
+            *self.sent.borrow_mut().entry(limit.what).or_default() += 1;
         }
         Ok(())
     }
@@ -954,11 +978,11 @@ impl Host for Requests {
             .ok()
             .and_then(super::bindings::portable)
             .ok_or("Denied")?;
-        let admitted = self.reserve(asked.rule);
-        let budget = &self.route(asked.rule)?.budget;
-        if budget.effects == 0 {
-            return admitted;
+        let limits = &self.route(asked.rule)?.limits;
+        if limits.iter().any(|limit| limit.requests == 0) {
+            return Err("Budget");
         }
+        let admitted = self.reserve(limits);
         self.missing.borrow_mut().insert(
             asked.response,
             Missing {
@@ -966,9 +990,7 @@ impl Host for Requests {
                 response,
                 rows: asked.rows,
                 label,
-                held_until: admitted
-                    .err()
-                    .map(|_| interval_end(budget, self.time as u64)),
+                held_until: admitted.err(),
             },
         );
         admitted.map_or(over_rate, |()| sent)

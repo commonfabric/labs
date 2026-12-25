@@ -90,8 +90,20 @@ impl<'a> Senders<'a> {
         (sink.sink_id == *id && sink.serves(&self.roles)).then_some(sink)
     }
 
-    /// Decides whether a request that counts for this person may carry a value
-    /// to the service.
+    /// Whether somebody may cause a request. The answer to a page is for those
+    /// who may read what it asked, and every other answer is a change of the
+    /// space.
+    fn admits(&self, person: PrincipalId, of_page: bool) -> bool {
+        let needed = if of_page {
+            Role::can_read
+        } else {
+            Role::can_write
+        };
+        role(person, &self.roles).is_some_and(needed)
+    }
+
+    /// Decides whether a request that is sent with this person's access may carry
+    /// a value to the service.
     fn may_send(
         &mut self,
         sink: &SinkSpec,
@@ -156,11 +168,6 @@ pub fn idempotency_key(
 
 fn current_labels(store: &Store) -> Result<LabelStore> {
     LabelStore::open(store).map_err(|_| Error::Format("Cannot resolve outbox labels"))
-}
-
-/// Whether somebody may cause a request, whose answer the space stores.
-fn authorized(roles: &SpaceRoles, principal: PrincipalId) -> bool {
-    role(principal, roles).is_some_and(Role::can_write)
 }
 
 /// The services that the operator configured.
@@ -231,7 +238,8 @@ impl OutboxCheck<'_> {
                     invalid.set(true);
                     break;
                 };
-                if !request.of_page(sink.repeatable) && !authorized(&senders.roles, request.person)
+                let of_page = request.of_page(sink.repeatable);
+                if !senders.admits(request.person, of_page)
                     || !senders.may_send(sink, request.person, &value, event.admitted_at_ms)
                 {
                     invalid.set(true);
@@ -328,7 +336,8 @@ impl OutboxCheck<'_> {
         }
         let mut senders = Senders::new(self.sinks, store).map_err(|_| Failure::Denied)?;
         let of_page = request.repeatable && request.binding.owning_row.is_some();
-        if !of_page && !authorized(&senders.roles, request.principal) {
+        let admitted = senders.admits(request.principal, of_page);
+        if !of_page && !admitted {
             return Err(Failure::Canceled);
         }
         // The page of a request that was never sent finds the reason itself, and
@@ -340,10 +349,10 @@ impl OutboxCheck<'_> {
         let sink = senders.sink(&request.sink_id).ok_or(gone)?;
         let value = senders.labels.label(request.request_label).cloned();
         let value = value.ok_or(Failure::Denied)?;
-        // A limit in time can end while the request waits. The page of a request
-        // that was never sent can ask again for somebody else, because its row
-        // goes with the canceled request.
-        if !senders.may_send(sink, request.principal, &value, now_ms) {
+        // The person can lose access while the request waits, and a limit in time
+        // can end. The page of a request that was never sent can ask again for
+        // somebody else, because its row goes with the canceled request.
+        if !admitted || !senders.may_send(sink, request.principal, &value, now_ms) {
             return Err(if of_page && request.attempt == 0 {
                 Failure::Canceled
             } else {

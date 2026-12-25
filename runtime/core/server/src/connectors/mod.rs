@@ -153,7 +153,9 @@ pub struct Registry {
 /// server. Each entry has the time at which its interval ends. A restart forgets
 /// them.
 #[derive(Clone, Default)]
-pub(crate) struct Rates(Arc<Mutex<BTreeMap<(Counted, PrincipalId), (u64, u32)>>>);
+pub(crate) struct Rates(Arc<Mutex<Counts>>);
+
+type Counts = BTreeMap<(Counted, PrincipalId), (u64, u32)>;
 
 /// What has a limit of its own for each person.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -164,8 +166,16 @@ pub(crate) enum Counted {
 }
 
 impl Rates {
+    /// The interval of [`SinkSpec::max_requests`].
+    pub(crate) const SERVICE_INTERVAL_MS: u64 = 1000;
+
     /// At this number of entries, those of earlier intervals go.
     const LIMIT: usize = 4096;
+
+    /// When a service admits requests again to somebody who is at its limit.
+    pub(crate) fn service_end(now: u64) -> u64 {
+        (now / Self::SERVICE_INTERVAL_MS + 1) * Self::SERVICE_INTERVAL_MS
+    }
 
     pub(crate) fn sent(&self, what: Counted, payer: PrincipalId, now: u64) -> u32 {
         let entries = self.entries();
@@ -191,7 +201,7 @@ impl Rates {
         entry.1 = entry.1.saturating_add(requests);
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<(Counted, PrincipalId), (u64, u32)>> {
+    fn entries(&self) -> std::sync::MutexGuard<'_, Counts> {
         self.0.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 }

@@ -285,15 +285,19 @@ declares one.
   row is not sent.
 - **EFFECT-29.** The rule has a budget per call site and person: fuel,
   requests per interval, and what the sink charges. A sink has a rate for each
-  person too, which covers their requests of every space, call and event. The
-  budgets are for fairness and for the operator's cost, so they are kept in
-  memory. A new key costs nothing. Everybody without an entry of their own in
-  the member list therefore counts as one person for each space. A request over
-  budget is not issued in that interval. An event with such a request is
-  refused as over budget. If a rule sent the event, it counts for the person
-  of EFFECT-53 and is tried again when the next interval starts, so the call
-  stays pending. It is refused if it alone has more requests than the budget
-  of an interval. A viewer reads an error that says so, and the
+  person too, in requests per second, which covers their requests of every
+  space, call and event. The budgets are for fairness and for the operator's
+  cost, so they are kept in memory, and spaces that send at the same moment can
+  exceed the rate of a sink by the requests of that moment. A new key costs
+  nothing. Everybody without an entry of their own in the member list therefore
+  counts as one person for each space. A member has budgets of their own, so an
+  owner who adds keys to the list gets more of them. A request over budget is
+  not issued in that interval. An event with such a request is refused as over
+  budget. If a rule sent the event, it counts for the person of EFFECT-53 and
+  is tried again when the next interval starts, so the call stays pending. Each
+  try is one of the firings that VIEW-69 admits, and the events that wait have
+  no order. Such an event is refused if it alone has more requests than the
+  budget of an interval. A viewer reads an error that says so, and the
   request is issued when the next interval starts if the viewer still reads
   it. A rule reads the request as pending and is evaluated again when the
   next interval starts, as VIEW-69 holds a firing over budget. A rule that

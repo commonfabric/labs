@@ -1232,8 +1232,8 @@ export default pattern((s: PatternState<State>) => {
 - Each call site sends at most 64 requests per second for one person, or
   `maxRequests` if you set it. The rest follow in the next seconds. The server
   can also have a limit for all requests of a person to a service. Visitors who
-  are not in the member list of the space share one limit. Nothing limits the number of requests per day, so importing 5,000
-  reviews sends 5,000 requests.
+  are not in the member list of the space share one limit. Nothing limits the
+  number of requests per day, so importing 5,000 reviews sends 5,000 requests.
 - Keep such a list to about 100 rows for now. The server goes through the whole
   list again for each answer that it stores. Storing 100 answers took 3 seconds
   of processor time, 250 took 12, and 1,000 took 105. Other events of the space

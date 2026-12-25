@@ -788,7 +788,7 @@ impl Turn<'_, '_> {
         Ok(dest.expires_at_ms > now
             && (!external || !sink.repeatable)
             && !sink.integrity.iter().any(IntegrityAtom::is_authorship)
-            && super::authorized(&senders.roles, self.dialog.principal)
+            && senders.admits(self.dialog.principal, false)
             && senders.may_send(sink, self.dialog.principal, &value, now))
     }
 

@@ -1074,7 +1074,6 @@ impl Live {
                                 scan.deferred.insert(target.encode());
                             }
                             retry = retry.into_iter().chain([at]).min();
-                            *used -= 1;
                             break;
                         }
                         let mut store = self.core.into_store()?;

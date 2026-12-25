@@ -144,6 +144,10 @@ impl Fixture {
         store
             .set_member(Subject::Principal(WRITER), Some(Role::Owner))
             .unwrap();
+        for id in 2..=5 {
+            let reader = Subject::Principal(PrincipalId([id; 32]));
+            store.set_member(reader, Some(Role::Reader)).unwrap();
+        }
         let mut labels = LabelStore::open(&store).unwrap();
         labels
             .write(&mut store, |tx| {
@@ -614,21 +618,23 @@ fn refuses_disabled_and_non_repeatable_sinks_and_what_a_person_may_not_send() {
 }
 
 #[test]
-fn a_reader_asks_and_the_answer_needs_nobody() {
+fn a_reader_asks_and_the_answer_of_a_sent_request_needs_nobody() {
     let mut f = Fixture::new();
     let reader = PrincipalId([3; 32]);
-    let store = f.outbox.store_mut();
-    let subject = Subject::Principal(reader);
-    store.set_member(subject, Some(Role::Reader)).unwrap();
-    f.ask(3, 1, b"x", 0);
+    // Without declared readers, only the member list says who may read it.
+    f.ask(3, 0, b"x", 0);
     let id = f.fire(0).outbox[0].idempotency_key;
     let request = f.outbox.request(id).unwrap().unwrap();
     assert_eq!(request.principal, reader);
-    f.outbox.store_mut().set_member(subject, None).unwrap();
     let check = OutboxCheck { sinks: &f.sinks };
     check.verify(f.outbox.store(), &request, 0).unwrap();
+
+    let member = Subject::Principal(reader);
+    f.outbox.store_mut().set_member(member, None).unwrap();
+    let refused = check.verify(f.outbox.store(), &request, 0);
+    assert!(matches!(refused, Err(Failure::Canceled)));
     f.settle(id, OutboxResponse::Ok(b"done".to_vec()), 1);
-    assert!(matches!(f.read(3, 1, 1), Some(DerivedState::Ready { .. })));
+    assert!(matches!(f.read(3, 0, 1), Some(DerivedState::Ready { .. })));
 }
 
 #[test]

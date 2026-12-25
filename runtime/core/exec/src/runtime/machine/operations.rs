@@ -1504,8 +1504,6 @@ impl Machine<'_, '_, '_> {
         let mut label = self.operation_label()?;
         let reply = if Request::idle(payload) {
             Reply::Idle
-        } else if !self.labels.is_public(&label) && !Request::is_generation(payload) {
-            Reply::Settled(Err("Denied".into()))
         } else if let Some(mut request) = Request::encode(payload, self.labels) {
             request.label = label.clone();
             self.charge(request.bytes.len() as u64)?;

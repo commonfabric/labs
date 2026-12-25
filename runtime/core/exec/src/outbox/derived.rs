@@ -679,7 +679,8 @@ impl DerivedRequests {
             asked.retain(|input| {
                 let allowed = sink.zip(label.as_ref());
                 allowed.is_some_and(|(sink, label)| {
-                    senders.may_send(sink, input.asking.person, label, time)
+                    let person = input.asking.person;
+                    senders.admits(person, true) && senders.may_send(sink, person, label, time)
                 })
             });
         }

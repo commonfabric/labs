@@ -8,7 +8,7 @@ use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     auth::did,
-    connectors::{AGENTS, Counted, OutboxDispatcher, Registry, Service, note_refusal},
+    connectors::{AGENTS, Counted, OutboxDispatcher, Rates, Registry, Service, note_refusal},
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
@@ -2617,7 +2617,7 @@ impl Execution<'_> {
             mut borrowed,
             mut labels,
             positions,
-            mut classes,
+            classes,
             mut contextual,
             ..
         } = projection;
@@ -3738,7 +3738,7 @@ impl Execution<'_> {
                             // No interval has room for an event that alone asks
                             // for more than the limit.
                             if *asked <= sink.max_requests {
-                                self.over_rate.set(Some(now + 1000));
+                                self.over_rate.set(Some(Rates::service_end(now)));
                             }
                             return Err(ReasonClass::Budget);
                         }
@@ -3850,7 +3850,15 @@ impl Execution<'_> {
                             // the pattern stores nothing with it.
                             let shape = labels.resolve(&disclosed[&index]);
                             let shape = shape.map_err(|_| ReasonClass::Policy)?;
-                            classes.find_class(shape).map_or_else(|| stage(shape), Ok)?
+                            match classes.find_class(shape) {
+                                Some(class) => class,
+                                // A branch records requests, as it does rows,
+                                // without installing staged classes.
+                                None if installed.branch.is_some() => {
+                                    return Err(ReasonClass::Policy);
+                                }
+                                None => stage(shape)?,
+                            }
                         },
                         // Connectors compare this with the clock.
                         expires_at_ms: event
@@ -4896,14 +4904,18 @@ impl Live {
                 Some(installed) if reply.target.owning_row.is_some() => {
                     reply.finish_agent(&self, installed, lost)
                 }
-                Some(installed) => self.execution().run(
-                    Input::Response(&reply.result),
-                    installed,
-                    reply.target.instance,
-                    HandlerId(reply.target.handler),
-                    &reply.queued,
-                    registry,
-                ),
+                Some(installed) => {
+                    let mut execution = self.execution();
+                    execution.began = Some(person);
+                    execution.run(
+                        Input::Response(&reply.result),
+                        installed,
+                        reply.target.instance,
+                        HandlerId(reply.target.handler),
+                        &reply.queued,
+                        registry,
+                    )
+                }
                 None => Err(ReasonClass::Policy),
             }
             .unwrap_or_else(|class| {
@@ -5410,10 +5422,9 @@ fn commit_batch(
         Ok(batch) => {
             if !batch.outbox.is_empty() {
                 let now = time as u64;
+                let interval = (now, Rates::service_end(now));
                 for (&(what, payer), &requests) in &effects.asked {
-                    registry
-                        .rates()
-                        .add(what, payer, (now, now + 1000), requests);
+                    registry.rates().add(what, payer, interval, requests);
                 }
             }
             let changed = |relation| batch.changed.iter().any(|row| row.0 == relation);
