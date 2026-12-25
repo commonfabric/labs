@@ -1,6 +1,6 @@
 //! Checks that a request, a search, required or tested integrity, a `fetch` and
-//! a `push` in a handler, and a child or an instance made through a reference keep their
-//! identifiers when other sites are added, removed or moved (PLAN-12).
+//! a `push` in a handler, and a child or an instance made through a reference
+//! keep their identifiers when other sites are added, removed or moved (PLAN-12).
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_compiler::*;

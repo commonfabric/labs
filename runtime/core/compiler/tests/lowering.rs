@@ -12694,6 +12694,9 @@ mod nested;
 #[path = "lowering/dates.rs"]
 mod dates;
 
+#[path = "lowering/integrity_tests.rs"]
+mod integrity_tests;
+
 #[path = "lowering/search.rs"]
 mod search;
 
