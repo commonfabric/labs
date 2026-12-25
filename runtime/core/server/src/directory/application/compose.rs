@@ -3106,7 +3106,7 @@ impl Live {
                                 interface,
                                 audience: existence.clone(),
                                 path,
-                                role: role?,
+                                role: peer.direct_read(self)?,
                             },
                             &declaration,
                             || selected.query_plan(None),
@@ -3170,7 +3170,7 @@ impl Live {
                         interface,
                         audience: existence.clone(),
                         path: Label::default(),
-                        role: role?,
+                        role: peer.direct_read(self)?,
                     };
                     frame
                         .project_reference(
