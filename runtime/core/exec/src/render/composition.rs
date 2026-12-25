@@ -468,6 +468,11 @@ impl Frame<'_> {
         };
         let verified = child.installed.verified();
         let plan = verified.executable();
+        // A value below what the child requires is a failed input (LABEL-92).
+        if !cfc::meets_requirements(plan, &child.world.integrity, &inputs, self.labels) {
+            self.clear(&address, old);
+            return Ok(());
+        }
         let mut scalar = None;
         let view = match slot {
             Slot::Member(interface, view, _) => {

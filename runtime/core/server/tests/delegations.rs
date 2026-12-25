@@ -438,11 +438,15 @@ fn t_ident_4_agent_uses_only_issuer_membership_partition_and_read_ceiling() {
         session.event(1, &space, &home(id(2)), &event()),
         Err(ReasonClass::NotFound)
     );
+    let owners = Event {
+        requires: Role::Owner,
+        ..event()
+    };
+    assert_eq!(
+        session.event(1, &space, &members, &owners),
+        Err(ReasonClass::Role(Role::Owner))
+    );
     for denied in [
-        Event {
-            requires: Role::Owner,
-            ..event()
-        },
         Event {
             export: "other",
             ..event()
@@ -454,7 +458,7 @@ fn t_ident_4_agent_uses_only_issuer_membership_partition_and_read_ceiling() {
     ] {
         assert_eq!(
             session.event(1, &space, &members, &denied),
-            Err(ReasonClass::Policy)
+            Err(ReasonClass::SCOPE)
         );
     }
 }
@@ -492,7 +496,7 @@ fn t_ident_5_no_reviewed_action_even_for_an_owner() {
                 reviewed: true,
                 ..event()
             }),
-            Err(ReasonClass::Policy)
+            Err(ReasonClass::Evidence)
         );
     }
     assert!(
@@ -526,8 +530,16 @@ fn t_ident_7_and_8_profile_isolation_and_stated_scope() {
         ..Scope::ALL
     };
     let person = verify_open(&key(99), &open(1, &[], Some(scope), b"c"), b"c", None, 1).unwrap();
-    assert!(visible(&person, 1));
+    // The home's only reader is its owner, which this bound does not name.
+    assert!(!visible(&person, 1));
     assert!(!visible(&person, 3));
+    let own = Scope {
+        role: Ceiling::Reader,
+        reads: Some(vec![did(1)]),
+        ..Scope::ALL
+    };
+    let own = verify_open(&key(99), &open(1, &[], Some(own), b"c"), b"c", None, 1).unwrap();
+    assert!(visible(&own, 1));
     let home = home(id(1));
     let secret = Label {
         confidentiality: vec![vec![Atom::User(did(1).to_string())]],
@@ -540,7 +552,7 @@ fn t_ident_7_and_8_profile_isolation_and_stated_scope() {
     );
     assert_eq!(
         person.event(1, &did(1), &home, &event()),
-        Err(ReasonClass::Policy)
+        Err(ReasonClass::SCOPE)
     );
 }
 
@@ -555,7 +567,7 @@ fn t_ident_6_and_12_event_time_and_commit_order() {
         let session = verify_open(&key(99), &m, b"c", Some(&policy), 10).unwrap();
         let check = |time| session.event(time, &did(8), &members, &event());
         assert_eq!(check(10), Ok(None));
-        assert_eq!(check(100), Err(ReasonClass::Policy));
+        assert_eq!(check(100), Err(ReasonClass::ENDED));
         assert_eq!(session.live(100), Err(Closing::Authority));
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("events.sqlite")).unwrap();
@@ -596,7 +608,7 @@ fn t_ident_6_and_12_event_time_and_commit_order() {
                 } else {
                     match check(10) {
                         Ok(None) => b"committed",
-                        Err(ReasonClass::Policy) => b"policy",
+                        Err(ReasonClass::ENDED) => b"ended",
                         other => panic!("Unexpected result {other:?}"),
                     }
                 };
@@ -611,13 +623,9 @@ fn t_ident_6_and_12_event_time_and_commit_order() {
         let Admission::Redelivery { outcome, .. } = submit(&mut journal, 1) else {
             panic!()
         };
-        let expected: &[u8] = if revoke_first {
-            b"policy"
-        } else {
-            b"committed"
-        };
+        let expected: &[u8] = if revoke_first { b"ended" } else { b"committed" };
         assert_eq!(outcome, expected);
-        assert_eq!(check(11), Err(ReasonClass::Policy));
+        assert_eq!(check(11), Err(ReasonClass::ENDED));
         assert!(verify_open(&key(99), &m, b"c", Some(&policy), 11).is_err());
     }
 }

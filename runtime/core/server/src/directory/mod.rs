@@ -342,6 +342,7 @@ mod fence;
 mod gesture;
 mod receipts;
 pub mod remote;
+mod requests;
 mod review;
 pub mod system;
 pub use gesture::{Surface, SurfaceKind};
@@ -384,7 +385,7 @@ pub mod measurement {
 pub(crate) mod restore;
 pub use create::{CompositionPolicy, CreationPolicy, Directory};
 pub(crate) use create::{Shared, Turn, rewind_files};
-pub(crate) use routing::{DeliveryQueue, Peer};
+pub(crate) use routing::{DeliveryQueue, Peer, SessionEnded};
 mod admin;
 mod branch;
 mod source;

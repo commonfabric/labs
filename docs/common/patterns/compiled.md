@@ -48,6 +48,9 @@ Sorting stored rows requires a comparator.
 in a handler or in a function at module scope, on an array that this code made
 itself
 ([Work with local arrays and records](#work-with-local-arrays-and-records)).
+A handler changes a list of the state by its name: `s.rows.push(row)` adds a
+row, and `s.tags = [...s.tags, tag]` replaces a list of plain values. A function
+that adds rows is declared in the handler.
 
 If a function that computes a displayed value throws, that value shows nothing
 and the rest of the view stays. Use `isUnavailable` to show something in its
@@ -56,10 +59,15 @@ that would send the failed value is refused, and a child that would receive it
 is not shown. In a row of a list, such as `<li>{price(order)}</li>`, only that
 row's value is missing. An object keeps its other properties when one of them
 failed, and an array that holds a failed element, such as `orders.map(price)`,
-is unavailable as a whole. A list whose filter, order or
-number of rows cannot be computed makes the whole view unavailable. So does a
-statement that only checks something, such as `check(state.total)`. Inside the
-function of a row, such a statement makes only that row's values unavailable.
+is unavailable as a whole. A list whose filter, order or number of rows cannot
+be computed shows "This list is not available." in its place, and nothing while
+it waits for a value that still loads. The rest of the view stays. If the failure
+depends on a value that the person may not see, the whole view is unavailable. A
+list without rows shows nothing, so a reader can tell the two apart. Use
+`isUnavailable` with the value that the filter needs to show your own text. A
+statement that only checks something, such as `check(state.total)`, makes the
+whole view unavailable. Inside the function of a row, such a statement makes only
+that row's values unavailable.
 
 A loop, search or lookup table above a list runs once for the list, however many
 rows use its result, and not at all for a list without rows. Work that depends on
@@ -77,14 +85,61 @@ the results of work above the list, and of its own work that is the same for
 every row, do not count, however many there are.
 
 To hide a child, use a conditional such as
-`{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
-side. When that side is selected, the child and its controls are absent.
+`{state.ready ? <p>Ready</p> : null}`. The literal `null`, or `undefined`, can
+go on either side. When that side is selected, the child and its controls are absent.
 
 Make changes in synchronous handlers. Type handler and callback parameters
 explicitly. Use string literal unions or tagged records for state variants.
 Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
+
+**Send an entered value together with a value of the view.** Let the arrow of
+the event take one parameter, and pass a field of it to the handler.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  round: Default<number, 1>;
+  notes: Default<{ round: number; text: string }[], []>;
+}
+
+const add = handler<{ round: number; text: string }, State>((e, s) => {
+  s.notes.push({ round: e.round, text: e.text.trim() });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const pin = add(s);
+  return {
+    [UI]: (
+      <cf-message-input
+        buttonText="Pin"
+        oncf-send={(e) => pin({ round: s.round, text: e.message })}
+      />
+    ),
+  };
+});
+```
+
+- The parameter has the fields that a handler bound directly to this event can
+  read, and needs no type. An `input`, a `textarea` and a `select` send
+  `e.value` with `onInput` and `onChange`, and a checkbox sends `e.checked`. The
+  text components send `e.value` when their text changes or is submitted.
+  `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
+  `e.files` with `oncf-files`. The compiler lists the fields if you name another
+  one.
+- Pass each value unchanged. The compiler refuses `e.message.trim()` in the
+  arrow, so compute with the value in the handler.
+- An event that sends nothing, such as a click, takes an arrow without a
+  parameter.
 
 A handler refuses an action with a `throw` inside an `if`, as in
 `if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
@@ -114,6 +169,11 @@ two branches of an `if`. Read any field you still need into a `const` before you
 remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
+
+A handler can take a list from its state by name, as in
+`({ flavor }, { rows }) => { rows.push({ flavor }); }`, or with
+`const { rows } = s`. After `const rows = s.rows`, the constant holds the rows
+that the list had then, and `push` on it is refused.
 
 ## Write a loop
 
@@ -175,7 +235,12 @@ A `for` loop can update two variables:
 `for (let i = 0, j = items.length - 1; i < j; i++, j--)`.
 
 An assignment is a statement and not a value. Write `i++` on a line of its own
-instead of inside `items.at(i++)`.
+instead of inside `items.at(i++)`. An arrow function can consist of one
+assignment: `const open = handler<void, State>((_, s) => s.open = true)`. A
+function that ends with an assignment, with a call that changes stored data, with
+`set` of a `Map` or with `add` of a `Set` gives no value. To use the new value,
+return it in a statement after the change. `delete` of a `Map` or a `Set` gives
+its `boolean`, and `push` on a local array gives the new length.
 
 A loop can go through a text by position, as above. `text.length`, `text[i]` and
 `text.charCodeAt(i)` cost the same in a long text as in a short one, and
@@ -205,16 +270,29 @@ together. If the event is refused, none of them exist.
 
 An event can create one instance, and it must be an event that someone sends:
 from a control on the page, or by calling the verb. When `once` or the response
-to a web request runs the handler, the event is refused with `policy`, and none
-of its changes are saved.
+to a web request runs the handler, the event is refused with `unsupported`, and
+none of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The same happens
-when its view starts to need another index, for example for the first five rows
-of a list in another order. The server's log names the pattern or the list whose
-fields or indexes changed. Creation works again when you save the earlier
-version. A new list is no problem, because it gets a table of its own.
+event that creates an instance is refused with `unsupported`. The instances that
+exist keep their version of the pattern and go on working. A row that one of
+them adds has the default of each field that its version lacks. What a person
+enters there for a field that you removed is not kept. Two things can fail in
+them. They cannot add a row if a field that their version lacks has no default,
+or one whose readers depend on the person. A value that they show from a field
+that you removed is not available if that field had no such default. Creation is
+also refused when its view starts to need another index, for example for the
+first five rows of a list in another order. The server's log names the pattern
+or the list whose fields or indexes changed. Creation works again when you save
+the earlier version. A new list is no problem, because it gets a table of its
+own.
+
+If you remove the created pattern from the source, its instances stay too. The
+pages that refer to them still show them. If the server cannot load the version
+of an instance that a page draws, only the place of that instance is unavailable,
+and the rest of the page stays. If the page reads an exported value of such an
+instance, ask `isUnavailable` first.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -278,9 +356,16 @@ To share a collection instead, pass it by name, as in
 `Bakery({ name, reviews: state.reviews })`. Both instances then read the same
 rows, also the ones that you add later. Only the instance that owns the
 collection can change them. The server refuses a change from the new instance
-with `policy`. Neither pattern may give that collection a default, and both
+with `unsupported`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
+
+You can add a field to that `interface` later if the field is optional or has a
+default, unless the `interface` refers to itself. An instance that exists does
+not see the new field. For each other field, the version of the pattern that the
+instance runs decides. While the instance shares the list, a save is refused if
+it removes a field that this version has or changes the field's type or scope,
+and also if the scope of the list changes.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
@@ -307,6 +392,17 @@ A new instance starts with public data only:
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
 
+An instance can store a `PatternRef` that another instance gave it. Two such
+references are equal if they name the same pattern in the same version of the
+same source, bind the same instances, and the same person bound them. A stored
+reference does not need the instance that supplied it. After an update of the
+source that has the pattern, it gives the version that the space runs. If the
+updated source no longer has the pattern, if a bound instance is removed, or if
+a bound instance no longer gives what the pattern needs, a view paints nothing
+for the reference, and the server refuses an event that creates an instance from
+it with `policy`. The same refusal applies if the pattern now requires an input
+that nothing binds. The rest of the view and the other rows stay as they are.
+
 `cf test` shows the values of an instance that a handler created. It does not run
 the events of that instance, so a test cannot call its verbs, and its `once` and
 `agent` calls send nothing. Test the pattern on its own for those.
@@ -325,20 +421,26 @@ server. Export a single array value for a reader there.
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
 `null` or the values of a map. It can add a field later without a change to its
-readers. A reader stops working when the provider removes or renames a field the
-reader declares, or changes its type. The lock has an entry for the exported
-value and none for the fields inside it, so `--rename` cannot name such a field.
-`cf check` and `cf save` refuse such an update when a reader in the same space
-was bound with `instantiate` or `cf bind`. They do not see a reader in another
-space, or one whose reference a handler stored. A read there returns `not-found`
-once the field is gone, or `undefined` when the reader declares the exported
-value as optional. Tuples and the members of a tagged union are matched whole,
-so adding a field to one member stops its readers in the same way. A wish also
-matches whole records. Keep the order and the tags of a union's members when you
-change it: a reader tells the members apart by their order. No check finds a new
-tag, or a swap of members whose fields have the same types. When a field of an
-exported record cannot be computed, a reader on the same server still gets the
-other fields. A reader on another server gets no part of the record.
+readers. A reader stops working when the provider removes or renames a field
+the reader declares, or changes its type. The lock has an entry for the
+exported value and none for the fields inside it, so `--rename` cannot name
+such a field. `cf check` and `cf save` refuse such an update when a reader in
+the same space was bound with `instantiate` or `cf bind`. They do not see a
+reader in another space, or one whose reference a handler stored. Once the
+field is gone, that reader gets none of the provider's fields and queries until
+the provider has the field again. What shows them stays empty, and the rest of
+the page stays. A list whose filter, order or number of rows needs one of them
+shows "This list is not available." Use `isUnavailable` to show something else
+in either place. A handler that reads one of them is refused, and the
+message names the field or query. When the reader declares the exported value as
+optional, it reads `undefined` instead.
+Tuples and the members of a tagged union are matched whole, so adding a field
+to one member stops its readers in the same way. A wish also matches whole
+records. Keep the order and the tags of a union's members when you change it: a
+reader tells the members apart by their order. No check finds a new tag, or a
+swap of members whose fields have the same types. When a field of an exported
+record cannot be computed, a reader on the same server still gets the other
+fields. A reader on another server gets no part of the record.
 
 To publish records from a stored collection, select their
 fields, for example with `state.items.map(item => ({ title: item.title }))`.
@@ -370,6 +472,11 @@ when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
 rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
+The same holds for the result of a query, and
+`isUnavailable(state.board.detail(page))` tells when the provider failed to
+supply it. A rule does not run on a value that is missing. The
+[counter list example](../../../patterns/examples/counter/list.tsx) stores
+references to counters in other spaces and shows which of them it cannot read.
 
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and
@@ -477,6 +584,29 @@ export const Board = pattern((state: PatternState<State>) => ({
   ),
 }));
 ```
+
+A field that can be absent or `null`, such as `card?: InstanceRef<…>`, shows
+nothing while it holds no instance. To show something else instead, write
+`{state.card || <p>No card yet</p>}`. `??` works too for a field that is never
+`null`. As everywhere in a pattern, it replaces only an absent value.
+
+The two sides of a condition in braces can show different kinds of values. One
+can be an element and the other an instance, a text or a `map`, as in
+`{state.open ? state.card : <p>Closed</p>}`. A `map` cannot stand before `||`,
+because a list without rows is a value too: ask for the length, as in
+`{state.rows.length > 0 ? state.rows.map(…) : <p>None</p>}`.
+`{state.open && state.title}` shows nothing while `state.open` is false. The same
+holds for what a `map` in braces returns for each entry.
+
+Two results differ from React. A boolean shows as `true` or `false`, so write
+`{state.open ? "yes" : "no"}`. `{state.count && state.title}` shows nothing for
+a count of 0, where React shows the 0.
+
+A list of texts, numbers or booleans in braces shows them one after the other,
+with nothing between them. An entry that is absent or `null` adds nothing. A
+row, a record, a `Map` or a `Set` cannot stand in braces, nor can a list of
+instances that is no `map`. Write the field to show, or a `map` that says what
+to show of each entry.
 
 The instance can use any pattern that exports the declared fields and a
 `[UI]`. Its controls work as on its own page, except for shared editors and
@@ -907,9 +1037,14 @@ export default pattern((state: PatternState<State>) => ({
 out the group `zone`, so its type is `string | undefined`. Write the number of
 a group as a constant.
 
-A regular expression reads a text of at most 4,096 UTF-16 code units, and a
-longer one ends the event. Split it first, for example by lines with
-`text.split("\n")`.
+A regular expression can search a long text. Its cost grows with the length of
+the text, also for an expression such as `/(a|ab)*c/`, for which other engines
+need a time that grows much faster. A handler can search about 100,000
+characters once, or a shorter text more often. In a longer text the event ends
+with the limit `fuel` and stores nothing: [Read a long text in several
+events](#read-a-long-text-in-several-events). `matchAll`, `match` with the flag
+`g` and `split` give at most 4,096 matches or parts, and a text with more ends
+the event.
 
 `??` keeps `null`. For the array of all matched texts write
 `text.match(/a/g) || []`. After `?.` use `??`, as in
@@ -1035,6 +1170,19 @@ reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
 the home of a person without a home reads as `undefined`.
 
+A handler can read a `PerSession` list and store what it finds there, as in
+`s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
+of the list to the server, with the fields that the handler reads. A long list
+or long texts can therefore make a press too large. It then changes nothing, and
+the person sees `budget`. A press is also refused if the handler reads a list
+with a value that not everybody may read, or stores a reference to a row of the
+list. Store the texts and numbers of the row instead. If a handler reads a
+stored value as well, as in `s.count = s.count + 1`, the page can lose what the
+handler changes in the list. Change the list in a handler that reads no stored
+value. A page cannot show a `PerSession` list of objects yet: in a view it has
+no rows, and its length is 0. Keep a list that people need to see in a `PerUser`
+field.
+
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
 handler can give it a value in `push` or assign it later. The value then belongs
@@ -1056,9 +1204,9 @@ is an offer of another type, or one that this person may not read, either wish
 is unavailable. An expression that uses it then shows nothing, and the rest of
 the page stays. That also holds for a comparison with `undefined`. To show
 something else, ask `isUnavailable` first, and offer to make a profile only
-where the wish reads as `undefined`. If the page shows a list whose `filter`
-uses the wish, the whole page is refused. Show such a list only where
-`isUnavailable` is false:
+where the wish reads as `undefined`. A list whose `filter`
+uses the wish shows "This list is not available." instead. Show such a list only
+where `isUnavailable` is false:
 
 ```tsx
 // Shown at module scope.
@@ -1134,6 +1282,16 @@ menu while each tab keeps separate notes. Leave the notes out of the request.
 If the question or answer needs to stay in one tab, these calls do not
 support that. Moving the question to `PerUser` makes it follow the person
 across tabs. Scope alone does not set confidentiality.
+
+A request can read what another instance exports, as in
+`generateText({ prompt: s.menu.title })`. That instance can be in another space.
+If that space is on another server, this is not supported yet, and the request
+stays pending. The values keep their labels. A value from another space is also
+labeled with the people who may read that space, unless everyone may. If a label
+does not let the service have the value, nothing is sent, and the `error` of the
+request is `Denied`. A viewer who may not read the value causes no request, and
+the view that shows the answer is unavailable to them. The compiler does not
+support `isUnavailable` inside a request yet.
 
 **Model requests for each row.** Call `generateText` or `generateObject` in a
 `map` over stored rows to ask one question for each row. To keep the answers,
@@ -1295,6 +1453,9 @@ not bind it. Unless something else on the page needs the server to compose it,
 the browser does. The browser cannot resolve a wish, so each wish that a part of
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
+If the browser composes a page that also has a text editor, the place of an
+optional instance from a stored reference stays empty. Where the server composes
+the page, a text editor makes no difference.
 
 Declare the wish on the page and pass its value to the part to avoid this
 limitation.
@@ -1682,7 +1843,7 @@ call gets the `error` `creator-lost-access`. It keeps the error, because an
 event that was refused is not tried again. Other events are sent once the
 creator has access. A creator who can no longer write to the space also stops
 the `agent` calls of the instance and the calls in the scope of a person, with
-the error `policy`. To go on without the creator, another person makes a new
+the error `role`. To go on without the creator, another person makes a new
 instance.
 
 An order can be private to some members, so that the creator may not read it.
@@ -1712,6 +1873,168 @@ Write the callback so that this does not stop the other rows:
   250. Orders that not every reader of the list may see are done last, with the
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
+
+## Read a long text in several events
+
+One event has a fixed amount of work, its fuel, and stores nothing if it needs
+more. To read a text that is longer than one event can search, store the text
+and how far it is read. `once` then sends an event for each part:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  text: Default<string, "">;
+  imports: Default<number, 0>;
+  from: Default<number, 0>;
+  links: Default<{ url: string }[], []>;
+}
+
+/**
+ * The least and the most UTF-16 code units of a part. The longest text that a
+ * field can hold has 27 parts of the least size.
+ */
+const LEAST = 40_000;
+const MOST = 50_000;
+
+const load = handler<{ text: string }, State>(({ text }, s) => {
+  s.text = text;
+  s.imports += 1;
+  s.from = 0;
+});
+
+const readPart = handler<{ from: number }, State>(({ from }, s) => {
+  // Everyone who may write can call a verb, so it checks what it is sent.
+  if (from !== s.from) return;
+  let part = s.text.slice(from, from + MOST);
+  if (from + part.length < s.text.length) {
+    // A part must not cut a link, so end it after the last space or line end.
+    const words = part.slice(LEAST).match(/^[\s\S]*\s/);
+    if (words === null) throw new Error("A word is too long for one part");
+    part = part.slice(0, LEAST + words[0].length);
+  }
+  for (const link of part.matchAll(/https?:\/\/\S+/g)) {
+    s.links.push({ url: link[0] });
+  }
+  s.from = from + part.length;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const next = readPart(s);
+  const size = s.text.length;
+  const reading = once(
+    next,
+    s.from < size ? { from: s.from } : undefined,
+    { imports: s.imports, from: s.from },
+  );
+  return {
+    load: load(s),
+    next,
+    [UI]: (
+      <section>
+        <p>
+          {reading.error !== undefined
+            ? `The import stopped: ${reading.error}`
+            : s.from < size
+            ? `Read ${s.from} of ${size} characters`
+            : "Everything is read"}
+        </p>
+        <ul>{s.links.map((link) => <li>{link.url}</li>)}</ul>
+      </section>
+    ),
+  };
+});
+```
+
+- **The key names the import and the part.** The third argument of `once` is the
+  key, and one event is sent for each key. With the position alone, a second
+  text would never be read, because an event for position 0 was sent before.
+- **At most 32 events may follow one another** after one change. The next one is
+  refused, `reading.error` is `budget`, and what the others stored stays. It is
+  not tried again, so the page would say "Read 640000 of 900000 characters" for
+  ever if it did not show the error. Choose the least size of a part so that
+  the longest text needs fewer than 32. A text has at most 1,048,576 UTF-16 code
+  units, the unit that `length` counts: an emoji counts as two or more.
+- **A part ends after a space or a line end.** Otherwise it could cut a link,
+  and half of the link would be stored. Where the last 10,000 characters of a
+  part have neither, the handler throws, and `reading.error` is `handler`.
+- **Each event is stored on its own.** Readers see the parts arrive, and a
+  failure in a later part does not take back an earlier one. A second text that
+  arrives during the reading replaces the first, and the links that were found
+  stay.
+
+An answer from outside starts the count again. So a pattern can read any number
+of pages, each of which names the next one:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  fetchJson,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Page {
+  subjects: string[];
+  next?: number;
+}
+
+interface State {
+  imports: Default<number, 0>;
+  page: Default<number, 0>;
+  mails: Default<{ subject: string }[], []>;
+}
+
+const start = handler<void, State>((_, s) => {
+  s.imports += 1;
+  s.page = 1;
+});
+
+const save = handler<{ at: number; page: Page }, State>(({ at, page }, s) => {
+  if (at !== s.page) return;
+  for (const subject of page.subjects) s.mails.push({ subject });
+  s.page = page.next ?? 0;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const next = save(s);
+  const answer = fetchJson<Page>({
+    url: s.page > 0 ? `/mails?import=${s.imports}&page=${s.page}` : undefined,
+  });
+  const saving = once(
+    next,
+    answer.result !== undefined
+      ? { at: s.page, page: answer.result }
+      : undefined,
+    { imports: s.imports, page: s.page },
+  );
+  return {
+    start: start(s),
+    next,
+    page: s.page,
+    count: s.mails.length,
+    problem: answer.error ?? saving.error ?? "",
+  };
+});
+```
+
+Each `once` sends at most 64 events in a second. If more pages arrive, the rest
+goes on by itself in the next seconds. After a page that failed, `answer.error`
+stays until the request is sent again: when it changes, when the time in
+`freshness_interval_ms` has passed if you set it, or after the server has removed
+the stored answer. If a page names itself or an earlier one as the next, the
+import ends there, because `once` sends one event for each key.
 
 ## Name requests, searches and pattern references
 
@@ -1759,6 +2082,16 @@ same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
 on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
 the date and item list are the two strings under review. Show each disclosed
 value in the same template.
+
+In a list, the event can also send other fields of the item that the control is
+in. An example is `onClick={() => reserve({ price: slot.price })}` on a control
+that discloses `slot.name`. If the price is another one when the event arrives,
+the press is refused, and the person is told that the page changed. A handler
+reads its state when the event arrives, so it can find a newer value there. Send
+in the event what the person decided on. If the exact value matters to them,
+disclose it too. A press right after typing waits in the page, and only what the
+control discloses is fixed at that moment.
+
 `TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
 independently of any restriction on which handler writes the field.
 
@@ -2079,6 +2412,12 @@ export default pattern((s: PatternState<State>) => ({
 - A coordinate or a size is a number, as in `cx={6}`, or a text, as in
   `width="50%"`. `opacity`, `fill-opacity` and `stroke-opacity` are from 0 to 1.
 - `fill` and `stroke` take a color name or a color such as `#27476b`.
+- `transform` takes up to eight of `translate(x y)`, `scale(x y)` and
+  `rotate(degrees x y)`, with numbers that have no unit, as in
+  `` <g transform={`translate(${x} ${y}) rotate(-45)`}> ``. The second number of
+  `translate` and `scale` and the center of `rotate` can be left out. To animate
+  a turn, put the drawing in an element with a
+  [`transform` style](style.md#turn-move-and-scale).
 - The compiler refuses a literal that the attribute does not accept. If a
   computed value is not accepted, the browser leaves out that one attribute and
   names it in the console.
@@ -2167,7 +2506,7 @@ export const shares = test("shares a count", (t) => {
     owner.sees(app.count, 0),
     writer.presses(button("Add batch")),
     reader.sees(app.count, 1),
-    reader.sends(app.add, undefined).refused("policy"),
+    reader.sends(app.add, undefined).refused("role"),
     reader.sees(app.count, 1),
   ];
 });
@@ -2205,7 +2544,7 @@ cf read "$app/count"
 Keep `root.lock` with the entry. The save also writes `root.lock.revisions`,
 which lets the next save from this directory refuse to overwrite someone
 else's. Leave that file out of version control. An upgrade changes every instance of that
-lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
+lineage in the space, except the instances that a handler created. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a
@@ -2214,5 +2553,10 @@ for revision guards and examples.
 
 An entry with `interface:` in its name is what the pattern declares of another
 one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
-that type. Pass `--rename` for these entries, because an existing connection has
-their ID. After `--retire`, the save is refused while an instance is connected.
+that type. If an update changes one such entry, it keeps its ID and there is
+nothing to confirm. If it changes several at once, confirm which new entry
+continues which earlier one with `--rename exports:OLD=NEW`. That can happen with
+one type too, because the entry of a type also changes with each such type inside
+it. The entries of the type's verbs and policies follow by their names, so a verb
+with a new name gets a new ID. An existing connection has the ID of the type, so
+after `--retire` the save is refused while an instance is connected.

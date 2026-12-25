@@ -734,6 +734,21 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     export function probe() { return twice(twice(twice(1)) + twice(1)); }`,
     12,
   ),
+  "functions that end with a change": admitted(
+    `const add = (list: number[], n: number) => list.push(n);
+    const note = (seen: Set<number>, n: number) => seen.add(n);
+    const both = (list: number[], seen: Set<number>, n: number) => {
+      note(seen, n);
+      return add(list, n);
+    };
+    export function probe() {
+      const list = [3], seen = new Set<number>();
+      const length = both(list, seen, 4);
+      both(list, seen, 4);
+      return { length, list, seen: seen.size };
+    }`,
+    { length: 2, list: [3, 4, 4], seen: 1 },
+  ),
   "array index": expression(
     "[value[1] ?? 0, value[5] ?? 0]",
     [4, 0],

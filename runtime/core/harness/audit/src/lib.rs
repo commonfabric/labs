@@ -187,7 +187,7 @@ fn session(
     let reports = files::lines::<TerminalReport>(&take("reports.jsonl")?)?;
     let usage: UsageLedger = files::decode(&take("usage.json")?)?;
     require(
-        matches!(snapshot.schema.revision, 2..=7)
+        matches!(snapshot.schema.revision, 2..=8)
             && matches!(handles.schema.revision, 1 | 2)
             && usage.schema == Stamp::current()
             && handles.session == snapshot.session

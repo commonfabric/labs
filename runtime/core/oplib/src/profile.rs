@@ -47,6 +47,9 @@ pub enum Shape {
     Record(&'static [Shape]),
     Either(&'static Shape, &'static Shape),
     RegExpGroups,
+    /// The first argument of the operation. The result leaves it out, so that a
+    /// caller can share the value that it has.
+    Input,
 }
 
 /// Whether the operation requires a regexp literal and a particular global flag.
@@ -189,7 +192,7 @@ const TEST_NUMBER: Shape = Either(&Number, &Optional(&Number));
 const OPTIONAL_STRING: Shape = Optional(&String);
 const STRINGS: Shape = Array(&String);
 #[cfg(feature = "text")]
-const MATCH: Shape = Record(&[Array(&OPTIONAL_STRING), Number, String, RegExpGroups]);
+const MATCH: Shape = Record(&[Array(&OPTIONAL_STRING), Number, Input, RegExpGroups]);
 
 macro_rules! profile {
     ($(

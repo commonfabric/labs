@@ -100,18 +100,18 @@ const DROPPED: &[(&str, &str)] = &[
 ];
 
 /// The revision that a save replaces, and the ID of the save's event.
-struct Saved {
+pub(super) struct Saved {
     revision: u64,
     id: u8,
 }
 
-const FIRST_SAVE: Saved = Saved {
+pub(super) const FIRST_SAVE: Saved = Saved {
     revision: 1,
     id: 21,
 };
 
 /// Saves the next revision.
-async fn upgrade(
+pub(super) async fn upgrade(
     owner: &mut Socket,
     space: [u8; 32],
     source: String,

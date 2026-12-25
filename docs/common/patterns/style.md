@@ -140,12 +140,33 @@ these limits:
 
 - Write `var(--name)` without a fallback. The host puts a theme around every
   pattern, so each published variable has a value.
-- `background`, `position`, `z-index`, `cursor` and `transition` accept literal
-  values only. For a themed fill use `background-color`.
+- `background`, `position`, `z-index`, `cursor`, `transition`, `transform` and
+  `transform-origin` take no variable. A value that the pattern computes, such
+  as `rotate(${s.turns * 45}deg)`, is fine. For a themed fill use
+  `background-color`.
 - A value given to `cf-theme` must be self-contained. An entry that holds a
   function that loads a resource, such as `url(...)`, a `;` or an escape is
   ignored. The enclosing theme supplies that entry, or the default theme where
   there is none.
+
+### Turn, move and scale
+
+`transform` takes up to eight of `translate`, `translateX`, `translateY`,
+`scale`, `scaleX`, `scaleY` and `rotate`, fixed or computed. A length is written
+as in `left`, and an angle in `deg`, `turn` or `rad`. `transform-origin` takes
+one or two keywords, lengths or percentages. Of two, write the horizontal one
+first, as in `left 20px`. Two keywords can have either order.
+
+```tsx
+<div style="transform:rotate(45deg);transition:transform 0.6s">handle</div>;
+```
+
+Let an angle grow past `360deg` to go on turning in the same direction. For a
+person who prefers reduced motion, the new position appears at once. A shape
+takes the attribute `transform` in the notation of
+[drawings](compiled.md#vector-graphics).
+
+### Refused declarations
 
 Where a refused declaration is reported depends on its cause:
 

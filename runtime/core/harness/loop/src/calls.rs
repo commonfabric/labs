@@ -3,13 +3,13 @@
 //! AGENT-27 to AGENT-38, AGENT-47, AGENT-51, AGENT-53).
 
 use harness_records::{
-    Attachment, Awaited, CallContext, CallId, CallInFlight, Check, Class, Content, Cut, Decision,
-    DecisionBasis, DescribedTool, Disposition, EffectClass, Ending, EnforcementMode, EventBody,
-    FinishInput, HELD_KIND, HandleSource, HeldValue, Label, LabelRole, LimitName, LoopClass,
-    LoopTool, ModelView, Notice, NoticeBody, Owed, Referent, ReportProgressInput, ResponseId,
-    ShownOutcome, ShownView, Span, Subject, Timestamp, ToolCallOutcome, ToolCallRaw,
-    ToolCallRecord, ToolDescribed, ToolEffect, ToolOutcome, TrustKind, UsageRecord, Verdict,
-    run::ComparedLabel, usage::UsageSource,
+    Attachment, Awaited, CallContext, CallId, CallInFlight, Check, Class, Content, Cut,
+    DEFAULT_CHILD_RUNS_AT_ONCE, Decision, DecisionBasis, DescribedTool, Disposition, EffectClass,
+    Ending, EnforcementMode, EventBody, FinishInput, HELD_KIND, HandleSource, HeldValue, Label,
+    LabelRole, LimitName, LoopClass, LoopTool, ModelView, Notice, NoticeBody, Owed, Referent,
+    ReportProgressInput, ResponseId, ShownOutcome, ShownView, Span, Subject, Timestamp,
+    ToolCallOutcome, ToolCallRaw, ToolCallRecord, ToolDescribed, ToolEffect, ToolOutcome,
+    TrustKind, UsageRecord, Verdict, run::ComparedLabel, usage::UsageSource,
 };
 use serde_json::{Value, json};
 
@@ -283,16 +283,55 @@ fn ceiling_decision(
 impl Run {
     /// Handles the calls of the last response that have no outcome, in the
     /// order the response gives. Reads that may run beside others run at
-    /// the same time. A call that is not such a read starts after every
-    /// earlier call has an outcome, and where it is not a read its outcome
-    /// is durable before the next call starts. Every outcome is durable when
-    /// this returns (AGENT-13, AGENT-46).
+    /// the same time, and so do child runs that only read. A call that is
+    /// neither starts after every earlier call has an outcome, and where it
+    /// is not a read its outcome is durable before the next call starts.
+    /// Every outcome is durable when this returns (AGENT-13, AGENT-46).
     pub(crate) async fn calls(&mut self) -> Step<()> {
         let Some(head) = self.head() else {
             return Ok(());
         };
+        let mut group = Vec::new();
+        let handled = self.handle(&head, &mut group).await;
+        // The providers of a child that was planned and not started are open.
+        for prepared in group {
+            if let Action::Delegate(plan) = prepared.action {
+                self.abandon_child(*plan).await;
+            }
+        }
+        handled
+    }
+
+    /// Whether `call` may be looked up while `group` waits to run. A read can
+    /// withdraw a later command, so a call that could write waits for every
+    /// read before it, also where its class depends on its input. Child runs
+    /// go on beside each other only, as many as the profile allows.
+    fn joins(&self, group: &[Prepared], call: &ResponseCall) -> bool {
+        let children = group
+            .iter()
+            .filter(|held| matches!(held.action, Action::Delegate(_)))
+            .count();
+        let Some(tool) = self.live.tool(&call.tool) else {
+            return false;
+        };
+        if matches!(tool.source, Source::Loop(LoopTool::Delegate)) {
+            let at_once = self
+                .live
+                .profile()
+                .child_runs_at_once
+                .unwrap_or(DEFAULT_CHILD_RUNS_AT_ONCE);
+            let reads = group
+                .iter()
+                .any(|held| matches!(held.action, Action::Invoke { .. }));
+            return !reads && children < at_once.get() as usize;
+        }
+        children == 0 && tool.descriptor.concurrent && tool.descriptor.effect == ToolEffect::Read
+    }
+
+    /// Handles the open calls. On an error, `group` holds the calls that
+    /// were prepared and not run.
+    async fn handle(&mut self, head: &Head, group: &mut Vec<Prepared>) -> Step<()> {
         let limit = self.live.profile().limits.tool_calls;
-        let mut group: Vec<Prepared> = Vec::new();
         let mut synced = false;
         for (ordinal, call) in self.open() {
             if self.state.finish.is_some() {
@@ -302,20 +341,14 @@ impl Run {
             // A canceled run takes up what had started and starts nothing.
             self.check_running()?;
             if self.state.calls + group.len() as u64 >= limit {
-                self.settle(&head, group).await?;
+                self.settle(head, std::mem::take(group)).await?;
                 return Err(Stop::Fail(failure::limit(LimitName::ToolCalls)));
             }
-            // A read can withdraw a later command. Settle the group before
-            // looking up any call that could write, including ByInput tools.
-            if !group.is_empty()
-                && !self.live.tool(&call.tool).is_some_and(|tool| {
-                    tool.descriptor.concurrent && tool.descriptor.effect == ToolEffect::Read
-                })
-            {
-                self.settle(&head, std::mem::take(&mut group)).await?;
+            if !group.is_empty() && !self.joins(group, &call) {
+                self.settle(head, std::mem::take(group)).await?;
                 self.check_running()?;
             }
-            let prepared = self.prepare(&head, ordinal, call, self.resumed).await?;
+            let prepared = self.prepare(head, ordinal, call, self.resumed).await?;
             let read = prepared.effect == Some(EffectClass::Read);
             let beside = match &prepared.action {
                 Action::Done(_) => true,
@@ -325,26 +358,23 @@ impl Run {
                         .as_ref()
                         .is_some_and(|tool| tool.descriptor.concurrent)
                 }
-                Action::Loop(_) | Action::Delegate(_) => false,
+                Action::Loop(_) => false,
+                Action::Delegate(_) => read,
             };
             if beside {
                 group.push(prepared);
                 continue;
             }
-            if let Err(stop) = self.settle(&head, std::mem::take(&mut group)).await {
-                if let Action::Delegate(plan) = prepared.action {
-                    self.abandon_child(*plan).await;
-                }
-                return Err(stop);
-            }
-            self.settle(&head, vec![prepared]).await?;
+            let earlier = std::mem::replace(group, vec![prepared]);
+            self.settle(head, earlier).await?;
+            self.settle(head, std::mem::take(group)).await?;
             if !read {
                 self.sync().await?;
                 synced = true;
                 self.resumed = false;
             }
         }
-        self.settle(&head, group).await?;
+        self.settle(head, std::mem::take(group)).await?;
         self.resumed = false;
         if synced { Ok(()) } else { self.sync().await }
     }
@@ -360,7 +390,7 @@ impl Run {
     }
 
     /// Checks again between calls that can finish in the same poll.
-    fn check_running(&self) -> Step<()> {
+    pub(crate) fn check_running(&self) -> Step<()> {
         if self.flight.canceled.is_canceled() {
             return Err(Stop::Cancel);
         }
@@ -433,7 +463,7 @@ impl Run {
             let returned = match prepared.action {
                 Action::Delegate(plan) => {
                     prepared.action = Action::Done(Shown::ok(""));
-                    match Box::pin(self.run_child(&mut prepared, *plan, true)).await {
+                    match Box::pin(self.close_child(&mut prepared, *plan)).await {
                         Ok(done) => Some(done),
                         Err(Stop::Store(failure)) => return Err(Stop::Store(failure)),
                         Err(_) => None,
@@ -1113,25 +1143,17 @@ impl Run {
         head: &Head,
         group: &mut [Prepared],
     ) -> (Vec<Option<Performed>>, Option<Stop>) {
+        if group
+            .iter()
+            .any(|prepared| matches!(prepared.action, Action::Delegate(_)))
+        {
+            return Box::pin(self.run_children(group)).await;
+        }
         // A tool of the loop changes the run's own state, so it runs alone.
         if let [prepared] = group
-            && matches!(prepared.action, Action::Loop(_) | Action::Delegate(_))
+            && let Action::Loop(tool) = prepared.action
         {
-            let performed =
-                match std::mem::replace(&mut prepared.action, Action::Done(Shown::ok(""))) {
-                    Action::Loop(tool) => self.perform_loop(tool, prepared),
-                    Action::Delegate(plan) => match self.check_running() {
-                        Ok(()) => Box::pin(self.run_child(prepared, *plan, false)).await,
-                        Err(stop) => {
-                            self.abandon_child(*plan).await;
-                            Err(stop)
-                        }
-                    },
-                    Action::Done(_) | Action::Invoke { .. } => {
-                        Err(Stop::Fail(failure::corrupt("a call changed while it ran")))
-                    }
-                };
-            return match performed {
+            return match self.perform_loop(tool, prepared) {
                 Ok(done) => (vec![Some(done)], None),
                 Err(stop) => (vec![None], Some(stop)),
             };

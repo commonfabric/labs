@@ -115,6 +115,8 @@ impl Signature<'_, '_> {
                     false
                 }
             }
+            // Each operation with such a part has a text as its first argument.
+            (Shape::Input, _) => self.matches(id, Shape::String)?,
             (Shape::Array(item), TypeDef::Array { element }) => self.matches(*element, *item)?,
             (Shape::Optional(inner), TypeDef::Optional { value }) => {
                 self.matches(*value, *inner)?

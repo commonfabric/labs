@@ -4,7 +4,7 @@ import { takeActivation } from "@commonfabric/ui-handles";
 import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
 import { PendingSigns } from "./signs.ts";
-import { PendingEdits, reportsEntry } from "./editing.ts";
+import { PendingEdits } from "./editing.ts";
 import { bindLink } from "./links.ts";
 import {
   bindGuest,
@@ -33,6 +33,7 @@ import { bindPicker, type FileSession, fileWriter } from "./files.ts";
 import type { HoleId, TemplateDef, TemplateKey, ValueShape } from "./ir.ts";
 import { namedWriter, restoreNames } from "./names.ts";
 import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
+import { svgNamespace } from "./svg.ts";
 import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
 import { type UrlParameters, urlParameterWriter } from "./url-parameter.ts";
 
@@ -148,6 +149,26 @@ interface Region extends MountSlot {
   selection?: { readonly arm: number | undefined };
 }
 
+/**
+ * Stands in the place of a list that could not be computed (VIEW-79). A drawing
+ * and a selection show text only in an element of their own.
+ */
+function failedList(host: DomHost, parent: DomNode, drawing: boolean): DomNode {
+  const text = host.createTextNode("This list is not available.");
+  const { localName } = parent as Partial<DomElement>;
+  const choices = localName === "select" || localName === "optgroup";
+  if (!choices && (!drawing || localName === "text" || localName === "tspan")) {
+    return text;
+  }
+  const element = choices
+    ? host.createElement("option")
+    : host.createElementNS(svgNamespace, "text");
+  if (choices) element.setAttribute("disabled", "");
+  else element.setAttribute("y", "1em");
+  element.insertBefore(text, null);
+  return element;
+}
+
 interface List {
   readonly windowId: number;
   readonly anchor: DomNode;
@@ -156,6 +177,9 @@ interface List {
   readonly drawing: boolean;
 
   readonly items: Map<ListKey, Mounted>;
+
+  /** What the page shows in the place of a list that failed. */
+  notice?: DomNode;
 }
 
 interface Mounted {
@@ -359,7 +383,7 @@ export interface RendererOptions {
     change: Extract<Change, { kind: "SlotError" }>,
   ) => void;
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
-  /** Receives rejected writes that waited for a composition or an answer. */
+  /** Receives rejected writes that waited for a composition, a report or an answer. */
   readonly onDeferredIssue?: (issue: SinkIssue) => void;
 
   readonly components?: ComponentBindingRegistry;
@@ -420,7 +444,10 @@ export class Renderer {
     this.#document = document;
     this.#pendingDisplays = new PendingDisplays(document, root);
     this.#pendingSigns = new PendingSigns(document, root);
-    this.#pendingEdits = new PendingEdits(() => this.#writeDeferred());
+    this.#pendingEdits = new PendingEdits(
+      () => this.#writeDeferred(),
+      (element) => this.#text(element),
+    );
     this.#observeTransitions = observeTransitions(document);
     this.#root = root;
     this.#options = options;
@@ -596,6 +623,18 @@ export class Renderer {
           report,
           gesture,
         );
+      }
+      case "ListReason": {
+        const list = this.#list(change.list);
+        const parent = list?.anchor.parentNode;
+        if (!list || !parent) return "unknown-target";
+        list.notice?.parentNode?.removeChild(list.notice);
+        list.notice = undefined;
+        if (change.reason === "failed") {
+          list.notice = failedList(this.#document, parent, list.drawing);
+          parent.insertBefore(list.notice, list.anchor);
+        }
+        return;
       }
       case "ListInsert":
       case "ListMove":
@@ -1294,9 +1333,13 @@ export class Renderer {
   #displayed(mounted: Mounted, hole: HoleId, pressed: DomNode): unknown {
     const [edited] = this.#entries(mounted, [hole], pressed);
     if (!edited) return mounted.shown.get(hole);
-    const { node } = edited;
-    return this.#options.components?.readText?.(node as DomElement) ??
-      Reflect.get(node, "value");
+    return this.#text(edited.node as DomElement);
+  }
+
+  /** Reads the text or value that a control shows. */
+  #text(element: DomElement): unknown {
+    return this.#options.components?.readText?.(element) ??
+      Reflect.get(element, "value");
   }
 
   /** Writes the core's value into each control that shows a superseded one. */
@@ -1311,7 +1354,7 @@ export class Renderer {
     }
   }
 
-  /** Returns whether a value could replace newer text of a control. */
+  /** Returns whether a value could replace text that only the page knows. */
   #isOlder(writer: HoleWriter, gesture?: RenderEvent): boolean {
     const waiting = this.#deferredWrites.has(writer);
     return writer.editingValue &&
@@ -1516,6 +1559,7 @@ export class Renderer {
       if (event.type === "cf-submit") event.preventDefault();
       return;
     }
+    if (this.#pendingEdits.repeats(element, event.type)) return;
 
     const handles = Object.fromEntries(handleNames.map((name) => {
       const result = this.#options.components?.readHandle?.(
@@ -1566,8 +1610,7 @@ export class Renderer {
       handles,
       ...(payloadNames.length > 0 ? { payload } : {}),
     };
-    const edited = reportsEntry(element, event.type);
-    this.#pendingEdits.capture(gesture, edited ? element : undefined);
+    this.#pendingEdits.capture(gesture, element);
     if (
       reviewed ? takeActivation(event) : event.isTrusted &&
         ["click", "keydown", "keyup", "submit"].includes(event.type)

@@ -668,6 +668,36 @@ describe("a press on a reviewed control", () => {
     expect(f.refusals).toEqual([]);
   });
 
+  it("shows the newer value after a refusal when the person restored the text", async () => {
+    await using f = await page([0], "change");
+    f.deliver({ 0: "mine" });
+    f.type("mine!");
+    f.type("mine");
+    f.deliver({ 0: "theirs" });
+    await f.press();
+    expect(f.sent).toEqual([]);
+    expect(f.refusals).toHaveLength(1);
+    expect(f.field.value).toBe("theirs");
+    await f.press();
+    f.expectSigned(f.sent[0], { 0: "theirs" });
+  });
+
+  it("waits for the answer to a text that the person restored", async () => {
+    await using f = await page([0], "change");
+    f.predictions.push([setHole(1, 0, "Hello")]);
+    f.type("Hello");
+    f.leave();
+    await f.settled();
+    f.type("Hello!");
+    f.type("Hello");
+    await f.press();
+    expect(f.sent).toHaveLength(1);
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    expect(f.sent).toHaveLength(2);
+    f.expectSigned(f.sent[1], { 0: "Hello" });
+    expect(f.refusals).toEqual([]);
+  });
+
   it("waits for the answer to typed text, with the later letters", async () => {
     await using f = await page();
     f.type("Hello");

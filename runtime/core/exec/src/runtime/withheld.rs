@@ -112,6 +112,11 @@ impl Withheld {
     pub fn read(&self) -> Option<Source> {
         self.read.get()
     }
+
+    /// Returns what [`Self::read`] does, and starts to record anew.
+    pub fn take_read(&self) -> Option<Source> {
+        self.read.take()
+    }
 }
 
 #[cfg(test)]
@@ -133,5 +138,7 @@ mod tests {
         withheld.clone().read_member(&title(open));
         withheld.read_member(&title(held));
         assert_eq!(withheld.read(), Some([8; 32]));
+        assert_eq!(withheld.take_read(), Some([8; 32]));
+        assert_eq!(withheld.read(), None);
     }
 }

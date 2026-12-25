@@ -4947,6 +4947,7 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
+        (StringSplit, LibraryOp::String("split")),
         (StringSubstring, LibraryOp::String("substring")),
         (StringCharAt, LibraryOp::String("charAt")),
         (StringIndex, LibraryOp::String("index")),
@@ -4958,7 +4959,13 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringIncludes, LibraryOp::String("includes")),
         (StringStartsWith, LibraryOp::String("startsWith")),
         (StringEndsWith, LibraryOp::String("endsWith")),
+        (RegExpMatch, LibraryOp::RegExp("match")),
+        (RegExpMatchAll, LibraryOp::RegExp("matchAll")),
         (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
+        (
+            ArrayIncludes,
+            LibraryOp::Collection(Family::Array, "includes"),
+        ),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
         (
             ArrayToSorted,

@@ -214,6 +214,15 @@ impl FactoredLabel {
         }
     }
 
+    /// Whether access depends only on the reader, and on no time and no policy
+    /// that is evaluated for each read.
+    pub fn is_static(&self) -> bool {
+        self.static_label().is_some_and(|label| {
+            let mut atoms = label.confidentiality.iter().flatten();
+            !atoms.any(|a| matches!(a, Atom::ModulePolicy(_) | Atom::SpaceReader { .. }))
+        })
+    }
+
     pub(crate) fn static_label(&self) -> Option<&Label> {
         (self.exchange_units.is_empty() && !needs_time(self.confidentiality()))
             .then_some(&self.plain)
@@ -406,6 +415,34 @@ mod tests {
             ExchangeUnit::new(vec![], vec![], mixed),
         ] {
             assert_eq!(unit, Err(KernelFault::InvalidExpiryClause));
+        }
+    }
+
+    #[test]
+    fn a_label_is_static_without_a_time_or_a_policy() {
+        let person = Atom::User("alice".into());
+        let reader = Atom::SpaceReader {
+            space: [3; 32],
+            principal: "alice".into(),
+        };
+        let policy = Atom::ModulePolicy(Box::new(crate::PolicyRef {
+            module: [1; 32],
+            symbol: "rules".into(),
+            digest: [2; 32],
+            space: [3; 32],
+        }));
+        for (atom, expected) in [
+            (person, true),
+            (Atom::Expires(5), false),
+            (reader, false),
+            (policy, false),
+        ] {
+            let label = Label {
+                confidentiality: vec![vec![atom]],
+                ..Default::default()
+            };
+            let label = FactoredLabel::try_from(label).unwrap();
+            assert_eq!(label.is_static(), expected, "{label:?}");
         }
     }
 
