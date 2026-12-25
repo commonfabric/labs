@@ -24,7 +24,7 @@ type State = {title: Default<string, "">};
 export const Page = pattern((s: PatternState<State>) => ({title: s.title, greeting: "hello"}));
 "#;
 
-/// Saves `text` in `space` as version `number`.
+/// Saves `text` in `space` as version `number`. A draft has the number zero.
 async fn save(
     host: &mut Host,
     space: SpaceId,
@@ -40,7 +40,7 @@ async fn save(
             lock: lock.map(|lock| lock.as_bytes().to_vec()),
         },
         condition: match number {
-            1 => Condition::First,
+            0 | 1 => Condition::First,
             _ => Condition::Revision(u64::from(number) - 1),
         },
         check: false,
@@ -153,7 +153,7 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
     let mut host = Host::start(root.path()).await;
     let source = host.create(None, 10).await;
     let draft = host.create(None, 9).await;
-    let draft = save(&mut host, draft, PAGE, None, 1).await;
+    let draft = save(&mut host, draft, PAGE, None, 0).await;
     let lineage = draft["lineage"].as_str().unwrap().to_owned();
     // An older compiler gives the plan of the release. It has another text, so
     // that this build does not give the plan that it refuses.
