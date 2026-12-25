@@ -731,6 +731,8 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
     enum Change {
         None,
         Row(RelationId, u8),
+        /// A row of another instance of the same lineage.
+        Sibling(RelationId, u8),
         Labeled(RelationId, u8),
         /// A commit that names no rows, after which the image is loaded again.
         Unnamed(RelationId, u8),
@@ -791,6 +793,7 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         (Change::Row(hidden, 3), 0, [0, 0, 2]),
         (Change::Row(REL, 4), 1, [1, 1, 3]),
         (Change::Row(hidden, 5), 2, [0, 0, 3]),
+        (Change::Sibling(REL, 14), 2, [0, 0, 3]),
         (Change::None, 2, [0, 0, 3]),
         // The row can be read in the second in which it expires.
         (Change::Row(hidden, 6), 100, [0, 0, 3]),
@@ -813,6 +816,17 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
                 )?;
                 core.bindings.roots.roles =
                     commonfabric_core_exec::roles::SpaceRoles::new(store.members());
+            }
+            Change::Sibling(relation, id) => {
+                let relation = key(&plan, relation);
+                let other = [9; 32];
+                let mut row = empty([id; 32], other, 0, &store.indexes(relation)?);
+                row.version = 1;
+                row.fields.insert(KEY.0, Stored::Int(i64::from(id)));
+                store.write(|w| w.upsert(relation, &row))?;
+                revision += 1;
+                changed.push((relation, [id; 32]));
+                core.bindings.revisions.change(relation, other, revision);
             }
             Change::Unnamed(relation, id) => {
                 write(&mut store, relation, id, None, 0)?;
