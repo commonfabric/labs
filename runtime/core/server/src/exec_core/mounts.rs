@@ -8,10 +8,14 @@ use crate::{
     http::web_view,
 };
 use commonfabric_core_exec::{
-    Datum, Reference, VerifiedPlan, World, client::projected, eval::OutputRow,
+    Datum, Reference, VerifiedPlan, World, cfc::Session, client::projected, eval::OutputRow,
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
-use std::{cell::Cell, collections::btree_map::Entry, rc::Rc};
+use std::{
+    cell::{Cell, OnceCell},
+    collections::btree_map::Entry,
+    rc::Rc,
+};
 
 /// Checked static leaves from one pass over a viewer's projection. The
 /// packed inputs carry resolved labels, including nested deadlines, across
@@ -120,6 +124,8 @@ impl Leaves {
 pub(crate) struct Member {
     pub hash: PlanHash,
     pub world: World,
+    /// The labels, session and display ceiling of the instance, if it has labels
+    /// of its own. Otherwise its values use the label dictionary of the page.
     pub context: Option<(
         LabelDictionary,
         commonfabric_core_exec::cfc::Session,
@@ -218,12 +224,7 @@ pub(crate) trait Source {
     /// Takes the end of the current period that `view` of a child plan reads. A
     /// member reports its own periods.
     fn expires(&mut self, plan: &ExecutablePlan, view: ViewId);
-    fn release(
-        &mut self,
-        plan: &ExecutablePlan,
-        audience: views::LinkAudience,
-        image: &mut views::Image,
-    );
+    fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image);
     fn deliver(
         &mut self,
         assets: &PlanAssets,
@@ -234,6 +235,32 @@ pub(crate) trait Source {
     fn places(&mut self) -> &mut Places;
 }
 
+/// The viewer's session with the members of the space, for the parts of a page.
+/// Its labels belong to one label dictionary, so only the patterns that share the
+/// dictionary share the session.
+pub(crate) struct Roster<'a> {
+    open: &'a dyn Fn(&LabelDictionary) -> Option<Session>,
+    session: OnceCell<Option<Session>>,
+}
+
+impl<'a> Roster<'a> {
+    pub fn new(open: &'a dyn Fn(&LabelDictionary) -> Option<Session>) -> Self {
+        Self {
+            open,
+            session: OnceCell::new(),
+        }
+    }
+
+    /// The same members, for patterns with another label dictionary.
+    fn unread(&self) -> Self {
+        Self::new(self.open)
+    }
+
+    fn session(&self, labels: &LabelDictionary) -> Option<&Session> {
+        self.session.get_or_init(|| (self.open)(labels)).as_ref()
+    }
+}
+
 fn has_slots(plan: &ExecutablePlan) -> bool {
     let mut templates = plan.templates.values();
     templates.any(|template| !projected::sites(&template.root).is_empty())
@@ -242,15 +269,14 @@ fn has_slots(plan: &ExecutablePlan) -> bool {
 /// Collects the windows of every slot on the page. A member that cannot be
 /// drawn leaves its own slot without one. Any other failure ends the page.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn collect<'a>(
+pub(crate) fn collect(
     source: &mut impl Source,
     eval: &Evaluator,
     request: &BrowserSubscription,
     display: &Clearance,
     image: &views::Image,
     labels: &mut LabelDictionary,
-    audience: views::LinkAudience,
-    with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
+    roster: &Roster,
 ) -> Option<()> {
     let trail = Trail::new(request.instance.as_slice().try_into().ok()?);
     walk(
@@ -262,14 +288,13 @@ pub(crate) fn collect<'a>(
         labels,
         0,
         &trail,
-        audience,
-        with_members,
+        roster,
         &mut Default::default(),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk<'a>(
+fn walk(
     source: &mut impl Source,
     eval: &Evaluator,
     request: &BrowserSubscription,
@@ -278,8 +303,7 @@ fn walk<'a>(
     labels: &mut LabelDictionary,
     parent: u32,
     trail: &Trail,
-    audience: views::LinkAudience,
-    with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
+    roster: &Roster,
     parts: &mut SharedParts,
 ) -> Option<()> {
     let host = eval.plan();
@@ -290,15 +314,7 @@ fn walk<'a>(
         Some(owners) => owners,
         None => projected::owners(eval, request, display.clone(), image, labels).ok()?,
     };
-    let mut audiences = BTreeMap::new();
     for (template, row) in owners {
-        let selected = *audiences.entry(template).or_insert_with(|| {
-            let path = crate::directory::application::review_path(host, request.view, template);
-            audience.for_mount(
-                host,
-                path.map_or_else(|| image.keys().map(|k| k.0).collect(), |(_, views)| views),
-            )
-        });
         let def = &host.templates[&template];
         for (slot, node) in projected::sites(&def.root).into_iter().enumerate() {
             let places = source.places();
@@ -313,8 +329,7 @@ fn walk<'a>(
                 (template, &row, slot),
                 node,
                 trail,
-                selected,
-                with_members,
+                roster,
                 parts,
             );
             if drawn.is_some() {
@@ -342,7 +357,7 @@ fn walk<'a>(
 /// Adds the window of one slot, and those of the slots inside it. A slot that
 /// has nothing to show gets none.
 #[allow(clippy::too_many_arguments)]
-fn mount<'a>(
+fn mount(
     source: &mut impl Source,
     eval: &Evaluator,
     request: &BrowserSubscription,
@@ -352,8 +367,7 @@ fn mount<'a>(
     (template, row, slot): (TemplateId, &OutputRow, usize),
     node: &TemplateNode,
     trail: &Trail,
-    selected: views::LinkAudience,
-    with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
+    roster: &Roster,
     parts: &mut SharedParts,
 ) -> Option<()> {
     let host = eval.plan();
@@ -504,7 +518,7 @@ fn mount<'a>(
                             None => Found::Failed,
                             Some(()) => {
                                 let session = if child.reads_space_members() {
-                                    with_members(labels)?
+                                    roster.session(labels)?
                                 } else {
                                     eval.session
                                 };
@@ -567,16 +581,25 @@ fn mount<'a>(
         }
         _ => return None,
     };
+    let own_labels = context.is_some();
     let (labels, session, display) = match &mut context {
         Some((dictionary, reader, ceiling)) => (dictionary, &*reader, &*ceiling),
         None => (&mut *labels, eval.session, display),
+    };
+    let own;
+    let roster = if own_labels {
+        own = roster.unread();
+        &own
+    } else {
+        roster
     };
     let verified = assets.entries.get(&hash)?.installed.verified();
     if verified.reads_membership() {
         source.membership();
     }
-    let session = if verified.reads_space_members() {
-        with_members(labels)?
+    // The session of an instance with labels of its own already has the members.
+    let session = if verified.reads_space_members() && !own_labels {
+        roster.session(labels)?
     } else {
         session
     };
@@ -668,7 +691,7 @@ fn mount<'a>(
     if let Some(((_, next), input)) = cache {
         next.remember(key, hash, view, input, &image);
     }
-    source.release(&verified, selected, &mut image);
+    source.release(&verified, &mut image);
     if member || dynamic {
         source.deliver(&assets, instance, hash, member)?;
     }
@@ -687,17 +710,7 @@ fn mount<'a>(
     }
     let trail = if member { next? } else { trail.application()? };
     walk(
-        source,
-        &child,
-        &sub,
-        display,
-        &image,
-        labels,
-        ordinal,
-        &trail,
-        selected,
-        with_members,
-        nested,
+        source, &child, &sub, display, &image, labels, ordinal, &trail, roster, nested,
     )
 }
 
@@ -1221,16 +1234,10 @@ impl Source for Windows<'_, '_> {
         self.demand.targets_read.insert(Target::Handle(id));
     }
 
-    fn release(
-        &mut self,
-        plan: &ExecutablePlan,
-        audience: views::LinkAudience,
-        image: &mut views::Image,
-    ) {
+    fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image) {
         // Different child plans can use identical view and field numbers.
         self.read.release_links(
             plan,
-            audience,
             image,
             &mut links::LinkWindow::default(),
             &mut self.demand.targets_read,
@@ -1332,7 +1339,7 @@ mod tests {
 
         fn expires(&mut self, _: &ExecutablePlan, _: ViewId) {}
 
-        fn release(&mut self, _: &ExecutablePlan, _: views::LinkAudience, _: &mut views::Image) {}
+        fn release(&mut self, _: &ExecutablePlan, _: &mut views::Image) {}
 
         fn deliver(&mut self, _: &PlanAssets, _: Id, _: PlanHash, _: bool) -> Option<()> {
             Some(())
@@ -1456,8 +1463,7 @@ export const Offer = pattern((_s:PatternState<{}>)=>({title:"Ada"}));
             &display,
             &image,
             &mut labels,
-            Default::default(),
-            &|_: &LabelDictionary| None,
+            &Roster::new(&|_| None),
         );
         assert!(collected.is_some());
         host
