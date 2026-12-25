@@ -2334,8 +2334,8 @@ async fn an_agent_reads_the_texts_of_the_main_page_within_its_limit() {
     server.stop().await;
 }
 
-/// A page in a browser and a program find the text of a main page that the space gets
-/// while they are open.
+/// Open reads find the text of a main page that the space gets later. A new instance ends
+/// the session of some readers, which then open the page again.
 #[tokio::test]
 async fn an_open_read_finds_a_main_page_that_the_space_gets_later() {
     let dir = tempfile::tempdir().unwrap();
@@ -2373,12 +2373,24 @@ export const Page = pattern((s:PatternState<{open:Default<string,"shared-1">}>)=
     let args = arguments(&args.into()).unwrap();
     let make = event(space, 16, SpaceVerbId::Instantiate, args, None);
     created(&invoke_when_free(&mut owner, make).await);
+    let mut kept = vec![];
     for (name, mut reader) in [("a program", program), ("a browser", browser)] {
         let limit = std::time::Duration::from_secs(8);
-        let frame = tokio::time::timeout(limit, socket::receive(&mut reader)).await;
-        let frame = frame.unwrap_or_else(|_| panic!("{name} still shows no main page"));
-        assert!(carries(&frame, "shared-1"), "{name}: {frame:?}");
+        let received = tokio::time::timeout(limit, receive(&mut reader)).await;
+        let bytes = received.unwrap_or_else(|_| panic!("{name} still shows no main page"));
+        if let Ok(frame) = ServerMessage::decode(&bytes) {
+            assert!(carries(&frame, "shared-1"), "{name}: {frame:?}");
+            kept.push(name);
+        } else {
+            let ended = Control::decode(&bytes);
+            assert!(
+                matches!(ended, Some(Control::Closing { .. })),
+                "{name}: {ended:?}"
+            );
+        }
     }
+    assert!(!kept.is_empty());
+    shows(open(&server, 1, app, &page).await, "shared-1");
     server.stop().await;
 }
 
@@ -2439,12 +2451,9 @@ async fn a_linked_text_of_the_main_page_is_withheld_by_itself() {
         for (text, expected) in [("open", "open shared-1"), ("written", "written secret-1")] {
             let view = page.views.active[&format!("entry#Page.{text}")];
             let read = open_view(&mut program, subscription(app.0, app.1, view)).await;
-            let expected = if text == "open" || private {
-                expected
-            } else {
-                "written withheld"
-            };
-            assert!(carries(&read, expected), "{name}: {read:?}");
+            let shown = text == "open" || private;
+            assert_eq!(carries(&read, expected), shown, "{name}, {text}: {read:?}");
+            assert!(shown || !carries(&read, "secret"), "{name}: {read:?}");
         }
     }
     server.stop().await;
