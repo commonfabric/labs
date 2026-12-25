@@ -56,6 +56,7 @@ fn pages(list: &str, act: &str) -> [String; 2] {
     ["", answer].map(|answer| page.replace("ANSWER", answer))
 }
 
+#[track_caller]
 fn committed(answer: &Delivery) {
     let outcome = &answer.outcome;
     assert!(
