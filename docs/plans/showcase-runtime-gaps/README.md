@@ -38,26 +38,28 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 31 | A copy button with private text of another space does not take the page away | SHOW-48 | Showcase builder | `claude/showcase-private-property` | ☐ | #11336 | | ☐ | ☐ | building on top of item 29: the repair is pushed, and a test for the page as root and as an ordinary page runs in CI (draft) |
 | 32 | A page that got too large says so, and can be repaired | SIDE-167 | fix session "pages" | | ☐ | | | ☐ | ☐ | not for the builder; that session takes it after its current repair |
 | 34 | The shell does not write the address before the content |  | Showcase confirmer | `claude/late-address-write` | ✅ | #11345 | `2725777401` | ☐ | ✅ | merged as `766ee39e15`; saves about 20 ms; reload, back and forward still to be tried in Chrome |
-| 35 | Socket, key storage and worker start at once |  |  | | ☐ | | | ☐ | ☐ | not started; measure the gain with `bench-pages` first; with labs#11134 |
+| 35 | Socket, key storage and worker start at once |  | session of labs#11134 |  | ☐ | #11369 |  | ☐ | ☐ | in review: open; first content 16 to 54 ms earlier in the median |
 | 36 | Old history is trimmed after the answer |  | Showcase builder | `claude/showcase-trim-later` | ☐ | #11330 | | ☐ | ☐ | building: CI was green at `f9c5fef61d`; a test that counts transactions and syncs was added since |
 | 37 | A plan from an older compiler is compiled again |  | session "updates-server-recompile" | | ☐ | | | ☐ | ☐ | after #11237; the owner first counts which compiler changes save work |
-| 38 | The rows of a short list go to the page |  | session "incremental-views" | | ☐ | | | ☐ | ☐ | being examined; step 1 of the plan in #11304; the largest effect on presses; waits for the ruling of REPLICA-10 |
+| 38 | The rows of a short list go to the page |  | session "incremental-views"; trial by the Showcase confirmer |  | ☐ |  |  | ☐ | ☐ | step 1 of the plan in #11304; the largest effect on presses; a trial for patterns without confidential fields runs in CI (`claude/rows-without-confidentiality`), the others wait for the ruling of REPLICA-10 |
 | 39 | A verb that a parent passes in can be predicted |  |  | | ☐ | | | ☐ | ☐ | not started; part of step 2 of #11304 |
-| 40 | The first view is drawn from the server's list of changes |  | Showcase confirmer | `claude/first-view-drawn-at-once` | ☐ | #11361 | | ☐ | ☐ | building: a draft; in the benchmark workflow three pages show their content after 82 to 92 ms instead of 131 to 168; two tests with labels and the check with older assets are left |
-| 41 | The first message is smaller |  | Showcase confirmer | | ☐ | | | ☐ | ☐ | not started; compression waits for an answer in the specification |
+| 40 | The first view is drawn from the server's list of changes |  | Showcase confirmer | `claude/first-view-drawn-at-once` | ☐ | #11361 |  | ☐ | ☐ | building: a draft; three pages show their content after 82 to 92 ms instead of 131 to 168; the review found eight points, whose repairs are being tested |
+| 41 | The first message is smaller |  | Showcase confirmer | `claude/keep-plans` | ☐ | #11373 |  | ☐ | ☐ | building: a draft on top of #11361; the browser keeps plans, which are 71% of the largest first message; compression waits for an answer in the specification |
 | 42 | Unchanged views and parts are not computed again |  |  | | ☐ | | | ☐ | ☐ | not started; largest effect on the server; count the parts first |
 | 43 | A finished view is checked once |  |  | | ☐ | | | ☐ | ☐ | not started; CFC code |
-| 44 | A first opening does not open spaces one after another |  | Showcase confirmer | `claude/open-spaces-together` | ☐ | #11366 | | ☐ | ☐ | ready for review; merges after #11188, #11235, #11249, #11280 and #11144 |
+| 44 | A first opening does not open spaces one after another |  | Showcase confirmer | `claude/open-spaces-together` | ☐ | #11366 |  | ☐ | ☐ | ready; measurement of presses during an opening is running; merges after #11188, #11235, #11249, #11280 and #11144 |
 | 45 | The shell asks once for what it needs after the content |  |  | | ☐ | | | ☐ | ☐ | not started |
 | 46 | A handler bound directly to `oncf-selection-change` gets the selection, or is refused |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; tried in Chrome: every selection is refused; after the current list |
 | 47 | A child may read a field that only one handler writes |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
 | 48 | A child with a handler may take an object written in place |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after item 47 |
-| 49 | The evaluator spends less on labels and memory |  | Showcase confirmer | `claude/evaluator-label-joins` | ☐ | #11363 | | ☐ | ☐ | building: a draft, in CI; the same code computes views on the server and in the browser |
+| 49 | The evaluator spends less on labels and memory |  | Showcase confirmer | `claude/evaluator-label-joins` | ☐ | #11363 |  | ☐ | ☐ | a draft; no gain on small pages; closed if large pages gain nothing either |
 | 50 | A pattern cannot cover the message of its own refused press | | | | ☐ | | | ☐ | ☐ | not started; small, in `lib-shell` |
 | 51 | A value from a row does not get the authorship of the person who presses | | | | ☐ | | | ☐ | ☐ | not started; security; built by the plan for the runtime's layers, see below |
 | 52 | The answer to a press does not wait for the pages of others | | Showcase confirmer | `claude/answer-before-others` | ☐ | #11370 | | ☐ | ☐ | building: a draft; latency with several people |
 | 53 | A visitor who may not create spaces can sign in, or learns why not | | | | ☐ | | | ☐ | ☐ | not started |
 | 54 | The compiler refuses an element that no renderer has | | | | ☐ | | | ☐ | ☐ | not started; `cf-link-preview` is one, so the Remove button of Bookmarks cannot be reached with the mouse |
+| 55 | A page asks again when the server was too busy for its first view | | Showcase confirmer | `claude/busy-first-view` | ✅ | #11376 | `f471e5ced9` | ✅ | ✅ | merged as `038fd5155b`; the page stayed empty until a reload |
+| 56 | A page that opens slowly says that it is loading | | Showcase confirmer | `claude/page-loading-sign` | ☐ | #11377 | | ☐ | ☐ | building: a draft; still to be seen in Chrome |
 
 Items 34 to 45 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
 [latency.md](latency.md).
@@ -1004,3 +1006,24 @@ compile all patterns of the repository and the generated ones against it, and li
 **Confirm.**
 - [ ] A pattern with `cf-link-preview` is refused with a message that names the plain link.
 - [ ] Every pattern of the repository still compiles.
+
+### 55. A page asks again when the server was too busy for its first view
+
+**Fault.** The server answers `busy` when one computation sees a space at two versions, for example because somebody changes their
+profile while a page that shows it opens. The browser took that answer to its first subscription as final. The page stayed empty and
+said "Pattern subscription refused" until a reload. CLIENT-25 asks the client to wait the stated time and subscribe again.
+
+**Confirm.**
+- [x] With a page that reads 24 spaces, directly after the server started and while such a profile changes, the page appears: 17 of 17
+  openings through the view that the server opens, 5 of 5 where the page subscribes itself, 0 of 4 before the change.
+
+### 56. A page that opens slowly says that it is loading
+
+**Fault.** While a page waits for its first view it shows the header and an empty page.
+
+**Build.** If the page is still empty after half a second, the status line of the shell says that it is loading. It goes away with the
+first content, and when opening ends without content.
+
+**Confirm.**
+- [ ] In Chrome, a page that opens within half a second never shows the line.
+- [ ] On a first opening after the server started, the line appears and goes away with the content.
