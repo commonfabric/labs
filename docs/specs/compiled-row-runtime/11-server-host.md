@@ -93,7 +93,9 @@ Each thread that may run pattern code has a stack of 8 MiB.
 - **SERVER-11.** The server sends an outcome only after the batch that holds
   the event is durable, and sends a confirmed delta only for a durable
   position (while speculative live-root deltas are tagged `provisional` or
-  `reverted` with no durable position change, VIEW-93).
+  `reverted` with no durable position change, VIEW-93). The session that
+  sent the event gets the outcome without waiting for the changes that the
+  batch causes in other sessions.
 - **SERVER-12.** Each session has a bounded outbound buffer. When a session
   does not read, the server drops that session's queued deltas, marks its
   subscriptions for resynchronization, and continues. A slow session never
@@ -533,7 +535,12 @@ relies on are taken outside the code they measure:
 - **SERVER-46.** A backup of a space is taken at a durable position through
   SQLite's backup interface or a file-system snapshot. Restoring one raises
   the space's `generation`. Sessions, mirrors, and cached label translations
-  that hold a position of an earlier generation are told to start again.
+  that hold a position of an earlier generation are told to start again. A
+  backup is deleted when it is older than the retention time for backups,
+  which the deployment states. What a person removed is gone from every copy
+  of the server after the history window (STORE-64) and this time together.
+  If an open branch keeps the history that holds it, both times begin when the
+  branch ends.
 - **SERVER-47.** A restored file can be older than what the space did after
   the backup: effects that left, grants and revocations, claims that were
   consumed, and identifiers that were handed out. A restored space stays
@@ -660,6 +667,8 @@ relies on are taken outside the code they measure:
 - **T-SERVER-6. Slow session.** One session stops reading. Commit latency
   for the others does not change, and the slow session receives a
   resynchronization when it reads again and then shows the current rows.
+  While the server cannot yet send a change to one session, the session
+  that made the change gets its outcome.
 - **T-SERVER-7. Parking.** An idle space parks after the configured time,
   and memory for it returns to zero by measurement. A rule due in a parked
   space fires at its time with no other space's file opened. One hundred
