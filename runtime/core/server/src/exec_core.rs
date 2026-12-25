@@ -5374,7 +5374,9 @@ fn check_delivery(
             })
     };
     let requirements = policies.get(&target).copied().unwrap_or_default();
-    if !permits(requirements.disposition)
+    // An outcome with no label is governed by the space (D38, CALL-16).
+    if !authority.is_none_or(|authority| authority.admits_space(roles))
+        || !permits(requirements.disposition)
         || snapshot.instance_label(instance)?.is_some_and(|class| {
             !labels
                 .label(class)
