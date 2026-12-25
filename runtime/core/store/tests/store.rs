@@ -2641,7 +2641,7 @@ fn a_store_names_the_lineage_of_each_plan_and_installation() {
         let update = format!("UPDATE plans SET executable = {executable} WHERE hash = ?");
         assert_eq!(inspect.execute(&update, [damaged.0]).unwrap(), 1);
     };
-    damage("executable || x'00'");
+    damage("CAST(executable || x'00' AS BLOB)");
     assert_eq!(retained(&store).unwrap(), all);
     assert!(store.first_decodable(&[damaged]).is_err());
     assert!(store.retained_plans().is_err());
@@ -2680,7 +2680,8 @@ fn a_store_names_the_plans_that_a_server_without_the_index_stored() {
     let index = "SELECT count(*) FROM sqlite_schema WHERE name = 'plans_header'";
     let indexes = other.query_row(index, [], |row| row.get::<_, i32>(0));
     assert_eq!(indexes.unwrap(), 1);
-    assert_eq!(retained(&store), insert(2));
+    let while_open = insert(2);
+    assert_eq!(retained(&store), while_open);
     drop(store);
     let after = insert(3);
     assert_eq!(retained(&Store::open(&path).unwrap()), after);

@@ -3199,15 +3199,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_lineages_of_the_plans_come_from_an_index_alone() {
+    fn the_headers_of_the_plans_come_from_their_index() {
         let store = Store::open_in_memory().unwrap();
-        let steps = store
-            .db
-            .query(&format!("EXPLAIN QUERY PLAN {PLAN_HEADERS}"), [], |row| {
-                row.get::<_, String>(3)
-            })
-            .unwrap();
-        assert_eq!(steps, ["SCAN plans USING COVERING INDEX plans_header"]);
+        let explain = |form: &str, column| {
+            let sql = format!("{form} {PLAN_HEADERS}");
+            let rows = store.db.query(&sql, [], |row| row.get::<_, String>(column));
+            rows.unwrap()
+        };
+        assert_eq!(
+            explain("EXPLAIN QUERY PLAN", 3),
+            ["SCAN plans USING INDEX plans_header"]
+        );
+        let computed = explain("EXPLAIN", 1)
+            .into_iter()
+            .filter(|step| step.contains("Func"))
+            .collect::<Vec<_>>();
+        assert!(computed.is_empty(), "substr runs in the query: {computed:?}");
     }
 
     #[test]
