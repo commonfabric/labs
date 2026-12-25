@@ -143,7 +143,11 @@ export type RefusalMessage =
     readonly requestId: number;
   }
   & (
-    | { readonly reason: "refused"; readonly code?: "not-found" }
+    | {
+      readonly reason: "refused";
+      /** An unavailable instance exists, and the server cannot run its plan. */
+      readonly code?: "not-found" | "unavailable";
+    }
     | {
       readonly reason: "refused";
       readonly code: "budget";

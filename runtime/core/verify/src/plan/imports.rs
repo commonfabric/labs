@@ -22,7 +22,17 @@ impl<'a> Schema<'a> {
         imported: &ExecutablePlan,
         remote: TypeId,
     ) -> Check<bool> {
-        compatible(self.budget, self.plan, local, imported, remote)
+        // A stored plan can come from a compiler that gave a tuple and a record
+        // one type. It is only compared, so its names need not match.
+        let named = !self.predecessor;
+        let mut seen = TypePairs::new();
+        compatible_unless(
+            &mut seen,
+            self.budget,
+            (self.plan, local),
+            (imported, remote),
+            named,
+        )
     }
 
     /// Checks the first rows that a creation writes into a list of the new
@@ -149,18 +159,18 @@ fn compatible(
     remote: TypeId,
 ) -> Check<bool> {
     let mut seen = TypePairs::new();
-    compatible_unless(&mut seen, budget, plan, local, imported, remote)
+    compatible_unless(&mut seen, budget, (plan, local), (imported, remote), true)
 }
 
 /// Compares two types, apart from the pairs in `accepted`. The pairs it
-/// compares are added there, also when it does not accept them all.
+/// compares are added there, also when it does not accept them all. The names
+/// of record fields count only if `named` is set.
 pub(super) fn compatible_unless(
     accepted: &mut TypePairs,
     budget: &schema::Budget,
-    plan: &ExecutablePlan,
-    local: TypeId,
-    imported: &ExecutablePlan,
-    remote: TypeId,
+    (plan, local): (&ExecutablePlan, TypeId),
+    (imported, remote): (&ExecutablePlan, TypeId),
+    named: bool,
 ) -> Check<bool> {
     let mut pairs = vec![(local, remote)];
     while let Some((local, remote)) = pairs.pop() {
@@ -175,7 +185,7 @@ pub(super) fn compatible_unless(
             &plan.interface.record_names,
             &imported.interface.record_names,
         );
-        if !ours.is_empty() && !theirs.is_empty() {
+        if named && !ours.is_empty() && !theirs.is_empty() {
             let (ours, theirs) = (ours.get(&local), theirs.get(&remote));
             budget.charge(ours.map_or(0, |names| names.len()))?;
             if ours != theirs {
@@ -480,14 +490,14 @@ fn named<T>(mut matches: impl Iterator<Item = T>) -> Check<Option<T>> {
     Ok(first)
 }
 
-impl VerifiedPlan<'_> {
+impl PlanSchema<'_> {
     /// Resolves DATA-88 to a verified provider input. The reader's minimum
     /// controls whether a writable provider can be used for editing.
     pub fn member_text(
         &self,
         interface: InterfaceId,
         field: ExportFieldId,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
         write: bool,
     ) -> Admission<InputId> {
         let budget = schema::Budget::default();
@@ -536,7 +546,7 @@ impl VerifiedPlan<'_> {
     pub fn slot_output(
         &self,
         site: SubPlanUseId,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Option<(ViewId, FieldId)> {
         let field = self.interface.ref_outputs.get(&site)?;
         let SubPlanTarget::Reference { interface } = self.sub_plans.get(&site)?.target else {
@@ -565,7 +575,7 @@ impl VerifiedPlan<'_> {
 
     /// A late-bound slot requires its named scalar exports even when the
     /// two plans assigned different local IDs to those fields.
-    pub fn accepts_slot(&self, interface: InterfaceId, provider: &VerifiedPlan<'_>) -> bool {
+    pub fn accepts_slot(&self, interface: InterfaceId, provider: &PlanSchema<'_>) -> bool {
         let Some(contract) = self.interface.requires.get(&interface) else {
             return false;
         };
@@ -574,9 +584,20 @@ impl VerifiedPlan<'_> {
 
     /// A member mount may rely on the verified minimum of the wrapper's
     /// instance input. A local declaration still has to satisfy the slot.
-    pub fn accepts_mount(&self, interface: InterfaceId, provider: &VerifiedPlan<'_>) -> bool {
+    pub fn accepts_mount(&self, interface: InterfaceId, provider: &PlanSchema<'_>) -> bool {
+        let contract = self.interface.requires.get(&interface);
+        contract.is_some_and(|contract| self.accepts_inherited(contract, provider))
+    }
+
+    /// Checks a part of a slot against what a wrapper declares and the minimum of
+    /// the instance input whose members it passes on.
+    pub fn accepts_inherited(
+        &self,
+        contract: &MinimumInterface,
+        provider: &PlanSchema<'_>,
+    ) -> bool {
         let Some(input) = provider.interface.delegate else {
-            return self.accepts_slot(interface, provider);
+            return self.accepts_minimum(contract, provider);
         };
         let TypeDef::Reference {
             kind: RefKind::Instance {
@@ -586,26 +607,19 @@ impl VerifiedPlan<'_> {
         else {
             return false;
         };
-        let Some(required) = self.interface.requires.get(&interface) else {
-            return false;
-        };
         let minimum = &provider.interface.requires[&inherited];
-        self.slot_members(required, provider, Some(minimum))
+        self.slot_members(contract, provider, Some(minimum))
     }
 
     /// Check the portion of a slot supplied by a single declaring plan.
-    pub fn accepts_minimum(
-        &self,
-        contract: &MinimumInterface,
-        provider: &VerifiedPlan<'_>,
-    ) -> bool {
+    pub fn accepts_minimum(&self, contract: &MinimumInterface, provider: &PlanSchema<'_>) -> bool {
         self.slot_members(contract, provider, None)
     }
 
     fn slot_members(
         &self,
         contract: &MinimumInterface,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
         inherited: Option<&MinimumInterface>,
     ) -> bool {
         let forwarded =
@@ -648,7 +662,7 @@ impl VerifiedPlan<'_> {
         &self,
         interface: InterfaceId,
         view: ViewId,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Admission<Option<ViewId>> {
         let budget = schema::Budget::default();
         let check = || -> Check<_> {
@@ -725,7 +739,7 @@ impl VerifiedPlan<'_> {
         &self,
         interface: InterfaceId,
         verb: VerbId,
-        provider: &VerifiedPlan<'_>,
+        provider: &PlanSchema<'_>,
     ) -> Admission<HandlerId> {
         let budget = schema::Budget::default();
         let check = || -> Check<_> {
@@ -782,9 +796,7 @@ impl VerifiedPlan<'_> {
         };
         check().map_err(|failure| budget.rejection(failure))
     }
-}
 
-impl PlanSchema<'_> {
     /// Checks the shape of a named root export across independently interned plans.
     pub fn accepts_export(&self, local: TypeId, provider: &PlanSchema<'_>, remote: TypeId) -> bool {
         compatible(

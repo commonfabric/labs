@@ -59,6 +59,7 @@ import {
   guestChannel,
   hostChannel,
   interfaceView,
+  mountAddress,
   type RecoveryPeer,
   RowSession,
   signGenesis,
@@ -339,9 +340,9 @@ function first(generation: bigint, subId = 1): FirstMessage {
 }
 
 describe("Compiled-row shell", () => {
-  it("explains a changed review and keeps server guard details private", () => {
+  it("explains a changed page and keeps server guard details private", () => {
     expect(refusalMessage(changedReview)).toBe(
-      "The action changed. Review it and try again.",
+      "The page changed before this action arrived. Check the page and try again.",
     );
     expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
       "The action could not be completed (guard).",
@@ -640,6 +641,40 @@ describe("Compiled-row shell", () => {
     await listening;
     socket.close();
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+  });
+
+  it("rejects a mount that cannot open, and does not call that a lost connection", async () => {
+    const { server, device, socket, listening } = await handshake();
+    const connections: boolean[] = [];
+    const drawn = ["Loading"];
+    const element = (isConnected: boolean) =>
+      ({
+        isConnected,
+        replaceChildren: () => drawn.splice(0),
+      }) as unknown as HTMLElement;
+    const options = {
+      deployment: server,
+      device,
+      assets: { worker: "/worker.js", wasm: "/core.wasm" },
+      onConnectionChange: (connected: boolean) => connections.push(connected),
+    };
+    const address = "cf://" + origin.host + "/" + device.principal;
+    await expect(
+      mountAddress(
+        element(true),
+        "cf://other.invalid/" + device.principal,
+        options,
+      ),
+    ).rejects.toThrow("The address is not on this deployment");
+    await expect(mountAddress(element(false), address, options)).rejects
+      .toThrow("The element is not in a page");
+    expect(drawn).toEqual(["Loading"]);
+    const opening = mountAddress(element(true), address, options);
+    await listening;
+    socket.close();
+    await expect(opening).rejects.toThrow(DeviceHandshakeInterrupted);
+    expect(drawn).toEqual([]);
+    expect(connections).toEqual([]);
   });
 
   it("rejects a device welcome that arrives before the challenge", async () => {

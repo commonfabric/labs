@@ -2219,11 +2219,10 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let list = lock.views.active["entry#Note.texts"];
     let space = installed::id(7).to_vec();
-    let mut call = 5;
-    for (kind, shown, hidden) in [
+    for (call, (kind, shown, hidden)) in (5..).zip([
         ("shares", ["entry 0", "entry 1"], ["own", "child"]),
         ("keeps", ["own", "own"], ["entry 0", "entry 1"]),
-    ] {
+    ]) {
         let topic = topics
             .iter()
             .find(|topic| topic.fields[&name] == Value::Text(kind.into()))
@@ -2242,7 +2241,6 @@ export const Note = pattern((s: PatternState<Shared>) => ({
         }
         let mut append = click(&page, child, &lock, "append", call);
         append.handler = HandlerId(lock.exports.active["verb:entry#Note.append"]);
-        call += 1;
         let outcome = settle(&mut page, &append).await;
         let expected = match &outcome {
             Outcome::Committed { .. } => kind == "keeps",

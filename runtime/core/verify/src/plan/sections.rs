@@ -782,6 +782,18 @@ impl Schema<'_> {
                 )?;
             }
         }
+        // The engine checks the write policy of the field at each write, so the
+        // list says nothing about who may write.
+        for (control, columns) in &interface.commands {
+            require(
+                interface.reviewed_writers.contains(&control.handler) && !columns.is_empty(),
+                InvalidPolicy,
+            )?;
+            for column in columns {
+                let ty = self.field_use(column)?.ty;
+                require(self.plan.is_text(ty), InvalidPolicy)?;
+            }
+        }
         for (&id, &policy) in &interface.trusted_actions {
             let policy = self.policy(policy)?;
             require(
@@ -2817,8 +2829,8 @@ pub(super) fn instruction_site<'a>(
     mut block: &'a Block,
     site: &InstructionSite,
 ) -> Check<&'a Operation> {
-    let mut path = site.block_path.chunks_exact(2);
-    for pair in &mut path {
+    let (path, remainder) = site.block_path.as_chunks::<2>();
+    for pair in path {
         let op = &block
             .instructions
             .get(pair[0] as usize)
@@ -2841,7 +2853,7 @@ pub(super) fn instruction_site<'a>(
             _ => return Err(InvalidLabelTarget),
         };
     }
-    require(path.remainder().is_empty(), InvalidLabelTarget)?;
+    require(remainder.is_empty(), InvalidLabelTarget)?;
     Ok(&block
         .instructions
         .get(site.instruction as usize)

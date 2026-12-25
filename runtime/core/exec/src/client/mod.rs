@@ -28,12 +28,12 @@ mod slots;
 pub use slots::BrowserBatch;
 pub mod views;
 use commonfabric_core_ir::identity::Id;
-pub use prediction::{AllocationCause, Target};
+pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
 pub use image::{
-    ConfirmedRow, RowEdit, decode_field, encode_field, materialize, session_key, storage_columns,
-    update_rows, valid_input,
+    ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
+    storage_columns, update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
 
@@ -368,9 +368,18 @@ struct Pending {
     template: TemplateId,
     holes: PlanKeys<HoleId>,
     edits: Vec<Staged>,
-    allocations: PlanTable<Id, (SiteId, u64)>,
+    allocations: PlanTable<Id, Creation>,
     causes: PlanTable<Id, AllocationCause>,
     dependencies: Vec<Vec<u8>>,
+}
+
+impl Pending {
+    /// Whether the event names a row for which an answer lists no identifier.
+    fn unresolved(&self, completed: &PlanSet<Vec<u8>>, rekeys: &PlanMap<Id, Id>) -> bool {
+        self.causes
+            .iter()
+            .any(|(id, cause)| completed.contains(&cause.event) && !rekeys.contains_key(id))
+    }
 }
 
 /// How the host enters the core with a gesture.
@@ -496,9 +505,21 @@ impl BrowserCore {
         self.snapshots.get(&id)?.policy.mounts.as_deref()
     }
 
-    /// Returns the digests of the plans admitted to this core.
-    pub fn held_plan_hashes(&self) -> impl Iterator<Item = PlanHash> + '_ {
-        self.plans.keys().copied()
+    /// Returns the digests of the plans admitted to this core. Of the pattern
+    /// that the subscription `shown` shows, only the version it shows is one of
+    /// them: changes for another version would not fit its view.
+    pub fn held_plan_hashes(&self, shown: Option<u32>) -> impl Iterator<Item = PlanHash> + '_ {
+        let lineage = |plan: &InstalledPlan| plan.verified().executable().header.lineage;
+        let shown = shown.and_then(|id| self.snapshots.get(&id)).map(|view| {
+            let hash = view.request.plan;
+            (hash, lineage(&self.plans[&hash]))
+        });
+        self.plans
+            .iter()
+            .filter(move |(hash, plan)| {
+                shown.is_none_or(|(own, pattern)| **hash == own || lineage(plan) != pattern)
+            })
+            .map(|(&hash, _)| hash)
     }
 
     /// Installs a baseline and its label dictionary entries as one delivery.
@@ -990,6 +1011,7 @@ impl BrowserCore {
             };
             match settlement.outcome {
                 Outcome::Committed => {
+                    let unresolved = self.pending[index].unresolved(&completed, &rekeys);
                     let mut mapped = PlanMap::new();
                     let mut confirmed = PlanSet::new();
                     for allocation in settlement.allocations {
@@ -1005,7 +1027,9 @@ impl BrowserCore {
                     // Resolve provisional references in recovered session
                     // edits against the same allocation map as predictions.
                     let event = &self.pending[index];
-                    let replay = if let Some(handler) = event.confirmed_mixed
+                    let replay = if unresolved {
+                        None
+                    } else if let Some(handler) = event.confirmed_mixed
                         && event.edits.is_empty()
                     {
                         self.committed_session(index, handler).ok()
@@ -1017,8 +1041,8 @@ impl BrowserCore {
                         .map_or(&self.pending[index].allocations, |run| {
                             &run.observations.allocations
                         });
-                    for (&id, site) in allocations {
-                        if let Some(&new) = mapped.get(site) {
+                    for (&id, made) in allocations {
+                        if let Some(&new) = mapped.get(&(made.site, made.ordinal)) {
                             rekeys.insert(id, new);
                         }
                     }
@@ -1028,7 +1052,11 @@ impl BrowserCore {
                         .get(&settlement.id)
                         .filter(|result| result.plan == event.plan)
                     {
-                        let mut edits = replay.unwrap_or_else(|| event.edits.clone());
+                        let mut edits = match replay {
+                            Some(edits) => edits,
+                            None if unresolved => vec![],
+                            None => event.edits.clone(),
+                        };
                         self.replace_session(index, result, &mut edits);
                         recovered.insert(settlement.id.clone(), edits);
                     } else if let Some(edits) = replay {
@@ -1037,8 +1065,9 @@ impl BrowserCore {
                     // A gesture can still name an earlier replay's provisional row.
                     for dependent in &self.pending {
                         for (&id, origin) in &dependent.causes {
+                            let made = &origin.creation;
                             if origin.event == settlement.id
-                                && let Some(&new) = mapped.get(&(origin.site, origin.ordinal))
+                                && let Some(&new) = mapped.get(&(made.site, made.ordinal))
                             {
                                 rekeys.insert(id, new);
                             }
@@ -1067,12 +1096,16 @@ impl BrowserCore {
                 continue;
             }
             entry.dependencies.retain(|id| !undisclosed.contains(id));
+            if entry.unresolved(&completed, &rekeys) {
+                // The server alone knows the place in which it created a row.
+                // Its answer decides whether the event counts (CLIENT-46).
+                entry.handler = None;
+                entry.confirmed_mixed = None;
+                entry.edits.clear();
+                entry.allocations.clear();
+            }
             if rejected.contains(&entry.id)
                 || entry.dependencies.iter().any(|id| rejected.contains(id))
-                || entry
-                    .causes
-                    .iter()
-                    .any(|(id, cause)| completed.contains(&cause.event) && !rekeys.contains_key(id))
             {
                 rejected.insert(entry.id);
             } else if completed.contains(&entry.id) {
@@ -3227,6 +3260,44 @@ mod tests {
         .unwrap();
         assert!(!read(&mut core, 0).rows.contains_key(&key(1)));
         assert!(core.snapshots[&1].classes.is_empty());
+    }
+
+    #[test]
+    fn a_view_names_only_the_version_of_its_pattern_that_it_shows() {
+        use crate::browser_fixture as fixture;
+
+        let first = fixture::fixture();
+        let mut second = fixture::fixture();
+        let verb = second.interface.verbs.get_mut(&VerbId(0)).unwrap();
+        verb.name.current = "put".into();
+        let mut other = fixture::fixture();
+        other.header.lineage = LineageId([7; 32]);
+        let [a, b, c] = [&first, &second, &other].map(|plan| executable_hash(plan).unwrap());
+        let held = |core: &BrowserCore, shown| core.held_plan_hashes(shown).collect::<Vec<_>>();
+        let sorted = |mut hashes: Vec<PlanHash>| {
+            hashes.sort();
+            hashes
+        };
+
+        let mut core = BrowserCore::default();
+        let mut message = fixture::baseline(&first);
+        message.plans.push(PlanBytes {
+            hash: c,
+            bytes: encode_executable(&other).unwrap(),
+        });
+        core.first(message).unwrap();
+        assert_eq!(held(&core, Some(1)), sorted(vec![a, c]));
+        // The first version is saved again after the second one.
+        for (count, plan, shown) in [(2, &second, b), (3, &first, a)] {
+            core.first(First {
+                request_id: count,
+                sequence: count.into(),
+                ..fixture::baseline(plan)
+            })
+            .unwrap();
+            assert_eq!(held(&core, Some(1)), sorted(vec![shown, c]));
+        }
+        assert_eq!(held(&core, None), sorted(vec![a, b, c]));
     }
 
     #[test]

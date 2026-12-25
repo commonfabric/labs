@@ -957,16 +957,17 @@ impl Live {
         let expires = gesture_time_ms
             .checked_add(peer.verified.validity as i64)
             .ok_or(invalid)?;
-        if !(gesture_time_ms..=expires).contains(&time) {
+        // The device signed the time of the gesture. This bounds how old that
+        // may be, and admission how far ahead it may lie (CALL-6).
+        if time > expires {
             return Err(invalid.into());
         }
         // The executor consumes this claim in the space transaction. Its key
-        // carries the signed timestamp and a digest of this exact transcript.
+        // is the digest of this exact transcript.
         let payload = envelope
             .payload(anchor, None, commonfabric_core_identity::sha256)
             .map_err(|_| invalid)?;
-        let mut nonce = commonfabric_core_identity::sha256(&payload);
-        nonce[..8].copy_from_slice(&gesture_time_ms.to_le_bytes());
+        let nonce = commonfabric_core_identity::sha256(&payload);
         let db = super::restore::space_writer(self.core.store().path())
             .map_err(commonfabric_core_store::binding::Error::Sqlite)?;
         db.execute(

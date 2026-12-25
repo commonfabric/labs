@@ -152,6 +152,7 @@ impl Response {
                     Ok(Minted {
                         site: r.fixed()?,
                         ordinal: r.u64()?,
+                        place: None,
                         id: r.fixed()?,
                     })
                 })?;

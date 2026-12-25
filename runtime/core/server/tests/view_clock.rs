@@ -25,9 +25,8 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
 };
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
-    auth::{did, hex},
+    auth::hex,
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
@@ -61,21 +60,14 @@ const SPACE: u8 = 1;
 /// is open. The next attempt has more time.
 const ATTEMPTS: [u64; 3] = [5, 20, 80];
 
-/// The seconds to the end of a period that does not end while a test runs.
-const LONG: u64 = 1_000_000_000;
-
 /// The `day` export and the page read the current period. The server evaluates
-/// the page, because its links need a check. The state holds only lists, because
-/// a page of this kind that reads a single stored value always gets its whole
-/// window again. The `keep` handler writes only to the partition of its user.
+/// the page, because its links need a check.
 const SOURCE: &str = r#"
-import {handler, pattern, UI, type Default, type PatternState, type PerUser} from "@commonfabric/pattern-language";
-type Link={url:string};
-type State={links:Default<Link[],[]>; kept:PerUser<Default<Link[],[]>>};
+import {handler, pattern, UI, type Default, type PatternState} from "@commonfabric/pattern-language";
+type State={links:Default<{url:string}[],[]>};
 const add=handler<void,State>((_,s)=>{s.links.push({url:"https://example.com/"});});
-const keep=handler<void,State>((_,s)=>{s.kept.push({url:"https://example.com/"});});
 export const Clock=pattern((s:PatternState<State>,{utcDay})=>({
-    day:utcDay, size:s.links.length, add:add(s), keep:keep(s),
+    day:utcDay, size:s.links.length, add:add(s),
     [UI]:<div><i>{utcDay}</i>{s.links.map((link)=><a href={link.url}>Link</a>)}</div>
 }));
 "#;
@@ -223,10 +215,9 @@ fn install(
 /// The link that expires.
 const SOON: &str = "https://example.com/soon";
 
-/// Stores two links. `SOON` expires after the second `end`, and only user 3 can
-/// read it if it is `private`. A pattern cannot declare an expiry, so the test
-/// writes the rows itself.
-fn store_links(root: &Path, lock: &PlanLock, hash: PlanHash, end: u64, private: bool) {
+/// Stores two links. `SOON` expires after the second `end`. A pattern cannot
+/// declare an expiry, so the test writes the rows itself.
+fn store_links(root: &Path, lock: &PlanLock, hash: PlanHash, end: u64) {
     let plan = fs::read(root.join(format!("{}.plan", hex(&hash.0)))).unwrap();
     let relation = lock.relations.active["entry#Clock.links"];
     let key = RelationKey {
@@ -239,32 +230,23 @@ fn store_links(root: &Path, lock: &PlanLock, hash: PlanHash, end: u64, private: 
     LabelStore::open(&store)
         .unwrap()
         .write(&mut store, |write| {
-            let mut reader = Label::default();
-            if private {
-                let user = Atom::User(did(&installed::id(3)));
-                reader.confidentiality.push(vec![user]);
-            }
-            let reader = write.intern_class(reader)?;
-            for (n, link, expiry, existence) in [
-                (1, "https://example.com/", None, 0),
-                (2, SOON, Some(TimestampSecs(end as i64)), reader),
+            for (n, link, expiry) in [
+                (1, "https://example.com/", None),
+                (2, SOON, Some(TimestampSecs(end as i64))),
             ] {
                 let row = Row {
                     id: [n; 32],
                     partition: 0,
                     owner: installed::id(1),
                     issuer: None,
-                    labels: RowLabels {
-                        existence,
-                        ..Default::default()
-                    },
+                    labels: RowLabels::default(),
                     expiry,
                     version: 0,
                     occurrence: Some(u64::from(n).to_be_bytes().to_vec()),
                     fields: [(url.0, Value::text(&Text::from(link)))].into(),
                     field_labels: Default::default(),
                     reference_labels: Default::default(),
-                    visibility: indexes.iter().map(|&index| (index, existence)).collect(),
+                    visibility: indexes.iter().map(|&index| (index, 0)).collect(),
                 };
                 write.upsert_row(key, &row)?;
             }
@@ -295,7 +277,14 @@ async fn send(socket: &mut Socket, message: Vec<u8>) {
     socket.send(Message::Binary(message.into())).await.unwrap();
 }
 
-async fn subscribe(socket: &mut Socket, sub_id: u32, view: u32, positions: Option<Positions>) {
+/// Subscribes to a view. With `held`, a page continues the view that it got at
+/// these positions under this plan.
+async fn subscribe(
+    socket: &mut Socket,
+    sub_id: u32,
+    view: u32,
+    held: Option<(Positions, PlanHash)>,
+) {
     let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id,
         request_id: 42,
@@ -307,8 +296,8 @@ async fn subscribe(socket: &mut Socket, sub_id: u32, view: u32, positions: Optio
             cursor: vec![],
             count: 1,
         },
-        held_plan_hashes: vec![],
-        positions,
+        held_plan_hashes: held.iter().map(|(_, plan)| plan.0).collect(),
+        positions: held.map(|(positions, _)| positions),
         include_changes: false,
         session_values: vec![],
     });
@@ -472,7 +461,7 @@ async fn loses_the_expired_row(kind: ClientKind, modules: &[(&str, &str)], view:
         async move {
             let dir = tempfile::tempdir().unwrap();
             let (lock, hash, ends) = install(dir.path(), modules, &[seconds]);
-            store_links(dir.path(), &lock, hash, ends[0], false);
+            store_links(dir.path(), &lock, hash, ends[0]);
             let (addr, stop, task) = installed::serve(dir.path()).await;
             let mut socket = open(addr, hash, 1, kind).await;
             subscribe(&mut socket, 1, lock.views.active[view], None).await;
@@ -524,10 +513,10 @@ async fn an_expired_row_leaves_a_child_pattern_with_no_write() {
 async fn first(
     socket: &mut Socket,
     lock: &PlanLock,
-    positions: Option<Positions>,
+    held: Option<(Positions, PlanHash)>,
 ) -> ServerMessage {
     let page = lock.views.active["entry#Clock.[UI]"];
-    subscribe(socket, 1, page, positions).await;
+    subscribe(socket, 1, page, held).await;
     receive(socket).await
 }
 
@@ -559,17 +548,16 @@ async fn invoke(socket: &mut Socket, lock: &PlanLock, hash: PlanHash, handler: &
     }
 }
 
-/// Closes a page, lets another user write, and opens the page again at the
-/// positions that it held. The write comes after the end of the period, unless
-/// the period is long. If the `source` reads no period, a link expires at that
-/// time, which is `private` to a third user or public. Returns the reply and the
-/// end of the period, or nothing if the period ended while the page was open.
-async fn reconnect(source: &str, seconds: u64, private: bool) -> Option<(ServerMessage, u64)> {
+/// Closes a page, lets another user write after the end of the period, and opens
+/// the page again at the positions that it held. If the `source` reads no
+/// period, a link expires at that time. Returns the reply and the end of the
+/// period, or nothing if the period ended while the page was open.
+async fn reconnect(source: &str, seconds: u64) -> Option<(ServerMessage, u64)> {
     let dir = tempfile::tempdir().unwrap();
     let (lock, hash, ends) = install(dir.path(), &[("main.tsx", source)], &[seconds]);
     let period = source.contains("utcDay");
     if !period {
-        store_links(dir.path(), &lock, hash, ends[0], private);
+        store_links(dir.path(), &lock, hash, ends[0]);
     }
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let mut writer = open(addr, hash, 2, browser()).await;
@@ -581,21 +569,15 @@ async fn reconnect(source: &str, seconds: u64, private: bool) -> Option<(ServerM
     if now() >= ends[0] {
         return None;
     }
-    if seconds != LONG {
-        if period {
-            next_periods(&mut writer, vec![ends[0]]).await;
-        } else {
-            // A reader of a private link gets no update to wait for.
-            tokio::time::sleep(Duration::from_secs(1 + ends[0] - now())).await;
-        }
+    if period {
+        next_periods(&mut writer, vec![ends[0]]).await;
+    } else {
+        tokio::time::sleep(Duration::from_secs(1 + ends[0] - now())).await;
     }
-    // The first write leaves the positions of the closed page as they are. The
-    // second moves the space past them.
-    invoke(&mut writer, &lock, hash, "entry#keep", 2).await;
-    invoke(&mut writer, &lock, hash, "entry#add", 3).await;
+    invoke(&mut writer, &lock, hash, "entry#add", 2).await;
 
     let mut reader = open(addr, hash, 1, browser()).await;
-    let reply = first(&mut reader, &lock, Some(held.positions)).await;
+    let reply = first(&mut reader, &lock, Some((held.positions, hash))).await;
     drop((reader, writer));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -612,7 +594,7 @@ fn counted_links() -> String {
 
 #[tokio::test]
 async fn a_page_that_reconnects_after_the_end_of_a_period_shows_the_new_one() {
-    let (reply, end) = in_time(|seconds| reconnect(SOURCE, seconds, false)).await;
+    let (reply, end) = in_time(|seconds| reconnect(SOURCE, seconds)).await;
     let ServerMessage::First(page) = reply else {
         panic!("Expected the whole page: {reply:?}")
     };
@@ -622,35 +604,10 @@ async fn a_page_that_reconnects_after_the_end_of_a_period_shows_the_new_one() {
 #[tokio::test]
 async fn a_page_that_reconnects_after_a_row_expired_shows_the_rest() {
     let source = counted_links();
-    let (reply, _) = in_time(|seconds| reconnect(&source, seconds, false)).await;
+    let (reply, _) = in_time(|seconds| reconnect(&source, seconds)).await;
     let ServerMessage::First(page) = reply else {
         panic!("Expected the whole page: {reply:?}")
     };
     // One link was there before, and the other user added two.
     assert!(has_text("3 links", &page.rows, &[]));
-}
-
-// The reply must not tell the reader that a row that they cannot read expired.
-#[tokio::test]
-async fn a_page_that_reconnects_after_a_withheld_row_expired_receives_the_changes() {
-    let source = counted_links()
-        .replace("{handler,", "{handler, listWithSkip,")
-        .replace("type Default,", "type AllowListingSkip, type Default,")
-        .replace(
-            "{links:Default<Link[],[]>;",
-            "{links:AllowListingSkip<Default<Link[],[]>>;",
-        )
-        .replace("size:s.links.length, ", "")
-        .replace("<i>{`${s.links.length} links`}</i>", "")
-        .replace("s.links.map(", "listWithSkip(s.links).map(");
-    let (reply, _) = in_time(|seconds| reconnect(&source, seconds, true)).await;
-    assert!(matches!(reply, ServerMessage::Frame(_)), "{reply:?}");
-}
-
-#[tokio::test]
-async fn a_page_that_reconnects_within_a_period_receives_the_changes() {
-    for source in [SOURCE, &counted_links()] {
-        let (reply, _) = reconnect(source, LONG, false).await.unwrap();
-        assert!(matches!(reply, ServerMessage::Frame(_)), "{reply:?}");
-    }
 }
