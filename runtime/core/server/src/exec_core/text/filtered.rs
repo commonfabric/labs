@@ -20,7 +20,7 @@ use commonfabric_core_store::schema::Value as Stored;
 const PATTERN: &str = r#"
 import {pattern,searchText,type PatternState,type Default,type PerSession,type Principal} from '@commonfabric/pattern-language';
 type Kind = "plan"|"log";
-type Lesson = {name:string};
+interface Lesson {name:string}
 type Note = {title:string; body:string; room:string; done:boolean; rank:number; kind:Kind; topic?:string; by:Principal; lesson?:Lesson};
 type State = {
     lessons:Default<Lesson[],[]>;
