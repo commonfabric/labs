@@ -1987,7 +1987,17 @@ export const Profile = pattern((s: PatternState<State>) => ({
                     if matches!(outcome.disposition, Disposition::Committed { .. })
             ));
             let after = read_bytes(&mut limited, app, view, vec![], None).await;
-            assert_eq!(before, after, "{scope} {value}");
+            // The two answers differ in their place in the connection.
+            let answer = |bytes: &[u8]| {
+                let mut message = ServerMessage::decode(bytes).unwrap();
+                match &mut message {
+                    ServerMessage::First(first) => first.seq = 0,
+                    ServerMessage::Refusal(refusal) => refusal.seq = 0,
+                    _ => panic!("{message:?}"),
+                }
+                message.encode().unwrap()
+            };
+            assert_eq!(answer(&before), answer(&after), "{scope} {value}");
             assert!(!contains_value(&after, Value::text(&"unpublished".into())));
             assert_value(
                 &rows(&mut full, app, view, None).await,
