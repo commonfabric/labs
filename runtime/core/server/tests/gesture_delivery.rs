@@ -3427,8 +3427,7 @@ export default pattern((s: PatternState<State>) => {
     let dir = tempfile::tempdir().unwrap();
     install_source(dir.path(), source, &compiled);
     installed::writer(dir.path(), 7, 2);
-    let models = json!({"model":{"default":"small","allowed":["small"]}});
-    let server = serve_requests(dir.path(), &compiled, "model", models).await;
+    let server = serve_requests(dir.path(), &compiled, "model").await;
     let prompts = Default::default();
     let service = tokio::spawn(answer_prompts(server.service, prompts, Default::default()));
     let hash = PlanHash(compiled.plan_hash);
