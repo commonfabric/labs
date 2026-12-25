@@ -94,15 +94,15 @@ pub fn tested(mut value: &Datum) -> &Datum {
 /// Gives the values inside an optional value or a union the label of the whole.
 /// The store has one label for a field, and returns it with each of them.
 pub(crate) fn cover(value: &mut Datum) {
-    let label = value.label.clone();
     let mut value = value;
     while matches!(*value.value, Value::Some(_) | Value::Union { .. }) {
+        let label = value.label.clone();
         let (Value::Some(inner) | Value::Union { payload: inner, .. }) =
             Rc::make_mut(&mut value.value)
         else {
             return;
         };
-        inner.label = label.clone();
+        inner.label = label;
         value = inner;
     }
 }
