@@ -691,7 +691,8 @@ fn handle_fits(
             let Some(actual) = provider.relations.get(id) else {
                 return false;
             };
-            return expected.scope == Scope::PerSpace
+            // Rows of a tab stay in the memory of the instance that has them.
+            return expected.scope != Scope::PerSession
                 && actual.scope == expected.scope
                 && expected.kind == actual.kind
                 && expected.fields.len() == actual.fields.len()
