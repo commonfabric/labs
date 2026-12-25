@@ -4491,7 +4491,7 @@ fn a_press_ends_with_the_refused_one_that_could_change_its_row() {
     let second = core.submit(click(instance), 2.).unwrap();
     assert!(second.event.is_none());
     let wait = second.wait.unwrap();
-    assert_eq!(wait.earlier, [first.id.clone()]);
+    assert_eq!(wait.earlier, std::slice::from_ref(&first.id));
     core.frame(settled(2, first.id, Outcome::Refused)).unwrap();
     core.tick(3.).unwrap();
     let mode = GestureMode::Commit {
