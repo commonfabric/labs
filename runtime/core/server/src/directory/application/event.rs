@@ -46,7 +46,10 @@ use commonfabric_core_store::{
 };
 use std::{borrow::Cow, collections::BTreeMap};
 
-use super::compose::{Effects, Trail};
+use super::{
+    compose::{Effects, Trail, unavailable_instance},
+    layout,
+};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
@@ -2424,6 +2427,14 @@ impl Execution<'_> {
             };
             Ok((EventOverlay::new(outcome), vec![], Effects::default()))
         };
+        // A call without the limits of a session has the access that its person
+        // has now.
+        let unlimited = match input {
+            Input::Call(call) if call.session.is_none() => {
+                Some(Peer::detached(actor).map_err(|_| ReasonClass::Unavailable)?)
+            }
+            _ => None,
+        };
         let (peer, definition, required) = match input {
             Input::Verb(peer, m, required, _) => {
                 let definition = verified
@@ -2445,7 +2456,7 @@ impl Execution<'_> {
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Call(call) => (
-                call.session,
+                call.session.or(unlimited.as_deref()),
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
                 verb_role(plan, handler),
             ),
@@ -2521,10 +2532,21 @@ impl Execution<'_> {
             {
                 return Err(ReasonClass::Invalid);
             }
+            let mut written: Vec<_> = rows
+                .iter()
+                .map(|((key, _), row)| client::ConfirmedRow {
+                    relation: key.relation,
+                    row: row.clone().into(),
+                })
+                .collect();
+            self.reader
+                .borrow_mut()
+                .read(|s| layout::fit_earlier_plan(plan, s, &projection.classes, &mut written))
+                .map_err(|_| ReasonClass::Unavailable)?;
             // The setter is public. Carry forward any certificates on the
             // unchanged fields before recomputing the displayed disclosures.
             let mut mapped = BTreeMap::new();
-            for &id in rows.values().flat_map(|row| row.field_labels.values()) {
+            for &id in written.iter().flat_map(|r| r.row.field_labels.values()) {
                 if id != self.application.public
                     && let std::collections::btree_map::Entry::Vacant(slot) = mapped.entry(id)
                 {
@@ -2543,12 +2565,7 @@ impl Execution<'_> {
                 &mut projection.world,
                 &projection.policy,
                 plan,
-                rows.iter()
-                    .map(|((key, _), row)| client::ConfirmedRow {
-                        relation: key.relation,
-                        row: row.clone().into(),
-                    })
-                    .collect(),
+                written,
                 &mapped,
                 &projection.labels.public(),
                 &Default::default(),
@@ -2831,6 +2848,7 @@ impl Execution<'_> {
                         )?;
                         continue;
                     }
+                    let wished = !edges.contains(&(id, interface));
                     let mut audience = labels.public();
                     let projected = live
                         .project_handle(
@@ -2845,14 +2863,18 @@ impl Execution<'_> {
                         )
                         // An argument does not say that its instance is protected.
                         // A handler could store it where others can read it.
-                        .filter(|_| {
-                            target.is_some()
-                                || !edges.contains(&(id, interface))
-                                || labels.is_public(&audience)
-                        })
+                        .filter(|_| target.is_some() || wished || labels.is_public(&audience))
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
+                        // Only a handler that reads what a lookup found needs it
+                        // (LANG-114). One that is away for now still ends the event.
+                        let reason = live.absence(target);
+                        if wished && !matches!(reason, UnavailableReason::Syncing) {
+                            let world = &mut host.world;
+                            unavailable_instance(world, plan, id, interface, audience, reason);
+                            continue;
+                        }
                         self.application.remote.borrow_mut().missing.clear();
                         return Err(class);
                     }
@@ -2941,24 +2963,29 @@ impl Execution<'_> {
                     if row.visibility.get(&index) != Some(&class) {
                         return Err(Refusal::Refused);
                     }
-                    for &id in row
-                        .field_labels
-                        .values()
-                        .chain([&row.labels.existence, &row.labels.derived])
-                    {
-                        if let std::collections::btree_map::Entry::Vacant(slot) = mapped.entry(id) {
-                            let label = super::bindings::portable(
-                                super::cursor::resolved_class(&classes, id)
-                                    .ok_or(Refusal::Refused)?,
-                            )
-                            .ok_or(Refusal::Refused)?;
-                            slot.insert(dictionary.intern(label).map_err(|_| Refusal::Refused)?);
-                        }
-                    }
                     selected.push(client::ConfirmedRow {
                         relation,
                         row: row.into(),
                     });
+                }
+            }
+            self.reader
+                .borrow_mut()
+                .read(|s| layout::fit_earlier_plan(plan, s, &classes, &mut selected))
+                .map_err(|_| Refusal::InvalidInput)?;
+            for client::ConfirmedRow { row, .. } in &selected {
+                for &id in row
+                    .field_labels
+                    .values()
+                    .chain([&row.labels.existence, &row.labels.derived])
+                {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = mapped.entry(id) {
+                        let label = super::bindings::portable(
+                            super::cursor::resolved_class(&classes, id).ok_or(Refusal::Refused)?,
+                        )
+                        .ok_or(Refusal::Refused)?;
+                        slot.insert(dictionary.intern(label).map_err(|_| Refusal::Refused)?);
+                    }
                 }
             }
             let mut page = commonfabric_core_exec::World::default();
@@ -3385,8 +3412,7 @@ impl Execution<'_> {
         // original invocation receipt. Mixed or recursive sends fail closed.
         let origin = (instance, installed);
         let mut forwarded = None;
-        // The review covers only the verb that the person confirmed.
-        let (instance, installed, required, policy, configured, covered) = if let [entry] =
+        let (instance, installed, required, policy, configured) = if let [entry] =
             run.changes.as_slice()
             && let Change::SendMember(target, interface, verb, _) = &entry.change
         {
@@ -3403,8 +3429,7 @@ impl Execution<'_> {
             let (Some(live), Some(peer)) = (self.live, peer) else {
                 return Err(ReasonClass::Policy);
             };
-            if installed.branch.is_some() || peer.session.acts_for || !peer.verified.unrestricted()
-            {
+            if installed.branch.is_some() {
                 return Err(ReasonClass::Policy);
             }
             let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) = *target.value
@@ -3467,7 +3492,9 @@ impl Execution<'_> {
                 .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
-            if peer.detached {
+            if let Input::Call(call) = input {
+                frame.session.bind_session_key(call.session_key.into());
+            } else if peer.detached {
                 frame.session.clear_session_key();
             } else {
                 let signer = peer.verified.signer();
@@ -3543,11 +3570,9 @@ impl Execution<'_> {
                 required.max(role),
                 recipient.policy,
                 configured,
-                false,
             )
         } else {
-            let covered = claim.is_some();
-            (instance, installed, required, policy, configured, covered)
+            (instance, installed, required, policy, configured)
         };
         // A forwarded handler can read additional sources. Record each cut
         // once, in log order, before the directory releases its reservations.
@@ -3619,9 +3644,12 @@ impl Execution<'_> {
             })?;
         }
         let staged_labels = std::cell::RefCell::new(Vec::new());
-        let class_for = |label: &commonfabric_core_kernel::TimedLabel,
-                         ceiling: Option<PolicyId>| {
-            let shape = labels.resolve(label).map_err(|_| ReasonClass::Policy)?;
+        // Numbers a label, also one that the space has not stored before, for
+        // example because the value comes from another space. A client states no
+        // label: this one comes from stored labels, the event's evidence and the
+        // settings of a service. The executor has checked what a written field
+        // requires.
+        let stage = |shape: &commonfabric_core_kernel::FactoredLabel| {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
@@ -3634,20 +3662,6 @@ impl Execution<'_> {
                     .and_then(|shape| classes.find_class(&shape))
                     .ok_or(ReasonClass::Policy);
             }
-            // The space has not stored this label before, for example because the
-            // value comes from another space. Stage the executor's exact label
-            // with the row and the consumed gesture. A firing or a call brings a
-            // certificate as evidence of its argument.
-            let reviewed = covered
-                && ceiling
-                    .and_then(|id| plan.policies.get(&id)?.condition(atom_kind::UI_ACTION))
-                    .is_some();
-            let added = crate::exec_core::added_certificates(plan, ceiling);
-            let admitted = matches!(input, Input::Demand(..) | Input::Call(_))
-                || crate::exec_core::adds_class(shape, reviewed, &added);
-            if !admitted {
-                return Err(ReasonClass::Policy);
-            }
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
                 staged.push(shape.clone());
@@ -3655,7 +3669,9 @@ impl Execution<'_> {
             });
             classes.next_class(index).map_err(|_| ReasonClass::Policy)
         };
-        let class = |label: &commonfabric_core_kernel::TimedLabel| class_for(label, None);
+        let class = |label: &commonfabric_core_kernel::TimedLabel| {
+            stage(labels.resolve(label).map_err(|_| ReasonClass::Policy)?)
+        };
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
         let mut requests = Vec::new();
         let mut changed = std::collections::BTreeSet::new();
@@ -3676,7 +3692,7 @@ impl Execution<'_> {
                     }
                     // The instance can keep a label that the space has not
                     // stored yet, as a row can.
-                    let class = |label: &_| class_for(label, None).ok();
+                    let class = |label: &_| class(label).ok();
                     let child = if entry.bound_verbs.is_empty() {
                         super::compose::child(
                             live, installed, instance, entry, &world, &labels, class,
@@ -3929,7 +3945,7 @@ impl Execution<'_> {
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
-        let mut indexes = BTreeMap::new();
+        let mut tables = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
                 return Err(ReasonClass::Policy);
@@ -4011,8 +4027,11 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
-            stored.fields.clear();
-            stored.field_labels.clear();
+            // An instance on an earlier plan leaves the fields as they are
+            // that only a later plan has.
+            let unknown = |id: &u32| !def.fields.contains_key(&FieldId(*id));
+            stored.fields.retain(|id, _| unknown(id));
+            stored.field_labels.retain(|id, _| unknown(id));
             stored.labels.existence = class(&row.existence)?;
             for (&field, v) in &row.fields {
                 let column = FieldUse {
@@ -4053,7 +4072,7 @@ impl Execution<'_> {
                     if written || created {
                         let value = commonfabric_core_store::instances::Labeled {
                             value: client::encode_field(plan, def.ty.ty, v)?,
-                            label: class_for(&v.label, def.write_ceiling)?,
+                            label: class(&v.label)?,
                         };
                         // Everyone reads the default, so a new row that has it
                         // needs no value of its creator.
@@ -4092,10 +4111,7 @@ impl Execution<'_> {
                     stored.field_labels.insert(field.0, stored.labels.existence);
                     continue;
                 }
-                stored.field_labels.insert(
-                    field.0,
-                    class_for(&v.label, def.fields[&field].write_ceiling)?,
-                );
+                stored.field_labels.insert(field.0, class(&v.label)?);
                 if let Some(original) = originals.remove(&(k.clone(), field)) {
                     stored.fields.insert(field.0, original);
                     continue;
@@ -4144,39 +4160,45 @@ impl Execution<'_> {
             if session_only {
                 continue;
             }
-            let keys = match indexes.entry(relation) {
+            let layout = match tables.entry(relation) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(e) => e.insert(
-                    self.reader
-                        .borrow_mut()
-                        .read(|s| s.indexes(relation))
-                        .map_err(|_| ReasonClass::Invalid)?,
-                ),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let plans = installed
+                        .branch
+                        .is_none()
+                        .then_some(&self.application.plans);
+                    let mut reader = self.reader.borrow_mut();
+                    e.insert(layout::Layout::load(
+                        &mut reader,
+                        plans,
+                        relation,
+                        (plan, installed.hash),
+                    )?)
+                }
             };
-            let mut staged = staged_labels.borrow_mut();
+            let def = layout.fit(
+                def,
+                &mut stored,
+                stage,
+                |version| {
+                    let lock = self.reader.borrow_mut().read(|s| s.source_lock(version));
+                    lock.ok().flatten()
+                },
+                &self.application.unmatched,
+            )?;
             let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
-            for &index in keys.iter() {
-                let shape = stored
-                    .index_label(def, index, |id| {
-                        classes
-                            .class_shape(id)
-                            .or_else(|| staged.get(id.checked_sub(first)? as usize))
-                    })
-                    .ok_or(ReasonClass::Policy)?;
-                let id = if let Some(id) = classes.find_class(&shape) {
-                    id
-                } else {
-                    // Branches record rows without installing staged classes.
-                    if installed.branch.is_some() {
-                        return Err(ReasonClass::Policy);
-                    }
-                    let i = staged.iter().position(|v| v == &shape).unwrap_or_else(|| {
-                        staged.push(shape);
-                        staged.len() - 1
-                    });
-                    classes.next_class(i).map_err(|_| ReasonClass::Policy)?
+            for &index in &layout.indexes {
+                let shape = {
+                    let staged = staged_labels.borrow();
+                    stored
+                        .index_label(def, index, |id| {
+                            classes
+                                .class_shape(id)
+                                .or_else(|| staged.get(id.checked_sub(first)? as usize))
+                        })
+                        .ok_or(ReasonClass::Policy)?
                 };
-                stored.visibility.insert(index, id);
+                stored.visibility.insert(index, stage(&shape)?);
             }
             overlay.upserts.push((relation, stored));
         }
