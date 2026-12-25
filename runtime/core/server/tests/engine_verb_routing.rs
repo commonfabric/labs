@@ -2939,6 +2939,8 @@ fn labeled_shelves() -> String {
         (
             "const tellFirst =",
             r#"const look = handler<void, Pick<Board, "open" | "marks">>((_, s) => {
+  // It can read the instance, and does so only after many presses.
+  if (s.marks.length > 99 && s.open !== undefined) s.marks.push({ mark: s.open.label });
   s.marks.push({ mark: s.open === undefined ? "None" : "Open" });
 });
 const forget = handler<void, Pick<Board, "shelf" | "shelves">>((_, s) => {
@@ -3069,6 +3071,7 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
             press_with_open(&shelves, &mut page, ("entry#look", 1), 2, shelves.shelf).await;
         let closed =
             press_with_open(&shelves, &mut page, ("entry#tellOpen", 2), 2, shelves.shelf).await;
+        // The page never had this identifier.
         let unknown = press_with_open(&shelves, &mut page, ("entry#tellOpen", 3), 2, [9; 32]).await;
         drop(page);
         stop.send(()).unwrap();
