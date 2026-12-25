@@ -29,7 +29,8 @@ done
 }
 nproc
 bad=0
-for cases in "4 6 8 10" ring spaces; do
+[ -n "${ONLY:-}" ] && CASES=("$ONLY") || CASES=("4 6 8 10" ring spaces)
+for cases in "${CASES[@]}"; do
   echo "== $cases, load $(cut -d' ' -f1-3 /proc/loadavg)"
   # shellcheck disable=SC2086
   timeout 1800 python3 -I "$work/measure.py" "$work/run-${cases// /-}" "${builds[@]}" $cases || {
