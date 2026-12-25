@@ -458,7 +458,7 @@ impl TextPass {
 }
 
 #[derive(Default)]
-pub(crate) struct TextMerges {
+struct TextMerges {
     scheduled: bool,
     foreground: TextWork,
     pending: BTreeMap<u32, (crate::search::Index, MergeStep)>,
@@ -613,7 +613,7 @@ pub struct Store {
     /// plan. The hash of a plan fixes both.
     lineages: Arc<Mutex<BTreeMap<PlanHash, (LineageId, bool)>>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
-    pub(crate) text_merges: TextMerges,
+    text_merges: TextMerges,
     pub(crate) text_builds: crate::search::build::Builds,
     pub(crate) next_text_build: u32,
     /// A maintenance turn takes a merge or a step of a build by turns.
