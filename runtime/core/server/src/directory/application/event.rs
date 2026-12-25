@@ -2489,10 +2489,13 @@ impl Execution<'_> {
             argument.and_then(|argument| {
                 let ty = definition.argument_row_type;
                 let targets = client::event_relations(plan, ty, argument)?;
-                // The instances in a press are resolved below. Those in any
-                // other argument come from stored rows.
-                let unresolved = !matches!(input, Input::Verb(..))
-                    && commonfabric_core_exec::instances::contains_instance_handle(plan, ty);
+                // The instances in the argument of a press are resolved below.
+                // Those in any other argument, and those that a page keeps for
+                // its tab, come from stored rows.
+                let unresolved = match input {
+                    Input::Verb(_, message, ..) => keeps_instance(plan, &message.session_values),
+                    _ => commonfabric_core_exec::instances::contains_instance_handle(plan, ty),
+                };
                 super::cursor::handler(plan, handler, targets, unresolved)
             })
         };
@@ -4949,6 +4952,22 @@ impl Live {
         }
         Ok(self)
     }
+}
+
+/// Whether a page keeps an instance in one of the `values` that it sends for its
+/// tab. An encoding that cannot be read may have one.
+fn keeps_instance(plan: &ExecutablePlan, values: &[u8]) -> bool {
+    let label = commonfabric_core_kernel::LabelDictionary::new().public();
+    let values = commonfabric_core_abi::Core::session_inputs(values, &label, &Default::default());
+    values.is_none_or(|values| {
+        values.keys().any(|(row, field)| {
+            let relation = plan.relations.get(&row.relation);
+            let field = relation.and_then(|r| r.fields.get(field));
+            field.is_none_or(|f| {
+                commonfabric_core_exec::instances::contains_instance_handle(plan, f.ty.ty)
+            })
+        })
+    })
 }
 
 // A signed review passed the socket's render check before admission.

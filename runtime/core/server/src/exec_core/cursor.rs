@@ -103,6 +103,7 @@ impl Named {
             search: None,
             appends: Default::default(),
             evaluates: self.evaluates,
+            composes: self.composes,
         })
     }
 
@@ -537,8 +538,8 @@ pub(crate) fn prediction_windows(plan: &ExecutablePlan, root: ViewId) -> BTreeSe
 /// The relations an event of `handler` names: those of its effect summary,
 /// and those of the rows its argument and state inputs can reference. A
 /// handler that sends an event or creates an instance is not bounded. If the
-/// argument has instances that are still `unresolved`, the event also needs the
-/// stored rows that refer to an instance.
+/// event brings instances that are still `unresolved`, it also needs the stored
+/// rows that refer to an instance.
 pub(crate) fn handler(
     plan: &ExecutablePlan,
     handler: HandlerId,

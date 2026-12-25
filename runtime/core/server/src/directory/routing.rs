@@ -16348,6 +16348,8 @@ export const Wall=pattern((s:PatternState<State>)=>({hang:hang(s),write:write(s)
             wall.submit(shared, &mut turn, n, &peer, name)?;
             let application = &turn.slot.live.as_ref().unwrap().application;
             let read = application.remote_dependencies.borrow();
+            // The check loads everything as well.
+            let reads = reads || crate::exec_core::cursor::check_loads();
             assert_eq!(read.contains(&board.id), reads, "{name}");
         }
         assert!(noted(&wall, &turn, "a")? && noted(&wall, &turn, "3")?);
@@ -16378,7 +16380,8 @@ export const Wall=pattern((s:PatternState<State>)=>{
  boards:s.boards.map(row=>({pending:once(send,{board:row.board}).pending}))};
 });"#;
         let (wall, _board) = install_wall(&directory, &peer, code).await?;
-        let turn = directory.shared.turn(wall.id).await?;
+        let mut turn = directory.shared.turn(wall.id).await?;
+        turn.slot.wake(&directory.shared, wall.id)?;
         assert!(noted(&wall, &turn, "3")?);
         Ok(())
     }

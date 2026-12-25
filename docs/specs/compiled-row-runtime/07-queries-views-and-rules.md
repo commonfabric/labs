@@ -544,10 +544,12 @@ read or return a short page.
   only the rows entering or changing in a window delta, while engine
   clients continue to receive the cleared base rows of the window for local
   prediction.
-  An event whose handler does not read the rows that refer to an instance
-  does not load them, so it does not read that instance's space either. A
-  rule's event whose argument has an instance is the exception, because the
-  instance comes from such a row.
+  An event does not load the rows of a list that refer to an instance if its
+  handler does not read that list, so it does not read that instance's space
+  either. The server can still load them where it cannot bound what the event
+  needs. Examples are a rule's event whose argument has an instance, a press
+  that reads an instance from a `PerSession` field, a reviewed writer, and a
+  handler that sends an event.
 - **VIEW-93.** Every `first` response for a maintained subscription (an
   initial `subscribe` without `once` and a slow-session or gap resync,
   CONN-15, SERVER-18, CONN-18) delivers the subscription's confirmed baseline
@@ -1206,8 +1208,8 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   that orders on a viewer-dependent field executes the declared per-member
   read of VIEW-86). Two rows sharing one foreign target keep its demand
   lease open when one row retargets and release the lease once when the
-  second row unloads. An event whose handler does not read those rows
-  does not read the other space. While a session streams unsealed micro-frames,
+  second row unloads. An event whose handler does not read the list of
+  those rows does not read the other space. While a session streams unsealed micro-frames,
   maintained subscriptions receive `provisional` deltas on the frame tick
   while a concurrent `subscribe` with `once` receives only the durable
   baseline; when writer B seals while writer A's overlay remains open and A
