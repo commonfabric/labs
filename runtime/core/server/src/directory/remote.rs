@@ -408,6 +408,10 @@ pub(super) struct Pass {
     /// decide a commit. A commit does not check that the remote cut is still
     /// current, so the remote values are withheld from that evaluation.
     pub display: bool,
+    /// Whether the result is a request to a service. The values of a space that
+    /// is in use are withheld from it, so that it does not depend on their
+    /// absence.
+    pub request: bool,
     /// Whose evaluation this is. One turn can evaluate for several viewers,
     /// whose images arrive separately and can show different cuts.
     viewer: Option<Viewer>,
