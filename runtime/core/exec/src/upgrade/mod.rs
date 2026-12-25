@@ -38,6 +38,7 @@ pub use succession::{UpgradeEngine, can_upgrade_plan};
 
 pub use bindings::{UnmatchedCall, rehearsal_bindings_fit, unmatched_calls};
 pub(crate) use bindings::{broken_binding, broken_branch_binding};
+pub use labels::{FieldDefault, missing_defaults};
 
 fn require_bindings(store: &Store, input: &UpgradeCheckInput<'_>) -> Result<()> {
     if let Some(reason) = broken_binding(store, input.current, input.candidate)? {
