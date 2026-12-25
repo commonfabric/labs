@@ -53,7 +53,7 @@ import {
   pageParameters,
   readLocation,
   rowLocation,
-  showRowPath,
+  showLocation,
   showUnconfirmed,
   startSession,
 } from "../src/row/mod.ts";
@@ -143,6 +143,7 @@ function browser(
       return [];
     }
   };
+  let state: unknown = null;
   const restore = installGlobals({
     self: view,
     top: view,
@@ -159,8 +160,12 @@ function browser(
       defaultView: view,
     },
     history: {
-      replaceState(state: unknown, _title: string, url = location.href) {
-        writes.push(state, url);
+      get state() {
+        return state;
+      },
+      replaceState(next: unknown, _title: string, url = location.href) {
+        state = next;
+        writes.push(next, url);
         location.href = url;
         entries[0] = location.href;
       },
@@ -740,6 +745,62 @@ describe("startSession()", () => {
       expect(stops).toBe(1);
     });
   }
+
+  it("writes the tab's ID and the short address once the page is drawn", async () => {
+    const { device } = await linked();
+    const address = `cf://server.invalid/${space}/~space`;
+    using page = browser(
+      "https://server.invalid/" + encodeURIComponent(address),
+    );
+    let written: number | undefined;
+    await startSession({
+      device,
+      deployment: { base: page.location, identity: space },
+      listen: () => () => {},
+      peer: {
+        connect: () => Promise.resolve(),
+        subscribeFresh() {
+          written = page.writes.length;
+          return Promise.resolve();
+        },
+        discard() {},
+        replace() {},
+        send: () => false,
+      },
+      display() {},
+    }, { address, embed: false });
+    expect(written).toBe(0);
+    expect(page.writes).toEqual([
+      { cfTab: expect.any(String) },
+      `https://server.invalid/${space}/~space`,
+    ]);
+    globalThis.dispatchEvent(new Event("pagehide"));
+  });
+
+  it("keeps an address that the page moved to when the page ends", async () => {
+    const { device } = await linked();
+    const address = `cf://server.invalid/${space}/~space`;
+    using page = browser(
+      "https://server.invalid/" + encodeURIComponent(address),
+    );
+    await startSession({
+      device,
+      deployment: { base: page.location, identity: space },
+      listen: () => () => {},
+      peer: {
+        connect: () => Promise.resolve(),
+        subscribeFresh: () => Promise.resolve(),
+        discard() {},
+        replace() {},
+        send: () => false,
+      },
+      display() {},
+    }, { address, embed: false });
+    const next = `https://server.invalid/${space}/~root`;
+    page.location.href = next;
+    globalThis.dispatchEvent(new Event("pagehide"));
+    expect(page.location.href).toBe(next);
+  });
 });
 
 describe("openingAddress()", () => {
@@ -1555,10 +1616,10 @@ describe("Row shell browser", () => {
             more,
         );
         const state = readLocation(new URL(page.location.href));
-        showRowPath(state);
+        showLocation("tab", state);
         expect(page.location.href).toBe(short);
         expect(page.writes).toHaveLength(2);
-        showRowPath(state);
+        showLocation("tab", state);
         expect(page.writes).toHaveLength(2);
       }
     }
@@ -1567,9 +1628,15 @@ describe("Row shell browser", () => {
   it("leaves a link to another deployment in the address bar", () => {
     const href = "https://shell.invalid/" + encodeURIComponent(address);
     using page = browser(href);
-    showRowPath(readLocation(new URL(href)));
+    showLocation("tab", readLocation(new URL(href)));
     expect(page.location.href).toBe(href);
-    expect(page.writes).toEqual([]);
+  });
+
+  it("names the viewer's own space in the address bar", () => {
+    using page = browser("https://server.invalid/?from=mail#top");
+    const root = `cf://server.invalid/${space}/~root`;
+    showLocation("tab", { address: root, embed: false });
+    expect(page.location.href).toBe(`https://server.invalid/${space}/~root`);
   });
 
   it("keeps the pattern's parameters after the `#`, where no server receives them (SHARE-29)", () => {
