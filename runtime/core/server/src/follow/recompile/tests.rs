@@ -85,7 +85,16 @@ async fn shows(host: &mut Host, space: SpaceId, path: &str, text: &str) {
         }
     };
     let result = tokio::time::timeout(Duration::from_secs(180), read).await;
-    assert!(result.is_ok(), "{last}");
+    if result.is_err() {
+        let turn = host.shared.turn(space).await;
+        let live = turn.as_ref().ok().and_then(|turn| turn.slot.live.as_ref());
+        let tries = live.map(|live| {
+            let running = live.core.running_with_source();
+            let last = running.map(|running| live.core.recompile(running.lineage));
+            last.collect::<Vec<_>>()
+        });
+        panic!("{last}, {tries:?}");
+    }
 }
 
 /// The version that `space` runs, and every plan that replaced another one.

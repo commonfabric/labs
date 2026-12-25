@@ -1537,7 +1537,11 @@ impl Live {
         let declined = |reason: &str| Ok(Err(Declined::from(reason.to_owned())));
         let prepared = match Prepared::new(&request, compiled) {
             Ok(prepared) => prepared,
-            Err(error) => return declined(&error.to_string()),
+            Err(error) => {
+                // The server's log gets this without the pattern's name.
+                let error = error.to_string();
+                return declined(error.rsplit(": ").next().unwrap_or_default());
+            }
         };
         let installed = self
             .core

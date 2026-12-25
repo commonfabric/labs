@@ -334,6 +334,7 @@ fn finish(
     if !counted && count(live, &running)?.is_none() {
         return Ok(None);
     }
+    let quoted = compiled.is_err();
     let installed = match compiled {
         Ok((request, plan)) => {
             if let Err(error) = stage::retain_recompiled(dir, live, running.lineage, &plan) {
@@ -352,11 +353,13 @@ fn finish(
             Ok(Some(()))
         }
         Err(declined) => {
-            // The reason can quote the source, so only the space keeps it.
-            log_error(
-                &plan,
-                "stays as it is: its source gives no plan to replace it",
-            );
+            // An error of the compiler can quote the source, so only the space
+            // keeps it.
+            let reason = match quoted {
+                true => "its source does not compile",
+                false => &declined.reason,
+            };
+            log_error(&plan, format!("stays as it is: {reason}"));
             if !declined.for_now {
                 let mut entry = last(live, &running)?;
                 entry.refused = Some(declined.reason);
