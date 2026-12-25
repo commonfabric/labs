@@ -8,7 +8,7 @@ use commonfabric_core_kernel::LabelDictionary;
 
 use crate::{
     HostResult,
-    protocol::{Disposition, EventMessage, ReasonClass, call},
+    protocol::{Disposition, EarlierEvent, EventMessage, ReasonClass, call},
 };
 
 /// The rows that the events in `message.dependencies` created, or `None` if one
@@ -19,7 +19,7 @@ use crate::{
 /// check that compares them with what the page expected belongs here too.
 pub(crate) fn created_rows(
     message: &EventMessage,
-    mut outcome: impl FnMut(&[u8]) -> HostResult<Option<call::Outcome>>,
+    mut outcome: impl FnMut(&EarlierEvent) -> HostResult<Option<call::Outcome>>,
 ) -> HostResult<Option<NewRows>> {
     let mut created = NewRows::default();
     for event in &message.dependencies {
@@ -29,7 +29,7 @@ pub(crate) fn created_rows(
         let Disposition::Committed { minted, .. } = receipt.disposition else {
             return Ok(None);
         };
-        created.insert(event, minted);
+        created.insert(&event.client_event_id, minted);
     }
     Ok(Some(created))
 }

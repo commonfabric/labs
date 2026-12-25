@@ -4,7 +4,7 @@
 #[path = "production/harness.rs"]
 mod harness;
 mod support;
-use commonfabric_core_exec::client::{AllocationCause, Creation};
+use commonfabric_core_exec::client::{AllocationCause, Creation, EarlierEvent, Event};
 use commonfabric_core_ir::{
     identity::Id,
     plan::{FieldId, SiteId},
@@ -12,6 +12,14 @@ use commonfabric_core_ir::{
 use commonfabric_core_server::protocol::*;
 use commonfabric_core_store::schema::{Value as Stored, outcome::Minted};
 use harness::*;
+
+/// Makes `event` depend on the event `id` of the same instance.
+fn depend(event: &mut Event, id: &[u8]) {
+    event.dependencies.push(EarlierEvent {
+        instance: event.instance.clone(),
+        id: id.to_vec(),
+    });
+}
 
 #[tokio::test]
 async fn nested_authors_survive_reopen_and_subsequent_edits() {
@@ -342,12 +350,12 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
         place: first.place,
     };
     let provisional = [44; 32];
-    let follow = |mut event: commonfabric_core_exec::client::Event| {
+    let follow = |mut event: Event| {
         let cause = AllocationCause {
             event: 4u64.to_le_bytes().to_vec(),
             creation,
         };
-        event.dependencies.push(cause.event.clone());
+        depend(&mut event, &cause.event);
         event.causes.insert(Id::from_bytes(provisional), cause);
         event.owning_row = Some(provisional);
         event
@@ -390,11 +398,11 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     );
     assert_eq!(actor.commit(create()).await, retired);
     let mut dependent = m.add(8, "forbidden");
-    dependent.dependencies.push(7u64.to_le_bytes().to_vec());
+    depend(&mut dependent, &7u64.to_le_bytes());
     let mut transitive = m.add(9, "forbidden");
-    transitive.dependencies.push(dependent.id.clone());
+    depend(&mut transitive, &dependent.id);
     let mut unknown = m.add(10, "forbidden");
-    unknown.dependencies.push(vec![42]);
+    depend(&mut unknown, &[42]);
     actor.commit(m.event(11, "join", [])).await;
     let refusals = actor
         .pipeline(vec![
@@ -422,7 +430,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     assert_eq!(actor.commit(edit()).await, outcomes[1].kind);
     assert_eq!(actor.commit(remove()).await, outcomes[2].kind);
     let mut dependent = m.add(12, "forbidden");
-    dependent.dependencies.push(7u64.to_le_bytes().to_vec());
+    depend(&mut dependent, &7u64.to_le_bytes());
     assert_eq!(
         actor.outcome(dependent).await,
         Outcome::Refused {
@@ -431,8 +439,8 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     );
     let mut update = edit();
     update.id = 13u64.to_le_bytes().to_vec();
-    update.dependencies[0] = 2u64.to_le_bytes().to_vec();
-    update.causes.values_mut().next().unwrap().event = update.dependencies[0].clone();
+    update.dependencies[0].id = 2u64.to_le_bytes().to_vec();
+    update.causes.values_mut().next().unwrap().event = update.dependencies[0].id.clone();
     actor.commit(update).await;
     drop(actor);
     service.stop().await;
@@ -456,7 +464,7 @@ async fn a_failed_predecessor_read_aborts_without_poisoning_retry() {
     s.stop().await;
     let retry = || {
         let mut event = module.add(2, "recovered");
-        event.dependencies.push(1u64.to_le_bytes().to_vec());
+        depend(&mut event, &1u64.to_le_bytes());
         event
     };
     let original: Vec<u8> = {

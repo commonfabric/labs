@@ -1,10 +1,10 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_server::protocol::{
-    ClientMessage, DecodeError, Dictionaries, EventMessage, EventOutcome, FirstMessage,
-    FrameMessage, MAX_FRAME_BYTES, Outcome, Positions, Refusal, RefusalMessage, RowMessage,
-    ServerMessage, StreamMessage, SubscribeMessage, SubscriptionDelta, UnsubscribeMessage,
-    ViewWindow, WindowMessage,
+    ClientMessage, DecodeError, Dictionaries, EarlierEvent, EventMessage, EventOutcome,
+    FirstMessage, FrameMessage, MAX_FRAME_BYTES, Outcome, Positions, Refusal, RefusalMessage,
+    RowMessage, ServerMessage, StreamMessage, SubscribeMessage, SubscriptionDelta,
+    UnsubscribeMessage, ViewWindow, WindowMessage,
 };
 use commonfabric_core_server::protocol::{Disposition, Shown, call};
 
@@ -96,7 +96,10 @@ fn vectors() -> Vec<RowMessage> {
             owning_row: Some(bytes.clone()),
             arguments: bytes.clone(),
             session_values: Vec::new(),
-            dependencies: vec![hex("ff00")],
+            dependencies: vec![EarlierEvent {
+                instance: hex("0080"),
+                client_event_id: hex("ff00"),
+            }],
             evidence: Some(Vec::new()),
         })),
         RowMessage::Server(First(FirstMessage {
@@ -359,6 +362,28 @@ fn event_plan_tag_is_optional_unique_and_exactly_one_hash_long() {
     );
     assert!(RowMessage::decode(&with_fields(plain.clone(), 2, &field.repeat(2))).is_err());
     assert!(RowMessage::decode(&with_fields(plain, 1, &[1, 0, 0, 0, 0])).is_err());
+}
+
+/// CLIENT-46. A message without the field is one of an older page.
+#[test]
+fn an_event_names_the_instance_of_an_earlier_event_elsewhere() {
+    let RowMessage::Client(ClientMessage::Event(mut event)) = vectors().remove(3) else {
+        panic!("Expected the event vector")
+    };
+    assert_eq!(event.dependencies[0].instance, event.instance);
+    let plain = ClientMessage::Event(event.clone()).encode().unwrap();
+    event.dependencies[0].instance = vec![7; 32];
+    let mut field = vec![18, 40, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    field.extend([7; 32]);
+    let expected = RowMessage::Client(ClientMessage::Event(event));
+    let bytes = with_fields(plain.clone(), 1, &field);
+    assert_eq!(expected.encode().unwrap(), bytes);
+    assert_eq!(RowMessage::decode(&bytes).unwrap(), Some(expected));
+    let twice = with_fields(plain.clone(), 2, &field.repeat(2));
+    assert!(RowMessage::decode(&twice).is_err());
+    // The list has no second place.
+    field[9] = 1;
+    assert!(RowMessage::decode(&with_fields(plain, 1, &field)).is_err());
 }
 
 #[test]

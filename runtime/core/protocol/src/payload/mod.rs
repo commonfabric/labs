@@ -6,6 +6,7 @@ use crate::{
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::schema;
 use std::collections::BTreeMap;
+pub mod earlier;
 pub mod evidence;
 pub mod outcome;
 pub mod server;

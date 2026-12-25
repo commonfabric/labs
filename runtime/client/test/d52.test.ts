@@ -1423,6 +1423,22 @@ describe("D52 session-bound interactions", () => {
       "0100000010000000" + request.dependencies[0],
     );
     expect(a.dependencies).toEqual(b.dependencies);
+    // CLIENT-46. The core encodes the instances, which follow the list.
+    const dependencyInstances = bytes(40, 7);
+    const elsewhere = decodeSigned(
+      signInvocation(
+        { ...request, dependencyInstances },
+        publicKey,
+        binding,
+        key,
+        3n,
+        0,
+      ),
+    );
+    if (elsewhere.kind !== "event") throw new Error("Missing event");
+    expect(elsewhere.dependencies.toHex()).toEqual(
+      a.dependencies.toHex() + dependencyInstances.toHex(),
+    );
     expect(verify(a, second, publicKey, space)).toBe(false);
     expect(verify(b, second, publicKey, space)).toBe(true);
     expect(() => signInvocation(request, bytes(1952, 1), second, key, 1n, 0))

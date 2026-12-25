@@ -752,7 +752,7 @@ async fn reports_busy_for_a_full_queue_and_later_dependents_after_it_drains() {
     }
 
     let mut dependent = event(3);
-    dependent.dependencies.push(vec![2]);
+    dependent.dependencies.push((&event(2)).into());
     send(&mut socket, ClientMessage::Event(dependent.clone())).await;
     let blocked = frame(&mut socket).await;
     assert_eq!(blocked.outcomes[0].client_event_id, vec![3]);

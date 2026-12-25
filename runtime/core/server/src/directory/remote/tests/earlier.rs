@@ -4,6 +4,7 @@
 use commonfabric_core_store::{log::EventOutcome, schema::projection};
 
 use super::*;
+use crate::protocol::EarlierEvent;
 
 /// The page engine runs the events of `mark` on a server without others. The
 /// directory runs those of `make`, which creates an instance, and of `tell`,
@@ -137,8 +138,27 @@ impl Host {
         assert_eq!(std::mem::replace(&mut bytes[at - 5], 20), 10);
         event.arguments = bytes;
         event.owning_row = Some(name);
-        event.dependencies = vec![earlier.client_event_id.clone()];
+        event.dependencies = vec![earlier.into()];
         event
+    }
+
+    /// Creates another instance of the pattern in the same space.
+    async fn beside(&self, client: &Client) -> HostResult<[u8; 32]> {
+        let lineage = self.plan.verified().header.lineage;
+        let shared = &self.directory.shared;
+        let mut turn = shared.turn(self.home).await?;
+        turn.slot.wake(shared, self.home)?;
+        let live = turn.slot.live.as_mut().ok_or("No space")?;
+        let created = live.core.instantiate_event(
+            client.peer.session,
+            lineage,
+            &Default::default(),
+            false,
+            crate::lifecycle::now() as i64,
+            Some((&[34; 32], live.position + 1)),
+        );
+        live.position += 1;
+        Ok(*created.unwrap().instance_id.as_bytes())
     }
 
     /// The number of rows that a press has struck.
@@ -238,6 +258,45 @@ async fn a_press_is_refused_with_the_earlier_one_or_without_it() -> HostResult<(
     Ok(())
 }
 
+/// CLIENT-46. The instance and the identifier together name an earlier event. An
+/// older page names it by the identifier alone, which means the instance of the
+/// later event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_depends_on_the_event_of_the_instance_that_it_names() -> HostResult<()> {
+    for alone in [true, false] {
+        let host = Host::with(LEDGER, RemoteLookup::Refused).await?;
+        host.peers.alone.store(alone, Ordering::Relaxed);
+        let other = host.beside(&host.connect()).await?;
+        let mut browser = host.open_page().await?;
+        browser.peer.ids.lock().unwrap().sent(host.home, other);
+        let add = host.action("add", 1);
+        assert!(saved(&host.settle(&mut browser, add.clone()).await?));
+        let creation = host.creation(&browser, &add).await?;
+
+        // The two events have one identifier.
+        let failed = host.action("fail", 2);
+        let outcome = host.settle(&mut browser, failed.clone()).await?;
+        assert_eq!(refused(&outcome), ReasonClass::Handler);
+        let mut elsewhere = host.action("add", 2);
+        elsewhere.instance = other.to_vec();
+        let outcome = host.settle(&mut browser, elsewhere.clone()).await?;
+        assert!(saved(&outcome), "{outcome:?}");
+
+        for (id, handler) in (10..).step_by(2).zip(["mark", "make"]) {
+            let case = format!("{handler}, alone: {alone}");
+            let mut press = host.press_on(handler, &creation, &add, id);
+            press.dependencies.push((&failed).into());
+            let outcome = host.settle(&mut browser, press).await?;
+            assert_eq!(refused(&outcome), ReasonClass::Dependency, "{case}");
+            let mut press = host.press_on(handler, &creation, &add, id + 1);
+            press.dependencies.push((&elsewhere).into());
+            let outcome = host.settle(&mut browser, press).await?;
+            assert!(saved(&outcome), "{case}: {outcome:?}");
+        }
+    }
+    Ok(())
+}
+
 /// SERVER-21. While the first press waits for another space, the second one
 /// waits too, also after the page has connected again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -314,18 +373,20 @@ async fn a_dependency_tells_a_limited_session_nothing_about_the_earlier_event() 
 
     let mut agent = host.open_session(AuthorityCase::DelegatePublic);
     let mut id = 1;
-    let mut count = |earlier: Option<Vec<u8>>| {
+    let mut count = |earlier: Option<EarlierEvent>| {
         id += 1;
         let mut event = host.void("count", id);
         event.dependencies = earlier.into_iter().collect();
         event
     };
     committed(host.settle(&mut agent, count(None)).await?);
-    for earlier in [add.client_event_id.clone(), vec![99; 32]] {
+    let mut unknown = EarlierEvent::from(&add);
+    unknown.client_event_id = vec![99; 32];
+    for earlier in [(&add).into(), unknown] {
         let outcome = host.settle(&mut agent, count(Some(earlier))).await?;
         assert_eq!(rejected(outcome), ReasonClass::Dependency);
     }
-    let event = count(Some(add.client_event_id));
+    let event = count(Some((&add).into()));
     committed(host.settle(&mut client, event).await?);
     Ok(())
 }

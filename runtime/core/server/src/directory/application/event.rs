@@ -1806,10 +1806,13 @@ impl Live {
             return Ok(Ok(Cow::Borrowed(message)));
         }
         let store = self.core.store();
-        let instance = message.instance.as_slice().try_into()?;
         let mut hidden = false;
         let created = earlier::created_rows(message, |event| {
-            let found = store.read(|s| s.named_event(peer.session.principal, &instance, event))?;
+            let Ok(instance) = <[u8; 32]>::try_from(event.instance.as_slice()) else {
+                return Ok(None);
+            };
+            let id = &event.client_event_id;
+            let found = store.read(|s| s.named_event(peer.session.principal, &instance, id))?;
             let Some((target, EventOutcome::Invocation { mut receipt, .. })) = found else {
                 return Ok(None);
             };

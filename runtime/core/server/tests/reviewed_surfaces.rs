@@ -548,7 +548,7 @@ export default"#,
 
     let proof = sign(&action.payload(&mut browser).await, 1);
     let mut save = action.message(10, Some(proof));
-    save.dependencies = vec![add.client_event_id.clone()];
+    save.dependencies = vec![(&add).into()];
     save.session_values = action.chosen(dir.path(), &add);
     // The page sends the event again when an answer is lost.
     for _ in 0..2 {

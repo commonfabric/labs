@@ -209,7 +209,15 @@ pub struct Event {
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
     pub arguments: PlanTable<u32, Datum>,
-    pub dependencies: Vec<Vec<u8>>,
+    pub dependencies: Vec<EarlierEvent>,
+}
+
+/// A waiting event that a later one depends on.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EarlierEvent {
+    /// The instance that the page sent the event to.
+    pub instance: Vec<u8>,
+    pub id: Vec<u8>,
 }
 
 // A sparse field stores absence separately from its declared type. Preserve
@@ -360,7 +368,10 @@ struct Pending {
     id: Vec<u8>,
     subscription: u32,
     space: Vec<u8>,
+    /// The instance whose view the page shows.
     instance: Vec<u8>,
+    /// The instance that the page sent the event to.
+    sent_to: Vec<u8>,
     plan: PlanHash,
     ordinal: u64,
     time: i64,
@@ -1547,6 +1558,7 @@ impl BrowserCore {
                 if !session_local {
                     candidates.push(prediction::Candidate {
                         id: &event.id,
+                        instance: &event.sent_to,
                         revisions,
                         edits: run.changes,
                         allocations: run.observations.allocations,
@@ -1894,6 +1906,8 @@ impl BrowserCore {
                 session_values.clone(),
                 &mut self.labels,
             )?;
+            let sent_to =
+                target_instance.map_or(request.instance.clone(), |id| id.as_bytes().to_vec());
             if !preview {
                 self.pending.push(Pending {
                     footprint,
@@ -1901,6 +1915,7 @@ impl BrowserCore {
                     subscription: id,
                     space: request.space.clone(),
                     instance: request.instance.clone(),
+                    sent_to: sent_to.clone(),
                     plan,
                     ordinal,
                     time: session.event_time(),
@@ -1922,7 +1937,7 @@ impl BrowserCore {
                     },
                     allocations: observed.allocations,
                     edits,
-                    dependencies: dependencies.clone(),
+                    dependencies: dependencies.iter().map(|event| event.id.clone()).collect(),
                     causes: causes.clone(),
                 });
             }
@@ -1930,7 +1945,7 @@ impl BrowserCore {
                 subscription: id,
                 id: event_id,
                 space: request.space,
-                instance: target_instance.map_or(request.instance, |id| id.as_bytes().to_vec()),
+                instance: sent_to,
                 plan: route.unwrap_or(plan),
                 handler: destination,
                 target: routed,
@@ -1994,7 +2009,7 @@ impl BrowserCore {
         &self,
         space: &[u8],
         footprint: Option<&Footprint>,
-        dependencies: &[Vec<u8>],
+        dependencies: &[EarlierEvent],
     ) -> Vec<Vec<u8>> {
         let Some(footprint) = footprint else {
             return Vec::new();
@@ -2002,7 +2017,7 @@ impl BrowserCore {
         let earlier = self.pending.iter().filter(|event| {
             let other = event.footprint.as_ref();
             event.space == space
-                && !dependencies.contains(&event.id)
+                && !dependencies.iter().any(|earlier| earlier.id == event.id)
                 && other.is_some_and(|other| footprint.independent(other))
         });
         earlier.map(|event| event.id.clone()).collect()

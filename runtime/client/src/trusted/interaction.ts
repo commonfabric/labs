@@ -59,10 +59,13 @@ function payload(write: (w: FrameWriter) => void) {
   return w.finish();
 }
 /** Encodes the same ordered identifier list used by an event. */
-function dependencyBytes(ids: readonly string[]) {
-  if (!ids.length) return new Uint8Array();
-  check(new Set(ids).size === ids.length);
-  return payload((w) => w.list([...ids], (id) => w.identifier(id)));
+function dependencyBytes({ dependencies, dependencyInstances }: EventMessage) {
+  if (!dependencies.length) return new Uint8Array();
+  check(new Set(dependencies).size === dependencies.length);
+  return payload((w) => {
+    w.list([...dependencies], (id) => w.identifier(id));
+    if (dependencyInstances) w.bytes(dependencyInstances);
+  });
 }
 
 function short(w: FrameWriter, n: number) {
@@ -1158,7 +1161,7 @@ export function signInvocation(
       },
       arguments: request.arguments,
       sessionScopeValues: request.sessionValues,
-      dependencies: dependencyBytes(request.dependencies),
+      dependencies: dependencyBytes(request),
       authority,
     },
     binding.sessionAnchor,

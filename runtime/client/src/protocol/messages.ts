@@ -79,6 +79,11 @@ export interface EventMessage extends Session {
   readonly arguments: Bytes;
   readonly sessionValues: Bytes;
   readonly dependencies: readonly string[];
+  /**
+   * The instances of the dependencies that went to another instance than this
+   * event, as the core encodes them (CLIENT-46). The host passes them on.
+   */
+  readonly dependencyInstances?: Bytes;
   readonly evidence?: Bytes;
 }
 

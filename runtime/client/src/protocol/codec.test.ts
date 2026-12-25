@@ -551,6 +551,21 @@ describe("codec", () => {
         .toThrow();
     });
 
+    it("passes on the instances of the dependencies of an event", () => {
+      const frame = vectors().find((bytes) => bytes[5] === 3)!;
+      const event = decodeClientMessage(frame);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const dependencyInstances = Uint8Array.of(7, 0, 9);
+      const field = [18, 3, 0, 0, 0, 7, 0, 9];
+      const bytes = withFields(frame, 1, field);
+      const elsewhere = { ...event, dependencyInstances };
+      expect(encodeMessage(elsewhere)).toEqual(bytes);
+      expect(decodeClientMessage(bytes)).toEqual(elsewhere);
+      expect(() =>
+        decodeClientMessage(withFields(frame, 2, [...field, ...field]))
+      ).toThrow("Invalid instances of dependencies");
+    });
+
     it("skips one opaque frame without interpreting its body", () => {
       const writer = new FrameWriter();
       writer.u8(254);

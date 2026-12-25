@@ -2,7 +2,9 @@
 //! before the answer to that press is there.
 
 use super::*;
-use commonfabric_core_server::protocol::{ClientMessage, EventMessage, ServerMessage};
+use commonfabric_core_server::protocol::{
+    ClientMessage, EarlierEvent, EventMessage, ServerMessage,
+};
 use commonfabric_core_store::schema::{outcome::Disposition, projection::Place};
 use futures_util::SinkExt;
 use tokio_tungstenite::tungstenite::Message;
@@ -254,7 +256,10 @@ fn on_new_row(press: &mut EventMessage, row: &[u8], event: &[u8], name: &[u8]) {
     arguments.splice(at..at + row.len(), name.iter().copied());
     // The tag stands before the relation. A stored row has another one.
     assert_eq!(std::mem::replace(&mut arguments[at - 5], 20), 10);
-    press.dependencies = vec![event.to_vec()];
+    press.dependencies = vec![EarlierEvent {
+        instance: press.instance.clone(),
+        client_event_id: event.to_vec(),
+    }];
 }
 
 /// The identifier of the one row that a committed event created.
@@ -307,7 +312,11 @@ async fn a_name_without_a_place_is_refused() {
         let added = app.submit(1, click("Add"));
         let mut pressed = app.submit(1, click("Strike"));
         let event = pressed.event.as_mut().unwrap();
-        let number = name(&event.session_values, &event.dependencies[0]).end - 8;
+        let number = name(
+            &event.session_values,
+            &event.dependencies[0].client_event_id,
+        )
+        .end - 8;
         assert_ne!(event.session_values[number + 7], 0);
         event.session_values[number..number + 8].fill(0);
         if list == List::Closed {
@@ -385,7 +394,7 @@ async fn a_press_after_an_edit_reaches_no_other_row() {
         let named = name(&press.session_values, &predicted.client_event_id);
         let id = &event.client_event_id;
         press.session_values[named.start + 4..][..id.len()].copy_from_slice(id);
-        press.dependencies = vec![id.clone()];
+        press.dependencies = vec![(&event).into()];
         let answer = app.settle(pressed).await;
         refused(&app, &answer, class, "an edit");
         assert_eq!(texts(app.view(0), "p"), shown);

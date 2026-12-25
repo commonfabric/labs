@@ -5,7 +5,7 @@ use commonfabric_core_kernel::trusted::interaction::Verifier;
 use commonfabric_core_protocol::{
     administration::Options,
     interaction::{Action, Authority, Body, Save, Signed},
-    protocol::EventMessage,
+    protocol::{EarlierEvent, EventMessage, read_instances},
     source::{SaveResult, SourceMessage},
     wire::Writer,
 };
@@ -197,14 +197,16 @@ pub(crate) struct VerifiedEvent {
     pub digest: [u8; 32],
 }
 
-fn dependencies(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+/// The dependencies of a signed event that was sent to `own`. The instances of
+/// those at another instance follow the identifiers.
+fn dependencies(bytes: &[u8], own: [u8; 32]) -> Option<Vec<EarlierEvent>> {
     if bytes.is_empty() {
         return Some(vec![]);
     }
     let mut reader = commonfabric_core_protocol::wire::Reader::payload(bytes);
     let count = reader.count(65_536, 5).ok()?;
     let mut seen = std::collections::BTreeSet::new();
-    let mut ids = Vec::with_capacity(count);
+    let mut events = Vec::with_capacity(count);
     for _ in 0..count {
         let n = reader.u32().ok()? as usize;
         if !(1..=commonfabric_core_protocol::MAX_IDENTIFIER_BYTES).contains(&n) {
@@ -214,10 +216,16 @@ fn dependencies(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
         if !seen.insert(id) {
             return None;
         }
-        ids.push(id.to_vec());
+        events.push(EarlierEvent {
+            instance: own.to_vec(),
+            client_event_id: id.to_vec(),
+        });
     }
-    reader.finish().ok()?;
-    Some(ids)
+    let instances = reader.rest();
+    if !instances.is_empty() {
+        read_instances(instances, &mut events).ok()?;
+    }
+    Some(events)
 }
 
 impl Sequences {
@@ -325,7 +333,7 @@ impl Sequences {
                     session_values: event.session_scope_values.clone(),
                     evidence: (!matches!(event.authority, Authority::Ordinary | Authority::Export))
                         .then(|| bytes.to_vec()),
-                    dependencies: dependencies(&event.dependencies)?,
+                    dependencies: dependencies(&event.dependencies, event.target.instance)?,
                 },
                 event.after_burst_id,
             ),
@@ -574,6 +582,35 @@ impl Renders {
 mod tests {
     use super::*;
     use crate::protocol::{FirstMessage, SubscribeMessage, ViewWindow};
+
+    /// CLIENT-46. A page of an older build signs the identifiers alone.
+    #[test]
+    fn a_signed_dependency_names_its_instance_or_means_that_of_its_event() {
+        let earlier = |instance: u8, id: u8| EarlierEvent {
+            instance: vec![instance; 32],
+            client_event_id: vec![id],
+        };
+        let (mut event, _) = press(1, 1.);
+        event.instance = vec![1; 32];
+        let ids = [2, 0, 0, 0, 1, 0, 0, 0, 5, 1, 0, 0, 0, 6];
+        event.dependencies = vec![earlier(1, 5), earlier(1, 6)];
+        assert_eq!(event.signed_dependencies().unwrap(), ids);
+        event.dependencies[1] = earlier(2, 6);
+        let signed = event.signed_dependencies().unwrap();
+        assert!(signed.len() > ids.len() && signed.starts_with(&ids));
+        for event in [vec![], ids.to_vec(), signed.clone()] {
+            let read = dependencies(&event, [1; 32]).unwrap();
+            let expected = [
+                earlier(1, 5),
+                earlier(if event == signed { 2 } else { 1 }, 6),
+            ];
+            assert_eq!(read, expected[..read.len()]);
+            assert_eq!(read.is_empty(), event.is_empty());
+        }
+        for end in ids.len() + 1..signed.len() {
+            assert!(dependencies(&signed[..end], [1; 32]).is_none());
+        }
+    }
 
     const SUB: u32 = 1;
     const VIEW: u32 = 4;

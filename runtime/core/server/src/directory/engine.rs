@@ -1580,8 +1580,14 @@ impl Live {
                 }
             }
             for reply in &replies {
-                if matches!(reply.kind, crate::protocol::Outcome::Busy { .. }) {
-                    peer.postpone(id, &reply.client_event_id);
+                if let Some(instance) = target
+                    && matches!(reply.kind, crate::protocol::Outcome::Busy { .. })
+                {
+                    let event = crate::protocol::EarlierEvent {
+                        instance: instance.to_vec(),
+                        client_event_id: reply.client_event_id.clone(),
+                    };
+                    peer.postpone(id, event);
                 }
             }
             let unread = engine.core.borrow().take_unread();

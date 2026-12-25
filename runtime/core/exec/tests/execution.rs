@@ -71,6 +71,14 @@ use commonfabric_core_verify::verify_plan;
 mod fixture;
 use fixture::*;
 
+/// How a later event names `event`.
+fn earlier(event: &Event) -> EarlierEvent {
+    EarlierEvent {
+        instance: event.instance.clone(),
+        id: event.id.clone(),
+    }
+}
+
 fn session(labels: &LabelDictionary, name: &str, partition: u8) -> Session {
     let facts = [Atom::User(name.into())];
     Session::authenticated(
@@ -3183,7 +3191,7 @@ fn predicted_owner_uses_site_and_ordinal_and_only_its_own_answer_refuses_an_even
         };
         let create = core.submit(click(instance), 1.).unwrap().event.unwrap();
         let follow = core.submit(click(instance), 2.).unwrap().event.unwrap();
-        assert_eq!(follow.dependencies, vec![create.id.clone()]);
+        assert_eq!(follow.dependencies, [earlier(&create)]);
         assert_eq!(follow.causes.len(), 1);
         let (provisional, cause) = follow.causes.iter().next().unwrap();
         assert_eq!(follow.owning_row, Some(*provisional.as_bytes()));
@@ -4487,7 +4495,7 @@ fn refusing_a_scalar_source_cancels_follow_up_gestures() {
     let instance = hole(&core.tick(0.).unwrap(), 7);
     let a = core.submit(click(instance), 1.).unwrap().event.unwrap();
     let b = core.submit(click(instance), 2.).unwrap().event.unwrap();
-    assert_eq!(b.dependencies, vec![a.id.clone()]);
+    assert_eq!(b.dependencies, [earlier(&a)]);
     core.frame(settled(2, a.id, Outcome::Refused)).unwrap();
     assert!(
         core.tick(3.)
@@ -4632,7 +4640,7 @@ fn a_new_allocation_on_replay_can_be_named_then_settled() {
     .unwrap();
     core.tick(2.).unwrap();
     let follow = core.submit(click(instance), 3.).unwrap().event.unwrap();
-    assert_eq!(follow.dependencies, vec![creator.id.clone()]);
+    assert_eq!(follow.dependencies, [earlier(&creator)]);
     assert_eq!(follow.causes.len(), 1);
     let mut commit = settled(3, creator.id, Outcome::Committed);
     commit.settlements[0].allocations.push(Allocation {

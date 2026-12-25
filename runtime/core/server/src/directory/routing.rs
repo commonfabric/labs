@@ -34,8 +34,8 @@ use crate::{
     http::socket::Request,
     interconnect::WritePermit,
     protocol::{
-        ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage,
-        Refusal, ServerMessage, SubscriptionDelta, with_generation,
+        ClientMessage, Dictionaries, EarlierEvent, EventMessage, EventOutcome, FirstMessage,
+        FrameMessage, Refusal, ServerMessage, SubscriptionDelta, with_generation,
     },
     queue::{FrameDelivery, Limits},
 };
@@ -214,24 +214,25 @@ impl Repeat {
 /// session does, because a page sends its events in their order after it has
 /// connected again.
 #[derive(Default)]
-struct Postponed(std::collections::VecDeque<(SpaceId, Vec<u8>)>);
+struct Postponed(std::collections::VecDeque<(SpaceId, EarlierEvent)>);
 
 impl Postponed {
     /// Forgets the oldest event past `limit`. Its client may have given it up.
-    fn add(&mut self, space: SpaceId, event: &[u8], limit: usize) {
-        self.remove(space, event);
-        self.0.push_back((space, event.to_vec()));
+    fn add(&mut self, space: SpaceId, event: EarlierEvent, limit: usize) {
+        self.remove(space, &event);
+        self.0.push_back((space, event));
         while self.0.len() > limit {
             self.0.pop_front();
         }
     }
 
-    fn remove(&mut self, space: SpaceId, event: &[u8]) {
-        self.0.retain(|(at, id)| *at != space || id != event);
+    fn remove(&mut self, space: SpaceId, event: &EarlierEvent) {
+        self.0.retain(|(at, other)| *at != space || other != event);
     }
 
-    fn contains(&self, space: SpaceId, event: &[u8]) -> bool {
-        self.0.iter().any(|(at, id)| *at == space && id == event)
+    fn contains(&self, space: SpaceId, event: &EarlierEvent) -> bool {
+        let mut events = self.0.iter();
+        events.any(|(at, other)| *at == space && other == event)
     }
 }
 
@@ -588,8 +589,8 @@ impl Peer {
     /// Makes the later events of this session in `space` wait until it sends
     /// `event` again, so that they keep their order (SERVER-21). An event that
     /// did not come from the queue does not return through it.
-    fn await_repeat(&self, admission: &Admission, space: SpaceId, event: &[u8]) {
-        self.postpone(space, event);
+    fn await_repeat(&self, admission: &Admission, space: SpaceId, event: &EventMessage) {
+        self.postpone(space, event.into());
         if admission.aside.is_none() {
             return;
         }
@@ -599,14 +600,14 @@ impl Peer {
         repeats.insert(
             space,
             Repeat {
-                event: event.to_vec(),
+                event: event.client_event_id.clone(),
                 until: now + Repeat::WAIT,
             },
         );
     }
 
     /// Records that `event` is answered with `busy`.
-    pub(super) fn postpone(&self, space: SpaceId, event: &[u8]) {
+    pub(super) fn postpone(&self, space: SpaceId, event: EarlierEvent) {
         let limit = self.limits.max_busy_ids_per_session;
         self.postponed.lock().unwrap().add(space, event, limit);
     }
@@ -614,7 +615,7 @@ impl Peer {
     /// Records that the server handles `event` again, whose answer follows.
     fn returned(&self, space: SpaceId, event: &EventMessage) {
         let mut postponed = self.postponed.lock().unwrap();
-        postponed.remove(space, &event.client_event_id);
+        postponed.remove(space, &event.into());
     }
 
     /// Whether this session was told to send an event again that `event` uses a
@@ -624,7 +625,7 @@ impl Peer {
         event
             .dependencies
             .iter()
-            .any(|id| postponed.contains(space, id))
+            .any(|earlier| postponed.contains(space, earlier))
     }
 
     /// Whether `event` has to wait for an earlier event of this session.
@@ -677,6 +678,11 @@ impl Peer {
                 .expect("bounded busy refusal"),
             )
         };
+        if let Request::View(ClientMessage::Event(event), _) = request
+            && let Some(space) = self.target(request)
+        {
+            self.postpone(space, event.into());
+        }
         match request {
             Request::View(
                 ClientMessage::Event(EventMessage {
@@ -687,9 +693,6 @@ impl Peer {
                 },
                 _,
             ) => {
-                if let Some(space) = self.target(request) {
-                    self.postpone(space, client_event_id);
-                }
                 let mut f = frame();
                 f.outcomes.push(EventOutcome {
                     client_event_id: client_event_id.clone(),
@@ -1526,7 +1529,9 @@ impl Pending {
             + peer.verified.paired_bytes(m).unwrap_or(0)
             + m.session_values.len()
             + m.evidence.as_ref().map_or(0, Vec::len)
-            + m.dependencies.iter().map(Vec::len).sum::<usize>()
+            + (m.dependencies.iter())
+                .map(|event| event.instance.len() + event.client_event_id.len())
+                .sum::<usize>()
             + m.client_event_id.len()
             + peer.verified.signature_len(m)
             + 512;
@@ -2550,7 +2555,7 @@ impl Shared {
             if retryable_wake(&*error) {
                 // The space can open for the next event of the same page.
                 if let Request::View(ClientMessage::Event(m), _) = &request {
-                    peer.await_repeat(&admission, id, &m.client_event_id);
+                    peer.await_repeat(&admission, id, m);
                 }
                 peer.defer(&request);
                 return Ok(());
@@ -2638,7 +2643,7 @@ impl Shared {
                             // request with a retryable Busy refusal without
                             // tearing down the consumer's routed stream.
                             if let Request::View(ClientMessage::Event(m), _) = &request {
-                                peer.await_repeat(&admission, id, &m.client_event_id);
+                                peer.await_repeat(&admission, id, m);
                             }
                             peer.defer(&request);
                             return Ok(());
@@ -2666,7 +2671,7 @@ impl Shared {
                     super::application::event_reads_home(plan, m.handler, verb)
                 }) == Some(true)
             {
-                peer.await_repeat(&admission, id, &m.client_event_id);
+                peer.await_repeat(&admission, id, m);
                 peer.defer_for(&request, wait);
                 return Ok(());
             }
@@ -4423,7 +4428,7 @@ impl Shared {
                     // The session sends a postponed event again before this one,
                     // so the later events wait for that one.
                     if !postponed {
-                        peer.await_repeat(&admission, id, &m.client_event_id);
+                        peer.await_repeat(&admission, id, m);
                     }
                     peer.defer(&request);
                     return Ok(());
@@ -4689,7 +4694,7 @@ impl Shared {
                     return peer.refuse_permit(&request, refusal);
                 }
                 if repeats && let Request::View(ClientMessage::Event(event), _) = &request {
-                    peer.await_repeat(&admission, id, &event.client_event_id);
+                    peer.await_repeat(&admission, id, event);
                 }
                 return Ok(());
             }
@@ -5326,7 +5331,7 @@ impl Shared {
                         live.space_observation(peer, m.handler, r)?;
                     }
                     crate::protocol::Outcome::Busy { .. } => {
-                        peer.await_repeat(&admission, id, &m.client_event_id);
+                        peer.await_repeat(&admission, id, m);
                         live.application.forget_reads();
                     }
                     _ => {}
@@ -5583,7 +5588,7 @@ impl Shared {
                                     if matches!(r.disposition, call::Disposition::Committed { .. })
                             );
                     if matches!(&kind, Some(crate::protocol::Outcome::Busy { .. })) {
-                        peer.await_repeat(&admission, id, &m.client_event_id);
+                        peer.await_repeat(&admission, id, m);
                         live.application.forget_reads();
                     }
                     let event = kind.map(|kind| EventOutcome {
@@ -6527,7 +6532,7 @@ impl Shared {
                     return None;
                 };
                 q.charge(actor, peer.verified.cap(), now).map_err(|_| {
-                    peer.postpone(space, &m.client_event_id);
+                    peer.postpone(space, EarlierEvent::from(&*m));
                     let mut f = frame();
                     f.outcomes.push(EventOutcome {
                         client_event_id: m.client_event_id.clone(),

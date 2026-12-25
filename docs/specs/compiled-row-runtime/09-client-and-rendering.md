@@ -707,8 +707,10 @@ the only source of confirmed state.
   event that depends on it is refused without running, with a reason that
   says so. While an event of the session was answered with `busy`, or waits
   for the outcome of a call, each event that depends on it is answered with
-  `busy`. The server looks for an earlier event among those that the same
-  principal sent to the same instance. If the session may not know the
+  `busy`. The server looks for an earlier event among those of the same
+  principal, by its instance and its identifier together. The later event
+  names both. If it names the identifier alone, as an older client does, the
+  earlier event is one of the same instance. If the session may not know the
   outcome of that event, the answer is the one for an event without a
   record. The rows take the place of their names only for the run: a
   signature covers the event as the client sent it, and a repeated event is
@@ -1171,6 +1173,10 @@ collaboration were compared against the real-time targets:
   `after_burst_id` ordering predecessor and `sealed_burst` descriptor
   (CLIENT-115, CLIENT-116), and the SHA-256 digest of the canonical
   `abi`-encoded `(arguments, dependencies, session_scope_values)`.
+  The dependencies are a list of client event identifiers. If an earlier
+  event went to another instance than this one, a list of places in the first
+  list follows, each with the 32-byte identifier of its instance. An event
+  without a signature has the second list in field 18.
   Within the signed target a handler has tag 0 without an owning row or
   tag 1 followed by its owning row. An explicit call to an exported verb
   has tag 2. The wire event carries that choice as authority tag 4 with

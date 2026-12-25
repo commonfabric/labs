@@ -111,6 +111,7 @@ function dictionaries(read: FrameReader) {
 }
 
 const eventPlanTag = 1;
+const dependencyInstancesTag = 18;
 
 /** Encodes a session message with its tagged fields. */
 export function encodeMessage(message: RowMessage): Bytes {
@@ -277,6 +278,9 @@ export function encodeMessage(message: RowMessage): Bytes {
       Uint8Array.fromHex(message.planHash),
     ]);
   }
+  if (message.kind === "event" && message.dependencyInstances) {
+    extensions.push([dependencyInstancesTag, message.dependencyInstances]);
+  }
   const generation = message.kind === "frame"
     ? message.deltas[0]?.positions.generation ?? message.generation
     : message.kind === "first" || message.kind === "subscribe"
@@ -373,8 +377,15 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
   let branch: bigint | undefined;
   if (message.kind === "event") {
     let planHash: string | undefined;
+    let dependencyInstances: Bytes | undefined;
     const route = reader.endMessage((tag, value) => {
       if (tag === 6) branch = readBranch(value, branch);
+      if (tag === dependencyInstancesTag) {
+        if (dependencyInstances || !value.length) {
+          throw new TypeError("Invalid instances of dependencies");
+        }
+        dependencyInstances = value;
+      }
       if (tag !== eventPlanTag) return;
       if (planHash !== undefined || value.length !== 32) {
         throw new TypeError("Invalid event plan hash");
@@ -385,6 +396,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       ...message,
       ...route,
       ...(planHash !== undefined && { planHash }),
+      ...(dependencyInstances && { dependencyInstances }),
       ...(branch !== undefined && { branch }),
     };
   } else if (

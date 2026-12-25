@@ -274,7 +274,8 @@ mod vectors {
                 "instance": hex(&m.instance), "planHash": m.plan.map(hex), "handler": m.handler,
                 "createdAtMs": m.created_at_ms, "owningRow": m.owning_row.as_ref().map(hex),
                 "arguments": hex(&m.arguments), "sessionValues": hex(&m.session_values),
-                "dependencies": m.dependencies.iter().map(hex).collect::<Vec<_>>(),
+                "dependencies": m.dependencies.iter()
+                    .map(|event| hex(&event.client_event_id)).collect::<Vec<_>>(),
                 "evidence": m.evidence.as_ref().map(hex)
             }),
         }

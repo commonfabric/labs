@@ -12,7 +12,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::protocol::{
-    FirstMessage, FrameMessage, Identifier, Positions, ServerMessage, SubscribeMessage,
+    EarlierEvent, FirstMessage, FrameMessage, Positions, ServerMessage, SubscribeMessage,
     WindowMessage,
 };
 
@@ -37,7 +37,7 @@ pub(crate) struct Session {
     signing_key: PrincipalId,
     pub finished: CancellationToken,
     pub closed: CancellationToken,
-    busy: Mutex<HashSet<Identifier>>,
+    busy: Mutex<HashSet<EarlierEvent>>,
     output: Mutex<Output>,
     _slot: OwnedSemaphorePermit,
 }
@@ -237,22 +237,22 @@ impl Session {
         (session, receiver)
     }
 
-    pub fn depends_on_busy(&self, dependencies: &[Identifier]) -> bool {
+    pub fn depends_on_busy(&self, dependencies: &[EarlierEvent]) -> bool {
         let busy = self.busy.lock().expect("busy event lock");
-        dependencies.iter().any(|id| busy.contains(id))
+        dependencies.iter().any(|event| busy.contains(event))
     }
 
-    pub fn clear_busy(&self, id: &[u8]) {
-        self.busy.lock().expect("busy event lock").remove(id);
+    pub fn clear_busy(&self, event: &EarlierEvent) {
+        self.busy.lock().expect("busy event lock").remove(event);
     }
 
     /// Records a busy outcome and reports when the session must reconnect.
-    pub fn mark_busy(&self, id: &[u8], limit: usize) -> bool {
+    pub fn mark_busy(&self, event: EarlierEvent, limit: usize) -> bool {
         let mut busy = self.busy.lock().expect("busy event lock");
         if busy.len() >= limit {
-            return !busy.contains(id);
+            return !busy.contains(&event);
         }
-        busy.insert(id.to_vec());
+        busy.insert(event);
         false
     }
 

@@ -387,8 +387,35 @@ pub struct EventMessage {
     pub owning_row: Option<Vec<u8>>,
     pub arguments: Vec<u8>,
     pub session_values: Vec<u8>,
-    pub dependencies: Vec<Identifier>,
+    pub dependencies: Vec<EarlierEvent>,
     pub evidence: Option<Vec<u8>>,
+}
+
+/// An event that a page sent before another one that depends on it.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct EarlierEvent {
+    /// The instance that the page sent the event to.
+    pub instance: Identifier,
+    pub client_event_id: Identifier,
+}
+
+impl From<&EventMessage> for EarlierEvent {
+    fn from(event: &EventMessage) -> Self {
+        Self {
+            instance: event.instance.clone(),
+            client_event_id: event.client_event_id.clone(),
+        }
+    }
+}
+
+/// Puts the instances that `bytes` names into `dependencies`.
+pub fn read_instances(bytes: &[u8], dependencies: &mut [EarlierEvent]) -> crate::Result<()> {
+    crate::payload::earlier::read(bytes, |place, instance| {
+        let event = dependencies.get_mut(place);
+        event
+            .map(|event| event.instance = instance.to_vec())
+            .is_some()
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -404,7 +431,8 @@ impl EventMessage {
             Some(bytes) if bytes.len() == 32 => Some(bytes.try_into().ok()?),
             Some(bytes) => {
                 let cause = crate::payload::allocation_cause(bytes)?;
-                if !self.dependencies.contains(&cause.event) {
+                let mut earlier = self.dependencies.iter();
+                if !earlier.any(|earlier| earlier.client_event_id == cause.event) {
                     return None;
                 }
                 Some(
@@ -424,6 +452,24 @@ impl EventMessage {
             handler: self.handler,
             owning_row,
         })
+    }
+
+    /// The dependencies as a session signs them (CLIENT-112).
+    pub fn signed_dependencies(&self) -> crate::Result<Vec<u8>> {
+        use crate::payload::{blob_out, count, earlier};
+        if self.dependencies.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut output = crate::wire::Writer::payload();
+        count(&mut output, self.dependencies.len())?;
+        for event in &self.dependencies {
+            blob_out(&mut output, &event.client_event_id)?;
+        }
+        let instances = self.dependencies.iter().map(|event| &*event.instance);
+        if let Some(instances) = earlier::write(&self.instance, instances)? {
+            output.bytes(&instances)?;
+        }
+        Ok(output.finish())
     }
 
     /// Returns the fixed-size CALL-20 key for a concrete invocation site.
@@ -732,13 +778,23 @@ impl ClientMessage {
                 w.optional(m.owning_row.as_deref(), Writer::blob)?;
                 w.blob(&m.arguments)?;
                 w.blob(&m.session_values)?;
-                distinct(m.dependencies.iter())?;
-                w.list(&m.dependencies, |w, id| w.identifier(id))?;
+                distinct(m.dependencies.iter().map(|event| &event.client_event_id))?;
+                w.list(&m.dependencies, |w, event| {
+                    w.identifier(&event.client_event_id)
+                })?;
+                let instances = m.dependencies.iter().map(|event| &*event.instance);
+                let instances = crate::payload::earlier::write(&m.instance, instances)
+                    .map_err(|_| CodecError("Invalid instance of a dependency"))?;
                 w.optional(m.evidence.as_deref(), Writer::blob)?;
-                w.u32(u32::from(m.plan.is_some()) + u32::from(branch.is_some()))?;
+                let fields = [m.plan.is_some(), instances.is_some(), branch.is_some()];
+                w.u32(fields.into_iter().map(u32::from).sum())?;
                 if let Some(plan) = m.plan {
                     w.u8(EVENT_PLAN)?;
                     w.blob(&plan)?;
+                }
+                if let Some(instances) = instances {
+                    w.u8(crate::payload::earlier::FIELD)?;
+                    w.blob(&instances)?;
                 }
                 if let Some(id) = branch {
                     w.u8(6)?;
@@ -1116,13 +1172,28 @@ fn read_client_scoped(
                 owning_row: r.optional(Reader::blob)?,
                 arguments: r.blob()?,
                 session_values: r.blob()?,
-                dependencies: r.list(Reader::identifier)?,
-                evidence: r.optional(Reader::blob)?,
+                dependencies: vec![],
+                evidence: None,
             };
-            distinct(event.dependencies.iter())?;
+            let ids = r.list(Reader::identifier)?;
+            distinct(ids.iter())?;
+            let own = &event.instance;
+            let earlier = ids.into_iter().map(|client_event_id| EarlierEvent {
+                instance: own.clone(),
+                client_event_id,
+            });
+            event.dependencies = earlier.collect();
+            event.evidence = r.optional(Reader::blob)?;
+            let mut instances = false;
             for (tag, bytes) in r.list(|r| Ok((r.u8()?, r.blob()?)))? {
                 if tag == 6 {
                     read_branch(branch, &bytes)?;
+                } else if tag == crate::payload::earlier::FIELD {
+                    if std::mem::replace(&mut instances, true) {
+                        return Err(CodecError("Duplicate instances of dependencies"));
+                    }
+                    read_instances(&bytes, &mut event.dependencies)
+                        .map_err(|_| CodecError("Invalid instance of a dependency"))?;
                 } else if tag == EVENT_PLAN {
                     if event.plan.is_some() {
                         return Err(CodecError("Duplicate event plan"));

@@ -639,7 +639,10 @@ fn t_call_3_browser_gesture_and_provisional_owner_match_row_client() {
         owning_row: Some(owner),
         arguments: vec![],
         session_values: vec![],
-        dependencies: vec![vec![0x42]],
+        dependencies: vec![EarlierEvent {
+            instance: vec![0x22; 32],
+            client_event_id: vec![0x42],
+        }],
         evidence: None,
     };
     use commonfabric_core_ir::bundle::content_hash;

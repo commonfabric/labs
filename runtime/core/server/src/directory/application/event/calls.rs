@@ -18,6 +18,7 @@ use crate::{
     exec_core::Retry,
     interconnect::GateRefusal,
     persistence,
+    protocol::EarlierEvent,
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
@@ -1002,10 +1003,8 @@ impl Live {
     ) -> bool {
         let mut callers = self.application.calls.callers.values().flatten();
         callers.any(|caller| {
-            caller.message.instance == message.instance
-                && message
-                    .dependencies
-                    .contains(&caller.message.client_event_id)
+            let mut earlier = message.dependencies.iter();
+            earlier.any(|event| *event == EarlierEvent::from(&caller.message))
                 && caller.peer.upgrade().is_some_and(|p| p.id == peer.id)
         })
     }

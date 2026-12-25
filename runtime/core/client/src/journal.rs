@@ -1206,14 +1206,9 @@ impl Client {
             .map_err(|_| "Review belongs to another session")?;
             return Ok(proof.clone());
         }
-        let mut dependencies = Vec::new();
-        if !m.dependencies.is_empty() {
-            dependencies.extend(u32::try_from(m.dependencies.len())?.to_le_bytes());
-            for id in &m.dependencies {
-                dependencies.extend(u32::try_from(id.len())?.to_le_bytes());
-                dependencies.extend(id);
-            }
-        }
+        let dependencies = m
+            .signed_dependencies()
+            .map_err(|_| "Invalid event dependencies")?;
         let signer = &self.credentials.signer;
         let space = self
             .space_key(&m.space)?

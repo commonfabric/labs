@@ -2525,7 +2525,7 @@ async fn an_event_waits_for_the_waiting_call_of_an_earlier_one() {
     send(&mut spaces, &called).await;
     assert_eq!(settled(&mut spaces, &called).await, SettledState::Admitted);
     let mut later = spaces.press("addOne");
-    later.dependencies = vec![called.client_event_id.clone()];
+    later.dependencies = vec![(&called).into()];
     for _ in 0..2 {
         let answer = sent(&mut spaces.tab, &later).await;
         assert!(matches!(answer, Outcome::Busy { .. }), "{answer:?}");

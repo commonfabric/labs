@@ -324,6 +324,8 @@ pub(super) type Revisions = Vec<(RowKey, Option<crate::Row>, Option<crate::Row>)
 
 pub(super) struct Candidate<'a> {
     pub id: &'a [u8],
+    /// The instance that the page sent the event to.
+    pub instance: &'a [u8],
     pub revisions: Revisions,
     pub edits: Vec<Staged>,
     pub allocations: PlanTable<Id, Creation>,
@@ -366,7 +368,7 @@ pub(super) fn dependencies(
     owner: Option<Id>,
     args: &[Datum],
     target: &Target,
-) -> (Vec<Vec<u8>>, PlanTable<Id, AllocationCause>) {
+) -> (Vec<EarlierEvent>, PlanTable<Id, AllocationCause>) {
     let mut ids = PlanSet::new();
     ids.extend(owner);
     match target {
@@ -421,7 +423,10 @@ pub(super) fn dependencies(
             };
         }
         if depends {
-            dependencies.push(event.id.to_vec())
+            dependencies.push(EarlierEvent {
+                instance: event.instance.to_vec(),
+                id: event.id.to_vec(),
+            })
         }
     }
     dependencies.reverse();

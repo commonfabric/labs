@@ -1153,8 +1153,11 @@ impl BrowserBindings {
         }
         let message = &request.message;
         let created = earlier::created_rows(message, |event| {
-            let instance = &request.target.instance;
-            let outcome = overlay.predecessor(&actor.principal.0, instance, event)?;
+            let Ok(instance) = event.instance.as_slice().try_into() else {
+                return Ok(None);
+            };
+            let actor = &actor.principal.0;
+            let outcome = overlay.predecessor(actor, instance, &event.client_event_id)?;
             Ok(match outcome {
                 Some(EventOutcome::Invocation { receipt, .. }) => Some(*receipt),
                 _ => None,

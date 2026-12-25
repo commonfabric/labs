@@ -1017,13 +1017,19 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     )?;
     count(&mut output, event.dependencies.len())?;
     for dependency in &event.dependencies {
-        blob_out(&mut output, dependency)?;
+        blob_out(&mut output, &dependency.id)?;
     }
     output.byte(0)?; // Evidence.
+    let instances = event.dependencies.iter().map(|event| &*event.instance);
+    let instances = earlier::write(&event.instance, instances)?;
     // Tag 1 carries the executable the client used to bind this gesture.
-    output.u32(1)?;
+    output.u32(1 + u32::from(instances.is_some()))?;
     output.byte(1)?;
     blob_out(&mut output, &event.plan.0)?;
+    if let Some(instances) = instances {
+        output.byte(earlier::FIELD)?;
+        blob_out(&mut output, &instances)?;
+    }
     let mut bytes = output.finish();
     let body = wire::HEADER.len() + 1 + 4;
     let length = (bytes.len() - body) as u32;
@@ -1656,6 +1662,7 @@ pub fn mount_delivery(bytes: &[u8], delta: bool) -> Option<MountDelivery> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonfabric_core_exec::client::EarlierEvent;
 
     #[test]
     fn decoded_tables_reject_separated_duplicate_keys_and_keep_key_order() {
@@ -1750,7 +1757,7 @@ mod tests {
 
     #[test]
     fn emits_the_row_client_event_vector() {
-        let bytes = event_message(&Event {
+        let mut event = Event {
             subscription: 42,
             id: vec![0xaa],
             space: vec![0xbb],
@@ -1763,16 +1770,28 @@ mod tests {
             created_at: 123.5,
             owning_row: None,
             arguments: PlanTable::new(),
-            dependencies: vec![vec![0xdd]],
-        })
-        .unwrap();
+            dependencies: vec![EarlierEvent {
+                instance: vec![0xcc],
+                id: vec![0xdd],
+            }],
+        };
         let mut expected = vec![
             0x43, 0x52, 0x41, 0x42, 1, 3, 91, 0, 0, 0, 1, 0, 0, 0, 0xaa, 1, 0, 0, 0, 0xbb, 1, 0, 0,
             0, 0xcc, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0x5e, 0x40, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xdd, 0, 1, 0, 0, 0, 1, 32, 0, 0, 0,
         ];
+        // A length and a hash follow the number of fields and the first tag.
+        let fields = expected.len() - 9;
         expected.extend([0x12; 32]);
-        assert_eq!(bytes, expected);
+        assert_eq!(event_message(&event).unwrap(), expected);
+
+        // The earlier event went to another instance than this one.
+        event.dependencies[0].instance = vec![7; 32];
+        expected[6] += 45;
+        expected[fields] = 2;
+        expected.extend([18, 40, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend([7; 32]);
+        assert_eq!(event_message(&event).unwrap(), expected);
     }
 
     #[test]
@@ -1967,7 +1986,10 @@ mod tests {
             created_at: 1.,
             owning_row: Some(provisional),
             arguments: [(0, nested)].into(),
-            dependencies: vec![vec![0x44]],
+            dependencies: vec![EarlierEvent {
+                instance: vec![2],
+                id: vec![0x44],
+            }],
         };
         let bytes = event_message(&event).unwrap();
         assert_eq!(bytes, event_message(&event).unwrap());

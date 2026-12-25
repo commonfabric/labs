@@ -22,8 +22,8 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::{
     HostResult,
     protocol::{
-        ClientMessage, EventMessage, Identifier, MAX_FRAME_BYTES, MAX_IDENTIFIER_BYTES, Outcome,
-        Reason, ReasonClass, Refusal, RefusalMessage, ServerMessage,
+        ClientMessage, EarlierEvent, EventMessage, Identifier, MAX_FRAME_BYTES,
+        MAX_IDENTIFIER_BYTES, Outcome, Reason, ReasonClass, Refusal, RefusalMessage, ServerMessage,
     },
     session::{ActingSession, Outbound, Session, SessionId},
     source::{PatternCommand, SaveError},
@@ -400,13 +400,13 @@ impl Queue {
             return Ok(());
         }
         if let ClientMessage::Event(event) = message {
-            let id = event.client_event_id.clone();
+            let id = EarlierEvent::from(&event);
             let outcome = self.event(&mut state, &session, event, size)?;
             drop(state);
             if let Some(outcome) = outcome {
                 let reconnect = matches!(outcome, Outcome::Busy { .. })
-                    && session.mark_busy(&id, self.limits.max_busy_ids_per_session);
-                send_outcome(&session, id, outcome);
+                    && session.mark_busy(id.clone(), self.limits.max_busy_ids_per_session);
+                send_outcome(&session, id.client_event_id, outcome);
                 if reconnect {
                     session.finished.cancel();
                 }
@@ -485,7 +485,7 @@ impl Queue {
                 retry_after_ms: self.limits.retry_after_ms,
             })),
             Some(Admission::Redelivery { outcome, .. }) => {
-                session.clear_busy(&event.client_event_id);
+                session.clear_busy(&EarlierEvent::from(&event));
                 let result = (admission.redeliver)(session.acting, &event, &outcome)?;
                 Ok(Some(session.checked_outcome(target, result)))
             }
@@ -495,7 +495,7 @@ impl Queue {
                         retry_after_ms: self.limits.retry_after_ms,
                     }));
                 }
-                session.clear_busy(&event.client_event_id);
+                session.clear_busy(&EarlierEvent::from(&event));
                 state.waiters.entry(ingress).or_default().push(Request {
                     session: session.clone(),
                     message: event.client_event_id,
@@ -542,7 +542,7 @@ impl Queue {
                     .as_mut()
                     .expect("active admission")
                     .last_time = admitted_at_ms;
-                session.clear_busy(&request.message.client_event_id);
+                session.clear_busy(&EarlierEvent::from(&request.message));
                 state.queued_bytes += size;
                 state.pending.push_back(Pending::Event(Request {
                     session: session.clone(),
