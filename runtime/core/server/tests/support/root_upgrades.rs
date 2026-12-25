@@ -815,8 +815,8 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
 
 /// Puts an instance into the collection that setup made, which no pattern can
-/// do yet. Only the first person may read it.
-fn add_photo(dir: &Path, home: Space) {
+/// do yet, or gives it another label.
+fn add_photo(dir: &Path, home: Space, label: Label) {
     use commonfabric_core_ir::{
         identity::{Cause, Partition, mint},
         plan::{FieldId, SiteId, decode_executable},
@@ -827,7 +827,7 @@ fn add_photo(dir: &Path, home: Space) {
         schema::{Value as Stored, key::Kind},
     };
 
-    let label = intern(dir, home.0, private());
+    let label = intern(dir, home.0, label);
     let mut store =
         Store::open(sharded_path(&dir.join("directory/data"), home.0).join("space.sqlite"))
             .unwrap();
@@ -863,8 +863,9 @@ fn add_photo(dir: &Path, home: Space) {
 }
 
 /// The title that setup binds and the collection beside it have separate
-/// state. A session that may not read the collection reads the title. The page
-/// is refused to it with the same bytes, whether the collection is empty or not.
+/// state. An owner who may not know of a member still reads the title, and is
+/// refused the page (LABEL-85). A session limited to public data reads neither,
+/// because nobody else can read a home (IDENT-17).
 #[tokio::test]
 async fn a_home_keeps_its_bound_title_apart_from_a_private_collection() {
     let dir = tempfile::tempdir().unwrap();
@@ -877,43 +878,66 @@ async fn a_home_keeps_its_bound_title_apart_from_a_private_collection() {
     };
     let home: Space = (space.0, root.as_slice().try_into().unwrap());
     let page = [("page", home, view(&lock, "[UI]"))];
-    let empty = Reader::Limited.opens(&server, home, page[0].2).await;
-    shows(&server, 1, home, page[0].2, &["bound title", "none"]).await;
-    server.stop().await;
-
-    add_photo(dir.path(), home);
-    let photo = Secret {
-        views: &page,
-        values: &[wide("private photo")],
-    };
     let title = Secret {
         views: &[("export", home, view(&lock, "title"))],
         values: &[wide("bound title")],
     };
+    let opens = |answers: [Vec<u8>; 2]| {
+        answers.map(|bytes| matches!(ServerMessage::decode(&bytes), Ok(ServerMessage::First(_))))
+    };
+    let owner = Reader::Person(1);
+    let empty = owner.opens(&server, home, page[0].2).await;
+    assert_eq!(opens(empty), [true; 2]);
+    title.check(&server, owner, true, "Empty").await;
+    title.check(&server, Reader::Limited, false, "Empty").await;
+    shows(&server, 1, home, page[0].2, &["bound title", "none"]).await;
+    server.stop().await;
+
+    let hidden = Label {
+        confidentiality: vec![vec![Atom::User(did(&id(2)))]],
+        ..Default::default()
+    };
+    add_photo(dir.path(), home, hidden.clone());
     let server = Server::start(dir.path(), 99).await;
-    let filled = Reader::Limited.opens(&server, home, page[0].2).await;
-    assert_eq!(filled, empty);
+    let filled = owner.opens(&server, home, page[0].2).await;
+    assert_eq!(opens(filled), [false; 2]);
+    title.check(&server, owner, true, "Hidden").await;
+    server.stop().await;
+
+    add_photo(dir.path(), home, private());
+    let photo = Secret {
+        views: &page,
+        values: &[wide("private photo")],
+    };
+    let server = Server::start(dir.path(), 99).await;
     photo
         .check_all((dir.path(), server), home, (Reader::Limited, false))
         .await;
     let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
+    let mut session = server.connect(1).await;
     let source = ALBUM
         .replace(
             "type State = {",
             "type State = {note:Default<string,\"new note\">; ",
         )
         .replace("title:s.title,", "title:s.title, note:s.note,");
-    upgrade(&mut owner, home.0, source, &lock, &[], FIRST_SAVE).await;
+    upgrade(&mut session, home.0, source, &lock, &[], FIRST_SAVE).await;
     title
-        .check_all((dir.path(), server), home, (Reader::Limited, true))
+        .check_all((dir.path(), server), home, (Reader::Limited, false))
         .await;
     let server = Server::start(dir.path(), 99).await;
     photo
         .check(&server, Reader::Limited, false, "After a save")
         .await;
-    photo
-        .check(&server, Reader::Person(1), true, "After a save")
+    photo.check(&server, owner, true, "After a save").await;
+    server.stop().await;
+
+    add_photo(dir.path(), home, hidden);
+    let server = Server::start(dir.path(), 99).await;
+    let filled = owner.opens(&server, home, page[0].2).await;
+    assert_eq!(opens(filled), [false; 2]);
+    title
+        .check(&server, owner, true, "Hidden after a save")
         .await;
     server.stop().await;
 }
