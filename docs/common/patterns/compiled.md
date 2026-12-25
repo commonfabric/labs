@@ -509,7 +509,9 @@ The pattern cannot tell that this happened. An instance is never drawn inside
 itself, so two boards that show each other end in the same text.
 
 A page that shows or reads an instance can have up to 16 instances and
-sub-patterns inside each other. The place of a deeper one shows that text too.
+sub-patterns inside each other, in all spaces and on all servers together. The
+place of a deeper one shows that text too. A sub-pattern that only draws rows of
+its page does not count.
 The same limit applies to a value that one instance reads from another, which
 reads it from a third, and so on. Past the limit, the value is unavailable.
 
