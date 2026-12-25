@@ -17,6 +17,8 @@ mod socket;
 mod bundle;
 #[path = "support/gesture.rs"]
 mod gesture;
+#[path = "gesture_delivery/new_rows.rs"]
+mod new_rows;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
@@ -3793,10 +3795,24 @@ async fn subscribed_answer(
 // the page can ask again.
 #[tokio::test]
 async fn a_lost_answer_ends_the_wait_of_its_row() {
+    lost_answer("Notes", false).await;
+}
+
+// LIFE-98. The answer waits until the row's plan runs again.
+#[tokio::test]
+async fn a_lost_answer_waits_while_the_plan_of_its_row_is_refused() {
+    lost_answer("Remarks", true).await;
+}
+
+/// Loses the history of a request before its answer comes. A server that
+/// refuses the plan can take the answer first. `label` gives each plan a hash
+/// of its own.
+async fn lost_answer(label: &str, refused: bool) {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::{launch, protocol::ServerMessage};
     use commonfabric_core_store::{binding::Store, log::trim_batch_log};
+    use commonfabric_core_verify::REFUSED;
     use futures_util::SinkExt;
     use std::time::Duration;
     use tokio::{
@@ -3845,7 +3861,7 @@ async fn a_lost_answer_ends_the_wait_of_its_row() {
         )
         .replace(
             "<p>",
-            "<button onClick={note(s)}>Notes: {s.notes}</button>\n      <p>",
+            &format!("<button onClick={{note(s)}}>{label}: {{s.notes}}</button>\n      <p>"),
         );
     let compiled = compile(&source);
     let dir = tempfile::tempdir().unwrap();
@@ -3890,21 +3906,44 @@ async fn a_lost_answer_ends_the_wait_of_its_row() {
     while trim_batch_log(&mut store, head).unwrap() < head {}
     store.park().unwrap();
 
-    let (ready, started) = tokio::sync::oneshot::channel();
-    let options = launch::Options {
-        base: dir.path().to_owned(),
-        ..Default::default()
+    let serve = || async {
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let options = launch::Options {
+            base: dir.path().to_owned(),
+            ..Default::default()
+        };
+        let task = tokio::spawn(launch::serve(
+            dir.path().join("server.json"),
+            options,
+            Some(ready),
+        ));
+        (started.await.unwrap(), task)
     };
-    let task = tokio::spawn(launch::serve(
-        dir.path().join("server.json"),
-        options,
-        Some(ready),
-    ));
-    let ready = started.await.unwrap();
+    if refused {
+        REFUSED.lock().unwrap().insert(hash);
+        let (ready, task) = serve().await;
+        answer(asked(&service).await).await;
+        let stored = async {
+            let db = rusqlite::Connection::open(installed::path(dir.path(), 7)).unwrap();
+            let sql = "SELECT count(*) FROM outbox_responses";
+            while db.query_row(sql, [], |row| row.get::<_, u32>(0)).unwrap() == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(LIMIT, stored).await.expect("a stored answer");
+        ready.stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        REFUSED.lock().unwrap().remove(&hash);
+    }
+    let (ready, task) = serve().await;
     let (mut browser, first) = socket::connect_view(ready.address, 7, hash, 1, false, ui).await;
-    assert!(has_text(&first.rows, "pending"));
-    answer(asked(&service).await).await;
-    shows(&mut browser, "Expired").await;
+    if !refused {
+        assert!(has_text(&first.rows, "pending"));
+        answer(asked(&service).await).await;
+    }
+    if !has_text(&first.rows, "Expired") {
+        shows(&mut browser, "Expired").await;
+    }
     let ask = click(&browser, 3, "entry#ask");
     browser.send(ask).await.unwrap();
     shows(&mut browser, "pending").await;
@@ -5649,6 +5688,12 @@ export default pattern((s: PatternState<Root>) => ({
     assert_eq!(app.view(0).one("span").text, "empty");
     assert_eq!(app.view(1).one("span").text, "closed");
 
+    // Socket reconnect keeps the projected child's PerSession state on viewer 0
+    // while viewer 1 remains closed.
+    app.reconnect(0).await;
+    assert_eq!(app.view(0).one("span").text, "empty");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
     // Adding an item updates viewer 0 to "populated" while viewer 1 remains "closed".
     let added = app.fire(0, click("Add")).await;
     assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
@@ -5844,4 +5889,355 @@ export default pattern((s: PatternState<Root>) => ({{
         assert_eq!(app.view(0).one("span").text, "closed");
         app.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn projected_only_root_runs_child_handler_reading_parent_collection() {
+    let source = r#"
+import {
+  handler,
+  pattern,
+  TITLE,
+  UI,
+  type Default,
+  type PatternState,
+  type PerSession,
+  type PerSpace,
+  type PerUser,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+interface Row {
+  text: string;
+}
+
+interface ChildInput {
+  add: Verb<{ text: string }>;
+  items: Row[];
+  open: PerSession<Default<boolean, false>>;
+}
+const toggle = handler<void, Pick<ChildInput, "open" | "items">>((_, s) => {
+  s.open = s.items.length > 0;
+});
+const Controls = pattern((s: PatternState<ChildInput>) => ({
+  [UI]: (
+    <div>
+      <em>{s.items.length}</em>
+      <span>{s.open ? (s.items.length === 0 ? "empty" : "populated") : "closed"}</span>
+      <button type="button" onClick={toggle(s)}>Toggle</button>
+      <button type="button" onClick={() => s.add({ text: "hello" })}>Add</button>
+    </div>
+  ),
+}));
+
+interface Root {
+  title: PerSpace<Default<string, "Board">>;
+  note: PerUser<Default<string, "private">>;
+  items: PerSpace<Default<Row[], []>>;
+}
+const seed = handler<{ text: string }, Pick<Root, "items">>(({ text }, s) => {
+  s.items.push({ text });
+});
+
+export default pattern((s: PatternState<Root>) => ({
+  [TITLE]: s.title,
+  note: s.note,
+  [UI]: (
+    <main>
+      <Controls add={seed(s)} items={s.items} />
+    </main>
+  ),
+}));
+"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    for viewer in [0, 1] {
+        assert_eq!(app.view(viewer).one("em").text, "0");
+        assert_eq!(app.view(viewer).one("span").text, "closed");
+    }
+
+    // Before Add, Toggle runs on the server against the empty collection and keeps "closed".
+    let empty_toggle = app.fire(0, click("Toggle")).await;
+    assert!(matches!(
+        empty_toggle.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    assert_eq!(app.view(0).one("span").text, "closed");
+
+    // Add populates the parent collection; child shows 1 item.
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("em").text, "1");
+    assert_eq!(app.view(1).one("em").text, "1");
+    assert_eq!(app.view(0).one("span").text, "closed");
+
+    // Toggle now reads s.items.length > 0 on the server and opens viewer 0 to "populated"
+    // while viewer 1 remains "closed".
+    let opened = app.fire(0, click("Toggle")).await;
+    assert!(matches!(opened.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "populated");
+    assert_eq!(app.view(1).one("span").text, "closed");
+
+    // Reload resets session state cleanly.
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("span").text, "closed");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn projected_only_root_keeps_guarded_child_draft_local_while_refreshing_child_control() {
+    let source = r#"
+import {
+  handler,
+  pattern,
+  TITLE,
+  UI,
+  type Default,
+  type PatternState,
+  type PerSession,
+  type PerSpace,
+  type PerUser,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+interface Row {
+  text: string;
+}
+
+interface ChildInput {
+  add: Verb<{ text: string }>;
+  items: Row[];
+  open: PerSession<Default<boolean, false>>;
+  draft: PerSession<Default<string, "">>;
+}
+const toggle = handler<void, Pick<ChildInput, "open">>((_, s) => {
+  s.open = !s.open;
+});
+const edit = handler<{ detail: { value: string } }, Pick<ChildInput, "draft">>(({ detail }, s) => {
+  s.draft = detail.value;
+});
+const Controls = pattern((s: PatternState<ChildInput>) => ({
+  [UI]: (
+    <div>
+      <span>{s.open ? (s.items.length === 0 ? "empty" : "populated") : "closed"}</span>
+      <cf-input value={s.items.length === 0 ? s.draft : undefined} oncf-input={edit(s)} />
+      <button type="button" onClick={toggle(s)}>Toggle</button>
+      <button type="button" onClick={() => s.add({ text: "hello" })}>Add</button>
+    </div>
+  ),
+}));
+
+interface Root {
+  title: PerSpace<Default<string, "Board">>;
+  note: PerUser<Default<string, "private">>;
+  items: PerSpace<Default<Row[], []>>;
+}
+const seed = handler<{ text: string }, Pick<Root, "items">>(({ text }, s) => {
+  s.items.push({ text });
+});
+
+export default pattern((s: PatternState<Root>) => ({
+  [TITLE]: s.title,
+  note: s.note,
+  [UI]: (
+    <main>
+      <Controls add={seed(s)} items={s.items} />
+    </main>
+  ),
+}));
+"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    assert_eq!(app.view(0).one("span").text, "closed");
+    assert_eq!(app.view(0).one("cf-input").value, "");
+
+    // Typing into the child's guarded editor stays local without sending a refresh payload.
+    let typed = app
+        .fire(
+            0,
+            on(
+                "cf-input",
+                "cf-input",
+                serde_json::json!({ "value": "local draft" }),
+            ),
+        )
+        .await;
+    assert!(typed.submission.event.is_none());
+    assert_eq!(app.view(0).one("cf-input").value, "local draft");
+    assert_eq!(app.view(1).one("cf-input").value, "");
+
+    // Toggling the ordinary child control still refreshes on the server while preserving the local draft.
+    let opened = app.fire(0, click("Toggle")).await;
+    assert!(matches!(opened.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "empty");
+    assert_eq!(app.view(0).one("cf-input").value, "local draft");
+    assert_eq!(app.view(1).one("span").text, "closed");
+    assert_eq!(app.view(1).one("cf-input").value, "");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn projected_only_root_seeds_second_subscription_with_child_controls() {
+    let source = r#"
+import {
+  handler,
+  pattern,
+  TITLE,
+  UI,
+  type Default,
+  type PatternState,
+  type PerSession,
+  type PerSpace,
+  type PerUser,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+interface Row {
+  text: string;
+}
+
+interface ChildInput {
+  add: Verb<{ text: string }>;
+  items: Row[];
+  open: PerSession<Default<boolean, false>>;
+}
+const toggle = handler<void, Pick<ChildInput, "open">>((_, s) => {
+  s.open = !s.open;
+});
+const Controls = pattern((s: PatternState<ChildInput>) => ({
+  [UI]: (
+    <div>
+      <span>{s.open ? (s.items.length === 0 ? "empty" : "populated") : "closed"}</span>
+      <button type="button" onClick={toggle(s)}>Toggle</button>
+      <button type="button" onClick={() => s.add({ text: "hello" })}>Add</button>
+    </div>
+  ),
+}));
+
+interface Root {
+  title: PerSpace<Default<string, "Board">>;
+  note: PerUser<Default<string, "private">>;
+  items: PerSpace<Default<Row[], []>>;
+}
+const seed = handler<{ text: string }, Pick<Root, "items">>(({ text }, s) => {
+  s.items.push({ text });
+});
+
+export default pattern((s: PatternState<Root>) => ({
+  [TITLE]: s.title,
+  note: s.note,
+  [UI]: (
+    <main>
+      <Controls add={seed(s)} items={s.items} />
+    </main>
+  ),
+}));
+"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let opened = app.fire(0, click("Toggle")).await;
+    assert!(matches!(opened.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "empty");
+
+    // Opening a second subscription on viewer 0 immediately renders the active child control.
+    let second = app.second_subscription(0).await;
+    assert_eq!(second.one("span").text, "empty");
+    assert_eq!(app.view(1).one("span").text, "closed");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn projected_only_root_matches_sibling_projected_children_by_instance_identity() {
+    let source = r#"
+import {
+  handler,
+  pattern,
+  TITLE,
+  UI,
+  type Default,
+  type PatternState,
+  type PerSession,
+  type PerSpace,
+  type PerUser,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+interface Row {
+  text: string;
+}
+
+interface FlagChildInput {
+  add: Verb<{ text: string }>;
+  items: Row[];
+  open: PerSession<Default<boolean, false>>;
+}
+const toggleFlag = handler<void, Pick<FlagChildInput, "open">>((_, s) => {
+  s.open = !s.open;
+});
+const FlagChild = pattern((s: PatternState<FlagChildInput>) => ({
+  [UI]: (
+    <section>
+      <span>{s.open ? (s.items.length === 0 ? "flag-empty" : "flag-full") : "flag-closed"}</span>
+      <button type="button" onClick={toggleFlag(s)}>ToggleFlag</button>
+      <button type="button" onClick={() => s.add({ text: "hello" })}>AddFlag</button>
+    </section>
+  ),
+}));
+
+interface TagChildInput {
+  add: Verb<{ text: string }>;
+  items: Row[];
+  tag: PerSession<Default<string, "init">>;
+}
+const setTag = handler<void, Pick<TagChildInput, "tag">>((_, s) => {
+  s.tag = "custom";
+});
+const TagChild = pattern((s: PatternState<TagChildInput>) => ({
+  [UI]: (
+    <article>
+      <em>{s.items.length === 0 ? s.tag : `${s.tag}-full`}</em>
+      <button type="button" onClick={setTag(s)}>SetTag</button>
+      <button type="button" onClick={() => s.add({ text: "world" })}>AddTag</button>
+    </article>
+  ),
+}));
+
+interface Root {
+  title: PerSpace<Default<string, "Board">>;
+  note: PerUser<Default<string, "private">>;
+  items: PerSpace<Default<Row[], []>>;
+}
+const seed = handler<{ text: string }, Pick<Root, "items">>(({ text }, s) => {
+  s.items.push({ text });
+});
+
+export default pattern((s: PatternState<Root>) => ({
+  [TITLE]: s.title,
+  note: s.note,
+  [UI]: (
+    <main>
+      <FlagChild add={seed(s)} items={s.items} />
+      <TagChild add={seed(s)} items={s.items} />
+    </main>
+  ),
+}));
+"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    assert_eq!(app.view(0).one("span").text, "flag-closed");
+    assert_eq!(app.view(0).one("em").text, "init");
+
+    let flag = app.fire(0, click("ToggleFlag")).await;
+    assert!(matches!(flag.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "flag-empty");
+    assert_eq!(app.view(0).one("em").text, "init");
+
+    let tag = app.fire(0, click("SetTag")).await;
+    assert!(matches!(tag.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "flag-empty");
+    assert_eq!(app.view(0).one("em").text, "custom");
+
+    // Reconnect restores both sibling children's distinct PerSession types cleanly.
+    app.reconnect(0).await;
+    assert_eq!(app.view(0).one("span").text, "flag-empty");
+    assert_eq!(app.view(0).one("em").text, "custom");
+    assert_eq!(app.view(1).one("span").text, "flag-closed");
+    assert_eq!(app.view(1).one("em").text, "init");
+    app.shutdown().await;
 }

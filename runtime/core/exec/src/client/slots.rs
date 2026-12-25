@@ -65,6 +65,7 @@ impl LocalTree {
                     row: row.cloned(),
                     binding: binding.clone(),
                     projected: None,
+                    host_instance: None,
                 }));
             }
         }
@@ -115,23 +116,26 @@ pub(super) struct EventSource {
     pub row: Option<OutputRow>,
     pub binding: EventBinding,
     pub projected: Option<PlanHash>,
+    pub host_instance: Option<Id>,
 }
 
 // An independently installed child sends its session inputs to the same
 // durable instance that receives its events. Local mounts own their own rows.
 /// Derives a stable, deterministic instance ID for a mounted sub-plan
 /// application from its root instance, immediate parent instance, call site,
-/// and per-row owner (when mapped).
+/// and per-row owner (when mapped). Uses the root instance as the minting
+/// identity so server projection, browser projected mounts, and browser local
+/// composition all derive identical IDs across sessions and reconnects.
 pub(super) fn application_id(
-    identity: &SpaceIdentity,
     root_instance: Id,
     parent_instance: &[u8],
     site: SiteId,
     owner: Option<Id>,
 ) -> Id {
+    let identity = SpaceIdentity::new(root_instance.as_bytes());
     let partition = crate::map_vec(parent_instance, |&b| u16::from(b));
     let parent = mint(
-        identity,
+        &identity,
         &Cause::State {
             owner: root_instance,
             site,
@@ -139,7 +143,7 @@ pub(super) fn application_id(
         },
     );
     let scope = mint(
-        identity,
+        &identity,
         &Cause::State {
             owner: parent,
             site,
@@ -147,13 +151,38 @@ pub(super) fn application_id(
         },
     );
     mint(
-        identity,
+        &identity,
         &Cause::State {
             owner: scope,
             site: SiteId(*owner.unwrap_or(scope).as_bytes()),
             partition: Partition::Space,
         },
     )
+}
+
+/// Resolves the unique relation matching a writable reference's `(row_type, field)`,
+/// preferring `hint` from binding metadata when it matches and rejecting ambiguous
+/// matches when multiple relations share the same shape.
+pub(super) fn writable_relation(
+    plan: &ExecutablePlan,
+    hint: Option<RelationId>,
+    row_type: TypeId,
+    field: FieldId,
+) -> Option<RelationId> {
+    if let Some(rel_id) = hint
+        && plan
+            .relations
+            .get(&rel_id)
+            .is_some_and(|r| r.row_type == row_type && r.fields.contains_key(&field))
+    {
+        return Some(rel_id);
+    }
+    let mut matches = plan
+        .relations
+        .iter()
+        .filter(|(_, r)| r.row_type == row_type && r.fields.contains_key(&field));
+    let (&rel_id, _) = matches.next()?;
+    matches.next().is_none().then_some(rel_id)
 }
 
 pub(super) fn child_owner(policy: &BrowserPolicy, plan: PlanHash, mount: Id) -> [u8; 32] {
@@ -230,6 +259,16 @@ impl Trees {
             .windows
             .as_ref()?
             .server_session_fields(plan, instance)
+    }
+
+    pub(super) fn projected_sessions(
+        &self,
+        id: u32,
+    ) -> Vec<(PlanHash, Id, World, PlanSet<FieldUse>)> {
+        self.trees
+            .get(&id)
+            .and_then(|tree| tree.windows.as_ref())
+            .map_or_else(Vec::new, |windows| windows.session_entries())
     }
 
     pub fn remove(&mut self, id: u32) {
@@ -816,7 +855,6 @@ impl render::Snapshot for Library<'_> {
                     SubPlanTarget::Reference { interface } => self.provider(*interface)?,
                 };
                 let id = application_id(
-                    self.identity,
                     Id::from_bytes(self.policy.instance),
                     instance,
                     *site,
@@ -892,10 +930,8 @@ impl render::Snapshot for Library<'_> {
                     Some(TypeDef::Reference {
                         kind: RefKind::Writable { row_type, field: f },
                     }) => {
-                        let Some((&rel_id, _)) = plan
-                            .relations
-                            .iter()
-                            .find(|(_, r)| r.row_type == *row_type && r.fields.contains_key(f))
+                        let Some(rel_id) =
+                            writable_relation(plan, Some(field.relation), *row_type, *f)
                         else {
                             continue;
                         };

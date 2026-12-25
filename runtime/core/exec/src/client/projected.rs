@@ -465,8 +465,7 @@ pub fn projected_instance(
     site: SiteId,
     owner: Option<Id>,
 ) -> Id {
-    let identity = SpaceIdentity::new(root_instance.as_bytes());
-    slots::application_id(&identity, root_instance, parent_instance, site, owner)
+    slots::application_id(root_instance, parent_instance, site, owner)
 }
 
 #[derive(Clone)]
@@ -518,6 +517,23 @@ impl Windows {
         })
     }
 
+    pub(super) fn session_entries(&self) -> Vec<(PlanHash, Id, World, PlanSet<FieldUse>)> {
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                let world = entry.session_world.as_ref()?;
+                (!entry.server_session_fields.is_empty()).then(|| {
+                    (
+                        entry.plan,
+                        entry.host_instance,
+                        world.clone(),
+                        entry.server_session_fields.clone(),
+                    )
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn event(
         &self,
         gesture: &Gesture,
@@ -560,6 +576,7 @@ impl Windows {
                 row: node.row.clone(),
                 binding,
                 projected: None,
+                host_instance: None,
             });
         }
         Some(slots::EventSource {
@@ -570,6 +587,7 @@ impl Windows {
             row: node.row.clone(),
             binding,
             projected: Some(target),
+            host_instance: (!verb_routed).then_some(entry.host_instance),
         })
     }
 
@@ -1152,12 +1170,26 @@ impl Windows {
 }
 
 /// Returns true when a projected child handler writes only `PerSession`
-/// relations, has no external/non-deterministic effects, and every state input
-/// it reads is available in `world`.
+/// relations, has no external/non-deterministic effects, and every read
+/// dependency is locally available in `world` (matching compiler
+/// `Prediction::SessionLocal` checks while allowing captured parent scalar
+/// values already bound in `world.rows`).
 fn session_only_handler(plan: &ExecutablePlan, handler: HandlerId, world: &World) -> bool {
     let Some(def) = plan.handlers.get(&handler) else {
         return false;
     };
+    if plan.interface.owner_handlers.contains(&handler)
+        || plan.interface.trusted_actions.contains_key(&handler)
+        || plan.interface.event_floors.contains_key(&handler)
+        || plan.interface.member_requirements.contains_key(&handler)
+        || def.state.values().any(|id| {
+            plan.inputs
+                .get(id)
+                .is_none_or(|i| i.wish.is_some() || i.requires_integrity.is_some())
+        })
+    {
+        return false;
+    }
     let effects = &def.effects;
     if !effects.sends.is_empty()
         || !effects.effects.is_empty()
@@ -1171,7 +1203,7 @@ fn session_only_handler(plan: &ExecutablePlan, handler: HandlerId, world: &World
     let is_session_rel = |rel: &RelationId| {
         plan.relations
             .get(rel)
-            .is_some_and(|r| r.scope == Scope::PerSession)
+            .is_some_and(|r| r.session_local(&plan.policies))
     };
     let direct =
         !effects.writes.is_empty() || !effects.creates.is_empty() || !effects.removes.is_empty();
@@ -1193,13 +1225,59 @@ fn session_only_handler(plan: &ExecutablePlan, handler: HandlerId, world: &World
     }) {
         return false;
     }
-    def.state.values().all(|input| {
-        world.inputs.contains_key(input)
-            || plan
-                .inputs
-                .get(input)
-                .is_some_and(|i| i.wish.is_none() && i.default.is_some())
-    })
+    if !effects
+        .reads
+        .queries
+        .iter()
+        .all(|q| plan.queries.get(q).is_some_and(QueryDef::reads_presence))
+        || !effects.reads.relations.iter().all(is_session_rel)
+        || !effects
+            .reads
+            .fields
+            .iter()
+            .all(|f| is_session_rel(&f.relation))
+    {
+        return false;
+    }
+    let local_input_available = |input: &InputId| -> bool {
+        let Some(decl) = plan.inputs.get(input) else {
+            return false;
+        };
+        if decl.wish.is_some()
+            || matches!(
+                plan.types.get(decl.ty.0 as usize),
+                Some(TypeDef::Reference {
+                    kind: RefKind::Collection { .. }
+                        | RefKind::Query { .. }
+                        | RefKind::Output { .. }
+                        | RefKind::Instance { .. }
+                        | RefKind::Verb { .. }
+                        | RefKind::PatternRef { .. }
+                })
+            )
+        {
+            return false;
+        }
+        if let Some((row, field)) = world.inputs.get(input) {
+            return is_session_rel(&row.relation)
+                || world
+                    .rows
+                    .get(row)
+                    .is_some_and(|r| r.fields.contains_key(field));
+        }
+        decl.default.is_some()
+            && !matches!(
+                plan.types.get(decl.ty.0 as usize),
+                Some(TypeDef::Reference { .. })
+            )
+    };
+    effects.reads.inputs.iter().all(local_input_available)
+        && effects
+            .reads
+            .through_parameters
+            .keys()
+            .all(|param| def.state.get(param).is_some_and(local_input_available))
+        && def.state.values().all(local_input_available)
 }
 
 /// Builds a browser-local world for a projected child mount's own `PerSession`
@@ -1260,10 +1338,8 @@ fn child_session_world(
             Some(TypeDef::Reference {
                 kind: RefKind::Writable { row_type, field: f },
             }) => {
-                let Some((&rel_id, _)) = child
-                    .relations
-                    .iter()
-                    .find(|(_, r)| r.row_type == *row_type && r.fields.contains_key(f))
+                let Some(rel_id) =
+                    slots::writable_relation(child, Some(field.relation), *row_type, *f)
                 else {
                     continue;
                 };
@@ -1321,11 +1397,7 @@ fn child_session_world(
         else {
             continue;
         };
-        let Some((&target_rel, _)) = child
-            .relations
-            .iter()
-            .find(|(_, r)| r.row_type == *row_type && r.fields.contains_key(f))
-        else {
+        let Some(target_rel) = slots::writable_relation(child, None, *row_type, *f) else {
             continue;
         };
         let row = session_key(owner, target_rel, policy.partition);
@@ -1412,6 +1484,11 @@ fn refresh_session_views(
         .keys()
         .filter_map(|&(query_id, window)| (window == 0).then_some(query_id))
         .collect();
+    let has_local_overlay = overlays.iter().any(|o| {
+        o.space == root.space
+            && ((o.instance == host_instance.as_bytes() && o.plan == plan)
+                || (o.instance == root.instance && o.plan == root.plan))
+    });
     for query_id in keys {
         let Some(query) = executable.queries.get(&query_id) else {
             continue;
@@ -1489,6 +1566,9 @@ fn refresh_session_views(
             _ => true,
         });
         if params_ready && nodes_ready {
+            if !has_local_overlay {
+                continue;
+            }
             match local_eval
                 .as_view()
                 .query(query_id, &[], labels, BUDGET, counters)

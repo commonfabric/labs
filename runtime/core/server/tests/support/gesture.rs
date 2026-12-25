@@ -21,7 +21,7 @@ use std::{
 
 use commonfabric_core_abi::Core;
 use commonfabric_core_compiler::{
-    CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
+    CompileRequest, CompileResponse, CompiledPlan, LockMode, PlanLock, compile_in_process,
     isolated::{read_frame, write_frame},
 };
 use commonfabric_core_ir::plan::{ExecutablePlan, InputId, PlanHash};
@@ -60,12 +60,20 @@ pub fn compile(source: &str) -> CompiledPlan {
 }
 
 pub fn compile_modules(modules: BTreeMap<String, String>) -> CompiledPlan {
+    compile_locked(modules, None)
+}
+
+fn compile_locked(modules: BTreeMap<String, String>, lock: Option<PlanLock>) -> CompiledPlan {
+    let lock_mode = match lock {
+        Some(_) => LockMode::Update,
+        None => LockMode::Init,
+    };
     match compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules,
-        lock: None,
+        lock,
         edits: Default::default(),
-        lock_mode: LockMode::Init,
+        lock_mode,
         limits: Default::default(),
     }) {
         CompileResponse::Analyzed {
@@ -303,12 +311,16 @@ impl Viewer {
         let ServerMessage::Frame(frame) = message else {
             panic!("Expected a frame, got {message:?}")
         };
+        self.advance(&frame);
+        frame
+    }
+
+    fn advance(&mut self, frame: &FrameMessage) {
         for delta in &frame.deltas {
             if delta.sub_id == self.subscription {
                 self.positions = delta.positions;
             }
         }
-        frame
     }
 
     /// A peer may have no visible delta. A correlated window reply bounds its
@@ -651,6 +663,22 @@ impl Harness {
         app
     }
 
+    /// Saves an edit of the pattern, and opens each page again with its plan.
+    #[allow(dead_code)]
+    pub async fn edit(&mut self, source: &str, lock: PlanLock, revision: u64) {
+        let pages = std::mem::take(&mut self.viewers);
+        let signers: Vec<_> = pages.into_iter().map(|page| page.signer).collect();
+        save_pattern(self.addr, installed::id(SPACE), &lock, revision, source).await;
+        let modules = [("main.tsx".into(), source.into())].into();
+        let plan = compile_locked(modules, Some(lock));
+        self.root = plan.updated_lock.views.active[&format!("{}.[UI]", plan.root)];
+        self.hash = PlanHash(plan.plan_hash);
+        for signer in signers {
+            let page = Viewer::open(self.addr, self.hash, self.root, signer).await;
+            self.viewers.push(page);
+        }
+    }
+
     /// Subscribe directly to the installed provider, independently of the reader.
     pub async fn watch_provider(&mut self, name: &str, signer: u8) -> usize {
         let (instance, view) = self.providers[name];
@@ -844,10 +872,78 @@ impl Harness {
         self.reconnect(submission.actor).await;
     }
 
+    /// Changes the rows that the stored answer to an event lists.
+    pub fn edit_receipt(
+        &self,
+        submission: &Submission,
+        edit: impl FnOnce(&mut Vec<commonfabric_core_store::schema::outcome::Minted>),
+    ) {
+        use commonfabric_core_store::{log::EventOutcome, schema::outcome::Disposition};
+        let db = rusqlite::Connection::open(installed::path(self._dir.path(), SPACE)).unwrap();
+        let id = &submission.event.as_ref().unwrap().client_event_id;
+        let query = "SELECT outcome FROM events WHERE retry_key = ?";
+        let bytes: Vec<u8> = db.query_row(query, [id], |row| row.get(0)).unwrap();
+        let mut outcome = EventOutcome::decode(&bytes).unwrap();
+        let EventOutcome::Invocation { receipt, .. } = &mut outcome else {
+            panic!("Expected a receipt")
+        };
+        let Disposition::Committed { minted, .. } = &mut receipt.disposition else {
+            panic!("Expected a commit")
+        };
+        edit(minted);
+        let update = "UPDATE events SET outcome = ? WHERE retry_key = ?";
+        let changed = db.execute(update, (outcome.encode().unwrap(), id)).unwrap();
+        assert_eq!(changed, 1);
+    }
+
     /// Continues the same page on a new session of its person.
     #[allow(dead_code)]
     pub async fn reconnect(&mut self, index: usize) {
         self.reconnect_holding(index, vec![self.hash.0]).await;
+    }
+
+    /// Opens a second subscription on the same root and socket and returns its
+    /// initial rendered view, then unsubscribes it cleanly.
+    #[allow(dead_code)]
+    pub async fn second_subscription(&mut self, index: usize) -> View {
+        use commonfabric_core_server::protocol::UnsubscribeMessage;
+        let viewer = &mut self.viewers[index];
+        viewer.request += 1;
+        let sub_id = viewer.subscription + 1;
+        let request = SubscribeMessage {
+            sub_id,
+            request_id: viewer.request,
+            space: installed::id(SPACE).to_vec(),
+            instance: viewer.socket.instance.to_vec(),
+            view: self.root,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        };
+        viewer.send(ClientMessage::Subscribe(request)).await;
+        let message = receive(&mut viewer.socket).await;
+        let ServerMessage::First(ref first) = message else {
+            panic!("Expected First for second subscription, got {message:?}");
+        };
+        assert_eq!(first.sub_id, sub_id);
+        let mut core = Core::default();
+        let mut renderer = Renderer::new();
+        let mut bytes = message.encode().unwrap();
+        bytes[10..18].copy_from_slice(&1u64.to_le_bytes());
+        success(&core.deliver(&bytes));
+        let batch = core.tick(&timed(b"CRAB\x01".to_vec()));
+        let view: View = serde_json::from_slice(&renderer.request(b'T', success(&batch))).unwrap();
+        let _ = renderer.read();
+        viewer
+            .send(ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id }))
+            .await;
+        view
     }
 
     /// Continues the same page and names the plans that it holds.
@@ -880,11 +976,19 @@ impl Harness {
         };
         viewer.send(ClientMessage::Subscribe(request)).await;
         let message = receive(&mut viewer.socket).await;
-        let ServerMessage::First(first) = &message else {
-            panic!("Expected a page, got {message:?}")
+        let mode = match &message {
+            ServerMessage::First(first) => {
+                viewer.positions = first.positions;
+                1
+            }
+            // A page whose rows are current gets only what changed since.
+            ServerMessage::Frame(frame) => {
+                viewer.advance(frame);
+                2
+            }
+            _ => panic!("Expected a page, got {message:?}"),
         };
-        viewer.positions = first.positions;
-        viewer.deliver(&message, 1);
+        viewer.deliver(&message, mode);
     }
 
     /// Returns whether the page sends `text` to a new session of `signer`.

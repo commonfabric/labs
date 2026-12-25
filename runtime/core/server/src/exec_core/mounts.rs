@@ -758,6 +758,7 @@ fn read_lookups(
     {
         let (bindings, authority) = Default::default();
         let eval = Evaluator::new(part, world, session, page.identity, &bindings, &authority);
+        let eval = eval.as_view();
         let mut values = BTreeMap::new();
         for (&query, def) in &part.queries {
             for parameter in &def.parameters {
@@ -1324,75 +1325,528 @@ impl Source for Windows<'_, '_> {
         child: &ExecutablePlan,
         labels: &mut LabelDictionary,
     ) -> BTreeMap<InputId, Datum> {
-        if self.demand.child_controls.is_empty() {
+        let owner = child_owner(self.read.host, self.read.assets, hash, host_instance, child);
+        self.demand.child_mounts.insert((owner, hash));
+        if self.demand.child_controls.is_empty() && self.demand.pending_resumed_children.is_none() {
             return BTreeMap::new();
         }
-        let mut inputs = BTreeMap::new();
-        for &[i, r, f] in &self.read.host.seed.inputs {
-            let input = InputId(i);
-            let binding = FieldUse {
-                relation: RelationId(r),
-                field: FieldId(f),
-            };
-            if child.inputs.contains_key(&input)
-                && child
-                    .relations
-                    .get(&binding.relation)
-                    .is_some_and(|relation| relation.fields.contains_key(&binding.field))
-            {
-                inputs.insert(input, binding);
-            }
-        }
-        if self.read.assets.installed_plan(hash).is_none()
-            && child
-                .relations
-                .values()
-                .any(|r| r.scope == Scope::PerSession)
-            && let Some(lock) = self
-                .read
-                .host
-                .installations
-                .get(&self.read.policy.instance)
-                .and_then(|s| s.selection.directory.as_ref())
-                .and_then(|d| d.lock.as_deref())
-            && let Ok(text) = std::str::from_utf8(lock)
-            && let Ok(lock) = commonfabric_core_compiler::PlanLock::parse(text)
+        let inputs = child_session_inputs(
+            self.read.host,
+            self.read.assets,
+            self.read.policy.instance,
+            hash,
+            child,
+        );
+        if let Some((batch, bytes)) = &self.demand.pending_resumed_children
+            && let Some(pending) = commonfabric_core_abi::Core::session_inputs(
+                bytes,
+                &labels.public(),
+                &Default::default(),
+            )
         {
-            let _ = super::cursor::session_inputs(child, &lock, &mut inputs);
-        }
-        let owner = self
-            .read
-            .assets
-            .installed_plan(hash)
-            .and_then(|_| self.read.host.configured_state(child.header.lineage))
-            .map_or(*host_instance.as_bytes(), |s| s.owner);
-        let mut values = BTreeMap::new();
-        for (input, binding) in inputs {
-            let Some(relation) = child.relations.get(&binding.relation) else {
-                continue;
-            };
-            if relation.scope != Scope::PerSession {
-                continue;
-            }
-            let Some(column) = relation.fields.get(&binding.field) else {
-                continue;
-            };
-            let key = commonfabric_core_exec::client::session_key(
-                owner,
-                binding.relation,
-                self.read.policy.partition,
-            );
-            if let Some((_, packed)) = self.demand.child_controls.get(&(key, binding.field))
-                && let Ok(datum) = packed.restore(child, &column.ty, labels)
-            {
-                values.insert(input, datum);
+            for binding in inputs.values() {
+                let Some(relation) = child.relations.get(&binding.relation) else {
+                    continue;
+                };
+                if relation.scope != Scope::PerSession {
+                    continue;
+                }
+                let Some(column) = relation.fields.get(&binding.field) else {
+                    continue;
+                };
+                let key = commonfabric_core_exec::client::session_key(
+                    owner,
+                    binding.relation,
+                    self.read.policy.partition,
+                );
+                if let Some(datum) = pending.get(&(key.clone(), binding.field))
+                    && crate::resolve::valid_principals(datum)
+                    && !client::refers_to_row(datum)
+                    && client::valid_input(child, &column.ty, datum)
+                    && let Ok(packed) = views::Field::pack(child, &column.ty, datum, labels)
+                {
+                    self.demand
+                        .child_controls
+                        .entry((key, binding.field))
+                        .or_insert((*batch, packed));
+                }
             }
         }
-        values
+        restore_child_controls(
+            &self.demand.child_controls,
+            &inputs,
+            owner,
+            self.read.policy.partition,
+            child,
+            labels,
+        )
     }
     fn places(&mut self) -> &mut Places {
         &mut self.places
     }
+}
+
+fn child_owner(
+    host: &BrowserBindings,
+    assets: &PlanAssets,
+    hash: PlanHash,
+    host_instance: Id,
+    child: &ExecutablePlan,
+) -> [u8; 32] {
+    assets
+        .installed_plan(hash)
+        .and_then(|_| host.configured_state(child.header.lineage))
+        .map_or(*host_instance.as_bytes(), |s| s.owner)
+}
+
+fn child_session_inputs(
+    host: &BrowserBindings,
+    assets: &PlanAssets,
+    root_instance: [u8; 32],
+    hash: PlanHash,
+    child: &ExecutablePlan,
+) -> BTreeMap<InputId, FieldUse> {
+    let mut inputs = BTreeMap::new();
+    for &[i, r, f] in &host.seed.inputs {
+        let input = InputId(i);
+        let binding = FieldUse {
+            relation: RelationId(r),
+            field: FieldId(f),
+        };
+        if child.inputs.contains_key(&input)
+            && child
+                .relations
+                .get(&binding.relation)
+                .is_some_and(|relation| relation.fields.contains_key(&binding.field))
+        {
+            inputs.insert(input, binding);
+        }
+    }
+    if assets.installed_plan(hash).is_none()
+        && child
+            .relations
+            .values()
+            .any(|r| r.scope == Scope::PerSession)
+        && let Some(lock) = host
+            .installations
+            .get(&root_instance)
+            .and_then(|s| s.selection.directory.as_ref())
+            .and_then(|d| d.lock.as_deref())
+        && let Ok(text) = std::str::from_utf8(lock)
+        && let Ok(lock) = commonfabric_core_compiler::PlanLock::parse(text)
+    {
+        let _ = super::cursor::session_inputs(child, &lock, &mut inputs);
+    }
+    inputs
+}
+
+fn restore_child_controls(
+    controls: &BTreeMap<(commonfabric_core_exec::RowKey, FieldId), (u64, views::Field)>,
+    inputs: &BTreeMap<InputId, FieldUse>,
+    owner: [u8; 32],
+    partition: u32,
+    child: &ExecutablePlan,
+    labels: &mut LabelDictionary,
+) -> BTreeMap<InputId, Datum> {
+    let mut values = BTreeMap::new();
+    for (&input, binding) in inputs {
+        let Some(relation) = child.relations.get(&binding.relation) else {
+            continue;
+        };
+        if relation.scope != Scope::PerSession {
+            continue;
+        }
+        let Some(column) = relation.fields.get(&binding.field) else {
+            continue;
+        };
+        let key = commonfabric_core_exec::client::session_key(owner, binding.relation, partition);
+        if let Some((_, packed)) = controls.get(&(key, binding.field))
+            && let Ok(datum) = packed.restore(child, &column.ty, labels)
+        {
+            values.insert(input, datum);
+        }
+    }
+    values
+}
+
+/// Locates a mounted server-projected child application and builds its full
+/// evaluation `World` (including parent captured collections, bound parent
+/// fields, and the viewer's active `child_controls`) so a server-side child
+/// handler can run against the same data that its projected view sees.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn child_world(
+    host: &BrowserBindings,
+    root_eval: &Evaluator,
+    root_sub: &BrowserSubscription,
+    root_policy: &BrowserPolicy,
+    display: &Clearance,
+    child_controls: &BTreeMap<(commonfabric_core_exec::RowKey, FieldId), (u64, views::Field)>,
+    target_plan: PlanHash,
+    target_host_instance: Option<Id>,
+    labels: &mut LabelDictionary,
+) -> Option<([u8; 32], World)> {
+    let root_instance = Id::from_bytes(root_sub.instance.as_slice().try_into().ok()?);
+    let image = window(root_eval, root_sub, display, labels, false).ok()?;
+    find_child_world(
+        host,
+        root_eval,
+        root_sub,
+        root_policy,
+        display,
+        &image,
+        (root_instance, root_instance),
+        child_controls,
+        target_plan,
+        target_host_instance,
+        labels,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_child_world(
+    host: &BrowserBindings,
+    eval: &Evaluator,
+    request: &BrowserSubscription,
+    root_policy: &BrowserPolicy,
+    display: &Clearance,
+    image: &views::Image,
+    (root_instance, parent_instance): (Id, Id),
+    child_controls: &BTreeMap<(commonfabric_core_exec::RowKey, FieldId), (u64, views::Field)>,
+    target_plan: PlanHash,
+    target_host_instance: Option<Id>,
+    labels: &mut LabelDictionary,
+    depth: usize,
+) -> Option<([u8; 32], World)> {
+    if depth >= 16 || !has_slots(eval.plan()) {
+        return None;
+    }
+    let owners = projected::owners(eval, request, display.clone(), image, labels).ok()?;
+    let host_plan = eval.plan();
+    for (template, row) in owners {
+        let def = &host_plan.templates[&template];
+        for node in projected::sites(&def.root) {
+            let TemplateNode::Application { sub_plan, bindings } = node else {
+                continue;
+            };
+            let site = &host_plan.sub_plans[sub_plan];
+            let SubPlanTarget::Plan { hash } = site.target else {
+                continue;
+            };
+            if projected::local_child(hash, &|h| {
+                host.assets
+                    .entries
+                    .get(&h)
+                    .map(|a| a.installed.verified().executable())
+            }) {
+                continue;
+            }
+            let Some(child_asset) = host.assets.entries.get(&hash) else {
+                continue;
+            };
+            let child = child_asset.installed.verified();
+            let mut captures = site.bindings.clone();
+            captures.extend(bindings.clone());
+            let Some((mut values, relations)) =
+                captured(eval, &child, &row, &captures, BTreeMap::new(), labels)
+            else {
+                continue;
+            };
+            let child_host_instance = projected::projected_instance(
+                root_instance,
+                parent_instance.as_bytes(),
+                site.site,
+                matches!(site.mode, SubPlanMode::PerRow { .. }).then_some(row.id),
+            );
+            let owner = child_owner(
+                host,
+                &host.assets,
+                hash,
+                child_host_instance,
+                child.executable(),
+            );
+            let inputs = child_session_inputs(
+                host,
+                &host.assets,
+                root_policy.instance,
+                hash,
+                child.executable(),
+            );
+            for (input, datum) in restore_child_controls(
+                child_controls,
+                &inputs,
+                owner,
+                root_policy.partition,
+                child.executable(),
+                labels,
+            ) {
+                values.entry(input).or_insert(datum);
+            }
+            if values.values().any(|value| value.reason().is_some()) {
+                continue;
+            }
+            let Some(mut world) = application(
+                eval,
+                &Found::Nothing,
+                &child,
+                row.id,
+                (values.clone(), relations.clone()),
+                labels,
+            ) else {
+                continue;
+            };
+            if hash == target_plan && target_host_instance.is_none_or(|t| t == child_host_instance)
+            {
+                bind_child_handler_world(
+                    &mut world,
+                    eval.plan(),
+                    child.executable(),
+                    root_policy,
+                    &inputs,
+                    &captures,
+                    &relations,
+                    &values,
+                    owner,
+                    child_host_instance,
+                    labels,
+                )?;
+                return Some((owner, world));
+            }
+            if has_slots(child.executable())
+                && let Some(view) = web_view(&child).or(child.interface.delegate_mount)
+            {
+                let bindings = Default::default();
+                let authority = Default::default();
+                let child_eval = Evaluator::new(
+                    &child,
+                    &world,
+                    eval.session,
+                    eval.identity,
+                    &bindings,
+                    &authority,
+                );
+                let child_sub = BrowserSubscription {
+                    id: request.id,
+                    space: request.space.clone(),
+                    instance: request.instance.clone(),
+                    plan: hash,
+                    view,
+                    params: vec![],
+                    window: Default::default(),
+                };
+                if let Ok(child_image) = window(&child_eval, &child_sub, display, labels, false)
+                    && let Some(found) = find_child_world(
+                        host,
+                        &child_eval,
+                        &child_sub,
+                        root_policy,
+                        display,
+                        &child_image,
+                        (root_instance, child_host_instance),
+                        child_controls,
+                        target_plan,
+                        target_host_instance,
+                        labels,
+                        depth + 1,
+                    )
+                {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_child_handler_world(
+    world: &mut World,
+    parent_plan: &ExecutablePlan,
+    child: &ExecutablePlan,
+    root_policy: &BrowserPolicy,
+    inputs: &BTreeMap<InputId, FieldUse>,
+    captures: &BTreeMap<InputId, commonfabric_core_ir::plan::Binding>,
+    captured_relations: &BTreeSet<RelationId>,
+    values: &BTreeMap<InputId, Datum>,
+    owner: [u8; 32],
+    child_host_instance: Id,
+    labels: &mut LabelDictionary,
+) -> Option<()> {
+    use commonfabric_core_exec::Row;
+    use commonfabric_core_ir::plan::{Constant, RefKind, TypeDef};
+    let mut resolved = World::default();
+    let mut evidence = root_policy.clone();
+    evidence
+        .bindings
+        .retain(|id, _| parent_plan.policies.get(id) == child.policies.get(id));
+    evidence
+        .floors
+        .retain(|id, _| parent_plan.policies.get(id) == child.policies.get(id));
+    commonfabric_core_exec::cfc::resolve(
+        child,
+        &evidence,
+        &Default::default(),
+        labels,
+        &mut resolved,
+    )
+    .ok()?;
+    world.policies = resolved.policies;
+    world.integrity = resolved.integrity;
+    world.destinations = resolved.destinations;
+    for (&rel, label) in &resolved.existence {
+        if !captured_relations.contains(&rel) {
+            world.existence.insert(rel, label.clone());
+            if let Some(ceiling) = resolved.existence_ceilings.get(&rel) {
+                world.existence_ceilings.insert(rel, ceiling.clone());
+            } else {
+                world.existence_ceilings.remove(&rel);
+            }
+        } else {
+            world.existence.entry(rel).or_insert_with(|| label.clone());
+        }
+    }
+    for (&key, label) in &resolved.field_labels {
+        if !captured_relations.contains(&key.0) {
+            world.field_labels.insert(key, label.clone());
+        } else {
+            world
+                .field_labels
+                .entry(key)
+                .or_insert_with(|| label.clone());
+        }
+    }
+    for (&input, binding) in captures {
+        if let commonfabric_core_ir::plan::Binding::Collection { relation } = *binding {
+            world.inputs.insert(
+                input,
+                (
+                    commonfabric_core_exec::RowKey {
+                        relation,
+                        id: child_host_instance,
+                    },
+                    FieldId(0),
+                ),
+            );
+        }
+    }
+    let writable_relation = |hint: Option<RelationId>, row_type, field: FieldId| {
+        if let Some(rel_id) = hint
+            && child
+                .relations
+                .get(&rel_id)
+                .is_some_and(|r| r.row_type == row_type && r.fields.contains_key(&field))
+        {
+            return Some(rel_id);
+        }
+        let mut matches = child
+            .relations
+            .iter()
+            .filter(|(_, r)| r.row_type == row_type && r.fields.contains_key(&field));
+        let (&rel_id, _) = matches.next()?;
+        matches.next().is_none().then_some(rel_id)
+    };
+    let bound_for = |input: InputId, field: &FieldUse| -> Option<&Datum> {
+        values.get(&input).or_else(|| {
+            inputs.iter().find_map(|(&other, other_field)| {
+                (other != input && other_field == field)
+                    .then(|| values.get(&other))
+                    .flatten()
+            })
+        })
+    };
+    for (&input, field) in inputs {
+        let Some(declared) = child.inputs.get(&input) else {
+            continue;
+        };
+        let (target_rel, target_field) = match child.types.get(declared.ty.0 as usize) {
+            Some(TypeDef::Reference {
+                kind: RefKind::Writable { row_type, field: f },
+            }) => {
+                let Some(rel_id) = writable_relation(Some(field.relation), *row_type, *f) else {
+                    continue;
+                };
+                (rel_id, *f)
+            }
+            _ => (field.relation, field.field),
+        };
+        let Some(def) = child.relations.get(&target_rel) else {
+            continue;
+        };
+        let Some(column) = def.fields.get(&target_field) else {
+            continue;
+        };
+        let bound = bound_for(input, field);
+        if bound.is_none() && def.scope != Scope::PerSession {
+            continue;
+        }
+        let row =
+            commonfabric_core_exec::client::session_key(owner, target_rel, root_policy.partition);
+        if !world.rows.contains_key(&row) {
+            let existence = world.existence.get(&target_rel)?.clone();
+            world.rows.insert(
+                row.clone(),
+                Row {
+                    existence,
+                    fields: Default::default(),
+                },
+            );
+        }
+        let entry = world.rows.get_mut(&row)?;
+        if let Some(value) = bound {
+            entry.fields.insert(target_field, value.clone());
+        } else if let Some(c) = column.default
+            && let Some(Constant::Value { value, .. }) = child.constants.get(c.0 as usize)
+            && let Some(label) = world.field_labels.get(&(target_rel, target_field))
+        {
+            entry.fields.insert(
+                target_field,
+                commonfabric_core_exec::eval::constant_datum(value, label),
+            );
+        }
+        world
+            .partitions
+            .insert(row.clone(), root_policy.partition.to_le_bytes().to_vec());
+        world.inputs.insert(input, (row, target_field));
+    }
+    for (&input, value) in values {
+        if world.inputs.contains_key(&input) {
+            continue;
+        }
+        let Some(declared) = child.inputs.get(&input) else {
+            continue;
+        };
+        let Some(TypeDef::Reference {
+            kind: RefKind::Writable { row_type, field: f },
+        }) = child.types.get(declared.ty.0 as usize)
+        else {
+            continue;
+        };
+        let Some(target_rel) = writable_relation(None, *row_type, *f) else {
+            continue;
+        };
+        let row =
+            commonfabric_core_exec::client::session_key(owner, target_rel, root_policy.partition);
+        if !world.rows.contains_key(&row) {
+            let Some(existence) = world.existence.get(&target_rel).cloned() else {
+                continue;
+            };
+            world.rows.insert(
+                row.clone(),
+                Row {
+                    existence,
+                    fields: Default::default(),
+                },
+            );
+        }
+        if let Some(entry) = world.rows.get_mut(&row) {
+            entry.fields.insert(*f, value.clone());
+            world
+                .partitions
+                .insert(row.clone(), root_policy.partition.to_le_bytes().to_vec());
+            world.inputs.insert(input, (row, *f));
+        }
+    }
+    Some(())
 }
 
 #[cfg(test)]

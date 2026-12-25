@@ -351,6 +351,7 @@ impl Read<'_> {
             )?;
             cold.controls.clone_from(&demand.controls);
             cold.child_controls.clone_from(&demand.child_controls);
+            cold.child_mounts.clone_from(&demand.child_mounts);
             cold.deferred.clone_from(&demand.deferred);
             let expected = self.project_at(
                 verified,
@@ -911,11 +912,16 @@ impl Read<'_> {
             {
                 return Err(Box::new(UnavailableProjection));
             }
+            // A view that cannot be computed without its wish ends and leaves
+            // the others of this session open. A view of an embedded instance
+            // returns when the wish does.
             if matches!(walk, Err(Refusal::Refused))
-                && demand.projected_only
-                && counters
-                    .refused_wish
-                    .is_some_and(|id| demand.wishes.contains(&id))
+                && counters.refused_wish.is_some_and(|id| {
+                    demand.projected_only && demand.wishes.contains(&id)
+                        || supplied.get(&id).is_some_and(|value| {
+                            matches!(*value.value, commonfabric_core_exec::Value::Reason(_))
+                        })
+                })
             {
                 return Err(Box::new(roots::WishRefused));
             }
@@ -986,6 +992,7 @@ impl Read<'_> {
                     &display,
                     self.host.publication.role_revision,
                 );
+                demand.child_mounts.clear();
                 let mut children = mounts::Windows {
                     owners: Some(owners),
                     previous,
@@ -1006,6 +1013,7 @@ impl Read<'_> {
                     &with_members,
                 )
                 .ok_or("Child projection unavailable")?;
+                children.demand.pending_resumed_children = None;
                 Some(children.places)
             } else {
                 views::check(evaluator, request, display, &result, dictionary)
