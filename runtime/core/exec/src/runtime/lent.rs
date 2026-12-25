@@ -42,9 +42,10 @@ pub enum Requirement {
 
 impl Lent {
     /// Resolves the rules of the owner for the person who writes. `policy` holds the
-    /// owner's own roles, and `owner` is the person who created its instance. A save
-    /// cannot change the fields of a lent list, so the owner has the fields that the
-    /// recipient declares in `known`.
+    /// owner's own roles, and `owner` is the person who created its instance. The owner
+    /// has every field that the recipient declares in `known`. A later version of it
+    /// can have more, each optional or with a default (LIFE-12). The recipient writes no
+    /// value to such a field, so no rule of the owner about it applies.
     pub fn new(
         (relation, known): (RelationId, &RelationDef),
         (plan, owner): (Arc<InstalledPlan>, Option<Text>),
@@ -53,7 +54,14 @@ impl Lent {
         labels: &mut LabelDictionary,
     ) -> Result<Self, Refusal> {
         let declared = plan.verified().executable().relations.get(&relation);
-        if declared.is_none_or(|relation| !relation.fields.keys().eq(known.fields.keys())) {
+        let fits = declared.is_some_and(|relation| {
+            let fields = &relation.fields;
+            known.fields.keys().all(|id| fields.contains_key(id))
+                && fields.iter().all(|(id, field)| {
+                    known.fields.contains_key(id) || field.ty.optional || field.default.is_some()
+                })
+        });
+        if !fits {
             return Err(Refusal::Missing);
         }
         let mut rules = World::default();

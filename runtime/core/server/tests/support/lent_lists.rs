@@ -284,14 +284,22 @@ async fn a_card_writes_after_its_page_got_another_version() {
     let nested = desk.make(folder, "nest").await;
     desk.add(card, "Milk").await;
 
-    // The new version has another handler, so its plan differs from that of the cards.
+    // The new version has another handler, and two fields that the cards do not know. Only
+    // that handler may write the first one.
+    let line = r#"interface Line {text:string;kind:WriteAuthorizedBy<Default<string,"plain">,typeof clear>;note?:string}"#;
     let next = SOURCE
         .replace("LINES", "Line[]")
         .replace(
             "const own = handler",
-            "const clear = handler<void,State>((_,s)=>{s.count=0;});\nconst own = handler",
+            "const clear:(state:State)=>Verb<void> = handler<void,State>((_,s)=>{\
+             for (const line of s.lines) line.kind=\"cleared\";});\nconst own = handler",
         )
-        .replace("own:own(s), make", "clear:clear(s), own:own(s), make");
+        .replace("own:own(s), make", "clear:clear(s), own:own(s), make")
+        .replace("interface Line {text:string}", line)
+        .replace(
+            "({text:l.text})), counted",
+            "({text:l.text,kind:l.kind})), counted",
+        );
     let saved = upgrade(&mut desk.owner, page, &next, &desk.lock, 3, 1).await;
     let SaveResult::Accepted { .. } = &saved else {
         panic!("{saved:?}")
@@ -302,6 +310,8 @@ async fn a_card_writes_after_its_page_got_another_version() {
             assert_eq!(desk.read(1, shown, [text]).await, [1], "{text}");
         }
     }
+    // Each line has the default of the page, also those that a card added.
+    assert_eq!(desk.read(1, page, ["plain"]).await, [3]);
     assert_eq!(desk.press(1, nested, "remove", "Milk").await, None);
     let mut desk = desk.restart().await;
     desk.add(nested, "Rice").await;
