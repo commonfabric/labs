@@ -99,8 +99,13 @@ function reportComposed(
     before = Reflect.get(element, "value");
   };
   const end = () => {
-    if (Reflect.get(element, "value") === before) control.buffered = false;
-    else element.dispatchEvent?.(new Event("input", { bubbles: true }));
+    const value: unknown = Reflect.get(element, "value");
+    if (value === before) control.buffered = false;
+    else {
+      // The input method can still end a composition that the person has left.
+      before = value;
+      element.dispatchEvent?.(new Event("input", { bubbles: true }));
+    }
   };
   element.addEventListener("compositionstart", start);
   element.addEventListener("compositionend", end);
