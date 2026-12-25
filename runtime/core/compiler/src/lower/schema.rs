@@ -1344,7 +1344,13 @@ impl Lower<'_, '_> {
         Ok(self.ty(definition))
     }
 
-    pub(super) fn schema(&mut self, root: &str, rows: Vec<Row>) -> Result<()> {
+    /// `declared` is the file and the place of the pattern that declares the rows.
+    pub(super) fn schema(
+        &mut self,
+        root: &str,
+        declared: (&str, Span),
+        rows: Vec<Row>,
+    ) -> Result<()> {
         for row in &rows {
             if row.key.is_none() && row.collection.is_none() && row.scope == Scope::PerSpace {
                 for (name, f) in &row.fields {
@@ -1458,28 +1464,20 @@ impl Lower<'_, '_> {
                     return Err(policy_error("optional fields cannot also have defaults"));
                 }
                 let own = FieldUse { relation, field };
+                // The provider of a wished list stores its rows.
                 if self.plan.interface.field_scopes.contains_key(&own)
                     && row.collection.as_ref().is_some_and(|f| wish(f).is_none())
                     && !(optional || attribute_present(f))
                     && attribute(f, "Default").is_none()
                 {
                     let list = parent.rsplit('.').next().unwrap_or(parent);
-                    let ways = if self.can_default(ty) {
-                        format!(
-                            "needs a `Default`. Each person or session has its own value, and \
-                             whoever has none yet reads the default. In a list that is not saved \
-                             yet, the field can also be optional, as `{name}?`"
-                        )
-                    } else {
-                        format!(
-                            "must be optional, as `{name}?`. Each person or session has its own \
-                             value, and whoever has none yet reads `undefined`. In a list that is \
-                             already saved, give the optional field a new name"
-                        )
-                    };
-                    return Err(policy_error(&format!(
-                        "`{name}` of the rows of `{list}` {ways}"
-                    )));
+                    let message = format!(
+                        "Each person or session has its own value for `{name}` of the rows of \
+                         `{list}`, and the field has no `Default`. Whoever has no value yet sees \
+                         nothing in its place, and an event that reads it is refused. Declare it \
+                         as `{name}?` to handle this case"
+                    );
+                    self.notice(declared.0, declared.1, "DATA-23", &message);
                 }
                 let default = attribute(f, "Default")
                     .map(|value| self.default_value(ty, value))

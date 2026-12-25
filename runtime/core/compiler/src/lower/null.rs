@@ -55,19 +55,6 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
-    /// Reports whether `default_value` knows a value of the type.
-    pub(super) fn can_default(&self, ty: TypeId) -> bool {
-        let scalar = matches!(
-            self.plan.types[ty.0 as usize],
-            TypeDef::Bool
-                | TypeDef::Number
-                | TypeDef::String
-                | TypeDef::Enum { .. }
-                | TypeDef::Array { .. }
-        );
-        scalar || self.admits_null(ty)
-    }
-
     /// Reports whether the type's only values are `null` and absence.
     pub(super) fn only_null(&self, ty: TypeId) -> bool {
         match self.plan.types[ty.0 as usize] {

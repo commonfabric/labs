@@ -91,14 +91,14 @@ impl Machine<'_, '_, '_> {
             })
             .or_else(|| self.environment.world.tombstones.get(key));
         if let Some(actual) = last_existence {
-            let label = self.labels.join_ids(&label, actual)?;
             // A row that this reader may not know of reads as one that is gone.
             if !self
                 .labels
-                .can_access_id(self.environment.clearance, &label)?
+                .can_access_id(self.environment.clearance, actual)?
             {
                 return Ok(None);
             }
+            let label = self.labels.join_ids(&label, actual)?;
             self.use_read_label(&label)?;
         }
         Ok(row)
@@ -128,9 +128,8 @@ impl Machine<'_, '_, '_> {
             return Ok(false);
         };
         // A row that this reader may not know of reads as one that is gone.
-        let label = self.labels.join_ids(&label, &existence)?;
         let clearance = self.environment.clearance;
-        Ok(self.labels.can_access_id(clearance, &label)?)
+        Ok(self.labels.can_access_id(clearance, &existence)?)
     }
 
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {

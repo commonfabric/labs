@@ -2230,7 +2230,12 @@ fn fabrichat_links_the_thread_editor_separately_from_the_room() {
 
 /// Whoever has no value of their own reads the default or `undefined`.
 #[test]
-fn a_scoped_field_of_a_row_has_a_default_or_can_be_absent() {
+fn a_scoped_field_of_a_row_without_a_default_gets_a_notice() {
+    let notices = |request: &CompileRequest| {
+        let notices = accepted(request).0.diagnostics.into_iter();
+        let notices = notices.filter(|d| d.rule == "DATA-23");
+        notices.map(|d| d.message).collect::<Vec<_>>()
+    };
     let source = |field: &str| {
         request(&format!(
             r#"
@@ -2246,32 +2251,39 @@ export default pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{tags:s
         "tag:PerSession<string|undefined>",
         "tag:PerUser<Default<string,''>>",
     ] {
-        linked(&source(field));
+        assert!(notices(&source(field)).is_empty(), "{field}");
     }
     // An installation gives the state of an instance its values.
-    linked(&request(
+    let state = request(
         r#"
 import {pattern,type PatternState,type PerUser} from '@commonfabric/pattern-language';
 export default pattern((s:PatternState<{tag:PerUser<string>}>)=>({tag:s.tag}));
 "#,
-    ));
-    for (field, ways) in [
-        ("tag:PerUser<string>", "needs a `Default`"),
-        ("tag:PerSession<number|null>", "needs a `Default`"),
-        ("tag:PerUser<{x:number}>", "must be optional, as `tag?`"),
+    );
+    assert!(notices(&state).is_empty());
+    for field in [
+        "tag:PerUser<string>",
+        "tag:PerSession<number|null>",
+        "tag:PerUser<{x:number}>",
     ] {
-        let message = refused(&source(field), "PLAN-50").message;
-        let start = format!("`tag` of the rows of `items` {ways}");
-        assert!(message.contains(&start), "{message}");
+        let notices = notices(&source(field));
+        let [message] = notices.as_slice() else {
+            panic!("{field}: {notices:?}")
+        };
+        assert!(
+            message.contains("`tag` of the rows of `items`"),
+            "{message}"
+        );
     }
     // The provider of a wished list stores its rows.
-    linked(&request(
+    let wished = request(
         r#"
 import {pattern,UI,isReady,type PatternState,type PerUser,type Wish} from '@commonfabric/pattern-language';
 type Item={title:string;tag:PerUser<string>};
 export default pattern((s:PatternState<{items:Wish<Item[],'space','items'>}>)=>({[UI]:isReady(s.items)?<ul>{s.items.map(i=><li>{i.tag}</li>)}</ul>:<p>none</p>}));
 "#,
-    ));
+    );
+    assert_eq!(notices(&wished), []);
 }
 
 #[test]

@@ -285,15 +285,15 @@ A relation is in one of three scopes, as
   writes one of them (LANG-14). That holds for
   everyone who may read the instance, also for a person who is let in while
   the server holds the space open. Reading them stores nothing.
-  A shared row can have fields in the user or the session scope. The field has a
-  declared default or is optional, and the compiler refuses any other. The
-  compiler does not check a wished list, because its provider stores the rows.
-  The row stores the declared default, or no value if there is none. A person or
-  a session without a value of its own reads the default, whatever the row
-  holds, or an absent field if none is declared. So when an update gives a
-  shared field such a scope, nobody reads its shared value any more. An
-  assignment to such a field does not change the shared row, even if the field
-  is a `Text`. An anchor in such a field does not move with the text (DATA-84).
+  A shared row can have fields in the user or the session scope. The row stores
+  the declared default of such a field, or no value if there is none. A person
+  or a session without a value of its own reads the default, whatever the row
+  holds. If none is declared, an optional field is absent for them, and a
+  required one is unavailable (VIEW-79). The compiler lists a notice for a
+  required field without a default, except in a wished list, because its
+  provider stores the rows. When an update gives a shared field such a scope,
+  nobody reads its shared value any more. An assignment to such a field
+  does not change the shared row, even if the field is a `Text`. An anchor in such a field does not move with the text (DATA-84).
   An input cannot be linked to such a field, because a link gives every reader
   one value. For the same reason, an update is refused if it gives such a scope
   to a linked field (LIFE-12). An instance that has such a link nevertheless
