@@ -194,6 +194,12 @@ refused value. *Tests:* `exec/tests/execution/row_labels.rs`,
   stores that differ only in a hidden value that chose between a public and a
   private price send equal bytes.
 
+A value of another server that is still on its way, or whose server does not
+answer, also withholds only itself: it reads `Syncing`. Today it ends the page
+with `not-found`, and the next page of the same person shows it. *Tests:* the
+exceptions for 1.5 in `server/tests/places.rs`, and `Stage::late` in
+`support/places.rs`, go.
+
 *A person notices:* the shopping list opens. +450 −150. Depends on nothing.
 
 **6. A withheld list, total or embedded pattern withholds only its place.**

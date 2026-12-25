@@ -153,12 +153,12 @@ operator blocked the server.
 
 ## Changes
 
-Tests are in `server/tests/`. Sizes are estimates. 10 can start now, 3a after
-labs#11154 and labs#11168, and 1 after change 6 of plan 13.
+Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
+3a after labs#11154 and labs#11168.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1. One test, five places | Change 6 of plan 13 | +120 | It is the test | nothing |
+| 1. The fifth place of `places` | nothing | +120 | It is the test | nothing |
 | 2. Several calls, and calls with writes | Change 4a of plan 5; signed acts: change 2 of plan 10 | +600, −250 | `support/cross_space_verbs.rs`: two boards and a write, the second refuses; a restart after each step; the same event twice; after stops at random, each call has one receipt; a person without access to the second board learns only "not found"; an act for one space is refused in another | "Order" fills both lists |
 | 3a. Work that waits in its own space | labs#11154, labs#11168 | +250, −150 | 200 new rows with an `agent` call each: the tab closes, or the server restarts, and all runs start; the same in the session of an agent, whose runs keep its limits; the person unlinks the device in between, and all runs still start; the delegation of the agent is revoked or ends in between, and the calls that wait read as `session`; the person loses access, and they read as `role` | A long list gets done with no page open |
 | 3b. Calls that no open page makes | 2, 3a | +300, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
@@ -170,10 +170,11 @@ labs#11154 and labs#11168, and 1 after change 6 of plan 13.
 | 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
 | 10. Remove the unused part of the old protocol | nothing | +50, −9,000 with tests | The tests of following stay green | nothing |
 | 11. A handler creates a space | 2, change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
+| 12. Rules that read another instance of their space | labs#11112 | +100 | The rule of `OneSpace` in `places.rs`, with the page open and with nobody there | A rule runs when the list that it reads changes |
 
-1. This change uses `places` of plan 13, change 6, and adds what it lacks: two
-   nodes of one deployment as a fifth place, and the list of the rows of the
-   first table that fail. Later changes empty the list.
+1. `places` (`support/places.rs`) runs a test in four places. This change adds
+   the fifth, two nodes of one deployment, and the list of the rows of the first
+   table that fail. Later changes empty the list.
 2. `run_event` returns `Vec<Outgoing>`. `outgoing_calls` gets an `ordinal`, also
    in its unique key. A called verb may call on; the count of steps (VIEW-70)
    ends a circle. Receipts stay for two days, because the clocks of two servers
@@ -259,6 +260,11 @@ labs#11154 and labs#11168, and 1 after change 6 of plan 13.
     new space in `outgoing_calls`, so later calls wait for it, and a repeated
     `create` changes nothing (SPACE-7). It needs no press, because nobody else
     gets access.
+12. Today a rule that reads another instance of its space does not run when that
+    instance changes. It runs at the next event in its own instance. With this
+    change, a commit runs the rules of every instance in the space that read
+    what it changed, as labs#11112 does for an instance of another space. The
+    exception for `OneSpace` in `places.rs` goes.
 
 ## Stored data, clients and cost
 
