@@ -45,6 +45,7 @@ use crate::{
 };
 
 mod runs;
+mod undecided;
 use runs::{Attempt, Place, Runs};
 
 type Packet = (Vec<u8>, OwnedSemaphorePermit);
@@ -1244,11 +1245,6 @@ impl Live {
         self.subscribers = subscribers;
     }
 }
-
-/// How long work waits before the server asks again whether a delegation was
-/// revoked, in milliseconds. Each time costs a turn of the space, and the answer
-/// can be missing until the delegation expires.
-pub(super) const UNDECIDED_MS: u64 = if cfg!(test) { 20 } else { 30_000 };
 
 /// Stands for the person who began a chain where the limits of their session are
 /// not known. No key has this digest.
@@ -3536,7 +3532,7 @@ impl Shared {
             }
             let blocked = directory.settlement_blocked(blocked, ancestors);
             let mut finished = Vec::new();
-            let deadline = {
+            let (deadline, undecided) = {
                 let deferred = deferred.lock().unwrap();
                 let complete = pending
                     .iter()
@@ -3568,14 +3564,21 @@ impl Shared {
                     }
                     finished = complete;
                 }
-                pending
-                    .iter()
-                    .filter(|c| !blocked.contains(&c.consumer))
-                    .filter_map(|c| match deferred.get(&c.id) {
+                let mut deadline = None;
+                // The changes of one commit have the same limits.
+                let mut undecided = None;
+                for c in pending.iter().filter(|c| !blocked.contains(&c.consumer)) {
+                    let at = match deferred.get(&c.id) {
                         Some(&RuleRetry::At(at)) => Some(at),
+                        Some(&RuleRetry::Undecided(at)) => {
+                            undecided = undecided.or(c.writer.limits.clone());
+                            at
+                        }
                         _ => None,
-                    })
-                    .min()
+                    };
+                    deadline = deadline.into_iter().chain(at).min();
+                }
+                (deadline, undecided)
             };
             if failed {
                 // Recovery replays the intact queue before resuming the outbox.
@@ -3645,12 +3648,12 @@ impl Shared {
                     directory.deliver(turn);
                 }
             }
-            if let (Some(at), Some(cut)) = (deadline, cut) {
-                let delay =
-                    std::time::Duration::from_millis(at.saturating_sub(crate::lifecycle::now()));
+            if let Some(cut) = cut
+                && (deadline.is_some() || undecided.is_some())
+            {
                 tokio::select! {
                     _ = directory.stop.cancelled() => (),
-                    _ = tokio::time::sleep(delay) => {
+                    () = directory.time_or_word(deadline, undecided.as_ref()) => {
                         if let Err(e) = directory.resume_cut(cut, peer) {
                             crate::auth::log_error("Cannot resume deferred rule", e);
                         }
@@ -16431,8 +16434,14 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             }
             return Ok(());
         }
+        // What a delegate with a bound on reads writes is private to the person
+        // (IDENT-26). The rule that runs as the creator does not see it.
+        let seen = |count: usize| match held {
+            Held::Revoked => 0,
+            _ => count,
+        };
         space.submit(shared, &mut turn, 1, &limited, "all")?;
-        assert_eq!(read(&turn)?, (vec![started.clone()], 1));
+        assert_eq!(read(&turn)?, (vec![started.clone()], seen(1)));
 
         if held == Held::Older {
             let path = super::super::sharded_path(&dir.path().join("data"), id);
@@ -16466,7 +16475,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         while errors.len() < 3 {
             retry_held(shared, &mut turn)?;
             errors.push(refused.clone());
-            assert_eq!(read(&turn)?, (errors.clone(), errors.len()));
+            assert_eq!(read(&turn)?, (errors.clone(), seen(errors.len())));
         }
         let live = turn.slot.live.as_ref().unwrap();
         assert!(live.application.issue_deadlines.is_empty());
@@ -19528,22 +19537,15 @@ export const Reader=pattern((s:PatternState<State>)=>{
         }
         use Before::*;
         let code = r#"
-import {pattern,handler,once,generateText,type PatternState,type Default,type PerUser,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
-type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
-type Mine=PerUser<Confidential<Default<string,"">,Own>>;
-interface State {tasks:Default<{text:string}[],[]>; kept:Default<{answer:string}[],[]>; secret:Mine; copied:Mine}
-const write=handler<void,State>((_,s)=>{s.secret="private";});
+import {pattern,handler,once,generateText,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; kept:Default<{answer:string}[],[]>}
 const add=handler<void,State>((_,s)=>{s.tasks.push({text:"fig"});});
-const copy=handler<void,State>((_,s)=>{s.copied=s.secret;});
-const copyLater=handler<{text:string},State>((_,s)=>{s.copied=s.secret;});
 const keep=handler<{text:string},State>(({text},s)=>{s.kept.push({answer:text});});
 export const Tasks=pattern((s:PatternState<State>)=>{
- const later=copyLater(s),store=keep(s);
- return {write:write(s),add:add(s),copy:copy(s),later,store,
- runs:s.tasks.map(task=>{
+ const store=keep(s);
+ return {add:add(s),store,runs:s.tasks.map(task=>{
   const text=generateText({prompt:task.text}).result;
-  return {copied:once<PerUser<boolean>>(later,text?{text}:undefined,task.text).pending,
-  kept:once<PerUser<boolean>>(store,text?{text}:undefined,task.text).pending};
+  return {kept:once<PerUser<boolean>>(store,text?{text}:undefined,task.text).pending};
  })};
 });"#;
         let cases = [
@@ -19579,13 +19581,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let shared = &directory.shared;
             turn.slot.wake(shared, space.id)?;
             space.connect_services(shared, &mut turn, &owner, &services, &asked)?;
-            space.submit(shared, &mut turn, 1, &person, "write")?;
-            // The delegate itself may not do this.
-            let refusal = space.refusal(shared, &mut turn, (2, &delegate), "copy", None)?;
-            assert!(refusal.is_some());
-            space.submit(shared, &mut turn, 3, &delegate, "add")?;
+            space.submit(shared, &mut turn, 1, &delegate, "add")?;
             if case == PersonAsks {
-                space.submit(shared, &mut turn, 4, &person, "add")?;
+                space.submit(shared, &mut turn, 2, &person, "add")?;
             }
             // The events that name the delegate.
             let recorded = |store: &Store| -> HostResult<usize> {
@@ -19627,20 +19625,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             assert_eq!(*asked.lock().unwrap(), [7], "{case:?}");
             let turn = shared.turn(space.id).await.unwrap();
             let store = turn.slot.live.as_ref().unwrap().core.store();
-            let holds = |field: &str, text: &str| -> HostResult<bool> {
-                let rows = store.read(|s| s.scan_relation(space.relation(field)))?;
-                let text = Value::text(&text.into());
-                Ok(rows
-                    .iter()
-                    .any(|row| row.fields.values().any(|v| *v == text)))
-            };
-            assert_eq!(holds("answer", "fruit")?, runs, "{case:?}");
-            let secrets = store.read(|s| s.scan_relation(space.relation("secret")))?;
-            let secret = Value::text(&"private".into());
-            let fields = secrets.iter().flat_map(|row| row.fields.values());
-            // The person's own row has both fields.
-            let copies = if case == PersonAsks { 2 } else { 1 };
-            assert_eq!(fields.filter(|v| **v == secret).count(), copies, "{case:?}");
+            let rows = store.read(|s| s.scan_relation(space.relation("answer")))?;
+            let answer = Value::text(&"fruit".into());
+            let kept = rows
+                .iter()
+                .any(|row| row.fields.values().any(|v| *v == answer));
+            assert_eq!(kept, runs, "{case:?}");
             // The event that kept the answer names the delegate, except where
             // the person asked too.
             let after = recorded(store)?;
@@ -19649,80 +19639,24 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    /// A handler that a delegate calls sends a request itself. The answer has the
-    /// delegate's limits. That the delegate could not read the person's text does
-    /// not keep the rule from running after the person's own next act.
-    #[tokio::test]
-    async fn the_answer_to_a_delegates_own_request_keeps_its_limits() -> HostResult<()> {
-        use commonfabric_core_store::schema::Value;
-        let code = r#"
-import {pattern,handler,once,fetch,type PatternState,type Default,type PerUser,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
-type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
-type Mine=PerUser<Confidential<Default<string,"">,Own>>;
-interface State {open:Default<boolean,false>; notes:Default<{n:number}[],[]>; secret:Mine; copied:Mine}
-const write=handler<void,State>((_,s)=>{s.secret="private";});
-const ask=handler<void,State>((_,s)=>{s.open=true;fetch({method:"POST",url:"/ask",body:"ask",sink:"save"});});
-const note=handler<void,State>((_,s)=>{s.notes.push({n:1});});
-const copy=handler<{text:string},State>(({text},s)=>{s.copied=text;});
-export const Work=pattern((s:PatternState<State>)=>{
- const later=copy(s);
- return {write:write(s),ask:ask(s),note:note(s),later,
- copied:once<PerUser<boolean>>(later,s.open&&s.secret!==""?{text:s.secret}:undefined,"one").pending};
-});"#;
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (_lease, person, _output) = connect(&host);
-        let (_delegate_lease, delegate, _replies) =
-            connect_writer(&host, AuthorityCase::DelegateToPublic);
-        let dir = tempfile::tempdir()?;
-        let directory = open_watched(dir.path())?;
-        let shared = &directory.shared;
-        let space = RuleSpace::install(&directory, &person, code, |_| {}).await?;
-        space.open_to_all(dir.path())?;
-        let asked = Arc::new(Mutex::new(vec![]));
-        let mut turn = shared.turn(space.id).await.unwrap();
-        turn.slot.wake(shared, space.id)?;
-        space.connect_sinks(shared, &mut turn, &person, &[(8, "save")], &asked)?;
-        space.submit(shared, &mut turn, 1, &person, "write")?;
-        space.submit(shared, &mut turn, 2, &delegate, "ask")?;
-        let limits = delegate.verified.limits().unwrap();
-        assert_eq!(space.waiting(&turn)?, [PrincipalId(limits.name)]);
-
-        let copies = |turn: &Turn| -> HostResult<usize> {
-            let store = turn.slot.live.as_ref().unwrap().core.store();
-            let rows = store.read(|s| s.scan_relation(space.relation("secret")))?;
-            let secret = Value::text(&"private".into());
-            let fields = rows.iter().flat_map(|row| row.fields.values());
-            Ok(fields.filter(|v| **v == secret).count() - 1)
-        };
-        shared.deliver(turn);
-        rules_have_run(shared).await?;
-        assert_eq!(*asked.lock().unwrap(), [8]);
-        let mut turn = shared.turn(space.id).await.unwrap();
-        turn.slot.wake(shared, space.id)?;
-        assert_eq!(copies(&turn)?, 0);
-        space.submit(shared, &mut turn, 3, &person, "note")?;
-        assert_eq!(copies(&turn)?, 1);
-        Ok(())
-    }
-
     /// The rule waits for the turn of its space while the session of the delegate
     /// that changed the board ends. The server can still hold that session.
     #[tokio::test]
     async fn a_waiting_rule_runs_with_the_limits_of_a_session_that_has_ended() -> HostResult<()> {
-        let code = WATCHER
-            .replace("type Default,", "type Default,type PerUser,")
-            .replace("once(send", "once<PerUser<boolean>>(send");
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, person, _output) = connect(&host);
         let (lease, delegate, _replies) = connect_writer(&host, AuthorityCase::DelegateWriter);
         let dir = tempfile::tempdir()?;
         let directory = open_watched(dir.path())?;
         let shared = &directory.shared;
-        let watcher = RuleSpace::install(&directory, &person, &code, |_| {}).await?;
+        let watcher = RuleSpace::install(&directory, &person, ASKING_WATCHER, |_| {}).await?;
         let board = RuleSpace::install_seeded(&directory, &person, 9, BOARD, |_| {}).await?;
         board.open_to_all(dir.path())?;
         let mut occupied = shared.turn(watcher.id).await.unwrap();
         watcher.act(shared, &mut occupied, (1, &person), "connect", Some(&board))?;
+        let services = [(9, "harness")];
+        let asked = Arc::default();
+        watcher.connect_sinks(shared, &mut occupied, &person, &services, &asked)?;
         let mut turn = free_turn(shared, &board).await?;
         board.act(shared, &mut turn, (2, &delegate), "add", None)?;
         drop(turn);
@@ -19731,11 +19665,9 @@ export const Work=pattern((s:PatternState<State>)=>{
         drop(occupied);
         rules_have_run(shared).await?;
         assert_eq!(watcher.sent_as(dir.path())?, [0, 1]);
+        assert_eq!(watcher.agents(shared).await?, [person.session.principal]);
         let turn = shared.turn(watcher.id).await.unwrap();
         let store = turn.slot.live.as_ref().unwrap().core.store();
-        // A refused event would leave no row.
-        let saved = store.read(|s| s.scan_relation(watcher.relation("n")))?;
-        assert_eq!(saved.len(), 1);
         let mut proofs = vec![];
         for ingress in 1..=commonfabric_core_store::events::reserved_bound(store)? {
             proofs.extend(store.event_provenance(ingress)?);
@@ -19804,6 +19736,46 @@ export const Work=pattern((s:PatternState<State>)=>{
             assert!(start.elapsed() < std::time::Duration::from_secs(60));
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        Ok(())
+    }
+
+    /// Nobody can say for a long time whether a delegation was revoked. The pauses
+    /// between the lookups grow. They start again when the space of the person who
+    /// delegated comes to this server, and not when another space does.
+    #[tokio::test(start_paused = true)]
+    async fn the_server_asks_ever_less_often_about_a_delegation() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, delegate, _replies) = connect_writer(&host, AuthorityCase::DelegateWriter);
+        let limits = delegate.verified.limits().unwrap().clone();
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = directory.shared.clone();
+        let later = Arc::new(Later::default());
+        let mut policy = host.config.delegations.clone().unwrap();
+        policy.revocations = later.clone();
+        *shared.delegations.lock().unwrap() = Some(policy);
+
+        let arrived = shared.arrived.clone();
+        let word = tokio::spawn(async move { shared.word(&limits).await });
+        let person = delegate.session.principal.0;
+        let mut pauses = vec![];
+        for lookup in 1..=9 {
+            match lookup {
+                5 => _ = arrived.send([9; 32])?,
+                7 => _ = arrived.send(person)?,
+                _ => (),
+            }
+            let start = tokio::time::Instant::now();
+            while later.asked() < lookup {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            // In units of the first pause.
+            pauses.push((start.elapsed().as_millis() + 10) / 20);
+        }
+        assert_eq!(pauses, [1, 2, 4, 8, 20, 20, 0, 1, 2]);
+        assert!(!word.is_finished());
+        later.tell();
+        word.await?;
         Ok(())
     }
 

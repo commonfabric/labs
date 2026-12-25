@@ -7,7 +7,7 @@ use crate::{
     directory::{
         catalog::{PendingRule, RuleCut},
         restore::{self, DeferredScan, HeldCall, Holder},
-        routing::{HeldBy, RuleWriter, UNDECIDED_MS, press_id},
+        routing::{HeldBy, RuleWriter, press_id},
     },
     exec_core::reads_call,
     lifecycle::chain::{SessionLimits, names_limits},
@@ -24,7 +24,7 @@ use commonfabric_core_store::schema::Value as Stored;
 use commonfabric_core_verify::VerifiedPlan;
 use std::{
     collections::{BTreeSet, HashSet, btree_map::Entry},
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 
 mod settled;
@@ -405,12 +405,12 @@ impl Live {
                     failed: Default::default(),
                     ..scan
                 };
-                let mut retry = now() + UNDECIDED_MS;
+                let mut renews = None;
                 if let Some(installed) = &installed
                     && runs(&installed.plan, false, |_| true)
                 {
-                    let (fired, deferred);
-                    (self, fired, deferred) = self.evaluate_issues(
+                    let fired;
+                    (self, fired, renews) = self.evaluate_issues(
                         (own.writer.began(), None),
                         (target.instance, installed),
                         None,
@@ -421,12 +421,13 @@ impl Live {
                         changed = true;
                         self.publish_for(&own.writer, [target.instance])?;
                     }
-                    retry = deferred.map_or(retry, |at| at.min(retry));
                 }
-                self.application.issue_deadlines.insert(ingress, retry);
-                if let Some(directory) = self.directory() {
-                    let held = HeldBy::Commit(ingress);
-                    directory.schedule_issue(self.core.space_id(), held, retry, Weak::new());
+                // The deadline only names this wait.
+                let at = now();
+                self.application.issue_deadlines.insert(ingress, at);
+                if let Some((directory, limits)) = self.directory().zip(limits) {
+                    let scan = (self.core.space_id(), ingress, at);
+                    directory.await_word(scan, limits, renews);
                 }
                 continue;
             }
@@ -584,6 +585,9 @@ impl Live {
 #[derive(Clone, Copy)]
 pub(in crate::directory) enum RuleRetry {
     At(u64),
+    /// When somebody can say whether a delegation of the session was revoked that
+    /// made the change, or at this time, when an allowance renews.
+    Undecided(Option<u64>),
     /// When an instance of the space, whose plan this build refuses, may have
     /// another one (LIFE-98).
     Reopened,
@@ -717,9 +721,8 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Option<RuleRetry>, BTreeSet<SpaceId>)> {
         let (live, evaluated) = self.evaluate_cause(cause, None, current, held, settings)?;
-        let later = now() + UNDECIDED_MS;
-        let retry = evaluated.retry.map_or(later, |at| at.min(later));
-        Ok((live, Some(RuleRetry::At(retry)), evaluated.busy))
+        let retry = RuleRetry::Undecided(evaluated.retry);
+        Ok((live, Some(retry), evaluated.busy))
     }
 
     /// Sends the events that `cause` made due, as far as the allowances of their

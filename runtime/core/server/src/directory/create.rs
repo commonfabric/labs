@@ -903,6 +903,8 @@ pub(crate) struct Shared {
     pub(crate) remote: Arc<dyn super::remote::RemoteView>,
     /// Signals each new answer to the events that wait for one.
     pub(super) arrivals: tokio::sync::watch::Sender<()>,
+    /// Names each space that is created here or whose files come to this server.
+    pub(super) arrived: tokio::sync::broadcast::Sender<SpaceId>,
     /// The host's runtime. The directory can open before it starts.
     pub(super) runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     /// The recovery of each space that a gated directory defers until the
@@ -1303,6 +1305,7 @@ impl Directory {
             gate,
             remote,
             arrivals: Default::default(),
+            arrived: tokio::sync::broadcast::channel(16).0,
             runtime: Default::default(),
             recovering: Default::default(),
             file_deadlines: Default::default(),
@@ -2630,6 +2633,8 @@ impl Shared {
         let result = self.create_in_turn(actor, g, &mut turn, reviews)?;
         if matches!(result, CreateResult::Created { .. }) {
             turn.finish_permit()?;
+            // Without a receiver, nobody waits for a space.
+            let _ = self.arrived.send(g.space_id);
         }
         Ok(result)
     }
@@ -3034,6 +3039,7 @@ impl Shared {
             self.space_roots.write().unwrap().insert(id, root);
         }
         self.clear_departed(id);
+        let _ = self.arrived.send(id);
         Ok(())
     }
 
