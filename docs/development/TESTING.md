@@ -103,7 +103,8 @@ deno task test-gap --dry-run   # what would run, and what it is projected to cos
 deno task test-gap             # run it
 ```
 
-It finds the test files the change reaches through their imports, and the Rust
+It finds the test files the change reaches through their imports or through a
+data file that they or a module they import open by its path, and the Rust
 test programs of a changed crate and of every crate that depends on it, takes
 away every test the pull request's default selection runs, and runs the rest,
 choosing them nearest the change first and passing over any that would take the

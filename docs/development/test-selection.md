@@ -620,7 +620,9 @@ It works in three steps.
    is read by `changeReach` in `tasks/typecheck.ts`, the walk the type-check
    groups map a change by, over the imports `deno info` resolves. A changed
    path is reached at no steps, and a module importing a reached module is one
-   step further out. A reached member manifest reaches every module in its
+   step further out. So is a module whose string literals name a changed file, or
+   a directory around it, such as a test that opens a table of test vectors
+   (`tasks/file-reads.ts`). A reached member manifest reaches every module in its
    member one step further out, and a declaration file a manifest names in
    `compilerOptions.types` reaches that manifest. A change to the root
    `deno.json`, `deno.jsonc` or `deno.lock` reaches everything. A unit is as
@@ -636,9 +638,10 @@ It works in three steps.
    test opens. Every crate that depends on it, or that builds a program of it by
    name, is one step further out. A file that only test programs are written in
    reaches those programs alone, and the workspace's manifest, lockfile,
-   toolchain and Cargo configuration reach every crate. Three things are not found: a file whose path a
+   toolchain and Cargo configuration reach every crate. Four things are not found: a file whose path a
    Rust source puts together from smaller parts, other than a directory and what
-   is below it; what a TypeScript file that a Rust test runs or compiles imports
+   is below it; a file whose path a TypeScript module does not write in literals,
+   and one of which it names only the package; what a TypeScript file that a Rust test runs or compiles imports
    in its turn; and what the shell, browser and Deno tests that start `cf` or a
    server owe to the crates.
    A unit running no file, such as a repository gate, is reached only by a

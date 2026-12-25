@@ -58,6 +58,7 @@ import {
   spoolRecords,
   stopOnSignals,
 } from "@commonfabric/ci/lane";
+import { fileReaders } from "./file-reads.ts";
 import { defaultBase, gitIn } from "./repository-files.ts";
 import {
   finishRunRecording,
@@ -1073,7 +1074,11 @@ export async function main(
   // with coverage on. This run measures nothing, so it prices none so.
   const manifest = pricedForRun(read, suites, () => false).manifest;
   const sources = unitSources(root, suites);
-  const reach = await changeReach(root, () => sourceModules(sources));
+  const reach = await changeReach(
+    root,
+    () => sourceModules(sources),
+    fileReaders(root),
+  );
   const gap = gapOf({
     manifest,
     suites,
