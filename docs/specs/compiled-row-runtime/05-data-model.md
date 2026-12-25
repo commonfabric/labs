@@ -200,7 +200,8 @@ A _reference_ is a value that names something. There are seven kinds:
   it. Until then the tab still finds that reference. An event carries the
   reference that the tab holds, also while the page shows it as absent, so
   the server goes on naming the row. The rows of a `PerSession` list follow
-  the same rules.
+  the same rules. The server learns of a row that a handler adds to such a
+  list from the next event that carries the list.
 
   Nothing in a reference says which collection held a row that is gone, so
   a missing row can also be one that this reader may not know of. The field
