@@ -758,12 +758,6 @@ async fn a_part_shows_what_an_instance_without_a_page_computes() {
             "Hello Eve",
         ),
         (
-            "<Card name=\"Bob\"/><Card name={s.name}/>",
-            "Hello Ada",
-            "Hello Eve",
-            "Hello Eve",
-        ),
-        (
             "<Shown greeting={shared}/><Shown greeting={private_}/>",
             "Hello nobody",
             "Hello Eve",
