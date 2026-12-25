@@ -96,6 +96,7 @@ export interface DomElement extends DomContainer {
   getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
   removeAttribute(name: string): void;
+  dispatchEvent?(event: Event): boolean;
   animate?(
     keyframes: PropertyIndexedKeyframes,
     options: KeyframeAnimationOptions,

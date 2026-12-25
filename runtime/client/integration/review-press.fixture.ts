@@ -71,6 +71,7 @@ const root = document.querySelector("main")!;
 const pressed: string[] = [];
 const refused: string[] = [];
 let latest: ReviewTarget | undefined;
+let edit: RenderEvent | undefined;
 const renderer = new Renderer(document, root, {
   components: componentBindings,
   onReviewPress: (target) => {
@@ -85,6 +86,11 @@ const renderer = new Renderer(document, root, {
           .join(" "),
       );
     },
+  onEvent: (event) => {
+    edit = event;
+    renderer.pendingEdits.start(event);
+    renderer.pendingEdits.sent(event, "edit");
+  },
   onRefused: ({ reason }) => refused.push(names.get(reason) ?? "unknown"),
 });
 
@@ -183,6 +189,27 @@ renderer.registerTemplate(
   new Map([...constants, [5, "button"]]),
 );
 
+// A handler saves the amount when the person leaves the field.
+renderer.registerTemplate(
+  key(6),
+  template(
+    element("form", [
+      element(
+        "input",
+        [],
+        [["value", { kind: "Hole", hole: 0 }]],
+        [["change", binding()]],
+      ),
+      element("button", [{ kind: "Text", value: "Pay" }], [
+        ...surface,
+        ["type", { kind: "Constant", value: 5 }],
+      ], [reviewed(1, [0])]),
+    ]),
+    [{ kind: "ComponentProperty", property: "value" }],
+  ),
+  new Map([...constants, [5, "button"]]),
+);
+
 const api = {
   /** Shows that a control waits for the server, at the palest moment. */
   async wait(selector: string) {
@@ -216,6 +243,14 @@ const api = {
   apply(changes: readonly Change[]) {
     const issues = renderer.apply(changes);
     if (issues.length) throw new Error(JSON.stringify(issues));
+  },
+
+  /** Applies the answer to the latest edit that a handler received. */
+  answer(changes: readonly Change[]) {
+    if (!edit) throw new Error("No handler received an edit");
+    renderer.apply(changes, edit);
+    renderer.pendingEdits.settle(() => false);
+    edit = undefined;
   },
 
   /** Shows the core's values again, as after a refusal by the host. */

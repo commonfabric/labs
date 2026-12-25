@@ -8,7 +8,7 @@ import {
 } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
 import { PendingSigns } from "./signs.ts";
-import { PendingEdits, reportsEntry } from "./editing.ts";
+import { PendingEdits } from "./editing.ts";
 import { bindLink } from "./links.ts";
 import {
   bindGuest,
@@ -374,7 +374,7 @@ export interface RendererOptions {
     change: Extract<Change, { kind: "SlotError" }>,
   ) => void;
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
-  /** Receives rejected writes that waited for a composition or an answer. */
+  /** Receives rejected writes that waited for a composition, a report or an answer. */
   readonly onDeferredIssue?: (issue: SinkIssue) => void;
 
   readonly components?: ComponentBindingRegistry;
@@ -447,7 +447,10 @@ export class Renderer {
     this.#document = document;
     this.#pendingDisplays = new PendingDisplays(document, root);
     this.#pendingSigns = new PendingSigns(document, root);
-    this.#pendingEdits = new PendingEdits(() => this.#writeDeferred());
+    this.#pendingEdits = new PendingEdits(
+      () => this.#writeDeferred(),
+      (element) => this.#text(element),
+    );
     this.#observeTransitions = observeTransitions(document);
     this.#root = root;
     this.#options = options;
@@ -1356,7 +1359,7 @@ export class Renderer {
   #displayed(mounted: Mounted, hole: HoleId, pressed: DomNode): unknown {
     const [edited] = this.#entries(mounted, [hole], pressed);
     if (!edited) return mounted.shown.get(hole);
-    return this.#text(edited);
+    return this.#text(edited.node as DomElement);
   }
 
   /**
@@ -1371,19 +1374,20 @@ export class Renderer {
       -Infinity,
     );
     // A field can keep the newer text of the person when the value changes.
-    // Any other place shows the change.
-    const shownAt = writers.every(({ editingValue }) => editingValue)
-      ? replacedAt
-      : Math.max(replacedAt, changedAt);
+    // Any other place shows the change, and so does the review of a value that
+    // the page shows nowhere.
+    const inFields = writers.length > 0 &&
+      writers.every(({ editingValue }) => editingValue);
+    const shownAt = inFields ? replacedAt : Math.max(replacedAt, changedAt);
     const text = String(this.#displayed(mounted, hole, pressed) ?? "").trim();
     const typedAt = this.#presses!.typedAt(text, writers.map((w) => w.node));
-    return typedAt > shownAt ? -Infinity : Math.max(replacedAt, changedAt);
+    return typedAt > shownAt ? -Infinity : shownAt;
   }
 
-  /** Returns the text that a control shows, which a person can have entered. */
-  #text({ node }: HoleWriter): unknown {
-    return this.#options.components?.readText?.(node as DomElement) ??
-      Reflect.get(node, "value");
+  /** Reads the text or value that a control shows. */
+  #text(element: DomElement): unknown {
+    return this.#options.components?.readText?.(element) ??
+      Reflect.get(element, "value");
   }
 
   /**
@@ -1400,7 +1404,7 @@ export class Renderer {
     // A component draws the value only later, so its text is of no use here.
     if (
       this.#presses && writer.editingValue &&
-      String(this.#text(writer) ?? "").trim() !== text &&
+      String(this.#text(writer.node as DomElement) ?? "").trim() !== text &&
       this.#presses.typedAt(text, sources.map((w) => w.node)) === -Infinity
     ) writer.replacedAt = performance.now();
     return writer.write(value);
@@ -1418,7 +1422,7 @@ export class Renderer {
     }
   }
 
-  /** Returns whether a value could replace newer text of a control. */
+  /** Returns whether a value could replace text that only the page knows. */
   #isOlder(writer: HoleWriter, gesture?: RenderEvent): boolean {
     const waiting = this.#deferredWrites.has(writer);
     return writer.editingValue &&
@@ -1623,6 +1627,7 @@ export class Renderer {
       if (event.type === "cf-submit") event.preventDefault();
       return;
     }
+    if (this.#pendingEdits.repeats(element, event.type)) return;
 
     const handles = Object.fromEntries(handleNames.map((name) => {
       const result = this.#options.components?.readHandle?.(
@@ -1673,8 +1678,7 @@ export class Renderer {
       handles,
       ...(payloadNames.length > 0 ? { payload } : {}),
     };
-    const edited = reportsEntry(element, event.type);
-    this.#pendingEdits.capture(gesture, edited ? element : undefined);
+    this.#pendingEdits.capture(gesture, element);
     if (
       reviewed ? takeActivation(event) : event.isTrusted &&
         ["click", "keydown", "keyup", "submit"].includes(event.type)

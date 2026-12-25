@@ -670,6 +670,68 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.expect(changed);
   },
 
+  async "a value that waits until the person leaves the field"(press, page) {
+    const field = page.locator("form > input");
+    const pay = "form > button";
+    await press.apply([mount(9, 6), setHole(9, 0, "20 euros")]);
+    await press.wait(SETTLED);
+    await field.fill("90 euros");
+    await field.fill("20 euros");
+    await press.apply([setHole(9, 0, "5 euros")]);
+    expect(await field.inputValue()).toBe("20 euros");
+    // The press takes the focus from the field, which then shows the value.
+    await press.wait(SETTLED);
+    await press.click(pay);
+    expect(await field.inputValue()).toBe("5 euros");
+    await press.expect(changed);
+    await press.wait(SETTLED);
+    await press.click(pay);
+    await press.expect({ pressed: ["5 euros"] });
+  },
+
+  async "a text that the field reports when the person leaves it"(press, page) {
+    const field = page.locator("form > input");
+    const pay = "form > button";
+    await press.apply([mount(9, 6), setHole(9, 0, "20 euros")]);
+    // The person can have typed the text long before the press.
+    for (const [text, wait] of [["90 euros", 100], ["70 euros", 6000]]) {
+      await press.wait(SETTLED);
+      await field.fill(String(text));
+      await press.wait(Number(wait));
+      await press.apply([setHole(9, 0, "5 euros")]);
+      await press.wait(100);
+      await press.click(pay);
+      expect(await field.inputValue()).toBe(text);
+      await press.expect({ pressed: [String(text)] });
+      await press.wait(100);
+      await page.evaluate(
+        (changes) => document.pressApi.answer(changes),
+        [setHole(9, 0, String(text))],
+      );
+      expect(await field.inputValue()).toBe(text);
+      await press.click(pay);
+      await press.expect({ pressed: [String(text)] });
+    }
+  },
+
+  async "a text that an input method composes"(press, page) {
+    const field = page.locator("form > input");
+    await press.apply([mount(9, 6), setHole(9, 0, "")]);
+    await press.wait(SETTLED);
+    await field.focus();
+    const devtools = await page.context().newCDPSession(page);
+    await devtools.send("Input.imeSetComposition", {
+      text: "ni",
+      selectionStart: 2,
+      selectionEnd: 2,
+    });
+    await devtools.send("Input.insertText", { text: "\u4f60" });
+    // The server repeats the text before the person leaves the field.
+    await press.apply([setHole(9, 0, "\u4f60")]);
+    await press.click("form > button");
+    await press.expect({ pressed: ["\u4f60"] });
+  },
+
   async "a fade that has not ended"(press, page) {
     await press.wait(SETTLED);
     await page.locator("section").evaluate((section) => {
