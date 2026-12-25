@@ -473,7 +473,8 @@ fn named_rows(value: &Datum, keys: &mut Vec<RowKey>) {
 /// identity from that space could otherwise name a row that the reader has, for
 /// example if one space is a copy of the other. That holds too for a row that is
 /// not among `rows`, which the reader then does not find.
-pub fn rename(value: &mut Datum, rows: &mut Rows, identity: &SpaceIdentity, handle: Id) {
+/// `handle` is the reader's name for the instance that gave the value.
+pub fn rename(value: &mut Datum, rows: &mut Rows, handle: Id) {
     let mut keys = Vec::new();
     named_rows(value, &mut keys);
     for (key, row) in rows.iter() {
@@ -485,27 +486,20 @@ pub fn rename(value: &mut Datum, rows: &mut Rows, identity: &SpaceIdentity, hand
     if keys.is_empty() {
         return;
     }
-    let of = |collection, ingress, ordinal| {
-        mint(
-            identity,
-            &Cause::Occurrence {
-                collection,
-                ingress,
-                ordinal,
-            },
-        )
+    let identity = SpaceIdentity::new(handle.as_bytes());
+    let name = |collection| {
+        let (ingress, ordinal) = (0, 0);
+        let cause = Cause::Occurrence {
+            collection,
+            ingress,
+            ordinal,
+        };
+        mint(&identity, &cause)
     };
-    let instance = of(handle, 0, 0);
-    let part = |at: usize| {
-        let mut bytes = [0; 8];
-        bytes.copy_from_slice(&instance.as_bytes()[at..at + 8]);
-        u64::from_be_bytes(bytes)
-    };
-    let (ingress, ordinal) = (part(0), part(8));
     let names: BTreeMap<_, _> = keys
         .into_iter()
         .map(|key| {
-            let id = of(key.id, ingress, ordinal);
+            let id = name(key.id);
             let relation = key.relation;
             (key, RowKey { relation, id })
         })
@@ -2153,12 +2147,11 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
         let text = |text: &str| Datum::new(Value::Text(text.into()), public.clone());
         let rows = Rows::from([(key(1), row(link(key(2)))), (key(2), row(text("given")))]);
 
-        let identity = SpaceIdentity::new(&[7; 32]);
         let handles = [Id::from_bytes([8; 32]), Id::from_bytes([9; 32])];
         let [first, second] = handles.map(|handle| {
             let mut value = Datum::new(Value::Array(vec![link(key(1))]), public.clone());
             let mut rows = rows.clone();
-            rename(&mut value, &mut rows, &identity, handle);
+            rename(&mut value, &mut rows, handle);
             let mut named = Vec::new();
             named_rows(&value, &mut named);
             let [name] = named.as_slice() else {
@@ -2170,7 +2163,7 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
 
             // A row that did not come with the value could be one of the reader's.
             let mut value = link(key(3));
-            rename(&mut value, &mut Rows::new(), &identity, handle);
+            rename(&mut value, &mut Rows::new(), handle);
             assert_ne!(value, link(key(3)));
             named
         });

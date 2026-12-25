@@ -742,7 +742,7 @@ impl Frame {
             labels,
         ))?;
         if let Err(handle) = reader {
-            member::rename(&mut export.datum, &mut export.rows, identity, handle);
+            member::rename(&mut export.datum, &mut export.rows, handle);
         }
         Ok(Ok(export))
     }

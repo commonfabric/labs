@@ -206,10 +206,16 @@ impl ExportImage {
                     return Ok(Err(Unreadable::Syncing(labels.public())));
                 }
                 let value = self.export(&plan, name, ty, shape, labels);
-                let export = value.map(|value| Exported {
-                    value,
-                    rows: Default::default(),
-                    plain: false,
+                let export = value.map(|mut value| {
+                    // The other host chose the names of its rows, and an image
+                    // holds none of them.
+                    let mut rows = Default::default();
+                    member::rename(&mut value, &mut rows, handle);
+                    Exported {
+                        value,
+                        rows,
+                        plain: false,
+                    }
                 });
                 Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
