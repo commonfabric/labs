@@ -56,6 +56,7 @@ fn pages(list: &str, act: &str) -> [String; 2] {
     ["", answer].map(|answer| page.replace("ANSWER", answer))
 }
 
+#[track_caller]
 fn committed(answer: &Delivery) {
     let outcome = &answer.outcome;
     assert!(
@@ -210,6 +211,7 @@ async fn a_page_follows_what_the_server_did_to_its_lines() {
                 } \
                 if (s.count > 1) { \
                   const last = s.chosen; if (last !== undefined) s.lines.remove(last); \
+                  s.chosen = undefined; \
                 } else { \
                   const more = s.count === 0 ? [\"x\", \"y\", \"z\"] : [\"new\"]; \
                   for (const text of more) s.lines.push({ text }); \
@@ -282,13 +284,13 @@ async fn a_private_text_stays_on_the_page_after_the_answer() {
             "found",
         ),
     ] {
-        let mut app = Harness::install(compile(&PRIVATE.replace("ADD", add)), &[1, 2]).await;
+        let mut app = Harness::install(compile(&PRIVATE.replace("ADD", add)), &[2, 3]).await;
         let secret = on("cf-input", "cf-input", json!({ "value": "secret" }));
         committed(&app.fire(0, secret).await);
-        // The second session may read this person's texts, and no more.
+        // The second session may read the space and this person's texts.
         for limited in [false, true] {
             if limited {
-                app.reopen_limited(0, &[1]).await;
+                app.reopen_limited(0, &[1, 2]).await;
             }
             committed(&app.fire(0, click("Add")).await);
             assert_eq!(texts(app.view(0), "b"), [shown], "{limited}");
@@ -300,17 +302,17 @@ async fn a_private_text_stays_on_the_page_after_the_answer() {
     }
 }
 
-/// A session that may read public values alone sees no difference between a
+/// A session that may read what the space shows to its members sees no difference between a
 /// private text that decides a change of a list and an empty one.
 #[tokio::test]
 async fn a_limited_session_learns_nothing_of_a_private_condition() {
     let add = "if (s.secret !== \"\") s.lines.push({ text: \"found\" });";
     let mut seen = vec![];
     for value in ["", "secret"] {
-        let mut app = Harness::install(compile(&PRIVATE.replace("ADD", add)), &[1, 2]).await;
+        let mut app = Harness::install(compile(&PRIVATE.replace("ADD", add)), &[2, 3]).await;
         let secret = on("cf-input", "cf-input", json!({ "value": value }));
         app.fire(0, secret).await;
-        app.reopen_limited(0, &[]).await;
+        app.reopen_limited(0, &[1]).await;
         let answer = app.fire(0, click("Add")).await;
         let outcome = answer.outcome.map(|outcome| match outcome {
             Outcome::Committed { .. } => "committed".to_string(),

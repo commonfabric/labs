@@ -664,7 +664,7 @@ impl Harness {
     }
 
     /// Opens a page again in a session that may read what everybody may read, and
-    /// what is only for the people with these keys.
+    /// what is only for the people with these keys. The key of the space is 1.
     #[allow(dead_code)]
     pub async fn reopen_limited(&mut self, index: usize, reads: &[u8]) {
         use commonfabric_core_identity::Scope;
