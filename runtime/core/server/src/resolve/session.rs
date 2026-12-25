@@ -1163,6 +1163,41 @@ mod visibility_tests {
         }
     }
 
+    /// A window that the browser does not have in this place is sent whole.
+    #[test]
+    fn a_window_that_changed_or_lost_its_parent_is_complete() {
+        const SIZE: usize = 50;
+        // The parent's ordinal, the row and the content of each window.
+        let policy = |windows: &[(u32, u8, u8)]| {
+            let mut table = vec![0; 8];
+            for &(parent, row, content) in windows {
+                table.extend(parent.to_le_bytes());
+                table.extend([row; 40]);
+                table.extend([content; SIZE - 44]);
+            }
+            table
+        };
+        let ranges = |count: usize| -> Vec<_> {
+            let starts = (0..count).map(|n| 8 + n * SIZE);
+            starts.map(|start| start..start + SIZE).collect()
+        };
+        let old = [(0, 1, 7), (1, 9, 7), (0, 2, 7), (3, 9, 7)];
+        for (new, complete) in [
+            // The part of row 1 has a new parent ordinal and new content.
+            ([(0, 3, 7), (0, 1, 7), (2, 9, 8)], 2),
+            // Row 1 is gone, and a new row shows a part like that of row 1.
+            ([(0, 2, 7), (0, 4, 7), (2, 9, 7)], 2),
+        ] {
+            let mut visible = Visible::default();
+            assert!(visible.compact(&policy(&old), &ranges(4), true).is_none());
+            let table = policy(&new);
+            let patch = visible.compact(&table, &ranges(3), true).unwrap();
+            let part = &table[8 + complete * SIZE..];
+            assert!(patch.ends_with(part), "{new:?}");
+            assert!(!patch.windows(4).any(|w| w == (u32::MAX - 1).to_le_bytes()));
+        }
+    }
+
     #[test]
     fn a_returned_session_value_names_its_rows_and_hides_no_other_row() {
         let (chosen, stored) = ([5; 32], [6; 32]);
