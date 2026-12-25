@@ -3609,11 +3609,17 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
         .fields
         .get_mut(&body.1)
         .unwrap()
-        .label = private;
+        .label = private.clone();
     assert!(
         !app.world
             .may_receive_presence(&mut app.labels, session.clearance(), input)
     );
+    // A public text in a row that the reader may not see.
+    let mut hidden = app.world.clone();
+    let row = hidden.rows.get_mut(&body.0).unwrap();
+    row.existence = private;
+    row.fields.get_mut(&body.1).unwrap().label = public.clone();
+    assert!(!hidden.may_receive_presence(&mut app.labels, session.clearance(), input));
     assert!(app.invoke("stamp", app.record(vec![]), public).is_err());
     assert_eq!(app.world.text[&body].version(), 2);
 }

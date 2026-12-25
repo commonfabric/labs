@@ -11661,12 +11661,24 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             EditorPage,
         ) -> HostResult<()>,
     ) -> HostResult<()> {
+        with_editor_readers(source, false, check)
+    }
+
+    /// As `with_editor_page`. If `granted`, the second person has no role, and
+    /// reads by the grant of a third one, who is a reader.
+    fn with_editor_readers(
+        source: &str,
+        granted: bool,
+        check: impl FnOnce(
+            &Shared,
+            &mut Turn,
+            [(&Arc<Peer>, &mut DeliveryQueue); 2],
+            EditorPage,
+        ) -> HostResult<()>,
+    ) -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, mut owner, mut inbox) = connect(&host);
-        let (_other_lease, mut other, mut others) = connect_as(&host, AuthorityCase::Direct, 4);
-        for peer in [&mut owner, &mut other] {
-            Arc::get_mut(peer).unwrap().engine = true;
-        }
+        Arc::get_mut(&mut owner).unwrap().engine = true;
         let root = tempfile::tempdir()?;
         let directory = super::super::Directory::open(
             root.path(),
@@ -11680,7 +11692,19 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         let mut turn = shared.available(id).unwrap();
         turn.slot.wake(shared, id)?;
         let live = turn.slot.live.as_mut().unwrap();
-        grant_role(live, &owner, 2, &other, Role::Writer)?;
+        let case = if granted {
+            AuthorityCase::ReadsFor(5, id)
+        } else {
+            AuthorityCase::Direct
+        };
+        let (_other_lease, mut other, mut others) = connect_as(&host, case, 4);
+        Arc::get_mut(&mut other).unwrap().engine = true;
+        let (_third_lease, third, _) = connect_as(&host, AuthorityCase::Direct, 5);
+        if granted {
+            grant_role(live, &owner, 2, &third, Role::Reader)?;
+        } else {
+            grant_role(live, &owner, 2, &other, Role::Writer)?;
+        }
         let (instance, verb, ..) = install_setter(live, &owner, source)?;
         let plan = live.instance_plan(&owner, instance, None).unwrap();
         let page = EditorPage {
@@ -12692,6 +12716,175 @@ export const Page = pattern((s: PatternState<PageState>) => ({
                 Ok(())
             },
         )
+    }
+
+    /// A page with an editor of a `text`, a list of private names, and a handler
+    /// with the body `fill`.
+    fn guarded_editor(text: &str, fill: &str) -> String {
+        format!(
+            r#"
+import {{handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type Text}} from "@commonfabric/pattern-language";
+type Mine = readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}];
+type Private = Confidential<Default<Text,"">,Mine>;
+interface Item {{ name: Confidential<string,Mine> }}
+interface PageState {{ a: {text}; items: Default<Item[],[]> }}
+const fill = handler<{{value:string}},PageState>(({{value}},s)=>{{{fill}}});
+export const Page = pattern((s: PatternState<PageState>) => ({{
+    fill: fill(s),
+    [UI]: <div><cf-code-editor $value={{s.a}}/>{{s.items.map(item => <p>{{item.name}}</p>)}}</div>
+}}));
+"#
+        )
+    }
+
+    /// The first editor of the page, as the first subscription of a tab has it.
+    fn first_editor(page: &EditorPage) -> Editor {
+        let editors = &page.plan.plan.interface.text_editors;
+        let (view, holes) = editors.first_key_value().unwrap();
+        Editor {
+            sub_id: 1,
+            view: view.0,
+            hole: holes.first_key_value().unwrap().0.0,
+        }
+    }
+
+    /// What a tab gets for a request about an editor.
+    fn ask_editor(
+        shared: &Shared,
+        turn: &mut Turn,
+        peer: &Arc<Peer>,
+        inbox: &mut DeliveryQueue,
+        editor: Editor,
+        action: Action,
+    ) -> HostResult<Vec<Update>> {
+        shared.serve(
+            &mut turn.slot,
+            peer,
+            Request::Editor(Control { editor, action }),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            &mut false,
+        )?;
+        Ok(editor_updates(inbox))
+    }
+
+    fn editor_updates(inbox: &mut DeliveryQueue) -> Vec<Update> {
+        std::iter::from_fn(|| inbox.try_recv().ok())
+            .filter_map(|packet| Some(Delivery::decode(&packet.0)?.update))
+            .collect()
+    }
+
+    fn caret(version: u64, name: u16) -> Selection {
+        Selection {
+            version,
+            from: 0,
+            to: 0,
+            name: vec![name],
+        }
+    }
+
+    /// The carets of others in the last answer for a room, if it is open.
+    fn others_in(updates: &[Update]) -> Option<Vec<Selection>> {
+        match updates.last()? {
+            Update::Presence {
+                admitted: true,
+                records,
+            } => Some(records.iter().map(|r| r.selection.clone()).collect()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_caret_arrives_beside_a_list_with_a_row_that_the_reader_may_not_see() -> HostResult<()> {
+        let source = guarded_editor(r#"Default<Text,"">"#, "s.items.push({name:value});");
+        for granted in [false, true] {
+            with_editor_readers(
+                &source,
+                granted,
+                |shared, turn, [(owner, inbox), (other, others)], page| {
+                    let editor = first_editor(&page);
+                    let view = crate::http::root_view(&page.plan.plan).unwrap().0;
+                    open_view(shared, turn, owner, inbox, page.instance, view, 1)?;
+                    open_view(shared, turn, other, others, page.instance, view, 1)?;
+                    ask_editor(shared, turn, owner, inbox, editor, Action::Join)?;
+                    let joined = ask_editor(shared, turn, other, others, editor, Action::Join)?;
+                    assert_eq!(others_in(&joined), Some(vec![]), "{granted}");
+                    for (n, row) in [(1, false), (2, true), (3, true)] {
+                        if row {
+                            fill_editor(shared, turn, owner, inbox, &page, n, "a private row")?;
+                            while let Ok(packet) = others.try_recv() {
+                                assert!(!bytes_have_text(&packet.0, "a private row"));
+                            }
+                        }
+                        let moved = Action::Publish(caret(0, n.into()));
+                        ask_editor(shared, turn, owner, inbox, editor, moved)?;
+                        assert_eq!(
+                            others_in(&editor_updates(others)),
+                            Some(vec![caret(0, n.into())]),
+                            "{granted}"
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reader_who_may_not_see_a_text_learns_nothing_of_the_carets_in_it() -> HostResult<()> {
+        let source = guarded_editor("Private", "s.a=value;");
+        for granted in [false, true] {
+            with_editor_readers(
+                &source,
+                granted,
+                |shared, turn, [(owner, inbox), (other, others)], page| {
+                    let editor = first_editor(&page);
+                    let view = crate::http::root_view(&page.plan.plan).unwrap().0;
+                    open_view(shared, turn, owner, inbox, page.instance, view, 1)?;
+                    open_view(shared, turn, other, others, page.instance, view, 1)?;
+                    fill_editor(shared, turn, owner, inbox, &page, 1, "a private text")?;
+                    editor_updates(others);
+
+                    let mut answers = vec![];
+                    for present in [false, true] {
+                        let mut version = 0;
+                        if present {
+                            let text =
+                                ask_editor(shared, turn, owner, inbox, editor, Action::Snapshot)?;
+                            let [Update::Snapshot { version: v, .. }] = &text[..] else {
+                                panic!("the owner's text: {text:?}")
+                            };
+                            version = *v;
+                            for action in [Action::Join, Action::Publish(caret(version, 1))] {
+                                let room = ask_editor(shared, turn, owner, inbox, editor, action)?;
+                                assert_eq!(others_in(&room), Some(vec![]));
+                            }
+                            assert_eq!(editor_updates(others), []);
+                        }
+                        let mut answer = vec![];
+                        for action in [
+                            Action::Snapshot,
+                            Action::Join,
+                            Action::Publish(caret(version, 2)),
+                        ] {
+                            answer.extend(ask_editor(shared, turn, other, others, editor, action)?);
+                        }
+                        answers.push(answer);
+                        assert_eq!(editor_updates(inbox), []);
+                    }
+                    let refused = Update::Presence {
+                        admitted: false,
+                        records: vec![],
+                    };
+                    let expected = vec![Update::Closed, refused.clone(), refused];
+                    assert_eq!(answers, [expected.clone(), expected], "{granted}");
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn check_editor_stream(source: &str) -> HostResult<()> {
