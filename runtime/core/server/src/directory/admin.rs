@@ -95,7 +95,7 @@ impl Live {
         input: InputId,
         actor: PrincipalId,
     ) -> Result<()> {
-        let value = !super::application::passes_list(plan, input)
+        let value = !arguments::passes_list(plan, input)
             && matches!(
                 bindings.get(&input).map(|binding| &binding.source),
                 Some(Source::Value(_) | Source::Reference(_) | Source::Instance(_))
