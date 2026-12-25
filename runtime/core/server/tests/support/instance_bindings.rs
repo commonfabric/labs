@@ -10029,3 +10029,79 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+/// A card passes on what it reads of a person. A page shows this and one of its handlers
+/// stores it, wherever the three are, also where the person is in the page's own space.
+#[tokio::test]
+async fn a_card_passes_on_a_person_of_any_space() {
+    use super::part_lookups::{Tab, paints};
+
+    let (_dir, server, mut owner, [near, middle, far]) = three_spaces().await;
+    let person_source = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{name:string}>)=>({name:s.name}));
+"#;
+    let card_source = r#"
+import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{person:InstanceRef<{name:string}>}>)=>({author:s.person.name}));
+"#;
+    let page_source = r#"
+import {handler,isUnavailable,pattern,UI,type Confidential,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {card:InstanceRef<{author:string}>;note:Confidential<Default<string,"no note">,Owner>};
+const copy = handler<{},State>((_,s)=>{s.note=isUnavailable(s.card.author) ? "stored nothing" : "stored "+s.card.author;});
+export const Page = pattern((s:PatternState<State>)=>({
+    copy:copy(s), [UI]: <div>
+        <p>{isUnavailable(s.card.author) ? "shows nothing" : "shows "+s.card.author}</p>
+        <p>{s.note}</p>
+    </div>
+}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let address = |from: Space, to: Space| match from.0 == to.0 {
+        true => Value::Ref(to.1),
+        false => text(&format!(
+            "cf://{}/{}/cfrow1:{}",
+            server.addr,
+            did(&to.0),
+            hex::encode(to.1)
+        )),
+    };
+    let places = [
+        ("one space", near, near, near),
+        ("the card elsewhere", near, middle, near),
+        ("the person elsewhere", near, near, middle),
+        ("three spaces", near, middle, far),
+    ];
+    let mut seen = vec![];
+    for (n, (name, page, card, person)) in places.into_iter().enumerate() {
+        let n = 10 * n as u8 + 100;
+        let lock = pattern(&mut owner, person, person_source, n).await;
+        let inputs = [("name", text("Ada"))];
+        let person = instance(&mut owner, person, &lock, n + 1, &inputs).await;
+        let lock = pattern(&mut owner, card, card_source, n + 2).await;
+        let inputs = [("person", address(card, person))];
+        let card = instance(&mut owner, card, &lock, n + 3, &inputs).await;
+        let lock = pattern(&mut owner, page, &page_source, n + 4).await;
+        let inputs = [("card", address(page, card))];
+        let page = instance(&mut owner, page, &lock, n + 5, &inputs).await;
+        let texts = ["shows Ada", "shows nothing", "stored Ada", "stored nothing"];
+        let shown = |painted: &[u8]| texts.into_iter().find(|text| paints(painted, text));
+        let (_, painted) = Tab::open(&server, name, page, &lock).await;
+        let shows = shown(&painted).unwrap_or("no text");
+        let copy = unit_event(&mut owner, page, "copy", n + 6).await;
+        let reply = invoke(&mut owner, copy).await;
+        let outcome = match &reply.outcomes[0].kind {
+            Outcome::Committed { .. } => {
+                let (_, painted) = Tab::open(&server, name, page, &lock).await;
+                let stored = texts[2..].iter().find(|text| paints(&painted, text));
+                stored.copied().unwrap_or("no note").to_string()
+            }
+            refused => format!("{refused:?}"),
+        };
+        seen.push(format!("{name}: {shows}, {outcome}"));
+    }
+    let expected = places.map(|(name, ..)| format!("{name}: shows Ada, stored Ada"));
+    assert_eq!(seen, expected);
+    server.stop().await;
+}
