@@ -907,12 +907,9 @@ export const Page = pattern((s: PatternState<State>) => ({
     let (bindings, authority) = Default::default();
     let eval = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
     for _ in 0..2 {
-        let (read, label) = labels
-            .traced(viewer.clearance(), |labels| {
-                eval.query(query, &[], labels, 65_536, &mut Default::default())
-            })
-            .unwrap();
+        let (read, trace) =
+            labels.traced(|labels| eval.query(query, &[], labels, 65_536, &mut Default::default()));
         assert!(matches!(read, Err(Refusal::Refused)));
-        assert_eq!(label, both);
+        assert_eq!(labels.met(&trace, viewer.clearance()).unwrap(), both);
     }
 }

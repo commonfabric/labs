@@ -2296,8 +2296,8 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
 /// DATA-93: a flag, which only the first two persons may read, decides whether the root
 /// offers a text of the first person. The handler of the second person finds no offer and
 /// so learns the flag. What it stores for everybody must not tell the third person.
-/// It may store that it finds no offer where no flag decides this. The private field of
-/// each person, which the root also has, does not change that.
+/// It may store that it finds no offer where nothing private decides this. The private
+/// field of each person, which the root offers in the other case, does not change that.
 #[tokio::test]
 async fn a_withheld_wish_does_not_tell_others_what_its_reader_read_before() {
     let dir = tempfile::tempdir().unwrap();
@@ -2316,13 +2316,15 @@ type User<S> = {type:"https://commonfabric.org/cfc/atom/User";subject:S};
 type State = {
     first:Principal;
     text:Confidential<Default<string,"secret">,readonly [UserRole<"first">]>;
+    open:Default<boolean,true>;
     flag:Confidential<Default<boolean,false>,readonly [AnyOf<readonly [User<"FIRST">,User<"SECOND">]>]>;
     own:PerUser<Confidential<Default<string,"">,readonly [User<CurrentPrincipal>]>>;
 };
 const choose = handler<{},State>((_,s)=>{s.flag=true;});
 const keep = handler<{},State>((_,s)=>{s.own="mine";});
 export const Page = pattern((s:PatternState<State>)=>({
-    choose:choose(s), keep:keep(s), text:s.text, chosen:s.flag ? s.text : "x"
+    choose:choose(s), keep:keep(s), text:s.text, chosen:s.flag ? s.text : "x",
+    either:s.open ? s.text : s.own
 }));
 "#
     .replace("FIRST", &did(&id(1)))
@@ -2336,12 +2338,14 @@ import {handler,pattern,type Default,type PatternState,UI,type Wish} from "@comm
 type State = {
     text?:Wish<string,"space","text">;
     chosen?:Wish<string,"space","chosen">;
+    either?:Wish<string,"space","either">;
     told:Default<string,"nothing">;
 };
 const alone = handler<{},State>((_,s)=>{s.told=s.text===undefined ? "no text" : "a text";});
 const passed = handler<{},State>((_,s)=>{s.told=s.chosen===undefined ? "no choice" : "a choice";});
+const other = handler<{},State>((_,s)=>{s.told=s.either===undefined ? "no other" : "another";});
 export const Page = pattern((s:PatternState<State>)=>({
-    alone:alone(s), passed:passed(s), [UI]:<p>{s.told}</p>
+    alone:alone(s), passed:passed(s), other:other(s), [UI]:<p>{s.told}</p>
 }));
 "#;
     let page = pattern(&mut owner, space, source, 22).await;
@@ -2353,7 +2357,11 @@ export const Page = pattern((s:PatternState<State>)=>({
         if chosen {
             invoke_unit(&mut second, root, "choose", n).await;
         }
-        for (n, name, stores) in [(n + 1, "passed", false), (n + 2, "alone", true)] {
+        for (n, name, told) in [
+            (n + 1, "passed", None),
+            (n + 2, "alone", Some("no text")),
+            (n + 3, "other", Some("no other")),
+        ] {
             let mut press = unit_event(&mut second, app, name, n).await;
             press.handler = page.handlers.active[&format!("entry#{name}")];
             let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
@@ -2362,8 +2370,8 @@ export const Page = pattern((s:PatternState<State>)=>({
             let stored = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
             let third = open(&server, 3, app, &page).await;
             assert!(!gives(&third, "no choice"), "chosen: {chosen}: {reply:?}");
-            assert_eq!(gives(&third, "no text"), stores || chosen, "{name}");
-            assert_eq!(stored, stores, "{name}, chosen: {chosen}: {reply:?}");
+            assert_eq!(stored, told.is_some(), "{name}, {chosen}: {reply:?}");
+            assert!(told.is_none_or(|told| gives(&third, told)), "{name}");
         }
     }
     server.stop().await;

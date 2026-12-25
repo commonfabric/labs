@@ -9,8 +9,6 @@ use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::*,
 };
-#[cfg(target_arch = "wasm32")]
-use commonfabric_core_kernel::KernelFault;
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason};
 use std::{
@@ -304,10 +302,8 @@ impl Evaluator<'_> {
         if self.isolated || !self.optional_wish(id) {
             return self.resolved(id, labels);
         }
-        match self.traced(id, labels)? {
-            (Err(Unavailable::Withheld), label) => Ok(Datum::new(Value::Undefined, label)),
-            (result, _) => result,
-        }
+        let absent = |label| Datum::new(Value::Undefined, label);
+        Ok(self.unless_withheld(id, labels)?.unwrap_or_else(absent))
     }
 
     /// The label of the absence of the wish `id`, if the host has bound it without a
@@ -319,24 +315,23 @@ impl Evaluator<'_> {
 
     /// The label of the absence of the wish `id`, if the reader may not read its offer.
     pub fn withheld_wish(&self, id: InputId, labels: &mut LabelDictionary) -> Option<TimedLabel> {
-        let (result, label) = self.traced(id, labels).ok()?;
-        matches!(result, Err(Unavailable::Withheld)).then_some(label)
+        self.unless_withheld(id, labels).ok()?.err()
     }
 
-    /// Resolves a wish. The label is that of its absence if the offer is withheld. It
+    /// Resolves a wish. If the offer is withheld, gives the label of its absence, which
     /// covers everything that decided this and that the reader may read (DATA-93).
-    #[allow(clippy::type_complexity)]
-    fn traced(
+    fn unless_withheld(
         &self,
         id: InputId,
         labels: &mut LabelDictionary,
-    ) -> Result<(Result<Datum, Unavailable>, TimedLabel), Unavailable> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let traced = labels.traced(self.session.clearance(), |labels| self.resolved(id, labels));
-        // The server decides about an event, and a browser holds no such offer.
-        #[cfg(target_arch = "wasm32")]
-        let traced = Ok::<_, KernelFault>((self.resolved(id, labels), labels.public()));
-        traced.map_err(|_| Unavailable::Refused)
+    ) -> Result<Result<Datum, TimedLabel>, Unavailable> {
+        match labels.traced(|labels| self.resolved(id, labels)) {
+            (Err(Unavailable::Withheld), trace) => {
+                let label = labels.met(&trace, self.session.clearance());
+                label.map(Err).map_err(|_| Unavailable::Refused)
+            }
+            (result, _) => result.map(Ok),
+        }
     }
 
     /// Resolves one scalar or record, preserving the source's observations.

@@ -1226,7 +1226,9 @@ read the offer. For example, an agent that may use only this space cannot read
 the person's home. So `undefined` in a handler does not prove that the person has
 no profile. A handler is refused with a message that names the wish if it uses a
 required wish without a value, or if the offer has another type. A handler that
-does not use the wish runs, even if its state type lists it.
+does not use the wish runs, even if its state type lists it. If something that
+only some people may read decided that the caller gets no offer, the handler
+cannot store for others that it found none.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the

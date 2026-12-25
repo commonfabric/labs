@@ -39,6 +39,7 @@ pub use decisions::{
 pub use denied::{Access, Check, Checked, Denied};
 pub use dictionary::{
     KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, PrincipalClaim, TimedLabel,
+    Trace,
 };
 pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
