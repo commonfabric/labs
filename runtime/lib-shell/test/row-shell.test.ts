@@ -350,6 +350,9 @@ describe("Compiled-row shell", () => {
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
       "Choose a room",
     );
+    expect(refusalMessage({ class: "evidence" })).toBe(
+      "The page changed before this action arrived. Check the page and try again.",
+    );
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",
     );
@@ -394,6 +397,8 @@ describe("Compiled-row shell", () => {
       ],
     };
     expect(interfaceView(page, api)?.view).toBe(5);
+    // The page draws the server's changes before its worker is ready.
+    expect(interfaceView(page, api)?.includeChanges).toBe(true);
     const wrapped: Described = {
       ...api,
       delegated: true,
