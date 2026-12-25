@@ -138,6 +138,12 @@ export default pattern((s: PatternState<State>) => {
   one.
 - Pass each value unchanged. The compiler refuses `e.message.trim()` in the
   arrow, so compute with the value in the handler.
+- `<cf-code-editor>` sends the selected text's place with
+  `oncf-selection-change`, in `detail`: the offsets `from` and `to`, the
+  `version` of the text they count in, and `hasUnconfirmedBefore`. An arrow can
+  pass one of them, as in `(e) => end(s)({ to: e.detail.to })`. Bind a handler
+  without an arrow, as in `oncf-selection-change={select(s)}`, if it takes
+  `detail` with all four fields.
 - An event that sends nothing, such as a click, takes an arrow without a
   parameter.
 

@@ -457,6 +457,44 @@ async fn a_button_in_a_part_sends_the_name_that_the_part_looks_up() {
     app.shutdown().await;
 }
 
+/// A handler takes the selection of an editor whole, or single fields of it.
+#[tokio::test]
+async fn a_handler_bound_without_an_arrow_gets_the_selection() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type Text, UI,
+} from "@commonfabric/pattern-language";
+type Selection = {
+  detail: { from: number; to: number; version: number; hasUnconfirmedBefore: boolean };
+};
+type Note = { body: Default<Text, "abc">; shown: Default<string, "nothing"> };
+const select = handler<Selection, Pick<Note, "shown">>(({ detail }, s) => {
+  const { from, to, version, hasUnconfirmedBefore } = detail;
+  s.shown = `${from} to ${to} of ${version}, ${hasUnconfirmedBefore}`;
+});
+const end = handler<{ to: number }, Pick<Note, "shown">>(({ to }, s) => {
+  s.shown = `up to ${to}`;
+});
+export default pattern((s: PatternState<Note>) => ({
+  [UI]: <div>
+    <cf-code-editor $value={s.body} oncf-selection-change={select(s)}/>
+    <cf-code-editor
+      $value={s.body}
+      oncf-selection-change={(e) => end(s)({ to: e.detail.to })}
+    />
+    <h4>{s.shown}</h4>
+  </div>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    let detail = json!({"from": 1, "to": 3, "version": 7, "hasUnconfirmedBefore": true});
+    for (editor, shown) in ["1 to 3 of 7, true", "up to 3"].into_iter().enumerate() {
+        let select = on("cf-code-editor", "cf-selection-change", detail.clone());
+        app.fire(0, select.nth(editor)).await;
+        assert_eq!(app.view(0).one("h4").text, shown);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_child_reads_the_rows_that_a_stored_list_names() {
     let source = r#"
