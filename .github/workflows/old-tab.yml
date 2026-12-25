@@ -1,0 +1,43 @@
+# Delivers what the server of #11166 sends to the browser core of main. This file is on a branch of its own and is not for main.
+name: Messages to an older tab
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/workflows/old-tab.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    name: messages to an older tab
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 📥 Check out the branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 533160b95e23dab56a4ddb0c6e88c69adbafd6ad
+          fetch-depth: 0
+          persist-credentials: false
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: 🦕 Set up Deno
+        uses: ./.github/actions/deno-setup
+      - name: 🧪 Record
+        working-directory: runtime/core
+        run: cargo test --locked -p commonfabric-core-server --lib -- probe_an_open_page --nocapture > "$RUNNER_TEMP/log" 2>&1 || { tail -c 6000 "$RUNNER_TEMP/log"; exit 1; }
+      - name: 🧪 Replay on the core of the branch
+        working-directory: runtime/core
+        run: MESSAGES="$RUNNER_TEMP/log" cargo test --locked -p commonfabric-core-abi --test old_tab -- --nocapture | grep -a "REPLAY\|test result"
+      - name: 🧪 Replay on the core of main
+        run: |
+          git fetch -q origin 48018b796208cc60c091b9ce87e3a6dbc66073f1 && git checkout -q 48018b796208cc60c091b9ce87e3a6dbc66073f1
+          cd runtime/core
+          MESSAGES="$RUNNER_TEMP/log" cargo test --locked -p commonfabric-core-abi --test old_tab -- --nocapture | grep -a "REPLAY\|test result"
