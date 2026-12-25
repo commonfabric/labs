@@ -601,10 +601,10 @@ impl<'a> Lower<'a, '_> {
                 };
                 let mut arguments = Map::new();
                 let call = invocation.ok_or_else(|| f.fail("supply the verb arguments"))?;
-                let Ty::Verb(event) = self.graph.operation(&f.file, call)? else {
+                let Ty::Verb(accepted) = self.graph.operation(&f.file, call)? else {
                     return Err(f.fail("expected a verb"));
                 };
-                let names = event
+                let names = accepted
                     .fields()
                     .ok_or_else(|| f.fail("expected a record event"))?
                     .keys()
