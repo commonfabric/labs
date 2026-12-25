@@ -577,6 +577,13 @@ mod tests {
     }
 
     #[test]
+    fn a_space_that_never_had_a_lease_shows_none() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.read(|s| s.leases(PERSON)).unwrap(), []);
+        assert_eq!(store.read(|s| s.lease(PERSON, ID)).unwrap(), None);
+    }
+
+    #[test]
     fn only_a_request_of_the_person_that_has_not_expired_can_change() {
         let mut store = waiting();
         let other = store.write(|w| w.step_lease(SECOND, ID, claim(FIRST), 1000));
