@@ -213,6 +213,7 @@ mod tests {
     use super::*;
     use crate::binding::Store;
     use rusqlite::ffi;
+    use std::time::Duration;
 
     #[test]
     fn t_store_33_only_a_failure_of_the_disk_in_a_background_copy_refuses_writes() {
@@ -237,5 +238,25 @@ mod tests {
             assert!(matches!(refused, Err(Error::CheckpointClosed)));
             assert!(checkpointer.backfill().is_err());
         }
+    }
+
+    #[test]
+    fn a_checkpoint_that_an_open_reader_stops_reports_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space");
+        let store = Store::open(&path).unwrap();
+        let open = || Database::open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        let (writer, reader) = (open(), open());
+        writer.db.busy_timeout(Duration::ZERO).unwrap();
+        let count = "SELECT count(*) FROM sqlite_schema";
+        reader.db.execute_batch("BEGIN").unwrap();
+        let read = reader.db.query_row(count, [], |row| row.get::<_, i64>(0));
+        read.unwrap();
+        writer.db.execute_batch("CREATE TABLE later(id)").unwrap();
+        let truncate = || checkpoint(&writer, "PRAGMA wal_checkpoint(TRUNCATE)");
+        assert!(matches!(truncate(), Err(Error::CheckpointBusy)));
+        reader.db.execute_batch("COMMIT").unwrap();
+        truncate().unwrap();
+        drop(store);
     }
 }
