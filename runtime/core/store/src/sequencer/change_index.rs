@@ -241,7 +241,7 @@ fn read_log(
         return Ok(None);
     }
     match recent::missed_batches(snapshot, window)? {
-        Some(missed) if more_work(missed.steps)? => {
+        Some(missed) if missed.steps <= positions || more_work(missed.steps)? => {
             recent::recent_changes(snapshot, relation, window, missed).map(Some)
         }
         _ => Ok(None),
