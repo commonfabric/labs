@@ -1291,8 +1291,8 @@ limitation.
 In a long list, also pass a plain value such as the viewer's name to the part of
 each row. If the part declares the wish itself, the server composes the part of
 every row. The first view is then larger, and the server composes every row
-again after each change to the list, although it sends only the parts that
-changed. For a value that is an instance, such as the viewer's profile, the
+again after each change to the list, although it sends a browser only the parts
+that changed. For a value that is an instance, such as the viewer's profile, the
 server does this in both cases.
 
 Scope decides which state is selected. A confidentiality label limits who can
