@@ -109,7 +109,7 @@ that CFC already forbids needs neither a ruling nor a marker.
    | 3.4 | LABEL-98 | A press on a declared control can release a wished value |
    | 6.2a | EFFECT-46, LIFE-89 | The label of the request and the recipient decide, not a ceiling, also in `cf test` |
    | 6.5 | TOOL-8, TOOL-44 | A setting does not lower a label. The kernel decides from evidence |
-   | 8.1 | LABEL-54 | An agent's session gets changes when a person's does |
+   | 8.2 | LABEL-54 | An agent's session gets changes when a person's does |
    | 8.3 | FOLLOW-4 | The signature of the release decides, not the kind of session |
    | 8.7 | AGENT-33, AH-CFC-9 | No mode in which labels do not decide. Only an act outside the space needs a command |
    | 9.5 | EFFECT-58 | The receipt also holds in another space, which gets the bytes |

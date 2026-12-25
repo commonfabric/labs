@@ -461,13 +461,20 @@ to enter on a device, and IDENT-10 alone would let them link none.
   space governs because it has no label (D38) is within the bound only
   where the space's readers are: where everyone may read the space, or
   the bound names one of its readers or the session's own principal.
-  This covers rows, interfaces, the space's own views and outcomes. An
+  This covers rows, interfaces, the space's own views and outcomes, and
+  on a page also each instance and each space that the page shows or
+  reads. A value above the bound is treated as one that the viewer may
+  not read: it withholds only itself, and a row whose existence is above
+  the bound is left out. What the session reads through a `reads-for`
+  delegation has the bound of that delegation instead (IDENT-24). An
   event is accepted below that, and its outcome is then `Undisclosed`
-  (CALL-16). Such an event names its target instance although the session
-  was not sent it, provided the instance's existence label is within the
-  bound. An instance above the bound gets the answer a missing one gets.
-  The verbs of the space instance need a bound that names the session's
-  own principal.
+  (CALL-16). Such an event names its target instance although the
+  session was not sent it, provided the instance's existence label is
+  within the bound. An instance above the bound gets the answer a
+  missing one gets. The event reads its own instance and what the
+  space's main page offers with the access of its person, and any other
+  instance only within the bound. The verbs of the space instance need a
+  bound that names the session's own principal.
   Every row or instance the event passes still has to have been sent to
   the session (CLIENT-18).
 - **IDENT-26.** When an `acts-for` session states a bound on reads in
