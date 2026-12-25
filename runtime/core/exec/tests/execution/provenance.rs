@@ -86,16 +86,21 @@ const save = handler<{ value: string }, State>(({ value }, s) => {
 const check = handler<{ checked: boolean }, State>(({ checked }, s) => {
   s.done = checked;
 });
-export const ListView = pattern((s: PatternState<State>) => ({
-  [UI]: <main>
-    {s.cards.map((card) => (
-      <section>
-        <input value={card.text} onChange={save(s)} />
-        <cf-checkbox title={card.text} oncf-change={check(s)} />
-      </section>
-    ))}
-  </main>,
-}));
+export const ListView = pattern((s: PatternState<State>) => {
+  const keep = save(s);
+  return {
+    [UI]: <main>
+      {s.cards.map((card) => (
+        <section>
+          <input value={card.text} onChange={save(s)} />
+          <cf-checkbox title={card.text} oncf-change={check(s)} />
+          <input onChange={save(s)} />
+          <button onClick={() => keep({ value: card.text })}>Copy</button>
+        </section>
+      ))}
+    </main>,
+  };
+});
 "#;
 
 /// The page that shows [`CARDS`] with one text of Ben, which only he and the
@@ -104,7 +109,9 @@ struct Card {
     core: BrowserCore,
     instance: u32,
     row: ConfirmedRow,
+    /// The stored field with the text, and the column that shows it.
     text: u32,
+    column: u32,
 }
 
 impl Card {
@@ -132,25 +139,42 @@ impl Card {
         let mut shown = paint.changes.iter().filter_map(|change| match change {
             Change::SetHole {
                 instance: InstanceRef::Explicit(id),
+                hole,
                 value,
-                ..
-            } if *value.value == Value::Text("Milk".into()) => Some(*id),
+            } if *value.value == Value::Text("Milk".into()) => Some((*id, *hole)),
             _ => None,
         });
-        let instance = shown.next().unwrap();
+        let (instance, hole) = shown.next().unwrap();
+        let mut mounts = paint.changes.iter().filter_map(|change| match change {
+            Change::Mount {
+                instance: id,
+                template,
+                ..
+            } if *id == instance => Some(*template),
+            _ => None,
+        });
+        let template = mounts.next().unwrap();
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        let column = plan.templates[&template].holes[&hole].field.0;
         Self {
             core,
             instance,
             row,
             text,
+            column,
         }
     }
 
-    fn sends(&mut self, binding: u32, event: &str, name: &str, value: Literal) -> Stated {
+    fn sends(&mut self, binding: u32, event: &str, value: Option<Literal>) -> Stated {
+        let name = match value {
+            Some(Literal::Bool { .. }) => "checked",
+            _ => "value",
+        };
+        let value = value.map(|value| (name.into(), GesturePayload::Literal(value)));
         let gesture = Gesture {
             binding,
             event_type: event.into(),
-            payload: [(name.into(), GesturePayload::Literal(value))].into(),
+            payload: value.into_iter().collect(),
             ..click(self.instance)
         };
         let event = self.core.submit(gesture, 2.).unwrap().event.unwrap();
@@ -162,7 +186,7 @@ impl Card {
 
     fn enters(&mut self, text: &str) -> Stated {
         let value = Literal::String { value: text.into() };
-        self.sends(0, "change", "value", value)
+        self.sends(0, "change", Some(value))
     }
 }
 
@@ -172,7 +196,7 @@ fn a_text_has_the_limits_of_every_text_that_its_field_was_given() {
     let limits = vec![only(&["ben", "reader"])];
     let copied = Stated {
         limits: limits.clone(),
-        from: Some(card.text),
+        from: Some(card.column),
         typed: false,
     };
     let edited = Stated {
@@ -194,10 +218,24 @@ fn a_text_has_the_limits_of_every_text_that_its_field_was_given() {
     assert_eq!(card.enters("Milk"), edited);
 }
 
+/// The label names Ben as the author, so the button sends his text, although
+/// the person has entered the same one.
+#[test]
+fn a_copied_text_of_somebody_else_is_not_typed_if_the_person_entered_the_same() {
+    let mut card = Card::new();
+    let note = Literal::String {
+        value: "Milk".into(),
+    };
+    assert!(card.sends(2, "change", Some(note)).typed);
+    let copied = card.sends(3, "click", None);
+    assert!(!copied.typed && copied.from.is_some());
+    assert_eq!(copied.limits, [only(&["ben", "reader"])]);
+}
+
 #[test]
 fn a_value_from_a_component_has_the_limits_of_all_that_the_component_shows() {
     let checked = Literal::Bool { value: true };
-    let stated = Card::new().sends(1, "cf-change", "checked", checked);
+    let stated = Card::new().sends(1, "cf-change", Some(checked));
     let expected = Stated {
         limits: vec![only(&["ben", "reader"])],
         ..Default::default()
@@ -312,15 +350,15 @@ fn a_text_is_typed_only_if_the_person_entered_all_of_it() {
     assert_eq!(page.saves("Bread"), [typed.clone(), typed]);
 
     page.presses_suggest();
-    let [entered, copied] = page.saves("Milk");
-    // Both are the unchanged column that the pattern filled.
-    assert!(!copied.typed && copied.from.is_some());
-    assert_eq!(entered, copied);
+    // The field and the button each send the column that the pattern filled.
+    let copies = page.saves("Milk");
+    assert!(copies.iter().all(|text| !text.typed && text.from.is_some()));
     // The person changed the text of somebody else, and nobody knows which part
     // they wrote.
     page.types("Milk!");
-    assert_eq!(page.saves("Milk!"), [copied.clone(), copied.clone()]);
+    assert_eq!(page.saves("Milk!"), copies);
     // The field has not been given this text yet.
+    let [_, copied] = copies;
     assert_eq!(page.saves("Milk!!"), [Stated::default(), copied]);
 }
 

@@ -802,7 +802,9 @@ fn local_child_gesture_checks_the_ancestor_selector_before_repaint() {
     for (instance, limited) in [(nested, true), (sibling, false)] {
         let event = core.submit(click(instance), 2000.).unwrap().event.unwrap();
         let control = event.provenance.control.unwrap();
-        assert_eq!((control.plan, control.path.len()), (hash, 1));
+        // A child with an instance of its own is a root and no part of a path.
+        assert_eq!((control.plan, control.instance), (hash, vec![0x57; 32]));
+        assert!(control.path.is_empty());
         assert_eq!(event.provenance.trigger.contains(&limit), limited);
     }
     assert!(matches!(

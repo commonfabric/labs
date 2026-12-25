@@ -408,11 +408,13 @@ impl Sources<'_> {
         stated
     }
 
-    fn own(&self, label: &TimedLabel) -> bool {
+    /// Whether a label names somebody else as the author. A draft names nobody,
+    /// because the handler that stored it read other values too.
+    fn others(&self, label: &TimedLabel) -> bool {
         self.labels.resolve(label).is_ok_and(|label| {
             label.integrity().iter().any(|atom| {
                 matches!(atom, IntegrityAtom::AuthoredBy { sender, .. }
-                    if Some(sender.as_str()) == self.person)
+                    if Some(sender.as_str()) != self.person)
             })
         })
     }
@@ -421,7 +423,7 @@ impl Sources<'_> {
     fn entered(&self, field: &TextField) -> bool {
         field.given.as_ref().is_none_or(|given| {
             let mut labels = given.labels.iter();
-            given.entered && labels.all(|(label, text)| !text || self.own(label))
+            given.entered && !labels.any(|(label, text)| *text && self.others(label))
         })
     }
 
@@ -449,7 +451,7 @@ impl Sources<'_> {
         nested(value, &mut labels);
         let mut stated = self.limited(&labels);
         stated.typed = shown_text(value).is_some_and(|text| {
-            self.typed.borrow().contains(&text_hash(text)) && labels.iter().any(|l| self.own(l))
+            self.typed.borrow().contains(&text_hash(text)) && !labels.iter().any(|l| self.others(l))
         });
         stated.from = from.filter(|_| !stated.typed);
         stated

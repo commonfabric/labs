@@ -2,12 +2,14 @@
 
 use std::cell::RefCell;
 
+use commonfabric_core_ir::identity::content_hash;
+
 use super::*;
 
 /// The hashes of the texts that the person entered in the text fields of a page.
 /// A field is often given back what it has sent, and that text is still the
 /// person's own.
-pub(crate) type Typed = Rc<RefCell<crate::Seen<u64>>>;
+pub(crate) type Typed = Rc<RefCell<crate::Seen<[u8; 32]>>>;
 
 /// What a text field was given since it was created.
 #[derive(Clone)]
@@ -46,12 +48,10 @@ impl Given {
     }
 }
 
-/// FNV-1a. The browser module has no other hash function for this size.
-pub(crate) fn text_hash(text: &Text) -> u64 {
-    let bytes = text.index_key().iter();
-    bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
-    })
+/// Nobody can write another text with this hash, so a text that has it is the
+/// one that the person entered.
+pub(crate) fn text_hash(text: &Text) -> [u8; 32] {
+    content_hash(text.index_key())
 }
 
 #[derive(Clone)]
