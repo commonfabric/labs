@@ -181,6 +181,9 @@ impl Machine<'_, '_, '_> {
                     && state.omits(base)
                 {
                     read = from(&address, base).ok_or_else(Failure::invalid_value)?;
+                    if read.len() as u64 != committed - base {
+                        return Err(Failure::invalid_value());
+                    }
                     &read[..]
                 } else {
                     state.since(base).map_err(|_| Failure::invalid_value())?
