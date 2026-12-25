@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     Reference, RowKey,
+    availability::{Outcome, Unavailable},
     eval::{OutputRow, QueryOutput},
     runtime::QueryOrder,
 };
@@ -14,16 +15,37 @@ use commonfabric_core_store::schema::Value as Stored;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     pub existence: Label,
+    /// Why the list could not be computed. It then has no rows, and
+    /// `existence` is the label of the failure.
+    pub reason: Option<UnavailableReason>,
     pub rows: Vec<Row>,
     pub support: crate::runtime::RowTable<Row>,
     pub(super) members: crate::runtime::RowTable<Row>,
 }
+
+impl Output {
+    /// The output of a list whose place shows a reason.
+    pub fn failed(failure: &Unavailable, labels: &LabelDictionary) -> Result<Self, Refusal> {
+        Ok(Self {
+            existence: portable(labels, &failure.label)?,
+            reason: Some((&failure.reason).into()),
+            ..Default::default()
+        })
+    }
+}
+
+/// Whether a list of the image shows a reason. Only a page that understands
+/// `list-reason` can draw one (CONN-5).
+pub fn has_reason(image: &Image) -> bool {
+    image.values().any(|output| output.reason.is_some())
+}
+
 /// Zero is the subscription window. Positive ordinals identify distinct
 /// list windows in the verified template table, shared by both builds.
 pub type Slot = (ViewId, u32);
 pub type Image = PlanTable<Slot, Output>;
 pub type Changes = PlanTable<Slot, Vec<Edit>>;
-pub type Delivered = PlanTable<(QueryId, u32), QueryOutput>;
+pub type Delivered = PlanTable<(QueryId, u32), Outcome<QueryOutput>>;
 
 /// Visits list windows in the plan's slot order, rightmost child first.
 fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
@@ -191,7 +213,7 @@ impl Field {
         datum: &Datum,
         labels: &LabelDictionary,
     ) -> Result<Self, Refusal> {
-        // The projection carries only a site ID. Bound inputs stay in the
+        // The projection carries only a number. Bound inputs stay in the
         // originating world and never become caller-controlled arguments.
         let inner = match &*datum.value {
             Value::Some(v) => v,
@@ -669,6 +691,7 @@ fn pack_output(
         })
         .collect::<Result<_, Refusal>>()?;
     let packed = Output {
+        reason: None,
         support: Default::default(),
         existence: portable(labels, &existence)?,
         rows,
@@ -945,7 +968,7 @@ pub(super) fn restore_delta(
     labels: &mut LabelDictionary,
     previous: Option<(&Image, &Delivered, &Changes)>,
 ) -> Result<Delivered, Refusal> {
-    let mut outputs = PlanTable::new();
+    let mut outputs = Delivered::new();
     let mut sources = PlanTable::new();
     if let Some((before, _, _)) = previous {
         for &(id, window) in before.keys() {
@@ -962,7 +985,7 @@ pub(super) fn restore_delta(
             if sources.get(&key) != Some(&Some(id)) {
                 return None;
             }
-            let prior = delivered.get(&key)?;
+            let prior = delivered.get(&key)?.as_ref().ok()?;
             let mut changed = Vec::new();
             if let Some(changes) = edits.get(&(id, window)) {
                 for change in changes {
@@ -978,11 +1001,23 @@ pub(super) fn restore_delta(
             Some((prior, crate::table(changed)))
         });
         let mut positions = None;
+        let existence = labels
+            .intern(rows.existence.clone())
+            .map_err(|_| Refusal::Refused)?;
+        if let Some(reason) = rows.reason {
+            let failure = Unavailable {
+                label: existence,
+                reason: reason.into(),
+            };
+            // Rows of another view of this query stay, as they do below.
+            if !matches!(outputs.get(&key), Some(Ok(shown)) if !shown.rows.is_empty()) {
+                outputs.insert(key, Err(failure));
+            }
+            continue;
+        }
         let mut output = QueryOutput {
             rows: Vec::new(),
-            existence: labels
-                .intern(rows.existence.clone())
-                .map_err(|_| Refusal::Refused)?,
+            existence,
             cursors: Default::default(),
         };
         for (i, row) in rows.rows.iter().enumerate() {
@@ -1064,7 +1099,7 @@ pub(super) fn restore_delta(
             });
         }
         if !output.rows.is_empty() || !outputs.contains_key(&key) {
-            outputs.insert(key, output);
+            outputs.insert(key, Ok(output));
         }
     }
     Ok(outputs)
@@ -1168,7 +1203,7 @@ fn check_output(
                 }
                 for ((q, _), output) in delivered.iter_mut() {
                     if *q == query {
-                        for row in &mut output.rows {
+                        for row in output.iter_mut().flat_map(|o| &mut o.rows) {
                             if let Value::Record(fields) = Rc::make_mut(&mut row.record.value) {
                                 fields.remove(&field.0);
                             }
@@ -1208,9 +1243,10 @@ fn check_output(
 pub fn walk(
     plan: &ExecutablePlan,
     request: &BrowserSubscription,
-    mut read: impl FnMut(ViewId, Option<&Window>) -> Result<Vec<OutputRow>, Refusal>,
+    mut read: impl FnMut(ViewId, Option<&Window>) -> Result<Outcome<Vec<OutputRow>>, Refusal>,
 ) -> Result<(), Refusal> {
-    let root = read(request.view, None)?;
+    // Without its own row a page has no place for a reason.
+    let root = read(request.view, None)?.map_err(|_| Refusal::Refused)?;
     render::scene(
         plan,
         request.plan,
@@ -1267,6 +1303,10 @@ pub fn diff(old: &Image, next: &Image) -> Changes {
             .unwrap_or_default();
         if old.get(&id).is_none_or(|o| o.existence != existence) {
             edits.push(Edit::Existence(existence));
+        }
+        let reason = after_output.and_then(|o| o.reason);
+        if before_output.and_then(|o| o.reason) != reason {
+            edits.push(Edit::Reason(reason));
         }
         let mut order = vec![];
         for r in before {
@@ -1391,6 +1431,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
         for edit in edits {
             match edit {
                 Edit::Existence(label) => output.existence = label.clone(),
+                Edit::Reason(reason) => output.reason = *reason,
                 Edit::Remove(id) => {
                     positions
                         .get(id)
@@ -1909,7 +1950,7 @@ pub(super) fn overlay(
             }
         }
         if !drafts.copies.is_empty() {
-            for row in &mut output.rows {
+            for row in output.iter_mut().flat_map(|o| &mut o.rows) {
                 replace(&drafts, body, root, &mut row.record, labels)?;
             }
         }
@@ -2274,12 +2315,12 @@ mod tests {
         let next =
             restore_delta(&plan, &staged, &mut labels, Some((&before, &old, &edits))).unwrap();
         let fresh = restore(&plan, &after, &mut labels).unwrap();
-        for (i, row) in next[&query].rows.iter().enumerate() {
-            let expected = &fresh[&query].rows[i];
+        for (i, row) in next[&query].as_ref().unwrap().rows.iter().enumerate() {
+            let expected = &fresh[&query].as_ref().unwrap().rows[i];
             assert_eq!(row.id, expected.id);
             assert_eq!(row.record, expected.record);
             assert!(matches!(*row.order, QueryOrder::Ordinal(n) if n == i as u64));
-            let prior = &old[&query].rows[(i + 49) % 50];
+            let prior = &old[&query].as_ref().unwrap().rows[(i + 49) % 50];
             assert_eq!(
                 Rc::ptr_eq(&row.record.value, &prior.record.value),
                 !matches!(i, 3 | 8)
@@ -2316,8 +2357,14 @@ mod tests {
         let next =
             restore_delta(&plan, &after, &mut labels, Some((&before, &old, &edits))).unwrap();
         let fresh = restore(&plan, &after, &mut labels).unwrap();
-        assert_ne!(next[&query].rows[0].record, old[&query].rows[0].record);
-        assert_eq!(next[&query].rows[0].record, fresh[&query].rows[0].record);
+        assert_ne!(
+            next[&query].as_ref().unwrap().rows[0].record,
+            old[&query].as_ref().unwrap().rows[0].record
+        );
+        assert_eq!(
+            next[&query].as_ref().unwrap().rows[0].record,
+            fresh[&query].as_ref().unwrap().rows[0].record
+        );
     }
 
     #[test]

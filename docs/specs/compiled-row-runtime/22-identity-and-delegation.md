@@ -275,8 +275,21 @@ enum Covered<T> { All, Only(Vec<T>) }
   does not keep a person's root key in storage after the device has its
   delegation. It asks for the root key, from a passkey, a recovery phrase,
   or a key file, when it issues or revokes a delegation, and at no other
-  time. The browser shell issues a 30-day device delegation locally and
-  presents it with the device's first `open` (CONN-8). A saved delegation
+  time. The browser shell makes the device's key in the browser's key
+  store, which signs with the private key and gives it to no script. It
+  issues a 30-day device delegation locally and presents it with the
+  device's first `open` (CONN-8). The delegation covers every space and
+  verb with the `owner` role, and permits no further delegation. In a
+  browser whose key store has no ML-DSA-65, the page stores the key's seed
+  and the delegation lasts at most 7 days, also where a service issues it
+  (IDENT-27). A seed that a page has stored
+  is replaced by a key in the key store, under the same identifier, as
+  soon as the browser can hold it. The page stores a device with a held key
+  under another storage key than one with a seed, and in the same transaction
+  puts a record with an expired link, which belongs to nobody, in the place of
+  the one with the seed. A build that knows only seeds then asks the person to
+  sign in. Where such a build signs in or out, it replaces or removes that
+  record, and the device with the held key is used no more. A saved delegation
   that names no server is discarded, and one for another server is not used:
   the person signs in again. The root key signs
   the delegation and the personal genesis. Only the device opens a
@@ -457,9 +470,22 @@ to enter on a device, and IDENT-10 alone would let them link none.
 - **IDENT-17.** A session may narrow itself. When it opens, a client may
   state a scope for the session
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)), and
-  the server applies it as IDENT-14 applies a link. A session that states
-  a bound on reads is sent nothing above it, and a session whose stated
-  scope the server cannot apply is refused when it opens.
+  the server applies it as IDENT-14 applies a link. A session that
+  states a bound on reads is sent nothing above it, and a session whose
+  stated scope the server cannot apply is refused when it opens. What a
+  space governs because it has no label (D38) is within the bound only
+  where the space's readers are: where everyone may read the space, or
+  the bound names one of its readers or the session's own principal.
+  This covers rows, interfaces, the space's own views and outcomes. An
+  event is accepted below that, and its outcome is then `Undisclosed`
+  (CALL-16). Such an event names its target instance although the session
+  was not sent it, provided the instance's existence label is within the
+  bound. An instance above the bound gets the answer a missing one gets.
+  The verbs of the space instance need a bound that names the session's
+  own principal, except those for requests
+  ([EFFECT-85](10-effects-and-agents.md)).
+  Every row or instance the event passes still has to have been sent to
+  the session (CLIENT-18).
 - **IDENT-26.** When an `acts-for` session states a bound on reads in
   `open`, every argument of every event it submits carries at least that
   confidentiality, including nested values and captured session inputs.
@@ -496,7 +522,11 @@ to enter on a device, and IDENT-10 alone would let them link none.
   The space instance of a home space has a verb `record-delegation` and a
   view `delegations`, readable by the person, and a client this repository
   ships records each delegation it issues, so a person can list devices
-  and agents and revoke one.
+  and agents and revoke one. The verb answers `rejected` with class `guard`
+  if the home already records a delegation with that identifier, and leaves no
+  record ([CALL-14](20-invocation-and-outcomes.md)). A client that lost the
+  answer to this verb looks for the delegation in the view before it sends it
+  again.
 - **IDENT-20.** The server checks a chain when a session opens and at each
   use of what it conveys (SERVER-15): when an event is admitted, when it
   commits, and when a read or a subscription is evaluated. A use after
@@ -506,7 +536,11 @@ to enter on a device, and IDENT-10 alone would let them link none.
   holds receives `closing`
   ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
   the reason `authority`, and its events in the queue are refused with
-  class `policy`.
+  class `session` and the case `ended`. This ends what the session sends, and
+  not what the server has accepted from it. Work that a committed event of a
+  person's own device left waiting, such as a run of an agent, belongs to the
+  person. It starts later with the access that the person has then, also if the
+  device was removed in between.
 - **IDENT-21.** A server that does not hold the issuer's home space reads
   its revocations through a mirror under a lease
   ([XSPACE-17](12-across-spaces-and-servers.md)). A revocation takes

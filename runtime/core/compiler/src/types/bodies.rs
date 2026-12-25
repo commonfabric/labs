@@ -359,6 +359,7 @@ impl<'a> Checker<'a, '_> {
         if f.r#async || f.generator || f.declare {
             return Err(self.bad(f.span, "write a synchronous function"));
         }
+        let unused = std::mem::take(&mut self.result_unused);
         let key = f.id.as_ref().map(|id| self.key(id)).transpose()?;
         if f.type_parameters.is_some() && (key.is_none() || f.is_expression()) {
             return Err(self.bad(f.span, "write a named generic function declaration"));
@@ -397,7 +398,8 @@ impl<'a> Checker<'a, '_> {
             self.functions.push((k.clone(), result.is_some()));
             self.defining.push(k.clone());
         }
-        let (mut ty, mut write) = self.body(body, args, result, false)?;
+        let inline = key.is_none() && !unused;
+        let (mut ty, mut write) = self.body(body, args, result, false, inline)?;
         // A caller cannot see the local values of a function at module scope.
         if key
             .as_ref()
@@ -434,13 +436,14 @@ impl<'a> Checker<'a, '_> {
         if f.params.items.len() > ctx.len() && !ctx.is_empty() {
             return Err(self.error(f.span, "too many callback parameters"));
         }
+        let inline = !std::mem::take(&mut self.result_unused) && !ctx.is_empty();
         let args = self.parameters(&f.params, ctx)?;
         let expected = if let Some(a) = &f.return_type {
             Some(self.annotation(&a.type_annotation)?)
         } else {
             result.clone()
         };
-        let (t, write) = self.body(&f.body, args, expected, f.expression)?;
+        let (t, write) = self.body(&f.body, args, expected, f.expression, inline)?;
         if let (Some(want), T::Function(_, actual, _)) = (result, &t) {
             self.require(actual, &want, f.span)?
         }
@@ -452,7 +455,9 @@ impl<'a> Checker<'a, '_> {
         args: Vec<Ty>,
         expected: Option<Ty>,
         expression: bool,
+        inline: bool,
     ) -> Result<(Ty, Option<(Effect, Span)>)> {
+        let outer = std::mem::replace(&mut self.gives_no_change, !inline);
         self.bodies.push(body.span);
         let prior = std::mem::take(&mut self.flow);
         for (path, ty) in prior.facts.iter() {
@@ -467,12 +472,14 @@ impl<'a> Checker<'a, '_> {
         let ends = if expression
             && let [Statement::ExpressionStatement(st)] = body.statements.as_slice()
         {
-            results.push(self.expr(&st.expression, expected.as_ref())?);
+            let ty = self.expr(&st.expression, expected.as_ref())?;
+            results.push(self.given(&st.expression, ty, expected.as_ref()));
             true
         } else {
             self.block(&body.statements, expected.as_ref(), &mut results)?
         };
         self.bodies.pop();
+        self.gives_no_change = outer;
         let write = std::mem::replace(&mut self.flow, prior).effect;
         // A callback can assign the variables of the code around it.
         self.forget_assigned(body.span);
@@ -519,6 +526,17 @@ impl<'a> Checker<'a, '_> {
             write,
         ))
     }
+    /// The type that a function gives with `e`. A function that ends with a
+    /// change gives no value (LANG-35), where JavaScript gives one. An inline
+    /// callback and a function with a declared result keep the type of `e`.
+    fn given(&self, e: &Expression, ty: Ty, expected: Option<&Ty>) -> Ty {
+        if self.gives_no_change && expected.is_none() && self.facts.only_changes(&self.file, e) {
+            T::Undefined
+        } else {
+            ty
+        }
+    }
+
     fn block(
         &mut self,
         stmts: &'a [Statement<'a>],
@@ -746,7 +764,8 @@ impl<'a> Checker<'a, '_> {
                 BlockStatement(b) => return c.block(&b.body, expected, results),
                 ReturnStatement(r) => {
                     let t = if let Some(e) = &r.argument {
-                        c.expr(e, expected)?
+                        let ty = c.expr(e, expected)?;
+                        c.given(e, ty, expected)
                     } else {
                         T::Undefined
                     };

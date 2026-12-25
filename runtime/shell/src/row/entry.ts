@@ -9,6 +9,7 @@ import {
   type DeviceConnection,
   DeviceHandshakeInterrupted,
   didFromDigest,
+  type EarlyStart,
   ensurePersonalRoot,
   invokeSettled,
   lookupSettled,
@@ -16,6 +17,7 @@ import {
   mountPattern,
   type PatternAssets,
   type RecordStatement,
+  RowDisconnected,
   type RowSession,
   spaceDigest,
   verifiedBuild,
@@ -41,14 +43,15 @@ import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
 import {
+  isPersonal,
   openExternalUrl,
   pageParameters,
   readLocation,
   rowLocation,
-  showRowPath,
 } from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
+import { showMessage } from "./messages.ts";
 import {
   directoryFor,
   displayPanels,
@@ -100,6 +103,44 @@ function sameStatement(a: Uint8Array, b: Uint8Array) {
   return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }
 
+/**
+ * Sends the delegation that the record at `key` holds, then clears that record.
+ * A second record notes that a page has begun to send it, so `send` learns
+ * whether an earlier page may already have stored it. Returns whether the
+ * records could not be cleared.
+ */
+export async function sendPending(
+  records: Pick<ReturnType<typeof binaryRecords>, "update">,
+  key: string,
+  statement: Uint8Array,
+  send: (bytes: Bytes, repeated: boolean) => Promise<void>,
+) {
+  const sentKey = key + ".sent";
+  const matches = (stored: unknown) =>
+    stored instanceof Uint8Array && sameStatement(stored, statement);
+  let repeated = false;
+  try {
+    await records.update(sentKey, (sent) => {
+      repeated = matches(sent);
+      return statement;
+    });
+  } catch {
+    // Without the note, a later page only sends the delegation again.
+  }
+  await send(statement.slice(), repeated);
+  try {
+    for (const each of [key, sentKey]) {
+      await records.update(
+        each,
+        (current) => matches(current) ? undefined : current,
+      );
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
 /** Home must show the full statement and explicitly rule out revocation. */
 export function matchesDelegation(
   pending: Bytes,
@@ -110,16 +151,35 @@ export function matchesDelegation(
     revoked?.kind === "bool" && !revoked.value;
 }
 
+/** Whether Home lists the same delegation and has not revoked it. */
+async function homeHolds(
+  driver: DeviceConnection["driver"],
+  instance: string,
+  delegation: Bytes,
+) {
+  const api = await describeSettled(driver, instance);
+  for await (const { fields } of reviewRows(driver, api, instance, 14)) {
+    if (
+      matchesDelegation(delegation, fields.get(3)?.value, fields.get(4)?.value)
+    ) return true;
+  }
+  return false;
+}
+
 /**
  * Stores a delegation or its revocation in Home, waiting while Home is moving
- * or waking. Returns also if Home already holds the same delegation.
+ * or waking. Returns also if Home already holds the same delegation. With
+ * `repeated`, which says that an earlier page sent the delegation and may have
+ * lost the answer, it looks for the delegation in Home before it sends it.
  */
 export async function storeStatement(
   driver: DeviceConnection["driver"],
   instance: string,
   verb: Parameters<RecordStatement>[0],
   bytes: Bytes,
+  repeated = false,
 ) {
+  if (repeated && await homeHolds(driver, instance, bytes)) return;
   const outcome = await invokeSettled(
     driver,
     driver.event(
@@ -131,28 +191,26 @@ export async function storeStatement(
       { instance },
     ),
   );
-  // Navigation can lose a receipt after Home commits. The guard only
-  // confirms that the ID is taken, so check what Home actually stored.
+  // Another page can store the delegation first. The guard only confirms that
+  // the ID is taken, so check what Home actually stored.
   if (
-    verb === "record-delegation" && outcome.kind === "refused" &&
-    outcome.reason.class === "guard"
-  ) {
-    const api = await describeSettled(driver, instance);
-    for await (const { fields } of reviewRows(driver, api, instance, 14)) {
-      if (
-        matchesDelegation(bytes, fields.get(3)?.value, fields.get(4)?.value)
-      ) return;
-    }
-  }
+    verb === "record-delegation" && outcome.kind === "rejected" &&
+    outcome.reason.class === "guard" &&
+    await homeHolds(driver, instance, bytes)
+  ) return;
   committed(outcome);
 }
 
 /** Pins a same-origin deployment before sending a device proof. */
-async function deployment(initial?: SignedDescription): Promise<Deployment> {
+async function deployment(
+  initial?: SignedDescription,
+  sockets?: EarlyStart["sockets"],
+): Promise<Deployment> {
   const server = await browserDeployment(
     new URL(location.origin),
     deploymentPin(),
     initial,
+    sockets,
   );
   spaceDigest(server.identity);
   return server;
@@ -218,12 +276,29 @@ export function openingAddress(
     : `cf://${location.host}/${did}/~root`;
 }
 
-/** Handles terminal messages from every socket through the tab's one journal. */
+/** The notice that stands in place of the page while it has no connection. */
+function interruption() {
+  return document.querySelector("body > .row-interruption");
+}
+
+/** Replaces the page with the notice that it has no connection. */
+function showInterruption() {
+  const notice = element("p", "Connection interrupted. Reconnecting…");
+  notice.className = "row-interruption";
+  document.body.replaceChildren(notice);
+}
+
+/**
+ * Handles terminal messages from every socket through the tab's one journal.
+ * Throws `DeviceHandshakeInterrupted` or `RowDisconnected` when the server
+ * goes away during the sign-in on a page that has a `route`.
+ */
 async function browserRuntime(
   server: Deployment,
   login: ReturnType<typeof deviceLogin>,
   route?: ReturnType<typeof readLocation> | "personal",
   assets?: PatternAssets,
+  backoff = new Backoff(),
 ) {
   const page: typeof globalThis & { commonfabric?: Record<string, unknown> } =
     globalThis;
@@ -260,11 +335,13 @@ async function browserRuntime(
   }
   let stopped = false;
   let ending = false;
-  let restartDelay: number | undefined;
+  // Whether the page has had content since it was last opened from the start.
+  let shown = false;
+  // The number of times that the page has lost its connection.
+  let interruptions = 0;
   // An unavailable server is no end while the page tries again. Attempts can
   // overlap when a new connection closes at once.
   const recovering = new Set<symbol>();
-  const backoff = new Backoff();
   const statementKey = "cf.row.delegation." + server.identity;
   const statements = binaryRecords();
   const legacy = localStorage.getItem(statementKey);
@@ -349,18 +426,11 @@ async function browserRuntime(
     }
   }
   const principal = device.principal;
-  if (route === "personal") {
-    history.replaceState(
-      history.state,
-      "",
-      rowLocation(new URL(location.href), {
-        address: `cf://${location.host}/${principal}/~root`,
-        embed: false,
-      }),
-    );
-  }
   const current = route === "personal"
-    ? readLocation(new URL(location.href))
+    ? {
+      address: `cf://${location.host}/${principal}/~root`,
+      embed: false,
+    }
     : route;
   // A framed page has no URL that a person can see or copy.
   const urlParameters = current && !current.embed && self === top
@@ -381,9 +451,22 @@ async function browserRuntime(
   }
   async function end(message: EndSession) {
     if (ending || stopped) return;
-    if (recovering.size && message.reason === "unavailable") {
-      restartDelay = message.retryAfterMs;
+    if (
+      message.reason === "unavailable" &&
+      (recovering.size || route && !primary)
+    ) {
+      backoff.postpone(message.retryAfterMs);
       throw new DeviceHandshakeInterrupted("Server unavailable");
+    }
+    if (
+      route && message.kind === "closing" &&
+      (message.reason === "restart" || message.reason === "expired")
+    ) {
+      // A directory rebind retires the server's engine. Recover as after a
+      // lost connection. The session can end before `primary` is set.
+      backoff.postpone(message.retryAfterMs);
+      primary?.socket.close();
+      throw new DeviceHandshakeInterrupted("Session interrupted");
     }
     if (!session) {
       // Initial enrollment can require an update before a principal or
@@ -400,16 +483,6 @@ async function browserRuntime(
       }
       return;
     }
-    if (
-      current && pattern && message.kind === "closing" &&
-      (message.reason === "restart" || message.reason === "expired")
-    ) {
-      // A directory rebind retires the server's engine. Recover as after a
-      // lost connection.
-      restartDelay = message.retryAfterMs ?? 0;
-      primary.socket.close();
-      return;
-    }
     ending = true;
     release();
     try {
@@ -417,11 +490,8 @@ async function browserRuntime(
         showEnd("Session ended (" + message.reason + ").");
       }
     } catch {
-      document.body.append(
-        element(
-          "p",
-          "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
-        ),
+      showMessage(
+        "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
       );
     }
   }
@@ -441,17 +511,45 @@ async function browserRuntime(
     }
   }
 
+  /** Says that the page has lost its connection, and opens it on another. */
+  function recover() {
+    const previous = primary;
+    const turn = ++interruptions;
+    const kept = movable();
+    if (kept) kept.interrupted();
+    else {
+      release();
+      showInterruption();
+    }
+    reconnect().catch((error) => {
+      // The new connection was lost as well, and that recovery goes on.
+      if (turn !== interruptions) return;
+      interruption()?.remove();
+      // A newer connection decides what the page shows.
+      if (primary !== previous || stopped || ending) return report(error);
+      release();
+      showEnd("Could not reconnect.");
+      report(error);
+    });
+  }
+
+  /** Records that the page has content, and shows it. */
+  function showContent() {
+    shown = true;
+    interruption()?.remove();
+  }
+
   /** Rechecks the pinned deployment after the requested restart interval. */
   async function reconnect() {
     // A restart can end every session on a connection. Retire the whole
     // group before the remaining close notices can start another recovery.
     const previous = primary;
     const attempt = Symbol();
+    let opened = shown;
     while (!stopped && !ending) {
       retire();
-      const delay = Math.max(backoff.next(), restartDelay ?? 0);
-      restartDelay = undefined;
-      await server.channels?.refresh(delay);
+      await server.channels?.refresh(backoff.next(opened));
+      opened = false;
       if (stopped || ending) return;
       recovering.add(attempt);
       try {
@@ -489,23 +587,7 @@ async function browserRuntime(
     const { socket } = primary;
     socket.addEventListener("close", () => {
       if (ending || stopped || !current || primary.socket !== socket) return;
-      const kept = movable();
-      if (kept) kept.interrupted();
-      else {
-        release();
-        document.body.replaceChildren(
-          element("p", "Connection interrupted. Reconnecting…"),
-        );
-      }
-      reconnect().catch((error) => {
-        // A newer connection decides what the page shows.
-        if (primary.socket !== socket || stopped || ending) {
-          return report(error);
-        }
-        release();
-        showEnd("Could not reconnect.");
-        report(error);
-      });
+      recover();
     }, { once: true });
   }
 
@@ -566,6 +648,7 @@ async function browserRuntime(
     target: typeof rootDevice,
     verb: Parameters<RecordStatement>[0],
     bytes: Bytes,
+    repeated = false,
   ) {
     const conn = target === device
       ? await connect(target.principal)
@@ -579,7 +662,7 @@ async function browserRuntime(
           ? ensurePersonalRoot(server, conn)
           : undefined,
       ]);
-      await storeStatement(driver, instance, verb, bytes);
+      await storeStatement(driver, instance, verb, bytes, repeated);
     } finally {
       if (owned) conn.socket.close();
     }
@@ -587,31 +670,28 @@ async function browserRuntime(
   const record: RecordStatement = (verb, bytes) =>
     recordFor(rootDevice, verb, bytes);
   const registerPending = () =>
-    registrationStatus(statements.read(statementKey).then(register));
+    registrationStatus(
+      statements.read(statementKey).then(register),
+      () => primary,
+    );
 
   /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {
-    if (statement instanceof Uint8Array) {
-      await record("record-delegation", statement.slice());
-      try {
-        await statements.update(
-          statementKey,
-          (current) =>
-            current instanceof Uint8Array && sameStatement(current, statement)
-              ? undefined
-              : current,
-        );
-      } catch {
-        return true;
-      }
-    }
-    return false;
+    return statement instanceof Uint8Array &&
+      await sendPending(
+        statements,
+        statementKey,
+        statement,
+        (bytes, repeated) =>
+          recordFor(rootDevice, "record-delegation", bytes, repeated),
+      );
   }
 
   const origin = document.querySelector<HTMLMetaElement>(
     "meta[name=embedding-origin]",
   )?.content;
   const runtime: Runtime = {
+    location: current,
     device,
     deployment: server,
     host: current?.embed && origin
@@ -630,6 +710,12 @@ async function browserRuntime(
         server.channels?.close();
       };
     },
+    recovers(error) {
+      if (!current || stopped || ending) return false;
+      // Without a first connection there is no close event to follow.
+      if (!primary && error instanceof DeviceHandshakeInterrupted) recover();
+      return interruptions > 0;
+    },
     views: () => 1 + inlinePatterns.size,
     peer: {
       async connect() {
@@ -643,6 +729,9 @@ async function browserRuntime(
       async subscribeFresh() {
         if (!current) return;
         release();
+        shown = false;
+        const turn = interruptions;
+        const notice = interruption();
         // Let Home and personas start at the first screen, independently
         // of how long the worker takes to render it.
         const screen = primary.engine.firstScreen;
@@ -682,7 +771,7 @@ async function browserRuntime(
           },
         });
 
-        panels = await displayPanels(
+        const opening = displayPanels(
           current,
           device,
           session,
@@ -735,6 +824,7 @@ async function browserRuntime(
             }
             if (!active) return;
             pattern = active;
+            showContent();
             activeSettled = whenAllSettled;
             page.commonfabric = {
               ...page.commonfabric,
@@ -864,6 +954,16 @@ async function browserRuntime(
           },
           recording,
         );
+        // The page stays hidden behind the notice until it has content, so
+        // that attempts which fail do not make it flash.
+        if (notice) document.body.append(notice);
+        const drawn = await opening;
+        if (turn !== interruptions) {
+          drawn?.close().catch(report);
+          throw new RowDisconnected("Connection interrupted");
+        }
+        panels = drawn;
+        showContent();
       },
       async queryOutcome(event) {
         const connection = await connect(
@@ -907,16 +1007,14 @@ async function browserRuntime(
 
 /** Preserves a pending-action dialog on a refused handshake. */
 function report(error: unknown) {
-  document.body.append(
-    element("p", error instanceof Error ? error.message : "Shell unavailable"),
-  );
+  showMessage(error instanceof Error ? error.message : "Shell unavailable");
 }
 
 /**
  * Opens invitations lazily so the fragment is gone before any network
  * request. The page's entry consumes a device link before it calls this. An
  * earlier build that loads this one passes no link, since it consumed the
- * fragment itself.
+ * fragment itself. `sockets` can hold a connection that the page prepared.
  */
 export async function startRowShell(
   initialUrl = location.href,
@@ -925,6 +1023,7 @@ export async function startRowShell(
   initialDescription?:
     | SignedDescription
     | Promise<SignedDescription | undefined>,
+  sockets?: EarlyStart["sockets"],
 ) {
   // The HTML bootstrap captures the URL before importing this module.
   if (looksLikeDeviceLink(new URL(initialUrl).hash)) initialUrl = location.href;
@@ -1013,20 +1112,37 @@ export async function startRowShell(
         }));
       },
     }, async () => {
-      const server = await deployment(await initialDescription);
-      const personal = ["/", "/index.html"].includes(
-        location.pathname,
-      );
-      const state = personal
-        ? "personal"
-        : readLocation(new URL(location.href));
-      if (state !== "personal") showRowPath(state);
+      const server = await deployment(await initialDescription, sockets);
+      const url = new URL(location.href);
+      const state = isPersonal(url) ? "personal" : readLocation(url);
       if (state !== "personal" && state.embed) await embeddingBuild(server);
-      const app = await browserRuntime(server, login, state, assets);
-      return app.runtime;
+      const backoff = new Backoff();
+      while (true) {
+        try {
+          const app = await browserRuntime(
+            server,
+            login,
+            state,
+            assets,
+            backoff,
+          );
+          return app.runtime;
+        } catch (error) {
+          if (
+            !(error instanceof DeviceHandshakeInterrupted ||
+              error instanceof RowDisconnected)
+          ) {
+            interruption()?.remove();
+            throw error;
+          }
+          showInterruption();
+          await server.channels?.refresh(backoff.next(false));
+        }
+      }
     }, initialUrl);
   } catch (error) {
     login.discardPending();
+    assets?.startedWorker?.()?.close();
     report(error);
   }
 }

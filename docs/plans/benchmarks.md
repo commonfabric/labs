@@ -5,9 +5,11 @@ switch to the Rust runtime removed 111 benchmark files. The
 [catalog](../history/development/performance/2026-12-22-removed-benchmarks.md)
 lists them and what exists today.
 
-Today no scheduled benchmark times a page or a shipped app. Tests check that some
-views of the Topics app use an index, but no check fails when an action in an app
-does more work or takes longer.
+The Topics page and some server operations are timed every night, and the work of
+a list of pages is compared every four hours. A test compares how the work of a
+press grows in small patterns. Other tests limit what single requests read, and
+check that some views of the Topics app use an index. On a pull request, no check
+compares the work of an action in a shipped app with an accepted number.
 
 ## Goals
 
@@ -59,6 +61,31 @@ make itself pass. The owner sets it for planned work together (CORE-17).
 
 Work limits do not see a change that does the same work more slowly. The nightly
 comparison does.
+
+A limit at one size does not show whether the work grows with the data. This is
+a common cause of a slow press: it does work for each card, row or person
+that it has nothing to do with. The check therefore also compares two sizes, and
+the accepted number is the work for each added item. A press that has nothing to
+do with the items has the number 0.
+
+What exists:
+
+- `deno task bench-pages --check` compares bytes, rows, transactions and syncs of
+  the pages in its list, at one size, on `main` every four hours.
+- The server test `work_of_a_press` compares how rows, projections, transactions
+  and syncs grow with the cards of a page and with the people who have it open.
+  It uses small patterns written for it. See
+  [How the work of a press grows](../development/BENCHMARKS.md#how-the-work-of-a-press-grows).
+
+What is left:
+
+- The check of the shipped apps on every pull request, at two sizes.
+- That `work_of_a_press` runs on every pull request that changes the server.
+- The queries that a request evaluates over rows in memory. The server does not
+  count them.
+- The drawing in the browser: how many elements a press draws again.
+- More actions: opening a page, search, removing a row, and a press on a page that
+  shows instances of other spaces.
 
 Counting processor instructions could also judge a pull request, because the
 counts stayed within 0.5% on different machines. It is left out at first. Almost
@@ -158,7 +185,7 @@ The order puts first what people use most and what nothing measures today.
 
 | | Benchmark | Why it is here | Who uses it | Cost |
 | ---: | --- | --- | --- | --- |
-| 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Medium: the server can already log the rows, pages and syncs of each request (`CF_WORK_LOG`). Database steps and messages must be added. |
+| 1 | **Work limits for Topics, FabriChat, Lunch Poll and Home.** Actions: open, the main write, and search where the app has it, at two data sizes. | It catches a slowdown before the merge, which no timing in CI can do. Two sizes show when work grows with the data. | Authors of every runtime or app change | Medium: the server can already log the rows, pages, syncs and projections of each request (`CF_WORK_LOG`). Database steps and messages must be added. The growth of a press in small patterns is measured (see "Work limits"). |
 | 2 | **Nightly page timings for FabriChat, Lunch Poll and Home**, beside Topics. Actions: open, reload, the main write as seen by the author and by a second person. | These are the delays people feel. In a run of `bench-row-demos` on a busy laptop on December 15, a chat with 10,000 messages took 741 ms to show the author's own message ([record](../../runtime/core/workloads/demo-timings.jsonl)). The target is one frame. | Everyone; the speed work on these apps | Medium: it reuses the Topics check. About one machine for under an hour a night. |
 | 3 | **Nightly server timings.** The Topics engine timings that CI already takes, and single operations from `gate-a`. | They show which part became slower when a page did. CI charts some of the first set today, but no check reads it. | Runtime developers | Small: the programs exist. |
 | 4 | **Several people at once.** Ten people cast 100 votes, four people send eight messages, and one fixed steady load on a server. | Waiting in line appears only with several writers. In the same December 15 run, a burst of 100 votes took 5.2 s to reach a second person's page. | Runtime developers; whoever plans server capacity | Medium: the programs exist, but the steady load needs a Linux machine and a stable setting. |
