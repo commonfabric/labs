@@ -1294,7 +1294,11 @@ async fn beside_a_closed_board() -> (Spaces, [std::path::PathBuf; 2]) {
 }
 
 async fn beside_the_closed_board_of(keeper: &str) -> (Spaces, [std::path::PathBuf; 2]) {
-    let mut spaces = Spaces::with(BOARD, keeper).await;
+    let spaces = Spaces::with(BOARD, keeper).await;
+    close_the_board(spaces).await
+}
+
+async fn close_the_board(mut spaces: Spaces) -> (Spaces, [std::path::PathBuf; 2]) {
     let file = spaces.file(spaces.board);
     let aside = file.with_extension("aside");
     let obstruct = |s: &Spaces| {
@@ -1366,7 +1370,7 @@ async fn an_event_stores_a_reference_to_an_instance_in_a_closed_space() {
 /// as the call of a verb does.
 #[tokio::test]
 async fn a_button_that_reads_a_closed_space_waits_for_it() {
-    press_beside_a_closed_board(KEEPER).await;
+    press_beside_a_closed_board(beside_a_closed_board().await).await;
 }
 
 /// A page with a shared text gets its rows, and sends its events, through the
@@ -1377,11 +1381,34 @@ async fn a_button_beside_a_shared_text_waits_for_a_closed_space_that_it_reads() 
         .replace("type Default,UI", "type Default,type Text,UI")
         .replace("type State = {", r#"type State = {body:Default<Text,"">;"#)
         .replace("[UI]:<div>", "[UI]:<div><cf-code-editor $value={s.body}/>");
-    press_beside_a_closed_board(&keeper).await;
+    press_beside_a_closed_board(beside_the_closed_board_of(&keeper).await).await;
 }
 
-async fn press_beside_a_closed_board(keeper: &str) {
-    let (mut spaces, [file, aside]) = beside_the_closed_board_of(keeper).await;
+/// The page engine also serves the first pattern of a space, once it has run
+/// anything there.
+#[tokio::test]
+async fn a_button_of_the_first_pattern_waits_for_a_closed_space_that_it_reads() {
+    let mut spaces = Spaces::with(BOARD, KEEPER).await;
+    let url = format!("ws://{}/ws", spaces.server.as_ref().unwrap().addr);
+    let mut page = socket::authenticate_url(url, 1).await;
+    let look = spaces.press("look");
+    sent(&mut page, &look).await;
+    drop(page);
+    let recorded: u32 = spaces
+        .database(spaces.view)
+        .query_row(
+            "SELECT count(*) FROM meta WHERE k LIKE 'installation/%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, 1);
+    press_beside_a_closed_board(close_the_board(spaces).await).await;
+}
+
+async fn press_beside_a_closed_board(
+    (mut spaces, [file, aside]): (Spaces, [std::path::PathBuf; 2]),
+) {
     let mut page = spaces.page(1).await;
     let look = spaces.press("look");
     let answer = sent(&mut page, &look).await;
