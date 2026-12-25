@@ -2510,7 +2510,7 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     };
     let (_, first) = shown(card("shares"), texts).await;
     expect(&first, &["entry 0.", "entry 1.", "entry 2."]);
-    let (_, first) = shown(space, last).await;
+    let (_, first) = socket::connect_view(addr, 7, hash, 1, false, last).await;
     expect(&first, &["entry 700.", "entry 1999.", "entry 1998."]);
     let (mut page, first) = shown(card("keeps"), texts).await;
     expect(&first, &["own"]);
