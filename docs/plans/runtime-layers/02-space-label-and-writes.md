@@ -7,6 +7,9 @@ shown to them. This carries out statements 1 to 4 of the guide.
 
 **Assumes:**
 
+- Somebody who joins a space later may find out that something from another
+  space, which they may not read, was written there ([Target](#target)). Not
+  confirmed by the owner. If not, only a declared limit lets such a write fit.
 - A field that declares no readers stores a private value, and the value keeps
   its limits (statement 3). If not, leave out change 5.
 - What decides _whether_ or _where_ something is written must be readable by the
@@ -84,7 +87,10 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
   the runtime chooses the key of the new row, the item is stored and Carl does
   not see it. The release of plan 3 does not help, because nobody presses. An
   item keeps `Space(Orders)` in its label. So if Carl later joins a list without
-  either declaration, they read "Not shown to you" in its place.
+  either declaration, they read "Not shown to you" in its place. From that Carl
+  learns that something from a space that they may not read was written there,
+  and never what. An author who wants to hide this too declares the orders as a
+  limit of the list. Then Carl reads "Not shown to you" with and without orders.
 
 ## Changes
 
