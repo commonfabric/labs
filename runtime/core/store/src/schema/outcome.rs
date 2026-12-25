@@ -130,7 +130,8 @@ pub enum Unsupported {
     /// (change 4a of plan 5).
     Instance = 6,
     /// A new instance of a pattern whose tables the space holds in an earlier
-    /// layout. No plan changes the tables.
+    /// layout, or a row that does not fit its table. No plan changes the
+    /// tables.
     Tables = 7,
     /// A request to a service that this server does not offer (change 2a of plan
     /// 6).
