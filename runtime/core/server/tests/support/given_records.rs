@@ -69,8 +69,9 @@ export const Page = pattern((s:PatternState<{item?:Wish<Item,"space","item">}>)=
 }));
 "#;
 
-/// The part follows the record. Someone who may not read one of its fields does
-/// not get the record, so the page shows no part.
+/// The part follows the record. Someone who may not read one of its fields still
+/// gets the page, and the server does not send them that field. Today the whole
+/// record is missing for them, and the part with it.
 #[tokio::test]
 async fn a_part_follows_a_wished_record_that_its_viewer_may_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -102,12 +103,9 @@ async fn a_part_follows_a_wished_record_that_its_viewer_may_read() {
 
         let socket = socket::authenticate_url(url, signer).await;
         let (tab, shown) = Tab::show(socket, "Page", app, &lock).await;
-        let texts = ["Page", "text open", "hidden private"];
-        assert_eq!(
-            texts.map(|text| paints(&shown, text)),
-            [true, reads, reads],
-            "{signer}"
-        );
+        assert!(paints(&shown, "Page"), "{signer}");
+        assert_eq!(paints(&shown, "hidden private"), reads, "{signer}");
+        assert!(!reads || paints(&shown, "text open"), "{signer}");
         tabs.push(tab);
     }
     call(&mut owner, root, "write", 30, text("changed")).await;
