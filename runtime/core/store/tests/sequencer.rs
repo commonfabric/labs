@@ -850,11 +850,16 @@ fn refuses_unfit_rows(plan: &ExecutablePlan, limits: Option<SenderLimits>) -> Re
         changed(6, &|row| {
             row.visibility.remove(&ORDERED);
         }),
-        put(row(7, 0, 1)),
+        // A save can replace an index while the event runs.
+        changed(7, &|row| {
+            let class = row.visibility.remove(&ORDERED).unwrap();
+            row.visibility.insert(Index::Declared(99), class);
+        }),
+        put(row(8, 0, 1)),
     ]
     .into_iter();
     let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
-        (1..=7).map(event).collect(),
+        (1..=8).map(event).collect(),
         &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
             let mut overlay = overlays.next().unwrap();
             overlay.sender_limits = limits;
@@ -863,15 +868,15 @@ fn refuses_unfit_rows(plan: &ExecutablePlan, limits: Option<SenderLimits>) -> Re
         BatchOptions::default(),
     )?;
     let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unavailable));
-    let outcomes = (1..=7).map(|n| match n {
-        1 | 7 => (n, EventOutcome::Accepted(vec![1])),
+    let outcomes = (1..=8).map(|n| match n {
+        1 | 8 => (n, EventOutcome::Accepted(vec![1])),
         _ => (n, refused.clone()),
     });
     assert_eq!(report.outcomes, outcomes.collect::<Vec<_>>());
     drop(store);
     let current = rows(&Store::open(&path)?);
     let stored: Vec<_> = current[&RELATION].keys().copied().collect();
-    assert_eq!(stored, [id(1), id(7)]);
+    assert_eq!(stored, [id(1), id(8)]);
     Ok(())
 }
 

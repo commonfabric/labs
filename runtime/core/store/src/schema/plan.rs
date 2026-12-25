@@ -439,19 +439,13 @@ impl Schema {
 
     /// Whether the table can hold the row, apart from the values themselves.
     pub(crate) fn accepts_columns(&self, row: &crate::binding::Row) -> Result<(), &'static str> {
-        if row
-            .fields
-            .keys()
-            .chain(row.field_labels.keys())
-            .any(|id| !self.fields.contains_key(id))
-            || row.reference_labels.keys().any(|id| {
-                !self.fields.get(id).is_some_and(|field| field.reference)
-                    || !row.fields.contains_key(id)
-            })
-        {
+        if self.foreign_field(row).is_some() {
             return Err("Row contains a value or label outside its relation schema");
         }
-        if row.visibility.len() != self.indexes.len() {
+        let mut indexes = self.indexes.keys().map(|name| index_id(name));
+        if row.visibility.len() != self.indexes.len()
+            || !indexes.all(|index| row.visibility.contains_key(&index))
+        {
             return Err("A row must carry exactly one visibility class per index");
         }
         Ok(())
@@ -531,14 +525,24 @@ impl Schema {
 
     /// The field that keeps the table from holding the row, for a log line.
     pub(crate) fn unfit_field(&self, row: &crate::binding::Row) -> Option<u32> {
-        let ids = row.fields.keys().chain(row.field_labels.keys());
-        ids.chain(row.reference_labels.keys())
-            .find(|id| !self.fields.contains_key(id))
-            .copied()
+        self.foreign_field(row).or_else(|| {
+            let invalid = self.invalid_value(&row.fields, &row.field_labels);
+            invalid.map(|(id, _)| id)
+        })
+    }
+
+    /// A field of the row whose value or label the table has no place for.
+    fn foreign_field(&self, row: &crate::binding::Row) -> Option<u32> {
+        let mut ids = row.fields.keys().chain(row.field_labels.keys());
+        let mut references = row.reference_labels.keys();
+        ids.find(|&id| !self.fields.contains_key(id))
             .or_else(|| {
-                let invalid = self.invalid_value(&row.fields, &row.field_labels);
-                invalid.map(|(id, _)| id)
+                references.find(|&id| {
+                    !self.fields.get(id).is_some_and(|field| field.reference)
+                        || !row.fields.contains_key(id)
+                })
             })
+            .copied()
     }
 
     pub(crate) fn value_columns(&self) -> Vec<String> {
