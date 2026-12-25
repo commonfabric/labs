@@ -456,8 +456,10 @@ A view is in one of three states.
   ends an evaluation that only this subscription waits for, because it
   holds the space's turn and a save would wait for it. It then sends
   nothing, keeps nothing that the evaluation read, and gives back its
-  budget. It never ends a save or a rule early, and a slow evaluation that
-  somebody waits for runs to its end.
+  budget. The evaluation notices this where it reads from the store, so one
+  that finds its rows in memory runs to its end. The host never ends a save or
+  a rule early, nor the opening of another space that the view reads, and a
+  slow evaluation that somebody waits for runs to its end.
 - **VIEW-42.** A relation with no maintained view, no derived relation, and
   no rule costs a write nothing beyond its row.
 - **VIEW-43.** Parked views are kept in a cache bounded in bytes, and the
@@ -1034,8 +1036,9 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
 - **T-VIEW-31. A reader that leaves.** A session leaves while its view is
   evaluated, at each statement of the evaluation in turn. No message is
   sent and no subscription is kept, and the next read of the view gives
-  every row. A save that waits for the turn then commits, and a second
-  session gets the whole view.
+  every row, also of a view over three spaces. A save that waits for the turn
+  then commits, and a second session gets the whole view. The rules that wait
+  in a space run whole when a view opens it whose session leaves.
 - **T-VIEW-9. Deltas.** A subscriber that applies every delta holds what a
   fresh read returns, after each event of T-VIEW-1's sequences. Bytes sent
   for a one-row change do not grow with the window's count or the

@@ -15,8 +15,11 @@ use crate::{
     protocol::{ClientMessage, SubscribeMessage, ViewWindow},
 };
 
-/// The most messages that are taken from the mailbox while a view is read.
-const HELD: usize = 32;
+/// The most messages that are taken from the mailbox while a view is read, and
+/// their bytes together. A browser can send thirty messages in a second only to
+/// tell others where its person points.
+const HELD: usize = 1024;
+const HELD_BYTES: usize = 256 * 1024;
 /// The kind of a message that ends a subscription.
 const UNSUBSCRIBE: u8 = 2;
 
@@ -79,11 +82,12 @@ impl Inbox {
         let _dropped = Dropped(left);
         tokio::pin!(read);
         let mut open = true;
+        let mut room = HELD_BYTES.saturating_sub(self.held.iter().map(Bytes::len).sum());
         loop {
             tokio::select! {
                 biased;
                 result = &mut read => return result,
-                message = self.mailbox.recv(), if open && self.held.len() < HELD => {
+                message = self.mailbox.recv(), if open && room > 0 && self.held.len() < HELD => {
                     let Some(message) = message else {
                         open = false;
                         left.set();
@@ -100,6 +104,7 @@ impl Inbox {
                     if ends {
                         left.set();
                     }
+                    room = room.saturating_sub(message.len());
                     self.held.push_back(message);
                 }
             }
@@ -213,7 +218,7 @@ mod tests {
     /// Reads subscription 7 while other messages arrive, and returns whether the
     /// read ended before the client closed the connection.
     async fn left_by(arriving: &[Bytes], releases: bool) -> bool {
-        let (sender, mailbox) = mpsc::channel(32);
+        let (sender, mailbox) = mpsc::channel(arriving.len().max(1));
         let mut inbox = Inbox::new(mailbox, None);
         let left = Left::default();
         for message in arriving {
@@ -240,6 +245,9 @@ mod tests {
         assert!(left_by(&[unsubscribe(8), unsubscribe(7), unsubscribe(9)], true).await);
         assert!(left_by(std::slice::from_ref(&release), true).await);
         assert!(!left_by(&[release], false).await);
+        let mut many = vec![unsubscribe(8); 200];
+        many.push(unsubscribe(7));
+        assert!(left_by(&many, true).await);
     }
 
     #[tokio::test]

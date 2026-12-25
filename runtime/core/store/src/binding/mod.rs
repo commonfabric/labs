@@ -43,7 +43,7 @@ mod source_stage;
 pub(crate) mod steps;
 mod text;
 mod unwanted;
-pub use unwanted::read_unless;
+pub use unwanted::{asked, is_unwanted, read_unless, work_to_end};
 
 #[cfg(test)]
 mod event_crash_tests;
