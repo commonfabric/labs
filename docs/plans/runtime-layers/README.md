@@ -114,15 +114,13 @@ only a part of the change needs it.
 | 11.6a | No endorsed plans, no reviewed actions |  | specs#158 | `Supplied::proposals` stays until 7.3 |
 | 11.11 | A restored value keeps its author |  | D |  |
 | 12.2 | The server delivers addresses of parts |  |  | Only sessions with the feature `parts` |
-| 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
 | 15.5 | One function chooses rows for prediction |  |  |  |
 | 12.7a | A sub-pattern that fails loses only its place |  |  |  |
 | 10.1 | Draw a person, a role, a space | [labs#11033](https://github.com/commonfabric/labs/pull/11033) |  |  |
 | 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 
 One after the other, because they edit the same file: `views.rs` and `links.rs`:
-1.5, then 14.1, then 12.2. `event.rs`: 6.1, then 1.1, then 11.3. `state.rs`:
-1.5, then 13.1.
+1.5, then 14.1, then 12.2. `event.rs`: 6.1, then 1.1, then 11.3.
 
 ### Step 2
 
@@ -168,7 +166,7 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 6.2b | The role follows from where the answer is written | 6.2a, 5.1 | specs#166 |  |
 | 6.5 | The harness states services | 6.2a | specs#166 | Whoever runs a harness changes its configuration |
 | 8.3 | Evidence decides, not the session | 1.1, 10.2 | B | `cf space delete` asks "Type yes" for an empty space too |
-| 10.5 | `sender` ends | 2.1, 2.2, 5.1, 13.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
+| 10.5 | `sender` ends | 2.1, 2.2, 5.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
 | 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 8.6, 10.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
 | 14.3 | The address is shown | 14.1, 2.1, 2.2, 3.2, 3.3 | specs#172 | Open pages reload |
 
@@ -188,9 +186,9 @@ One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 | 9.2 | Several calls, calls with writes | 5.4a; signed acts: 10.2 |  | Deliver waiting rows before 9.3b |
 | 10.3 | Handlers call the space | 10.1, 10.2, 5.4a; 9.2 for another space | B |  |
 | 12.4 | Home uses a reference | 12.3 |  |  |
-| 13.3 | One word leaves rows out | 13.1, 1.6 | A, E |  |
+| 13.3 | One word leaves rows out | 1.6 | A, E |  |
 | 13.8 | The compiler says what it can see | 13.2, 1.5, 1.6 |  | Read the notes of all patterns before it lands |
-| 7.2 | The harness asks | 7.1, 3.4, 2.2, 13.1 | specs#158 | Delegations that name `propose` need `ask` and `withdraw` |
+| 7.2 | The harness asks | 7.1, 3.4, 2.2 | specs#158 | Delegations that name `propose` need `ask` and `withdraw` |
 | 8.7 | One gate in the harness | [labs#11075](https://github.com/commonfabric/labs/pull/11075), 6.5 | specs#166 | Its last test changes with 2.5, with 8.9 and again with 6.6 |
 | 11.8 | Revisions have a label | 11.7, 2.1, 3.1, 8.1, 8.2 | D | A shared space refuses a narrower save with `label` until 11.9 |
 | 14.4 | A private map draws no background | 14.3 | specs#172 | No pattern in the repository uses `cf-map` |
@@ -212,7 +210,7 @@ One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
 | 9.5 | Files | 9.2, 3.4 | specs#158 |  |
 | 11.9 | Drafts and "Update for Family" | 11.8, 3.4, 8.9 | D | An agent that states no limit needs a press or a statement in a shared space from here on |
 | 13.5 | `cf test` looks as a second person | 13.2, 1.5, 1.6, 5.1 | E | Read the notes of all patterns before it lands |
-| 13.7 | The documents | 13.1, 13.3, 13.8 | A |  |
+| 13.7 | The documents | 13.3, 13.8 | A |  |
 | 12.5 | Remove the evaluation of parts in a page | 12.4, measurements |  | Not beside 5.9. Older sessions get `update-required` |
 
 One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,

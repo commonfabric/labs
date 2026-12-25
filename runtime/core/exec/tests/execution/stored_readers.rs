@@ -290,6 +290,18 @@ fn what_a_handler_reads_of_a_private_place_still_limits_its_writes() {
     }
 }
 
+/// The person whose value is replaced finds it gone, so nothing private may
+/// decide that.
+#[test]
+fn a_private_fact_does_not_decide_that_another_persons_value_is_replaced() {
+    let body = "if (s.mine > 0) s.own = value;";
+    assert_eq!(store(body, user(ACTOR)).fields["own"], only(ACTOR));
+    assert!(run(body, user("bob")).is_none());
+
+    let body = "if (s.open > 0) s.own = value;";
+    assert_eq!(store(body, user("bob")).fields["own"], only(ACTOR));
+}
+
 /// An edit holds the length of the text before it, and the field keeps the
 /// history of its text.
 #[test]

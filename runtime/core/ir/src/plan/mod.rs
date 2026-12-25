@@ -954,9 +954,10 @@ impl ExecutablePlan {
         })
     }
 
-    /// Whether a write puts a value in place of another person's and depends on
-    /// nothing of it, not even on its label. An edit of a collaborative text
-    /// depends on the text before it, whose history stays with the field.
+    /// Whether a write to the field can put a value in place of another
+    /// person's and depend on nothing of it, not even on its label. An edit of
+    /// a collaborative text depends on the text before it, and the field keeps
+    /// the history of its text.
     pub fn replaces_unseen(&self, relation: RelationId, field: FieldId) -> bool {
         let definition = self.relations.get(&relation);
         let column = definition.and_then(|definition| definition.fields.get(&field));

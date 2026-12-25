@@ -266,6 +266,25 @@ Checks run in four places:
 - **LABEL-73.** Every path that writes passes the same admission: a
   handler's write, a statement, a rule's write, a migration, an undo, and a
   merge.
+- **LABEL-130.** A declaration of readers can name the acting principal
+  (`CurrentPrincipal`). At a read, that is whoever reads. So a write stores
+  the clause bound to the principal of its event: in the label of the field,
+  and, where the declaration is on a collection, in the existence label of
+  the row and in the label of each of its fields. Every later reader is
+  checked against the stored clause (§8.12.5). The principal is the one of
+  LABEL-24 and LABEL-99. For the values given at an installation it is
+  whoever installs. A default in a pattern's source has no writer and gets
+  no clause, and neither does a field that each principal has for itself. A
+  role in the clause is stored with the members it has at the write. The
+  clause is added after the event is admitted, so it does not limit the
+  other writes of the event.
+- **LABEL-131.** A write that replaces a value in such a place does not
+  depend on the label of that value, if everybody who may know the row may
+  also know what decided the event. Otherwise the label of the replaced
+  value counts as something that decided the event, because the person who
+  stored the value finds it gone (§8.12.5). A write to a collaborative text
+  always depends on it: the edit says how long the text before it was, and
+  the field keeps its edits (LABEL-95).
 - **LABEL-74.** A check that lacks an input it needs refuses. This holds
   for a missing baseline in a comparison of declared labels, a missing set
   of members, a grant lookup that names no resource or no grantee, a
@@ -1259,6 +1278,18 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   `AuthoredFor`, which meets a requirement for `authored-for` and none for
   `authored-by`. Each can replace what the other wrote.
 
+- **T-LABEL-46. Who has a value in a private place.** A list and a field
+  declare the acting principal as their reader, and the values that people
+  store have no label of their own. One person, their agent and a second
+  person each add a row and write the field. Each person and their agent
+  read their own rows, and the field while they wrote it last. A person whom
+  the declaration also names by a role reads all of it. The same holds after
+  a restart, for a value given at the installation, and for one that a
+  handler gives to a new instance. A shared field that the same event writes
+  stays readable to everyone. A private fact cannot decide that another
+  person's value is replaced. The evaluator and the reference interpreter
+  store the same labels.
+
 ## Interfaces to other modules
 
 - [Pattern language](02-pattern-language.md) gives authors the types that
@@ -1358,7 +1389,8 @@ correspondence procedure, which is where its text and its proof belong.
 | Membership and order labels kept apart from value labels in a projection | Kept apart. What decided membership, joins, and order goes to the existence component (LABEL-36 to LABEL-38). |
 | Fields of a joined annotation keeping separate labels | They keep separate labels. |
 | Statements, acceptance rules, and private statements kept in the issuer's partition | A statement whose existence is confidential is stored in its issuer's partition (LABEL-44). |
-| A write that accompanies the creation of a row whose existence is confidential | Every write of the event that creates such a row carries the row's existence label. |
+| A write that accompanies the creation of a row whose existence is confidential | Every write of the event that creates such a row carries the row's existence label, without the clause that only the declaration of the row's place adds (LABEL-130). |
+| A declaration of readers that names the acting principal | A write stores it bound to the principal of the event, and a later reader does not take that place (LABEL-130, LABEL-131). The specification states it in §8.12.5 ([specs#173](https://github.com/commonfabric/specs/pull/173)). |
 | The canonical form of a joined label | The specification's canonical form, with the kinds of atom the kernel's table lists, exchange units first, kept as they are and not distributed (LABEL-62). |
 | `skip` on an aggregate | A schema permits `skip` for listings and for aggregates apart, and a `skip` aggregate is typed as possibly partial (LABEL-91). |
 | A member's fields read one member at a time | A collection of instances is a row-set read of its occurrences and one dereference per member, so one member the viewer may not read is shown as unavailable and does not refuse the list (DATA-70). |

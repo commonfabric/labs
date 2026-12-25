@@ -705,11 +705,27 @@ impl Machine<'_, '_, '_> {
         }
         let attempted = self.operation_label()?;
         // Prior field labels bound the observation of atomic admission.
+        let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
-                && !self.plan.replaces_unseen(key.relation, *field)
                 && let Some(previous) = previous_field_label(world, key, *field)
             {
+                if self.plan.replaces_unseen(key.relation, *field) {
+                    replaced.push((&world.rows[key].existence, previous));
+                } else {
+                    self.operand(previous)?;
+                }
+            }
+        }
+        // Whoever stored a replaced value finds it gone. That may tell them
+        // only what everybody who knows the row may know.
+        let decided = self.operation_label()?;
+        let mut told = true;
+        for (existence, _) in &replaced {
+            told &= self.labels.can_write_ids(&decided, existence)?;
+        }
+        if !told {
+            for (_, previous) in replaced {
                 self.operand(previous)?;
             }
         }

@@ -1113,9 +1113,9 @@ impl Machine<'_, '_, '_> {
         }
         let attempted = self.operation_label()?;
         // Prior field labels bound the observation of atomic admission.
+        let mut replaced = vec![];
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
-                && !self.plan.replaces_unseen(key.relation, *field)
                 && let Some(previous) = previous_field_label(self.snapshot, key, *field)
                     .cloned()
                     .or_else(|| {
@@ -1127,7 +1127,26 @@ impl Machine<'_, '_, '_> {
                             .map(|v| v.label.clone())
                     })
             {
-                self.operand(&previous)?;
+                let row = self.snapshot.rows.get(key);
+                if let Some(row) = row.or_else(|| self.overlay.fetched.get(key))
+                    && self.plan.replaces_unseen(key.relation, *field)
+                {
+                    replaced.push((row.existence.clone(), previous));
+                } else {
+                    self.operand(&previous)?;
+                }
+            }
+        }
+        // Whoever stored a replaced value finds it gone. That may tell them
+        // only what everybody who knows the row may know (LABEL-131).
+        let decided = self.operation_label()?;
+        let mut told = true;
+        for (existence, _) in &replaced {
+            told &= self.labels.can_write_ids(&decided, existence)?;
+        }
+        if !told {
+            for (_, previous) in &replaced {
+                self.operand(previous)?;
             }
         }
         self.branch_on()?;
@@ -1230,8 +1249,10 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    /// Adds the readers that the place declares through the acting person.
-    /// Admission comes first, so they do not limit the event's other writes.
+    /// Adds the readers that the place declares through the acting person
+    /// (LABEL-130). Admission comes first, so they do not limit the event's
+    /// other writes.
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/173
     fn keep_readers(
         &mut self,
         relation: RelationId,
