@@ -2505,9 +2505,7 @@ mod tests {
                 cache.project(&plan, viewer, &policy, &labels, image.sequenced(), None)?;
             let projection = &mut *projected;
             let session = fixture::baseline(&source).session;
-            let (session, _) = policy
-                .session(&session, 0, &projection.dictionary)
-                .unwrap();
+            let (session, _) = policy.session(&session, 0, &projection.dictionary).unwrap();
             let mut counts = EvalCounters::default();
             let output = Evaluator::new(
                 &plan,
