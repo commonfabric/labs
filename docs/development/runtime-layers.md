@@ -327,7 +327,6 @@ file as an argument, and a verb that has effects. Embedding is a reference in
 the template, and the templates are combined. Each person sees what they may
 read, and the author does not have to know where the other instance is.
 
-
 An operation has one implementation. If the runtime chooses between two by a
 property of the program or the session, the two differ somewhere, and a person
 meets the difference. Do not add a condition to such a choice. Repair the
