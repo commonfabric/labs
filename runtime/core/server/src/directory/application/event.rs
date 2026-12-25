@@ -1940,7 +1940,9 @@ impl Live {
     ) -> Result<([u8; 32], InstancePlan, HandlerId, Role), ReasonClass> {
         let nothing = ReasonClass::NotFound;
         let instance = m.instance.as_slice().try_into().map_err(|_| nothing)?;
-        let installed = self.instance_plan(peer, instance, branch).ok_or_else(|| nf())?;
+        let installed = self
+            .instance_plan(peer, instance, branch)
+            .ok_or_else(|| nf())?;
         let bound = HandlerId(m.handler);
         if peer.engine
             && !peer.verified.calls_export(m)
@@ -2389,11 +2391,7 @@ fn verb_access(
         let reads = roles::role(peer.session.principal, &members)
             .is_some_and(|role| role.min(peer.verified.cap()).can_read())
             && peer.verified.admits_space(&members);
-        return Err(if reads {
-            ReasonClass::SCOPE
-        } else {
-            nf()
-        });
+        return Err(if reads { ReasonClass::SCOPE } else { nf() });
     }
     Ok((handler, verb_role(plan, handler)))
 }
@@ -2508,9 +2506,7 @@ impl Execution<'_> {
         };
         let (peer, definition, required) = match input {
             Input::Verb(peer, m, required, _) => {
-                let definition = verified
-                    .session_handler(handler)
-                    .ok_or_else(|| nf())?;
+                let definition = verified.session_handler(handler).ok_or_else(|| nf())?;
                 if m.plan.is_some_and(|hash| hash != installed.hash.0) {
                     return declined(Disposition::PlanChanged);
                 }
@@ -3185,6 +3181,13 @@ impl Execution<'_> {
             && let Input::Verb(_, m, ..) = input
         {
             evaluator.gone = Some(&gone);
+            eprintln!(
+                "EVENT handler {} gone {} complete {:?} listed {}",
+                m.handler,
+                gone.len(),
+                complete,
+                values.lists.values().map(Vec::len).sum::<usize>()
+            );
             if template.is_none()
                 && m.owning_row.as_deref().is_some_and(|id| {
                     client::tab_lists::has_row(&values.lists, id)
@@ -5918,8 +5921,7 @@ impl super::Worker {
                 return Err(ReasonClass::NotFound.into());
             }
             installed.ui = Some(
-                Ui::load(store, &installed.plan, installed.hash, instance)
-                    .ok_or_else(|| nf())?,
+                Ui::load(store, &installed.plan, installed.hash, instance).ok_or_else(|| nf())?,
             );
             (handler, Role::Owner)
         } else {

@@ -1110,7 +1110,10 @@ impl BrowserBindings {
                 .session_handler(HandlerId(request.target.handler))
                 .is_none()
         {
-            return decline(ReasonClass::NotFound);
+            return decline({
+                eprintln!("NOTFOUND exec_core 1");
+                ReasonClass::NotFound
+            });
         }
         if refresh {
             let policy = self.policy(
@@ -1121,7 +1124,10 @@ impl BrowserBindings {
                 request.admitted_at_ms(),
             )?;
             let Some(demands) = self.event_demands(actor) else {
-                return decline(ReasonClass::NotFound);
+                return decline({
+                    eprintln!("NOTFOUND exec_core 2");
+                    ReasonClass::NotFound
+                });
             };
             let fields = views::session_fields(
                 plan,
@@ -1247,10 +1253,16 @@ impl BrowserBindings {
                 verified.hash(),
                 &request.target.instance,
             ) else {
-                return decline(ReasonClass::NotFound);
+                return decline({
+                    eprintln!("NOTFOUND exec_core 3");
+                    ReasonClass::NotFound
+                });
             };
             if !self.roots.can_read(actor) {
-                return decline(ReasonClass::NotFound);
+                return decline({
+                    eprintln!("NOTFOUND exec_core 4");
+                    ReasonClass::NotFound
+                });
             }
             if policy
                 .inputs
@@ -1358,7 +1370,10 @@ impl BrowserBindings {
                 .ok()
                 .or_else(|| created.get(&commonfabric_core_abi::Core::allocation_cause(bytes)?));
             let Some(owner) = owner else {
-                return unnamed(ReasonClass::NotFound);
+                return unnamed({
+                    eprintln!("NOTFOUND exec_core 5");
+                    ReasonClass::NotFound
+                });
             };
             Some(owner)
         } else {
@@ -1430,7 +1445,10 @@ impl BrowserBindings {
                 || !evaluator.may_name_owner(&id, dictionary)
         }) || !client::tab_lists::may_name(&evaluator, &values.lists, dictionary)
         {
-            return decline(ReasonClass::NotFound);
+            return decline({
+                eprintln!("NOTFOUND exec_core 6");
+                ReasonClass::NotFound
+            });
         }
         if rule.is_none() {
             evaluator.origin = EventOrigin::Session;
@@ -1475,7 +1493,12 @@ impl BrowserBindings {
                 value => match (evaluator.wish_refusal(input), value) {
                     (Some(refusal), _) => return finish(refusal),
                     (None, Ok(value)) => args.push(value),
-                    (None, Err(_)) => return decline(ReasonClass::NotFound),
+                    (None, Err(_)) => {
+                        return decline({
+                            eprintln!("NOTFOUND exec_core 7");
+                            ReasonClass::NotFound
+                        });
+                    }
                 },
             }
         }
