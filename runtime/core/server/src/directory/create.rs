@@ -1731,8 +1731,18 @@ fn remove_moved(root: &Path) -> HostResult<()> {
     Ok(())
 }
 
-/// Removes a directory with its files.
+/// Removes a directory that has moved away, with its files. An open that found
+/// the directory before the move can make its file after the removal has listed
+/// the others, and the directory is then not empty. Another pass removes such a
+/// file. No later open finds the directory, so few files can come.
 fn remove_tree(path: &Path) -> io::Result<()> {
+    const PASSES: usize = 8;
+    for _ in 1..PASSES {
+        match fs::remove_dir_all(path) {
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            result => return result,
+        }
+    }
     fs::remove_dir_all(path)
 }
 
