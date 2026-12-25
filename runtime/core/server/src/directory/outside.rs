@@ -4,7 +4,7 @@
 //! Every read begins in the turn. If it takes longer than its [`Share`], it
 //! starts again on a read-only copy of the space, which stays at one position
 //! ([`SpaceCopy::evaluate`]). The answer waits for the turn again. There,
-//! [`Evaluated::holds`] decides whether the person may still see what the copy
+//! [`Evaluated::verdict`] decides whether the person may still see what the copy
 //! showed. If a right has changed, nothing of the result is sent, and the view
 //! is evaluated again.
 
@@ -326,11 +326,18 @@ impl Outside {
             }
             Stage::Place(taken) => place = Some(taken),
             Stage::Evaluated(mut evaluated) => {
-                if evaluated.holds(live, peer, m) {
+                let verdict = evaluated.verdict(live, peer, m);
+                if verdict == Verdict::Holds {
                     evaluated.compare(live, peer, m, options);
                     return Step::Answer(Box::new(evaluated.found));
                 }
                 if self.restarts == RESTARTS {
+                    if verdict == Verdict::Late {
+                        // The evaluation can take longer than what it shows is
+                        // right, for example the current second.
+                        again_in_turn("a time limit passed during each evaluation");
+                        return Self::to_the_end(left, evaluate);
+                    }
                     return Step::Busy;
                 }
                 self.restarts += 1;
@@ -626,10 +633,21 @@ fn installed_at(
     read.ok()
 }
 
+/// Whether the result of a copy can be sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Verdict {
+    /// Whatever the person could read when the copy was made they can read now.
+    Holds,
+    /// A right changed.
+    Changed,
+    /// No right changed, but what the view shows has expired.
+    Late,
+}
+
 impl Evaluated {
     /// Reads what commits did to the rights of the result, so that the turn has
     /// little of it left to read. What this finds is never a yes: the turn does
-    /// all of [`Self::holds`].
+    /// all of [`Self::verdict`].
     fn follow(&mut self, directory: &Shared, space: SpaceId) {
         let Some(readers) = directory.readers(space) else {
             return;
@@ -650,17 +668,25 @@ impl Evaluated {
         }
     }
 
-    /// Whether the person may have the result now: whatever they could read when
-    /// the copy was made they can still read. The caller holds the turn, so that
-    /// no commit comes between this and the answer.
-    fn holds(&mut self, live: &Live, peer: &Peer, m: &SubscribeMessage) -> bool {
+    /// Whether the person may have the result now. The caller holds the turn, so
+    /// that no commit comes between this and the answer.
+    fn verdict(&mut self, live: &Live, peer: &Peer, m: &SubscribeMessage) -> Verdict {
         let now = crate::lifecycle::now();
+        if !self.may_read(live, peer, m, now) {
+            return Verdict::Changed;
+        }
         let read = self.found.application();
+        if read.is_some_and(|read| read.expiry.passed((now / 1000) as i64)) {
+            return Verdict::Late;
+        }
+        Verdict::Holds
+    }
+
+    fn may_read(&mut self, live: &Live, peer: &Peer, m: &SubscribeMessage, now: u64) -> bool {
         if self.restores != (live.generation, live.journal_gap_gen)
             || !peer.active()
             || peer.verified.live(now).is_err()
             || access(live, peer) != self.rights.access
-            || read.is_some_and(|read| read.expiry.passed((now / 1000) as i64))
         {
             return false;
         }

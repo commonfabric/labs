@@ -469,12 +469,13 @@ A view is in one of three states.
   plans, the instances that the view reads and their bindings, the time limits
   of its rows, and the labels of the rows that commits have changed since the
   position of the copy. Otherwise the result is dropped, and the view is
-  evaluated again, three times at most and then answered `busy`. A commit that
-  changes only values does not repeat the evaluation, whose answer names the
-  position that it shows. A view that reads another space, a person's Home or
-  the images of another server is evaluated in the turn, and so is one that
-  the copy cannot evaluate. A space has one copy at a time, and all copies
-  together occupy at most half of the threads that serve requests.
+  evaluated again, three times at most and then answered `busy`, or evaluated
+  in the turn if only a time limit passed. A commit that changes only values
+  does not repeat the evaluation, whose answer names the position that it
+  shows. A view that reads another space, a person's Home or the images of
+  another server is evaluated in the turn, and so is one that the copy cannot
+  evaluate. A space has one copy at a time, and all copies together occupy at
+  most half of the threads that serve requests.
 - **VIEW-42.** A relation with no maintained view, no derived relation, and
   no rule costs a write nothing beyond its row.
 - **VIEW-43.** Parked views are kept in a cache bounded in bytes, and the

@@ -435,6 +435,28 @@ fn a_view_whose_rights_change_each_time_is_busy() -> HostResult<()> {
     Ok(())
 }
 
+/// A view can show the current second and take longer than that.
+#[test]
+fn a_view_that_expires_during_each_evaluation_is_evaluated_in_the_turn() -> HostResult<()> {
+    let mut fixture = fixture()?;
+    let before = fixture.in_the_turn()?;
+    let (copies, answer) = fixture.outside(|fixture, step| {
+        let mut resumed = fixture.evaluate(step);
+        if let Some(Resumed {
+            stage: Stage::Evaluated(evaluated),
+            ..
+        }) = &mut resumed
+        {
+            let (demand, _) = evaluated.found.demand.as_mut().unwrap();
+            demand.application.as_mut().unwrap().expiry = application::ProviderExpiry(Some(1));
+        }
+        Ok(resumed)
+    })?;
+    assert_eq!(copies, usize::from(RESTARTS) + 1);
+    assert_eq!(answer, Some(before));
+    Ok(())
+}
+
 /// A copy can lack what a view needs, and a commit can end it.
 #[test]
 fn a_view_that_a_copy_cannot_show_is_evaluated_in_the_turn() -> HostResult<()> {
