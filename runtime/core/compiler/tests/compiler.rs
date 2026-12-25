@@ -903,19 +903,29 @@ fn a_changed_contract_keeps_its_ids_without_a_decision() {
 }
 
 #[test]
-fn only_contracts_that_changed_together_need_a_decision() {
-    let lock = initial(&contracts(&[('a', &["send"], &[]), ('b', &["send"], &[])]));
-    let next = contracts(&[('c', &["send"], &[]), ('d', &["send"], &[])]);
-    let names = |digits: [char; 2]| digits.map(contract).to_vec();
-    assert_eq!(
-        reconciled(LockMode::Update, Some(&lock), &next, &[]),
-        Err(LockError::Ambiguous {
-            section: "exports".into(),
-            missing: names(['a', 'b']),
-            added: names(['c', 'd']),
-        })
-    );
-    // One decision leaves one contract on each side.
+fn contracts_that_changed_together_need_no_decision() {
+    let member = |digit| format!("member:Page.peer.{}", contract(digit));
+    let declared = |digits: [char; 2]| {
+        let mut all = contracts(&digits.map(|digit| (digit, &["send"][..], &["note"][..])));
+        all.exports.extend(digits.map(member));
+        all
+    };
+    let lock = initial(&declared(['a', 'b']));
+    let next = declared(['c', 'd']);
+    let (saved, _) = reconciled(LockMode::Update, Some(&lock), &next, &[]).unwrap();
+    let mut retired: Vec<_> = ['a', 'b']
+        .into_iter()
+        .flat_map(|digit| [contract(digit), member(digit)])
+        .map(|name| lock.exports.active[&name])
+        .collect();
+    retired.sort();
+    assert_eq!(saved.exports.retired, retired);
+    assert_eq!(saved.exports.active["show"], lock.exports.active["show"]);
+    assert_eq!(saved.handlers.retired.len(), 4);
+    assert_eq!(saved.policies.retired.len(), 2);
+
+    // An author can still say which one continues which. That leaves one
+    // contract on each side.
     let edits = Edits {
         renames: vec![(contract('a'), contract('d'))],
         ..Default::default()
@@ -1016,13 +1026,11 @@ fn an_author_can_change_the_type_of_an_instance_without_a_decision() {
 
     // The name of a type changes with each type inside it.
     let mut next = page(&nested.replace("name:string", "name:string;note:string"));
-    next.lock = Some(two);
+    next.lock = Some(two.clone());
     next.lock_mode = LockMode::Update;
-    let error = rejected(&next);
-    let expected = "confirm renames or retirements in exports (missing [\"interface:";
-    assert!(error.message.starts_with(expected), "{}", error.message);
-    let explained = "A type has several of them if it contains another such type";
-    assert!(error.message.ends_with(explained), "{}", error.message);
+    let saved = numbers(&lock(&next));
+    assert_eq!(saved.len(), 2);
+    assert!(numbers(&two).iter().all(|id| !saved.contains(id)));
 }
 
 #[test]

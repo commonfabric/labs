@@ -408,7 +408,9 @@ fn mount(
             let assets = source.assets(hash)?;
             let asset = assets.entries.get(&hash)?;
             let provider = asset.installed.verified();
-            if !host.accepts_mount(*interface, &provider) || !query.parameters.is_empty() {
+            // The view of an instance reads nothing through the page's interface,
+            // which can ask for more than the instance gives.
+            if !query.parameters.is_empty() {
                 return None;
             }
             if query.name.current.index_key() != b"[UI]" {

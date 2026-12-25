@@ -436,9 +436,10 @@ fn a_field_becomes_optional_where_a_stored_reference_names_its_row() {
     assert!(report.changes.is_empty(), "{report:?}");
 }
 
-/// Another pattern can supply the instance or the list that such a field holds.
+/// Another pattern can supply the instance or the list that such a field holds. Each use
+/// of an instance checks its contract (XSPACE-37). Nothing checks the rows of a list again.
 #[test]
-fn what_another_stored_reference_names_has_to_be_as_before() {
+fn the_rows_of_a_stored_list_have_to_be_as_before() {
     let shown = InterfaceId(0);
     let next = links(&[(3, LockScope::Fields(R), Some("g"))]);
     let instance = [TypeDef::Reference {
@@ -452,7 +453,11 @@ fn what_another_stored_reference_names_has_to_be_as_before() {
             kind: RefKind::Collection { row_type: ADDED },
         },
     ];
-    for (added, link) in [(&instance[..], ADDED), (&list[..], TypeId(7))] {
+    let changed = Err(IncompatibleTypeWithoutMigration(Target::Field(LINKS, LINK)));
+    for (added, link, refused) in [
+        (&instance[..], ADDED, None),
+        (&list[..], TypeId(7), Some(changed)),
+    ] {
         let holder = |rows: &[(FieldId, FieldType)]| {
             let mut p = linked(rows, added, link);
             p.interface.requires.insert(
@@ -477,11 +482,11 @@ fn what_another_stored_reference_names_has_to_be_as_before() {
         let a = holder(&[(F, field(INT))]);
         let b = holder(&[(F, field(INT)), (G, optional(BOOL))]);
         assert!(compare(&a, &a, &links(&[]), &links(&[])).is_ok());
-        assert_eq!(
-            compare(&a, &b, &links(&[]), &next),
-            Err(IncompatibleTypeWithoutMigration(Target::Field(LINKS, LINK))),
-            "{added:?}"
-        );
+        let result = compare(&a, &b, &links(&[]), &next);
+        match refused {
+            Some(refused) => assert_eq!(result, refused, "{added:?}"),
+            None => assert!(result.is_ok(), "{added:?}: {result:?}"),
+        }
     }
 }
 
@@ -860,6 +865,51 @@ fn type_identity_uses_the_verified_shape_across_separate_type_tables() {
     stored(&mut b, &[(F, field(INT))]);
     assert_eq!(
         compare(&a, &b, &lock, &lock),
+        Err(IncompatibleTypeWithoutMigration(FIELD))
+    );
+}
+
+/// XSPACE-37. A stored reference says which instance or pattern it names. Each use of it
+/// checks the contract, so the next version can declare another one.
+#[test]
+fn a_stored_reference_can_have_another_contract_in_the_next_version() {
+    let interface = InterfaceId(8);
+    let instance = RefKind::Instance { interface };
+    let pattern = RefKind::PatternRef { interface };
+    let with = |kind: &RefKind, output: Option<&str>| {
+        let mut plan = plan();
+        let outputs = output.map(|output| {
+            let field = ContractField {
+                name: name(output),
+                ty: field(INT),
+            };
+            (ExportFieldId(9), field)
+        });
+        let contract = MinimumInterface {
+            inputs: Default::default(),
+            outputs: outputs.into_iter().collect(),
+            queries: Default::default(),
+            verbs: Default::default(),
+            allow_skip: false,
+        };
+        plan.interface.requires.insert(interface, contract);
+        plan.types.push(TypeDef::Reference { kind: kind.clone() });
+        stored(&mut plan, &[(F, field(TypeId(3)))]);
+        plan
+    };
+    let lock = lock(&[]);
+    for kind in [&instance, &pattern] {
+        for (before, after) in [(None, Some("title")), (Some("title"), Some("text"))] {
+            let (before, after) = (with(kind, before), with(kind, after));
+            assert_eq!(
+                compare(&before, &after, &lock, &lock).unwrap(),
+                UpgradePlan::default()
+            );
+        }
+    }
+    let (instance, pattern) = (with(&instance, None), with(&pattern, None));
+    assert_eq!(
+        compare(&instance, &pattern, &lock, &lock),
         Err(IncompatibleTypeWithoutMigration(FIELD))
     );
 }

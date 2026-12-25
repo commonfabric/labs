@@ -31,7 +31,7 @@ impl<'a> Schema<'a> {
         let mut seen = TypePairs::new();
         compatible_unless(
             &mut seen,
-            None,
+            References::Whole,
             self.budget,
             (self.plan, local),
             (imported, remote),
@@ -164,16 +164,29 @@ fn compatible(
 ) -> Check<bool> {
     let mut seen = TypePairs::new();
     let (local, remote) = ((plan, local), (imported, remote));
-    compatible_unless(&mut seen, None, budget, local, remote, true)
+    compatible_unless(&mut seen, References::Whole, budget, local, remote, true)
+}
+
+/// How a comparison treats references.
+#[derive(Clone, Copy)]
+pub(super) enum References<'a> {
+    /// Everything that a reference names is compared.
+    Whole,
+    /// A stored field holds the reference. One to a stored row fits by the
+    /// relation of that row. Each use of an instance or a pattern checks what
+    /// it needs of it (XSPACE-37).
+    Stored(&'a RowOwners),
+    /// Another pattern can supply the types that a stored reference names, so
+    /// a row there is compared. Instances and patterns are checked at each use.
+    Supplied,
 }
 
 /// Compares two types, apart from the pairs in `accepted`. The pairs it
-/// compares are added there, also when it does not accept them all. With
-/// `owners`, a reference to a stored row fits by the relation of that row. The
-/// names of record fields count only if `named` is set.
+/// compares are added there, also when it does not accept them all. The names
+/// of record fields count only if `named` is set.
 pub(super) fn compatible_unless(
     accepted: &mut TypePairs,
-    owners: Option<&RowOwners>,
+    references: References<'_>,
     budget: &schema::Budget,
     (plan, local): (&ExecutablePlan, TypeId),
     (imported, remote): (&ExecutablePlan, TypeId),
@@ -204,7 +217,9 @@ pub(super) fn compatible_unless(
             .types
             .get(remote.0 as usize)
             .ok_or(UnknownType(remote))?;
-        if !shape(owners, budget, plan, local, imported, remote, &mut pairs)? {
+        if !shape(
+            references, budget, plan, local, imported, remote, &mut pairs,
+        )? {
             return Ok(false);
         }
     }
@@ -212,7 +227,7 @@ pub(super) fn compatible_unless(
 }
 
 fn shape(
-    owners: Option<&RowOwners>,
+    references: References<'_>,
     budget: &schema::Budget,
     plan: &ExecutablePlan,
     local: &TypeDef,
@@ -258,10 +273,28 @@ fn shape(
         (TypeDef::Row { fields: l }, TypeDef::Row { fields: r }) => {
             return Ok(fields(l, r, pairs));
         }
+        (
+            TypeDef::Reference {
+                kind: RefKind::Instance { .. },
+            },
+            TypeDef::Reference {
+                kind: RefKind::Instance { .. },
+            },
+        )
+        | (
+            TypeDef::Reference {
+                kind: RefKind::PatternRef { .. },
+            },
+            TypeDef::Reference {
+                kind: RefKind::PatternRef { .. },
+            },
+        ) if !matches!(references, References::Whole) => {}
         (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
-            return match owners {
-                Some(owners) => stored_reference(owners, budget, plan, l, imported, r, pairs),
-                None => reference(budget, plan, l, imported, r, pairs),
+            return match references {
+                References::Stored(owners) => {
+                    stored_reference(owners, budget, plan, l, imported, r, pairs)
+                }
+                _ => reference(budget, plan, l, imported, r, pairs),
             };
         }
         // Effect-vector provenance is local to the sink that produced it.
@@ -323,7 +356,8 @@ fn stored_reference(
         return Ok(false);
     }
     for (l, r) in named {
-        if !compatible_unless(&mut seen, None, budget, (plan, l), (imported, r), true)? {
+        let (l, r) = ((plan, l), (imported, r));
+        if !compatible_unless(&mut seen, References::Supplied, budget, l, r, true)? {
             return Ok(false);
         }
     }
@@ -664,6 +698,15 @@ impl PlanSchema<'_> {
         self.slot_members(contract, provider, None)
     }
 
+    /// Whether the provider gives a field of an interface, or this plan can do
+    /// without it.
+    pub fn gives_field(&self, field: &ContractField, provider: &PlanSchema<'_>) -> bool {
+        field.ty.optional
+            || matches!(self.types[field.ty.ty.0 as usize], TypeDef::Optional { .. })
+            || self.field_result(field, provider).is_some()
+            || self.copies_field(field, provider)
+    }
+
     fn slot_members(
         &self,
         contract: &MinimumInterface,
@@ -673,8 +716,7 @@ impl PlanSchema<'_> {
         let forwarded =
             |name: &ExportName| inherited.filter(|_| !provider.interface.declares_member(name));
         contract.outputs.values().all(|f| {
-            f.ty.optional
-                || matches!(self.types[f.ty.ty.0 as usize], TypeDef::Optional { .. })
+            self.gives_field(f, provider)
                 || forwarded(&f.name).is_some_and(|m| {
                     m.outputs.values().any(|p| {
                         p.name.accepts(&f.name)
@@ -682,8 +724,6 @@ impl PlanSchema<'_> {
                             && self.forwarded_field(f, provider, p)
                     })
                 })
-                || self.field_result(f, provider).is_some()
-                || self.copies_field(f, provider)
         }) && contract.queries.values().all(|query| {
             // Row contracts belong to template mounts and durable queries.
             // Only a value-returning method calls an output on the provider.
@@ -901,10 +941,12 @@ impl<'a> StoredTypes<'a> {
     }
 
     /// Checks that a value stored in a field of type `before` can be read as `after`.
+    /// The contract of an instance or a pattern that the value refers to can be
+    /// another one.
     pub fn accepts(&self, before: TypeId, after: TypeId) -> bool {
         compatible_unless(
             &mut TypePairs::new(),
-            Some(&self.owners),
+            References::Stored(&self.owners),
             &schema::Budget::default(),
             (self.old.plan, before),
             (self.new.plan, after),
