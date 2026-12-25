@@ -987,6 +987,7 @@ pub(crate) fn captured_world(
         rows: Default::default(),
         tombstones: parent.tombstones.clone(),
         partial: parent.partial,
+        held: Default::default(),
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),
         omitted: Default::default(),
