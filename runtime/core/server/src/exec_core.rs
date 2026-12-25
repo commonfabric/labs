@@ -3249,7 +3249,7 @@ impl Bindings for BrowserBindings {
                     self.peers.remove(&actor.id);
                 }
                 diagnostics::subscription(&request, "subscribe", &*error);
-                ViewReply::Refusal(Refusal::Refused)
+                ViewReply::Refusal(diagnostics::refusal(&*error))
             }
         })
     }
@@ -3265,7 +3265,7 @@ impl Bindings for BrowserBindings {
         let Ok(delivery_time) = policy_time(read.sequencer) else {
             return Ok(ViewReply::Refusal(Refusal::Refused));
         };
-        let Ok(delivery) = self.refresh(
+        let delivery = match self.refresh(
             actor.id,
             read.sequencer,
             read.labels,
@@ -3275,8 +3275,9 @@ impl Bindings for BrowserBindings {
             &[],
             read.worlds,
             &mut Vec::new(),
-        ) else {
-            return Ok(ViewReply::Refusal(Refusal::Refused));
+        ) {
+            Ok(delivery) => delivery,
+            Err(error) => return Ok(ViewReply::Refusal(diagnostics::refusal(&*error))),
         };
         let demand = self
             .peers
