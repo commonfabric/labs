@@ -1236,8 +1236,14 @@ type State = { round: Default<number, 47>; items: Default<Item[], []>; notes: De
 const add = handler<{ round: number; text: string }, State>((e, s) => {
   s.items.push({ title: `${e.round} ${e.text}`, done: false });
 });
-const rename = handler<{ item: Item; title: string }, State>((e, s) => { e.item.title = e.title; });
-const tick = handler<{ item: Item; done: boolean }, State>((e, s) => { e.item.done = e.done; });
+const rename = handler<{ item: Item; title: string }, State>((e, s) => {
+  const row = s.items.find((r) => r === e.item);
+  if (row !== undefined) row.title = e.title;
+});
+const tick = handler<{ item: Item; done: boolean }, State>((e, s) => {
+  const row = s.items.find((r) => r === e.item);
+  if (row !== undefined) row.done = e.done;
+});
 const next = handler<void, State>((_, s) => { s.round = s.round + 1; });
 export default pattern((s: PatternState<State>) => {
   const send = add(s);
