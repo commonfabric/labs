@@ -339,6 +339,9 @@ async fn a_merge_reads_nothing_that_only_the_merging_session_was_lent() {
     merge(&mut desk, branch, 1).await;
     assert!(gets(&mut desk, app.address, "titles", None, "nobody").await);
     assert!(!gets(&mut desk, app.address, "titles", None, "Ada").await);
+    // The session's own press reads for person 1.
+    press(&mut desk, app.address, "add").await;
+    assert!(gets(&mut desk, app.address, "titles", None, "Ada").await);
     desk.server.stop().await;
 }
 
