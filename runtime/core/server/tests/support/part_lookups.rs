@@ -187,9 +187,10 @@ pub(super) async fn send(
     message.plan = Some(described.plan_hash.0);
     loop {
         let reply = invoke(caller, message.clone()).await;
-        match reply.outcomes[0].kind {
+        match &reply.outcomes[0].kind {
             Outcome::Busy { retry_after_ms } => {
-                tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+                let wait = std::time::Duration::from_millis((*retry_after_ms).into());
+                tokio::time::sleep(wait).await;
             }
             Outcome::Committed { .. } => return None,
             Outcome::Refused { reason } | Outcome::Rejected { reason } => {
