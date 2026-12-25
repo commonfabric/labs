@@ -133,6 +133,17 @@ impl FailedRead {
         });
         Self::after(self.refusal, read)
     }
+
+    /// The same for a source that shares the reader's dictionary.
+    fn beside(self, labels: &mut LabelDictionary, audience: &TimedLabel) -> Self {
+        let read = self.label.and_then(|label| {
+            let label = label.unwrap_or_else(|| labels.public());
+            labels
+                .join_ids(&label, audience)
+                .map_err(|_| Refusal::Refused)
+        });
+        Self::after(self.refusal, read)
+    }
 }
 
 /// Reads a window of an array the reader already holds whole. A mounted child
@@ -210,6 +221,7 @@ pub struct QuerySource {
     session: Session,
     labels: Option<RefCell<LabelDictionary>>,
     audience: TimedLabel,
+    direct: bool,
     indexes: RefCell<crate::runtime::ProviderIndexes>,
 }
 
@@ -230,6 +242,35 @@ fn join(
     labels.join_ids(a, b).map_err(|_| Refusal::Refused)
 }
 
+/// Whether the reader gets a new value, with fields selected from this one. Of a
+/// union, the case that the value has decides.
+fn selects(shape: &Translation, value: &Value) -> bool {
+    match (shape, value) {
+        (Translation::Union(cases), Value::Union { tag, payload }) => cases
+            .get(tag)
+            .is_none_or(|case| selects(case, &payload.value)),
+        (Translation::Optional(ty) | Translation::OptionalColumn(ty), Value::Some(inner)) => {
+            selects(ty, &inner.value)
+        }
+        _ => shape.selects_fields(),
+    }
+}
+
+/// Adds the label of what the read of a value depended on. The value itself
+/// keeps its integrity, unless it is a new one with selected fields (LABEL-116).
+fn read(
+    labels: &mut LabelDictionary,
+    shape: &Translation,
+    value: &Datum,
+    observation: &TimedLabel,
+) -> Result<TimedLabel, Refusal> {
+    if selects(shape, &value.value) {
+        join(labels, &value.label, observation)
+    } else {
+        cfc::observe(labels, &value.label, observation)
+    }
+}
+
 fn read_label(value: &Datum, labels: &mut LabelDictionary) -> Result<TimedLabel, Refusal> {
     value.joined_label(labels).map_err(|_| Refusal::Refused)
 }
@@ -244,6 +285,11 @@ fn translate(
     let data = match (shape, &*value.value) {
         (Translation::Copy, _)
         | (Translation::Optional(_) | Translation::OptionalColumn(_), Value::Undefined) => {
+            return Ok(value.clone());
+        }
+        (Translation::Union(cases), Value::Union { tag, .. })
+            if matches!(cases.get(tag), Some(Translation::Copy)) =>
+        {
             return Ok(value.clone());
         }
         (_, Value::Reason(reason)) => Value::Reason(*reason),
@@ -293,7 +339,7 @@ fn translate(
                         let mut value =
                             translate(next.unwrap_or(v), &column.value, labels, remaining)?;
                         if next.is_some() {
-                            value.label = join(labels, &value.label, &v.label)?;
+                            value.label = read(labels, &column.value, &value, &v.label)?;
                         }
                         result.insert(column.target, value);
                     }
@@ -368,15 +414,17 @@ fn window_result(
         values: Vec::with_capacity(rows),
         failed: None,
     };
-    let result = match floor {
-        Some(floor) => selection.observe(floor, labels),
-        None => Ok(()),
-    }
-    .and_then(|()| selection.fill(shape, output, labels, remaining, window))
-    .and_then(|()| selection.finish(shape.sequence || window.is_some(), labels));
+    let result = selection
+        .fill(shape, output, labels, remaining, window)
+        .and_then(|()| selection.finish(shape, window.is_some(), floor, labels));
     result.map_err(|refusal| {
         let label = join_nested_labels(selection.membership, &selection.values, labels);
-        FailedRead::within(refusal, label.map_err(|_| Refusal::Refused))
+        let label = label.map_err(|_| Refusal::Refused);
+        let label = label.and_then(|label| match floor {
+            Some(floor) => join(labels, &label, floor),
+            None => Ok(label),
+        });
+        FailedRead::within(refusal, label)
     })
 }
 
@@ -394,12 +442,32 @@ impl Selection {
         Ok(())
     }
 
-    fn finish(&mut self, sequence: bool, labels: &mut LabelDictionary) -> Result<Datum, Refusal> {
+    fn finish(
+        &mut self,
+        shape: &MemberResult,
+        windowed: bool,
+        floor: Option<&TimedLabel>,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
+        let element = match &shape.value {
+            // A window of one array has its items as the values.
+            Translation::Array(element) if windowed && !shape.sequence => &**element,
+            shape => shape,
+        };
         // The caller reads the whole list, so each value has the label of all rows.
         for value in &mut self.values {
-            value.label = join(labels, &value.label, &self.membership)?;
+            value.label = read(labels, element, value, &self.membership)?;
+            if let Some(floor) = floor {
+                value.label = match selects(element, &value.value) {
+                    true => join(labels, &value.label, floor)?,
+                    false => cfc::declare(labels, &value.label, floor)?,
+                };
+            }
         }
-        if sequence {
+        if shape.sequence || windowed {
+            if let Some(floor) = floor {
+                self.observe(floor, labels)?;
+            }
             let values = std::mem::take(&mut self.values);
             return Ok(Datum::new(
                 list(values, self.failed),
@@ -480,7 +548,7 @@ impl Selection {
                 }
             }
             let mut value = self.translate(source, &shape.value, labels, remaining)?;
-            value.label = join(labels, &value.label, &row.record.label)?;
+            value.label = read(labels, &shape.value, &value, &row.record.label)?;
             if shape.sequence {
                 value.set_occurrence(row.id, self.values.len() as u64);
             }
@@ -551,12 +619,16 @@ pub(crate) struct Answer {
 }
 
 impl QuerySource {
+    /// `audience` is the label of whatever the source answers. `direct` says
+    /// that it tells only who may read the source, and not also which instance
+    /// a private input names.
     pub fn new(
         plan: Rc<dyn SourcePlan>,
         world: World,
         session: Session,
         labels: Option<LabelDictionary>,
         audience: TimedLabel,
+        direct: bool,
     ) -> Self {
         Self {
             plan,
@@ -564,6 +636,7 @@ impl QuerySource {
             session,
             labels: labels.map(RefCell::new),
             audience,
+            direct,
             indexes: Default::default(),
         }
     }
@@ -697,7 +770,7 @@ impl QuerySource {
                 .map_err(FailedRead::unread)?;
             evaluate(arg, &mut dictionary)
                 .and_then(|(value, bytes)| {
-                    let plain = crate::across::unrestricted(&value, &dictionary);
+                    let plain = self.direct && crate::across::unrestricted(&value, &dictionary);
                     transfer_observing(&value, &dictionary, labels, &self.audience)
                         .map(|value| (value, bytes, plain))
                         .map_err(|refusal| {
@@ -706,7 +779,11 @@ impl QuerySource {
                 })
                 .map_err(|failed| failed.across(&dictionary, labels, &self.audience))?
         } else {
-            let (value, bytes) = evaluate(argument, labels)?;
+            let (mut value, bytes) = evaluate(argument, labels)
+                .map_err(|failed| failed.beside(labels, &self.audience))?;
+            value.label = labels
+                .observe(&value.label, &self.audience)
+                .map_err(|_| FailedRead::after(Refusal::Refused, Err(Refusal::Refused)))?;
             (value, bytes, false)
         };
         if cfc::readable(&value, reader.session.clearance(), labels) != Ok(true) {
@@ -728,9 +805,32 @@ mod tests {
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
     use commonfabric_core_ir::identity::Id;
-    use commonfabric_core_kernel::{Atom, Clearance, MemoPosition, make_principal};
+    use commonfabric_core_kernel::{Atom, Clearance, Label, MemoPosition, make_principal};
     use commonfabric_core_oplib::collections::MAX_VALUE_BYTES;
     use commonfabric_core_verify::MemberColumn;
+
+    #[test]
+    fn a_failed_read_has_the_audience_of_its_source() {
+        let mut labels = LabelDictionary::new();
+        let audience = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                integrity: vec![],
+            })
+            .unwrap();
+        let public = labels.public();
+        for failed in [
+            FailedRead::unread(Refusal::Limit),
+            FailedRead::after(Refusal::Limit, Ok(public)),
+        ] {
+            let failed = failed.beside(&mut labels, &audience);
+            assert_eq!(failed.refusal, Refusal::Limit);
+            assert_eq!(failed.label, Ok(Some(audience.clone())));
+        }
+        let unknown = FailedRead::after(Refusal::Refused, Err(Refusal::Refused));
+        let unknown = unknown.beside(&mut labels, &audience);
+        assert_eq!(unknown.label, Err(Refusal::Refused));
+    }
 
     #[test]
     fn an_optional_array_column_distinguishes_absence_from_a_present_empty_array() {
@@ -768,6 +868,105 @@ mod tests {
                 );
             } else {
                 assert!(matches!(&*projected.value, Value::Undefined));
+            }
+        }
+    }
+
+    // The provider chose the rows, and the reader reads all of them. Both
+    // restrict who may read a value, and neither changes what is known about it.
+    // A record with some of the fields is another value.
+    #[test]
+    fn a_value_of_another_instance_keeps_its_integrity_when_it_is_read_whole() {
+        use commonfabric_core_kernel::{IntegrityAtom, Label};
+        let mut labels = LabelDictionary::new();
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "ada".into(),
+            message_id: None,
+        };
+        let represents = IntegrityAtom::RepresentsPrincipal {
+            subject: "ada".into(),
+        };
+        let evidence = Label {
+            confidentiality: vec![],
+            integrity: vec![author, represents],
+        };
+        let evidence = labels.intern(evidence).unwrap();
+        let integrity = labels.resolve(&evidence).unwrap().integrity().to_vec();
+        let [chosen, listed, declared] = ["chosen", "listed", "declared"].map(|reader| {
+            let label = Label {
+                confidentiality: vec![vec![Atom::User(reader.into())]],
+                integrity: vec![],
+            };
+            labels.intern(label).unwrap()
+        });
+        let row = |n: u8, tag: Option<u32>| {
+            let name = Datum::new(Value::Text("Ada".into()), evidence.clone());
+            let person = Value::Record([(0, name.clone()), (1, name)].into());
+            let mut person = Datum::new(person, evidence.clone());
+            if let Some(tag) = tag {
+                let payload = person;
+                person = Datum::new(Value::Union { tag, payload }, evidence.clone());
+            }
+            OutputRow {
+                id: Id::from_bytes([n; 32]),
+                record: Datum::new(Value::Record([(7, person)].into()), chosen.clone()),
+                order: Rc::new(crate::runtime::QueryOrder::Ordinal(n.into())),
+            }
+        };
+        let whole = Translation::Copy;
+        let selected = Translation::Record(vec![MemberColumn {
+            source: 0,
+            target: 0,
+            optional: false,
+            value: Translation::Copy,
+        }]);
+        // The reader names every field of the first case and one of the second.
+        let either = Translation::Union([(0, whole.clone()), (1, selected.clone())].into());
+        for (sequence, wrap, value, tag, kept) in [
+            (true, false, &whole, None, true),
+            (false, false, &whole, None, true),
+            (false, true, &whole, None, true),
+            (true, false, &selected, None, false),
+            (false, false, &selected, None, false),
+            (true, false, &either, Some(0), true),
+            (false, false, &either, Some(0), true),
+            (true, false, &either, Some(1), false),
+            (false, false, &either, Some(1), false),
+        ] {
+            let shape = MemberResult {
+                view: ViewId(0),
+                sequence,
+                wrap,
+                column: Some(FieldId(7)),
+                value: value.clone(),
+            };
+            let output = QueryOutput {
+                rows: (0..if sequence { 2 } else { 1 })
+                    .map(|n| row(n, tag))
+                    .collect(),
+                existence: listed.clone(),
+                cursors: Default::default(),
+            };
+            let floor = Some(&declared);
+            let result = result(&shape, &output, floor, &mut labels, &mut 20).unwrap();
+            let people = match &*result.value {
+                Value::Array(items) => items.clone(),
+                Value::Some(person) => vec![person.clone()],
+                _ => vec![result],
+            };
+            assert_eq!(people.len(), output.rows.len());
+            for person in people {
+                let label = labels.resolve(&person.label).unwrap();
+                assert_eq!(label.integrity(), if kept { &*integrity } else { &[] });
+                assert_eq!(label.confidentiality().len(), 3, "{label:?}");
+                let person = match &*person.value {
+                    Value::Union { payload, .. } => payload,
+                    _ => &person,
+                };
+                let Value::Record(fields) = &*person.value else {
+                    panic!("expected a record")
+                };
+                assert_eq!(fields[&0].label, evidence);
             }
         }
     }
@@ -1214,6 +1413,7 @@ export const Page = pattern((s: PatternState<{card: InstanceRef<Card>}>) => ({
             session.clone(),
             None,
             public.clone(),
+            true,
         );
         let reader = reader.verified();
         let contract = reader.interface.requires.values().next().unwrap();

@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{Clearance, LabelDictionary, Recipient, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
@@ -374,7 +374,9 @@ impl World {
 pub struct EmbeddingBinding {
     pub model: [u8; 32],
     pub dimension: usize,
-    pub ceiling: TimedLabel,
+    pub recipient: Recipient,
+
+    /// What an answer of the service carries as evidence.
     pub response: TimedLabel,
 }
 
@@ -461,7 +463,8 @@ impl ReferenceRead {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 pub enum ArraySource {
-    Member(Id, InterfaceId, ExportFieldId),
+    /// A member of an instance that an input names, and the label of the input.
+    Member(Id, InterfaceId, ExportFieldId, TimedLabel),
     /// A member of an instance that a parent passed. The value also has the
     /// label of the choice of that instance.
     Passed(Id, Datum),
@@ -565,6 +568,9 @@ pub struct World {
     pub context: PlanTable<ContextValue, Datum>,
     pub reasons: PlanTable<ParameterId, Datum>,
     pub destinations: PlanTable<Destination, WritePolicy>,
+
+    /// Who learns what the service of an effect receives.
+    pub services: PlanTable<EffectId, Recipient>,
     pub integrity: Versioned<PlanTable<PolicyId, Clearance>>,
 }
 
@@ -816,6 +822,31 @@ impl RowKey {
 }
 
 impl World {
+    /// The label of what a read of a stored field observes, or `None` if the
+    /// snapshot does not hold the field.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stored_label(
+        &self,
+        key: &RowKey,
+        field: FieldId,
+        labels: &mut LabelDictionary,
+    ) -> Result<Option<TimedLabel>, crate::Refusal> {
+        let Some(row) = self.rows.get(key) else {
+            return Ok(None);
+        };
+        let declared = self.field_labels.get(&(key.relation, field));
+        let (Some(value), Some(declared)) = (row.fields.get(&field), declared) else {
+            return Ok(None);
+        };
+        let mut label = crate::cfc::row_membership(self, key, labels)?;
+        for part in [&row.existence, declared, &value.label] {
+            label = labels
+                .join_ids(&label, part)
+                .map_err(|_| crate::Refusal::Refused)?;
+        }
+        Ok(Some(label))
+    }
+
     /// Whether the host left out a row of this collection.
     pub(crate) fn withholds_any(&self, relation: RelationId) -> bool {
         self.omitted

@@ -5,7 +5,8 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, TimedLabel, integrity_satisfies_floor,
+    Access, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, TimedLabel,
+    integrity_satisfies_floor,
 };
 
 use super::{Datum, Frame, Machine, RunFault, Staged, Step, Value};
@@ -451,8 +452,9 @@ impl Machine<'_, '_, '_> {
             }
             evidence.extend(claim);
         }
-        // LABEL-108. A firing passes on what its people wrote, also in an
-        // optional field or one of several types, which wraps the value.
+        // LABEL-108, LABEL-129. A firing passes on who wrote a value and who gave
+        // it by a press, also in an optional field or one of several types,
+        // which wraps the value.
         if self.environment.origin == EventOrigin::Engine {
             let mut written = value;
             while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
@@ -463,7 +465,7 @@ impl Machine<'_, '_, '_> {
                     .resolve(&written.label)?
                     .integrity()
                     .iter()
-                    .filter(|atom| atom.is_authorship())
+                    .filter(|atom| atom.is_of_one_value())
                     .cloned(),
             );
         }
@@ -641,6 +643,16 @@ impl Machine<'_, '_, '_> {
         label: &TimedLabel,
         site: &InstructionSite,
     ) -> Step<bool> {
+        if let Destination::Effect(effect) = destination {
+            let environment = self.environment;
+            let recipient = environment.world.services.get(effect);
+            let recipient = *recipient.ok_or(RunFault::PolicyUnavailable)?;
+            let asking = environment.clearance;
+            return match self.labels.may_send(asking, label, recipient)? {
+                Access::Allowed => Ok(false),
+                Access::Refused(_) => Err(RunFault::WriteRefused(site.clone()).into()),
+            };
+        }
         let policy = self
             .environment
             .world
@@ -805,10 +817,10 @@ impl Machine<'_, '_, '_> {
         };
         let previous = self.labels.resolve(previous)?.integrity();
         let replacement = self.labels.resolve(replacement)?.integrity();
-        // Authorship and transformations belong to the previous value.
+        // Authorship, a press and transformations belong to the previous value.
         // A declared floor can require evidence for its replacement.
         Ok(previous.iter().all(|atom| {
-            atom.is_authorship()
+            atom.is_of_one_value()
                 || matches!(atom, IntegrityAtom::TransformedBy(_))
                 || replacement.binary_search(atom).is_ok()
         }))

@@ -9,19 +9,19 @@ mod request_queue;
 
 use commonfabric_core_client::{Address, Client, Credentials, Entity, Journal, Read};
 use commonfabric_core_exec::outbox::SinkSpec;
-use commonfabric_core_identity::{Delegation, Kind, Scope};
+use commonfabric_core_identity::{Delegation, Kind, Role, Scope};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
     auth::Auth,
-    connectors::{Harness, Registry, SinkBinding},
+    connectors::{Harness, Registry},
     directory::Directory,
     http::serve,
 };
 use commonfabric_core_store::{binding::Store, events::PrincipalId};
 use harness_kit::wire::{Item, read_request};
-use harness_records::WireFormat;
+use harness_records::{EnforcementMode, WireFormat};
 use request_queue::*;
 use serde_json::Value as Json;
 use serde_json::json;
@@ -103,6 +103,18 @@ async fn call(client: &mut Client, addr: Address, args: Json, n: u8) -> Json {
         .unwrap()
 }
 
+/// The request that the person with this key made.
+fn asked_by(queue: &Json, person: u8) -> &serde_json::Map<String, Json> {
+    let edits = queue["edits"].as_array().unwrap();
+    let rows = edits.iter().filter_map(|edit| edit["fields"].as_object());
+    let mut records = rows.filter_map(|slots| slots.values().next()?.as_object());
+    // A principal's stored form is its DID as an index key.
+    let person = Text::from(key(person).did().as_str());
+    let person = json!(hex::encode(person.index_key()));
+    let asked = records.find(|record| record.values().any(|value| *value == person));
+    asked.expect("a request of this person")
+}
+
 fn fields(j: &Json) -> &serde_json::Map<String, Json> {
     j["edits"]
         .as_array()
@@ -129,6 +141,8 @@ enum Scenario {
     Inputs,
     Authored,
     Composed,
+    /// As `Composed`, with a profile that observes.
+    Observed,
     OtherAuthor,
     MissingTool,
     NoHome,
@@ -172,6 +186,11 @@ async fn text_recorded_as_an_agents_is_only_context() {
 #[tokio::test]
 async fn composed_context_cannot_authorize_a_change() {
     run_stock(Scenario::Composed).await;
+}
+
+#[tokio::test]
+async fn a_request_whose_profile_observes_acts_and_the_audit_counts_its_acts() {
+    run_stock(Scenario::Observed).await;
 }
 
 #[tokio::test]
@@ -286,6 +305,9 @@ async fn read_inputs(world: &World, mut command: std::process::Command) {
 }
 
 async fn run_stock(scenario: Scenario) {
+    // One composed prompt, run under a mode that enforces and one that does
+    // not. The model calls a verb and a tool of an endpoint.
+    let composed = matches!(scenario, Scenario::Composed | Scenario::Observed);
     // A text that is passed on unchanged keeps its author (LABEL-116), and a
     // text that the pattern composes has none.
     let source = r#"import { pattern, agent, once, handler, type Confidential,type CurrentPrincipal,type PerUser,type AuthoredByCurrentUser, type WriteAuthorizedBy, type Default, type PatternState } from "@commonfabric/pattern-language";
@@ -313,7 +335,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     let dir = temp.path();
     fs::create_dir(dir.join("public")).unwrap();
     // When another writer posts first, the owner's read issues a separate
-    // request. The other writer's request cannot occupy the owner's slot.
+    // request. The other writer's request does not occupy the owner's slot.
     let per_user = matches!(
         scenario,
         Scenario::OtherAuthor
@@ -328,17 +350,15 @@ export const Work=pattern((s:PatternState<State>)=>{
  return {pending:answer.pending};});"#.to_owned(),
         Scenario::AboveCeiling => r#"const task=s.notes.at(0);
  const run=agent<PerUser<{answer:string}>>(task!==undefined?{prompt:["Summarize",task.text,task.text+"!"],inputs:{list:s.tasks},progress:true,ceiling:[]}:undefined);"#.to_owned(),
+        // The agent stores the text, and the owner's later act starts the run.
+        Scenario::Recorded => r#"const run=agent<{answer:string}>(s.topic!==""?{prompt:["Summarize",s.command,s.command+"!"],inputs:{list:s.tasks},progress:true,ceiling:[]}:undefined);"#.to_owned(),
         _ => {
             let result = if per_user { "PerUser<{answer:string}>" } else { "{answer:string}" };
-            let command = if scenario == Scenario::Composed { r#"s.command+":""# } else { "s.command" };
+            let command = if composed { r#"s.command+":""# } else { "s.command" };
             let options = match scenario {
                 Scenario::MissingTool => r#",tools:["unavailable"],ceiling:[]"#,
                 Scenario::Private | Scenario::Unbounded => "",
                 Scenario::PrivateKey => r#",key:s.notes.at(0)?.text??"""#,
-                // The owner's later act on the topic issues the second request.
-                Scenario::Delegated | Scenario::Recorded => {
-                    r#",key:s.topic===""?0:1,ceiling:[]"#
-                }
                 _ => ",ceiling:[]",
             };
             format!(r#"const run=agent<{result}>({{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}});"#)
@@ -393,33 +413,18 @@ export const Work=pattern((s:PatternState<State>)=>{
         enforcer: None,
     };
     let spec = SinkSpec {
-        repeatable: false,
         integrity: vec![stamp.clone()],
-        ceiling: readers
-            .iter()
-            .map(|&n| vec![Atom::User(key(n).did().to_string())])
-            .collect(),
         ..spec()
     };
     let mut registry = Registry::default();
+    let queue = Harness {
+        instance,
+        workers: [installed::id(2), installed::id(3)].into(),
+        max_lease_ms: 45_000,
+    };
+    let lifetime = std::time::Duration::from_secs(120);
     registry
-        .register_harness(
-            spec.clone(),
-            Harness {
-                instance,
-                workers: [installed::id(2), installed::id(3)].into(),
-                max_lease_ms: 45_000,
-            },
-            vec![SinkBinding {
-                plan: executable_hash(&plan).unwrap(),
-                effect: *plan.effects.keys().next().unwrap(),
-                name: "harness".into(),
-                site: SITE,
-                grant: GRANT,
-                lifetime: std::time::Duration::from_secs(120),
-                demand_installer: None,
-            }],
-        )
+        .register_harness("harness", lifetime, spec.clone(), queue)
         .unwrap();
     let mut policy = commonfabric_core_server::directory::CreationPolicy {
         record_delegate_authors: scenario == Scenario::Recorded,
@@ -549,21 +554,22 @@ export const Work=pattern((s:PatternState<State>)=>{
     let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
     assert!(saved.to_string().contains("first"), "{saved}");
     let queue = worker.read(&requests, Read::default()).await.unwrap();
-    assert_eq!(queue["rows"].as_array().unwrap().len(), 1, "{queue}");
-    let inputs: Json = serde_json::from_str(fields(&queue)["3"].as_str().unwrap()).unwrap();
+    // A rule asks the harness for each writer whose event made the call due.
+    let writers = match scenario {
+        Scenario::OtherAuthor | Scenario::Fired => 2,
+        _ => 1,
+    };
+    assert_eq!(queue["rows"].as_array().unwrap().len(), writers, "{queue}");
+    let asked = asked_by(&queue, 1);
+    let inputs: Json = serde_json::from_str(asked["3"].as_str().unwrap()).unwrap();
     assert!(inputs["list"]["collection"].is_number());
     assert!(inputs["list"]["instance"].is_string());
     assert_eq!(inputs["list"]["path"], "tasks");
 
-    let parts: Vec<(String, Label)> =
-        serde_json::from_str(fields(&queue)["9"].as_str().unwrap()).unwrap();
+    let parts: Vec<(String, Label)> = serde_json::from_str(asked["9"].as_str().unwrap()).unwrap();
     assert_eq!(
         parts[1].0,
-        if scenario == Scenario::Composed {
-            "first:"
-        } else {
-            "first"
-        },
+        if composed { "first:" } else { "first" },
         "{parts:?}"
     );
     let authors = parts[1]
@@ -576,7 +582,11 @@ export const Work=pattern((s:PatternState<State>)=>{
         })
         .collect::<Vec<_>>();
     match scenario {
-        Scenario::Composed | Scenario::Fired | Scenario::Delegated | Scenario::Recorded => {
+        Scenario::Composed
+        | Scenario::Observed
+        | Scenario::Fired
+        | Scenario::Delegated
+        | Scenario::Recorded => {
             assert!(authors.is_empty(), "{parts:?}")
         }
         Scenario::OtherAuthor => assert_eq!(authors, [key(4).did().as_str()], "{parts:?}"),
@@ -621,7 +631,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         task.await.unwrap().unwrap();
         return;
     }
-    let id = fields(&queue)
+    let id = asked
         .values()
         .filter_map(Json::as_str)
         .find(|v| v.len() == 64)
@@ -672,22 +682,37 @@ export const Work=pattern((s:PatternState<State>)=>{
         Scenario::Authored
             | Scenario::OtherAuthor
             | Scenario::Composed
+            | Scenario::Observed
             | Scenario::Fired
             | Scenario::PassedOn
             | Scenario::Delegated
             | Scenario::Recorded
     );
+    if composed {
+        steps.insert(0, calls("place_order", json!({"loaves":2})));
+    }
     if change {
         steps.insert(0, calls("send", json!({"text":"acted"})));
     }
+    let acts = usize::from(change) + usize::from(composed);
     // The model service accepts private data, but a declared public
     // ceiling must still prevent a private read.
-    let mut world = World::new(
-        steps,
-        json!({"ceiling":Label {
-            confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
-        }}),
-    );
+    let accepts = json!({"ceiling":Label {
+        confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
+    }});
+    let mut world = if composed {
+        World::with_changed_bakery(steps, accepts)
+    } else {
+        World::new(steps, accepts)
+    };
+    let endpoint = std::mem::take(&mut world.profile.providers);
+    if composed {
+        world.profile.enforcement = if scenario == Scenario::Observed {
+            EnforcementMode::Observe
+        } else {
+            EnforcementMode::EnforceExplicit
+        };
+    }
 
     let path = world.place.home();
     let now = commonfabric_core_client::now();
@@ -714,6 +739,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     world.profile.providers=serde_json::from_value(json!([{"name":"work","trust":"mediator","mediator":"server","required":true,"tools":["send","notes","fabric_read"],"source":{"built_in":{"provider":"fabric","settings":{
         "target":app.to_string(),"identity":path.join("agent"),"delegation":[path.join("link")],"deployment":key(99).did().as_str(),"journal":path.join("tool-journal")
     }}}}])).unwrap();
+    world.profile.providers.extend(endpoint);
     world.write_profiles();
     // The configured target is the Home root. Only its notice can locate
     // the request queue in the originating space.
@@ -903,8 +929,13 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
             if index == 0 && change {
                 let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
-                assert!(!saved.to_string().contains("acted"), "{saved}");
-                world.refused(1, "this turn holds no direct command");
+                let acted = scenario == Scenario::Observed;
+                assert_eq!(saved.to_string().contains("acted"), acted, "{saved}");
+                if !acted {
+                    for call in 1..=acts {
+                        world.refused(call, "this turn holds no direct command");
+                    }
+                }
                 let asked = String::from_utf8_lossy(&world.gateway.recorded()[0].body).into_owned();
                 assert_eq!(
                     asked.contains("material to read"),
@@ -914,7 +945,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
             world
                 .gateway
-                .release(index + 1 + usize::from(change) + usize::from(read_note));
+                .release(index + 1 + acts + usize::from(read_note));
         }
     }
     if read_note {
@@ -959,11 +990,10 @@ export const Work=pattern((s:PatternState<State>)=>{
             other = outsider.read(&run, Read::default()).await.unwrap();
         }
         if !public {
-            // Only the owner has a grant to send to the harness (LANG-136).
-            assert_eq!(fields(&other)["0"], "policy", "{other}");
-            assert_eq!(fields(&other)["1"], false, "{other}");
+            // The request of this person waits for a harness of their own.
+            assert_eq!(fields(&other)["1"], true, "{other}");
             let queue = worker.read(&requests, Read::default()).await.unwrap();
-            assert_eq!(queue["rows"].as_array().unwrap().len(), 1, "{queue}");
+            assert_eq!(queue["rows"].as_array().unwrap().len(), 2, "{queue}");
         }
     }
     drop(outsider);
@@ -993,6 +1023,9 @@ export const Work=pattern((s:PatternState<State>)=>{
     .expect("completed request should leave Home");
     drop(remaining);
     drop(serving);
+    if composed {
+        check_acts(&world, scenario == Scenario::Observed);
+    }
     drop((worker, owner));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -1014,14 +1047,48 @@ export const Work=pattern((s:PatternState<State>)=>{
         }
         .encode();
         let events = logged(&store);
-        assert!(
-            !events
-                .iter()
-                .filter(|e| e.target == target)
-                .any(|e| store.event_provenance(e.ingress).unwrap().is_some()),
-            "The run sent an event of its own"
+        let sent = events
+            .iter()
+            .filter(|e| e.target == target)
+            .filter(|e| store.event_provenance(e.ingress).unwrap().is_some())
+            .count();
+        assert_eq!(
+            sent,
+            usize::from(scenario == Scenario::Observed),
+            "The events the run sent"
         );
     }
+}
+
+/// The two acts of a composed prompt are done and counted by the audit under
+/// `observe`. Under an enforcing mode both are refused.
+fn check_acts(world: &World, observed: bool) {
+    let endpoint = world.endpoint.as_ref().unwrap();
+    assert_eq!(endpoint.effects("place_order"), usize::from(observed));
+    let session: String = rusqlite::Connection::open(world.store())
+        .unwrap()
+        .query_row("SELECT id FROM session", [], |row| row.get(0))
+        .unwrap();
+    let records = world.export_directory("records");
+    let records = records.to_str().unwrap();
+    let run = |name: &str, arguments: &[&str]| {
+        let output = world.output(name, arguments);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        output.stdout
+    };
+    run("export", &["--session", &session, "--to", records]);
+    let verified: Json = serde_json::from_slice(&run("audit", &[records])).unwrap();
+    let expected = if observed {
+        json!([
+            {"check":"gate","subject":"call","tool":"send","count":1},
+            {"check":"gate","subject":"call","tool":"place_order","count":1},
+        ])
+    } else {
+        json!([])
+    };
+    assert_eq!(verified["gaps"], expected, "{verified}");
+    assert_eq!(verified["reduced_assurance"], observed, "{verified}");
 }
 
 fn logged(store: &Store) -> Vec<commonfabric_core_store::log::LoggedEvent> {
@@ -1076,7 +1143,8 @@ export const Work=pattern((s:PatternState<State>)=>{
     installed::writer(dir, 10, 4);
     installed::writer(dir, 10, 5);
     installed::writer(dir, 10, 6);
-    for issuer in [5, 6] {
+    installed::writer(dir, 10, 7);
+    for issuer in [5, 6, 7] {
         installed::create(
             dir,
             issuer,
@@ -1151,15 +1219,29 @@ export const Work=pattern((s:PatternState<State>)=>{
         .read(&view("mine"), Read::default())
         .await
         .unwrap();
+    // The list of verbs does not hold for what the pattern sends (IDENT-14).
     let mut reader = connect(dir, addr, 6, 6, &[]).await;
     for _ in 0..2 {
-        let refusal = reader.read(&view("mine"), Read::default()).await.unwrap();
-        assert!(fields(&refusal)["0"].is_string(), "{refusal}");
-        assert_eq!(fields(&refusal)["1"], false);
+        let done = reader.read(&view("mine"), Read::default()).await.unwrap();
+        assert_eq!(fields(&done)["2"], true, "{done}");
         let seen = reader.read(&view("seen"), Read::default()).await.unwrap();
-        assert!(!seen.to_string().contains("\"x\""), "{seen}");
+        assert!(seen.to_string().contains("\"x\""), "{seen}");
     }
     drop((reader, restricted));
+    // A person who may write reads through a session that may only read. The
+    // pattern sends nothing because of it (VIEW-90).
+    let limits = Scope {
+        role: Role::Reader,
+        ..Scope::ALL
+    };
+    let mut capped = scoped(dir, addr, 2, 7, &[], limits).await;
+    for _ in 0..2 {
+        let own = capped.read(&view("mine"), Read::default()).await.unwrap();
+        assert_ne!(fields(&own).get("2"), Some(&json!(true)), "{own}");
+        let seen = capped.read(&view("seen"), Read::default()).await.unwrap();
+        assert!(!seen.to_string().contains("\"x\""), "{seen}");
+    }
+    drop(capped);
     let first = ben.read(&view("mine"), Read::default()).await.unwrap();
     assert_eq!(fields(&first)["1"], true, "{first}");
     let again = ben.read(&view("mine"), Read::default()).await.unwrap();
@@ -1181,6 +1263,8 @@ export const Work=pattern((s:PatternState<State>)=>{
 
     let mut store = Store::open(installed::path(dir, 10)).unwrap();
     let events = logged(&store);
+    let person = installed::id(7);
+    assert!(events.iter().all(|event| event.principal != person));
     for (issuer, signer) in [(5, 3), (6, 2)] {
         let writes = events
             .iter()

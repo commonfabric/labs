@@ -10,16 +10,18 @@ pub mod http;
 pub mod model;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use commonfabric_core_exec::outbox::{
     Failure, OutboxCheck, OutboxResponse, RequestId, SinkId, SinkSpec, State, can_resume, recover,
 };
+use commonfabric_core_ir::identity::SiteId;
+use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_store::{
     binding::Store,
     events::{AdmissionConfig, EventAdmission, PrincipalId},
@@ -29,6 +31,32 @@ use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 use tokio_util::sync::CancellationToken;
 
 use crate::{HostResult, auth::did, queue::journal};
+
+/// How long a turn of a space runs the events of responses. The turn before it
+/// sends requests for twice as long and records responses within the first half
+/// of that time, at least one of each (EFFECT-83).
+pub(crate) const RESPONSE_SHARE: Duration = Duration::from_millis(25);
+
+/// Decides which turns of a space run the events of responses (EFFECT-83).
+#[derive(Default)]
+pub(crate) struct Turns {
+    /// How many turns in a row ran no event of a response.
+    sending: u8,
+}
+
+impl Turns {
+    /// One of this many turns runs an event although requests wait.
+    pub(crate) const RUNS: u8 = 10;
+
+    /// Whether this turn leaves the events of responses to a later one. While
+    /// requests wait to be sent, their deadlines come closer, and a response
+    /// that has arrived has none.
+    pub(crate) fn only_sends(&mut self, unsent: bool) -> bool {
+        self.sending = if unsent { self.sending + 1 } else { 0 };
+        self.sending %= Self::RUNS;
+        self.sending > 0
+    }
+}
 
 /// The complete connector input. Credentials belong to connector configuration.
 pub struct Delivery<'a> {
@@ -76,108 +104,273 @@ pub trait Connector {
     }
 }
 
-/// Links a verified plan's effect site to a space-local destination.
-/// A demand rule also needs an explicit sponsor with a live send grant.
-pub struct SinkBinding {
-    pub plan: commonfabric_core_ir::plan::PlanHash,
-    pub effect: commonfabric_core_ir::plan::EffectId,
-    pub name: String,
-    pub site: commonfabric_core_ir::identity::SiteId,
-    pub grant: commonfabric_core_store::labels::GrantId,
-    pub lifetime: Duration,
-    pub demand_installer: Option<PrincipalId>,
+/// Identifies a service in the stored requests of a space. The address is not a
+/// part, so a request that waits goes to the new one after the operator changes
+/// it, and one that was answered is not sent again. A service that is not the
+/// same any more needs another name.
+pub fn service_id(name: &str, kind: &str, response_headers: &BTreeSet<String>) -> SinkId {
+    let parts = (name, kind, response_headers);
+    let bytes = serde_json::to_vec(&parts).expect("the parts of a service are text");
+    commonfabric_core_ir::bundle::content_hash(&[b"service\0".as_slice(), &bytes].concat())
 }
 
-/// Trusted connector bindings for one space. A parked space retains only
-/// configuration. Requests and attempts always come from its own store.
+/// The name that the effect of an `agent` call states.
+pub const AGENTS: &str = "harness";
+
+/// What an answer states as its source: the name of the service, and nothing
+/// about who wrote it.
+pub fn answered_by(service: &str) -> IntegrityAtom {
+    IntegrityAtom::PolicyCertified {
+        policy_id: service.into(),
+        enforcer: None,
+    }
+}
+
+/// What a request needs to know about the service that receives it.
+#[derive(Clone, Copy)]
+pub struct Service<'a> {
+    pub spec: &'a SinkSpec,
+
+    /// How long a request may take, including the time that it waits in the
+    /// server.
+    pub lifetime: Duration,
+}
+
+/// The services that the operator configured. Every pattern in every space
+/// reaches them by the name that its effect states. Requests and attempts always
+/// come from the space's own store.
 #[derive(Default)]
 pub struct Registry {
     harnesses: BTreeMap<SinkId, Harness>,
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,
-    bindings: BTreeMap<
-        (
-            commonfabric_core_ir::plan::PlanHash,
-            commonfabric_core_ir::plan::EffectId,
-        ),
-        (SinkId, SinkBinding),
-    >,
+    names: BTreeMap<String, (SinkId, Duration)>,
+    unsent: UnsentRequests,
+    rates: Rates,
+}
+
+/// How many requests each person sent in the current interval, on the whole
+/// server. Each entry has the time at which its interval ends. A restart forgets
+/// them.
+#[derive(Clone, Default)]
+pub(crate) struct Rates(Arc<Mutex<Counts>>);
+
+type Counts = BTreeMap<(Counted, PrincipalId), (u64, u32)>;
+
+/// What has a limit of its own for each person.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Counted {
+    Service(SinkId),
+    /// A call in the pattern of an instance.
+    Call([u8; 32], SiteId),
+}
+
+impl Rates {
+    /// The interval of [`SinkSpec::max_requests`].
+    pub(crate) const SERVICE_INTERVAL_MS: u64 = 1000;
+
+    /// At this number of entries, those of earlier intervals go.
+    const LIMIT: usize = 4096;
+
+    /// When a service admits requests again to somebody who is at its limit.
+    pub(crate) fn service_end(now: u64) -> u64 {
+        (now / Self::SERVICE_INTERVAL_MS + 1) * Self::SERVICE_INTERVAL_MS
+    }
+
+    pub(crate) fn sent(&self, what: Counted, payer: PrincipalId, now: u64) -> u32 {
+        let entries = self.entries();
+        let entry = entries.get(&(what, payer));
+        entry.map_or(0, |&(end, count)| if end > now { count } else { 0 })
+    }
+
+    pub(crate) fn add(
+        &self,
+        what: Counted,
+        payer: PrincipalId,
+        (now, end): (u64, u64),
+        requests: u32,
+    ) {
+        let mut entries = self.entries();
+        if entries.len() >= Self::LIMIT {
+            entries.retain(|_, (end, _)| *end > now);
+        }
+        let entry = entries.entry((what, payer)).or_default();
+        if entry.0 <= now {
+            *entry = (end, 0);
+        }
+        entry.1 = entry.1.saturating_add(requests);
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, Counts> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// The requests of pages that their rule could not make, by the instance and the
+/// row of the response. A page that asks for one reads an error. Nothing is
+/// stored, and each new evaluation of the page tries again.
+#[derive(Clone, Default)]
+pub(crate) struct UnsentRequests(Arc<Mutex<BTreeMap<[u8; 32], Unsent>>>);
+
+/// The unsent requests of one instance, with the time of the first try.
+type Unsent = BTreeMap<[u8; 32], Instant>;
+
+impl UnsentRequests {
+    /// Past this number for one instance, a request that is not sent reads as
+    /// pending unless an entry is older than `KEPT`.
+    const LIMIT: usize = 256;
+    const KEPT: Duration = Duration::from_secs(60 * 60);
+
+    pub(crate) fn contains(&self, instance: &[u8; 32], response: &[u8; 32]) -> bool {
+        let instances = self.instances();
+        instances
+            .get(instance)
+            .is_some_and(|unsent| unsent.contains_key(response))
+    }
+
+    pub(crate) fn remove(&self, instance: &[u8; 32], response: &[u8; 32]) {
+        if let Some(unsent) = self.instances().get_mut(instance) {
+            unsent.remove(response);
+        }
+    }
+
+    /// Returns whether the request was not known as unsent.
+    pub(crate) fn insert(&self, instance: [u8; 32], response: [u8; 32]) -> bool {
+        fn forget(unsent: &mut Unsent) {
+            unsent.retain(|_, at| at.elapsed() < UnsentRequests::KEPT);
+        }
+        let mut instances = self.instances();
+        if !instances.contains_key(&instance) {
+            instances.retain(|_, unsent| {
+                forget(unsent);
+                !unsent.is_empty()
+            });
+        }
+        let unsent = instances.entry(instance).or_default();
+        if unsent.contains_key(&response) {
+            return false;
+        }
+        if unsent.len() >= Self::LIMIT {
+            forget(unsent);
+        }
+        unsent.len() < Self::LIMIT && unsent.insert(response, Instant::now()).is_none()
+    }
+
+    fn instances(&self) -> std::sync::MutexGuard<'_, BTreeMap<[u8; 32], Unsent>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// Names in the log why a service gets no request.
+pub(crate) fn note_refusal(service: &str, reason: &str) {
+    let service: String = service.chars().take(100).collect();
+    note(format!(
+        "Refused a request to the service {service:?}: {reason}"
+    ));
+}
+
+/// Writes a line to the log, and the same line again only after an hour. Anybody
+/// who may write in a space can cause many refusals and failures, so at most
+/// `LINES` different lines are written in an hour. A line holds no text of a
+/// space.
+pub(crate) fn note(line: String) {
+    const LINES: usize = 1000;
+    const AGAIN: Duration = Duration::from_secs(60 * 60);
+    static WRITTEN: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+    let mut written = WRITTEN.lock().unwrap_or_else(|poison| poison.into_inner());
+    if written.get(&line).is_some_and(|at| at.elapsed() < AGAIN) {
+        return;
+    }
+    if written.len() >= LINES {
+        written.retain(|_, at| at.elapsed() < AGAIN);
+        if written.len() >= LINES {
+            return;
+        }
+    }
+    eprintln!("{line}");
+    written.insert(line, Instant::now());
+    if written.len() == LINES {
+        eprintln!("The log names no other refused requests and failures of services for a while");
+    }
 }
 
 impl Registry {
-    /// Registers the immutable sink once, with the sites allowed to use it.
+    /// Adds a service under the `name` that effects state.
     pub fn register(
         &mut self,
+        name: &str,
+        lifetime: Duration,
         spec: SinkSpec,
         connector: impl Connector + Send + 'static,
-        bindings: Vec<SinkBinding>,
     ) -> HostResult<()> {
         let id = spec.sink_id;
         if id != connector.sink_id() {
             return Err("Mismatched connector".into());
         }
-        self.register_sites(spec, bindings)?;
+        self.name(name, lifetime, spec)?;
         self.connectors.insert(id, Mutex::new(Box::new(connector)));
         Ok(())
     }
 
-    fn register_sites(&mut self, spec: SinkSpec, bindings: Vec<SinkBinding>) -> HostResult<()> {
+    fn name(&mut self, name: &str, lifetime: Duration, spec: SinkSpec) -> HostResult<()> {
         let id = spec.sink_id;
-        if self.specs.contains_key(&id) || spec.max_response_bytes == 0 {
-            return Err("Invalid or duplicate connector".into());
+        if name.is_empty() || self.names.contains_key(name) || self.specs.contains_key(&id) {
+            return Err(format!("The service {name:?} is configured twice or has no name").into());
+        }
+        if !(1..=i64::MAX as u128).contains(&lifetime.as_millis()) {
+            return Err(format!("The service {name:?} has no valid time limit").into());
         }
         let largest = largest_response();
-        if spec.max_response_bytes > largest {
+        if !(1..=largest).contains(&spec.max_response_bytes) {
             return Err(format!(
-                "`max_response_bytes` of the sink {} is {}, but no response above {largest} \
-                 bytes can be delivered",
-                crate::auth::hex(&id),
+                "The service {name:?} limits an answer to {} bytes. The limit can be from 1 to \
+                 {largest} bytes, because no larger answer can be delivered",
                 spec.max_response_bytes
             )
             .into());
         }
-        let mut sites = self
-            .bindings
-            .values()
-            .map(|(_, b)| b.site)
-            .collect::<std::collections::BTreeSet<_>>();
-        let mut keys = self
-            .bindings
-            .keys()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>();
-        for binding in &bindings {
-            if binding.name.is_empty()
-                || !keys.insert((binding.plan, binding.effect))
-                || !sites.insert(binding.site)
-                || !(1..=i64::MAX as u128).contains(&binding.lifetime.as_millis())
-                || (binding.demand_installer.is_some() && !spec.repeatable)
-            {
-                return Err("Invalid effect binding".into());
-            }
-        }
         self.specs.insert(id, spec);
-        for binding in bindings {
-            self.bindings
-                .insert((binding.plan, binding.effect), (id, binding));
-        }
+        self.names.insert(name.into(), (id, lifetime));
         Ok(())
     }
 
-    /// Resolves only the installed plan version and declared sink name.
-    pub fn binding(
-        &self,
-        plan: commonfabric_core_ir::plan::PlanHash,
-        effect: commonfabric_core_ir::plan::EffectId,
-        name: &commonfabric_core_ir::plan::Text,
-    ) -> Option<(&SinkSpec, &SinkBinding)> {
-        let (id, binding) = self.bindings.get(&(plan, effect))?;
-        (binding.name.as_bytes() == name.index_key()).then(|| (&self.specs[id], binding))
+    /// Finds the service that an effect names.
+    pub fn service(&self, name: &commonfabric_core_ir::plan::Text) -> Option<Service<'_>> {
+        let (id, lifetime) = self
+            .names
+            .get(std::str::from_utf8(name.index_key()).ok()?)?;
+        Some(Service {
+            spec: &self.specs[id],
+            lifetime: *lifetime,
+        })
+    }
+
+    pub(crate) fn unsent(&self) -> &UnsentRequests {
+        &self.unsent
+    }
+
+    pub(crate) fn rates(&self) -> &Rates {
+        &self.rates
     }
 
     /// Exposes the core's policy inputs without exposing credentials.
     pub fn specs(&self) -> &BTreeMap<SinkId, SinkSpec> {
         &self.specs
+    }
+}
+
+/// A service for tests, whose identifier repeats one byte.
+#[cfg(test)]
+pub(crate) fn test_service(id: u8, repeatable: bool) -> SinkSpec {
+    SinkSpec {
+        sink_id: [id; 32],
+        integrity: vec![],
+        repeatable,
+        idempotent: true,
+        max_retries: 0,
+        max_requests: 64,
+        max_response_bytes: 4096,
+        recipient: commonfabric_core_exec::outbox::Recipient::Service,
     }
 }
 
@@ -201,6 +394,15 @@ struct InFlight {
     bytes: Vec<u8>,
     limit: usize,
     complete_end_frame: bool,
+}
+
+impl InFlight {
+    fn keep(&mut self, chunk: &[u8]) {
+        self.received += chunk.len();
+        if !self.complete_end_frame {
+            self.bytes.extend_from_slice(chunk);
+        }
+    }
 }
 
 impl Drop for InFlight {
@@ -248,24 +450,6 @@ impl OutboxDispatcher {
         })
     }
 
-    /// Resumes internal allocation beyond the browser's new durable block.
-    pub(crate) fn reserve_browser_block(
-        self,
-    ) -> HostResult<(Self, commonfabric_core_store::events::IngressBlock)> {
-        let Self {
-            outbox,
-            sinks,
-            active,
-            publications,
-        } = self;
-        let mut store = outbox.into_store();
-        let block = crate::runtime::browser::ingress(&mut store)?;
-        let mut dispatcher = Self::reopen(store, sinks)?;
-        dispatcher.active = active;
-        dispatcher.publications = publications;
-        Ok((dispatcher, block))
-    }
-
     /// Removes the requests from the restore journal that had ended and expired
     /// by `before` (SERVER-48). Returns whether more are left.
     pub fn sweep_journal(&self, before: i64) -> HostResult<bool> {
@@ -308,35 +492,40 @@ impl OutboxDispatcher {
         &mut self,
         connector: &mut dyn Connector,
         now: i64,
-        mut observe: impl FnMut(RequestId, Step),
+        observe: impl FnMut(RequestId, Step),
     ) -> HostResult<()> {
-        for id in self.outbox.ready()? {
+        self.send_ready(connector, now, observe, None).map(|_| ())
+    }
+
+    /// Sends the ready requests for this connector, at least one, until the time
+    /// `until`. Returns whether any is left. It stays ready. Without that time it
+    /// also records what the requests in flight have reached by their deadline.
+    fn send_ready(
+        &mut self,
+        connector: &mut dyn Connector,
+        now: i64,
+        mut observe: impl FnMut(RequestId, Step),
+        until: Option<Instant>,
+    ) -> HostResult<bool> {
+        let mut advanced = false;
+        for (id, sink) in self.outbox.ready_sinks()? {
+            if sink != connector.sink_id() {
+                continue;
+            }
             if let Some(active) = self.active.get(&id) {
-                if active.request.sink_id == connector.sink_id()
-                    && now >= active.request.expires_at_ms
-                {
-                    let active = self.active.remove(&id).unwrap();
-                    active.cancellation.cancel();
-                    self.finish(
-                        &active.request,
-                        Err(Failure::Timeout),
-                        connector,
-                        now,
-                        &mut observe,
-                    )?;
+                if until.is_none() && now >= active.request.expires_at_ms {
+                    self.poll_frame(id, connector, now, None)?;
                 }
                 continue;
             }
+            if advanced && until.is_some_and(|until| Instant::now() >= until) {
+                return Ok(true);
+            }
+            advanced = true;
             let Some(mut request) = recover(&mut self.outbox, id, &self.sinks)? else {
                 continue;
             };
-            if request.sink_id != connector.sink_id() {
-                continue;
-            }
-            let check = OutboxCheck {
-                sinks: &self.sinks,
-                subject: did,
-            };
+            let check = OutboxCheck { sinks: &self.sinks };
             let verified = check
                 .verify(self.outbox.store(), &request, now)
                 .and_then(|_| {
@@ -393,7 +582,7 @@ impl OutboxDispatcher {
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Consumes at most one available frame without holding up the space
@@ -418,10 +607,10 @@ impl OutboxDispatcher {
         if active.request.sink_id != connector.sink_id() {
             return Err("Wrong connector".into());
         }
-        let result = if now >= active.request.expires_at_ms {
-            active.cancellation.cancel();
-            Err(Failure::Timeout)
-        } else {
+        let expired = now >= active.request.expires_at_ms;
+        // A response counts until its timeout is recorded, because the space can
+        // be busy at the deadline. Its chunks are no longer published.
+        let frame = loop {
             let frame = if let Some(waker) = waker {
                 match active.frames.poll_recv(&mut Context::from_waker(waker)) {
                     Poll::Ready(Some(frame)) => Ok(frame),
@@ -431,6 +620,19 @@ impl OutboxDispatcher {
             } else {
                 active.frames.try_recv()
             };
+            match frame {
+                Ok(Frame::Chunk(chunk))
+                    if expired && chunk.len() <= active.limit.saturating_sub(active.received) =>
+                {
+                    active.keep(&chunk);
+                }
+                frame => break frame,
+            }
+        };
+        let result = if expired && !matches!(frame, Ok(Frame::End(_))) {
+            active.cancellation.cancel();
+            Err(Failure::Timeout)
+        } else {
             // The chunks before a complete end frame are not part of the response.
             let received = match frame {
                 Ok(Frame::End(_)) if active.complete_end_frame => 0,
@@ -444,10 +646,7 @@ impl OutboxDispatcher {
                     Err(Failure::Decode)
                 }
                 Ok(Frame::Chunk(chunk)) => {
-                    active.received += chunk.len();
-                    if !active.complete_end_frame {
-                        active.bytes.extend_from_slice(&chunk);
-                    }
+                    active.keep(&chunk);
                     return Ok(Progress::Chunk(
                         chunk,
                         active.request.binding.response_label.clone(),
@@ -467,57 +666,99 @@ impl OutboxDispatcher {
         Ok(Progress::End)
     }
 
-    /// Starts recovered and newly committed attempts on the current Tokio runtime.
-    pub(crate) fn start_ready(&mut self, registry: &Registry, now: i64) -> HostResult<()> {
+    /// Starts recovered and newly committed attempts on the current Tokio
+    /// runtime, at least one for each connector, until the time `until`.
+    /// Returns whether any is left.
+    fn start_ready(&mut self, registry: &Registry, now: i64, until: Instant) -> HostResult<bool> {
         tokio::runtime::Handle::try_current()?;
+        let mut unsent = false;
         for connector in registry.connectors.values() {
             let mut connector = connector.lock().map_err(|_| "Connector fault")?;
-            self.dispatch(connector.as_mut(), now)?;
+            unsent |= self.send_ready(connector.as_mut(), now, |_, _| {}, Some(until))?;
         }
-        Ok(())
+        Ok(unsent)
     }
 
     /// Advances connector work on the writer. Channels wake the lane when
-    /// data arrives. The caller also arms the earliest outstanding deadline.
+    /// data arrives. Returns the earliest outstanding deadline, which the caller
+    /// also arms, and whether requests that can be sent are left. Each request
+    /// that is sent or refused and each response that ends is several durable
+    /// writes. The responses stop once `limit` is over and the requests after
+    /// twice that time, each after at least one, and wake the lane for the rest
+    /// (EFFECT-83).
     pub fn drive(
         &mut self,
         registry: &Registry,
         now: i64,
         wake: &Waker,
-    ) -> HostResult<Option<i64>> {
-        self.start_ready(registry, now)?;
-        for (&sink, connector) in &registry.connectors {
+        limit: Duration,
+    ) -> HostResult<(Option<i64>, bool)> {
+        let start = Instant::now();
+        let sends_until = start + 2 * limit;
+        let mut unsent = self.start_ready(registry, now, sends_until)?;
+        let until = start + limit;
+        let requests = self.active.values().map(|active| &active.request);
+        let mut waiting: Vec<_> = requests
+            .map(|request| (request.expires_at_ms, request.request_id, request.sink_id))
+            .collect();
+        waiting.sort_unstable();
+        for (_, id, sink) in waiting {
+            let Some(connector) = registry.connectors.get(&sink) else {
+                continue;
+            };
             let connector = connector.lock().map_err(|_| "Connector fault")?;
-            let pending = self
-                .active
-                .iter()
-                .filter(|(_, active)| active.request.sink_id == sink)
-                .map(|(&id, _)| id)
-                .collect::<Vec<_>>();
-            for id in pending {
-                if matches!(
-                    self.poll_frame(id, connector.as_ref(), now, Some(wake))?,
-                    Progress::Chunk(..)
-                ) {
+            // Every open channel is polled, because that is what lets it wake
+            // the lane.
+            match self.poll_frame(id, connector.as_ref(), now, Some(wake))? {
+                Progress::Pending => {}
+                Progress::Chunk(..) => wake.wake_by_ref(),
+                Progress::End if Instant::now() >= until => {
                     wake.wake_by_ref();
+                    break;
                 }
+                Progress::End => {}
             }
         }
-        for id in self.outbox.ready()? {
-            if !self.active.contains_key(&id)
-                && let Some(request) = recover(&mut self.outbox, id, &self.sinks)?
-            {
-                if let Some(target) = registry.harnesses.get(&request.sink_id) {
-                    self.harness(target, request, now)?;
-                } else if registry.connectors.contains_key(&request.sink_id) {
-                    wake.wake_by_ref();
-                } else {
-                    self.outbox
-                        .settle(&request, OutboxResponse::Error(Failure::Destination))?;
-                }
+        let mut advanced = false;
+        for (id, sink) in self.outbox.ready_sinks()? {
+            if self.active.contains_key(&id) {
+                continue;
             }
+            if registry.connectors.contains_key(&sink) {
+                wake.wake_by_ref();
+                continue;
+            }
+            if advanced && Instant::now() >= sends_until {
+                wake.wake_by_ref();
+                unsent = true;
+                break;
+            }
+            advanced |= match recover(&mut self.outbox, id, &self.sinks)? {
+                Some(request) => match registry.harnesses.get(&sink) {
+                    Some(target) => self.harness(target, request, now)?,
+                    None => self.without_service(&request, now)?,
+                },
+                None => true,
+            };
         }
-        Ok(self.active.values().map(|v| v.request.expires_at_ms).min())
+        let deadlines = self.active.values().map(|v| v.request.expires_at_ms);
+        Ok((deadlines.min(), unsent))
+    }
+
+    /// Leaves a request whose service is gone until it expires, because the
+    /// operator can bring the service back. Returns whether the request ended.
+    fn without_service(&mut self, request: &Request, now: i64) -> HostResult<bool> {
+        if now < request.expires_at_ms && !request.canceled {
+            note("Stored requests wait for a service that this server no longer has".into());
+            return Ok(false);
+        }
+        // The page of a request that was never sent asks again.
+        let reason = match request.attempt {
+            0 => Failure::Canceled,
+            _ => Failure::Expired,
+        };
+        self.outbox.settle(request, OutboxResponse::Error(reason))?;
+        Ok(true)
     }
 
     fn finish(

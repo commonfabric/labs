@@ -167,7 +167,7 @@ impl Host for Requests {
         &self,
         rule: RuleId,
         request: &Request,
-        labels: &LabelDictionary,
+        labels: &mut LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str> {
         Ok(DerivedRequestKey {
             instance: [0; 32],

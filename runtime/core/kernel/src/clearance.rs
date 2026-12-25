@@ -29,6 +29,25 @@ pub(crate) struct AccessRequirements {
     hash: u64,
 }
 
+impl AccessRequirements {
+    /// `facts` are sorted and unique.
+    fn new(facts: Vec<Atom>, required_integrity: &[IntegrityPattern]) -> Arc<Self> {
+        let mut required_integrity = required_integrity.to_vec();
+        crate::sort_unique(&mut required_integrity);
+        Arc::new(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            hash: {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut state = DefaultHasher::new();
+                (&facts, &required_integrity).hash(&mut state);
+                state.finish()
+            },
+            facts,
+            required_integrity,
+        })
+    }
+}
+
 // One clearance can serve thousands of reads. Hash the immutable requirements
 // once. The memo still compares every fact and floor on a hash collision.
 #[cfg(not(target_arch = "wasm32"))]
@@ -48,23 +67,29 @@ impl Clearance {
     ) -> Self {
         let mut facts = principal.facts.to_vec();
         crate::sort_unique(&mut facts);
-        let mut required_integrity = required_integrity.to_vec();
-        crate::sort_unique(&mut required_integrity);
         Self {
             now: principal.now,
             derivations: Arc::default(),
             position,
-            requirements: Arc::new(AccessRequirements {
-                #[cfg(not(target_arch = "wasm32"))]
-                hash: {
-                    use std::hash::{DefaultHasher, Hash, Hasher};
-                    let mut state = DefaultHasher::new();
-                    (&facts, &required_integrity).hash(&mut state);
-                    state.finish()
-                },
-                facts,
-                required_integrity,
-            }),
+            requirements: AccessRequirements::new(facts, required_integrity),
+        }
+    }
+
+    /// The same reader at the same time, held to another declared floor.
+    pub fn requiring(&self, required_integrity: &[IntegrityPattern]) -> Self {
+        let facts = self.requirements.facts.clone();
+        Self {
+            requirements: AccessRequirements::new(facts, required_integrity),
+            ..self.clone()
+        }
+    }
+
+    /// A reader at the same time of whom nothing is known.
+    pub(crate) fn anybody(&self) -> Self {
+        Self {
+            requirements: AccessRequirements::new(vec![], &[]),
+            derivations: Arc::default(),
+            ..self.clone()
         }
     }
 
@@ -86,6 +111,14 @@ impl Clearance {
     pub fn with_trust_closure(mut self, derivations: Arc<[IntegrityDerivation]>) -> Self {
         self.derivations = derivations;
         self
+    }
+
+    pub(crate) fn facts(&self) -> &[Atom] {
+        &self.requirements.facts
+    }
+
+    pub(crate) fn requires_evidence(&self) -> bool {
+        !self.requirements.required_integrity.is_empty()
     }
 
     pub(crate) fn uses_trust_closure(&self) -> bool {
@@ -206,5 +239,44 @@ mod tests {
             );
             assert_eq!(dictionary.can_access_id(clearance, label), Ok(false));
         }
+    }
+
+    #[test]
+    fn another_floor_replaces_the_declared_one_and_keeps_the_reader() {
+        let atom = |id: &str| IntegrityAtom::PolicyCertified {
+            policy_id: id.into(),
+            enforcer: None,
+        };
+        let floor = |uri: &str| [IntegrityPattern::Concept { uri: uri.into() }];
+        let concept = "https://example.test/concepts/part";
+        let derivations: Arc<[_]> = Arc::new([IntegrityDerivation {
+            witness: atom("part"),
+            conclusion: DerivedIntegrity::Concept(concept.into()),
+        }]);
+        let alice = [Atom::User("did:key:alice".into())];
+        let page = Clearance::new(
+            &make_principal(30, &alice),
+            &floor("https://example.test/concepts/page"),
+            MemoPosition::default(),
+        )
+        .with_trust_closure(derivations);
+        let part = page.requiring(&floor(concept));
+
+        let mut dictionary = LabelDictionary::new();
+        let mut label = |reader: &str, id: &str| {
+            let label = Label {
+                confidentiality: vec![vec![Atom::User(reader.into())]],
+                integrity: vec![atom(id)],
+            };
+            dictionary.intern(label).unwrap()
+        };
+        let certified = label("did:key:alice", "part");
+        let uncertified = label("did:key:alice", "other");
+        let private = label("did:key:bob", "part");
+        assert_eq!(dictionary.can_access_id(&page, &certified), Ok(false));
+        assert_eq!(dictionary.can_access_id(&part, &certified), Ok(true));
+        assert_eq!(dictionary.can_access_id(&part, &uncertified), Ok(false));
+        assert_eq!(dictionary.can_access_id(&part, &private), Ok(false));
+        assert_eq!(page.requiring(&floor(concept)), part);
     }
 }

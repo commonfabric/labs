@@ -2,7 +2,8 @@
 //! until all accesses have been translated to positional slots.
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
-use function::{Allocations, Projection};
+use function::{Allocations, Projection, UNREACHABLE};
+use std::rc::Rc;
 
 impl<'a> Lower<'a, '_> {
     /// Records readiness only on the edge proved by the input's own guard.
@@ -822,9 +823,13 @@ impl<'a> Lower<'a, '_> {
                 )
                 .with_allocations(allocations))
             }
-            TypeDef::Set { .. } if name == "size" => {
+            TypeDef::Set { .. } | TypeDef::Map { .. } if name == "size" => {
                 let int = self.ty(TypeDef::Int);
-                let count = f.push(int, Operation::SetSize { set: v.id }, v.trace);
+                let size = match self.plan.types[v.ty.0 as usize] {
+                    TypeDef::Map { .. } => Operation::MapSize { map: v.id },
+                    _ => Operation::SetSize { set: v.id },
+                };
+                let count = f.push(int, size, v.trace);
                 Ok(f.push(
                     self.ty(TypeDef::Number),
                     Operation::Convert {
@@ -871,28 +876,35 @@ impl<'a> Lower<'a, '_> {
             self.use_row(f, links[0].object(), links[0].span())?;
         }
         for link in links {
-            let number = match link {
-                MemberExpression::ComputedMemberExpression(link) => {
-                    self.group_number(f, &link.expression)
-                }
+            let index = match link {
+                MemberExpression::ComputedMemberExpression(link) => Some(&link.expression),
                 _ => None,
-            }
-            .map(|number| number.to_string());
+            };
+            let number = index
+                .and_then(|index| self.group_number(f, index))
+                .map(|number| number.to_string());
             let name = last
                 .filter(|_| std::ptr::eq(link, m))
                 .or(number.as_deref())
-                .or(link.static_property_info().map(|(_, name)| name))
-                .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
+                .or(link.static_property_info().map(|(_, name)| name));
             // `?.` on a null gives undefined, as in JavaScript.
             if link.optional() && self.admits_null(value.ty) {
                 value = self.absent_if_null(f, value)?;
             }
             value = self.map_optional(f, value, |lower, frame, row| {
                 if lower.matches.contains_key(&row.ty)
-                    && let Ok(index) = name.parse()
+                    && let Some(Ok(index)) = name.map(str::parse)
                 {
                     return lower.match_text(frame, &row, index);
                 }
+                if let Some(index) = index
+                    && matches!(lower.plan.types[row.ty.0 as usize], TypeDef::Array { .. })
+                {
+                    let index = lower.method_operand(frame, index)?;
+                    return lower.element_at(frame, row, index);
+                }
+                let name =
+                    name.ok_or_else(|| frame.fail("use a named property in an optional chain"))?;
                 // The fields of a tuple have numbers and no names.
                 if let TypeDef::Record { fields } = &lower.plan.types[row.ty.0 as usize]
                     && !lower.names.contains_key(&row.ty)
@@ -976,41 +988,221 @@ impl<'a> Lower<'a, '_> {
         Ok(f.column(value, index, field.ty))
     }
 
-    pub(super) fn bind_value(&mut self, f: &mut Frame, p: &BindingPattern, v: Value) -> Result<()> {
-        if let BindingPattern::ArrayPattern(a) = p
-            && a.rest.is_none()
-        {
-            for (i, pat) in a.elements.iter().enumerate() {
-                if let Some(pat) = pat {
+    pub(super) fn bind_value(
+        &mut self,
+        f: &mut Frame,
+        p: &'a BindingPattern<'a>,
+        v: Value,
+    ) -> Result<()> {
+        match p {
+            BindingPattern::BindingIdentifier(_) => f.bind(p, Binding::Local(v.into())),
+            BindingPattern::AssignmentPattern(a) => {
+                let ty = self.graph.checked(&f.file, a.span)?.clone();
+                let ty = self.scalar(&ty)?;
+                let v = self.value_or(f, v, (ty, None), a.span, |this, f| {
+                    this.expected(f, &a.right, ty)
+                })?;
+                self.bind_value(f, &a.left, v)
+            }
+            BindingPattern::ArrayPattern(a) => {
+                let v = self.iterated(f, v)?;
+                let list = matches!(self.plan.types[v.ty.0 as usize], TypeDef::Array { .. });
+                for (i, pat) in a.elements.iter().enumerate() {
+                    let Some(pat) = pat else { continue };
                     let value = if self.matches.contains_key(&v.ty) {
                         self.match_text(f, &v, i)
+                    } else if list {
+                        let index = Literal::Int { value: i as i64 };
+                        let index = self.literal(f, TypeDef::Int, index);
+                        self.element_at(f, v.clone(), index)
                     } else {
                         self.tuple_field(f, &v, i as u32)
                     }
                     .map_err(|error| self.locate(&f.file, pat.span(), error))?;
+                    let before = f.writes_so_far();
                     self.bind_value(f, pat, value)?;
+                    let more = i + 1 < a.elements.len() || a.rest.is_some();
+                    if list && more && f.array_changed(&v, before) {
+                        let error = f.fail(
+                            "This default changes the array that the pattern takes apart. Change \
+                             the array in a statement before or after this one",
+                        );
+                        return Err(self.locate(&f.file, pat.span(), error));
+                    }
                 }
+                if let Some(rest) = &a.rest {
+                    let rest_of = self.copied(f, v, a.elements.len());
+                    self.bind_value(f, &rest.argument, rest_of)?;
+                }
+                Ok(())
             }
-            Ok(())
-        } else if let BindingPattern::ObjectPattern(o) = p
-            && o.rest.is_none()
-        {
-            for prop in &o.properties {
-                let name = prop
-                    .key
-                    .static_name()
-                    .filter(|_| !prop.computed)
-                    .ok_or_else(|| {
+            BindingPattern::ObjectPattern(o) => {
+                for prop in &o.properties {
+                    let name = prop.key.static_name().ok_or_else(|| {
                         self.graph
                             .error(&f.file, prop.span, "PLAN-61", "expected a named property")
                     })?;
-                let value = self.member(f, v.clone(), &name, prop.span)?;
-                self.bind_value(f, &prop.value, value)?;
+                    let value = self.member(f, v.clone(), &name, prop.span)?;
+                    self.bind_value(f, &prop.value, value)?;
+                }
+                let Some(rest) = &o.rest else { return Ok(()) };
+                let checked = self.graph.checked(&f.file, rest.argument.span())?.clone();
+                let ty = self.scalar(&checked)?;
+                let given = checked
+                    .fields()
+                    .ok_or_else(|| f.fail("expected the other fields of a record"))?;
+                let mut fields = vec![];
+                self.spread(f, &mut fields, (&v, given), ty, rest.span)?;
+                let rest_of = self.record_of(f, ty, fields)?;
+                self.bind_value(f, &rest.argument, rest_of)
             }
-            Ok(())
-        } else {
-            f.bind(p, Binding::Local(v.into()))
         }
+    }
+
+    /// The value `v`, or that of `other` where `v` is absent. Both have the
+    /// type `ty`, and `checked` is the type that the checker gave to `v`.
+    fn value_or(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        (ty, checked): (TypeId, Option<&Ty>),
+        span: Span,
+        other: impl FnOnce(&mut Self, &mut Frame) -> Result<Value>,
+    ) -> Result<Value> {
+        let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize] else {
+            return Ok(v);
+        };
+        let test = Operation::OptionalIsSome { value: v.id };
+        let test = f.push(self.ty(TypeDef::Bool), test, v.trace.clone());
+        let mut yes = self.branch_frame(f, 0)?;
+        let get = Operation::OptionalGet { value: v.id };
+        let present = yes
+            .push(value, get, v.trace.clone())
+            .with_allocations(v.allocations);
+        let present = self
+            .convert_checked_value(&mut yes, present, ty, checked)
+            .map_err(|error| self.locate(&f.file, span, error))?;
+        let mut no = self.branch_frame(f, 1)?;
+        no.branch.extend(v.trace.iter().cloned());
+        let other = other(self, &mut no)?;
+        if !f.pure {
+            f.branch.extend(no.branch.iter().cloned());
+        }
+        f.merge_bindings(&no, self.graph.budget)?;
+        let mut trace = v.trace;
+        trace.extend(other.trace);
+        let mut allocations = present.allocations;
+        allocations.merge(&other.allocations);
+        let result = Operation::If {
+            condition: test.id,
+            yes: Box::new(yes.arm(ty, Some(present.id))),
+            no: Box::new(no.arm(ty, Some(other.id))),
+        };
+        Ok(f.push(ty, result, trace).with_allocations(allocations))
+    }
+
+    /// The fields that `o` sets whatever stands before, each with the last place
+    /// that does. An earlier spread need not read them, and its field can have
+    /// another type.
+    fn replaced_fields(
+        &mut self,
+        f: &Frame,
+        o: &'a ObjectExpression<'a>,
+    ) -> Result<Map<String, usize>> {
+        let mut replaced = Map::new();
+        for (place, property) in o.properties.iter().enumerate() {
+            match property {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    replaced.extend(p.key.static_name().map(|name| (name.into_owned(), place)));
+                }
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    let span = spread.argument.get_inner_expression().span();
+                    let Some(given) = self.graph.checked(&f.file, span)?.fields() else {
+                        continue;
+                    };
+                    let given = given.clone();
+                    self.graph.budget.charge(&f.file, 64 * given.len())?;
+                    let set = given
+                        .into_iter()
+                        .filter(|(_, field)| !matches!(field.ty, Ty::Optional(_) | Ty::Undefined));
+                    replaced.extend(set.map(|(name, _)| (name, place)));
+                }
+            }
+        }
+        Ok(replaced)
+    }
+
+    /// Sets in `fields` what the spread of `source` gives to a record of type
+    /// `ty`. A field that `source` leaves out keeps its earlier value.
+    pub(super) fn spread(
+        &mut self,
+        f: &mut Frame,
+        fields: &mut Vec<(u32, Value)>,
+        (source, given): (&Value, &Fields),
+        ty: TypeId,
+        span: Span,
+    ) -> Result<()> {
+        let TypeDef::Record { fields: declared } = self.plan.types[ty.0 as usize].clone() else {
+            return Err(f.fail("expected a record"));
+        };
+        let names = self.names[&ty].clone();
+        self.graph.budget.charge(&f.file, 64 * names.len())?;
+        for (index, name) in names.iter().enumerate() {
+            let Some(given) = given.get(name) else {
+                continue;
+            };
+            let field = index as u32;
+            let want = self.read_type(&declared[&field]);
+            let value = self.member(f, source.clone(), name, span)?;
+            let earlier = fields.iter().position(|(set, _)| *set == field);
+            let Some(earlier) = earlier else {
+                let value = self
+                    .convert_checked_value(f, value, want, Some(&given.ty))
+                    .map_err(|error| self.locate(&f.file, span, error))?;
+                fields.push((field, value));
+                continue;
+            };
+            let checked = given.ty.without_absence();
+            let kept = fields[earlier].1.clone();
+            fields[earlier].1 = match self.plan.types[value.ty.0 as usize] {
+                TypeDef::Optional { .. } => {
+                    self.value_or(f, value, (want, Some(&checked)), span, |_, _| Ok(kept))?
+                }
+                _ => self.convert_checked_value(f, value, want, Some(&given.ty))?,
+            };
+        }
+        Ok(())
+    }
+
+    /// A record of type `ty` with the given fields.
+    pub(super) fn record_of(
+        &mut self,
+        f: &mut Frame,
+        ty: TypeId,
+        fields: Vec<(u32, Value)>,
+    ) -> Result<Value> {
+        self.separate(&f.file, fields.iter().map(|(_, value)| &value.trace))?;
+        let mut trace = Trace::new();
+        let mut entries = vec![];
+        for (field, value) in &fields {
+            trace.extend(value.trace.iter().cloned());
+            entries.push(RecordEntry {
+                field: *field,
+                value: value.id,
+            });
+        }
+        for (_, value) in &fields {
+            f.include_writes(&mut trace, &value.allocations);
+        }
+        let record = f.push(ty, Operation::RecordNew { fields: entries }, trace);
+        for (field, value) in &fields {
+            f.store(
+                &record.allocations,
+                Projection::Field(*field),
+                &value.allocations,
+            );
+        }
+        Ok(record)
     }
 
     /// The type of an object literal that no declaration gives a type. The
@@ -1160,17 +1352,37 @@ impl<'a> Lower<'a, '_> {
             }
             if let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] {
                 let fields = fields.clone();
-                let mut entries = vec![];
-                let mut traces = vec![];
-                let mut children = vec![];
-                for p in &o.properties {
-                    let ObjectPropertyKind::ObjectProperty(p) = p else {
-                        return Err(f.fail("use named record fields"));
+                let mut values = vec![];
+                let replaced = self.replaced_fields(f, o)?;
+                for (place, p) in o.properties.iter().enumerate() {
+                    let p = match p {
+                        ObjectPropertyKind::ObjectProperty(p) => p,
+                        ObjectPropertyKind::SpreadProperty(spread) => {
+                            let from = &spread.argument;
+                            let source = self.expr(f, from)?;
+                            if self.is_row(&source) {
+                                self.use_row(f, from, spread.span)?;
+                            }
+                            let checked = self
+                                .graph
+                                .checked(&f.file, from.get_inner_expression().span())?
+                                .clone();
+                            let mut given = checked
+                                .fields()
+                                .ok_or_else(|| f.fail("expected a record to spread"))?
+                                .clone();
+                            given.retain(|name, _| {
+                                replaced
+                                    .get(name.as_str())
+                                    .is_none_or(|&last| last <= place)
+                            });
+                            self.spread(f, &mut values, (&source, &given), ty, spread.span)?;
+                            continue;
+                        }
                     };
                     let name = p
                         .key
                         .static_name()
-                        .filter(|_| !p.computed)
                         .ok_or_else(|| f.fail("expected a named property"))?;
                     let Some(index) = self.names[&ty].iter().position(|n| n == &name) else {
                         if self.undefined(f, &p.value) {
@@ -1181,20 +1393,12 @@ impl<'a> Lower<'a, '_> {
                     let field = index as u32;
                     let want = self.read_type(&fields[&field]);
                     let v = self.expected(f, &p.value, want)?;
-                    children.push((field, v.allocations));
-                    traces.push(v.trace);
-                    entries.push(RecordEntry { field, value: v.id });
+                    match values.iter_mut().find(|(set, _)| *set == field) {
+                        Some((_, earlier)) => *earlier = v,
+                        None => values.push((field, v)),
+                    }
                 }
-                self.separate(&f.file, &traces)?;
-                let mut trace = traces.into_iter().flatten().collect::<Trace>();
-                for (_, child) in &children {
-                    f.include_writes(&mut trace, child);
-                }
-                let record = f.push(ty, Operation::RecordNew { fields: entries }, trace);
-                for (field, value) in children {
-                    f.store(&record.allocations, Projection::Field(field), &value);
-                }
-                return Ok(record);
+                return self.record_of(f, ty, values);
             }
         }
         if let Expression::ArrayExpression(a) = e
@@ -1730,81 +1934,89 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
-    /// Lowers `Object.keys`. The type of a record names its fields, and an
-    /// optional field contributes its name if it has a value. The order is that
-    /// of `JSON.stringify`. The names depend on the read of the record even if
-    /// it has no optional field, because the call evaluates its argument.
-    pub(super) fn record_keys(
-        &mut self,
-        f: &mut Frame,
-        argument: &'a Expression<'a>,
-    ) -> Result<Value> {
-        let Ty::Record(fields) = self.graph.checked(&f.file, argument.span())?.clone() else {
-            return Err(self.plan_error(
-                &f.file,
-                argument.span(),
-                "`Object.keys` lists the fields of a record. Copy the fields of a row into one",
-            ));
-        };
-        self.graph.budget.charge(&f.file, 64 * fields.len())?;
-        let record = self.expr(f, argument)?;
-        let index = |name: &str| {
-            let index = name.parse::<u32>().ok().filter(|i| i.to_string() == name);
-            index.unwrap_or(u32::MAX)
-        };
-        let mut names: Vec<_> = fields
-            .iter()
-            .filter(|(_, field)| !matches!(field.ty, Ty::Undefined))
-            .collect();
-        names.sort_by_key(|(name, _)| index(name));
-        let (int, string) = (self.ty(TypeDef::Int), self.ty(TypeDef::String));
-        let array = self.ty(TypeDef::Array { element: string });
-        let empty = Operation::ArrayNew { elements: vec![] };
-        let mut keys = f.push(array, empty, record.trace.clone());
-        for (name, field) in names {
-            let value = Literal::String {
-                value: name.as_str().into(),
-            };
-            let key = self.literal(f, TypeDef::String, value);
-            let append = Operation::ArrayPush {
-                array: keys.id,
-                value: key.id,
-            };
-            if !matches!(field.ty, Ty::Optional(_)) {
-                f.push(int, append, record.trace.clone());
-                continue;
-            }
-            let value = self.member(f, record.clone(), name, argument.span())?;
-            let present = Operation::OptionalIsSome { value: value.id };
-            let present = f.push(self.ty(TypeDef::Bool), present, value.trace);
-            let mut yes = self.branch_frame(f, 0)?;
-            yes.push(int, append, present.trace.clone());
-            let no = self.branch_frame(f, 1)?;
-            f.effect(Operation::If {
-                condition: present.id,
-                yes: Box::new(yes.into_arm()),
-                no: Box::new(no.into_arm()),
-            });
-            if !f.pure {
-                f.branch.extend(present.trace.iter().cloned());
-            }
-            keys.trace.extend(present.trace);
+    /// Lowers a `switch` as a statement.
+    pub(super) fn switch(&mut self, f: &mut Frame, sw: &'a SwitchStatement<'a>) -> Result<()> {
+        if self.selects_variant(f, sw)? {
+            self.select_variant(f, sw, None)?;
+            Ok(())
+        } else {
+            self.compare_cases(f, sw)
         }
-        Ok(keys)
     }
 
-    pub(super) fn dispatch(
+    /// Lowers a `switch` that ends a function. Gives the result of the function
+    /// if each case ends in a `return` of its value and none goes on after it.
+    pub(super) fn returned_switch(
+        &mut self,
+        f: &mut Frame,
+        sw: &'a SwitchStatement<'a>,
+    ) -> Result<Option<Value>> {
+        fn returns(statements: &[Statement]) -> bool {
+            match statements.last() {
+                Some(Statement::ReturnStatement(r)) => r.argument.is_some(),
+                Some(Statement::BlockStatement(b)) => returns(&b.body),
+                _ => false,
+            }
+        }
+        // A `break` in a loop or in another `switch` leaves only that one.
+        fn breaks(st: &Statement) -> bool {
+            match st {
+                Statement::BreakStatement(_) => true,
+                Statement::BlockStatement(b) => b.body.iter().any(breaks),
+                Statement::IfStatement(i) => {
+                    breaks(&i.consequent) || i.alternate.as_ref().is_some_and(breaks)
+                }
+                _ => false,
+            }
+        }
+        if let Some(ty) = f.returns
+            && sw.cases.iter().all(|case| returns(&case.consequent))
+            && !sw
+                .cases
+                .iter()
+                .any(|case| case.consequent.iter().any(breaks))
+            && self.selects_variant(f, sw)?
+        {
+            let value = self.select_variant(f, sw, Some(ty))?;
+            f.block.exit = Exit::Return {
+                value: value.as_ref().map(|v| v.id),
+            };
+            return Ok(value);
+        }
+        self.switch(f, sw)?;
+        Ok(None)
+    }
+
+    /// Whether there are cases, and each has statements of its own and names one
+    /// variant of a tagged union by its tag.
+    fn selects_variant(&self, f: &Frame, sw: &'a SwitchStatement<'a>) -> Result<bool> {
+        let Expression::StaticMemberExpression(m) = sw.discriminant.get_inner_expression() else {
+            return Ok(false);
+        };
+        let Ty::Union(variants) = self.graph.checked(&f.file, m.object.span())? else {
+            return Ok(false);
+        };
+        let tag = m.property.name.as_str();
+        let named = |case: &SwitchCase| {
+            let Some(Expression::StringLiteral(s)) = &case.test else {
+                return false;
+            };
+            !case.consequent.is_empty()
+                && Ty::tagged_case(variants, tag, &crate::frontend::literal(s)).is_some()
+        };
+        Ok(!sw.cases.is_empty() && sw.cases.iter().all(named))
+    }
+
+    /// Lowers a `switch` on the tag of a union. With `result`, each case yields
+    /// the value that its last statement returns.
+    fn select_variant(
         &mut self,
         f: &mut Frame,
         sw: &'a SwitchStatement<'a>,
         result: Option<TypeId>,
     ) -> Result<Option<Value>> {
         let Expression::StaticMemberExpression(m) = sw.discriminant.get_inner_expression() else {
-            return Err(self.plan_error(
-                &f.file,
-                sw.discriminant.span(),
-                "switch on a union discriminant",
-            ));
+            unreachable!("the caller checked the discriminant");
         };
         let union = self.expr(f, &m.object)?;
         let variants =
@@ -1813,46 +2025,43 @@ impl<'a> Lower<'a, '_> {
             })?;
         let mut arms = Map::new();
         let mut trace = union.trace.clone();
-        let rows = f.rows.clone();
-        for (index, case) in sw.cases.iter().enumerate() {
+        // No case sees what another one assigned.
+        let (rows, env) = (f.rows.clone(), f.env.clone());
+        for case in &sw.cases {
             let Some(Expression::StringLiteral(s)) = &case.test else {
-                return Err(self.plan_error(&f.file, case.span, "use literal cases"));
+                unreachable!("the caller checked the cases");
             };
-            let tag = Ty::tagged_case(
-                &variants,
-                m.property.name.as_str(),
-                &crate::frontend::literal(s),
-            )
-            .ok_or_else(|| self.plan_error(&f.file, case.span, "unknown union tag"))?
-                as u32;
+            let name = crate::frontend::literal(s);
+            // An argument of a helper can have fewer variants than its parameter.
+            let Some(tag) = Ty::tagged_case(&variants, m.property.name.as_str(), &name) else {
+                continue;
+            };
+            let tag = tag as u32;
             let mut arm = self.branch_frame(f, tag)?;
             arm.rows = rows.clone();
+            arm.env = env.clone();
             arm.branch.extend(union.trace.clone());
-            arm.returns = result;
-            arm.exits.on_break = result.is_none().then_some(arm.path.len());
-            let terminated = self.case_body(&mut arm, &case.consequent)?;
-            if !terminated && index + 1 < sw.cases.len() {
-                return Err(self.plan_error(
-                    &f.file,
-                    case.span,
-                    "end each case with `break`, `continue`, `return` or `throw`",
-                ));
-            }
-            if let Some(ty) = result {
-                let Exit::Return { value: Some(value) } = arm.block.exit else {
-                    return Err(self.plan_error(
-                        &f.file,
-                        case.span,
-                        "expected a return in each case",
-                    ));
-                };
+            arm.exits.on_break = Some(arm.path.len());
+            self.statements(&mut arm, &case.consequent)?;
+            if let Some(ty) = result
+                && let Exit::Return { value: Some(value) } = arm.block.exit
+            {
                 arm.block.result = Some(ty);
                 arm.block.exit = Exit::Yield { value: Some(value) };
+            } else if arm.block.exit == arm.leave(arm.path.len()) {
+                arm.block.exit = Exit::Yield { value: None };
             }
             f.merge_bindings(&arm, self.graph.budget)?;
-            trace.extend(arm.branch.iter().cloned());
-            if arms.insert(tag, arm.into_arm()).is_some() {
-                return Err(self.plan_error(&f.file, case.span, "duplicate case"));
+            some_reads(&mut trace, &arm.branch);
+            arms.insert(tag, arm.into_arm());
+        }
+        // The type of a narrowed value excludes the variants without a case.
+        for tag in 0..variants.len() as u32 {
+            if let std::collections::btree_map::Entry::Vacant(place) = arms.entry(tag) {
+                let mut arm = self.branch_frame(f, tag)?;
+                arm.block.result = result;
+                arm.block.exit = Exit::InvalidValue;
+                place.insert(arm.into_arm());
             }
         }
         let op = Operation::Switch {
@@ -1860,31 +2069,178 @@ impl<'a> Lower<'a, '_> {
             arms,
             default: None,
         };
+        // What follows runs only where no case left with a `throw`.
+        f.branch.extend(trace.iter().cloned());
         if let Some(ty) = result {
             let value = f.push(ty, op, trace);
             Ok(Some(value.with_allocations(f.return_allocations.clone())))
         } else {
-            f.branch.extend(trace);
             f.effect(op);
             Ok(None)
         }
     }
 
-    fn case_body(&mut self, f: &mut Frame, statements: &'a [Statement<'a>]) -> Result<bool> {
-        let mut terminated = false;
-        for st in statements {
-            if terminated {
-                return Err(self.plan_error(&f.file, st.span(), function::UNREACHABLE));
+    /// Lowers a `switch` that compares its value with each case in turn, in a
+    /// block that each case leaves at its end. The statements of `default` come
+    /// last. A case that shares them with `default` and has other cases after it
+    /// goes to them directly, so the comparisons then have a block of their own.
+    fn compare_cases(&mut self, f: &mut Frame, sw: &'a SwitchStatement<'a>) -> Result<()> {
+        let value = self.expr(f, &sw.discriminant)?;
+        f.branch.extend(value.trace.iter().cloned());
+        let mut tests = self.branch_frame(f, 0)?;
+        let end = tests.path.len();
+        let mut after = f.branch.clone();
+        let (groups, default) = crate::frontend::cases(sw);
+        let jumps = default.is_some_and(|at| at + 1 < groups.len() && groups[at].len() > 1);
+        let around = if jumps {
+            let inner = self.branch_frame(&tests, 0)?;
+            Some(std::mem::replace(&mut tests, inner))
+        } else {
+            None
+        };
+        // A case sees what the tests before it assigned, and not what another
+        // case did. This has what the cases assigned.
+        let mut cases: Option<Frame> = None;
+        for (index, group) in groups.iter().enumerate() {
+            let mut matched: Option<Value> = None;
+            for test in group.iter().filter_map(|case| case.test.as_ref()) {
+                matched = Some(
+                    self.case_matches(&mut tests, matched, &value, test)
+                        .map_err(|error| self.locate(&tests.file, test.span(), error))?,
+                );
             }
-            terminated = match st {
-                Statement::BlockStatement(b) => self.case_body(f, &b.body)?,
-                Statement::BreakStatement(b) if b.label.is_none() => true,
-                _ => {
-                    self.statement(f, st)?;
-                    f.ended()
-                }
+            let Some(matched) = matched else {
+                continue;
             };
+            let arm = if default != Some(index) {
+                let statements = &group[group.len() - 1].consequent;
+                let arm = self.case_arm(&tests, end, statements)?;
+                self.merge_case(&mut cases, &tests, &arm)?;
+                arm
+            } else if jumps {
+                self.case_arm(&tests, tests.path.len(), &[])?
+            } else {
+                continue;
+            };
+            some_reads(&mut after, &arm.branch);
+            let no = self.forwarding_arm(&tests, None, Exit::Yield { value: None })?;
+            tests.effect(Operation::If {
+                condition: matched.id,
+                yes: Box::new(arm.into_arm()),
+                no,
+            });
         }
-        Ok(terminated)
+        some_reads(&mut after, &tests.branch);
+        let mut block = if let Some(mut block) = around {
+            some_reads(&mut block.branch, &tests.branch);
+            block.merge_bindings(&tests, self.graph.budget)?;
+            block.effect(Operation::Block {
+                arm: Box::new(tests.into_arm()),
+            });
+            block
+        } else {
+            tests
+        };
+        if let Some(at) = default {
+            let statements = &groups[at][groups[at].len() - 1].consequent;
+            let arm = self.case_arm(&block, end, statements)?;
+            some_reads(&mut after, &arm.branch);
+            self.merge_case(&mut cases, &block, &arm)?;
+            block.effect(Operation::Block {
+                arm: Box::new(arm.into_arm()),
+            });
+        }
+        if let Some(cases) = cases {
+            block.merge_bindings(&cases, self.graph.budget)?;
+        }
+        f.merge_bindings(&block, self.graph.budget)?;
+        f.branch = after;
+        f.effect(Operation::Block {
+            arm: Box::new(block.into_arm()),
+        });
+        Ok(())
+    }
+
+    /// Adds what a case of `block` assigned to what the cases before it did.
+    fn merge_case(&mut self, cases: &mut Option<Frame>, block: &Frame, arm: &Frame) -> Result<()> {
+        let mut all = match cases.take() {
+            Some(all) => all,
+            None => self.branch_frame(block, 0)?,
+        };
+        all.merge_bindings(arm, self.graph.budget)?;
+        *cases = Some(all);
+        Ok(())
+    }
+
+    /// Lowers the statements of a case that ends by leaving the block whose
+    /// path has `end` entries.
+    fn case_arm(
+        &mut self,
+        block: &Frame,
+        end: usize,
+        statements: &'a [Statement<'a>],
+    ) -> Result<Frame> {
+        let mut arm = self.branch_frame(block, 0)?;
+        arm.exits.on_break = Some(end);
+        self.statements(&mut arm, statements)?;
+        if !arm.ended() {
+            arm.block.exit = arm.leave(end);
+        }
+        Ok(arm)
+    }
+
+    /// Whether `value` equals that of `test`, or a case before it that shares
+    /// its statements matched. The test runs only where none of those did.
+    fn case_matches(
+        &mut self,
+        f: &mut Frame,
+        earlier: Option<Value>,
+        value: &Value,
+        test: &'a Expression<'a>,
+    ) -> Result<Value> {
+        let Some(earlier) = earlier else {
+            let equal = self.equal(f, value.clone(), test)?;
+            f.branch.extend(equal.trace.iter().cloned());
+            return Ok(equal);
+        };
+        let mut later = self.branch_frame(f, 1)?;
+        let equal = self.equal(&mut later, value.clone(), test)?;
+        f.merge_bindings(&later, self.graph.budget)?;
+        later.branch.extend(equal.trace.iter().cloned());
+        some_reads(&mut f.branch, &later.branch);
+        let mut trace = earlier.trace.clone();
+        some_reads(&mut trace, &equal.trace);
+        let yes = Exit::Yield {
+            value: Some(earlier.id),
+        };
+        let op = Operation::If {
+            condition: earlier.id,
+            yes: self.forwarding_arm(f, Some(earlier.ty), yes)?,
+            no: Box::new(later.arm(equal.ty, Some(equal.id))),
+        };
+        Ok(f.push(earlier.ty, op, trace))
+    }
+
+    /// Lowers statements in their order.
+    pub(super) fn statements(
+        &mut self,
+        f: &mut Frame,
+        statements: &'a [Statement<'a>],
+    ) -> Result<()> {
+        for st in statements {
+            if f.ended() {
+                return Err(self.plan_error(&f.file, st.span(), UNREACHABLE));
+            }
+            self.statement(f, st)?;
+        }
+        Ok(())
+    }
+}
+
+/// Adds the reads of `branch`, which were made on some of the paths to a place.
+fn some_reads(reads: &mut Trace, branch: &Trace) {
+    for mut read in branch.difference(reads).cloned().collect::<Vec<_>>() {
+        Rc::make_mut(&mut read).dynamic = true;
+        reads.insert(read);
     }
 }

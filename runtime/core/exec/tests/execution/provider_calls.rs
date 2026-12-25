@@ -144,7 +144,7 @@ impl Read {
             world.rows.insert(row, Row { existence, fields });
         }
         let caller = session(&labels, self.person, 0);
-        let source = QuerySource::new(plans.provider.clone(), world, source, own, audience);
+        let source = QuerySource::new(plans.provider.clone(), world, source, own, audience, true);
 
         let verified = plans.reader.verified();
         let (&interface, contract) = verified.interface.requires.iter().next().unwrap();

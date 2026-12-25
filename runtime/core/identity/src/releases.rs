@@ -79,24 +79,18 @@ pub struct Replacement {
 pub struct ReplacementMap {
     pub publisher: MlDsa65Did,
     pub number: u64,
+    /// A publication may name only effects that the two plans have. The pairs do
+    /// not decide where a request goes, because a service is found by its name.
     pub sinks: Vec<(u32, u32)>,
     pub verbs: Vec<(u32, u32)>,
 }
 
 impl ReplacementMap {
-    pub fn paired_sink(&self, id: u32) -> Option<u32> {
-        paired(&self.sinks, id)
-    }
     pub fn paired_verb(&self, id: u32) -> Option<u32> {
-        paired(&self.verbs, id)
+        let pairs = &self.verbs;
+        let found = pairs.binary_search_by_key(&id, |p| p.0).ok()?;
+        Some(pairs[found].1)
     }
-}
-
-fn paired(pairs: &[(u32, u32)], id: u32) -> Option<u32> {
-    pairs
-        .binary_search_by_key(&id, |p| p.0)
-        .ok()
-        .map(|i| pairs[i].1)
 }
 
 /// The core supplies the canonical reach summary and difference (FOLLOW-33).

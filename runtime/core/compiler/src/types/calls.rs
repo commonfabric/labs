@@ -4,13 +4,31 @@ use crate::bytes::{is_utf8, options as byte_options};
 use commonfabric_core_ir::http::{MAX_RESPONSE_HEADERS, refused_response_header};
 type Args<'a> = [&'a Expression<'a>];
 impl<'a> Checker<'a, '_> {
-    fn args(&self, args: &'a [Argument<'a>]) -> Result<Vec<&'a Expression<'a>>> {
+    /// The arguments of a call. A spread argument stands for its list.
+    fn args(&mut self, args: &'a [Argument<'a>]) -> Vec<&'a Expression<'a>> {
         args.iter()
-            .map(|a| {
-                a.as_expression()
-                    .ok_or_else(|| self.bad(a.span(), "write positional arguments"))
+            .map(|a| match a {
+                Argument::SpreadElement(spread) => {
+                    let place = (self.file.clone(), spread.argument.span().start);
+                    self.spreads.insert(place);
+                    &spread.argument
+                }
+                a => a.to_expression(),
             })
             .collect()
+    }
+    fn spread(&self, e: &Expression) -> bool {
+        self.spreads.contains(&(self.file.clone(), e.span().start))
+    }
+    fn no_spread(&self, args: &Args<'a>) -> Result<()> {
+        match args.iter().find(|e| self.spread(e)) {
+            Some(e) => Err(self.error(
+                e.span(),
+                "only `Math.min`, `Math.max` and `push` take a list as `...list`. Pass each \
+                 argument here",
+            )),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn checked_collection(&mut self, ty: Ty, s: Span) -> Result<Ty> {
@@ -35,7 +53,8 @@ impl<'a> Checker<'a, '_> {
             && owner == "Temporal"
             && let Some(kind) = Temporal::named(&m.property.name)
         {
-            let args = self.args(&n.arguments)?;
+            let args = self.args(&n.arguments);
+            self.no_spread(&args)?;
             return self.temporal(kind, ".new", None, &args, s);
         }
         let Expression::Identifier(id) = &n.callee else {
@@ -64,7 +83,8 @@ impl<'a> Checker<'a, '_> {
         ) {
             return Err(self.bad(s, &format!("unsupported constructor {}", id.name)));
         }
-        let args = self.args(&n.arguments)?;
+        let args = self.args(&n.arguments);
+        self.no_spread(&args)?;
         if matches!(id.name.as_str(), "TextEncoder" | "TextDecoder") {
             if let Some(types) = &n.type_arguments {
                 let message = format!("{} takes no type argument", id.name);
@@ -127,7 +147,7 @@ impl<'a> Checker<'a, '_> {
         event_binding: bool,
     ) -> Result<Ty> {
         let s = call.span;
-        let args = self.args(&call.arguments)?;
+        let args = self.args(&call.arguments);
         // Admit only the two complete forms so no clock or host Date
         // object enters the value language.
         if call.type_arguments.is_none()
@@ -157,6 +177,7 @@ impl<'a> Checker<'a, '_> {
                 _ => None,
             };
             if let Some((function, arg, input, result)) = date {
+                self.no_spread(&args)?;
                 self.checked(arg, &input)?;
                 let key = (self.file.clone(), s.start, s.end);
                 let target = T::Method(
@@ -211,6 +232,17 @@ impl<'a> Checker<'a, '_> {
             }
         }
         let mut attributes = std::mem::replace(&mut self.attributes, outer);
+        let takes_list = match &callee {
+            T::Method(owner, name) => match &**owner {
+                T::Builtin(owner) => owner == "Math" && matches!(name.as_str(), "min" | "max"),
+                T::Array(_, Mode::Mutable) => name == "push",
+                _ => false,
+            },
+            _ => false,
+        };
+        if !takes_list {
+            self.no_spread(&args)?;
+        }
         if let T::Optional(target) = &callee
             && let T::Method(obj, n) = &**target
         {
@@ -756,8 +788,9 @@ impl<'a> Checker<'a, '_> {
             _ if !effect.has(Effect::STATE) => local(),
             _ => self.error(
                 site,
-                "A view or derived value cannot call a function that writes state. \
-                 Move the call to a handler.",
+                "A view or derived value cannot call a function that writes state, or that \
+                 changes an array inside one of its parameters. Move the call to a handler, or \
+                 pass that array as a parameter of its own.",
             ),
         }
     }
@@ -801,8 +834,7 @@ impl<'a> Checker<'a, '_> {
             ("handler", [event, state], [cb]) => {
                 let direct_return = if let Expression::ArrowFunctionExpression(arrow) = cb
                     && !arrow.expression
-                    && let Some(Statement::ReturnStatement(ret)) = arrow.body.statements.last()
-                    && let Some(value) = &ret.argument
+                    && let Some(value) = crate::resolve::Body::arrow(arrow).last_returned()
                 {
                     let span = value.get_inner_expression().span();
                     let key = (self.file.clone(), span.start, span.end);
@@ -1292,9 +1324,31 @@ impl<'a> Checker<'a, '_> {
             T::Pattern(..) => "PatternRef",
             _ => obj.owner(),
         };
-        let writes = self.table.writes(owner, n) && !matches!(obj, T::Map(..) | T::Set(_));
+        // `Object.assign({ ... }, patch)` changes a record that nothing else holds.
+        let fresh = owner == "Object"
+            && args.first().is_some_and(|x| {
+                matches!(x.get_inner_expression(), Expression::ObjectExpression(_))
+            });
+        let writes =
+            self.table.writes(owner, n) && !fresh && !matches!(obj, T::Map(..) | T::Set(_));
         if writes {
             self.facts.writes.insert((self.file.clone(), s.start));
+        }
+        if n == "map"
+            && let [callback] = args
+            && let Some(first) = self.first_of_each_group(call, callback)
+        {
+            let place = (self.file.clone(), first);
+            // A change of the rows can take the last row of a group away. A
+            // later round of a loop can find one that the first did not.
+            let map = (self.file.clone(), s.start);
+            if self.flow.effect.is_none() {
+                self.first_rows.insert(place);
+                self.facts.group_maps.insert(map);
+            } else {
+                self.first_rows.remove(&place);
+                self.facts.group_maps.remove(&map);
+            }
         }
         let result = match (obj, n, args) {
             (T::Text, "applyChanges", [changes]) => {
@@ -1492,8 +1546,22 @@ impl<'a> Checker<'a, '_> {
                                 .ok_or_else(|| self.error(s, "expected a record target"))?;
                             let mut fields = target.clone();
                             fields.retain(|_, f| !f.readonly);
-                            for field in fields.values_mut() {
-                                field.ty = field.ty.clone().optional();
+                            let entries = match x.get_inner_expression() {
+                                Expression::ObjectExpression(o) => &o.properties[..],
+                                _ => &[],
+                            };
+                            let given: Set<_> = entries
+                                .iter()
+                                .filter_map(|entry| match entry {
+                                    ObjectPropertyKind::ObjectProperty(p) => p.key.static_name(),
+                                    ObjectPropertyKind::SpreadProperty(_) => None,
+                                })
+                                .collect();
+                            for (name, field) in &mut fields {
+                                // An entry that the literal gives is assigned.
+                                if !given.contains(name.as_str()) {
+                                    field.ty = field.ty.clone().optional();
+                                }
                             }
                             let patch = self.checked(x, &T::Record(fields.clone().into()))?;
                             if patch
@@ -1540,7 +1608,8 @@ impl<'a> Checker<'a, '_> {
                             let fields =
                                 t.fields().ok_or_else(|| self.error(s, "expected record"))?;
                             if matches!(n, "values" | "entries") {
-                                let mut values = fields.values().map(|f| f.ty.clone());
+                                // An absent field contributes nothing.
+                                let mut values = fields.values().map(|f| f.ty.without_absence());
                                 if let Some(first) = values.next() {
                                     let mut ty = first;
                                     for v in values {
@@ -1656,7 +1725,15 @@ impl<'a> Checker<'a, '_> {
                             'q' => T::Bool,
                             _ => return Err(self.bad(s, "invalid argument signature")),
                         };
-                        self.checked(x, &ty)?;
+                        if self.spread(x) {
+                            let list = self.expr(x, Some(&ty.clone().array()))?;
+                            let item = list
+                                .item()
+                                .ok_or_else(|| self.error(x.span(), "expected iterable"))?;
+                            self.require(&item, &ty, x.span())?;
+                        } else {
+                            self.checked(x, &ty)?;
+                        }
                     }
                 }
                 pos += 1;
@@ -1799,10 +1876,10 @@ impl<'a> Checker<'a, '_> {
         s: Span,
     ) -> Result<Ty> {
         self.at(&k.0, |c| {
-            if let Some(uses) = c.instantiations.get(k) {
+            if let Some(Generic { uses, .. }) = c.facts.generic.get(k) {
                 c.budget.charge(&c.file, uses.len())?;
-                if let Some((_, t)) = uses.iter().find(|(a, _)| a == &types) {
-                    return Ok(t.clone());
+                if let Some(known) = uses.iter().find(|use_| use_.arguments == types) {
+                    return Ok(known.signature.clone());
                 }
             }
             c.budget.charge(&c.file, c.values.len() + c.params.len())?;
@@ -1810,6 +1887,7 @@ impl<'a> Checker<'a, '_> {
             let values = c.values.clone();
             c.substitute(Some(params), &types, s)?;
             c.active.insert(k.clone());
+            let selected = c.facts.take(&k.0, f.span);
             let ty = c.once(|c| c.function(f))?;
             c.params = prior;
             c.values = values;
@@ -1824,10 +1902,8 @@ impl<'a> Checker<'a, '_> {
                 }
                 true
             });
-            c.instantiations
-                .entry(k.clone())
-                .or_default()
-                .push((types, ty.clone()));
+            let work = c.facts.record(k, f.span, selected, types, ty.clone());
+            c.budget.charge(&c.file, work)?;
             Ok(ty)
         })
     }

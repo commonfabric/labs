@@ -474,7 +474,7 @@ impl Subscription {
                 self.hash,
             );
         } else if self.window.delivery.is_none() {
-            self.sponsor(live, &installed, crate::lifecycle::now() as i64)?;
+            self.serves(live, &installed, crate::lifecycle::now() as i64)?;
         }
         let plan = &installed.plan;
         if self.browser.is_some()
@@ -486,9 +486,14 @@ impl Subscription {
                     .ok()?
                     .is_some()
         {
-            installed.ui = Some(super::Ui::load(live.core.store(), plan, self.instance)?);
+            installed.ui = Some(super::Ui::load(
+                live.core.store(),
+                plan,
+                installed.hash,
+                self.instance,
+            )?);
         }
-        let assets = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+        let assets = if !plan.sub_plans.is_empty() {
             Some(
                 live.application
                     .assets(live.core.store(), installed.hash)
@@ -519,6 +524,10 @@ impl Subscription {
             .iter()
             .flat_map(super::cursor::Named::window_relations)
             .collect();
+        // The policy under which the values of an event can go to the tab with
+        // its outcome, before the rows. A new window waits for its rows.
+        let results = fanout.is_some() && self.browser.as_ref().is_some_and(|b| b.has_results());
+        let current = std::cell::RefCell::new(None);
         let compute = |named| {
             let mut failure = None;
             let mut dependencies = BTreeSet::new();
@@ -541,6 +550,9 @@ impl Subscription {
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();
+                }
+                if results {
+                    *current.borrow_mut() = Some(projection.policy.clone());
                 }
                 dependencies = std::mem::take(&mut projection.dependencies);
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
@@ -605,8 +617,27 @@ impl Subscription {
         } else {
             evaluate()?
         };
+        let session = BrowserSession {
+            principal: did(&peer.session.principal.0),
+            id: peer.id.to_vec(),
+        };
         if self.defer(live, delta, &dependencies) {
-            return None;
+            let policy = current.take()?;
+            let release = Release {
+                plan: &verified,
+                session: &session,
+                policy: &policy,
+            };
+            let bytes = self.browser.as_ref()?.release_results(
+                sub,
+                peer,
+                tables,
+                &mut self.window.recipient,
+                release,
+                self.positions,
+            )?;
+            self.unchanged = false;
+            return Some(Released::Ready(bytes));
         }
         self.limit = failure.and_then(|(error, visible)| {
             if visible && error.cause == commonfabric_core_exec::Refusal::Limit {
@@ -642,10 +673,9 @@ impl Subscription {
         if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {
             targets.extend(dependencies.iter().copied().map(Target::Handle));
         }
-        for wish in plan
-            .inputs
-            .values()
-            .filter_map(|input| input.wish.as_ref())
+        for wish in installed
+            .plan
+            .wishes()
             .filter(|wish| wish.source == commonfabric_core_ir::plan::WishSource::Home)
         {
             for source in [Some(peer.session.principal), peer.verified.read_home()]
@@ -666,10 +696,6 @@ impl Subscription {
             Ok(())
         })
         .ok()?;
-        let session = BrowserSession {
-            principal: did(&peer.session.principal.0),
-            id: peer.id.to_vec(),
-        };
         // Once all reads and mount decisions have finished, the recipient
         // check and encoding need no access to the store or other peers.
         if let Some(peer) = background
@@ -956,7 +982,7 @@ impl Preview {
         let mut needs_address = false;
         views::release_links(
             plan,
-            views::LinkAudience::new(live.core.store().members()),
+            &crate::auth::did(&peer.session.principal.0),
             &mut image,
             |_| {
                 needs_address = true;

@@ -1,6 +1,6 @@
 //! Durable effect attempts, create-only egress, and response inputs (EFFECT-11).
 
-use commonfabric_core_kernel::Label;
+use commonfabric_core_kernel::{FactoredLabel, Label};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,7 +9,7 @@ use crate::{
     LabelClassId,
     binding::{Error, ReadOnlyDb, Result, Snapshot, Store, Writer},
     events::{EventAdmission, EventTarget, PrincipalId, enqueue_internal},
-    labels::{GrantId, LabelStore},
+    labels::LabelStore,
     log::LoggedArgument,
     schema::install_outbox,
     sequencer::{BatchLimits, queued_len},
@@ -223,15 +223,54 @@ pub enum OutboxResponse {
     Unknown,
 }
 
-/// Authority and response destination captured from the accepted event.
+/// How the answer is stored, captured from the accepted event.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(into = "StoredBinding")]
 pub struct Binding {
-    pub grant: GrantId,
     pub idempotent: bool,
     pub response_label: Label,
     pub instance: [u8; 32],
     pub handler: u32,
     pub owning_row: Option<[u8; 32]>,
+}
+
+/// Servers without services by name cannot read a request without the field
+/// `grant`, and then do not send the other requests of the space either. With the
+/// field they answer this one with `Destination`, because they do not know its
+/// service.
+#[derive(Serialize)]
+struct StoredBinding {
+    grant: [u8; 32],
+    idempotent: bool,
+    response_label: Label,
+    instance: [u8; 32],
+    handler: u32,
+    owning_row: Option<[u8; 32]>,
+}
+
+impl From<Binding> for StoredBinding {
+    fn from(binding: Binding) -> Self {
+        Self {
+            grant: [0; 32],
+            idempotent: binding.idempotent,
+            response_label: binding.response_label,
+            instance: binding.instance,
+            handler: binding.handler,
+            owning_row: binding.owning_row,
+        }
+    }
+}
+
+/// An answer has the readers of its request, also those that a release rule of
+/// its label lets in, and the evidence of its service.
+fn answer_label(labels: &LabelStore, request: &Request) -> Option<FactoredLabel> {
+    let asked = labels.label(request.request_label)?;
+    let asked = labels.dictionary().resolve(asked).ok()?;
+    let plain = Label {
+        confidentiality: asked.confidentiality().to_vec(),
+        integrity: request.binding.response_label.integrity.clone(),
+    };
+    FactoredLabel::new(plain, asked.exchange_units().to_vec()).ok()
 }
 
 /// Completes a sequencer entry inside its own batch. Refused overlays have
@@ -394,9 +433,9 @@ pub fn ended(store: &Store, id: RequestId) -> Result<Option<[i64; 2]>> {
     Ok(found.into_iter().next())
 }
 
-/// Whether a dispatcher has installed its tables. A space that never sent a
-/// request can be without them.
-fn dispatches(store: &Store) -> Result<bool> {
+/// Whether the space has the tables for its attempts. The first request
+/// installs them, and so does the first dispatcher.
+pub fn dispatches(store: &Store) -> Result<bool> {
     let tables = store.db().query(
         "SELECT 1 FROM sqlite_schema WHERE type='table'
             AND name IN ('outbox_attempts','outbox_egress')",
@@ -421,6 +460,24 @@ pub fn attempt(store: &Store, id: RequestId, number: u32) -> Result<Option<Attem
                 number,
                 reservation: decode(&bytes)?,
                 egress: egress(store, id, number)?,
+            })
+        })
+        .transpose()
+}
+
+fn response(store: &Store, id: RequestId) -> Result<Option<ResponseEvent>> {
+    let mut rows = store.db().query(
+        "SELECT ingress,response,label FROM outbox_responses WHERE request_id=?",
+        [id],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)),
+    )?;
+    rows.pop()
+        .map(|(ingress, bytes, label)| {
+            Ok(ResponseEvent {
+                request_id: id,
+                ingress: ingress as u64,
+                response: decode(&bytes)?,
+                label,
             })
         })
         .transpose()
@@ -497,14 +554,21 @@ impl Outbox {
     }
 
     pub fn ready(&self) -> Result<Vec<RequestId>> {
+        let ready = self.ready_sinks()?;
+        Ok(ready.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// The ready requests with their sinks. A caller can pass over the requests
+    /// of another sink without loading their payloads.
+    pub fn ready_sinks(&self) -> Result<Vec<(RequestId, SinkId)>> {
         if self.needs_reopen {
             return Err(Error::CommitOutcomeIndeterminate);
         }
         self.store().db().query(
-            "SELECT idempotency_key FROM outbox
+            "SELECT idempotency_key,sink_id FROM outbox
             WHERE binding IS NOT NULL AND state IN (0,1,2) ORDER BY batch,idempotency_key",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
     }
 
@@ -554,8 +618,12 @@ impl Outbox {
     /// Resolves the input of a queued response without overloading the
     /// handler's instance or owning row with the request identifier.
     pub fn response_for_ingress(&self, ingress: u64) -> Result<Option<ResponseEvent>> {
-        let key = self
-            .store()
+        Self::lookup_response(self.store(), ingress)
+    }
+
+    /// Does the same during a writer turn without opening a second dispatcher.
+    pub fn lookup_response(store: &Store, ingress: u64) -> Result<Option<ResponseEvent>> {
+        let key = store
             .db()
             .query(
                 "SELECT request_id FROM outbox_responses WHERE ingress=?",
@@ -564,27 +632,13 @@ impl Outbox {
             )?
             .pop();
         match key {
-            Some(id) => self.response(id),
+            Some(id) => response(store, id),
             None => Ok(None),
         }
     }
 
     pub fn response(&self, id: RequestId) -> Result<Option<ResponseEvent>> {
-        let mut rows = self.store().db().query(
-            "SELECT ingress,response,label FROM outbox_responses WHERE request_id=?",
-            [id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get(2)?)),
-        )?;
-        rows.pop()
-            .map(|(ingress, bytes, label)| {
-                Ok(ResponseEvent {
-                    request_id: id,
-                    ingress: ingress as u64,
-                    response: decode(&bytes)?,
-                    label,
-                })
-            })
-            .transpose()
+        response(self.store(), id)
     }
 
     pub fn cancel(&mut self, id: RequestId) -> Result<bool> {
@@ -759,15 +813,13 @@ impl Outbox {
             (_, State::Sent) => State::Completed,
             _ => return Err(Error::Format("Invalid outbox transition")),
         };
-        let stamp = request.binding.response_label.clone();
-        let shape = commonfabric_core_kernel::FactoredLabel::try_from(stamp.clone())
-            .map_err(|_| Error::Format("Invalid sink label"))?;
         let mut labels = LabelStore::load_for_writer(self.store())
             .map_err(|_| Error::Format("Cannot resolve sink label"))?;
+        let shape = answer_label(&labels, request).ok_or(Error::Format("Invalid sink label"))?;
         let label = match labels.find_class(&shape) {
             Some(id) => id,
             None => labels
-                .write(self.store_mut(), |tx| tx.intern_class(stamp))
+                .write(self.store_mut(), |tx| tx.intern_class_shape(&shape))
                 .map_err(|error| match error {
                     crate::labels::Error::Binding(error) => error,
                     _ => Error::Format("Cannot store sink label"),
@@ -860,5 +912,67 @@ fn a_batch_carries_the_largest_response_and_no_larger_one() -> Result<()> {
         );
         assert_eq!(result.is_ok(), fits, "{:?}", result.err());
     }
+    Ok(())
+}
+
+/// The binding is stored with the request, with each reservation, and with each
+/// attempt in the restore journal.
+#[test]
+fn an_older_server_reads_a_stored_binding() -> Result<()> {
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct Older {
+        grant: [u8; 32],
+        idempotent: bool,
+        response_label: Label,
+        instance: [u8; 32],
+        handler: u32,
+        owning_row: Option<[u8; 32]>,
+    }
+    #[derive(Deserialize)]
+    struct Reserved {
+        binding: Older,
+    }
+    #[derive(Deserialize)]
+    struct Attempted {
+        reservation: Reserved,
+    }
+
+    let binding = Binding {
+        idempotent: true,
+        response_label: Label::default(),
+        instance: [1; 32],
+        handler: 2,
+        owning_row: Some([3; 32]),
+    };
+    let expected = Older {
+        grant: [0; 32],
+        idempotent: true,
+        response_label: Label::default(),
+        instance: [1; 32],
+        handler: 2,
+        owning_row: Some([3; 32]),
+    };
+    let reservation = Reservation {
+        idempotency_key: [4; 32],
+        sink_id: [5; 32],
+        digest: [6; 32],
+        principal: [7; 32],
+        binding: binding.clone(),
+        reserved_at_ms: 8,
+    };
+    let attempt = Attempt {
+        number: 1,
+        reservation: reservation.clone(),
+        egress: None,
+    };
+    assert_eq!(decode::<Older>(&encode(&binding)?)?, expected);
+    assert_eq!(
+        decode::<Reserved>(&encode(&reservation)?)?.binding,
+        expected
+    );
+    let journal = decode::<Attempted>(&encode(&attempt)?)?;
+    assert_eq!(journal.reservation.binding, expected);
+    assert_eq!(decode::<Attempt>(&encode(&attempt)?)?, attempt);
     Ok(())
 }

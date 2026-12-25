@@ -400,9 +400,12 @@ fn run(mut arguments: Arguments) -> Result<u8, End> {
     let home = Home::open(arguments.home)?;
     let configuration = home.configuration()?;
     match runtime()?.block_on(run::run(&home, &configuration, options)) {
-        Ok(report) => {
+        Ok(run::Ended { report, problem }) => {
             run::print(&report, json);
-            Ok(run::status(&report.outcome))
+            match problem {
+                Some(problem) => Err(End::Failed(problem)),
+                None => Ok(run::status(&report.outcome)),
+            }
         }
         // No run was started: the command stated something the harness
         // could not use (RUN-23).

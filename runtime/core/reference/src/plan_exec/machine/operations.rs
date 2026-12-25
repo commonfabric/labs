@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::PrincipalClaim;
-use commonfabric_core_oplib::vector;
+use commonfabric_core_kernel::{Access, PrincipalClaim};
+use commonfabric_core_oplib::{profile::BootstrapLibraryOp, vector};
 
 use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::plan_exec::{Change, CollectionEdit, Destination, Read, Reference, library, numeric};
@@ -182,6 +182,11 @@ impl Machine<'_, '_, '_> {
                 arguments,
                 regex,
             } => {
+                if let Some(from) = BootstrapLibraryOp::elements_from(op.0)
+                    && self.environment.library.contains_key(op)
+                {
+                    return self.choose_elements(frame, *op, from, arguments);
+                }
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
                 for argument in &arguments {
@@ -818,7 +823,11 @@ impl Machine<'_, '_, '_> {
                     .filter(|binding| binding.dimension > 0)
                     .ok_or(RunFault::PolicyUnavailable)?;
                 input.label = self.operation_label()?;
-                let response = if self.labels.can_write_ids(&input.label, &binding.ceiling)? {
+                let asking = self.environment.clearance;
+                let sent = self
+                    .labels
+                    .may_send(asking, &input.label, binding.recipient)?;
+                let response = if sent == Access::Allowed {
                     let mut response = self.read(Read::Embedding {
                         sink: sink.clone(),
                         model: binding.model,
@@ -832,7 +841,7 @@ impl Machine<'_, '_, '_> {
                     // SEARCH-32 exposes a labeled error without contacting the sink.
                     self.branch_on()?;
                     Datum::new(
-                        Value::Text(Text::from("Embedding request exceeds sink ceiling")),
+                        Value::Text(Text::from("The service may not receive this text")),
                         input.label,
                     )
                 };

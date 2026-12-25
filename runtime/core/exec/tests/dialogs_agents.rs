@@ -10,15 +10,16 @@ use commonfabric_core_exec::outbox::{
     },
     recover,
 };
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::{identity::SiteId, plan::*};
 use commonfabric_core_kernel::{
-    Atom, Confidentiality, IntegrityAtom, IntegrityPattern, Label, can_access,
+    Atom, Confidentiality, IntegrityAtom, IntegrityPattern, Label, Recipient, can_access,
     ref_writes::{ReferenceWrite, Requirement, Writer},
 };
 use commonfabric_core_store::{
     binding::{Result, Row, Store},
     events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
-    labels::{Grant, LabelStore},
+    labels::LabelStore,
     members::{Role, Subject},
     outbox::{Egress, Outbox},
     schema::{Index, RelationKey, Value},
@@ -114,7 +115,6 @@ fn plan() -> ExecutablePlan {
 fn destination(n: u8) -> Destination {
     Destination {
         sink: [n; 32],
-        grant: [n + 1; 32],
         site: SiteId([n + 2; 32]),
         receiver: n.into(),
         expires_at_ms: 10000,
@@ -133,6 +133,11 @@ fn model() -> Label {
 
 fn secret() -> Atom {
     Atom::Service("private".into())
+}
+
+/// Only the person of the dialog may read a value with this label.
+fn own() -> Atom {
+    Atom::User(MlDsa65Did::from_digest(USER.0).to_string())
 }
 
 fn view(ctx: ReadContext<'_>, _: Option<Id>, _: &str) -> Result<(String, u32)> {
@@ -215,25 +220,25 @@ impl Fixture {
                     })?,
                     2
                 );
+                assert_eq!(
+                    tx.intern_class(Label {
+                        confidentiality: vec![vec![own()]],
+                        ..Default::default()
+                    })?,
+                    3
+                );
                 for dest in [destination(20), destination(30)] {
-                    tx.record_grant(Grant {
-                        id: dest.grant,
-                        kind: "send".into(),
-                        resource: dest.sink,
-                        grantee: Atom::User("alice".into()),
-                        deadline: None,
-                    })?;
                     sinks.insert(
                         dest.sink,
                         SinkSpec {
                             sink_id: dest.sink,
-                            ceiling: vec![],
                             integrity: model().integrity,
-                            response_confidentiality: vec![],
                             repeatable: false,
                             idempotent: false,
                             max_retries: 0,
+                            max_requests: 64,
                             max_response_bytes: 8192,
+                            recipient: Recipient::Service,
                         },
                     );
                 }
@@ -317,6 +322,7 @@ impl Fixture {
             rule: 2,
             stop: 3,
             approve: 4,
+            subject: |_| "alice".into(),
             verify_gesture: |event, proposal| {
                 (event.evidence.as_deref() == Some(&proposal.id)).then_some(2)
             },
@@ -456,10 +462,7 @@ impl Fixture {
         };
         d.run_compiled(
             self.outbox.as_mut().unwrap(),
-            &OutboxCheck {
-                sinks: &self.sinks,
-                subject: |_| "alice".into(),
-            },
+            &OutboxCheck { sinks: &self.sinks },
             event,
             Command::Action(action),
             &mut |_, _, _, _, _| {
@@ -637,6 +640,28 @@ fn an_export_with_an_unexpired_deadline_is_refused_and_leaves_a_readable_label()
     assert!(labels.label(result.label).is_some());
 }
 
+/// A service that passes on what a model wrote returns one text.
+#[test]
+fn a_dialog_reads_the_calls_in_the_text_that_a_model_wrote() {
+    let call = json!({"name":"send","input":"task"});
+    for (written, shown, calls) in [
+        (json!({"text":"Sent","calls":[call]}), "Sent", 1),
+        (json!({"text":"Sent"}), "Sent", 0),
+        (json!({"note":"Sent"}), r#"{"note":"Sent"}"#, 0),
+    ] {
+        let mut f = Fixture::new();
+        f.start();
+        let id = f.reply(json!({"text":written.to_string()}));
+        let shows = f.rows().iter().filter(|row| row.text == shown).count();
+        assert_eq!(shows, 1, "{written}");
+        let called = f.rows().iter().filter(|row| row.call.is_some()).count();
+        assert_eq!(called, calls, "{written}");
+        if calls > 0 {
+            assert_eq!(f.run(Action::Dispatch(id)).unwrap().outbox.len(), calls);
+        }
+    }
+}
+
 #[test]
 fn replay_cannot_repeat_external_effect_even_after_restart() {
     let mut f = Fixture::new();
@@ -761,13 +786,12 @@ fn earlier_read_controls_a_sibling_external_effect() {
 #[test]
 fn prompt_confidentiality_and_model_integrity_survive_outbox_delivery() {
     let mut f = Fixture::new();
-    f.sinks.get_mut(&destination(20).sink).unwrap().ceiling = vec![vec![secret()]];
-    f.run(Action::AddMessage("private".into(), 1)).unwrap();
+    f.run(Action::AddMessage("private".into(), 3)).unwrap();
     f.fire();
     f.reply(json!({"text":"answer"}));
     let labels = LabelStore::open(f.queue().store()).unwrap();
     let row = f.rows().pop().unwrap();
     let class = labels.class_shape(row.label).unwrap();
     assert_eq!(class.integrity(), model().integrity);
-    assert_eq!(class.confidentiality(), vec![vec![secret()]]);
+    assert_eq!(class.confidentiality(), vec![vec![own()]]);
 }

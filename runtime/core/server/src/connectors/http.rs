@@ -3,6 +3,7 @@
 //! Fetch payloads are compact JSON metadata, LF, then the raw body bytes.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     io,
     sync::Arc,
@@ -29,14 +30,19 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
 };
 
-use super::{Connector, Delivery, Frame, Reply};
+use super::{Connector, Delivery, Frame, Reply, note_refusal};
 use crate::auth::hex;
 
 /// Host-only binding. Fetch uses an origin, model generation a full endpoint.
-/// All configured header values are sensitive.
 pub struct HttpConfig {
+    /// What the log calls the service.
+    pub name: String,
     pub sink_id: SinkId,
     pub url: Uri,
+
+    /// The headers that each request has. An authorization, and each value that
+    /// is marked as sensitive, is a secret: a response that repeats it is
+    /// refused.
     pub headers: HeaderMap,
     pub idempotency_header: HeaderName,
     pub timeout: Duration,
@@ -64,6 +70,11 @@ impl HttpRequest {
     /// Encodes the outbox payload without any host configuration.
     pub fn encode(&self, body: &[u8]) -> Vec<u8> {
         encode(self, body)
+    }
+
+    /// Reads the payload of a `fetch` and returns a borrowed body.
+    pub fn decode(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        decode(bytes)
     }
 }
 
@@ -107,6 +118,15 @@ fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Option<(T, &[u8])> {
     let head = serde_json::from_slice::<T>(&bytes[..at]).ok()?;
     (serde_json::to_vec(&head).ok()? == bytes[..at]).then_some((head, &bytes[at + 1..]))
 }
+
+/// The headers that a pattern can set.
+const REQUEST_HEADERS: [&str; 5] = [
+    "accept",
+    "accept-language",
+    "content-type",
+    "if-none-match",
+    "if-modified-since",
+];
 
 /// The response headers that a binding returns unless it lists others.
 const RESPONSE_HEADERS: [&str; 6] = [
@@ -171,46 +191,48 @@ impl HttpConnector {
         Ok(self)
     }
 
-    /// Decodes a request and the names of the response headers it asks for.
-    fn request<'a>(&self, bytes: &'a [u8]) -> Option<(Request<&'a [u8]>, BTreeSet<String>)> {
-        let (head, body) = decode::<HttpRequest>(bytes)?;
-        let method = head.method.parse::<Method>().ok()?;
-        if !self.methods.contains(&method) || !safe_target(&head.path) {
-            return None;
+    /// Decodes a request and the names of the response headers it asks for. The
+    /// error is a reason for the log, which gets no path, because that can hold
+    /// data of the space.
+    fn request<'a>(
+        &self,
+        bytes: &'a [u8],
+    ) -> Result<(Request<&'a [u8]>, BTreeSet<String>), String> {
+        let (head, body) =
+            HttpRequest::decode(bytes).ok_or("it takes web requests, and this is another one")?;
+        let method = head.method.parse::<Method>().ok();
+        let method = method
+            .filter(|method| self.methods.contains(method))
+            .ok_or("its \"methods\" do not list the method of the request")?;
+        if !safe_target(&head.path) {
+            return Err("the path must begin with one slash, without spaces and \"#\"".into());
         }
         if let Some(name) = head
             .response_headers
             .difference(&self.response_headers)
             .next()
         {
-            eprintln!(
-                "A request asks the sink {} for the response header {name:?}, which its \
-                 `response_headers` do not list",
-                hex(&self.endpoint.config.sink_id)
-            );
-            return None;
+            let name: String = name.chars().take(100).collect();
+            return Err(format!("its \"response_headers\" do not list {name:?}"));
         }
         let mut request = Request::builder().method(method).uri(head.path);
         for (name, value) in head.headers {
-            if !matches!(
-                name.as_str(),
-                "accept"
-                    | "accept-language"
-                    | "content-type"
-                    | "if-none-match"
-                    | "if-modified-since"
-            ) {
-                return None;
-            }
-            let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
-            if self.endpoint.config.headers.contains_key(&name)
-                || self.endpoint.config.idempotency_header == name
+            let header = REQUEST_HEADERS
+                .contains(&name.as_str())
+                .then(|| HeaderName::from_bytes(name.as_bytes()).ok())
+                .flatten()
+                .ok_or_else(|| format!("a pattern can set only the headers {REQUEST_HEADERS:?}"))?;
+            if self.endpoint.config.headers.contains_key(&header)
+                || self.endpoint.config.idempotency_header == header
             {
-                return None;
+                return Err(format!("its entry sets the header {name:?} already"));
             }
-            request = request.header(name, value);
+            request = request.header(header, value);
         }
-        Some((request.body(body).ok()?, head.response_headers))
+        let request = request
+            .body(body)
+            .map_err(|_| "the value of a header is invalid")?;
+        Ok((request, head.response_headers))
     }
 }
 
@@ -220,11 +242,13 @@ impl Connector for HttpConnector {
     }
 
     fn accepts(&self, bytes: &[u8]) -> bool {
-        self.request(bytes).is_some()
+        self.request(bytes)
+            .inspect_err(|reason| note_refusal(&self.endpoint.config.name, reason))
+            .is_ok()
     }
 
     fn send(&mut self, delivery: Delivery<'_>) -> Reply {
-        let (request, headers) = self.request(delivery.bytes).unzip();
+        let (request, headers) = self.request(delivery.bytes).ok().unzip();
         let request = request.map(|r| r.map(<[u8]>::to_vec));
         let headers = headers.unwrap_or_default();
         self.endpoint
@@ -279,8 +303,10 @@ async fn fetch(
 
 /// The durable failure vocabulary groups invalid encodings and size violations
 /// under Decode. Transport failures are eligible for the sink's retry policy.
+/// A service that refuses the request itself would refuse it again.
 pub(super) enum ExchangeFailure {
     Transport,
+    Refused,
     ResponseTooLarge,
     DecodeError,
 }
@@ -295,6 +321,7 @@ impl From<ExchangeFailure> for Failure {
     fn from(value: ExchangeFailure) -> Self {
         match value {
             ExchangeFailure::Transport => Self::Closed,
+            ExchangeFailure::Refused => Self::Destination,
             ExchangeFailure::ResponseTooLarge | ExchangeFailure::DecodeError => Self::Decode,
         }
     }
@@ -308,7 +335,7 @@ pub(super) struct Endpoint {
     secrets: Vec<Vec<u8>>,
 }
 
-fn reserved(name: &HeaderName) -> bool {
+pub(super) fn reserved(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
         "host"
@@ -370,10 +397,11 @@ impl Endpoint {
                 "authorization" | "proxy-authorization" => {
                     raw.split_once(' ').map_or(raw, |(_, token)| token.trim())
                 }
-                _ => raw,
+                _ if value.is_sensitive() => raw,
+                _ => continue,
             };
-            // `valid` looks for the credential in encoded responses, where JSON
-            // writes these characters in another way.
+            // `valid` removes the escapes of JSON before it looks for the
+            // credential, so it would not find these characters.
             if secret.is_empty() || secret.contains(['"', '\\']) {
                 return Err(Failure::Destination);
             }
@@ -389,11 +417,24 @@ impl Endpoint {
     }
 
     pub fn valid(&self, bytes: &[u8]) -> bool {
-        bytes.len() <= self.config.max_response_bytes
-            && self
-                .secrets
-                .iter()
-                .all(|secret| !bytes.windows(secret.len()).any(|part| part == secret))
+        bytes.len() <= self.config.max_response_bytes && !self.repeats_credential(bytes)
+    }
+
+    /// Whether a response holds the credential of this endpoint, also with the
+    /// escapes of JSON. A body has them more than once where one of its strings
+    /// is JSON again.
+    fn repeats_credential(&self, bytes: &[u8]) -> bool {
+        let mut text = Cow::Borrowed(bytes);
+        loop {
+            let holds = |secret: &Vec<u8>| text.windows(secret.len()).any(|part| part == secret);
+            if self.secrets.iter().any(holds) {
+                return true;
+            }
+            if self.secrets.is_empty() || !text.contains(&b'\\') {
+                return false;
+            }
+            text = Cow::Owned(without_escapes(&text));
+        }
     }
 
     /// One deadline includes DNS, writes, response decoding, and backpressure.
@@ -529,6 +570,34 @@ impl Endpoint {
             held: 0,
         })
     }
+}
+
+/// The bytes with each escape of a JSON string replaced by what it stands for.
+fn without_escapes(text: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.iter().position(|b| *b == b'\\') {
+        plain.extend_from_slice(&rest[..at]);
+        rest = &rest[at + 1..];
+        let code = rest
+            .strip_prefix(b"u")
+            .and_then(|digits| std::str::from_utf8(digits.get(..4)?).ok())
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok());
+        if let Some(code) = code {
+            let c = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+            plain.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            rest = &rest[5..];
+        } else if let Some((escaped, tail)) = rest.split_first() {
+            plain.push(match escaped {
+                b'b' | b'f' | b'n' | b'r' => b'\n',
+                b't' => b'\t',
+                other => *other,
+            });
+            rest = tail;
+        }
+    }
+    plain.extend_from_slice(rest);
+    plain
 }
 
 fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
@@ -745,6 +814,7 @@ mod tests {
 
     fn endpoint(url: &str) -> Arc<Endpoint> {
         Endpoint::new(HttpConfig {
+            name: "test".into(),
             sink_id: [0; 32],
             url: url.parse().unwrap(),
             headers: HeaderMap::new(),

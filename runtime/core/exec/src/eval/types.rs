@@ -29,6 +29,79 @@ pub(crate) fn content<'a>(
     (field.optional && !tagged).then_some(content)
 }
 
+/// Gives a value the form in which a type that includes `undefined` holds it.
+/// A delivered row can hold the value of such a column without `Some`. A reason
+/// stays as it is, because an expression looks for it at the top.
+pub fn with_presence(plan: &ExecutablePlan, ty: TypeId, value: Datum) -> Datum {
+    if matches!(plan.types[ty.0 as usize], TypeDef::Optional { .. })
+        && !matches!(
+            *value.value,
+            Value::Some(_) | Value::Undefined | Value::Reason(_)
+        )
+    {
+        let label = value.label.clone();
+        return Datum::new(Value::Some(value), label);
+    }
+    value
+}
+
+/// Adds the `Some` that `check` expects where the type is `Optional`. A record
+/// holds the value of an optional field without it, and an expression passes the
+/// value on like that, also as an element of a list. The label of the value is
+/// then the label of its presence too. `None` if there is nothing to add.
+pub(crate) fn wrapped(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    datum: &Datum,
+    depth: usize,
+) -> Option<Datum> {
+    if depth >= 32 {
+        return None;
+    }
+    let child = |ty: TypeId, value: &Datum| wrapped(plan, ty, value, depth + 1);
+    let fields = |ty: &dyn Fn(u32) -> Option<TypeId>, values: &PlanTable<u32, Datum>| {
+        let mut changed = false;
+        let values = crate::map_vec(values, |(&id, value)| {
+            let new = ty(id).and_then(|ty| child(ty, value));
+            changed |= new.is_some();
+            (id, new.unwrap_or_else(|| value.clone()))
+        });
+        changed.then(|| Value::Record(crate::table(values)))
+    };
+    let value = match (plan.types.get(ty.0 as usize)?, &*datum.value) {
+        (TypeDef::Optional { value } | TypeDef::Available { value }, Value::Some(inner)) => {
+            Value::Some(child(*value, inner)?)
+        }
+        // A `once` call can name the type of a result without its `undefined`.
+        (_, Value::Some(inner)) => Value::Some(child(ty, inner)?),
+        (TypeDef::Optional { .. }, Value::Undefined | Value::Reason(_)) => return None,
+        (TypeDef::Optional { value }, _) => {
+            Value::Some(child(*value, datum).unwrap_or_else(|| datum.clone()))
+        }
+        (TypeDef::Array { element }, Value::Array(items)) => {
+            let mut changed = false;
+            let items = crate::map_vec(items, |item| {
+                let new = child(*element, item);
+                changed |= new.is_some();
+                new.unwrap_or_else(|| item.clone())
+            });
+            changed.then_some(Value::Array(items))?
+        }
+        (TypeDef::Union { cases }, Value::Union { tag, payload }) => Value::Union {
+            tag: *tag,
+            payload: child(*cases.get(tag)?, payload)?,
+        },
+        (TypeDef::Record { fields: types }, Value::Record(values)) => {
+            fields(&|id| types.get(&id).map(|field| field.ty), values)?
+        }
+        (TypeDef::Row { fields: types }, Value::Record(values)) => {
+            fields(&|id| types.get(&FieldId(id)).map(|field| field.ty), values)?
+        }
+        _ => return None,
+    };
+    Some(Datum::new(value, datum.label.clone()))
+}
+
 /// As `content`. The label of the field's presence moves to the value.
 pub(crate) fn present(
     plan: &ExecutablePlan,
@@ -47,7 +120,7 @@ pub(crate) fn present(
 
 /// Gives an optional field of an event the value itself. A row that a query
 /// or a call computed can still hold it as `Some`.
-pub(crate) fn event(
+pub fn event(
     plan: &ExecutablePlan,
     row: TypeId,
     event: &mut Datum,

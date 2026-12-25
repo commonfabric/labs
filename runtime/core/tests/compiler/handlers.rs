@@ -141,10 +141,6 @@ fn handler_runs(
     }
     let identity = SpaceIdentity::new(&[1; 32]);
     let owner = Atom::User("fixture-owner".into());
-    let secret = labels.intern(Label {
-        confidentiality: vec![vec![owner.clone()]],
-        integrity: Vec::new(),
-    })?;
     let actor = Clearance::new(
         &make_principal(0, std::slice::from_ref(&owner)),
         &[],
@@ -157,7 +153,7 @@ fn handler_runs(
         EmbeddingBinding {
             model: [1; 32],
             dimension: 2,
-            ceiling: secret.clone(),
+            recipient: Recipient::Service,
             response: public.clone(),
         },
     );

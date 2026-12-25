@@ -667,6 +667,7 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         }
         .encode_read(&commonfabric_core_server::protocol::ReadOptions {
             once: true,
@@ -985,6 +986,7 @@ fn subscription(other: [u8; 32], view: u32, sub_id: u32, count: u32) -> Message 
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
+        session_values: vec![],
     });
     Message::Binary(request.encode().unwrap().into())
 }
@@ -1412,7 +1414,19 @@ fn stored(
 /// Saves the source of the installed pattern and returns its new revision.
 /// Creating an instance needs the saved source of the pattern it links.
 async fn save(addr: std::net::SocketAddr, lock: &PlanLock, revision: u64, source: &str) -> u64 {
-    socket::save_pattern(addr, installed::id(7), lock, revision, source).await
+    let saved = socket::save_pattern(addr, installed::id(7), lock, revision, source);
+    saved.await.0
+}
+
+/// The plan that the root of the space runs now.
+async fn current_plan(addr: std::net::SocketAddr) -> PlanHash {
+    let (_page, token) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+    let url = format!("{}/api/bootstrap", installed::prefix(7));
+    let (status, body) = socket::get_with_bearer(addr, &url, Some(&socket::hex(&token))).await;
+    assert_eq!(status, 200);
+    let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let hash = page["instances"][0]["planHash"].as_str().unwrap();
+    PlanHash(hex::decode(hash).unwrap().try_into().unwrap())
 }
 
 /// What the older page's clicks get once the pattern was saved again.
@@ -1534,6 +1548,111 @@ async fn a_click_that_creates_an_instance_runs_once_across_an_upgrade() {
         stored(upgraded.dir.path(), &upgraded.lock, "piece").len(),
         2
     );
+}
+
+/// Creates an instance, saves the edited source, and creates another one. If
+/// that is refused, it saves the first source again and creates the instance.
+/// Returns the outcome of the creation after the edit.
+async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
+    assert_ne!(edited, source);
+    let (dir, hash, lock) = seed_pattern(source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let revision = save(addr, &lock, 1, source).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let make = click(&page, hash, &lock, "make", 1);
+    let made = settle(&mut page, &make).await;
+    assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+    drop(page);
+    let saved = socket::save_pattern(addr, installed::id(7), &lock, revision, edited);
+    let (revision, edited_lock) = saved.await;
+    let hash = current_plan(addr).await;
+    let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
+    let make = click(&page, hash, &lock, "make", 2);
+    let second = settle(&mut page, &make).await;
+    assert_eq!(settle(&mut page, &make).await, second);
+    // Neither page loses its connection, and other buttons work.
+    for (tab, id) in [(&mut other, 3), (&mut page, 4)] {
+        let add = click(tab, hash, &lock, "add", id);
+        let added = settle(tab, &add).await;
+        assert!(matches!(added, Outcome::Committed { .. }), "{added:?}");
+    }
+    drop((page, other));
+    if !matches!(second, Outcome::Committed { .. }) {
+        let restored = socket::save_pattern(addr, installed::id(7), &edited_lock, revision, source);
+        restored.await;
+        let hash = current_plan(addr).await;
+        let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+        let make = click(&page, hash, &lock, "make", 5);
+        let made = settle(&mut page, &make).await;
+        assert!(matches!(made, Outcome::Committed { .. }), "{made:?}");
+        drop(page);
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "count"), [number(2)]);
+    assert_eq!(stored(dir.path(), &lock, "piece").len(), 2);
+    second
+}
+
+/// `Note` with a list, and a button that gives the list its first row.
+fn noted_line() -> String {
+    notes_with_lines(
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", lines: [{ text: "one" }] });
+  s.topics.push({ name: "New", piece });
+"#,
+    )
+}
+
+#[track_caller]
+fn expect_unavailable(outcome: &Outcome) {
+    assert!(
+        matches!(outcome, Outcome::Refused { reason, .. } if reason.class() == ReasonClass::Unavailable),
+        "{outcome:?}"
+    );
+}
+
+/// The space keeps the tables that the first instance brought.
+#[tokio::test]
+async fn an_instance_whose_pattern_got_a_field_is_refused() {
+    let field = NOTES.replace(
+        r#"type NoteInput = { title: Default<string, "Note"> };"#,
+        r#"type NoteInput = { title: Default<string, "Note">; color: Default<string, "red"> };"#,
+    );
+    expect_unavailable(&create_after_an_edit(NOTES, &field).await);
+}
+
+#[tokio::test]
+async fn an_instance_with_rows_whose_list_got_a_field_is_refused() {
+    let lines = noted_line();
+    let column = lines.replace("by?: string };", "by?: string; tone?: string };");
+    expect_unavailable(&create_after_an_edit(&lines, &column).await);
+}
+
+#[tokio::test]
+async fn an_instance_whose_list_got_another_index_is_refused() {
+    let ranked = noted_line().replace("text: string;", "text: string; rank: Default<number, 0>;");
+    let sorted = ranked.replace(
+        "s.lines.map(",
+        "s.lines.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
+    );
+    expect_unavailable(&create_after_an_edit(&ranked, &sorted).await);
+}
+
+#[tokio::test]
+async fn an_instance_can_bring_another_table() {
+    let edited = NOTES
+        .replace(
+            r#"type NoteInput = { title: Default<string, "Note"> };"#,
+            r#"type NoteInput = { title: Default<string, "Note">; tags: Default<{ tag: string }[], []> };"#,
+        )
+        .replace(
+            "<p>{s.title}</p>\n",
+            "<p>{s.title}{s.tags.map(tag => <i>{tag.tag}</i>)}</p>\n",
+        );
+    let second = create_after_an_edit(NOTES, &edited).await;
+    assert!(matches!(second, Outcome::Committed { .. }), "{second:?}");
 }
 
 /// One member's button creates an instance, and both members keep working.
@@ -2101,11 +2220,10 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let list = lock.views.active["entry#Note.texts"];
     let space = installed::id(7).to_vec();
-    let mut call = 5;
-    for (kind, shown, hidden) in [
+    for (call, (kind, shown, hidden)) in (5..).zip([
         ("shares", ["entry 0", "entry 1"], ["own", "child"]),
         ("keeps", ["own", "own"], ["entry 0", "entry 1"]),
-    ] {
+    ]) {
         let topic = topics
             .iter()
             .find(|topic| topic.fields[&name] == Value::Text(kind.into()))
@@ -2124,7 +2242,6 @@ export const Note = pattern((s: PatternState<Shared>) => ({
         }
         let mut append = click(&page, child, &lock, "append", call);
         append.handler = HandlerId(lock.exports.active["verb:entry#Note.append"]);
-        call += 1;
         let outcome = settle(&mut page, &append).await;
         let expected = match &outcome {
             Outcome::Committed { .. } => kind == "keeps",
