@@ -756,7 +756,14 @@ impl Read<'_> {
                     &self.host.effects,
                     self.host.installations[&self.policy.instance]
                         .creator
-                        .map(|creator| (self.roots.roles.clone(), creator)),
+                        .map(|person| {
+                            let payer = crate::connectors::Payer {
+                                person,
+                                space: self.roots.space,
+                                unattended: false,
+                            };
+                            (self.roots.roles.clone(), payer)
+                        }),
                 ))
             });
             if let Some(requests) = &requests {

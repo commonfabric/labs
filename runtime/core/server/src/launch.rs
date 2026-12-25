@@ -6,6 +6,7 @@ use crate::{
     HostResult,
     auth::Auth,
     compile::{CompileConfig, CompileMode},
+    connectors::DailyLimits,
     directory::{CreationPolicy, Directory},
     http,
     lifecycle::{Features, SessionConfig, Sessions},
@@ -67,6 +68,10 @@ struct Config {
     creation: Option<CreationPolicy>,
     #[serde(default)]
     services: BTreeMap<String, services::Service>,
+
+    /// How many paid requests each space sends in a day.
+    #[serde(default)]
+    daily_limits: DailyLimits,
 
     /// Ignored. `services` takes its place.
     sinks: Option<serde_json::Value>,
@@ -289,7 +294,9 @@ pub async fn serve(
     if config.sinks.is_some() {
         eprintln!("The field \"sinks\" of the configuration has no effect. Use \"services\".");
     }
-    let services = Arc::new(services::registry(config.services, base, &public)?);
+    let mut services = services::registry(config.services, base, &public)?;
+    services.limit_daily(config.daily_limits);
+    let services = Arc::new(services);
     let shutdown = shutdown_signal()?;
     let reload = reload_features(path, auth.sessions())?;
     let signer = auth.deployment.key.clone();

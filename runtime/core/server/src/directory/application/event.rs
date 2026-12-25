@@ -8,7 +8,9 @@ use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     auth::did,
-    connectors::{AGENTS, Counted, OutboxDispatcher, Rates, Registry, Service, note_refusal},
+    connectors::{
+        AGENTS, Counted, OutboxDispatcher, Payer, Rates, Registry, Service, note_refusal,
+    },
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
@@ -1273,6 +1275,7 @@ impl Live {
                         .then_some(writes)
                         .ok_or(ReasonClass::Budget)
                 });
+                let over_day = execution.over_day.get();
                 // A busy source or conflicting source cuts require a fresh
                 // evaluation. Leave the event ID available for retry.
                 let mut prepared = match prepared {
@@ -1295,7 +1298,13 @@ impl Live {
                             self.generation,
                             message,
                             Disposition::Refused {
-                                reason: call::Reason::new(class),
+                                reason: match over_day.filter(|_| class == ReasonClass::Budget) {
+                                    Some(limit) => call::Reason::detailed(call::Detail::Limit {
+                                        limit: call::Limit::DailyCalls,
+                                        value: limit.into(),
+                                    }),
+                                    None => call::Reason::new(class),
+                                },
                             },
                             false,
                         )),
@@ -3901,21 +3910,37 @@ impl Execution<'_> {
                         && let Some(core) = self.core
                     {
                         let roles = SpaceRoles::new(core.store().members());
-                        let payer = roles.payer(core.space_id(), self.began.unwrap_or(actor));
-                        let what = Counted::Service(sink.sink_id);
-                        let asked = asked.entry(what).or_insert(0);
-                        *asked += 1;
+                        let space = core.space_id();
+                        let payer = Payer {
+                            person: roles.payer(space, self.began.unwrap_or(actor)),
+                            space,
+                            unattended: self.unattended,
+                        };
                         let now = event.admitted_at_ms as u64;
-                        let sent = registry.rates().sent(what, payer, now);
-                        if sent.saturating_add(*asked) > sink.max_requests {
-                            // No interval has room for an event that alone asks
-                            // for more than the limit.
-                            if *asked <= sink.max_requests {
-                                self.over_rate.set(Some(Rates::service_end(now)));
+                        let second = Counted::Service(sink.sink_id);
+                        let second = (second, sink.max_requests, Rates::service_end(now));
+                        let unattended = payer.unattended;
+                        let day = registry.daily(&sink.sink_id, unattended).map(|requests| {
+                            let day = Counted::Day { unattended };
+                            (day, requests, Rates::day_end(now))
+                        });
+                        for (what, limit, end) in [second].into_iter().chain(day) {
+                            let asked = asked.entry(what).or_insert(0);
+                            *asked += 1;
+                            let sent = registry.rates().sent(what, payer.of(what), now);
+                            if sent.saturating_add(*asked) > limit {
+                                // No interval has room for an event that alone asks
+                                // for more than the limit.
+                                if let Counted::Day { .. } = what {
+                                    self.over_day.set(Some(limit));
+                                }
+                                if *asked <= limit {
+                                    self.over_rate.set(self.over_rate.get().max(Some(end)));
+                                }
+                                return Err(ReasonClass::Budget);
                             }
-                            return Err(ReasonClass::Budget);
+                            effects.asked.insert((what, payer.of(what)), *asked);
                         }
-                        effects.asked.insert((what, payer), *asked);
                     }
                     let ordinal = ordinals.entry(*id).or_default();
                     requests.push(OutboxRequest {
@@ -5068,7 +5093,7 @@ impl Live {
             let nobody = person.is_none() && !reply.causes.is_empty();
             let person = person.unwrap_or(reply.request.principal);
             self.application.response_writer = Some(match nobody {
-                true => RuleWriter::ended(person),
+                true => RuleWriter::nobody(person),
                 false => RuleWriter::new(person, None),
             });
             let mut installed = reply.installation(&self)?.ready();
@@ -5644,9 +5669,13 @@ fn commit_batch(
         Ok(batch) => {
             if !batch.outbox.is_empty() {
                 let now = time as u64;
-                let interval = (now, Rates::service_end(now));
                 for (&(what, payer), &requests) in &effects.asked {
-                    registry.rates().add(what, payer, interval, requests);
+                    let end = match what {
+                        Counted::Day { .. } => Rates::day_end(now),
+                        Counted::Service(_) | Counted::Call(..) => Rates::service_end(now),
+                    };
+                    let rates = registry.rates();
+                    rates.add_stored(store, (what, payer), (now, end), requests);
                 }
             }
             let changed = |relation| batch.changed.iter().any(|row| row.0 == relation);
@@ -5825,7 +5854,9 @@ impl super::Worker {
             render_slice: Default::default(),
             used: Default::default(),
             began: None,
+            unattended: false,
             over_rate: Default::default(),
+            over_day: Default::default(),
             render_positions: None,
             member_asset: None,
             windows: None,

@@ -1136,7 +1136,7 @@ none. State `model` only if the pattern needs that model.
 | `Denied` | The person may not read a value in the request, or everybody can read what this service receives and a value has declared readers |
 | `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
 | `Canceled` | Before the request of a handler was sent, its person lost the right to write in the space, or the server lost the service |
-| `Budget` | The person has used the requests that this call or this service allows them in a second. A page sends the request later. An event from a press is refused, and an event of `once` is tried again later |
+| `Budget` | The person has used the requests that this call or this service allows them in a second. A page sends the request later. An event from a press is refused, and an event of `once` is tried again later. If the space has used its paid requests of the day, a sentence follows the name. It states the number and when more are possible |
 | `Unsent` | The server could not make the request, for example because it is longer than 1,000,000 bytes. The page asks again each time it is computed anew, for example because one of its values changed |
 | `Expired` | The server did not send the request in time |
 | `Timeout` | The service did not answer in time |

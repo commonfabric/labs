@@ -34,7 +34,7 @@ use crate::queue::journal;
 use crate::{
     HostResult,
     auth::did,
-    connectors::OutboxDispatcher,
+    connectors::{OutboxDispatcher, Payer},
     exec_core::{ExecSpaceCore, Receipts},
     lifecycle::now,
     plans::verified::{PlanAsset, SpacePlans},
@@ -600,9 +600,16 @@ struct Execution<'a> {
     /// The requests of the event count for this person.
     began: Option<commonfabric_core_store::events::PrincipalId>,
 
+    /// Whether nobody started the chain, or too many answers in a row lie between
+    /// the person and this event (EFFECT-87).
+    unattended: bool,
+
     /// When a rule's event can be tried again, if it asks for more requests than
     /// its person has left in this interval.
     over_rate: std::cell::Cell<Option<u64>>,
+
+    /// The daily number of the space, if the event would exceed it.
+    over_day: std::cell::Cell<Option<u32>>,
     render_positions: Option<Positions>,
     member_asset: Option<&'a Arc<PlanAsset>>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
@@ -726,7 +733,9 @@ impl Live {
             render_slice: Default::default(),
             used: Default::default(),
             began: None,
+            unattended: false,
             over_rate: Default::default(),
+            over_day: Default::default(),
             render_positions: None,
             member_asset: None,
             windows: None,
@@ -2051,7 +2060,12 @@ impl Execution<'_> {
                     &self.application.effects,
                     self.core.map(|core| {
                         let roles = SpaceRoles::new(core.store().members());
-                        let payer = roles.payer(core.space_id(), actor);
+                        let space = core.space_id();
+                        let payer = Payer {
+                            person: roles.payer(space, actor),
+                            space,
+                            unattended: false,
+                        };
                         (roles, payer)
                     }),
                 ));

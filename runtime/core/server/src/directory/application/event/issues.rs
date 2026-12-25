@@ -826,6 +826,9 @@ impl Live {
         let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.writer.clone()));
         // Requests count for this person also after their session has ended.
         let payer = causer.as_ref().map_or(began, |writer| writer.actor);
+        let unattended = causer
+            .as_ref()
+            .map_or(began == NOBODY, RuleWriter::is_unattended);
         let mut retry = None;
         let plan = &installed.plan;
         let verified = plan.verified();
@@ -1030,6 +1033,7 @@ impl Live {
                         consumer: Consumer::Rule(id.0.into()),
                         cause: Some(began),
                         payer: Some(payer),
+                        unattended,
                     };
                     let (sent, held);
                     (self, sent, held) =
@@ -1183,6 +1187,7 @@ impl Live {
                         } else {
                             let mut execution = self.execution();
                             execution.began = Some(payer);
+                            execution.unattended = unattended;
                             let prepared = execution.run(
                                 Input::Issue(peer, id, marker, &arg, &projected.labels),
                                 installed,

@@ -12,7 +12,7 @@ use commonfabric_core_store::{
     LabelClassId,
     labels::{LabelStore, Shapes},
 };
-use std::{cell::RefCell, collections::HashMap};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap};
 
 /// The label class and time are part of the key, so only the host can form it.
 pub trait Host {
@@ -32,7 +32,7 @@ pub trait Host {
         asked: Asked,
         world: &World,
         labels: &LabelDictionary,
-    ) -> Result<(), &'static str>;
+    ) -> Result<(), Cow<'static, str>>;
 
     /// Reports a stored response that is `pending` or failed.
     fn unsettled(&self, asked: Asked, pending: bool);
@@ -51,8 +51,8 @@ impl Host for Unsent {
         Err("Unsupported")
     }
 
-    fn absent(&self, _: Asked, _: &World, _: &LabelDictionary) -> Result<(), &'static str> {
-        Err("Unsupported")
+    fn absent(&self, _: Asked, _: &World, _: &LabelDictionary) -> Result<(), Cow<'static, str>> {
+        Err("Unsupported".into())
     }
 
     fn unsettled(&self, _: Asked, _: bool) {}

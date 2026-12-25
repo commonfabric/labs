@@ -289,6 +289,7 @@ enum Shown<T> { Value(T), Withheld }
   | `hops` | The hop count of an event produced by a rule or by another space exceeds the hop bound (SERVER-27) |
   | `call-depth` | A run's calls would nest deeper than a run's calls may ([CORE-73](04-core-execution.md#fuel)) |
   | `value-depth` | A value's records and arrays would nest deeper than a value's may (CORE-72) |
+  | `daily-calls` | The space has sent its number of paid requests for the day (EFFECT-87). The log has `budget` without the detail, because the release before does not open a space whose log names a bound that it does not know |
   | `unsealed-chain` | A session's unsealed `micro` chain would exceed `max_unsealed_frames` or `max_unsealed_bytes` ([CLIENT-115](09-client-and-rendering.md)) before a seal arrives |
   | `batch-pair` | An `event` carrying a `sealed_burst` attachment and its burst together exceed what one empty batch of SERVER-22 admits ([CLIENT-115](09-client-and-rendering.md)). The message is `rejected` before admission without consuming either retry key so the caller seals the burst separately first |
 - **CALL-30.** Each bound of CALL-29 is a constant of the deployment, and

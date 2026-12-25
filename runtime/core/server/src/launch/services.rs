@@ -49,6 +49,10 @@ pub(super) struct Service {
     model_header: Option<String>,
     idempotency_header: Option<String>,
 
+    /// Whether a request costs money, so that it counts against the daily numbers
+    /// of its space. The default is true for a model and false for the others.
+    paid: Option<bool>,
+
     /// Whether the service performs a request only once that arrives twice with
     /// the same key.
     idempotent: Option<bool>,
@@ -355,6 +359,9 @@ impl Service {
             timeout: Duration::from_millis(limits.attempt_ms),
             max_response_bytes: limits.max_response_bytes,
         };
+        if self.paid.unwrap_or(self.kind == Kind::Model) {
+            registry.set_paid(sink_id);
+        }
         let lifetime = Duration::from_millis(limits.request_ms);
         match self.kind {
             Kind::Http => {

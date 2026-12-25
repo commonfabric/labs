@@ -1257,7 +1257,24 @@ impl RuleWriter {
         }
     }
 
+    /// The writer of an act whose chain no known person began. Its authority is
+    /// that of [`RuleWriter::ended`], also for an older server.
+    pub(super) fn nobody(actor: PrincipalId) -> Self {
+        Self {
+            actor,
+            session: Some(Self::UNKNOWN),
+            proof: None,
+        }
+    }
+
+    /// Whether the paid requests of the chain count as work that nobody started
+    /// (EFFECT-87).
+    pub(super) fn is_unattended(&self) -> bool {
+        self.session == Some(Self::UNKNOWN)
+    }
+
     const ENDED: SpaceId = [0; 32];
+    const UNKNOWN: SpaceId = [0xff; 32];
 
     /// The person for whom the answer to a request can continue the chain of this
     /// act: nobody, if the act has the limits of a session other than `peer`,
@@ -6664,6 +6681,7 @@ pub(super) mod tests {
     use commonfabric_core_abi::session::{ClientKind, Open};
     use commonfabric_core_exec::space_instance::{Genesis, SpaceInstance};
     use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_store::daily::{DailyCalls, daily_calls};
     use commonfabric_core_store::{binding::Store, members::Subject};
 
     pub(in crate::directory) fn connect(
@@ -16502,6 +16520,19 @@ export const Pages=pattern((s:PatternState<State>)=>{
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<Option<crate::protocol::ReasonClass>> {
+            let reason = self.reason(shared, turn, (n, peer), name, argument)?;
+            Ok(reason.map(|reason| reason.class()))
+        }
+
+        /// As `refusal`, with the detail that the caller gets.
+        fn reason(
+            &self,
+            shared: &Shared,
+            turn: &mut Turn,
+            (n, peer): (u8, &Arc<Peer>),
+            name: &str,
+            argument: Option<commonfabric_core_protocol::argument::Argument>,
+        ) -> HostResult<Option<call::Reason>> {
             let mut verbs = self.plan.interface.verbs.iter();
             let (verb, _) = verbs
                 .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
@@ -16529,11 +16560,9 @@ export const Pages=pattern((s:PatternState<State>)=>{
                     live.application_event(peer, &message, &shared.policy, &effects, None)?;
                 if publication.is_none() {
                     refusal = Some(match outcome {
-                        Some(Outcome::Refused { reason } | Outcome::Rejected { reason }) => {
-                            reason.class()
-                        }
-                        Some(Outcome::Receipt(receipt)) => match &receipt.disposition {
-                            call::Disposition::Refused { reason } => reason.class(),
+                        Some(Outcome::Refused { reason } | Outcome::Rejected { reason }) => reason,
+                        Some(Outcome::Receipt(receipt)) => match receipt.disposition {
+                            call::Disposition::Refused { reason } => reason,
                             other => panic!("{name}: {other:?}"),
                         },
                         other => panic!("{name}: {other:?}"),
@@ -17662,6 +17691,7 @@ export const Relay=pattern((s:PatternState<State>)=>{
                     test_service(n, name == "model"),
                     Service([n; 32], asked.clone()),
                 )?;
+                registry.set_paid([n; 32]);
             }
             turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
             let verified = commonfabric_core_verify::verify_plan(&self.plan)?;
@@ -18601,11 +18631,12 @@ export const Reader=pattern((s:PatternState<State>)=>{
 });"#;
 
     /// Nobody opens a page of the space with the rule. Each change of the board
-    /// that changes the prompt asks the model again, also if the person who made it
-    /// has left. With the same prompt, the rule gets the stored answer again.
+    /// that changes the prompt asks the model again, also if nobody is known to
+    /// have made it. With the same prompt, the rule gets the stored answer again.
+    /// The space counts the requests of people and those of nobody apart.
     #[tokio::test]
     async fn a_rule_asks_a_model_about_a_value_of_another_space() -> HostResult<()> {
-        for (ended, same) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (nobody, same) in [(false, false), (true, false), (false, true), (true, true)] {
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (_lease, peer, _output) = connect(&host);
             let dir = tempfile::tempdir()?;
@@ -18631,18 +18662,31 @@ export const Reader=pattern((s:PatternState<State>)=>{
                 turn.slot.wake(shared, board.id)?;
                 board.submit(shared, &mut turn, 1 + changes, &peer, "add")?;
                 let person = peer.session.principal;
-                let writer = match ended {
-                    true => RuleWriter::ended(person),
+                let writer = match nobody {
+                    true => RuleWriter::nobody(person),
                     false => RuleWriter::new(person, None),
                 };
                 shared.invalidate_from(board.id, Some(RuleCause::detached(writer)))?;
                 drop(turn);
                 rules_have_run(shared).await?;
                 let changes = usize::from(changes);
-                let case = format!("ended {ended}, same prompt {same}, change {changes}");
+                let case = format!("nobody {nobody}, same prompt {same}, change {changes}");
                 let requests = if same { 1 } else { changes };
                 assert_eq!(asked.lock().unwrap().len(), requests, "{case}");
                 assert_eq!(reader.sent_as(dir.path())?, [changes, 0], "{case}");
+                let turn = shared.turn(reader.id).await.unwrap();
+                let store = turn.slot.live.as_ref().unwrap().core.store();
+                let (paid, none) = (u32::try_from(requests)?, 0);
+                let (attended, unattended) = if nobody { (none, paid) } else { (paid, none) };
+                let counted = DailyCalls {
+                    attended,
+                    unattended,
+                };
+                assert_eq!(
+                    daily_calls(store, crate::lifecycle::now())?,
+                    counted,
+                    "{case}"
+                );
             }
         }
         Ok(())
@@ -19976,6 +20020,95 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             .next()
             .map_or(vec![], |((_, writer, _), _)| vec![actor(writer); rows]);
         assert_eq!(sent(true)?, runs);
+        Ok(())
+    }
+
+    /// A space sends its number of paid requests in a day. A press over it is told
+    /// so at once, and what a rule sends waits for the next day. The count outlasts
+    /// the server.
+    #[tokio::test]
+    async fn a_space_sends_its_daily_number_of_paid_requests() -> HostResult<()> {
+        use crate::connectors::{Counted, DailyLimits, Rates, Registry, test_service};
+        struct Service;
+        impl crate::connectors::Connector for Service {
+            fn sink_id(&self) -> [u8; 32] {
+                [8; 32]
+            }
+            fn accepts(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn decodes(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn send(&mut self, _: crate::connectors::Delivery<'_>) -> crate::connectors::Reply {
+                crate::connectors::Reply::Immediate(Ok(vec![]))
+            }
+        }
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, ada, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,fetch,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {notes:Default<{text:string}[],[]>}
+const post=handler<void,State>(()=>{fetch({method:"POST",url:"/save",body:"press",sink:"save"});});
+const add=handler<void,State>((_,s)=>{s.notes.push({text:"note"});});
+const save=handler<{text:string},State>(({text})=>{fetch({method:"POST",url:"/save",body:text,sink:"save"});});
+export const Notes=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {post:post(s),add:add(s),send,
+ saved:s.notes.map(note=>({pending:once(send,{text:note.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &ada, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let mut registry = Registry::default();
+        let lifetime = std::time::Duration::from_secs(60);
+        registry.register("save", lifetime, test_service(8, false), Service)?;
+        registry.set_paid([8; 32]);
+        registry.limit_daily(DailyLimits {
+            people: 2,
+            unattended: 1,
+        });
+        turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
+
+        let (&rule, _) = space.plan.rules.first_key_value().unwrap();
+        let calls = |turn: &Turn| -> HostResult<usize> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            Ok(store.read(|s| s.scan_relation(space.key(rule.0)))?.len())
+        };
+        space.submit(shared, &mut turn, 1, &ada, "post")?;
+        space.submit(shared, &mut turn, 2, &ada, "add")?;
+        assert_eq!(calls(&turn)?, 1);
+        let reason = space.reason(shared, &mut turn, (3, &ada), "post", None)?;
+        let limit = call::Detail::Limit {
+            limit: call::Limit::DailyCalls,
+            value: 2,
+        };
+        assert_eq!(reason, Some(call::Reason::detailed(limit)));
+        // The press is saved, and only what its rule would send waits.
+        space.submit(shared, &mut turn, 4, &ada, "add")?;
+        assert_eq!(calls(&turn)?, 1);
+
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let now = crate::lifecycle::now();
+        let counted = DailyCalls {
+            attended: 2,
+            unattended: 0,
+        };
+        assert_eq!(daily_calls(store, now)?, counted);
+        let restarted = Rates::default();
+        let of_people = Counted::Day { unattended: false };
+        for _ in 0..2 {
+            restarted.restore(space.id, store, now)?;
+            let count = |now| restarted.sent(of_people, PrincipalId(space.id), now);
+            assert_eq!([count(now), count(Rates::day_end(now))], [2, 0]);
+        }
         Ok(())
     }
 

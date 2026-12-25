@@ -1575,7 +1575,7 @@ impl Machine<'_, '_, '_> {
                     } else {
                         match host.absent(asked, self.environment.world, self.labels) {
                             Ok(()) => Reply::Pending,
-                            Err(error) => Reply::Settled(Err(error.into())),
+                            Err(error) => Reply::Settled(Err(error.into_owned())),
                         }
                     }
                 }

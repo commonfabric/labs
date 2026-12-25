@@ -1451,10 +1451,10 @@ fn reconcile(
                 super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
                 // The server can have stopped after the last commit and before
                 // the catalog had the rules in other spaces that it evaluates.
-                // The session that made the commit has ended.
+                // Who made the commit is not known any more.
                 let head = live.core.store().read(|s| s.image_positions())?;
                 let cut = (head.generation, head.space_position);
-                let writer = super::routing::RuleWriter::ended(PrincipalId(owner));
+                let writer = super::routing::RuleWriter::nobody(PrincipalId(owner));
                 catalog.queue_rules(id, cut, &writer, &catalog.unqueued_rules(id, cut)?)?;
                 // A scan can read other spaces, which only an open directory has.
                 let scans = live.restore_scans()?;
@@ -1791,6 +1791,9 @@ impl SpaceSlot {
         store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, policy)?;
         application.effects = effects.clone();
+        effects
+            .rates()
+            .restore(id, &store, crate::lifecycle::now())?;
         // A space that has never sent a request opens without this work.
         if requests {
             let dispatcher = OutboxDispatcher::open(store, effects.specs().clone())?;

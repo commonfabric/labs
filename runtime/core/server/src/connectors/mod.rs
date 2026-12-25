@@ -24,9 +24,11 @@ use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_store::{
     binding::Store,
+    daily,
     events::{AdmissionConfig, EventAdmission, PrincipalId},
     outbox::{Egress, Outbox, Request, largest_response},
 };
+use serde::Deserialize;
 use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 use tokio_util::sync::CancellationToken;
 
@@ -148,11 +150,13 @@ pub struct Registry {
     names: BTreeMap<String, (SinkId, Duration)>,
     unsent: UnsentRequests,
     rates: Rates,
+    paid: BTreeSet<SinkId>,
+    daily: DailyLimits,
 }
 
 /// How many requests each person sent in the current interval, on the whole
 /// server. Each entry has the time at which its interval ends. A restart forgets
-/// them.
+/// them, except for those of a space in a day, which the space keeps.
 #[derive(Clone, Default)]
 pub(crate) struct Rates(Arc<Mutex<Counts>>);
 
@@ -164,6 +168,62 @@ pub(crate) enum Counted {
     Service(SinkId),
     /// A call in the pattern of an instance.
     Call([u8; 32], SiteId),
+    /// The paid requests of a space in a day, which count for the space and not
+    /// for a person (EFFECT-87).
+    Day {
+        /// Whether they belong to chains that nobody started.
+        unattended: bool,
+    },
+}
+
+/// For whom a request counts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Payer {
+    pub person: PrincipalId,
+    pub space: [u8; 32],
+    /// Whether the request belongs to a chain that nobody started.
+    pub unattended: bool,
+}
+
+impl Payer {
+    /// Whose count `what` is.
+    pub(crate) fn of(&self, what: Counted) -> PrincipalId {
+        match what {
+            Counted::Day { .. } => PrincipalId(self.space),
+            Counted::Service(_) | Counted::Call(..) => self.person,
+        }
+    }
+}
+
+/// How many paid requests a space sends in a day. One server has one pair of
+/// numbers for all its spaces.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DailyLimits {
+    /// For the requests that count for people, all of them together.
+    pub people: u32,
+
+    /// For the requests of chains that nobody started. The number is smaller, so
+    /// that this work never uses up what people need.
+    pub unattended: u32,
+}
+
+impl Default for DailyLimits {
+    fn default() -> Self {
+        Self {
+            people: 5000,
+            unattended: 1000,
+        }
+    }
+}
+
+impl DailyLimits {
+    pub(crate) fn of(&self, unattended: bool) -> u32 {
+        match unattended {
+            true => self.unattended,
+            false => self.people,
+        }
+    }
 }
 
 impl Rates {
@@ -176,6 +236,47 @@ impl Rates {
     /// When a service admits requests again to somebody who is at its limit.
     pub(crate) fn service_end(now: u64) -> u64 {
         (now / Self::SERVICE_INTERVAL_MS + 1) * Self::SERVICE_INTERVAL_MS
+    }
+
+    /// Takes over what a space counted before the server started.
+    pub(crate) fn restore(&self, space: [u8; 32], store: &Store, now: u64) -> HostResult<()> {
+        let calls = daily::daily_calls(store, now)?;
+        let interval = (now, Self::day_end(now));
+        for (unattended, count) in [(false, calls.attended), (true, calls.unattended)] {
+            let (what, payer) = (Counted::Day { unattended }, PrincipalId(space));
+            // A space that opens again has counted in memory too.
+            let known = self.sent(what, payer, now);
+            if count > known {
+                self.add(what, payer, interval, count - known);
+            }
+        }
+        Ok(())
+    }
+
+    /// When a space that has used its requests of a day can send again.
+    pub(crate) fn day_end(now: u64) -> u64 {
+        (now / daily::DAY_MS + 1) * daily::DAY_MS
+    }
+
+    /// Counts requests of the interval from `now` to `end`, and stores what counts
+    /// for the day. The requests are committed already, so a failure to store is
+    /// only logged.
+    pub(crate) fn add_stored(
+        &self,
+        store: &mut Store,
+        (what, payer): (Counted, PrincipalId),
+        (now, end): (u64, u64),
+        requests: u32,
+    ) {
+        if requests == 0 {
+            return;
+        }
+        self.add(what, payer, (now, end), requests);
+        if let Counted::Day { unattended } = what
+            && let Err(error) = daily::count_daily_calls(store, now, unattended, requests)
+        {
+            crate::auth::log_error("The daily count of a space was not stored", error);
+        }
     }
 
     pub(crate) fn sent(&self, what: Counted, payer: PrincipalId, now: u64) -> u32 {
@@ -355,6 +456,23 @@ impl Registry {
 
     pub(crate) fn rates(&self) -> &Rates {
         &self.rates
+    }
+
+    /// Sets how many paid requests each space sends in a day.
+    pub fn limit_daily(&mut self, limits: DailyLimits) {
+        self.daily = limits;
+    }
+
+    /// Counts the requests to a service against the daily numbers.
+    pub fn set_paid(&mut self, service: SinkId) {
+        self.paid.insert(service);
+    }
+
+    /// The daily number for the requests to a service that costs money. A run of
+    /// an agent always does.
+    pub(crate) fn daily(&self, service: &SinkId, unattended: bool) -> Option<u32> {
+        let paid = self.paid.contains(service) || self.is_harness(service);
+        paid.then(|| self.daily.of(unattended))
     }
 
     /// Exposes the core's policy inputs without exposing credentials.

@@ -125,6 +125,7 @@ A request whose service has no entry is not sent, and the page reads an error.
 | `response_headers` | For `http`: the headers of a response that a pattern may read |
 | `idempotency_header` | The header with the key of a request. The default is `idempotency-key` |
 | `idempotent` | For `http` and `post`: whether the service performs a request only once when it arrives twice with the same key |
+| `paid` | Whether a request costs money and counts against the daily numbers below. The default is `true` for `model` and `false` for the others. State it for a service that computes embeddings, for example |
 | `limits` | `attempt_ms` (60,000), `request_ms` (3,600,000), `max_response_bytes` (262,144), `max_retries` (0) and `max_requests` (64) |
 
 To choose the `recipient`, ask two questions. Can anybody else see what
@@ -148,6 +149,20 @@ Each person has two limits for a second: `max_requests` for all their requests t
 the service, and 64 for each call of a pattern, or the number in the option
 `maxRequests` of the call. Visitors who are not in the member list of a space
 share one limit there. This limits the number of requests and not their price.
+
+Each space also has two numbers for a day, which starts at midnight UTC. They
+count the requests to services that are `paid` and the runs of agents.
+
+```json
+{ "daily_limits": { "people": 5000, "unattended": 1000 } }
+```
+
+`people` covers the requests that people cause, all of them together. A page or
+a press over it gets an error that states the number. `unattended` covers chains
+that nobody started. These wait for the next day, as does everything that a rule
+sends. The numbers above are the defaults. They are starting values that rest on
+examples and not on measured use. A restart keeps the counts. 0 allows no such
+request.
 
 A stored answer belongs to the name, the kind and the `response_headers` of its
 service. With a new address the server keeps the answers and repeats no paid

@@ -2204,7 +2204,12 @@ export const Note=pattern((_s:PatternState<{}>)=>{
         let identity = SpaceIdentity::new(&[7; 32]);
         let instance = [1; 32];
         let service = commonfabric_core_kernel::Recipient::Service;
-        let effects = compose::model_registry(service)?;
+        let mut effects = compose::model_registry(service)?;
+        effects.set_paid([7; 32]);
+        effects.limit_daily(crate::connectors::DailyLimits {
+            people: 3,
+            unattended: 1,
+        });
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path().join("space"))?;
         let creator = PrincipalId([1; 32]);
@@ -2230,11 +2235,20 @@ export const Note=pattern((_s:PatternState<{}>)=>{
         let call = crate::connectors::Counted::Call(instance, site.call_site);
         effects.rates().add(call, creator, (10_000, 11_000), 2);
         let other = PrincipalId([2; 32]);
+        const DAILY: &str = "Budget: this space has used the 3 paid requests that people can \
+                             cause in a day. More are possible from 00:00 UTC.";
         for (time, payer, status, end, held) in [
             (10, creator, "Budget", Some(10), Some(11_000)),
             (10, other, "pending", None, None),
             (11, creator, "pending", None, None),
+            // The space has used its number for the day, so nobody can ask.
+            (12, other, DAILY, Some(86_399), Some(86_400_000)),
         ] {
+            if time == 12 {
+                let day = crate::connectors::Counted::Day { unattended: false };
+                let space = PrincipalId([3; 32]);
+                effects.rates().add(day, space, (12_000, 86_400_000), 3);
+            }
             policy.time = time;
             let (session, _) = policy.session(&link_member(1), 0, &labels).unwrap();
             let requests = std::rc::Rc::new(Requests::new(
@@ -2243,7 +2257,14 @@ export const Note=pattern((_s:PatternState<{}>)=>{
                 &classes,
                 &session,
                 &effects,
-                Some((roles.clone(), payer)),
+                Some((
+                    roles.clone(),
+                    crate::connectors::Payer {
+                        person: payer,
+                        space: [3; 32],
+                        unattended: false,
+                    },
+                )),
             ));
             assert_eq!(requests.expiry().0, end);
             world.requests = Some(requests.clone());
@@ -2284,7 +2305,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
             _: commonfabric_core_exec::requests::Asked,
             _: &World,
             _: &LabelDictionary,
-        ) -> Result<(), &'static str> {
+        ) -> Result<(), std::borrow::Cow<'static, str>> {
             panic!("the response is stored")
         }
 

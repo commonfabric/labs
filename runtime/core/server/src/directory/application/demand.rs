@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    connectors::{Counted, Rates, Registry, Service, UnsentRequests, note_refusal},
+    connectors::{Counted, Payer, Rates, Registry, Service, UnsentRequests, note_refusal},
     directory::CreationPolicy,
     lifecycle::now,
     protocol::{ReasonClass, Unsupported},
@@ -30,10 +30,12 @@ use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{Access, Clearance, Label, LabelDictionary};
 use commonfabric_core_store::{
     binding::Store,
+    daily::DAY_MS,
     events::{Admission, AdmissionConfig, EventAdmission},
     outbox::Outbox,
 };
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
@@ -64,6 +66,8 @@ pub(in crate::directory) struct Reader<'a> {
     pub cause: Option<PrincipalId>,
     /// The person for whom the requests of a rule count.
     pub payer: Option<PrincipalId>,
+    /// Whether they belong to a chain that nobody started (EFFECT-87).
+    pub unattended: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -77,12 +81,18 @@ impl<'a> Reader<'a> {
             },
             cause: None,
             payer: None,
+            unattended: false,
         })
     }
 
-    fn payer(&self, core: &SpaceInstance) -> PrincipalId {
+    fn payer(&self, core: &SpaceInstance) -> Payer {
         let roles = SpaceRoles::new(core.store().members());
-        roles.payer(core.space_id(), self.payer.unwrap_or(self.actor))
+        let space = core.space_id();
+        Payer {
+            person: roles.payer(space, self.payer.unwrap_or(self.actor)),
+            space,
+            unattended: self.unattended,
+        }
     }
 
     /// A rule reads whether or not its writer is still connected (EFFECT-19).
@@ -100,7 +110,7 @@ pub(in crate::directory) struct Activation {
     parameters: Vec<Literal>,
     asked: Vec<Missing>,
     binding: Binding,
-    limits: [Limit; 2],
+    limits: Vec<Limit>,
     time: i64,
     /// The responses whose requests can pass in a later interval.
     waits: RefCell<BTreeSet<[u8; 32]>>,
@@ -113,12 +123,14 @@ pub(super) fn resolve(
     instance: [u8; 32],
     id: RuleId,
     time: i64,
-) -> Option<(Site, Binding, [Limit; 2])> {
+    unattended: bool,
+) -> Option<(Site, Binding, Vec<Limit>)> {
     let roles = SpaceRoles::new(live.core.store().members());
     let verified = installed.plan.verified();
-    let (site, service) = find_site(&verified, instance, id, &live.application.effects).ok()?;
+    let effects = &live.application.effects;
+    let (site, service) = find_site(&verified, instance, id, effects).ok()?;
     let budget = &verified.executable().rules[&id].budget;
-    let limits = Limit::of(&site, service.spec, budget);
+    let limits = Limit::of(&site, service.spec, budget, effects, unattended);
     let sends = service.spec.repeatable && service.spec.serves(&roles);
     sends.then(|| (site, bind(&service, budget.effects, time), limits))
 }
@@ -183,7 +195,7 @@ impl Subscription {
         if installed.plan.reply(id).is_some() {
             return None;
         }
-        resolve(live, installed, self.instance(), id, time).map(|_| ())
+        resolve(live, installed, self.instance(), id, time, false).map(|_| ())
     }
 
     pub(in crate::directory) fn activation(
@@ -198,6 +210,7 @@ impl Subscription {
             Some(self.window.slot),
             commonfabric_core_abi::view_parameters(parameters)?,
             &self.missing_requests,
+            false,
             || self.current(live, peer, None),
         )
     }
@@ -208,6 +221,7 @@ impl Subscription {
         slot: Option<ViewId>,
         parameters: Vec<Literal>,
         missing: &[Missing],
+        unattended: bool,
         current: impl Fn() -> Option<InstancePlan>,
     ) -> Option<Vec<Activation>> {
         let installed = current()?;
@@ -228,7 +242,7 @@ impl Subscription {
             if !direct && asked.is_empty() {
                 continue;
             }
-            let resolved = resolve(live, &installed, instance, id, time);
+            let resolved = resolve(live, &installed, instance, id, time, unattended);
             let Some((site, binding, limits)) = resolved else {
                 continue;
             };
@@ -258,8 +272,21 @@ pub(super) struct Limit {
 impl Limit {
     /// The limits under which a request of this call is counted. The plan states
     /// the interval of the call, and only that one.
-    fn of(site: &Site, sink: &SinkSpec, budget: &RuleBudget) -> [Self; 2] {
-        [
+    fn of(
+        site: &Site,
+        sink: &SinkSpec,
+        budget: &RuleBudget,
+        effects: &Registry,
+        unattended: bool,
+    ) -> Vec<Self> {
+        let day = effects
+            .daily(&sink.sink_id, unattended)
+            .map(|requests| Self {
+                what: Counted::Day { unattended },
+                requests,
+                interval_ms: DAY_MS,
+            });
+        let mut limits = vec![
             Self {
                 what: Counted::Call(site.instance, site.call_site),
                 requests: budget.effects,
@@ -270,7 +297,9 @@ impl Limit {
                 requests: sink.max_requests,
                 interval_ms: Rates::SERVICE_INTERVAL_MS,
             },
-        ]
+        ];
+        limits.extend(day);
+        limits
     }
 
     /// When the interval that contains `time` ends.
@@ -595,10 +624,20 @@ impl Live {
         missing: &[Missing],
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
-        let calls = Subscription::activation_for(&self, instance, None, vec![], missing, || {
-            self.installation(Id::from_bytes(instance), reader.actor, installed.hash)
-                .ok()?
-        });
+        let current = || {
+            let id = Id::from_bytes(instance);
+            self.installation(id, reader.actor, installed.hash).ok()?
+        };
+        let unattended = reader.unattended;
+        let calls = Subscription::activation_for(
+            &self,
+            instance,
+            None,
+            vec![],
+            missing,
+            unattended,
+            current,
+        );
         self.send(reader, calls.unwrap_or_default(), settings)
     }
 
@@ -664,9 +703,10 @@ impl Live {
             &queued,
             &self.application.effects,
         );
+        let payer = reader.payer(&self.core);
         let asking = Asking {
             person: reader.actor,
-            payer: reader.payer(&self.core),
+            payer: payer.person,
         };
         let mut store = self.core.into_store()?;
         let mut changed = false;
@@ -685,7 +725,7 @@ impl Live {
             let mut binding = call.binding.clone();
             let left = call.limits.iter().map(|limit| {
                 let rates = self.application.effects.rates();
-                let sent = rates.sent(limit.what, asking.payer, time as u64);
+                let sent = rates.sent(limit.what, payer.of(limit.what), time as u64);
                 limit.requests.saturating_sub(sent)
             });
             binding.max_requests = left.min().unwrap_or(0);
@@ -735,11 +775,6 @@ impl Live {
                     self.application.pending |= !report.outbox.is_empty();
                     changed = !report.changed.is_empty();
                     let sent = u32::try_from(report.outbox.len())?;
-                    for limit in &call.limits {
-                        let interval = (time as u64, limit.end(time as u64));
-                        let rates = self.application.effects.rates();
-                        rates.add(limit.what, asking.payer, interval, sent);
-                    }
                     waits.extend(keys.iter().filter_map(|(key, row)| {
                         (derived.refusal(key) == Some(&DerivedFailure::Budget)).then_some(*row)
                     }));
@@ -749,6 +784,12 @@ impl Live {
                         outbox.into_store(),
                         &report,
                     )?;
+                    for limit in &call.limits {
+                        let interval = (time as u64, limit.end(time as u64));
+                        let of = (limit.what, payer.of(limit.what));
+                        let rates = self.application.effects.rates();
+                        rates.add_stored(&mut store, of, interval, sent);
+                    }
                 } else {
                     store = outbox.into_store();
                 }
@@ -790,10 +831,9 @@ impl Live {
         let later = (!complete).then(|| {
             let rates = self.application.effects.rates();
             let time = time as u64;
-            let full = call
-                .limits
-                .iter()
-                .filter(|limit| rates.sent(limit.what, asking.payer, time) >= limit.requests);
+            let full = call.limits.iter().filter(|limit| {
+                rates.sent(limit.what, payer.of(limit.what), time) >= limit.requests
+            });
             let end = full.map(|limit| limit.end(time)).max();
             end.unwrap_or(time + Rates::SERVICE_INTERVAL_MS)
         });
@@ -822,7 +862,7 @@ struct Route {
     /// An error says why no request can be sent now. A page still shows the
     /// stored answers.
     open: Result<(), &'static str>,
-    limits: [Limit; 2],
+    limits: Vec<Limit>,
     /// The end of the date or period that the request reads. A view that shows
     /// the response does not declare that input.
     clock: ProviderExpiry,
@@ -835,7 +875,7 @@ pub(crate) struct Requests {
     viewer: Clearance,
 
     /// For whom the requests count.
-    payer: Option<PrincipalId>,
+    payer: Option<Payer>,
     /// An error stands for a rule whose answers cannot be named.
     routes: BTreeMap<RuleId, Result<Route, &'static str>>,
     classes: Classes,
@@ -861,7 +901,7 @@ impl Requests {
         classes: &commonfabric_core_store::labels::LabelStore,
         caller: &commonfabric_core_exec::cfc::Session,
         effects: &Registry,
-        space: Option<(SpaceRoles, PrincipalId)>,
+        space: Option<(SpaceRoles, Payer)>,
     ) -> Self {
         let plan = verified.executable();
         let time = (policy.time * 1000) as i64;
@@ -874,7 +914,7 @@ impl Requests {
                     if session_binding(plan, policy, rule.query) {
                         return Err("Unsupported");
                     }
-                    let (roles, _) = space.as_ref().ok_or("Unsupported")?;
+                    let (roles, payer) = space.as_ref().ok_or("Unsupported")?;
                     let (site, service) = find_site(verified, policy.instance, id, effects)?;
                     let sink = service.spec.clone();
                     let open = if !sink.repeatable {
@@ -888,7 +928,7 @@ impl Requests {
                         Ok(())
                     };
                     Ok(Route {
-                        limits: Limit::of(&site, &sink, &rule.budget),
+                        limits: Limit::of(&site, &sink, &rule.budget, effects, payer.unattended),
                         site,
                         sink,
                         open,
@@ -957,7 +997,7 @@ impl Requests {
 
     fn sent(&self, what: Counted) -> u32 {
         let time = self.time as u64;
-        let sent = |payer| self.rates.sent(what, payer, time);
+        let sent = |payer: Payer| self.rates.sent(what, payer.of(what), time);
         *self
             .sent
             .borrow_mut()
@@ -978,6 +1018,23 @@ impl Requests {
             *self.sent.borrow_mut().entry(limit.what).or_default() += 1;
         }
         Ok(())
+    }
+
+    /// What a page shows for a request over the rate. The limit for the day lasts
+    /// long enough that a person has to know it.
+    fn over(&self, limits: &[Limit]) -> Cow<'static, str> {
+        let day = limits.iter().find(|limit| {
+            matches!(limit.what, Counted::Day { .. }) && self.sent(limit.what) >= limit.requests
+        });
+        match day {
+            Some(limit) => format!(
+                "Budget: this space has used the {} paid requests that people can cause in a \
+                 day. More are possible from 00:00 UTC.",
+                limit.requests
+            )
+            .into(),
+            None => "Budget".into(),
+        }
     }
 }
 
@@ -1005,30 +1062,30 @@ impl Host for Requests {
         asked: Asked,
         _: &World,
         labels: &LabelDictionary,
-    ) -> Result<(), &'static str> {
-        self.route(asked.rule)?.open?;
-        let over_rate = if self.waits.get() {
-            Ok(())
-        } else {
-            Err("Budget")
+    ) -> Result<(), Cow<'static, str>> {
+        let route = self.route(asked.rule)?;
+        route.open?;
+        let over_rate = || match self.waits.get() {
+            true => Ok(()),
+            false => Err(self.over(&route.limits)),
         };
         let response = *asked.response.as_bytes();
         let sent = if self.waits.get() || !self.unsent.contains(&self.instance, &response) {
             Ok(())
         } else {
-            Err("Unsent")
+            Err("Unsent".into())
         };
         if let Some(missing) = self.missing.borrow().get(&asked.response) {
-            return missing.held_until.map_or(sent, |_| over_rate);
+            return missing.held_until.map_or(sent, |_| over_rate());
         }
         let label = labels
             .resolve(&asked.label)
             .ok()
             .and_then(super::bindings::portable)
             .ok_or("Denied")?;
-        let limits = &self.route(asked.rule)?.limits;
+        let limits = &route.limits;
         if limits.iter().any(|limit| limit.requests == 0) {
-            return Err("Budget");
+            return Err(self.over(limits));
         }
         let admitted = self.reserve(limits);
         self.missing.borrow_mut().insert(
@@ -1041,7 +1098,7 @@ impl Host for Requests {
                 held_until: admitted.err(),
             },
         );
-        admitted.map_or(over_rate, |()| sent)
+        admitted.map_or_else(|_| over_rate(), |()| sent)
     }
 
     // A failed response gets no other answer.
