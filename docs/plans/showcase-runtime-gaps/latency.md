@@ -195,11 +195,12 @@ They take 7% to 36% of the work for a press.
 
 ### 44. A first opening does not open spaces one after another
 
-**Fault.** After a start of the server, and probably after 30 s without a visitor, a page opens each space that it needs in turn.
-Cuttings takes 6.7 s for this in a deployment with 36 spaces, bar-42 2.5 s with 19. 62% to 79% is the opening of the stores
-(SQLite, schema, `directory/restore.rs:75`), and in Cuttings 27% is the check of plans (`plans/verified.rs`).
-**Build.** Open them at the same time, check a plan once for all spaces, and skip the restore record after a clean stop.
-Revocations are still read.
+**Fault.** A space closes after 30 s without a visitor. A page then opens each space that it needs in turn. In Cuttings, which reads
+24 spaces, one `subscribe` takes 4.4 to 6.7 s of a first opening on a busy Mac. Per space, 37% of the time goes into the restore
+record (`directory/restore.rs`), 28% into the store and 14% into decoding plans. On Linux one space takes 20 to 30 ms in total.
+**Build.** Open them at the same time (labs#11366: 2.6 to 3.5 s on the same Mac). A benchmark page with 20 spaces then shows on
+Linux whether checking a plan once for all spaces and keeping the restore records open is worth it. Revocations are still
+read.
 **Confirm.** Cuttings opens within 1 s after a start of the server. The number of opened stores is counted.
 
 ### 45. The shell asks once for what it needs after the content

@@ -47,17 +47,17 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 41 | The first message is smaller |  | Showcase confirmer | | ☐ | | | ☐ | ☐ | not started; compression waits for an answer in the specification |
 | 42 | Unchanged views and parts are not computed again |  |  | | ☐ | | | ☐ | ☐ | not started; largest effect on the server; count the parts first |
 | 43 | A finished view is checked once |  |  | | ☐ | | | ☐ | ☐ | not started; CFC code |
-| 44 | A first opening does not open spaces one after another |  | Showcase confirmer | `claude/open-spaces-together` | ☐ | #11366 | | ☐ | ☐ | building: a draft, in CI; a case with a space that needs another space of the same page is being repaired |
+| 44 | A first opening does not open spaces one after another |  | Showcase confirmer | `claude/open-spaces-together` | ☐ | #11366 | | ☐ | ☐ | ready for review; merges after #11188, #11235, #11249, #11280 and #11144 |
 | 45 | The shell asks once for what it needs after the content |  |  | | ☐ | | | ☐ | ☐ | not started |
 | 46 | A handler bound directly to `oncf-selection-change` gets the selection, or is refused |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; tried in Chrome: every selection is refused; after the current list |
 | 47 | A child may read a field that only one handler writes |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
 | 48 | A child with a handler may take an object written in place |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after item 47 |
 | 49 | The evaluator spends less on labels and memory |  | Showcase confirmer | `claude/evaluator-label-joins` | ☐ | #11363 | | ☐ | ☐ | building: a draft, in CI; the same code computes views on the server and in the browser |
 | 50 | A pattern cannot cover the message of its own refused press | | | | ☐ | | | ☐ | ☐ | not started; small, in `lib-shell` |
-| 51 | A value from a row does not get the authorship of the person who presses | | | | ☐ | | | ☐ | ☐ | not started; security; the rule needs an answer first |
-| 52 | The answer to a press does not wait for the pages of others | | | | ☐ | | | ☐ | ☐ | not started; latency with several people |
+| 51 | A value from a row does not get the authorship of the person who presses | | | | ☐ | | | ☐ | ☐ | not started; security; built by the plan for the runtime's layers, see below |
+| 52 | The answer to a press does not wait for the pages of others | | Showcase confirmer | `claude/answer-before-others` | ☐ | #11370 | | ☐ | ☐ | building: a draft; latency with several people |
 | 53 | A visitor who may not create spaces can sign in, or learns why not | | | | ☐ | | | ☐ | ☐ | not started |
-| 54 | `cf-link-preview` exists in the web shell | | | | ☐ | | | ☐ | ☐ | not started; the Remove button of Bookmarks cannot be reached with the mouse |
+| 54 | The compiler refuses an element that no renderer has | | | | ☐ | | | ☐ | ☐ | not started; `cf-link-preview` is one, so the Remove button of Bookmarks cannot be reached with the mouse |
 
 Items 34 to 45 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
 [latency.md](latency.md).
@@ -954,9 +954,9 @@ only makes more such arrows possible.
 **Why it matters.** A policy that accepts only what a person wrote accepts text that the person only saw. Another person can
 write that text.
 
-**Question first.** What does a press say about a value that it carries? Proposal: the value keeps the label it has in its row,
-and the press adds nothing to it. A text that the person typed in the same gesture is authored by the person, as today. The
-answer goes through the specification (`docs/development/cfc-spec-correspondence.md`).
+**Build.** The rule is decided in `docs/development/runtime-layers.md`, and the change is part of `docs/plans/runtime-layers/`:
+change 5 of plan 3 and changes 1 to 3 of plan 4. The value keeps the label it has in its row, and a text that the person typed in
+the same gesture is authored by the person. Nothing is built here. This entry holds the test pattern for those changes.
 
 **Confirm.**
 - [ ] One person shares a text. Another presses "Copy shared". The log does not say "authored by the sender".
@@ -965,15 +965,16 @@ answer goes through the specification (`docs/development/cfc-spec-correspondence
 
 ### 52. The answer to a press does not wait for the pages of others
 
-**Files:** `Live::release_frames` in `runtime/core/server/src/directory/routing.rs`.
+**Files:** `run` in `runtime/core/server/src/session/socket.rs`. `Live::release_frames` in `runtime/core/server/src/directory/routing.rs`
+already puts the author's answer into the queue first.
 
-**Fault.** After a press the server computes the pages of all visitors, and only then sends the person their answer. In the
-page benchmark (labs#11368) a vote in Lunch Poll takes the server 197 ms alone and 441 ms with ten visitors on a busy Mac, and reads
-308 or 1,728 rows. The answer arrives at about the same time as the last visitor's change.
+**Fault.** The server puts the author's answer into the queue first, and then computes the pages of the others. But the author's
+connection waits until all of that is done before it reads its queue. In the page benchmark on GitHub a vote in Lunch Poll
+is answered after 40 ms alone and after 152 ms with ten visitors. It reads 308 or 1,728 rows.
 
-**Build.** The outcome and the author's own changes go out first, and then the others are computed. What is sent stays consistent:
-nobody sees a change before the server has stored it. labs#11331 reduces the work for pages that a press does not concern; this
-item concerns the order.
+**Build.** The connection sends what is in its queue while the event is still being handled. It still takes one request at a
+time, in order. Nothing goes out to a person whose rights have ended in the meantime, and a reader that takes nothing still
+holds the work back. labs#11331 reduces the work for pages that a press does not concern.
 
 **Confirm.**
 - [ ] "answer ms" of the vote with ten visitors is close to the value without visitors, in a run on GitHub.
@@ -991,13 +992,15 @@ server does not let them create a space and whom to ask.
 - [ ] A person without the right to create spaces opens a page that is shared with them and presses a control in it.
 - [ ] Opening Home shows the reason.
 
-### 54. `cf-link-preview` exists in the web shell
+### 54. The compiler refuses an element that no renderer has
 
-**Fault.** `runtime/client/src/render/sinks.ts` names `cf-link-preview`, but nothing in `runtime/ui` implements it. In Bookmarks the
-Remove button therefore cannot be reached with the mouse. Seen in Chrome at `ffffd9a0c0`. See labs#11212 before starting: it changes
-how Bookmarks opens.
+**Fault.** `runtime/client/src/render/sinks.ts` names `cf-link-preview`, but nothing in `runtime/ui` implements it. The compiler accepts
+it and the page shows nothing useful in its place. In Bookmarks the Remove button therefore cannot be reached with the mouse. Seen
+in Chrome at `ffffd9a0c0`. Change 6 of plan 4 in `docs/plans/runtime-layers/` replaces the element in Bookmarks by a plain link.
 
-**Build.** The element shows the title and the address of the link, or the compiler refuses an element that has no implementation.
+**Build.** Saving a pattern that uses an element without an implementation fails, and the message names what to use instead. First
+compile all patterns of the repository and the generated ones against it, and list what it would refuse.
 
 **Confirm.**
-- [ ] In Bookmarks a person adds a link, sees it, and removes it with the mouse.
+- [ ] A pattern with `cf-link-preview` is refused with a message that names the plain link.
+- [ ] Every pattern of the repository still compiles.
