@@ -13,6 +13,14 @@ fn extra_field(name: &str) -> String {
     )
 }
 
+/// Says why a type without the field `name` cannot be read as one that has it.
+fn lost_field(name: &str) -> String {
+    format!(
+        "A spread makes a record of this type from one with the field `{name}`, and the type \
+         does not have that field. JavaScript keeps it. Declare the type with `{name}?`."
+    )
+}
+
 impl<'a> Lower<'a, '_> {
     /// Records readiness only on the edge proved by the input's own guard.
     pub(super) fn narrow_wish(
@@ -292,6 +300,11 @@ impl<'a> Lower<'a, '_> {
         if ty == v.ty {
             return Ok(v);
         }
+        if let Some(checked) = checked
+            && let Some(narrowed) = self.narrowed_union(f, &v, ty, checked)?
+        {
+            return Ok(narrowed);
+        }
         if let Some(value) = self.convert_null(f, &v, ty, checked)? {
             return Ok(value);
         }
@@ -454,6 +467,11 @@ impl<'a> Lower<'a, '_> {
                 if !matches!(self.plan.types[want.0 as usize], TypeDef::Optional { .. }) {
                     return Ok(None);
                 }
+                let field = (v.ty, name.clone());
+                if self.dropped.contains(&field) {
+                    return Err(f.fail(&lost_field(name)));
+                }
+                self.filled.insert(field);
                 continue;
             }
             let value = self.member(f, v.clone(), name, Span::default())?;
@@ -688,6 +706,183 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// The type `ty` for the value of `e`, with the fields that the value also has
+    /// although its checked type can leave them out. JavaScript keeps them, and
+    /// later code can read them through a type that names them.
+    pub(super) fn kept(
+        &mut self,
+        f: &Frame,
+        e: &'a Expression<'a>,
+        mut ty: TypeId,
+    ) -> Result<TypeId> {
+        let e = e.get_inner_expression();
+        match e {
+            Expression::ConditionalExpression(c) => {
+                ty = self.kept(f, &c.consequent, ty)?;
+                self.kept(f, &c.alternate, ty)
+            }
+            Expression::LogicalExpression(l) if l.operator.as_str() != "&&" => {
+                ty = self.kept(f, &l.left, ty)?;
+                self.kept(f, &l.right, ty)
+            }
+            Expression::ArrayExpression(a) => {
+                let TypeDef::Array { element } = self.plan.types[ty.0 as usize] else {
+                    return Ok(ty);
+                };
+                let mut kept = element;
+                for item in &a.elements {
+                    match item {
+                        ArrayExpressionElement::SpreadElement(spread) => {
+                            if let Some(list) = self.held_type(f, &spread.argument)
+                                && let TypeDef::Array { element } = self.plan.types[list.0 as usize]
+                            {
+                                kept = self.with_fields(&f.file, kept, element, &[])?;
+                            }
+                        }
+                        item => {
+                            if let Some(item) = item.as_expression() {
+                                kept = self.kept(f, item, kept)?;
+                            }
+                        }
+                    }
+                }
+                Ok(if kept == element {
+                    ty
+                } else {
+                    self.ty(TypeDef::Array { element: kept })
+                })
+            }
+            Expression::ObjectExpression(o) => {
+                for property in &o.properties {
+                    if let ObjectPropertyKind::SpreadProperty(spread) = property {
+                        ty = self.kept_value(f, &spread.argument, ty)?;
+                    }
+                }
+                self.kept_value(f, e, ty)
+            }
+            e => self.kept_value(f, e, ty),
+        }
+    }
+
+    /// The type `ty` with the fields that the value of `e` has.
+    fn kept_value(&mut self, f: &Frame, e: &'a Expression<'a>, ty: TypeId) -> Result<TypeId> {
+        let Some(names) = self.names.get(&self.payload(ty)) else {
+            return Ok(ty);
+        };
+        if let Some(given) = self.held_type(f, e) {
+            return self.with_fields(&f.file, ty, given, &[]);
+        }
+        let place = e.get_inner_expression().span();
+        let Ok(checked @ (Ty::Record(_) | Ty::Optional(_) | Ty::Nullable(_))) =
+            self.graph.checked(&f.file, place)
+        else {
+            return Ok(ty);
+        };
+        let Ty::Record(fields) = checked.present() else {
+            return Ok(ty);
+        };
+        if fields.keys().all(|name| names.contains(name)) {
+            return Ok(ty);
+        }
+        let given = self.scalar(&Ty::Record(fields))?;
+        self.with_fields(&f.file, ty, given, &[])
+    }
+
+    /// The type of the value that a local name or a field of a local record holds.
+    fn held_type(&self, f: &Frame, e: &'a Expression<'a>) -> Option<TypeId> {
+        match e.get_inner_expression() {
+            e @ Expression::Identifier(_) => match self.binding(f, e)? {
+                Binding::Local(value) | Binding::Mutable(_, value, _) => Some(value.ty),
+                _ => None,
+            },
+            e => self.local_type(f, e),
+        }
+    }
+
+    /// The type of the value beside absence and `null`.
+    fn payload(&self, ty: TypeId) -> TypeId {
+        let ty = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        self.nullable_payload(ty).unwrap_or(ty)
+    }
+
+    /// The record type `ty` with the fields that only `given` has, except those
+    /// in `without`. Another value of the type can lack them, so they are
+    /// optional.
+    pub(super) fn with_fields(
+        &mut self,
+        file: &str,
+        ty: TypeId,
+        given: TypeId,
+        without: &[String],
+    ) -> Result<TypeId> {
+        let given = self.payload(given);
+        let payload = self.payload(ty);
+        if payload == given || self.built_in(payload) || self.built_in(given) {
+            return Ok(ty);
+        }
+        let (TypeDef::Record { fields }, TypeDef::Record { fields: held }) = (
+            &self.plan.types[payload.0 as usize],
+            &self.plan.types[given.0 as usize],
+        ) else {
+            return Ok(ty);
+        };
+        let (Some(names), Some(held_names)) = (self.names.get(&payload), self.names.get(&given))
+        else {
+            return Ok(ty);
+        };
+        self.graph
+            .budget
+            .charge(file, held_names.len() * (64 + names.len() + without.len()))?;
+        let added: Vec<_> = (0..)
+            .zip(held_names)
+            .filter(|(_, name)| !names.contains(name) && !without.contains(name))
+            .map(|(index, name)| (name.clone(), held[&index].clone()))
+            .collect();
+        if added.is_empty() {
+            return Ok(ty);
+        }
+        let (mut names, mut fields) = (names.clone(), fields.clone());
+        for (name, field) in added {
+            let ty = match self.plan.types[field.ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ => field.ty,
+            };
+            let field = FieldType {
+                optional: true,
+                ..field_type(ty)
+            };
+            fields.insert(names.len() as u32, field);
+            names.push(name);
+        }
+        let mut kept = self.record_type(names, fields);
+        let optional = matches!(self.plan.types[ty.0 as usize], TypeDef::Optional { .. });
+        let present = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        if present != payload {
+            kept = self.nullable(kept);
+        }
+        Ok(if optional { self.optional(kept) } else { kept })
+    }
+
+    /// The fields that a record of type `ty` has although `checked` does not name
+    /// them.
+    pub(super) fn hidden_fields(&self, ty: TypeId, checked: &Fields) -> Vec<String> {
+        let ty = self.payload(ty);
+        if self.built_in(ty) || self.member_records.contains(&ty) {
+            return vec![];
+        }
+        let names = self.names.get(&ty).into_iter().flatten();
+        names
+            .filter(|name| !checked.contains_key(*name))
+            .cloned()
+            .collect()
+    }
+
     /// Whether a record of type `source` has each field of the record `ty`,
     /// with the same type.
     fn has_fields(&self, source: TypeId, ty: TypeId) -> bool {
@@ -800,7 +995,7 @@ impl<'a> Lower<'a, '_> {
     /// Converts a tagged union to the cases that a guard left. `checked` is the
     /// narrower type at the expression. Gives nothing when no guard ran, because
     /// a value of any case can arrive then. The declared type `target` can be
-    /// optional.
+    /// optional or admit `null`.
     pub(super) fn narrowed_union(
         &mut self,
         f: &mut Frame,
@@ -808,6 +1003,15 @@ impl<'a> Lower<'a, '_> {
         target: TypeId,
         checked: &Ty,
     ) -> Result<Option<Value>> {
+        if !self.variants.contains_key(&v.ty) {
+            return Ok(None);
+        }
+        if let Some(payload) = self.nullable_payload(target) {
+            let narrowed = self.narrowed_union(f, v, payload, checked)?;
+            return narrowed
+                .map(|value| self.convert_value(f, value, target))
+                .transpose();
+        }
         let checked = &checked.undated();
         let ty = match self.plan.types[target.0 as usize] {
             TypeDef::Optional { value } => value,
@@ -1328,6 +1532,7 @@ impl<'a> Lower<'a, '_> {
             BindingPattern::AssignmentPattern(a) => {
                 let ty = self.graph.checked(&f.file, a.span)?.clone();
                 let ty = self.scalar(&ty)?;
+                let ty = self.with_fields(&f.file, ty, v.ty, &[])?;
                 let v = self.value_or(f, v, (ty, None), a.span, |this, f| {
                     this.expected(f, &a.right, ty)
                 })?;
@@ -1376,12 +1581,20 @@ impl<'a> Lower<'a, '_> {
                 }
                 let Some(rest) = &o.rest else { return Ok(()) };
                 let checked = self.graph.checked(&f.file, rest.argument.span())?.clone();
-                let ty = self.scalar(&checked)?;
                 let given = checked
                     .fields()
                     .ok_or_else(|| f.fail("expected the other fields of a record"))?;
+                let taken = o
+                    .properties
+                    .iter()
+                    .filter_map(|prop| prop.key.static_name());
+                let taken: Vec<String> = taken.map(|name| name.into_owned()).collect();
+                let mut hidden = self.hidden_fields(v.ty, given);
+                hidden.retain(|name| !taken.contains(name));
+                let ty = self.scalar(&checked)?;
+                let ty = self.with_fields(&f.file, ty, v.ty, &taken)?;
                 let mut fields = vec![];
-                self.spread(f, &mut fields, (&v, given), ty, rest.span)?;
+                self.spread(f, &mut fields, (&v, given, &hidden), ty, rest.span)?;
                 let rest_of = self.record_of(f, ty, fields)?;
                 self.bind_value(f, &rest.argument, rest_of)
             }
@@ -1462,12 +1675,13 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Sets in `fields` what the spread of `source` gives to a record of type
-    /// `ty`. A field that `source` leaves out keeps its earlier value.
+    /// `ty`: the fields that the checker names, and the `hidden` ones. A field
+    /// that `source` leaves out keeps its earlier value.
     pub(super) fn spread(
         &mut self,
         f: &mut Frame,
         fields: &mut Vec<(u32, Value)>,
-        (source, given): (&Value, &Fields),
+        (source, given, hidden): (&Value, &Fields, &[String]),
         ty: TypeId,
         span: Span,
     ) -> Result<()> {
@@ -1475,29 +1689,42 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("expected a record"));
         };
         let names = self.names[&ty].clone();
-        self.graph.budget.charge(&f.file, 64 * names.len())?;
-        for (index, name) in names.iter().enumerate() {
-            let Some(given) = given.get(name) else {
+        self.graph
+            .budget
+            .charge(&f.file, names.len() * (64 + hidden.len()))?;
+        for name in given.keys().chain(hidden) {
+            if names.contains(name) {
                 continue;
-            };
+            }
+            let field = (ty, name.clone());
+            if self.filled.contains(&field) {
+                return Err(self.locate(&f.file, span, f.fail(&extra_field(name))));
+            }
+            self.dropped.insert(field);
+        }
+        for (index, name) in names.iter().enumerate() {
+            let checked = given.get(name).map(|field| &field.ty);
+            if checked.is_none() && !hidden.contains(name) {
+                continue;
+            }
             let field = index as u32;
             let want = self.read_type(&declared[&field]);
             let value = self.member(f, source.clone(), name, span)?;
             let earlier = fields.iter().position(|(set, _)| *set == field);
             let Some(earlier) = earlier else {
                 let value = self
-                    .convert_checked_value(f, value, want, Some(&given.ty))
+                    .convert_checked_value(f, value, want, checked)
                     .map_err(|error| self.locate(&f.file, span, error))?;
                 fields.push((field, value));
                 continue;
             };
-            let checked = given.ty.without_absence();
+            let present = checked.map(Ty::without_absence);
             let kept = fields[earlier].1.clone();
             fields[earlier].1 = match self.plan.types[value.ty.0 as usize] {
                 TypeDef::Optional { .. } => {
-                    self.value_or(f, value, (want, Some(&checked)), span, |_, _| Ok(kept))?
+                    self.value_or(f, value, (want, present.as_ref()), span, |_, _| Ok(kept))?
                 }
-                _ => self.convert_checked_value(f, value, want, Some(&given.ty))?,
+                _ => self.convert_checked_value(f, value, want, checked)?,
             };
         }
         Ok(())
@@ -1700,12 +1927,14 @@ impl<'a> Lower<'a, '_> {
                                 .fields()
                                 .ok_or_else(|| f.fail("expected a record to spread"))?
                                 .clone();
-                            given.retain(|name, _| {
-                                replaced
-                                    .get(name.as_str())
-                                    .is_none_or(|&last| last <= place)
-                            });
-                            self.spread(f, &mut values, (&source, &given), ty, spread.span)?;
+                            let stays = |name: &String| {
+                                replaced.get(name).is_none_or(|&last| last <= place)
+                            };
+                            let mut hidden = self.hidden_fields(source.ty, &given);
+                            hidden.retain(stays);
+                            given.retain(|name, _| stays(name));
+                            let source = (&source, &given, hidden.as_slice());
+                            self.spread(f, &mut values, source, ty, spread.span)?;
                             continue;
                         }
                     };
@@ -2154,6 +2383,8 @@ impl<'a> Lower<'a, '_> {
             evaluate.push(ty, Operation::OptionalNone, Trace::new())
         } else if null && op == "??" || literal {
             let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
+            let ty = self.with_fields(&f.file, ty, left.ty, &[])?;
+            let ty = self.kept(f, right, ty)?;
             self.expected(&mut evaluate, right, ty)?
         } else {
             self.expr(&mut evaluate, right)?
@@ -2169,7 +2400,13 @@ impl<'a> Lower<'a, '_> {
             && matches!(self.plan.types[left.ty.0 as usize], TypeDef::Optional { value }
             if self.always_true(value));
         let ty = if (null && op != "||") || record || self.admits_null(other.ty) {
-            self.scalar(&self.graph.checked(&f.file, span)?.clone())?
+            let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
+            if and {
+                ty
+            } else {
+                let ty = self.with_fields(&f.file, ty, left.ty, &[])?;
+                self.with_fields(&f.file, ty, other.ty, &[])?
+            }
         } else if absent {
             self.optional(other.ty)
         } else if and

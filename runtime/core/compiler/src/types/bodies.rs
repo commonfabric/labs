@@ -329,12 +329,7 @@ impl<'a> Checker<'a, '_> {
                 ty
             } else if let (None, Some(e)) = (context.get(i), &param.initializer) {
                 let ty = self.expr(e, None)?.wide();
-                // A text that is written here does not limit the parameter to it.
-                if ty.string_enum() && written(e) {
-                    T::String
-                } else {
-                    ty
-                }
+                widened(ty, e)
             } else {
                 context
                     .get(i)
@@ -503,7 +498,8 @@ impl<'a> Checker<'a, '_> {
         let ends = if expression
             && let [Statement::ExpressionStatement(st)] = body.statements.as_slice()
         {
-            results.push(self.expr(&st.expression, expected.as_ref())?);
+            let ty = self.expr(&st.expression, expected.as_ref())?;
+            results.push((ty, is_literal(&st.expression)));
             true
         } else {
             self.block(&body.statements, expected.as_ref(), &mut results)?
@@ -522,18 +518,20 @@ impl<'a> Checker<'a, '_> {
                      cannot be `undefined`. Return a value on every path.",
                 ));
             }
-            results.push(T::Undefined)
+            results.push((T::Undefined, false))
         }
         let result = if let Some(t) = expected {
-            for x in results {
+            for (x, _) in results {
                 self.require(&x, &t, body.span)?
             }
             t
         } else {
             let mut it = results.into_iter();
-            let mut t = it.next().unwrap_or(T::Void).wide();
-            for x in it {
-                t = self.join(t, x.wide(), body.span)?
+            let (first, mut literal) = it.next().unwrap_or((T::Void, false));
+            let mut t = first.wide();
+            for (x, written) in it {
+                t = self.join_values((t, literal), (x.wide(), written), body.span)?;
+                literal &= written;
             }
             t
         };
@@ -559,7 +557,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         stmts: &'a [Statement<'a>],
         expected: Option<&Ty>,
-        results: &mut Vec<Ty>,
+        results: &mut Results,
     ) -> Result<bool> {
         let mut ends = false;
         for st in stmts {
@@ -656,7 +654,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         sw: &'a SwitchStatement<'a>,
         expected: Option<&Ty>,
-        results: &mut Vec<Ty>,
+        results: &mut Results,
     ) -> Result<bool> {
         let ty = self.expr(&sw.discriminant, None)?;
         let mut left = alternatives(&ty);
@@ -752,7 +750,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         st: &'a Statement<'a>,
         expected: Option<&Ty>,
-        results: &mut Vec<Ty>,
+        results: &mut Results,
     ) -> Result<bool> {
         use Statement::*;
         self.step(|c| {
@@ -789,7 +787,7 @@ impl<'a> Checker<'a, '_> {
                     if let Some(w) = expected {
                         c.require(&t, w, r.span)?
                     }
-                    results.push(t);
+                    results.push((t, r.argument.as_ref().is_some_and(is_literal)));
                     return Ok(true);
                 }
                 ThrowStatement(t) => {
@@ -933,6 +931,31 @@ fn single(ty: &Ty) -> bool {
         ty,
         T::Literal(_) | T::Numeric(_) | T::IntLiteral(_) | T::Boolean(_) | T::Undefined | T::Null
     )
+}
+
+/// What the `return` statements of a function give, each with whether it is a
+/// record that is written there.
+type Results = Vec<(Ty, bool)>;
+
+/// The type of a default. A text that is written in it does not limit the
+/// parameter, or a field of it, to that text.
+fn widened(ty: Ty, e: &Expression) -> Ty {
+    match (&ty, e.get_inner_expression()) {
+        _ if ty.string_enum() && written(e) => T::String,
+        (T::Record(fields), Expression::ObjectExpression(o)) => {
+            let mut fields = (**fields).clone();
+            for property in &o.properties {
+                if let ObjectPropertyKind::ObjectProperty(p) = property
+                    && let Some(name) = p.key.static_name().filter(|_| !p.computed)
+                    && let Some(field) = fields.get_mut(name.as_ref())
+                {
+                    field.ty = widened(field.ty.clone(), &p.value);
+                }
+            }
+            T::Record(fields.into())
+        }
+        _ => ty,
+    }
 }
 
 /// Whether each value that `e` can give is a text that stands in it.

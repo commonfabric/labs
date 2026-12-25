@@ -1193,10 +1193,11 @@ impl<'a> Checker<'a, '_> {
             if let Some(w) = target {
                 self.require(&t, w, el.span())?
             }
-            types.push(match t {
+            let ty = match t {
                 T::Optional(item) => item.wide().optional(),
                 t => t.wide(),
-            });
+            };
+            types.push((ty, el.as_expression().is_some_and(is_literal)));
         }
         if let Some(T::Tuple(ts)) = expected {
             if ts.len() != types.len() {
@@ -1211,10 +1212,13 @@ impl<'a> Checker<'a, '_> {
         let mut t = ts
             .next()
             .ok_or_else(|| self.bad(a.span, "write an element type for the empty array"))?;
-        for x in ts {
-            t = self.join(t, x, a.span)?
+        for (ty, literal) in ts {
+            t = (
+                self.join_values(t.clone(), (ty, literal), a.span)?,
+                t.1 && literal,
+            )
         }
-        Ok(t.array())
+        Ok(t.0.array())
     }
     fn equality_overlap(&mut self, l: &Ty, r: &Ty) -> Result<bool> {
         for (value, other) in [(l, r), (r, l)] {
@@ -1565,7 +1569,10 @@ impl<'a> Checker<'a, '_> {
                 if op == "??" {
                     match a {
                         T::Undefined => b,
-                        T::Optional(value) => c.one_of((*value).clone(), b, expected, s)?,
+                        T::Optional(value) => {
+                            let left = (&l.left, (*value).clone());
+                            c.one_of(left, (&l.right, b), expected, s)?
+                        }
                         // The fallback is never used.
                         value => value,
                     }
@@ -1589,7 +1596,7 @@ impl<'a> Checker<'a, '_> {
                     match a.present() {
                         // The left side is never truthy.
                         T::Undefined | T::Null => b,
-                        value => c.one_of(value, b, expected, s)?,
+                        value => c.one_of((&l.left, value), (&l.right, b), expected, s)?,
                     }
                 } else {
                     c.join(a.wide(), b.wide(), s)?
@@ -1622,7 +1629,7 @@ impl<'a> Checker<'a, '_> {
                     None => c.expr(&x.consequent, Some(&b))?,
                 };
                 c.session_guard = guard;
-                c.one_of(a, b, expected, s)?
+                c.one_of((&x.consequent, a), (&x.alternate, b), expected, s)?
             }
             AssignmentExpression(a) => {
                 let left = a

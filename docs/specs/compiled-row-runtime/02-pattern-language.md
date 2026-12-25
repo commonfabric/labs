@@ -557,16 +557,24 @@ ends.
   passes `undefined`. It can use the parameters before it, and what it reads,
   writes and calls belongs to the function. A record can leave out the
   optional fields of the type that is read, as an argument, as an item of a
-  list, as a result, and as one of the two values of `?:`, `??` or `||`. An
-  argument can also have fields that the type of its parameter lacks, and the
-  function keeps them. Elsewhere such a field is refused, because the value
-  would lose it. A field that a handler takes from its event, or that a
-  callback takes from a row, can have a default value too, as in `({ title,
-  size = 1 }) => ...`. A default for the whole event is refused, because a
-  handler always gets one. A default for a whole row is refused in a view's
-  `filter` or `toSorted` over stored rows, for the same reason. A default for
-  a state field stands in the state type (LANG-19), so it is refused in the
-  parameter.
+  list, as a result, and as one of the two values of `?:`, `??` or `||`. A
+  value can also have fields that its type lacks. An argument keeps them, and
+  so do a constant, the result of a function, and the values of `?:`, `??`,
+  `||` and a list literal whose type is not declared. A spread and a rest
+  pattern copy them. Where a declared type has no place for such a field, the
+  compiler refuses the record. A spread into such a type is accepted as long
+  as the module reads no record of this type through one that has the field,
+  since the value would seem to lack it. `Object.keys`, `Object.values` and
+  `Object.entries` give only the fields that the type names. A field that a
+  handler takes from its event, or that a callback takes from a row, can have
+  a default value too, as in `({ title, size = 1 }) => ...`. A default for the
+  whole event is refused, because a handler always gets one. A default for a
+  whole row is refused in a view's `filter` or `toSorted` over stored rows,
+  for the same reason, and a default for a whole value in every comparator,
+  because a sort puts `undefined` last without comparing it. A record as the
+  default of a parameter does not stand for a stored row that is absent. The
+  call chooses, as in `row ? show(row) : show()`. A default for a state field
+  stands in the state type (LANG-19), so it is refused in the parameter.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would

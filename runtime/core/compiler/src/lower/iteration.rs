@@ -839,18 +839,29 @@ impl<'a> Lower<'a, '_> {
                 return Err(f.fail("use fixed callback parameters"));
             }
             let mut value = value.clone();
+            // As for the argument of a named function.
+            let place = (f.file.clone(), param.pattern.span().start);
+            if param.type_annotation.is_some()
+                && let Some(declared) = self.graph.facts.bindings.get(&place).cloned()
+            {
+                let declared = match param.initializer {
+                    Some(_) => declared.optional(),
+                    None => declared,
+                };
+                value = self.record_argument(f, value, &declared, None)?;
+            }
             if let Some(default) = &param.initializer
                 && let TypeDef::Optional { value: ty } = self.plan.types[value.ty.0 as usize]
             {
                 // The default can lack optional fields of the declared type.
-                let place = (f.file.clone(), param.pattern.span().start);
                 let ty = match self.graph.facts.bindings.get(&place) {
                     Some(declared)
                         if param.type_annotation.is_some()
                             && matches!(self.plan.types[ty.0 as usize], TypeDef::Record { .. }) =>
                     {
                         let declared = declared.clone();
-                        self.scalar(&declared)?
+                        let declared = self.scalar(&declared)?;
+                        self.with_fields(&f.file, declared, ty, &[])?
                     }
                     _ => ty,
                 };

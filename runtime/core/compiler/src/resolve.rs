@@ -186,6 +186,34 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// Every value that the body can return, and the number of statements in it.
+    pub fn results(self) -> (Vec<&'a Expression<'a>>, usize) {
+        let mut found = vec![];
+        let mut count = 0;
+        let mut rest: Vec<&'a Statement<'a>> = self.body.statements.iter().collect();
+        while let Some(statement) = rest.pop() {
+            count += 1;
+            match statement {
+                Statement::ExpressionStatement(st) if self.expression => found.push(&st.expression),
+                Statement::ReturnStatement(st) => found.extend(&st.argument),
+                Statement::BlockStatement(st) => rest.extend(&st.body),
+                Statement::IfStatement(st) => {
+                    rest.push(&st.consequent);
+                    rest.extend(&st.alternate);
+                }
+                Statement::SwitchStatement(st) => {
+                    rest.extend(st.cases.iter().flat_map(|case| &case.consequent))
+                }
+                Statement::ForStatement(st) => rest.push(&st.body),
+                Statement::ForOfStatement(st) => rest.push(&st.body),
+                Statement::WhileStatement(st) => rest.push(&st.body),
+                Statement::DoWhileStatement(st) => rest.push(&st.body),
+                _ => {}
+            }
+        }
+        (found, count)
+    }
+
     /// The value of a body that has only an expression or ends in a `return`.
     pub fn returned(self) -> Option<&'a Expression<'a>> {
         match self.body.statements.last()? {

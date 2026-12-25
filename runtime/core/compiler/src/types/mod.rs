@@ -238,7 +238,7 @@ impl Ty {
     fn array(self) -> Self {
         Self::Array(self.into(), Mode::Mutable)
     }
-    fn optional(self) -> Self {
+    pub(crate) fn optional(self) -> Self {
         if matches!(self, Self::Optional(_) | Self::Undefined) {
             self
         } else {
@@ -1095,6 +1095,11 @@ pub(crate) fn check<'a>(
     }
     Ok(c.facts)
 }
+/// Whether `e` writes a record.
+fn is_literal(e: &Expression) -> bool {
+    matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
+}
+
 impl<'a> Checker<'a, '_> {
     fn source(&self) -> &Source<'a> {
         &self.sources[self.file.as_str()]
@@ -1422,11 +1427,18 @@ impl<'a> Checker<'a, '_> {
             })
         })
     }
-    /// The type of an expression that gives `a` or `b`. One of two records can
-    /// leave out optional fields of the other, or of the record that `expected`
-    /// declares.
-    fn one_of(&mut self, a: Ty, b: Ty, expected: Option<&Ty>, s: Span) -> Result<Ty> {
-        let joined = self.join(a.clone(), b.clone(), s);
+    /// The type of an expression that gives the value of `left` or of `right`.
+    /// One of two records can leave out optional fields of the other, or of the
+    /// record that `expected` declares.
+    fn one_of(
+        &mut self,
+        (left, a): (&Expression, Ty),
+        (right, b): (&Expression, Ty),
+        expected: Option<&Ty>,
+        s: Span,
+    ) -> Result<Ty> {
+        let literal = [is_literal(left), is_literal(right)];
+        let joined = self.join_values((a.clone(), literal[0]), (b.clone(), literal[1]), s);
         let Some(declared) = expected else {
             return joined;
         };
@@ -1455,17 +1467,31 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn join(&mut self, a: Ty, b: Ty, s: Span) -> Result<Ty> {
-        // The record with more fields keeps what the other can leave out.
+        self.join_values((a, false), (b, false), s)
+    }
+
+    /// The type of a value that has the type `a` or `b`. Each comes with whether
+    /// it is the type of a record that is written in this place.
+    fn join_values(
+        &mut self,
+        (a, wrote_a): (Ty, bool),
+        (b, wrote_b): (Ty, bool),
+        s: Span,
+    ) -> Result<Ty> {
+        // If one of two records can leave out optional fields of the other,
+        // TypeScript takes the type with fewer fields. For a record that is
+        // written here it knows that the fields are absent, and takes the other.
         let (x, y) = (a.present(), b.present());
-        for (all, some) in [(&x, &y), (&y, &x)] {
+        for (all, some, written) in [(&x, &y, wrote_b), (&y, &x, wrote_a)] {
             if let (T::Record(fields), T::Record(fewer)) = (all, some)
                 && fields.len() > fewer.len()
                 && self.assignable(some, all)?
                 && self.assignable(all, some)?
             {
+                let joined = if written { all } else { some };
                 let ty = match a.admits_null() || b.admits_null() {
-                    true => T::Nullable(all.clone().into()),
-                    false => all.clone(),
+                    true => T::Nullable(joined.clone().into()),
+                    false => joined.clone(),
                 };
                 let absent = a != a.without_absence() || b != b.without_absence();
                 return Ok(if absent { ty.optional() } else { ty });

@@ -94,12 +94,43 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
              s.nums = [i > 1 ? 1 : undefined].map((x = 9) => x);",
         ),
         (
+            "type Row = { size: number; note?: string }; const note = (row: Row) => row.note ?? \"\";",
+            "const plain = { size: 1 }; const list = [plain, { size: 2, note: t }]; \
+             s.text = list.map(note).join();",
+        ),
+        // A spread can leave out a field that nothing reads later.
+        (
+            "type Row = { size: number; note?: string };",
+            "const row: Row = { size: 1, note: t }; const list: { size: number }[] = []; \
+             list.push({ ...row }); s.size = list.length;",
+        ),
+        // A guard leaves one case of a tagged union.
+        (
+            "type Round = { kind: \"round\"; r: number }; type Named = { kind: \"named\"; name: string }; \
+             type Shape = Round | Named; \
+             const pick = (x: Shape): Round | undefined => { if (x.kind === \"round\") return x; return undefined; }; \
+             const choose = (x: Shape) => x.kind === \"round\" ? x : null;",
+            "const shapes: Shape[] = [{ kind: \"round\", r: i }, { kind: \"named\", name: t }]; \
+             const out: Round[] = []; \
+             for (const x of shapes) { if (x.kind === \"round\") { \
+               out.push(x); const list = [x]; const both = { x, n: 1 }; const y: Round = x; \
+               s.size = list.length + both.n + both.x.r + y.r + (pick(x)?.r ?? 0) + (choose(x)?.r ?? 0); \
+             } } \
+             s.nums = out.map((x) => x.r).concat(choose({ kind: \"round\", r: 3 })?.r ?? 0);",
+        ),
+        (
             "type Box = { nums: number[]; note?: string }; \
              const grow = (box: Box): number => { box.nums.push(4); return box.nums.length; };",
             "const own = [1]; const box = { nums: own }; s.size = grow(box); s.nums = own;",
         ),
+        (
+            "",
+            "const plain = { size: 1 }; const list = [plain, { size: 2, note: t }]; s.size = list.length;",
+        ),
     ] {
-        accepted(&source(declarations, body));
+        if let CompileResponse::Rejected(found) = parity(&source(declarations, body)) {
+            panic!("{declarations} {body}: {found:?}");
+        }
     }
 }
 
@@ -206,8 +237,15 @@ fn a_call_or_a_default_that_cannot_work_says_why() {
             "also has the field `note`",
         ),
         (
-            "",
-            "const plain = { size: 1 }; const list = [plain, { size: 2, note: t }]; s.size = list.length;",
+            "type Row = { size: number; note?: string }; const note = (row: Row) => row.note ?? \"\";",
+            "const row: Row = { size: 1, note: t }; const list: { size: number }[] = []; \
+             list.push({ ...row }); s.text = list.map(note).join();",
+            "A spread makes a record of this type",
+        ),
+        (
+            "type Row = { size: number; note?: string }; const note = (row: Row) => row.note ?? \"\";",
+            "const row: Row = { size: 1, note: t }; const list: { size: number }[] = [{ size: 2 }]; \
+             s.text = list.map(note).join(); list.push({ ...row }); s.size = list.length;",
             "also has the field `note`",
         ),
         (
