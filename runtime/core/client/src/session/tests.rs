@@ -1330,7 +1330,7 @@ async fn call_through_a_lost_writer(recorded: bool) -> Result<()> {
         let mut peer = accept_with_writer(&listener, &server, &person).await?;
         describe_target(&mut peer, person.signer.did().digest()).await?;
         let sent = binary(&mut peer).await?;
-        assert_eq!(Routing::decode(&sent).unwrap().session, 1);
+        assert_eq!(interaction::Signed::decode(&sent).unwrap().session_slot, 1);
         drop(peer);
 
         let mut peer = accept_with_writer(&listener, &server, &person).await?;
@@ -1354,7 +1354,10 @@ async fn call_through_a_lost_writer(recorded: bool) -> Result<()> {
         send(&mut peer, 0, settled.encode().unwrap()).await?;
         if !recorded {
             let resent = binary(&mut peer).await?;
-            assert_eq!(Routing::decode(&resent).unwrap().session, 1);
+            assert_eq!(
+                interaction::Signed::decode(&resent).unwrap().session_slot,
+                1
+            );
             let frame = FrameMessage {
                 seq: 1,
                 replies: vec![EventOutcome {
