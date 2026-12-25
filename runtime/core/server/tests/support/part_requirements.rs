@@ -3,7 +3,7 @@
 
 use super::{
     instance_bindings::{address, instance, open_view, save_with},
-    part_lookups::{Tab, call, paints},
+    part_lookups::{Tab, call, paints, times},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -65,7 +65,8 @@ fn text(name: &'static str, value: &str) -> Vec<(&'static str, Argument)> {
 }
 
 /// The author of a program chooses the numbers of its policies. The parts here
-/// use the numbers that the page has for weaker ones.
+/// use the numbers that the page has for weaker ones. A value above the ceiling of
+/// its place is not sent, and the rest of its part stays.
 #[tokio::test]
 async fn a_part_of_another_program_keeps_its_own_policies() {
     let dir = tempfile::tempdir().unwrap();
@@ -78,7 +79,7 @@ async fn a_part_of_another_program_keeps_its_own_policies() {
     let requires = |policy| format!("{{text:RequiresIntegrity<string,{policy}>;secret:string}}");
     let public = |content| {
         format!(
-            "<cf-cfc-render-boundary maxConfidentiality={{[]}}>{content}</cf-cfc-render-boundary>"
+            "<cf-cfc-render-boundary maxConfidentiality={{[]}}>{content}</cf-cfc-render-boundary><i>beside</i>"
         )
     };
     let requirement = ("entry#Part.text:requirement", "entry#Page.note:requirement");
@@ -127,6 +128,8 @@ async fn a_part_of_another_program_keeps_its_own_policies() {
             "open written",
             "closed secret",
         ];
+        // Beside the open text and beside the closed one.
+        assert_eq!(times(&bytes, "beside"), 2, "{route}");
         assert_eq!(
             texts.map(|text| paints(&bytes, text)),
             [true, true, false, true, false],

@@ -601,6 +601,91 @@ export default pattern((s: PatternState<State>) => ({
     }
 }
 
+/// A withheld value has nothing whose integrity a part could test, so the part
+/// stays (LABEL-92). Its handlers that use the value are still refused
+/// (VIEW-84). A record is tested as a whole, with the fields that the reader
+/// may read.
+#[tokio::test]
+async fn a_part_that_requires_integrity_stays_beside_a_withheld_value() {
+    let owner = socket::key(1).did().to_string();
+    let source = r#"
+import {
+  type AuthoredByCurrentUser, type Confidential, type Default, handler, pattern,
+  type PatternState, type PerSession, type RequiresIntegrity, UI, type Verb,
+  type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+type ByOwner = readonly [{ kind: "authored-by"; subject: "OWNER" }];
+type Written = AuthoredByCurrentUser<WriteAuthorizedBy<Default<string, "">, typeof add>>;
+interface State { title: Written; plain: Default<string, "loose">; note: Confidential<Written, Owner> }
+const add = handler<void, State>((_, s) => {
+  s.title = "Pear";
+  s.note = "ninety";
+});
+interface MemoState {
+  text: RequiresIntegrity<string, ByOwner>;
+  presses: PerSession<Default<number, 0>>;
+}
+const use = handler<void, MemoState>((_, s) => {
+  if (s.text !== "twelve") s.presses = s.presses + 10;
+});
+const skip = handler<void, Pick<MemoState, "presses">>((_, s) => {
+  s.presses = s.presses + 1;
+});
+const Memo = pattern((s: PatternState<MemoState & { TAKES }>) => ({
+  [UI]: <section>
+    <h4>Memo: {s.text}</h4>
+    <i>{s.presses} presses</i>
+    <button onClick={use(s)}>Use</button>
+    <button onClick={skip(s)}>Skip</button>
+  </section>,
+}));
+interface Both { title: string; price: Confidential<string, Owner> }
+const Pair = pattern((s: PatternState<{ both: RequiresIntegrity<Both, ByOwner>; TAKES }>) => ({
+  [UI]: <section><h5>{s.both.title}</h5><b>{s.both.price}</b></section>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    <h2>{s.title}</h2>
+    <Memo text={s.note} GIVES />
+    <Pair both={{ title: s.title, price: s.note }} GIVES />
+    <Pair both={{ title: s.plain, price: s.note }} GIVES />
+  </main>,
+}));"#
+        .replace("OWNER", &owner);
+    // The browser draws a part, and the server one that takes a handler.
+    for (takes, gives) in [("", ""), ("press: Verb<void>;", "press={add(s)}")] {
+        let source = source.replace("TAKES", takes).replace("GIVES", gives);
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let result = app.fire(0, click("Add")).await;
+        assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+        app.reload(1).await;
+        for (viewer, shown, presses) in [(0, "ninety", 11), (1, "Not shown to you", 1)] {
+            let view = app.view(viewer);
+            assert_eq!(view.one("h2").text, "Pear", "{takes}");
+            assert_eq!(view.one("h4").text, format!("Memo: {shown}"), "{takes}");
+            // The second pair holds a text that nobody vouches for.
+            assert_eq!(texts(view, "h5"), ["Pear"], "{takes} {viewer}");
+            assert_eq!(texts(view, "b"), [shown], "{takes} {viewer}");
+
+            let used = app.fire(viewer, click("Use")).await.outcome;
+            let refused = matches!(used, Some(Outcome::Refused { .. }));
+            assert_eq!(refused, viewer == 1, "{takes} {used:?}");
+            let skipped = app.fire(viewer, click("Skip")).await.outcome;
+            assert!(
+                matches!(skipped, Some(Outcome::Committed { .. })),
+                "{takes} {skipped:?}"
+            );
+            let count = format!("{presses} presses");
+            assert_eq!(app.view(viewer).one("i").text, count, "{takes}");
+        }
+        assert!(app.receives(1, "ninety").await);
+        assert!(!app.receives(2, "ninety").await);
+        app.shutdown().await;
+    }
+}
+
 /// A person edits a row that holds a price that only its owner may read. The
 /// row is written again as a whole, and the price stays as it was.
 #[tokio::test]

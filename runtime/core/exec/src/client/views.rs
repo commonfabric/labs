@@ -565,6 +565,8 @@ fn pack_output(
     // Intersect all template destinations here, while the tags are available.
     let mut restricted = PlanTable::new();
     let mut display_only = PlanSet::new();
+    // The columns that only places with a ceiling of their own show.
+    let mut bounded = PlanTable::new();
     for (&template_id, template) in plan.templates.iter().filter(|(_, t)| t.view == id) {
         let mut targets = None;
         for (key, hole) in &template.holes {
@@ -573,6 +575,11 @@ fn pack_output(
                 SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
             ) {
                 display_only.insert(hole.field);
+            }
+            if !matches!(hole.sink, SinkClass::Trusted { .. }) {
+                bounded.insert(hole.field, None);
+            } else if !bounded.contains_key(&hole.field) {
+                bounded.insert(hole.field, Some((template_id, *key)));
             }
             // An untrusted component cannot receive protected annotation
             // ranges. Use an empty decoration list as the component default.
@@ -618,8 +625,17 @@ fn pack_output(
                     fields.insert(id, withheld());
                     continue;
                 }
-                if !crate::cfc::readable(datum, evaluator.session.clearance(), labels)
-                    .map_err(|_| Refusal::Refused)?
+                // Nothing shows a value above the ceiling of its only places, so it
+                // is not sent.
+                let above = match bounded.get(&FieldId(id)) {
+                    Some(&Some((template, hole))) => render::Target::default()
+                        .display(template, hole, datum, evaluator, display, labels)?
+                        .is_none(),
+                    _ => false,
+                };
+                if above
+                    || !crate::cfc::readable(datum, evaluator.session.clearance(), labels)
+                        .map_err(|_| Refusal::Refused)?
                     || !crate::cfc::readable(datum, display, labels)
                         .map_err(|_| Refusal::Refused)?
                 {

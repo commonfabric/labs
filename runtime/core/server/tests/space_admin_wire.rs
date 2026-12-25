@@ -6973,8 +6973,7 @@ async fn a_label_that_the_runtime_loosened_reaches_stored_rows_and_spares_carrie
     let constant = || Value::text(&"a constant".into());
     let mut reader = notes.server.connect(3).await;
     for view in [note, copy] {
-        let hidden = withheld_rows(&mut reader, app, view).await;
-        assert!(!contains_value(&hidden, constant()));
+        assert_hidden(&mut reader, app, view).await;
     }
 
     let edited = format!("{NOTES}// edited\n");
