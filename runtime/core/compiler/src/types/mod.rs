@@ -795,6 +795,9 @@ pub(crate) struct Facts<'a> {
     /// The type of each variable and parameter, by the position of its name.
     pub bindings: Map<(String, u32), Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
+    /// Arguments in an event arrow that hold a value of the event, by their
+    /// place, with the name under which the host sends the value.
+    pub event_values: Map<(String, u32, u32), String>,
     /// Calls and properties that `dates.ts` answers, by their place.
     pub dates: Map<(String, u32, u32), DateUse<'a>>,
     pub public_boundary: bool,
@@ -840,6 +843,30 @@ struct Instantiation<'a> {
 const FACT_WORK: usize = 32;
 
 impl<'a> Facts<'a> {
+    /// Whether `e` is an assignment, or a call that changes stored data, a
+    /// `Map` or a `Set`. A function that ends with one gives no value.
+    pub fn only_changes(&self, file: &str, e: &Expression) -> bool {
+        match e.get_inner_expression() {
+            Expression::AssignmentExpression(_) | Expression::UpdateExpression(_) => true,
+            Expression::CallExpression(c) => {
+                let call = self
+                    .calls
+                    .get(&(file.into(), c.span.start, c.span.end))
+                    .map(|(_, called, _)| called);
+                let Some(Ty::Method(of, name)) = call else {
+                    return false;
+                };
+                match (&**of, name.as_str()) {
+                    (Ty::Map(..), "set") | (Ty::Set(_), "add") => true,
+                    // These give a value, such as the length after a `push`.
+                    (Ty::Array(_, Mode::Mutable), _) => false,
+                    _ => self.writes.contains(&(file.into(), c.span.start)),
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Removes the facts about a part of a file that can depend on a type
     /// argument, and returns them.
     fn take(&mut self, file: &str, span: Span) -> Self {
@@ -990,6 +1017,14 @@ struct Checker<'a, 'b> {
     first_rows: Set<(String, u32)>,
     depth: usize,
     bodies: Vec<Span>,
+
+    /// Whether the function being checked gives no value where it ends with a
+    /// change.
+    gives_no_change: bool,
+
+    /// Whether nothing uses the result of the next function to check: a handler
+    /// or a callback of `forEach`.
+    result_unused: bool,
     for_each: Option<Span>,
     inline_reducer: Option<&'a FunctionBody<'a>>,
     functions: Vec<(Key, bool)>,
@@ -1036,6 +1071,8 @@ pub(crate) fn check<'a>(
         first_rows: Set::new(),
         depth: 0,
         bodies: vec![],
+        gives_no_change: false,
+        result_unused: false,
         for_each: None,
         inline_reducer: None,
         functions: vec![],
