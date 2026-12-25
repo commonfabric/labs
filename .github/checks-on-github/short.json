@@ -5,15 +5,10 @@
         ],
         "commit": "ba2acf5f67ca509d8503cc205b01d330889eb467",
         "kinds": [
-            "own checks"
+            "clippy"
         ],
         "previous": [
             "42d6fba577"
-        ],
-        "extra": [
-            "removed",
-            "removed-search",
-            "open-tab"
         ]
     }
 ]
