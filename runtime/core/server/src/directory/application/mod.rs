@@ -2727,6 +2727,60 @@ fn a_kept_position_is_the_first_free_one_after_the_list() {
     assert_eq!(commit(Written::default(), &[], &[(ann, 7)]), (None, None));
 }
 
+/// A page of the same space claims the store and gives its claim back. That
+/// changes no row, so the positions stay. A batch of the page can change rows.
+#[cfg(test)]
+#[test]
+fn a_kept_position_is_used_until_somebody_else_writes() {
+    use commonfabric_core_ir::plan::LineageId;
+    use commonfabric_core_store::{
+        log::EventOutcome,
+        sequencer::{BatchLimits, BatchOptions, OverlayView, QueuedEvent, Sequencer},
+    };
+    let list = RelationKey {
+        lineage: LineageId([1; 32]),
+        relation: RelationId(1),
+    };
+    let owner = [1; 32];
+    let mut store = Store::open_in_memory().unwrap();
+    let mut kept = Sequencing::default();
+    let append = |kept: &mut Sequencing, store: &mut Store| {
+        kept.claim(store, BatchLimits::default()).unwrap();
+        let known = kept.positions.len();
+        let mut written = Written::default();
+        let row = (list, [7; 32]);
+        written.rows.insert(row, RowWrite::Placed((owner, Some(4))));
+        kept.keep_positions(&[row], &written, &[((list, owner), 5)]);
+        known
+    };
+    assert_eq!(append(&mut kept, &mut store), 0);
+    assert_eq!(kept.position(&store, list, owner), Some(5));
+    for (ingress, writes) in [(1, false), (2, true)] {
+        let mut page = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+        if writes {
+            let event = QueuedEvent {
+                ingress,
+                principal: owner,
+                target: vec![],
+                retry_key: None,
+                plan_hash: [0; 32],
+                arguments: vec![],
+                evidence: None,
+                admitted_at_ms: 0,
+                random_seed: [0; 32],
+            };
+            let mut handler = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+            };
+            page.submit(vec![event], &mut handler, BatchOptions::default())
+                .unwrap();
+        }
+        let expected = (!writes).then_some(5);
+        assert_eq!(kept.position(&store, list, owner), expected);
+        assert_eq!(append(&mut kept, &mut store), usize::from(!writes));
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn a_known_list_keeps_its_position_when_no_more_fit() {

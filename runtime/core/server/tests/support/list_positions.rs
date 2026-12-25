@@ -139,14 +139,6 @@ async fn an_added_row_comes_last_after_changes_removals_and_restarts() {
             }
         }
         rows(&mut owner, app.app, app.export("items"), None).await;
-        let text = fs::read_to_string(&log).unwrap();
-        for line in text
-            .lines()
-            .filter(|l| l.contains("\"event\""))
-            .skip(before)
-        {
-            println!("ROUND {round} {line}");
-        }
         let [_, _, _, changed, again, ..] = events(&log)[before..] else {
             panic!("missing lines")
         };

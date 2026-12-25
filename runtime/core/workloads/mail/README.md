@@ -372,5 +372,6 @@ freshness figure has no result, because its subscriber receives no first
 delivery.
 
 One text value of 1 MiB is accepted at every size. Its read back is refused with
-`value-bytes` at 40,000 messages. The first append after a wake, or after
-the last row was removed, passes over the table once.
+`value-bytes` at 40,000 messages. The first append after a wake, after
+the last row was removed or moved up, or after a commit that did not come from
+an event of the list's own pattern, passes over the table once.
