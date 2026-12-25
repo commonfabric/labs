@@ -322,6 +322,21 @@ pub fn leaves_row(plan: &ExecutablePlan, run: &Run) -> bool {
     })
 }
 
+/// Whether a run in the browser read something that the space stores. `world`
+/// has empty rows for the stored fields that the handler can write.
+pub(super) fn reads_space(plan: &ExecutablePlan, run: &Run, world: &World) -> bool {
+    let reads = &run.observations;
+    let of_space = |id: &RelationId| plan.relations[id].scope != Scope::PerSession;
+    let found = |row: &RowKey| of_space(&row.relation) && !reads.allocations.contains_key(&row.id);
+    let own = |row: &RowKey| world.inputs.values().any(|(own, _)| own == row);
+    let ranges = reads.ranges.iter().map(|range| &range.relation);
+    reads.fields.keys().any(|(row, _)| found(row))
+        || reads.rows.iter().any(|row| found(row) && !own(row))
+        || reads.scans.iter().chain(ranges).any(of_space)
+        || !reads.members.is_empty()
+        || reads.people
+}
+
 /// Returns `world` with the lists that a pending event stated, whatever the tab
 /// has done to them since.
 pub(super) fn as_stated<'a>(

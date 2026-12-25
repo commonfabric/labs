@@ -1694,8 +1694,9 @@ impl<'a> Analysis<'a> {
     /// The result of an operation that depends on all of its operands.
     fn computed(&self, operation: &Operation, values: &[Origin]) -> Origin {
         let mut operands = Contents::default();
-        let mut visited = operation.clone();
-        visited.visit_operands(|id| operands.add(&self.value(values, id).all()));
+        for id in &operation.operands() {
+            operands.add(&self.value(values, id).all());
+        }
         self.body(operation).result(operands).into()
     }
 
@@ -2175,11 +2176,11 @@ impl Walk<'_, '_> {
         }
         let mut operands = Contents::default();
         let mut parameters = vec![];
-        operation.clone().visit_operands(|id| {
+        for id in &operation.operands() {
             let value = value(self, id);
             operands.add(&value.contents);
             parameters.extend(value.parameter);
-        });
+        }
         let places: Vec<_> = parameters
             .into_iter()
             .filter_map(|id| self.place(id))

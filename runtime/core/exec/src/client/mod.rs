@@ -1959,7 +1959,7 @@ impl BrowserCore {
                             || decides && !session_local && prediction::lacks_row(&run) =>
                     {
                         known = run.result.is_ok()
-                            && !waiting::reads_space(verified.executable(), &run, &world);
+                            && !tab_lists::reads_space(verified.executable(), &run, &world);
                         observed.allocations = observed.extend_reads(run.observations);
                         prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
                         edits = run.changes;
@@ -2601,7 +2601,7 @@ impl BrowserCore {
             }
         }
         let run = evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)?;
-        if event.handler.is_none() && waiting::reads_space(&verified, &run, &world) {
+        if event.handler.is_none() && tab_lists::reads_space(&verified, &run, &world) {
             return Err(Refusal::Missing);
         }
         Ok(run)
@@ -2964,7 +2964,7 @@ impl Replay<'_> {
             let run = event.replay(self, world, labels, None, &mut failed);
             if event.subscription == self.request.id {
                 let known = (run.as_ref())
-                    .is_some_and(|run| !waiting::reads_space(self.plan.executable(), run, world));
+                    .is_some_and(|run| !tab_lists::reads_space(self.plan.executable(), run, world));
                 event.record(run, known);
             }
         }
