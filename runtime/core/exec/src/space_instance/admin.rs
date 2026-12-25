@@ -2486,7 +2486,9 @@ impl SpaceInstance {
             .binders
             .range(inputs)
             .map(|(_, versions)| versions);
-        versions.flatten().map(|&(batch, _)| batch).max()
+        // An input keeps every binding it ever had, the latest last.
+        let latest = versions.filter_map(|versions| versions.last());
+        latest.map(|&(batch, _)| batch).max()
     }
 
     /// Restores the scalar and instance bindings visible at a retained branch base.
