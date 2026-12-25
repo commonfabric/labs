@@ -743,7 +743,7 @@ pub(crate) fn policy_roles(
         let Some(binding) = bindings.get(input) else {
             return Ok(None);
         };
-        if let Some(role) = reference(snapshot, labels, binding, false, &plan, |_| true)? {
+        if let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)? {
             references.insert(*input, role);
         }
     }
@@ -801,7 +801,6 @@ pub(crate) type References = BTreeMap<InputId, Reference>;
 /// that decides who may read it.
 #[derive(Clone)]
 pub(crate) struct Reference {
-    /// [`columns::ABSENT`] if the field has no value.
     value: Value,
 
     /// The stored labels of the link, the instance, the row and the value. They
@@ -869,20 +868,12 @@ impl Reference {
     }
 }
 
-/// Whether an input can have no value.
-pub(crate) fn optional(plan: &ExecutablePlan, input: InputId) -> bool {
-    let ty = plan.inputs.get(&input).map(|slot| slot.ty.0 as usize);
-    ty.is_some_and(|ty| matches!(plan.types.get(ty), Some(TypeDef::Optional { .. })))
-}
-
-/// Resolves the source at the reader's snapshot. A field without a value has a
-/// result only if the input is `optional`. `plan` returns the plan that the
+/// Resolves the source at the reader's snapshot. `plan` returns the plan that the
 /// source instance runs. It is asked for every link, so it should not decode one.
 pub(crate) fn reference(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     labels: &mut LabelStore,
     binding: &Binding,
-    optional: bool,
     plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<Reference>> {
@@ -950,11 +941,9 @@ pub(crate) fn reference(
             let own = labels.row_label(snapshot, key, &stored, field).ok()?;
             integrity = labels.dictionary().resolve(&own).ok()?.integrity().to_vec();
             label = labels.join(&label, &own).ok()?;
-            let value = stored.fields.get(&edge.field);
-            value.cloned().unwrap_or(columns::ABSENT)
+            stored.fields.get(&edge.field)?.clone()
         };
-        let absent = value == columns::ABSENT;
-        if absent && !optional || has_reference(&value) {
+        if value == columns::ABSENT || has_reference(&value) {
             return None;
         }
         for position in [
@@ -977,8 +966,6 @@ pub(crate) fn reference(
             .ty
             .requires_integrity;
         let required = match requirement {
-            // A value has to have the evidence, and here is none.
-            _ if absent => None,
             Some(id) => Some(plan.policies.get(&id)?.integrity.clone()),
             None => None,
         };
@@ -1013,11 +1000,7 @@ pub(crate) fn apply_references(
         let (row, field) = world.inputs.get(input)?;
         let ty = plan.relations.get(&row.relation)?.fields.get(field)?.ty.ty;
         let label = labels.intern(reference.label(reader)?).ok()?;
-        let value = if reference.value == columns::ABSENT {
-            commonfabric_core_exec::Datum::new(commonfabric_core_exec::Value::Undefined, label)
-        } else {
-            client::decode_field(plan, ty, reference.value.clone(), &label).ok()?
-        };
+        let value = client::decode_field(plan, ty, reference.value.clone(), &label).ok()?;
         world.rows.get_mut(row)?.fields.insert(*field, value);
     }
     Some(())

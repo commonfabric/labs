@@ -1437,7 +1437,6 @@ impl Execution<'_> {
                 {
                     return None;
                 }
-                let optional = inputs::optional(plan, input);
                 let reference = reader
                     .read(|snapshot| {
                         let plan = |hash| {
@@ -1445,7 +1444,7 @@ impl Execution<'_> {
                             let plans = &self.application.plans;
                             Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
                         };
-                        inputs::reference(snapshot, &mut store, binding, optional, plan, |id| {
+                        inputs::reference(snapshot, &mut store, binding, plan, |id| {
                             live.core.live_instance(id)
                         })
                     })
