@@ -536,50 +536,45 @@ ends.
   helper functions. The loops are `for ... of` over an array or a
   collection, `for (init; test; update)` with each part optional, `while`,
   and `do ... while`. `break` and `continue` act on the innermost loop, and
-  `break` in a `switch` leaves the `switch`. The parts `init` and `update` of
-  a `for` can hold several steps with a comma between them. An assignment,
-  `i++` included, is a statement and not a value, so `a.at(i++)` is refused. A
-  `switch` compares its value with `===` with each case in the order they are
-  written, and `default` runs where none is equal. Cases without statements
-  share those of the next case, and every other case but the last ends with
-  `break`, `continue`, `return`, or `throw`. A helper function, and a function
-  that a pattern function calls, has the same statements. A function that
-  declares a result needs a `return` only where its end can be reached, as in
-  TypeScript. What runs after a `break`, a `continue`, a `return`, the test of
-  a loop, or a `switch` depends on the values that decided it (LANG-80). This
-  covers the rest of the pass, the passes after it, and the statements after
-  the loop. A handler returns a value only in its last statement. A parameter
-  of a helper can be optional, as in `note?: string`, or have a default value,
-  as in `width = 3`. A call can leave out the last arguments whose
-  parameters have a `?` or a default value. A default value stands for `undefined` and
+  `break` in a `switch` leaves the `switch`. The parts `init` and `update`
+  of a `for` can hold several steps with a comma between them. An
+  assignment, `i++` included, is a statement and not a value, so
+  `a.at(i++)` is refused. A `switch` compares its value with `===` with
+  each case in the order they are written, and `default` runs where none is
+  equal. Cases without statements share those of the next case, and every
+  other case but the last ends with `break`, `continue`, `return`, or
+  `throw`. A helper function, and a function that a pattern function calls,
+  has the same statements. A function that declares a result needs a
+  `return` only where its end can be reached, as in TypeScript. What runs
+  after a `break`, a `continue`, a `return`, the test of a loop, or a
+  `switch` depends on the values that decided it (LANG-80). This covers the
+  rest of the pass, the passes after it, and the statements after the loop.
+  A handler returns a value only in its last statement. A parameter of a
+  helper can be optional, as in `note?: string`, or have a default value, as
+  in `width = 3`. A call can leave out the last arguments whose parameters
+  have a `?` or a default value. A default value stands for `undefined` and
   not for `null`. It is computed at each call that leaves the argument out or
   passes `undefined`. It can use the parameters before it, and what it reads,
-  writes and calls belongs to the function. A record can leave out the
-  optional fields of the type that is read, as an argument, as an item of a
-  list, as a result, and as one of the two values of `?:`, `??` or `||`. A
-  value can also have fields that its type lacks. An argument keeps them, and
-  so do a constant, the result of a function, and the values of `?:`, `??`,
-  `||` and a list literal whose type is not declared. A spread and a rest
-  pattern copy them. Where a declared type has no place for a field
-  that the type of the value names, the compiler refuses the record. In a
-  spread, or where neither type names the field, the copy leaves it out. The
-  compiler then refuses to read the copy, or any copy of the copy, through a
-  type that names the field, since the value would seem to lack it. It tells
-  types apart by their fields, so it refuses this for every record that has
-  the fields of the copy. A stored row is different. It keeps only the fields
-  that the type of the pushed or assigned value names, and lacks the others
-  without a refusal, as the result of `JSON.parse` does (LANG-141).
-  `Object.keys`, `Object.values`, `Object.entries` and `JSON.stringify` give
-  only the fields that the type names. A field that a
-  handler takes from its event, or that a callback takes from a row, can have
-  a default value too, as in `({ title, size = 1 }) => ...`. A default for the
-  whole event is refused, because a handler always gets one. A default for a
-  whole row is refused in a view's `filter` or `toSorted` over stored rows,
-  for the same reason, and a default for a whole value in every comparator,
-  because a sort puts `undefined` last without comparing it. A record as the
-  default of a parameter does not stand for a stored row that is absent. The
-  call chooses, as in `row ? show(row) : show()`. A default for a state field
-  stands in the state type (LANG-19), so it is refused in the parameter.
+  writes and calls belongs to the function. A field that a handler takes from
+  its event, or that a callback takes from a row, can have a default value
+  too, as in `({ title, size = 1 }) => ...`. A default for the whole event is
+  refused, because a handler always gets one. A default for a whole row is
+  refused in a view's `filter` or `toSorted` over stored rows, for the same
+  reason, and a default for a whole value in every comparator, because a sort
+  puts `undefined` last without comparing it. A record as the default of a
+  parameter does not stand for a stored row that is absent. The call chooses,
+  as in `row ? show(row) : show()`. A default for a state field stands in the
+  state type (LANG-19), so it is refused in the parameter. A record can stand
+  for a type with further optional fields where the compiler sees which fields
+  it has. This is so for a record written in place, and, where a type is
+  declared, for a `const` without a type of its own that holds such a record.
+  It is also so for a choice or a list of these. If `show` takes a
+  `{ size: number; note?: string }`, then both `show({ size: 1 })` and
+  `const plain = { size: 1 }; show(plain)` compile. Any other value, such as a
+  parameter of the type `{ size: number }`, can have a `note` in JavaScript
+  that its type does not name. The compiler refuses to read `note` from it,
+  and names the field to declare. A spread copies only the fields that the
+  type of its value names.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
