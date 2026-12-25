@@ -631,8 +631,13 @@ fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
 fn policy_parameters<'a>(
     policies: impl Iterator<Item = &'a PolicyDef>,
 ) -> impl Iterator<Item = &'a AtomParameter> {
-    policies
-        .flat_map(|d| &d.confidentiality.clauses)
+    clause_parameters(policies.flat_map(|d| &d.confidentiality.clauses))
+}
+
+fn clause_parameters<'a>(
+    clauses: impl Iterator<Item = &'a PolicyClause>,
+) -> impl Iterator<Item = &'a AtomParameter> {
+    clauses
         .flat_map(|c| &c.alternatives)
         .flat_map(|a| &a.parameters)
 }
@@ -693,6 +698,61 @@ pub(crate) fn policies<'a>(
         .flatten()
         .map(|id| plan.policies.get(&id))
         .collect()
+}
+
+/// Whether an instance of `plan` protects a list as the instance of `lender`
+/// does that it belongs to. Both plans need equal policies for the list and for
+/// each field that the first one knows. Two instances can give a role to other
+/// people, so a policy with a role is not equal.
+pub(super) fn protects_alike(
+    plan: &ExecutablePlan,
+    lender: &ExecutablePlan,
+    relation: RelationId,
+) -> bool {
+    let same = |(own, lent): (Option<PolicyId>, Option<PolicyId>)| {
+        let (own, lent) = match (own, lent) {
+            (None, None) => return true,
+            (Some(own), Some(lent)) => (plan.policies.get(&own), lender.policies.get(&lent)),
+            _ => return false,
+        };
+        let writers = own.and_then(|policy| policy.authorized_writers.as_ref());
+        let of_writers = writers.into_iter().flat_map(|policy| &policy.clauses);
+        own.is_some()
+            && own == lent
+            && policy_parameters(own.into_iter())
+                .chain(clause_parameters(of_writers))
+                .all(|parameter| {
+                    !matches!(
+                        parameter,
+                        AtomParameter::Input { .. } | AtomParameter::Policy { .. }
+                    )
+                })
+    };
+    let (Some(own), Some(lent)) = (
+        plan.relations.get(&relation),
+        lender.relations.get(&relation),
+    ) else {
+        return false;
+    };
+    let list = |of: &RelationDef| {
+        let of = &of.policies;
+        [
+            of.existence,
+            of.declared_floor,
+            of.write_ceiling,
+            of.authorship,
+            of.represented_principal,
+            of.authorized_writers,
+        ]
+    };
+    let field = |of: &FieldDef| [of.floor, of.write_ceiling, of.ty.requires_integrity];
+    own.scope == lent.scope
+        && own.allow_skip == lent.allow_skip
+        && list(own).into_iter().zip(list(lent)).all(same)
+        && own.fields.iter().all(|(id, own)| {
+            (lent.fields.get(id))
+                .is_some_and(|lent| field(own).into_iter().zip(field(lent)).all(same))
+        })
 }
 
 /// The rules that a plan declares about the readers of a stored field: its

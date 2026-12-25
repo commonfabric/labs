@@ -561,7 +561,8 @@ struct Projection {
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
     origins: pattern::Origins,
-    borrowed: std::collections::BTreeSet<RelationId>,
+    /// The lists of other instances, with the instance that lends each.
+    borrowed: BTreeMap<RelationId, [u8; 32]>,
     external_fields: std::collections::BTreeSet<FieldUse>,
     member_branch: Option<commonfabric_core_store::history::Branch>,
     contextual: context::Rows,
@@ -1098,7 +1099,7 @@ impl Execution<'_> {
             }
         };
         let mut dependencies = std::collections::BTreeSet::new();
-        let mut borrowed = std::collections::BTreeSet::new();
+        let mut borrowed = BTreeMap::new();
         let mut member_branch = None;
         let mut branch_keys = None;
         let mut contextual = context::Rows::new();
@@ -1283,7 +1284,7 @@ impl Execution<'_> {
                         )?;
                         if let Some(id) = collection {
                             dependencies.insert(id);
-                            borrowed.insert(relation);
+                            borrowed.insert(relation, id);
                         }
                         // The bundled queue verbs select exactly one request by ID.
                         if let Some(request) = &self.request {
@@ -1872,7 +1873,7 @@ impl Execution<'_> {
                 let source = &plan.relations[&relation];
                 if !matches!(source.source, RelationSource::Stored)
                     || source.allow_skip
-                    || borrowed.contains(&relation)
+                    || borrowed.contains_key(&relation)
                     || loaded
                         .as_ref()
                         .is_some_and(|load| !load.scan(relation, false))

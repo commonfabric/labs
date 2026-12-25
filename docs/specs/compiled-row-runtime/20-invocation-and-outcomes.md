@@ -263,7 +263,7 @@ enum Shown<T> { Value(T), Withheld }
   | `argument` | Send a reference, a file or a vector to another space |
   | `tab-value` | Use a value of a tab in an event that no page of the instance sent |
   | `file` | Store a file that belongs to another space |
-  | `linked` | Change a field or a collection that belongs to another instance, or link an input to a field in the user or the session scope (DATA-23) |
+  | `linked` | Change a field that belongs to another instance, or a collection that another instance lends and protects in another way, or link an input to a field in the user or the session scope (DATA-23) |
   | `instance` | Create an instance from a rule or a response, or more than one in an event |
   | `tables` | Create an instance of a pattern whose tables the space holds in an earlier layout, or write a row that does not fit its table (STORE-23) |
   | `service` | Send a request to a service that the server does not offer |

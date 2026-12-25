@@ -2392,6 +2392,38 @@ fn verb_access(
 }
 
 impl Execution<'_> {
+    /// The plan of the instance `id`, which lends the list `relation` to an
+    /// instance of `installed`. That instance changes the list with the policies
+    /// of its own plan, so both plans have to protect the list in the same way.
+    /// If both have one plan, [`super::inputs::collection_owner`] has compared
+    /// their roles.
+    fn lender(
+        &self,
+        id: [u8; 32],
+        installed: &InstancePlan,
+        relation: RelationId,
+    ) -> Result<std::sync::Arc<crate::plans::verified::PlanAsset>, ReasonClass> {
+        let store = self.core.ok_or(ReasonClass::Unavailable)?.store();
+        let found = self.reader.borrow_mut().read(|s| {
+            let Some(row) = s.instance(Id::from_bytes(id))? else {
+                return Ok(None);
+            };
+            Ok(following::executable_bytes(s, row.plan)?.map(|bytes| (row.plan, bytes)))
+        });
+        let (hash, bytes) = found
+            .map_err(|_| ReasonClass::Unavailable)?
+            .ok_or(ReasonClass::NotFound)?;
+        let lender = (self.application.plans.plan(store, hash, &bytes))
+            .map_err(|_| ReasonClass::Unavailable)?
+            .ok_or(ReasonClass::Unavailable)?;
+        if hash != installed.hash
+            && !super::inputs::protects_alike(&installed.plan, &lender, relation)
+        {
+            return Err(ReasonClass::Unsupported(Unsupported::Linked));
+        }
+        Ok(lender)
+    }
+
     pub(super) fn run(
         &self,
         input: Input<'_>,
@@ -4082,9 +4114,14 @@ impl Execution<'_> {
             policy.inputs.values().map(|f| f.relation).collect();
         let wished = super::wish_columns(plan, installed.lock.as_deref());
         let mut tables = BTreeMap::new();
+        let mut lenders = BTreeMap::new();
         for k in changed {
-            if borrowed.contains(&k.relation) {
-                return Err(ReasonClass::Unsupported(Unsupported::Linked));
+            // The rows of a list that another instance lent stay its rows.
+            let lender = borrowed.get(&k.relation).copied();
+            if let Some(id) = lender
+                && !lenders.contains_key(&k.relation)
+            {
+                lenders.insert(k.relation, self.lender(id, installed, k.relation)?);
             }
             let relation = relation_key(k.relation);
             let def = &plan.relations[&k.relation];
@@ -4106,7 +4143,9 @@ impl Execution<'_> {
             // the author. Shared state belongs to the instance, as the row
             // that setup seeds does.
             let shared = def.scope == Scope::PerSpace && singletons.contains(&k.relation);
-            let owner = if configured && !shared {
+            let owner = if let Some(lender) = lender {
+                lender
+            } else if configured && !shared {
                 actor.0
             } else {
                 owner(instance, actor.0, def.scope)
@@ -4373,12 +4412,22 @@ impl Execution<'_> {
         // Include all versions and user partitions of an owner's markers in
         // the deletion batch, so undo and log replay restore them together.
         let owners = overlay.deletes.iter().map(|(_, id)| *id).collect();
-        let markers = commonfabric_core_exec::firing::owned_markers(plan, &owners, |marker| {
-            self.reader
-                .borrow_mut()
-                .read(|s| s.scan_relation(marker))
-                .map_err(|_| ReasonClass::Invalid)
-        })?;
+        let mut plans: Vec<&ExecutablePlan> = vec![plan];
+        // Only the plan of the lender has the rules for the rows of its list.
+        plans.extend(lenders.values().map(|lender| &***lender));
+        let mut markers = std::collections::BTreeSet::new();
+        for plan in plans {
+            markers.extend(commonfabric_core_exec::firing::owned_markers(
+                plan,
+                &owners,
+                |marker| {
+                    self.reader
+                        .borrow_mut()
+                        .read(|s| s.scan_relation(marker))
+                        .map_err(|_| ReasonClass::Invalid)
+                },
+            )?);
+        }
         overlay.deletes.extend(markers);
         if let Disposition::Committed {
             positions: next, ..
