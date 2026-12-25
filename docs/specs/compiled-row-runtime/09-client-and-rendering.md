@@ -888,6 +888,11 @@ server's durable store (DATA-24).
   carries values of other instances than its own only if the server offers
   `called-values` (CONN-5). Without them, a verb that needs one is refused if
   the browser draws its instance, as above.
+  An event that waits for its answer is sent again with the same bytes. If the
+  tab then reaches a server that does not offer the feature, that server
+  refuses an event with such values as invalid. The change does not happen,
+  the page says that the action could not be completed, and a new press goes
+  without the values.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
