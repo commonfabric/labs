@@ -122,16 +122,32 @@ impl DirectoryInputs {
             .filter(|(_, b)| matches!(b.source, Source::Reference(_)))
     }
 
-    pub fn reference_labels(&self) -> impl Iterator<Item = &FactoredLabel> {
-        self.references
-            .iter()
-            .flat_map(|refs| refs.values().map(|r| &r.label))
+    /// The labels of the linked values for one reader.
+    pub fn reference_labels(&self, reader: PrincipalId) -> Vec<Option<FactoredLabel>> {
+        let reader = subject(reader);
+        let references = self.references.iter().flat_map(|refs| refs.values());
+        references.map(|r| r.label(&reader)).collect()
     }
 
     pub fn available(&self) -> bool {
         self.references.is_some()
     }
 
+    /// The members of the roles that `policies` use, unless a role has expired. They
+    /// are empty while the references of this instance cannot be resolved.
+    pub(super) fn members(
+        &self,
+        policies: &[&PolicyDef],
+        time: u64,
+    ) -> Option<&BTreeMap<InputId, Vec<String>>> {
+        self.references
+            .iter()
+            .all(|references| inputs::current(policies, references, time))
+            .then_some(&self.roles)
+    }
+
+    /// Whether a session may follow the bound instances and verbs. A linked value
+    /// goes into the reader's world with its label.
     pub fn readable(&self, principal: PrincipalId, labels: &LabelStore, time: u64) -> bool {
         let clearance = crate::describe::clearance_at(principal, labels, time);
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
@@ -233,6 +249,7 @@ impl DirectoryInputs {
     pub fn apply_references(
         &self,
         plan: &ExecutablePlan,
+        reader: PrincipalId,
         world: &mut commonfabric_core_exec::World,
         labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> HostResult<()> {
@@ -240,7 +257,7 @@ impl DirectoryInputs {
             .references
             .as_ref()
             .ok_or("Instance input unavailable")?;
-        inputs::apply_references(plan, references, world, labels)
+        inputs::apply_references(plan, references, &subject(reader), world, labels)
             .ok_or("Invalid reference input")?;
         Ok(())
     }
@@ -301,7 +318,7 @@ pub(crate) fn installed(
 /// Reads the lock that the installed plan runs under. A release and a save
 /// can install one plan. The locks of a lineage extend each other (LIFE-2),
 /// so the later one is the one that extends the other.
-fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option<PlanLock>> {
+pub(crate) fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option<PlanLock>> {
     let parse = |bytes: &[u8]| -> HostResult<PlanLock> {
         PlanLock::parse(std::str::from_utf8(bytes)?).map_err(|_| "Invalid installed lock".into())
     };

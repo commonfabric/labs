@@ -1009,6 +1009,47 @@ mod tests {
     }
 
     #[test]
+    fn a_projected_view_keeps_the_reason_of_a_field_without_a_value() {
+        use crate::payload::{Edit, Field, decode_projection_as, evidence};
+        use commonfabric_core_ir::plan::UnavailableReason;
+
+        const VIEW: u32 = 7;
+        let label = commonfabric_core_kernel::Label::default();
+        let mut w = Writer::payload();
+        // No stored rows, and one window with one row of two fields.
+        for n in [0, 1, VIEW, 0, 1] {
+            w.u32(n).unwrap();
+        }
+        w.byte(2).unwrap();
+        w.bytes(&[9; 32]).unwrap();
+        w.byte(0).unwrap();
+        w.u32(2).unwrap();
+        let columns = [[2, 1].as_slice(), [0, 1, 1, 1].as_slice()];
+        for (field, content) in (0..).zip(columns) {
+            w.u32(field).unwrap();
+            w.byte(1).unwrap();
+            w.bytes(content).unwrap();
+            w.u32(1).unwrap();
+            w.u32(0).unwrap();
+            if field == 0 {
+                evidence::encode(&mut w, &label).unwrap();
+            }
+            w.u32(0).unwrap();
+        }
+        let (rows, more) = project_rows(&w.finish(), false, VIEW, &[0, 1].into(), 1).unwrap();
+        assert!(!more);
+        let changes = decode_projection_as::<Field>(&rows, false).unwrap();
+        let [Edit::Update { fields, .. }] = changes.values().next().unwrap().as_slice() else {
+            panic!("Expected one row")
+        };
+        let reasons: Vec<_> = fields.values().flatten().map(|f| f.reason).collect();
+        assert_eq!(reasons, [Some(UnavailableReason::Syncing), None]);
+        // The server and the client also read which rows the view names.
+        let named = crate::resolve::released_rows(&rows, false).unwrap();
+        assert_eq!(named, [[9; 32]]);
+    }
+
+    #[test]
     fn instance_contract_round_trip() {
         let ty = Type::Array(Box::new(Type::Optional(Box::new(Type::Instance(83)))));
         let mut writer = Writer::payload();

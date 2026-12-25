@@ -102,6 +102,54 @@ async fn a_counter_predicts_clicks_alongside_a_sorted_list() {
     check_counter(&source, true).await;
 }
 
+/// Bob adds a note while Alice closes the list, so his page still shows it as
+/// open. A page does not predict a row of a shared list. It gets the rows of the
+/// branch that the server runs.
+#[tokio::test]
+async fn a_page_shows_only_the_rows_of_the_branch_that_the_server_ran() {
+    let source = r#"
+import { handler, pattern, UI, type PatternState, type PerSpace, type Default } from "@commonfabric/pattern-language";
+interface State {
+  open: PerSpace<Default<boolean, true>>;
+  notes: PerSpace<Default<{ text: string }[], []>>;
+}
+const close = handler<void, State>((_, s) => { s.open = false; });
+const add = handler<void, State>((_, s) => {
+  if (s.open) {
+    s.notes.push({ text: "first" });
+    s.notes.push({ text: "second" });
+  } else {
+    s.notes.push({ text: "late" });
+  }
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <em>{s.open ? "open" : "closed"}</em>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={close(s)}>Close</button>
+    {s.notes.map((note) => <p>{note.text}</p>)}
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let added = app.submit(1, click("Add"));
+    assert_eq!(added.predicted.one("em").text, "open");
+    assert!(texts(&added.predicted, "p").is_empty());
+    app.fire(0, click("Close")).await;
+    assert_eq!(app.view(1).one("em").text, "closed");
+    let added = app.settle(added).await;
+    assert!(
+        matches!(added.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        added.outcome
+    );
+    for viewer in 0..2 {
+        assert_eq!(texts(app.view(viewer), "p"), ["late"]);
+        app.reload(viewer).await;
+        assert_eq!(texts(app.view(viewer), "p"), ["late"]);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_session_condition_hides_a_child_that_the_server_composes() {
     let source = r#"
@@ -1568,6 +1616,106 @@ async fn a_new_session_takes_no_draft_from_a_tab_without_the_plan() {
     app.shutdown().await;
 }
 
+/// A list of people. `person` declares one, `added` is the person that a press
+/// adds, and `row` draws one.
+fn people(person: &str, added: &str, row: &str) -> String {
+    format!(
+        r#"import {{ handler, pattern, UI, type Default, type PatternState }} from "@commonfabric/pattern-language";
+interface Person {{ {person} }}
+interface State {{ people: Default<Person[], []> }}
+const add = handler<void, State>((_, s) => {{ s.people.push({{ {added} }}); }});
+export const People = pattern((s: PatternState<State>) => ({{
+  [UI]: <div>
+    <button type="button" onClick={{add(s)}}>Add</button>
+    {{s.people.map((person) => {row})}}
+  </div>
+}}));
+"#
+    )
+}
+
+/// Shows `first` and makes each of the `saves`, while one page is open and
+/// another one has no connection. Both must show `[after the save, after one
+/// more press]`.
+///
+/// A page keeps its rows and their positions while it has no connection
+/// (CLIENT-7). The changes since then belong to the version that runs now, so a
+/// page that shows another version gets the whole view (SERVER-18).
+async fn pages_show_saves(first: &str, before: &str, saves: &[(&str, [&str; 2])]) -> Harness {
+    let compiled = compile(first);
+    let lock = compiled.updated_lock.clone();
+    let app = Harness::install(compiled, &[1, 2]).await;
+    // The next save extends this one. The server starts again so that the
+    // views open after it.
+    let mut saved = socket::save_pattern(app.addr, installed::id(7), &lock, 1, first).await;
+    let mut app = app.restart(compile(first), &[1, 2]).await;
+    let added = app.fire(0, click("Add")).await;
+    assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(1).one("div").text, before);
+
+    for (source, after) in saves {
+        let offline = app.go_offline().await;
+        let (revision, lock) = saved;
+        saved = socket::save_pattern(app.addr, installed::id(7), &lock, revision, source).await;
+        // The save ends the connection of an open page, which connects again.
+        app.ended(0).await;
+        app.reconnect(0).await;
+        assert_eq!(app.view(0).one("div").text, after[0]);
+        let added = app.fire(0, click("Add")).await;
+        assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+        app.come_back(offline).await;
+        for index in 0..2 {
+            assert_eq!(app.view(index).one("div").text, after[1]);
+        }
+    }
+    app
+}
+
+#[tokio::test]
+async fn a_page_shows_a_new_field_that_was_saved_while_it_had_no_connection() {
+    let second = people(
+        "name: string; nick?: string",
+        "name: \"Grace\", nick: \"Amazing\"",
+        "<b>{person.nick ?? person.name}!</b>",
+    );
+    let app = pages_show_saves(
+        &people("name: string", "name: \"Ada\"", "<p>{person.name}</p>"),
+        "AddAda",
+        &[(&second, ["AddAda!", "AddAda!Amazing!"])],
+    )
+    .await;
+    app.shutdown().await;
+}
+
+// LIFE-17: the second save brings back the first version, whose plan the pages
+// still hold.
+#[tokio::test]
+async fn a_page_shows_an_exchange_and_its_return_that_were_saved_while_it_had_no_connection() {
+    let person = "name: string; town: string";
+    let first = people(
+        person,
+        "name: \"Ada\", town: \"London\"",
+        "<p>Name {person.name} town {person.town}.</p>",
+    );
+    let exchanged = people(
+        person,
+        "name: \"Grace\", town: \"New York\"",
+        "<p>Town {person.town} name {person.name}.</p>",
+    );
+    let turned = [
+        "AddTown London name Ada.",
+        "AddTown London name Ada.Town New York name Grace.",
+    ];
+    let both = "AddName Ada town London.Name Grace town New York.";
+    let all = format!("{both}Name Ada town London.");
+    let saves = [(exchanged.as_str(), turned), (first.as_str(), [both, &all])];
+    let mut app = pages_show_saves(&first, "AddName Ada town London.", &saves).await;
+    // A new page asks for the plan of the first version.
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("div").text, all);
+    app.shutdown().await;
+}
+
 /// The page sends session values without their labels. It therefore keeps a
 /// draft that only one person may read, and the server refuses the handler.
 #[tokio::test]
@@ -2901,6 +3049,12 @@ async fn serve_demand(
     name: &str,
     connector: serde_json::Value,
 ) -> DemandServer {
+    install_source(root, source, compiled);
+    serve_requests(root, compiled, name, connector).await
+}
+
+/// Installs a pattern together with the source that it was compiled from.
+fn install_source(root: &std::path::Path, source: &str, compiled: &CompiledPlan) {
     use commonfabric_core_store::binding::{SourceFiles, SourcePlan, Store};
 
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
@@ -2924,7 +3078,6 @@ async fn serve_demand(
         )
         .unwrap();
     store.park().unwrap();
-    serve_requests(root, compiled, name, connector).await
 }
 
 /// Serves an installed pattern whose requests go to the returned listener.
@@ -2933,6 +3086,18 @@ async fn serve_requests(
     compiled: &CompiledPlan,
     name: &str,
     connector: serde_json::Value,
+) -> DemandServer {
+    serve_ceiling(root, compiled, name, connector, vec![]).await
+}
+
+/// Like `serve_requests`, for a listener that may receive what the readers in
+/// `ceiling` may read.
+async fn serve_ceiling(
+    root: &std::path::Path,
+    compiled: &CompiledPlan,
+    name: &str,
+    connector: serde_json::Value,
+    ceiling: commonfabric_core_kernel::Confidentiality,
 ) -> DemandServer {
     use commonfabric_core_exec::outbox::derived::Site;
     use commonfabric_core_ir::plan::PlanHash;
@@ -2947,7 +3112,8 @@ async fn serve_requests(
     use tokio::net::TcpListener;
 
     let sink = [7; 32];
-    let grant = [8; 32];
+    // A test can serve several versions of a pattern after each other.
+    let grant = compiled.plan_hash;
     std::fs::create_dir_all(root.join("public")).unwrap();
     let mut store = Store::open(installed::path(root, 7)).unwrap();
     let lineage = decode_executable(&compiled.plan_bytes)
@@ -2985,6 +3151,10 @@ async fn serve_requests(
         .unwrap()
         .write(&mut store, |tx| {
             tx.intern_class(Default::default())?;
+            tx.intern_class(commonfabric_core_kernel::Label {
+                confidentiality: ceiling.clone(),
+                ..Default::default()
+            })?;
             tx.record_grant(Grant {
                 id: grant,
                 resource: sink,
@@ -3001,7 +3171,7 @@ async fn serve_requests(
         "space":key(7).did().as_str(), "credential_file":"http.json",
         "url":format!("http://{}/",service.local_addr().unwrap()), "sink_id":hex(&sink),
         "connector":connector, "timeout_ms":60000, "max_response_bytes":4096,
-        "idempotent":true, "repeatable":true, "bindings":bindings
+        "idempotent":true, "repeatable":true, "bindings":bindings, "ceiling":ceiling
     }]);
     connectors::credential(
         root,
@@ -3832,6 +4002,164 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
     };
     let error = launch::serve(path, options, None).await.unwrap_err();
     assert!(error.to_string().contains("\"Set-Cookie\""), "{error}");
+}
+
+/// A rename in the lock lets a request continue the table of a removed one
+/// (PLAN-12). A person who could read the old answers there still cannot read an
+/// answer to a private prompt.
+#[tokio::test]
+async fn a_private_answer_stays_private_in_the_table_of_an_earlier_public_request() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
+    };
+    use commonfabric_core_kernel::Atom;
+
+    let source = |request: &str| {
+        format!(
+            r#"import {{generateText,handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState}} from "@commonfabric/pattern-language";
+type Private<T>=Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}]>;
+type State={{topic:Default<string,"public">;secret:Private<Default<string,"">>}};
+const hide=handler<void,State>((_,s)=>{{s.secret="private";}});
+export default pattern((s:PatternState<State>)=>{{
+ {request}
+ return {{hide:hide(s),answer:page.error ?? page.result ?? "waiting",[UI]:<p>Page</p>}};
+}});"#
+        )
+        .replace("page", if request.contains("secret") { "hidden" } else { "open" })
+    };
+    let public = source("const page=generateText({prompt:s.topic});");
+    let private = source("const page=generateText({prompt:s.secret});");
+    let first = compile(&public);
+    let lock = first.updated_lock.to_json().unwrap();
+    assert!(lock.contains("const:open/"));
+    let lock = PlanLock::parse(&lock.replace("const:open/", "const:hidden/")).unwrap();
+    let CompileResponse::Analyzed {
+        executable: Some(second),
+        ..
+    } = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), private.clone())].into(),
+        lock: Some(lock.clone()),
+        edits: Default::default(),
+        lock_mode: LockMode::Update,
+        limits: Default::default(),
+    })
+    else {
+        panic!("the private request compiles")
+    };
+    let row = |compiled: &CompiledPlan, name: &str| {
+        let relations = &compiled.updated_lock.relations.active;
+        *relations
+            .iter()
+            .find(|(path, _)| path.contains(name))
+            .unwrap()
+            .1
+    };
+    assert_eq!(row(&first, "const:open/"), row(&second, "const:hidden/"));
+
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), &public, &first);
+    installed::writer(dir.path(), 7, 2);
+    let owner = vec![vec![Atom::User(socket::key(1).did().to_string())]];
+    let view = first.updated_lock.views.active[&format!("{}.answer", first.root)];
+
+    let server = serve_ceiling(dir.path(), &first, "model", model(), owner.clone()).await;
+    answer_prompt(&server, view, "public", "an open answer").await;
+    let (_reader, before) = read_answer(&server, view, 2).await;
+    assert!(shows(&before, "an open answer"), "{before:?}");
+    let address = server.ready.address;
+    socket::save_pattern(address, installed::id(7), &lock, 1, &private).await;
+    server.ready.stop.send(()).unwrap();
+    server.task.await.unwrap().unwrap();
+
+    let server = serve_ceiling(dir.path(), &second, "model", model(), owner).await;
+    run_verb(server.ready.address, &second, "hide", 9).await;
+    answer_prompt(&server, view, "private", "a hidden answer").await;
+    let (_reader, after) = read_answer(&server, view, 2).await;
+    assert!(shows(&after, "Denied"), "{after:?}");
+    assert!(!shows(&after, "a hidden answer"), "{after:?}");
+    server.ready.stop.send(()).unwrap();
+    server.task.await.unwrap().unwrap();
+}
+
+/// Subscribes a person to one view and returns the first reply.
+async fn read_answer(
+    server: &DemandServer,
+    view: u32,
+    signer: u8,
+) -> (
+    socket::Socket,
+    commonfabric_core_server::protocol::ServerMessage,
+) {
+    use commonfabric_core_server::protocol::{ClientMessage, SubscribeMessage, ViewWindow};
+    use futures_util::SinkExt;
+
+    let mut ws = signed_socket(server.ready.address, signer).await;
+    let message = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 1,
+        request_id: 42,
+        space: installed::id(7).to_vec(),
+        instance: server.instance.to_vec(),
+        view,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 1,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+        session_values: vec![],
+    });
+    ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+        message.encode().unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    let reply = socket::receive(&mut ws).await;
+    (ws, reply)
+}
+
+fn shows(message: &commonfabric_core_server::protocol::ServerMessage, text: &str) -> bool {
+    use commonfabric_core_server::protocol::ServerMessage;
+
+    match message {
+        ServerMessage::First(first) => has_text(&first.rows, text),
+        ServerMessage::Frame(frame) => frame.deltas.iter().any(|d| has_text(&d.delta, text)),
+        _ => false,
+    }
+}
+
+/// Answers the next model request, which must have `prompt`, and waits until the
+/// owner sees the answer in `view`.
+async fn answer_prompt(server: &DemandServer, view: u32, prompt: &str, text: &str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let (mut ws, mut message) = read_answer(server, view, 1).await;
+    let accepted = tokio::time::timeout(LIMIT, server.service.accept()).await;
+    let Ok(Ok((mut stream, _))) = accepted else {
+        let state = tokio::time::timeout(LIMIT, socket::receive(&mut ws)).await;
+        panic!("no request for {prompt}: {message:?} {state:?}")
+    };
+    let mut request = vec![];
+    while !request.ends_with(b"}") {
+        assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+    }
+    let start = request.iter().position(|&b| b == b'{').unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&request[start..]).unwrap();
+    assert_eq!(body["prompt"], prompt);
+    let reply = json!({ "text": text }).to_string();
+    let length = reply.len();
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+         Content-Length: {length}\r\nConnection: close\r\n\r\n{reply}"
+    );
+    stream.write_all(reply.as_bytes()).await.unwrap();
+    while !shows(&message, text) {
+        let next = tokio::time::timeout(LIMIT, socket::receive(&mut ws)).await;
+        message = next.unwrap_or_else(|_| panic!("the last message was {message:?}"));
+    }
 }
 
 async fn subscribed_answer(
@@ -4808,5 +5136,42 @@ async fn a_returned_tab_value_preserves_newer_typing() {
     app.fire(0, click("Save")).await;
     app.fire(0, click("Start")).await;
     assert_eq!(app.view(0).one("cf-input").value, "Rolls");
+    app.shutdown().await;
+}
+
+/// A press can add rows to one list in several places. The answer brings all of
+/// them to each page at once.
+#[tokio::test]
+async fn a_press_adds_a_row_in_each_place_that_it_reaches() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+interface Line { text: string; kind: Default<string, ""> }
+interface State { lines: Default<Line[], []> }
+const add = handler<void, State>((_, s) => {
+  const note = (text: string) => { s.lines.push({ text, kind: "note" }); };
+  const count = s.lines.length;
+  s.lines.push({ text: `first ${count}` });
+  if (count === 0) note("empty"); else s.lines.push({ text: `more ${count}` });
+  note("last");
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    {s.lines.map((line) => <p>{line.kind}:{line.text}</p>)}
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let first = [":first 0", "note:empty", "note:last"];
+    let second = [":first 3", ":more 3", "note:last"];
+    for shown in [first.to_vec(), [first, second].concat()] {
+        let answer = app.fire(0, click("Add")).await;
+        assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+        for viewer in 0..2 {
+            assert_eq!(texts(app.view(viewer), "p"), shown, "viewer {viewer}");
+        }
+    }
+    let shown = texts(app.view(0), "p");
+    app.reload(1).await;
+    assert_eq!(texts(app.view(1), "p"), shown);
     app.shutdown().await;
 }
