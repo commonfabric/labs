@@ -51,7 +51,7 @@ const DEADLINE_AFTER_FAULT = 10_000;
 const DEADLINE_OF_INFORMATION = 5_000;
 
 /** What the page shows in the place of something that it cannot draw. */
-const FAILED_PLACE = "This item is not available.";
+const FAILED_PLACE = "This list is not available.";
 
 /** The whole run ends as a fault after this time. */
 const LONGEST_RUN = 15 * 60_000;
