@@ -118,6 +118,23 @@ export class PendingDisplays {
     return true;
   }
 
+  /** Whether the control of `event` supplies a display. */
+  has(event: RenderEvent) {
+    return this.#origins.has(event);
+  }
+
+  /**
+   * Captures the values again when the turn of a direct gesture comes, and
+   * returns whether it has a display. The earlier gestures can have changed
+   * what it sends, for example the text of a field.
+   */
+  renew(event: RenderEvent) {
+    const origin = this.#origins.get(event);
+    if (!origin) return false;
+    this.capture(event, origin.source.element);
+    return true;
+  }
+
   /** Shows a dispatched gesture and adopts its event ID when the core replies. */
   start(event: RenderEvent, id?: string) {
     const capture = this.#origins.get(event);

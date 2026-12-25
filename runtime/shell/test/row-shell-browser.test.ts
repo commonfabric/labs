@@ -660,6 +660,57 @@ describe("a page without its first content", { ignore: unavailable }, () => {
     });
   }
 
+  for (const next of ["", "Bread"]) {
+    const rest = next ? "keeps the next one" : "leaves the field empty";
+    it(`shows the text that a person sends before the worker is ready, stores it once and ${rest}`, async () => {
+      const source = new URL("./waiting-text.fixture.tsx", import.meta.url);
+      await exerciseInstance(source, async (page) => {
+        const input = page.locator("cf-input input");
+        const send = page.getByRole("button", { name: "Send" });
+        const waiting = page.locator('span[aria-busy=true]:text-is("Milk")');
+        const stored = page.locator("p");
+        await input.waitFor();
+        const core = Promise.withResolvers<void>();
+        await page.route("**/*.wasm", async (route) => {
+          await core.promise;
+          await route.continue();
+        });
+        const answers = Promise.withResolvers<void>();
+        await page.routeWebSocket(/\/ws$/, (socket) => {
+          const server = socket.connectToServer();
+          socket.onMessage(async (bytes) => {
+            // The server gets the letters and the press later.
+            if (typeof bytes !== "string" && bytes[5] === 41) {
+              await answers.promise;
+            }
+            server.send(bytes);
+          });
+        });
+        await page.reload();
+
+        // Only the server can have drawn this, since the core has not loaded.
+        await input.waitFor();
+        await input.fill("Milk");
+        await send.click();
+        if (next) await input.fill(next);
+        await send.and(page.locator("[aria-busy=true]")).waitFor();
+        expect(await waiting.count()).toBe(0);
+        core.resolve();
+        await waiting.waitFor();
+        await send.and(page.locator(":not([aria-busy])")).waitFor();
+        expect(await input.inputValue()).toBe(next);
+
+        answers.resolve();
+        await waiting.waitFor({ state: "detached" });
+        expect(await stored.allInnerTexts()).toEqual(["Milk"]);
+        expect(await input.inputValue()).toBe(next);
+        await page.reload();
+        await stored.waitFor();
+        expect(await stored.allInnerTexts()).toEqual(["Milk"]);
+      });
+    });
+  }
+
   it("asks for the key again when the first sign-in on a device is cut", async () => {
     await exerciseInstance(draft, async (page, key) => {
       const context = await page.context().browser()!.newContext();

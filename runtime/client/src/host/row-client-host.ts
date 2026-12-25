@@ -1038,10 +1038,15 @@ export class RowClientHost {
     edits.start(event);
     // A press that waits in the line also shows nothing of what it does.
     const signs = this.#renderer.pendingSigns;
-    signs.start(
-      event,
-      (callback, delayMs) => this.#scheduler.delay(callback, delayMs),
-    );
+    const displays = this.#renderer.pendingDisplays;
+    // The display of a gesture starts when its turn comes, which can take long
+    // on the server's drawing.
+    if (this.#drawing || !displays.has(event)) {
+      signs.start(
+        event,
+        (callback, delayMs) => this.#scheduler.delay(callback, delayMs),
+      );
+    }
     const submit = () => {
       const { core, codec } = this.#options;
       if (this.#closing || signal?.aborted || current?.() === false) {
@@ -1099,10 +1104,7 @@ export class RowClientHost {
         );
         signs.sent(event, invocation.clientEventId);
         if (epoch === this.#recoveryEpoch && this.#connected) {
-          this.#renderer.pendingDisplays.start(
-            event,
-            invocation.clientEventId,
-          );
+          displays.start(event, invocation.clientEventId);
         }
       };
       // The same published cut, clock second and gesture yield the same
@@ -1121,7 +1123,10 @@ export class RowClientHost {
       let dispatched = false;
       // During a recovery the reply still contains what is not painted.
       const unpainted = this.#dirty;
-      const displays = this.#renderer.pendingDisplays;
+      // A press that was confirmed in a dialog keeps its first values.
+      if (!(proof instanceof Uint8Array) && displays.renew(event)) {
+        signs.finish(event);
+      }
       const reply = this.#enter(
         "submit",
         () => core.submit(bytes, now, undefined, () => dispatched = true),

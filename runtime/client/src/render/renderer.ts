@@ -1645,9 +1645,10 @@ export class Renderer {
         );
       }
     }
-    const displayed = (event.type === "click" || event.type === "cf-submit") &&
+    if (event.type === "click" || event.type === "cf-submit") {
       this.#pendingDisplays.capture(gesture, element);
-    if (!displayed) this.#pendingSigns.capture(gesture, element, event);
+    }
+    this.#pendingSigns.capture(gesture, element, event);
     send?.(gesture);
   }
 }

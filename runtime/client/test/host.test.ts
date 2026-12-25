@@ -311,7 +311,7 @@ function fixture(
     const group = { kind: "Constant", value: 0 } as const;
     const button = element("button", [], [
       ["data-pending-group", group],
-      ["data-pending-text", { kind: "Constant", value: 1 }],
+      ["data-pending-text", { kind: "Hole", hole: 1 }],
     ], [["click", binding()]]);
     const output = element("span", [{ kind: "Hole", hole: 0 }], [
       ["data-pending-output", group],
@@ -321,8 +321,8 @@ function fixture(
       definition: template({
         kind: "Fragment",
         children: [button, output],
-      }, [{ kind: "Text" }]),
-      constants: new Map([[0, "choice"], [1, "pending"]]),
+      }, [{ kind: "Text" }, { kind: "Attribute" }]),
+      constants: new Map([[0, "choice"]]),
     };
   }
   if (editor) {
@@ -382,7 +382,7 @@ function fixture(
   const resumed = new Map<number, Bytes>();
   let onDeliver = (_message: KnownServerMessage): CoreReply => success();
   let onSessionUnsubscribe = (): CoreReply => success();
-  let onTick = (): void => {};
+  let onTick = (): void | Promise<void> => {};
 
   function reply(batch: RenderBatch | SubmitResult): Bytes {
     batches.set(++nextBatch, batch);
@@ -476,12 +476,14 @@ function fixture(
     },
     tick(now) {
       times.push({ entry: "tick", now });
-      onTick();
-      const bytes = reply({ templates, changes, deadlineMs });
-      deadlineMs = undefined;
-      changes = [];
-      templates = [];
-      return bytes;
+      const paint = () => {
+        const bytes = reply({ templates, changes, deadlineMs });
+        deadlineMs = undefined;
+        changes = [];
+        templates = [];
+        return bytes;
+      };
+      return onTick()?.then(paint) ?? paint();
     },
     unsubscribe(target) {
       targets.push(target);
@@ -546,6 +548,7 @@ function fixture(
   function show(): void {
     open();
     changes = [mountScreen, setHole(1, 0, "confirmed")];
+    if (pendingDisplay && !editor) changes.push(setHole(1, 1, "pending"));
     transport.receive(first(transport.subscriptions()[0]!));
     scheduler.paint();
   }
@@ -624,7 +627,7 @@ function fixture(
     onSessionUnsubscribe(handler: () => CoreReply) {
       onSessionUnsubscribe = handler;
     },
-    onTick(handler: () => void) {
+    onTick(handler: typeof onTick) {
       onTick = handler;
     },
     /** Lets the next tick name the time of the one after it. */
@@ -665,6 +668,35 @@ describe("host", () => {
       expect(f.text()).toBe("pending");
       f.transport.setConnected(false);
       expect(f.text()).toBe("confirmed");
+      await f.host.close();
+    });
+
+    it("marks a press on the server's drawing, and then shows what it sends", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+      const busy = () =>
+        f.root.elements("button")[0]!.getAttribute("aria-busy");
+      const worker = Promise.withResolvers<void>();
+      f.onTick(() => worker.promise);
+      f.submit({ event: event("choice"), changes: [] });
+      f.scheduler.advance(150);
+      expect(busy()).toBe("true");
+      expect(f.text()).toBe("confirmed");
+      // The letters that the person typed before the press.
+      f.stage([setHole(1, 1, "typed")]);
+      worker.resolve();
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.submissions).toHaveLength(1);
+      expect(busy()).toBe(null);
+      expect(f.text()).toBe("typed");
+      f.committedReply.resolve();
+      await new Promise<void>((done) => setTimeout(done));
+      f.scheduler.advance(150);
+      expect(busy()).toBe(null);
+      expect(f.text()).toBe("typed");
+      expect(f.transport.events()).toHaveLength(1);
+      expect(f.errors).toEqual([]);
       await f.host.close();
     });
 
