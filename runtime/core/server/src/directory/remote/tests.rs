@@ -1006,35 +1006,6 @@ async fn t_store_35_a_save_ends_a_long_read_that_keeps_the_log_full() -> HostRes
     Ok(())
 }
 
-/// Each event first trims the history, which cannot happen while somebody
-/// reads. The event goes on.
-#[tokio::test]
-async fn t_store_35_an_event_does_not_need_the_trim_that_a_read_prevents() -> HostResult<()> {
-    use commonfabric_core_store::log::history_floor;
-
-    let host = Host::new(RemoteLookup::Refused).await?;
-    let mut writer = host.connect();
-    for id in 1..=3 {
-        committed(host.settle(&mut writer, host.sign("save", id)).await?);
-    }
-    let mut turn = host.directory.shared.turn(host.home).await?;
-    let core = &mut turn.slot.live.as_mut().unwrap().core;
-    let floor = core.store().read(history_floor)?;
-    for ends in [true, false] {
-        let mut reader = core.store().reader()?;
-        reader.let_commits_end(ends);
-        reader.read(|snapshot| {
-            snapshot.image_positions()?;
-            core.retain_outcomes(i64::MAX, 0)?;
-            snapshot.image_positions().map(drop)
-        })?;
-        assert_eq!(core.store().read(history_floor)?, floor);
-    }
-    core.retain_outcomes(i64::MAX, 0)?;
-    assert!(core.store().read(history_floor)? > floor);
-    Ok(())
-}
-
 #[tokio::test]
 async fn an_arriving_image_commits_the_event_once_and_updates_live_views() -> HostResult<()> {
     let mut host = Host::new(RemoteLookup::Pending).await?;

@@ -115,10 +115,11 @@ byte. Reads, control flow and repeated stores draw on the base budget.
 
 The default sequencer queue allows 9 MiB including the envelope for an 8 MiB
 event. A commit can write 12,288 WAL frames including padding. The sequencer
-requests a passive checkpoint at 8,192 frames and drains the WAL at 12,288
-before the next write. The transactions that merge and clean up text indexes
-have the same two limits. Recovery accepts up to 24,576 frames. SQLite syncs the
-commit once and also syncs the header when starting a new WAL cycle.
+requests a passive checkpoint at 8,192 frames. From 12,288 frames on, an event
+above 32 KiB waits outside its turn until the WAL is copied, and smaller events
+go on. A write that finds 24,576 frames drains the WAL first. So recovery accepts
+up to 36,864 frames (STORE-94). SQLite syncs the commit once and also syncs the
+header when starting a new WAL cycle.
 
 On a confirmed page overflow the sequencer discards the attempted writes and
 records a `CommitPages` refusal. It rebuilds the preceding events from their

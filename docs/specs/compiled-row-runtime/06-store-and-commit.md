@@ -780,13 +780,12 @@ A _position_ is a point in a space's order of commits.
   finds 18,432 pages in the log and they have run for 100 ms, and does not wait
   for them. A transaction without room lets no new read start, gives those that
   run 100 ms, tells them to end, and waits until they have. A read asks whether
-  it has to end before each statement and after each 1,000 steps of one. A large
-  event first waits outside the turn, for at most 30 seconds, until the reads
-  have ended that run when it finds the log full. The history is not trimmed
-  while such a read runs. The event that would have trimmed it goes on, and a
-  later one does it. Other reads are short or hold the turn. A commit without
-  room waits up to 30 seconds for them and then fails, and nothing ends them, so
-  a read that was ended gets through as one of these.
+  it has to end before each statement and after each 1,000 steps of one. A
+  large event first waits outside the turn, for at most 30 seconds, until the
+  reads have ended that run when it finds the log full. The history is not
+  trimmed while such a read runs (STORE-64). Other reads are short or hold the
+  turn. A commit without room waits up to 30 seconds for them and then fails,
+  and nothing ends them, so a read that was ended gets through as one of these.
 - **STORE-53.** Every connection sets a busy timeout. A read transaction
   lasts for one request, so no reader holds the log back indefinitely.
 - **STORE-54.** The binding counts rows read, rows written, pages read,
@@ -943,7 +942,12 @@ Every table that only grows has a rule that shortens it.
   referenced by no retained `batch_log` record and no active session (never
   reusing a trimmed `signer_id`). The database uses incremental vacuuming,
   and a trim returns the pages it freed, so the file shrinks when its
-  content does. The expiry of a request bounds how long it holds the floor,
+  content does. No event and no query waits for a trim that it caused. A trim
+  starts after the turn that finds old history, when nobody has used the space
+  for a second. A space that is always in use gets one short trim each second.
+  A trim that cannot go on comes again a minute later, also if nobody uses the
+  space.
+  The expiry of a request bounds how long it holds the floor,
   also in a space that no connector serves. An answer whose batch is gone does
   not run and settles alone. A row that waits for it takes the error of an
   expired request, so its view can ask again.
@@ -1227,8 +1231,7 @@ after the database is closed and reopened.
   36,864 pages. A person's save into a space with a full log ends a long read and
   commits. A large event waits for a long read while the event of another session
   commits, does not end the read, and commits after it with the later events of
-  its session in order. An event goes on although a read prevents the trim of the
-  history that comes before it.
+  its session in order.
 
 ## Interfaces to other modules
 
