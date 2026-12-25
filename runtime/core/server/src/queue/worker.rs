@@ -9,6 +9,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, mpsc::SyncSender},
+    time::{Duration, Instant},
 };
 
 use commonfabric_core_store::{
@@ -21,7 +22,7 @@ use commonfabric_core_store::{
 
 use crate::{
     HostResult,
-    exec_core::ExecSpaceCore,
+    exec_core::{ExecSpaceCore, refused},
     protocol::{
         ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage,
         Outcome, ReasonClass, Refusal, RefusalMessage, ServerMessage, StreamMessage,
@@ -72,6 +73,17 @@ pub struct FrameDelivery {
     pub deltas: Vec<SubscriptionDelta>,
 }
 
+/// A view that the client subscribes to again (CLIENT-25).
+#[derive(Debug, Eq, PartialEq)]
+pub struct Reopen {
+    pub session: SessionId,
+    pub sub_id: u32,
+    /// The last request of the view.
+    pub request_id: u32,
+    /// The time after which the client subscribes.
+    pub wait: Duration,
+}
+
 /// Durable outcomes in input order, with already filtered session deliveries.
 #[derive(Default)]
 pub struct BatchDelivery {
@@ -79,6 +91,9 @@ pub struct BatchDelivery {
     pub disconnect: Vec<SessionId>,
     /// Checked empty replacements for refused subscriptions, keyed by the last request.
     pub refusals: Vec<(SessionId, FirstMessage)>,
+    /// Views to subscribe to again, with their last request: open ones that
+    /// reached a limit, and refused ones that may be below it now (CLIENT-25).
+    pub reopens: Vec<Reopen>,
     pub outcomes: Vec<Outcome>,
     pub frames: BTreeMap<SessionId, FrameDelivery>,
     pub streams: Vec<(SessionId, StreamMessage)>,
@@ -152,6 +167,39 @@ pub trait SpaceCore {
     fn open(&mut self, _store: &mut Store) -> HostResult<()> {
         Ok(())
     }
+
+    /// The subscriptions of a session that were refused at a limit and that a
+    /// commit can bring back.
+    fn refused_views(&self, _id: SessionId) -> Vec<u32> {
+        vec![]
+    }
+
+    /// Stops waiting for a commit that can bring back a refused subscription.
+    fn forget_refused(&mut self, _id: SessionId, _sub: u32) {}
+
+    /// How long the session has to wait, from `now`, before a page that reached
+    /// a limit is evaluated for it again.
+    fn wait_left(
+        &self,
+        _id: SessionId,
+        _request: &SubscribeMessage,
+        _now: Instant,
+    ) -> Option<Duration> {
+        None
+    }
+
+    /// Records a `subscribe` that reached a limit after it took `took`.
+    fn begin_wait(
+        &mut self,
+        _id: SessionId,
+        _request: &SubscribeMessage,
+        _now: Instant,
+        _took: Duration,
+    ) {
+    }
+
+    /// Forgets the waits of a session that has ended.
+    fn end_waits(&mut self, _id: SessionId) {}
 
     /// The checked empty window for a live subscription awaiting restoration.
     fn resync_withdrawn(
@@ -524,6 +572,7 @@ impl Running {
             sequencing,
             subscribed,
         } = self;
+        let started = Instant::now();
         if reserve {
             let block = ingress.take_block(store)?;
             #[cfg(feature = "measure")]
@@ -539,6 +588,25 @@ impl Running {
                 .expect("active admission")
                 .events
                 .supply_ingress(block);
+        }
+
+        // A page that reached a limit is neither loaded nor evaluated before
+        // its time, also if the client does not wait for it (CLIENT-25).
+        if let Turn::View(request, mode) = &turn
+            && *mode != super::ViewMode::Once
+            && let ClientMessage::Subscribe(message) = &request.message
+            && message.space == queue.id
+            && !request.session.closed.is_cancelled()
+            && let Some(wait) = core.wait_left(request.session.acting.id, message, started)
+        {
+            // This answer already makes the client ask again.
+            core.forget_refused(request.session.acting.id, message.sub_id);
+            request.session.send(refusal(
+                message.sub_id,
+                message.request_id,
+                refused::busy(wait),
+            ));
+            return Ok(true);
         }
 
         // Reuse the normal durable subscribe path. A source-change turn
@@ -638,6 +706,7 @@ impl Running {
             labels,
             subscribed,
             worlds,
+            started,
         };
         let pattern = matches!(turn, Turn::Pattern(_));
         match turn {
@@ -693,6 +762,7 @@ impl Running {
             sequencer: &mut Sequencer::resume(&mut self.store, &mut self.sequencing),
             labels: &mut self.labels,
             subscribed: &mut self.subscribed,
+            started: Instant::now(),
         }
         .release_all();
     }
@@ -727,6 +797,8 @@ struct Worker<'a, 'store, C> {
     sequencer: &'a mut Sequencer<'store>,
     labels: &'a mut LabelStore,
     subscribed: &'a mut Subscriptions,
+    /// When the turn began, to tell how long an evaluation took.
+    started: Instant,
 }
 
 impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
@@ -771,6 +843,21 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                         },
                     )
                 } else {
+                    // Refused pages take the places that open views leave. The
+                    // one with the lowest number gives way to a new view.
+                    let mut refused = self.core.refused_views(acting.id);
+                    refused.retain(|&sub| sub != sub_id);
+                    let places = queue.limits.max_subscriptions_per_session;
+                    let spare = places.saturating_sub(active.len() + 1);
+                    let extra = refused.len().saturating_sub(spare);
+                    for sub in refused.into_iter().take(extra) {
+                        let read = CoreRead {
+                            worlds: &mut *read.worlds,
+                            sequencer: read.sequencer,
+                            labels: &mut *read.labels,
+                        };
+                        self.core.unsubscribe(read, acting, sub);
+                    }
                     let reply = self.core.subscribe(read, acting, message.clone())?;
                     match reply {
                         ViewReply::Delivery(mut first) if mode == super::ViewMode::Once => {
@@ -814,9 +901,16 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                             }
                         }
                         ViewReply::Refusal(reason) => {
-                            if replacement {
+                            let limited = matches!(reason, Refusal::Limit { .. });
+                            let now = Instant::now();
+                            if limited && mode != super::ViewMode::Once {
+                                let took = now.duration_since(self.started);
+                                self.core.begin_wait(acting.id, &message, now, took);
+                            }
+                            if replacement || limited {
                                 active.remove(&sub_id);
-                                session.unsubscribed(sub_id);
+                            }
+                            if replacement || mode == super::ViewMode::Once {
                                 self.core.unsubscribe(
                                     CoreRead {
                                         worlds: self.worlds,
@@ -826,6 +920,19 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                                     acting,
                                     sub_id,
                                 );
+                            }
+                            if replacement && limited {
+                                // The client did not ask, and knows only the
+                                // request that opened the view.
+                                let wait = self
+                                    .core
+                                    .wait_left(acting.id, &message, now)
+                                    .unwrap_or(refused::MIN_WAIT);
+                                session.reopen(sub_id, request_id, wait);
+                                return Ok(());
+                            }
+                            if replacement || limited {
+                                session.unsubscribed(sub_id);
                             }
                             refusal(sub_id, request_id, reason)
                         }
@@ -863,14 +970,15 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 }
             }
             ClientMessage::Unsubscribe(message) => {
-                if let Some((_, active)) = self.subscribed.sessions.get_mut(&acting.id)
-                    && active.remove(&message.sub_id)
-                {
-                    self.subscribed
-                        .editors
-                        .forget(acting.id, Some(message.sub_id));
-                    session.unsubscribed(message.sub_id);
-                    self.core.unsubscribe(read, acting, message.sub_id);
+                if let Some((_, active)) = self.subscribed.sessions.get_mut(&acting.id) {
+                    let sub = message.sub_id;
+                    if active.remove(&sub) {
+                        self.subscribed.editors.forget(acting.id, Some(sub));
+                        session.unsubscribed(sub);
+                        self.core.unsubscribe(read, acting, sub);
+                    } else if self.core.refused_views(acting.id).contains(&sub) {
+                        self.core.unsubscribe(read, acting, sub);
+                    }
                 }
                 return Ok(());
             }
@@ -950,7 +1058,8 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
     fn release(&mut self, id: SessionId) {
         self.subscribed.editors.forget(id, None);
         if let Some((acting, active)) = self.subscribed.sessions.remove(&id) {
-            for sub_id in active {
+            let refused = self.core.refused_views(id);
+            for sub_id in active.into_iter().chain(refused) {
                 self.core.unsubscribe(
                     CoreRead {
                         worlds: self.worlds,
@@ -962,6 +1071,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 );
             }
         }
+        self.core.end_waits(id);
     }
 
     fn release_all(&mut self) {
@@ -1048,6 +1158,7 @@ impl Subscriptions {
         let BatchDelivery {
             disconnect,
             refusals,
+            reopens,
             outcomes,
             frames,
             streams,
@@ -1170,6 +1281,18 @@ impl Subscriptions {
                 }
             }
         }
+        for reopen in reopens {
+            let (id, sub) = (reopen.session, reopen.sub_id);
+            if let Some((_, subscriptions)) = self.sessions.get_mut(&id)
+                && subscriptions.remove(&sub)
+            {
+                self.editors.forget(id, Some(sub));
+            }
+            if let Some(session) = active.get(&id) {
+                session.expect_reply();
+                session.reopen(sub, reopen.request_id, reopen.wait);
+            }
+        }
         for (event, outcome) in events.iter().zip(&outcomes) {
             queue.complete(event, outcome);
         }
@@ -1270,6 +1393,7 @@ impl SpaceConfig {
             sequencer: resources.sequencer,
             labels: resources.labels,
             subscribed: &mut subscribed,
+            started: Instant::now(),
         };
         loop {
             while let Ok(wake) = output.try_recv() {

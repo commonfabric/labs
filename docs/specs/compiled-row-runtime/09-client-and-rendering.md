@@ -435,7 +435,32 @@ states what a committed outcome and a refusal carry:
   moment. The client keeps what it shows, marks the view as loading, and
   asks again after the stated time. A `busy` that names the `subscribe` of
   an open view ends that view, for example because its space moves to
-  another server. The client then subscribes again in the same way.
+  another server, or because a commit made the view reach a bound that the
+  viewer may be told (READ-20). The client then subscribes again in the same
+  way. The other views of the session stay open.
+
+  A `subscribe` that is refused with a bound is not lost. The client removes
+  what the view showed, says which limit was reached, and keeps the
+  subscription. The server keeps it too, as one of the session's
+  subscriptions, until the session ends, the client sends `unsubscribe`, the
+  session has no free subscription for it, or the person may no longer read
+  the space. When a commit changes, adds, or removes a row of the view's own
+  pattern that this person may read completely, the server sends one `busy`
+  that names the refused `subscribe`, and the client subscribes again after
+  the stated time. The server evaluates a refused view for no other reason.
+  It waits after an evaluation that reached a bound for twenty times as long
+  as the evaluation took, but at least one second and at most one minute, so
+  that one view takes only a small part of the time of its space. The `busy`
+  states what is left of this time, or one second if less is left. A
+  `subscribe` of the same view and window that comes from the session before
+  the time is over is answered with `busy` and what is left, and evaluates
+  nothing. A change within this time can therefore take up to one minute to
+  bring the view back, because the server cannot tell without an evaluation
+  whether the view is within the bound. The client subscribes at the end of
+  the time even if nothing else changes. A new session does not wait. Other changes, such as one to an
+  instance of another pattern or the passing of time, send no `busy`. Neither
+  does the removal of a row from a long collection that the server has not
+  loaded, because it cannot tell who could read the row.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not

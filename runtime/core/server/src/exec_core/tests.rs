@@ -715,7 +715,7 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
         vec![],
         &changed,
         &mut worlds,
-        &mut vec![],
+        &mut BatchDelivery::default(),
     )?;
     assert_eq!(frame.deltas.len(), 1);
     assert_eq!(count(&core), 2);
@@ -851,7 +851,7 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
             &changed,
             // A worker of a batch starts without a copy.
             &mut Worlds::default(),
-            &mut vec![],
+            &mut BatchDelivery::default(),
         )?;
         let case = format!("{change:?} after {time} s");
         if !cursor::check_loads() {
@@ -903,6 +903,148 @@ fn refused_first_image_rolls_back_new_and_replacement_registrations() -> HostRes
         ));
         assert_eq!(worlds.active, previous);
         assert_eq!(core.subscription_requests(actor.id), admitted);
+    }
+    Ok(())
+}
+
+/// A change during the wait of a refused page is answered at once with the time
+/// that is left. After that time the page is evaluated, although nothing else
+/// changes and the server has forgotten that it refused the page.
+#[test]
+fn a_change_during_the_wait_of_a_refused_page_is_not_lost() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let relation = key(&fixture(), REL);
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let indexes = store.indexes(relation)?;
+    for n in [1, 2] {
+        let mut row = empty([n; 32], instance, 0, &indexes);
+        row.version = 1;
+        row.fields.insert(KEY.0, Stored::Int(n.into()));
+        store.write(|w| w.upsert(relation, &row))?;
+    }
+    let mut worlds = Worlds::default();
+    let seconds = std::time::Duration::from_secs;
+    let refused = std::time::Instant::now();
+    let time = {
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        let read = CoreRead {
+            worlds: &mut worlds,
+            sequencer: &sequencer,
+            labels: &mut labels,
+        };
+        let image = core.image.as_mut().unwrap();
+        core.bindings.keep_refused(image, &read, actor, &request)?;
+        policy_time(&sequencer)?
+    };
+    core.bindings
+        .begin_wait(actor.id, &request, refused, seconds(2));
+    let root = core.image.as_ref().unwrap().sequenced().clone();
+    core.bindings.publish(&root);
+
+    // The published image holds the short list with both rows, as the image
+    // before a commit does when the commit removes one of them.
+    let mut asked = vec![];
+    for n in [1, 2] {
+        let id = [n; 32];
+        store.write(|w| w.delete(relation, &id))?;
+        let now = refused + seconds(10 * u64::from(n));
+        let bindings = &mut core.bindings;
+        asked.extend(bindings.take_changed(&store, &labels, &[(relation, id)], time, now));
+    }
+    let reopen = crate::queue::Reopen {
+        session: actor.id,
+        sub_id: request.sub_id,
+        request_id: request.request_id,
+        wait: seconds(30),
+    };
+    assert_eq!(asked, [reopen]);
+
+    let again = SubscribeMessage {
+        request_id: request.request_id + 1,
+        ..request
+    };
+    let left = |second| core.wait_left(actor.id, &again, refused + seconds(second));
+    assert_eq!((left(39), left(40)), (Some(seconds(1)), None));
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let read = CoreRead {
+        worlds: &mut worlds,
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let reply = core.subscribe(read, actor, again.clone())?;
+    assert!(matches!(reply, ViewReply::Delivery(_)));
+    // The page is within the limits, so no time is left even at the start.
+    assert_eq!(core.wait_left(actor.id, &again, refused), None);
+    Ok(())
+}
+
+/// The engine loads a list for a refused page up to a bound. It finds a new
+/// row of a longer list in the store, but no removed one.
+#[test]
+fn a_refused_page_loads_only_a_short_list() -> HostResult<()> {
+    for long in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (mut core, mut store, labels, actor, request) = prepared_scan(dir.path());
+        let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+        let relation = key(&fixture(), REL);
+        let indexes = store.indexes(relation)?;
+        let row = |n: u32| {
+            let mut id = [0; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            let mut row = empty(id, instance, 0, &indexes);
+            row.version = 1;
+            row.fields.insert(KEY.0, Stored::Int(i64::from(n)));
+            row
+        };
+        let rows = u32::try_from(refused::MAX_LOADED_ROWS)? + u32::from(long);
+        // One transaction with all the rows is over the limit of the write-ahead log.
+        for first in (1..=rows).step_by(1_000) {
+            let last = rows.min(first + 999);
+            store.write(|w| (first..=last).try_for_each(|n| w.upsert(relation, &row(n))))?;
+        }
+
+        let time = {
+            let (mut worlds, mut labels) = (Worlds::default(), LabelStore::open(&store)?);
+            let sequencer = Sequencer::open(&mut store, Default::default())?;
+            let read = CoreRead {
+                worlds: &mut worlds,
+                sequencer: &sequencer,
+                labels: &mut labels,
+            };
+            let image = core.image.as_mut().unwrap();
+            core.bindings.keep_refused(image, &read, actor, &request)?;
+            policy_time(&sequencer)?
+        };
+        let root = core.image.as_ref().unwrap().sequenced().clone();
+        assert_eq!(root.relation(relation).is_some(), !long);
+        core.bindings.publish(&root);
+
+        let now = std::time::Instant::now();
+        let asked = || {
+            vec![crate::queue::Reopen {
+                session: actor.id,
+                sub_id: request.sub_id,
+                request_id: request.request_id,
+                wait: refused::MIN_WAIT,
+            }]
+        };
+        let removed = row(1).id;
+        store.write(|w| w.delete(relation, &removed))?;
+        let changed = [(relation, removed)];
+        let ready = core
+            .bindings
+            .take_changed(&store, &labels, &changed, time, now);
+        assert_eq!(ready, if long { vec![] } else { asked() });
+        if long {
+            let added = row(rows + 1);
+            store.write(|w| w.upsert(relation, &added))?;
+            let changed = [(relation, added.id)];
+            let ready = core
+                .bindings
+                .take_changed(&store, &labels, &changed, time, now);
+            assert_eq!(ready, asked());
+        }
     }
     Ok(())
 }

@@ -168,6 +168,9 @@ pub(crate) struct Peer {
     staged: Mutex<PeerStages>,
     capacity: Arc<Semaphore>,
     pub(super) subs: Mutex<BTreeMap<u32, Vec<u8>>>,
+    /// The spaces of views refused at a limit, to find one that the client
+    /// unsubscribes from.
+    pub(super) refused: Mutex<BTreeMap<u32, SpaceId>>,
     /// The instances and views with a timer for events that a read caused.
     held_reads: Mutex<std::collections::BTreeSet<(SpaceId, u32)>>,
     pub(super) rooms:
@@ -221,11 +224,60 @@ struct Release {
     seals: BTreeSet<BurstKey>,
 }
 
+/// Adds a refused view to those of a session. Only the engine of `space` can
+/// forget one now, so a view of that space gives way when there are more than
+/// `places`: the one with the lowest number, or the new one if it is alone.
+/// Thereby `refused` names the space of each view that an engine keeps.
+fn remember_refused(
+    refused: &mut BTreeMap<u32, SpaceId>,
+    places: usize,
+    space: SpaceId,
+    sub: u32,
+    kept: &[u32],
+) -> Option<u32> {
+    refused.retain(|sub, at| *at != space || kept.contains(sub));
+    refused.insert(sub, space);
+    if refused.len() <= places {
+        return None;
+    }
+    let mut here = refused.iter().filter(|(_, at)| **at == space);
+    let extra = *here.next().expect("the new view").0;
+    refused.remove(&extra);
+    Some(extra)
+}
+
 impl Peer {
     /// The space `request` acts on, finding a subscription's in this
     /// session's own subscriptions, or `None` if it names none.
     pub(crate) fn space_of(&self, request: &Request) -> Option<Vec<u8>> {
-        request.space(&self.subs.lock().expect("session subscriptions"))
+        let space = request.space(&self.subs.lock().expect("session subscriptions"));
+        let Request::View(ClientMessage::Unsubscribe(m), _) = request else {
+            return space;
+        };
+        let refused = self.refused.lock().expect("refused subscriptions");
+        space.or_else(|| Some(refused.get(&m.sub_id)?.to_vec()))
+    }
+
+    /// Remembers the space of a view refused at a limit. `kept` are those that
+    /// the space's engine keeps for this session. Returns one that the engine
+    /// has to forget, because the session has too many in all of its spaces.
+    pub(super) fn refused_at(&self, space: SpaceId, sub: u32, kept: &[u32]) -> Option<u32> {
+        let mut refused = self.refused.lock().expect("refused subscriptions");
+        let places = self.limits.max_subscriptions_per_session;
+        remember_refused(&mut refused, places, space, sub, kept)
+    }
+
+    /// Whether another space keeps a refused view under this number.
+    pub(super) fn refused_elsewhere(&self, space: SpaceId, sub: u32) -> bool {
+        let refused = self.refused.lock().expect("refused subscriptions");
+        refused.get(&sub).is_some_and(|at| *at != space)
+    }
+
+    pub(super) fn forget_refused(&self, space: SpaceId, sub: u32) {
+        let mut refused = self.refused.lock().expect("refused subscriptions");
+        if refused.get(&sub) == Some(&space) {
+            refused.remove(&sub);
+        }
     }
 
     /// The space whose writer serves `request`: the one it creates, or the
@@ -276,6 +328,7 @@ impl Peer {
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
+                refused: Mutex::default(),
                 held_reads: Mutex::default(),
                 rooms: Mutex::default(),
                 refusals_logged: Default::default(),
@@ -6639,6 +6692,38 @@ pub(super) mod tests {
     use commonfabric_core_exec::space_instance::{Genesis, SpaceInstance};
     use commonfabric_core_identity::SigningKey;
     use commonfabric_core_store::{binding::Store, members::Subject};
+
+    /// The session knows the space of each refused view that an engine keeps,
+    /// so that the engine can forget it when the session ends.
+    #[test]
+    fn an_engine_keeps_no_refused_view_that_its_session_does_not_know() {
+        let mut session = BTreeMap::new();
+        let mut engines = BTreeMap::<SpaceId, Vec<u32>>::new();
+        let mut refuse = |space: u8, sub| {
+            let space = [space; 32];
+            let kept = engines.entry(space).or_default();
+            kept.push(sub);
+            let extra = remember_refused(&mut session, 3, space, sub, kept);
+            kept.retain(|sub| Some(*sub) != extra);
+            let kept = engines.iter().flat_map(|(space, subs)| {
+                let space = *space;
+                subs.iter().map(move |sub| (*sub, space))
+            });
+            assert_eq!(kept.collect::<BTreeMap<_, _>>(), session);
+            extra
+        };
+        assert_eq!(refuse(1, 1), None);
+        assert_eq!(refuse(2, 2), None);
+        assert_eq!(refuse(1, 3), None);
+        // A view of the same space gives way, and not the one with number 1.
+        assert_eq!(refuse(2, 4), Some(2));
+        assert_eq!(refuse(1, 5), Some(1));
+        assert_eq!(refuse(3, 6), Some(6));
+
+        // The engine of the first space has dropped number 3 on its own.
+        let extra = remember_refused(&mut session, 3, [1; 32], 7, &[5, 7]);
+        assert_eq!((extra, session.contains_key(&3)), (None, false));
+    }
 
     pub(in crate::directory) fn connect(
         host: &Deployment,

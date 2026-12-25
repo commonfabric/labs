@@ -125,9 +125,11 @@ export interface RowClientHostOptions {
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   /**
-   * The server refused a request of a subscription. After a refused
-   * `subscribe` it sends nothing more for it. `bound` is the limit that the
-   * read reached, where the server names one.
+   * The server refused a request of a subscription. `bound` is the limit that
+   * the read reached, where the server names one. A `subscribe` refused with a
+   * bound leaves the view empty and mounted, and the host subscribes again
+   * when the server says so. After any other refused `subscribe` the server
+   * sends nothing more for the subscription.
    */
   readonly onSubscriptionRefused?: (
     subId: number,
@@ -262,7 +264,10 @@ interface Subscription {
    */
   heldPlanHashes?: readonly string[];
 
-  /** The answered request that a server names when it ends the open view. */
+  /**
+   * The answered request that a server names when it ends the open view, or
+   * when a view that it refused at a limit may be within the limit again.
+   */
   opened?: number;
   render?: { seq: bigint; labels: ReviewLabels };
   request?: Request;
@@ -2405,8 +2410,15 @@ export class RowClientHost {
     const request = sub?.request;
     if (!sub || !request || request.requestId !== message.requestId) return;
     if (message.reason === "refused") {
+      const bound = message.code === "budget" ? message.bound : undefined;
       this.#cancelRequest(sub);
       if (request.kind === "subscribe") {
+        // The core has removed the view. If the server named a limit, it sends
+        // `busy` for this request when the data may be within it again
+        // (CLIENT-25), and the next `first` draws the view anew.
+        if (bound) sub.opened = request.requestId;
+        sub.positions = undefined;
+        sub.heldPlanHashes = undefined;
         sub.confirmedWindow = undefined;
         this.#journalUnsent();
         this.#pending.retire(message.subId);
@@ -2417,7 +2429,7 @@ export class RowClientHost {
       this.#options.onSubscriptionRefused?.(
         message.subId,
         request.kind,
-        message.code === "budget" ? message.bound : undefined,
+        bound,
       );
       if (request.kind === "window" && request.window !== sub.window) {
         this.#syncWindow(sub);

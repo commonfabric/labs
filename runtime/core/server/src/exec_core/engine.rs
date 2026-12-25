@@ -1121,7 +1121,7 @@ impl ExecSpaceCore {
                 .mark_changed(report.changed.iter().copied());
             resources.worlds.committed(report);
         }
-        self.bindings.root = Some(image.sequenced().clone());
+        self.bindings.advance_root(image.sequenced());
         self.bindings.release_batch(
             resources,
             &[],

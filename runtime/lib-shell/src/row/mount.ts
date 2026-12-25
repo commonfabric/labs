@@ -54,7 +54,7 @@ import {
   RowSession,
   type VerifiedBuild,
 } from "./reload.ts";
-import { RefusalNotice } from "./refusal.ts";
+import { LimitNotice, RefusalNotice } from "./refusal.ts";
 import { describeSettled, resolveSettled } from "./settle.ts";
 
 export type { HostTheme, PeopleProvider };
@@ -217,6 +217,7 @@ export async function mountPattern(
     };
     const notice = new RefusalNotice(root, document.createElement("p"));
     const refused = (reason: Reason) => notice.show(refusalMessage(reason));
+    const limit = new LimitNotice(root, document.createElement("p"));
     const guests = guestSession(
       server.base,
       sub.space,
@@ -284,7 +285,8 @@ export async function mountPattern(
         // Reconciled events carry only a rollback marker in the render
         // stream. Their caller-visible reason arrives in the receipt.
         onRefused: ({ event, reason }) => {
-          if (event === undefined) refused(reason);
+          // The message about a limit says more than the uniform one.
+          if (event === undefined && !limit.shown) refused(reason);
         },
       },
       entryCounter: {
@@ -357,12 +359,20 @@ export async function mountPattern(
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
       onSubscriptionRefused(_, request, bound) {
+        const ended = request === "subscribe" && !closed;
+        if (ended && bound) {
+          // The host draws the view again once it is within the limit.
+          limit.show(bound);
+          return;
+        }
         report(new Error(viewRefusalMessage(bound)));
-        if (request === "subscribe" && !closed) withdraw();
+        if (ended) withdraw();
       },
+      onLoadingChange: (_, loading) => limit.update(loading),
     });
     // The person may no longer read what the view shows.
     const withdraw = () => {
+      limit.remove();
       drawing.unmount(sub.subId);
       callbacks.onWithdrawn?.();
     };
@@ -387,6 +397,7 @@ export async function mountPattern(
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
         notice.remove();
+        limit.remove();
         provider.remove();
         return closing;
       },

@@ -457,6 +457,31 @@ fn an_index_keeps_absent_null_and_a_value_apart_after_a_restart() {
     check(&Store::open(&path).unwrap());
 }
 
+/// A decoder range holds 512 rows.
+#[test]
+fn a_collection_tells_whether_it_is_longer_than_a_number_of_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space.db")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let answers = |store: &Store| {
+        store
+            .read_accounted(|s| {
+                let longer = [0, 511, 512].map(|rows| s.longer_than(RELATION, rows).unwrap());
+                Ok((longer, s.multiple_ranges(RELATION)?))
+            })
+            .unwrap()
+    };
+    assert_eq!(answers(&store), ([false, false, false], false));
+    store
+        .write(|w| (0..512).try_for_each(|n| w.upsert(RELATION, &row(n, GRANTED))))
+        .unwrap();
+    assert_eq!(answers(&store), ([true, true, false], false));
+    store
+        .write(|w| w.upsert(RELATION, &row(512, GRANTED)))
+        .unwrap();
+    assert_eq!(answers(&store), ([true, true, true], true));
+}
+
 #[test]
 fn t_store_9_a_next_page_reads_only_its_own_rows() {
     const ROWS: u64 = 600;

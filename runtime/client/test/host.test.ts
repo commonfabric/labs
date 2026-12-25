@@ -2801,6 +2801,84 @@ describe("host", () => {
       expect(refusals).toEqual([[1, "subscribe", refusal.bound]]);
     });
 
+    it("draws a view refused at a limit again when the server asks for it", () => {
+      const refusals: unknown[][] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (...refusal) => refusals.push(refusal),
+      });
+      f.show();
+      const busy = {
+        kind: "refusal",
+        subId: 1,
+        reason: "busy",
+        retryAfterMs: 1_000,
+      } as const;
+      const opened = f.transport.subscriptions()[0]!.requestId;
+      f.transport.receive({ ...busy, seq: 2n, requestId: opened });
+      f.scheduler.paint();
+      expect(f.text()).toBe("confirmed");
+      f.scheduler.advance(1_000);
+      const refused = f.transport.subscriptions()[1]!;
+      f.stage([{ kind: "Unmount", instance: 1 }]);
+      f.transport.receive({
+        kind: "refusal",
+        seq: 3n,
+        subId: 1,
+        requestId: refused.requestId,
+        reason: "refused",
+        code: "budget",
+        bound: { limit: "fuel", value: 16_777_216n },
+      });
+      f.scheduler.paint();
+      expect(refusals).toHaveLength(1);
+      expect(f.root.childNodes).toHaveLength(0);
+
+      // Only a message for the refused request asks for the view again.
+      f.transport.receive({ ...busy, seq: 4n, requestId: opened });
+      f.scheduler.advance(1_000);
+      expect(f.transport.subscriptions()).toHaveLength(2);
+      f.transport.receive({ ...busy, seq: 5n, requestId: refused.requestId });
+      f.scheduler.advance(999);
+      expect(f.transport.subscriptions()).toHaveLength(2);
+      f.scheduler.advance(1);
+      const again = f.transport.subscriptions()[2]!;
+      expect(again.positions).toBeUndefined();
+      f.stage([mountScreen, setHole(1, 0, "smaller")]);
+      f.transport.receive(first(again, 6n));
+      f.scheduler.paint();
+      expect(f.text()).toBe("smaller");
+      expect(refusals).toHaveLength(1);
+    });
+
+    it("asks for no refused view that the embedder unmounted", () => {
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (subId) => f.host.unmount(subId),
+      });
+      f.open();
+      const request = f.transport.subscriptions()[0]!;
+      const reply = {
+        kind: "refusal",
+        subId: 1,
+        requestId: request.requestId,
+      } as const;
+      f.transport.receive({
+        ...reply,
+        seq: 1n,
+        reason: "refused",
+        code: "budget",
+        bound: { limit: "fuel", value: 16_777_216n },
+      });
+      f.transport.receive({
+        ...reply,
+        seq: 2n,
+        reason: "busy",
+        retryAfterMs: 1_000,
+      });
+      f.scheduler.advance(1_000);
+      expect(f.transport.subscriptions()).toHaveLength(1);
+      expect(f.transport.sent.at(-1)!.kind).toBe("unsubscribe");
+    });
+
     it("keeps the loading deadline when a busy window is replaced by a reconnect subscribe", () => {
       const f = fixture();
       f.show();

@@ -191,11 +191,16 @@ impl Snapshot<'_> {
 
     /// Stops after one decoder range when deciding whether to share a scan.
     pub fn multiple_ranges(&self, relation: RelationKey) -> Result<bool> {
+        self.longer_than(relation, RANGE)
+    }
+
+    /// Whether a collection holds more than `rows` rows. It counts no further.
+    pub fn longer_than(&self, relation: RelationKey, rows: usize) -> Result<bool> {
         let table = self.catalog.schema(relation)?.table(relation);
         Ok(!self
             .db
             .query(
-                &format!("SELECT 1 FROM {table} LIMIT 1 OFFSET {RANGE}"),
+                &format!("SELECT 1 FROM {table} LIMIT 1 OFFSET {rows}"),
                 [],
                 |_| Ok(()),
             )?

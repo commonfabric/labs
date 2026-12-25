@@ -13,6 +13,7 @@ import {
   encodeControl,
   type EndSession,
   FrameReader,
+  spaceArguments,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -234,6 +235,7 @@ async function exerciseInstance(
     page: Page,
     key: string,
     update: (edit: (text: string) => string) => Promise<void>,
+    call: (verb: string) => Promise<void>,
   ) => Promise<void>,
   standalone = false,
   imports: readonly string[] = [],
@@ -319,7 +321,13 @@ async function exerciseInstance(
           });
           await page.goto(route.href);
           await page.getByLabel("Identity key file").setInputFiles(key);
-          await visit(page, key, update);
+          await visit(page, key, update, async (verb) => {
+            const { exports } = await driver.describe(instance);
+            const { id } = exports.find((e) => e.name === verb)!;
+            const none = spaceArguments(new Map());
+            const outcome = await driver.call(id, none, { instance });
+            expect(outcome.kind).toBe("committed");
+          });
           expect(closed).toEqual([]);
           if (await page.locator("cf-code-editor").count()) {
             expect(admitted).toBe(true);
@@ -823,6 +831,28 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await kept.count()).toBe(1);
         await page.reload();
         await page.locator('p:text-is("Bread")').waitFor();
+      },
+    );
+  });
+  it("shows a page that reached a limit again without a reload", async () => {
+    await exerciseInstance(
+      new URL("./large-page.fixture.tsx", import.meta.url),
+      async (page, _key, _update, call) => {
+        let disconnects = 0;
+        page.on("websocket", (socket) => {
+          socket.on("close", () => disconnects++);
+        });
+        const limit = page.getByText("because it reached the limit");
+        for (const before of [3, 4]) {
+          await page.locator(`p:text-is("size ${before}")`).waitFor();
+          await call("grow");
+          await limit.waitFor();
+          expect(await page.getByText("size").count()).toBe(0);
+          await call("shrink");
+          await page.locator('p:text-is("size 4")').waitFor();
+          expect(await limit.count()).toBe(0);
+        }
+        expect(disconnects).toBe(0);
       },
     );
   });

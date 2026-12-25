@@ -51,6 +51,11 @@ pub(super) fn refusal(error: &(dyn Error + 'static)) -> protocol::Refusal {
     }
 }
 
+/// Whether the reader is told the limit that ended the evaluation.
+pub(super) fn names_limit(error: &(dyn Error + 'static)) -> bool {
+    matches!(refusal(error), protocol::Refusal::Limit { .. })
+}
+
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} refused ({:?})", self.step, self.variant)
@@ -200,6 +205,7 @@ mod tests {
             value: 65_536,
         };
         assert_eq!(refusal(&limited(true)), named);
+        assert!(names_limit(&limited(true)) && !names_limit(&limited(false)));
         assert_eq!(refusal(&limited(false)), protocol::Refusal::Refused);
         assert_eq!(refusal(&failure), protocol::Refusal::Refused);
         assert_eq!(

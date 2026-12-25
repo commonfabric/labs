@@ -78,6 +78,7 @@ mod projection;
 pub(crate) use projection::restore_editor;
 mod provider;
 pub(crate) use provider::{Handles, Provider, readable_field, wished_handles};
+pub(crate) mod refused;
 mod text;
 pub(crate) use text::Checked;
 pub(crate) use text::PublishedText;
@@ -134,6 +135,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 /// Numeric column bindings supplied by the instance installer.
@@ -248,6 +250,10 @@ pub struct BrowserBindings {
     routes: dispatch::Routes,
     indexes: BTreeMap<RelationKey, Vec<Index>>,
     peers: BTreeMap<SessionId, Peer>,
+    refused: BTreeMap<(SessionId, u32), refused::RefusedView>,
+    waits: refused::Waits,
+    /// The image before the last commit, if a page is refused at a limit.
+    previous: Option<image::Root>,
     retry: Option<Arc<RetrySubscriptions>>,
     revisions: BTreeMap<RelationKey, u64>,
     /// The batch at which the image was last loaded from the store.
@@ -495,6 +501,9 @@ impl BrowserBindings {
             routes: Default::default(),
             indexes: BTreeMap::new(),
             peers: BTreeMap::new(),
+            refused: BTreeMap::new(),
+            waits: Default::default(),
+            previous: None,
             retry: None,
             revisions: BTreeMap::new(),
             loaded: 0,
@@ -2045,10 +2054,10 @@ impl BrowserBindings {
         settlements: Vec<client::Settlement>,
         changed: &[commonfabric_core_store::sequencer::RowKey],
         worlds: &mut Worlds,
-        refusals: &mut Vec<(SessionId, FirstMessage)>,
+        deliveries: &mut BatchDelivery,
     ) -> HostResult<FrameDelivery> {
         let mut peer = self.peers.remove(&id).ok_or("Missing session")?;
-        let mut replacements = Vec::new();
+        let mut ends = Ends::default();
         let result = self.project_peer(
             &mut peer,
             seq.store(),
@@ -2059,9 +2068,9 @@ impl BrowserBindings {
             settlements,
             changed,
             worlds,
-            &mut replacements,
+            &mut ends,
         );
-        self.finish_peer(peer, seq, labels, worlds, refusals, replacements, result)
+        self.finish_peer(peer, seq, labels, worlds, deliveries, ends, result)
     }
 
     /// Work on a detached recipient. The sequencer cannot advance while a
@@ -2078,7 +2087,7 @@ impl BrowserBindings {
         settlements: Vec<client::Settlement>,
         changed: &[commonfabric_core_store::sequencer::RowKey],
         worlds: &mut Worlds,
-        replacements: &mut Vec<FirstMessage>,
+        ends: &mut Ends,
     ) -> HostResult<FrameDelivery> {
         enum Reset {
             Withdraw,
@@ -2268,12 +2277,30 @@ impl BrowserBindings {
                     continue;
                 }
                 if !demand.remote.is_empty() && !kept {
+                    let begun = Instant::now();
                     let projected = if unavailable {
                         Err(projection::UnavailableProjection.into())
                     } else {
                         read.project(&verified, demand, worlds)
                     };
                     let (current, applied, mounts) = match projected {
+                        // The other views of this session stay open. The
+                        // browser asks for this one again and is told why.
+                        Err(error) if request.is_none() && diagnostics::names_limit(&*error) => {
+                            let view = &demand.subscription;
+                            let (plan, view) = (Some(view.plan), Some(view.view));
+                            report(plan, view, "delivery", "refresh", &*error);
+                            frame.settlements.retain(|s| {
+                                peer.recipient.pending_subscription(&s.id) != Some(sub)
+                            });
+                            ends.limited.push(refused::LimitedView {
+                                sub_id: sub,
+                                request_id: demand.request_id,
+                                page: refused::Page::open(demand),
+                                took: begun.elapsed(),
+                            });
+                            continue;
+                        }
                         // Withdraw the old values, keeping the demand live so a
                         // restored export can populate the same window again.
                         Err(error)
@@ -2489,7 +2516,7 @@ impl BrowserBindings {
                     }))?;
                     let reset = encode_first(&checked_first, &expose)?;
                     match action {
-                        Reset::Retire => replacements.push(reset),
+                        Reset::Retire => ends.replaced.push(reset),
                         Reset::Withdraw => {
                             withdrawn.insert(delta.subscription, Box::new(reset));
                         }
@@ -2575,8 +2602,8 @@ impl BrowserBindings {
         seq: &Sequencer,
         labels: &mut LabelStore,
         worlds: &mut Worlds,
-        refusals: &mut Vec<(SessionId, FirstMessage)>,
-        replacements: Vec<FirstMessage>,
+        deliveries: &mut BatchDelivery,
+        ends: Ends,
         result: HostResult<FrameDelivery>,
     ) -> HostResult<FrameDelivery> {
         if result.is_ok() {
@@ -2602,8 +2629,8 @@ impl BrowserBindings {
         let id = actor.id;
         self.peers.insert(id, peer);
         if result.is_ok() {
-            for replacement in replacements {
-                let sub = replacement.sub_id;
+            let replaced = ends.replaced.iter().map(|first| first.sub_id);
+            for sub in replaced.chain(ends.limited.iter().map(|view| view.sub_id)) {
                 self.unsubscribe(
                     CoreRead {
                         sequencer: seq,
@@ -2613,7 +2640,13 @@ impl BrowserBindings {
                     actor,
                     sub,
                 );
-                refusals.push((id, replacement));
+            }
+            let refusals = ends.replaced.into_iter().map(|first| (id, first));
+            deliveries.refusals.extend(refusals);
+            let now = Instant::now();
+            for view in ends.limited {
+                let reopen = self.reopen_limited(id, view, now);
+                deliveries.reopens.push(reopen);
             }
         }
         result
@@ -2750,7 +2783,7 @@ impl Bindings for BrowserBindings {
             vec![],
             &[],
             read.worlds,
-            &mut delivery.refusals,
+            &mut delivery,
         ) {
             Ok(frame) => {
                 if !frame.deltas.is_empty() {
@@ -3112,7 +3145,39 @@ impl Bindings for BrowserBindings {
     }
 
     fn stage_release(&mut self, root: &image::Root) {
-        self.root = Some(root.clone());
+        self.advance_root(root);
+    }
+
+    fn refused_views(&self, id: SessionId) -> Vec<u32> {
+        self.refused_views(id)
+    }
+
+    fn forget_refused(&mut self, id: SessionId, sub: u32) {
+        self.forget_refused(id, sub);
+    }
+
+    fn wait_left(
+        &self,
+        id: SessionId,
+        request: &SubscribeMessage,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.waits.left(id, &refused::Page::requested(request), now)
+    }
+
+    fn begin_wait(
+        &mut self,
+        id: SessionId,
+        request: &SubscribeMessage,
+        now: Instant,
+        took: Duration,
+    ) {
+        self.waits
+            .begin(id, refused::Page::requested(request), now, took);
+    }
+
+    fn end_waits(&mut self, id: SessionId) {
+        self.waits.end_session(id);
     }
 
     fn publish(&mut self, root: &image::Root) {
@@ -3236,8 +3301,13 @@ impl Bindings for BrowserBindings {
     ) -> HostResult<ViewReply<FirstMessage>> {
         let sub = (actor.id, request.sub_id);
         let previous = read.worlds.active.get(&sub).copied();
+        self.refused.remove(&sub);
         Ok(match self.first(image, &mut read, actor, &request) {
-            Ok(reply) => ViewReply::Delivery(reply),
+            Ok(reply) => {
+                let page = refused::Page::requested(&request);
+                self.waits.end(actor.id, page);
+                ViewReply::Delivery(reply)
+            }
             Err(error) => {
                 read.worlds.set_subscription(sub, previous);
                 if self
@@ -3248,6 +3318,18 @@ impl Bindings for BrowserBindings {
                     self.peers.remove(&actor.id);
                 }
                 diagnostics::subscription(&request, "subscribe", &*error);
+                if diagnostics::names_limit(&*error) {
+                    // An earlier request can have opened the same subscription.
+                    let open = CoreRead {
+                        sequencer: read.sequencer,
+                        labels: &mut *read.labels,
+                        worlds: &mut *read.worlds,
+                    };
+                    self.unsubscribe(open, actor, request.sub_id);
+                    if let Err(error) = self.keep_refused(image, &read, actor, &request) {
+                        diagnostics::subscription(&request, "keep", &*error);
+                    }
+                }
                 ViewReply::Refusal(diagnostics::refusal(&*error))
             }
         })
@@ -3273,7 +3355,7 @@ impl Bindings for BrowserBindings {
             vec![],
             &[],
             read.worlds,
-            &mut Vec::new(),
+            &mut BatchDelivery::default(),
         ) {
             Ok(delivery) => delivery,
             Err(error) => return Ok(ViewReply::Refusal(diagnostics::refusal(&*error))),
@@ -3290,6 +3372,7 @@ impl Bindings for BrowserBindings {
         Ok(ViewReply::Delivery(delivery))
     }
     fn unsubscribe(&mut self, read: CoreRead, actor: ActingSession, sub: u32) {
+        self.refused.remove(&(actor.id, sub));
         read.worlds.set_subscription((actor.id, sub), None);
         self.publication
             .dependencies
@@ -3345,10 +3428,20 @@ impl Bindings for BrowserBindings {
     }
 }
 
+/// The subscriptions of one session that a commit ends.
+#[derive(Default)]
+struct Ends {
+    /// Checked empty replacements for views that the viewer may not have.
+    replaced: Vec<FirstMessage>,
+
+    /// Views that reached a limit.
+    limited: Vec<refused::LimitedView>,
+}
+
 struct PeerProjection {
     peer: Peer,
     settlements: Vec<client::Settlement>,
-    replacements: Vec<FirstMessage>,
+    ends: Ends,
     result: Option<HostResult<FrameDelivery>>,
 }
 
@@ -3518,7 +3611,7 @@ impl BrowserBindings {
                 .map(|(id, settlements)| PeerProjection {
                     peer: self.peers.remove(id).expect("subscribed peer"),
                     settlements: std::mem::take(settlements),
-                    replacements: Vec::new(),
+                    ends: Ends::default(),
                     result: None,
                 })
                 .collect::<Vec<_>>();
@@ -3535,7 +3628,7 @@ impl BrowserBindings {
                     std::mem::take(&mut job.settlements),
                     &report.changed,
                     worlds,
-                    &mut job.replacements,
+                    &mut job.ends,
                 ));
             };
             // A space without separate readers stays on the owner thread.
@@ -3578,8 +3671,8 @@ impl BrowserBindings {
                     resources.sequencer,
                     resources.labels,
                     resources.worlds,
-                    &mut delivery.refusals,
-                    job.replacements,
+                    &mut delivery,
+                    job.ends,
                     job.result.expect("joined projection"),
                 ) {
                     Ok(frame) => {
@@ -3591,6 +3684,15 @@ impl BrowserBindings {
                 }
             }
         }
+        let store = resources.sequencer.store();
+        let ready = self.take_changed(
+            store,
+            resources.labels,
+            &report.changed,
+            delivery_time,
+            Instant::now(),
+        );
+        delivery.reopens.extend(ready);
         Ok(delivery)
     }
 }
@@ -3600,6 +3702,32 @@ impl BrowserBindings {
 pub trait Bindings {
     /// Rebuilds the active viewer set after the worker discards its cache.
     fn restore_subscriptions(&self, _worlds: &mut Worlds) {}
+
+    fn refused_views(&self, _id: SessionId) -> Vec<u32> {
+        vec![]
+    }
+
+    fn forget_refused(&mut self, _id: SessionId, _sub: u32) {}
+
+    fn wait_left(
+        &self,
+        _id: SessionId,
+        _request: &SubscribeMessage,
+        _now: Instant,
+    ) -> Option<Duration> {
+        None
+    }
+
+    fn begin_wait(
+        &mut self,
+        _id: SessionId,
+        _request: &SubscribeMessage,
+        _now: Instant,
+        _took: Duration,
+    ) {
+    }
+
+    fn end_waits(&mut self, _id: SessionId) {}
 
     fn resync_withdrawn(
         &mut self,
@@ -4250,6 +4378,37 @@ impl<B: Bindings> ExecSpaceCore<B> {
 }
 
 impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
+    fn refused_views(&self, id: SessionId) -> Vec<u32> {
+        self.bindings.refused_views(id)
+    }
+
+    fn forget_refused(&mut self, id: SessionId, sub: u32) {
+        self.bindings.forget_refused(id, sub);
+    }
+
+    fn wait_left(
+        &self,
+        id: SessionId,
+        request: &SubscribeMessage,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.bindings.wait_left(id, request, now)
+    }
+
+    fn begin_wait(
+        &mut self,
+        id: SessionId,
+        request: &SubscribeMessage,
+        now: Instant,
+        took: Duration,
+    ) {
+        self.bindings.begin_wait(id, request, now, took);
+    }
+
+    fn end_waits(&mut self, id: SessionId) {
+        self.bindings.end_waits(id);
+    }
+
     fn resync_withdrawn(
         &mut self,
         actor: ActingSession,
