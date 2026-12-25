@@ -718,7 +718,7 @@ fn mount(
                 world
                     .rows
                     .iter()
-                    .map(|(k, _)| k.0)
+                    .map(|(k, _)| k.relation.0)
                     .collect::<std::collections::BTreeSet<_>>(),
                 host.views.keys().collect::<Vec<_>>(),
             );
