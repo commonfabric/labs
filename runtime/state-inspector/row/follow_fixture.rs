@@ -82,6 +82,7 @@ pub fn recompiled(file: &str) -> Result<(), Box<dyn std::error::Error>> {
         previous_lock,
         consumers: &[],
         diagnostics: vec![],
+        recompiled: None,
     };
     let mut space = SpaceInstance::create(
         Store::open(file)?,
