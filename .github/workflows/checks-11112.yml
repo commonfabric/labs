@@ -44,7 +44,7 @@ jobs:
           cd runtime/core
           run() { cargo test --locked -p commonfabric-core-server --lib -- "$@"; }
           echo "WITH THE RETRY"
-          run could_not_be_opened cannot_read_the_queue reopening_waits_longer
+          run could_not_be_opened cannot_read_the_queue reopening_waits_longer always_fails ends_with_either try_again_at_once
           echo "WITHOUT THE RETRY"
           if NEG_RETRY=1 timeout 300 cargo test --locked -p commonfabric-core-server --lib -- could_not_be_opened; then
             echo "RESULT: passed without the retry"; exit 1
