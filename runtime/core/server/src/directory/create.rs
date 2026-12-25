@@ -955,6 +955,8 @@ pub(crate) struct Shared {
     pub(super) tasks: tokio_util::task::TaskTracker,
     pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
+    /// Limits the threads that help requests to open spaces.
+    pub(super) openers: tokio::sync::Semaphore,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
     /// The deliveries of calls between spaces that have not finished.
     pub(super) calling: Mutex<BTreeMap<super::calls::Route, super::calls::Progress>>,
@@ -1313,6 +1315,7 @@ impl Directory {
             tasks: tokio_util::task::TaskTracker::new(),
             worlds,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
+            openers: tokio::sync::Semaphore::new(workers),
             worker_timers: Default::default(),
             calling: Default::default(),
             view_timers: Default::default(),
@@ -2213,6 +2216,45 @@ impl Shared {
         let mut turn = lease.turn(guard.map_err(|_| Unavailable::Busy)?);
         turn.permit = self.admit_local(id).map_err(Unavailable::Refused)?;
         Ok(turn)
+    }
+
+    /// Opens the spaces that are free, several at a time, and returns their
+    /// turns. It leaves out a space that it could not open. The calling thread
+    /// opens spaces too, so it needs no helper to finish.
+    pub(super) fn wake_together(&self, ids: &[SpaceId]) -> Vec<Turn> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let opened = Mutex::new(Vec::with_capacity(ids.len()));
+        // Opening a space can start tasks, which belong to the host's runtime.
+        let host = tokio::runtime::Handle::try_current().ok();
+        let open = || {
+            while let Some(&id) = ids.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                if let Ok(mut turn) = self.available(id)
+                    && turn.slot.wake(self, id).is_ok()
+                    && turn.slot.live.is_some()
+                {
+                    opened.lock().unwrap().push(turn);
+                }
+            }
+        };
+        let helpers: Vec<_> = std::iter::from_fn(|| self.openers.try_acquire().ok())
+            .take(ids.len().saturating_sub(1))
+            .collect();
+        thread::scope(|scope| {
+            for _ in &helpers {
+                let started = thread::Builder::new()
+                    .name("space-opening".into())
+                    .stack_size(crate::launch::EVALUATION_STACK_BYTES)
+                    .spawn_scoped(scope, || {
+                        let _host = host.as_ref().map(|host| host.enter());
+                        open();
+                    });
+                if started.is_err() {
+                    break;
+                }
+            }
+            open();
+        });
+        opened.into_inner().unwrap()
     }
 
     fn published(&self, id: SpaceId) -> HostResult<Turn> {

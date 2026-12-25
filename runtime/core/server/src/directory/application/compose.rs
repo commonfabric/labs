@@ -765,6 +765,37 @@ impl Drop for SourceTurn<'_> {
     }
 }
 
+/// The spaces that a view opened together before it reads them. Each stays
+/// reserved for the view until its last read, so that no other work on the
+/// space can make it busy in between.
+struct OpenedSources<'a> {
+    worker: &'a Worker,
+    /// How many reads of each space are still to come.
+    reads: BTreeMap<Space, usize>,
+}
+
+impl OpenedSources<'_> {
+    /// Gives `space` back after the last read that was planned.
+    fn finish(&mut self, space: Space) {
+        if let Some(reads) = self.reads.get_mut(&space) {
+            *reads -= 1;
+            if *reads == 0 {
+                self.reads.remove(&space);
+                self.worker.sources.borrow_mut().remove(&space);
+            }
+        }
+    }
+}
+
+impl Drop for OpenedSources<'_> {
+    fn drop(&mut self) {
+        let mut sources = self.worker.sources.borrow_mut();
+        for space in self.reads.keys() {
+            sources.remove(space);
+        }
+    }
+}
+
 impl Live {
     // A cold miss may need installation metadata. The lookup gives the turn
     // back before the consumer is evaluated, even on refusal.
@@ -807,6 +838,40 @@ impl Live {
             turn: Some(turn),
             lender: reserved.then_some(worker),
         })
+    }
+
+    /// Whether a view for `peer` has to open `space` here to read it.
+    fn opens(&self, peer: &Peer, space: Space) -> bool {
+        let worker = &self.application;
+        space != self.core.space_id()
+            && peer.verified.covers(&space)
+            && !worker.held.borrow().contains(&space)
+            && !worker.sources.borrow().contains_key(&space)
+            && worker.directory.upgrade().is_some_and(|directory| {
+                directory.heads.get(space).is_none() && !directory.elsewhere(space)
+            })
+    }
+
+    /// Opens the spaces of `reads` at the same time if there are several. It
+    /// decides nothing: a read opens a space that is missing here, and reports
+    /// why it cannot.
+    fn open_together(&self, reads: BTreeMap<Space, usize>) -> OpenedSources<'_> {
+        let worker = &self.application;
+        let mut opened = OpenedSources {
+            worker,
+            reads: BTreeMap::new(),
+        };
+        if worker.held.borrow().len() < super::super::wave::MAX_DERIVATION_HOPS
+            && reads.len() > 1
+            && let Some(directory) = worker.directory.upgrade()
+        {
+            let spaces: Vec<_> = reads.keys().copied().collect();
+            for turn in directory.wake_together(&spaces) {
+                opened.reads.insert(turn.id, reads[&turn.id]);
+                worker.sources.borrow_mut().insert(turn.id, turn);
+            }
+        }
+        opened
     }
 
     /// Marks a provider as busy if a space it asked for could not be read, and
@@ -1956,8 +2021,9 @@ impl Live {
         trail: &Trail,
     ) -> Option<ProviderExpiry> {
         let mut expires = ProviderExpiry::default();
+        let mut targets = Vec::with_capacity(handles.len());
+        let mut reads = BTreeMap::new();
         for (id, contracts) in handles {
-            dependencies.insert(*id.as_bytes());
             let external = self
                 .reader
                 .borrow_mut()
@@ -1970,6 +2036,16 @@ impl Live {
                         id,
                     )
                 });
+            if let Some(address) = external
+                && self.opens(peer, address.space)
+            {
+                *reads.entry(address.space).or_default() += 1;
+            }
+            targets.push((id, contracts, external));
+        }
+        let mut opened = self.open_together(reads);
+        for (id, contracts, external) in targets {
+            dependencies.insert(*id.as_bytes());
             if let Some(address) = external {
                 dependencies.insert(address.space);
             }
@@ -1998,6 +2074,9 @@ impl Live {
                         self.withhold_busy(&mut host.world, id, external);
                     }
                 }
+            }
+            if let Some(address) = external {
+                opened.finish(address.space);
             }
         }
         Some(expires)
@@ -2133,6 +2212,25 @@ impl Live {
             trail,
         )?;
         current.provider_expiry.include(expiry);
+        let mut reads = BTreeMap::new();
+        for (&id, edges) in &targets {
+            let external = self
+                .reader
+                .borrow_mut()
+                .read(|s| s.external_instance(id))
+                .ok()?;
+            let Some(address) = external.filter(|address| self.opens(peer, address.space)) else {
+                continue;
+            };
+            for (row, field, _) in edges {
+                let clearance = host.session.clearance();
+                if readable_field(&host.world, row, *field, clearance, &mut current.labels).ok()? {
+                    *reads.entry(address.space).or_default() += 1;
+                    break;
+                }
+            }
+        }
+        let mut opened = self.open_together(reads);
         let mut counters = Default::default();
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
@@ -2184,6 +2282,7 @@ impl Live {
                             .ok()?,
                     );
                 }
+                opened.finish(address.space);
                 continue;
             }
             let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
@@ -3268,12 +3367,20 @@ export const Note = pattern((s: PatternState<State>) => ({{
 
 #[cfg(test)]
 fn two_spaces(root: &std::path::Path) -> (crate::directory::Directory, [Space; 2]) {
+    some_spaces(root, [1, 2])
+}
+
+#[cfg(test)]
+fn some_spaces<const N: usize>(
+    root: &std::path::Path,
+    seeds: [u8; N],
+) -> (crate::directory::Directory, [Space; N]) {
     use commonfabric_core_abi::space::{CreateResult, Genesis};
     use commonfabric_core_identity::SigningKey;
     let directory = crate::directory::Directory::open(
         root,
         CreationPolicy {
-            default: Some(2),
+            default: Some(N),
             ..Default::default()
         },
     )
@@ -3296,7 +3403,7 @@ fn two_spaces(root: &std::path::Path) -> (crate::directory::Directory, [Space; 2
         ));
         id
     };
-    let spaces = [1, 2].map(create);
+    let spaces = seeds.map(create);
     (directory, spaces)
 }
 
@@ -3318,6 +3425,53 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     drop(held);
     assert_eq!(live.source(provider).unwrap().id, provider);
     assert!(directory.shared.available(provider).is_ok());
+}
+
+#[tokio::test]
+async fn spaces_opened_together_stay_reserved_until_their_last_read() {
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    let (directory, [target, twice, once, busy]) = some_spaces(root.path(), [1, 2, 3, 4]);
+    let shared = &directory.shared;
+    directory.park_idle(Duration::ZERO).unwrap();
+    let held = shared.available(busy).unwrap();
+    let turn = shared.turn(target).await.unwrap();
+    let live = turn.slot.live.as_ref().unwrap();
+    let mut opened = live.open_together([(twice, 2), (once, 1), (busy, 1)].into());
+    // The space that was in use is left for the read to report.
+    let reserved: Vec<_> = opened.reads.keys().copied().collect();
+    assert_eq!(reserved, {
+        let mut open = [twice, once];
+        open.sort_unstable();
+        open
+    });
+    for space in [twice, once] {
+        assert!(shared.available(space).is_err());
+        assert!(live.source(space).unwrap().slot.live.is_some());
+    }
+    opened.finish(twice);
+    opened.finish(once);
+    assert!(shared.available(twice).is_err());
+    assert!(shared.available(once).is_ok());
+    // A view that fails gives back the rest.
+    drop(opened);
+    assert!(shared.available(twice).is_ok());
+    drop(held);
+}
+
+#[tokio::test]
+async fn spaces_open_without_a_helper() {
+    let root = tempfile::tempdir().unwrap();
+    let (directory, spaces) = some_spaces(root.path(), [1, 2, 3]);
+    let shared = &directory.shared;
+    directory.park_idle(std::time::Duration::ZERO).unwrap();
+    let all = shared.openers.available_permits();
+    let taken = shared.openers.try_acquire_many(all as u32).unwrap();
+    assert_eq!(shared.wake_together(&spaces).len(), spaces.len());
+    drop(taken);
+    directory.park_idle(std::time::Duration::ZERO).unwrap();
+    assert_eq!(shared.wake_together(&spaces).len(), spaces.len());
+    assert_eq!(shared.openers.available_permits(), all);
 }
 
 #[tokio::test]
