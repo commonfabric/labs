@@ -84,8 +84,8 @@ export function readLocation(url: URL): RowLocation {
  * the short one. Except for the URL `/`, the query and the fragment stay as the
  * person opened them.
  *
- * Call this once the page is drawn. In Chrome, a change of the history entry can
- * delay the next connection by a tenth of a second.
+ * Call this once the page is drawn. In Chrome on macOS, a change of the history
+ * entry delays the next connection by about 20 ms.
  */
 export function showLocation(tab: string, state?: RowLocation) {
   let url = new URL(location.href);
