@@ -511,6 +511,24 @@ fn reviewed_fixture() -> (ExecutablePlan, TemplateNode) {
     (plan, button)
 }
 
+/// A reviewed press sends a column only if its control discloses the column.
+pub(super) fn a_reviewed_press_discloses_each_column_that_it_sends() {
+    let (mut plan, mut button) = reviewed_fixture();
+    let hole = add_holes(&mut plan, 1);
+    let TemplateNode::Element { events, .. } = &mut button else {
+        unreachable!()
+    };
+    let event = events.values_mut().next().unwrap();
+    event.arguments = [(FIELD, EventArgument::Column { field: FIELD })].into();
+    let hidden = button.clone();
+    disclose(&mut button, [HoleId(0)]);
+    set_buttons(&mut plan, &button, 1, hole.clone());
+    verify_plan(&plan).unwrap();
+    mutation(&plan, UndisclosedArgument(TEMPLATE, 0), |plan| {
+        set_buttons(plan, &hidden, 1, hole);
+    });
+}
+
 /// The list of commands names texts, and handlers that a reviewed press calls.
 #[test]
 fn a_command_names_a_reviewed_handler_and_a_text() {
