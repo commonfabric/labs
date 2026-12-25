@@ -2282,19 +2282,24 @@ const grow = handler<{{ name: string }}, Pick<Board, "count" | "topics">>(({{ na
 
 // LANG-59. A collection passed by name stays the creator's: its rows are not
 // copied, and the new instance reads the ones added later as well.
-// LANG-59 also lets the new instance write them, which the server refuses.
-// Another instance of the same pattern keeps the rows that its creation writes
-// out. Both kinds are rows of one relation and stay apart.
+// It also adds and removes rows there. They belong to the creator, whose rules
+// run for them. Another instance of the same pattern keeps the rows that its
+// creation writes out. Both kinds are rows of one relation and stay apart.
 #[tokio::test]
-async fn a_created_instance_reads_the_collection_that_its_creator_shares() {
+async fn a_created_instance_reads_and_changes_the_collection_that_its_creator_shares() {
     use commonfabric_core_store::schema::Value;
     let source = notes_with(
         r#"interface Shown { total: number }
 interface Entry { text: string }
 type Shared = { title: Default<string, "Note">; entries: Entry[] };
 const append = handler<void, Pick<Shared, "entries">>((_, s) => { s.entries.push({ text: "child" }); });
+const strike = handler<void, Pick<Shared, "entries">>((_, s) => {
+  const first = s.entries.at(0);
+  if (first !== undefined) s.entries.remove(first);
+});
 export const Note = pattern((s: PatternState<Shared>) => ({
   append: append(s),
+  strike: strike(s),
   total: s.entries.length,
   texts: s.entries.map(entry => entry.text),
   [UI]: <p>{s.title}</p>
@@ -2304,7 +2309,17 @@ export const Note = pattern((s: PatternState<Shared>) => ({
 "#,
     )
     .replace("interface Shown {}\n", "")
-    .replace("  draft: PerSession", "  shared: Entry[];\n  draft: PerSession")
+    .replace("  draft: PerSession", "  shared: Entry[];\n  seen: Default<number, 0>;\n  draft: PerSession")
+    .replace(
+        "export const Topics = pattern((s: PatternState<Board>) => ({",
+        r#"const see = handler<{ text: string }, Pick<Board, "seen">>((_, s) => { s.seen = s.seen + 1; });
+export const Topics = pattern((s: PatternState<Board>) => {
+  const rule = see(s);
+  return {
+  rule,
+  sent: s.shared.map(entry => ({ error: once(rule, { text: entry.text }).error })),"#,
+    )
+    .replace("  </div>\n}));", "  </div>\n};\n});")
     .replace(r#""topics" | "marks""#, r#""topics" | "shared""#)
     .replace(
         r#""title">>((_, s) => { s.title = "Closed"; });"#,
@@ -2338,6 +2353,7 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let list = lock.views.active["entry#Note.texts"];
     let space = installed::id(7).to_vec();
+    let mut owners = std::collections::BTreeMap::from([("creator", topics[0].owner)]);
     for (call, (kind, shown, hidden)) in (5..).zip([
         ("shares", ["entry 0", "entry 1"], ["own", "child"]),
         ("keeps", ["own", "own"], ["entry 0", "entry 1"]),
@@ -2358,24 +2374,39 @@ export const Note = pattern((s: PatternState<Shared>) => ({
         for text in hidden {
             assert!(!contains(&first.rows, text), "{kind} {text}: {first:?}");
         }
-        let mut append = click(&page, child, &lock, "append", call);
-        append.handler = HandlerId(lock.exports.active["verb:entry#Note.append"]);
-        let outcome = settle(&mut page, &append).await;
-        let expected = match &outcome {
-            Outcome::Committed { .. } => kind == "keeps",
-            Outcome::Refused { reason } => {
-                kind == "shares" && reason.class() == ReasonClass::Unsupported(Unsupported::Linked)
-            }
-            _ => false,
-        };
-        assert!(expected, "{kind}: {outcome:?}");
+        for (verb, call) in [("append", call), ("strike", call + 10)] {
+            let mut event = click(&page, child, &lock, "append", call);
+            event.handler = HandlerId(lock.exports.active[&format!("verb:entry#Note.{verb}")]);
+            let outcome = settle(&mut page, &event).await;
+            assert!(
+                matches!(outcome, Outcome::Committed { .. }),
+                "{kind} {verb}: {outcome:?}"
+            );
+        }
+        let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+        let (_page, first) =
+            socket::subscription(page, space.clone(), instance.to_vec(), false, list).await;
+        assert!(contains(&first.rows, "child"), "{kind}: {first:?}");
+        assert!(!contains(&first.rows, shown[0]), "{kind}: {first:?}");
+        owners.insert(kind, instance);
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
-    let stored = stored(dir.path(), &lock, "text");
-    let texts = ["entry 0", "entry 1", "own", "child"].map(|text| Value::Text(text.into()));
-    assert_eq!(stored.len(), texts.len(), "{stored:?}");
-    assert!(texts.iter().all(|text| stored.contains(text)), "{stored:?}");
+    let (columns, rows) = stored_rows(dir.path(), &lock, "text");
+    let mut rows: Vec<_> = (rows.iter())
+        .map(|row| (row.owner, row.fields[&columns["text"]].clone()))
+        .collect();
+    let mut expected = [
+        ("creator", "entry 1"),
+        ("creator", "child"),
+        ("keeps", "child"),
+    ]
+    .map(|(owner, text)| (owners[owner], Value::Text(text.into())));
+    let key = |(owner, text): &([u8; 32], Value)| (*owner, format!("{text:?}"));
+    rows.sort_by_key(key);
+    expected.sort_by_key(key);
+    assert_eq!(rows, expected);
+    assert_eq!(stored(dir.path(), &lock, "seen"), [number(3)]);
 }
 
 #[tokio::test]
