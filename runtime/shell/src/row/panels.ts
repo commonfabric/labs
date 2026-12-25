@@ -434,19 +434,28 @@ export class LoadingNotice {
   }
 }
 
-/** Draws what an address shows, and says that it is loading in the meantime. */
-export async function displayPanels(
-  ...view: PanelArguments
-): Promise<Panels | undefined> {
+/** Runs `draw` with a notice that ends with it, also when it fails. */
+export async function whileLoading<T>(
+  draw: (loading: LoadingNotice) => Promise<T>,
+) {
   const loading = new LoadingNotice();
   try {
-    return await drawPanels(loading, ...view);
+    return await draw(loading);
   } finally {
     loading.end();
   }
 }
 
-type PanelArguments = [
+type PanelArguments = Parameters<typeof drawPanels> extends
+  [LoadingNotice, ...infer View] ? View : never;
+
+/** Draws what an address shows, and says that it is loading in the meantime. */
+export const displayPanels = (...view: PanelArguments) =>
+  whileLoading((loading) => drawPanels(loading, ...view));
+
+/** Mounts a fresh subscription, reusing the same event journal across reconnects. */
+async function drawPanels(
+  loading: LoadingNotice,
   state: RowLocation,
   device: DeviceIdentity,
   session: RowSession,
@@ -455,21 +464,6 @@ type PanelArguments = [
   identitiesControl?: IdentityControls,
   mountInline?: MountInline,
   recording?: ReturnType<typeof registrationStatus>,
-];
-
-/** Mounts a fresh subscription, reusing the same event journal across reconnects. */
-async function drawPanels(
-  loading: LoadingNotice,
-  ...[
-    state,
-    device,
-    session,
-    connect,
-    mount,
-    identitiesControl,
-    mountInline,
-    recording,
-  ]: PanelArguments
 ): Promise<Panels | undefined> {
   const principal = device.principal;
   const did = localSpace(state.address);
