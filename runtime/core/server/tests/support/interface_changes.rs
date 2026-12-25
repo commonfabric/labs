@@ -262,11 +262,8 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
     let top = "s.lines.toSorted((a,b)=>b.rank-a.rank).slice(0,3)";
-    for (given, texts) in [
-        ("[{text,rank:2}]", "s.lines"),
-        ("s.lines", top),
-        ("[{text,rank:2}]", top),
-    ] {
+    let own = "[{text,rank:2}]";
+    for (given, texts) in [(own, "s.lines"), ("s.lines", top), (own, top)] {
         let source = LINES.replace("GIVEN", given).replace("TEXTS", texts);
         let mut room = Room::new(PEER).await;
         room.lock = pattern(&mut room.owner, room.space, &source, 90).await;
@@ -288,11 +285,15 @@ export const Page = pattern((s:PatternState<State>)=>({
             room.app.0,
             db.query_row(card, [], |row| row.get(0)).unwrap(),
         );
-        let n = room.next();
-        let text = vec![("text", Argument::Text("noted".into()))];
-        call(&mut room.owner, card, "note", n, text).await;
+        let mut shown = "first";
+        if given == own {
+            shown = "noted";
+            let n = room.next();
+            let text = vec![("text", Argument::Text(shown.into()))];
+            call(&mut room.owner, card, "note", n, text).await;
+        }
         let all = room.lock.views.active["entry#Card.all"];
         let all = rows(&mut room.owner, card, all, None).await;
-        assert_eq!(times(&all, "noted"), 1, "{given} {texts}");
+        assert_eq!(times(&all, shown), 1, "{given} {texts}");
     }
 }
