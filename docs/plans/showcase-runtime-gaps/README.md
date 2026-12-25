@@ -25,7 +25,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ✅ | #10995 | `1ce6a62552` | ✅ | ✅ | merged as `e12c58f59d` (head `a7ddd3ce00`, `main` taken in twice without a conflict); the Two Sleeves chart has 23% of the elements and is not slower |
 | 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | #11167 | | ☐ | ☐ | building: green at `a79d64177f` with `main`; the checks in Chrome are left and wait for a build on the Mac |
 | 6 | An event arrow can use what the event sends |  | Showcase builder | `claude/showcase-event-arrow` | ☐ | #11259 | | ☐ | ☐ | building: CI is green; the plan's cases in `cf test` and Chrome are left and wait for builds on the Mac; merges after item 5 |
-| 7 | Where a press or a drop happened |  | Showcase builder | `claude/showcase-event-place` | ☐ | | | ☐ | ☐ | building on top of item 6; a question about `??` in the arrow is in the Topic |
+| 7 | Where a press or a drop happened |  | Showcase builder | `claude/showcase-event-place` | ☐ | | | ☐ | ☐ | building on top of item 6; the handler gives the default for a press without a place |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
 | 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ✅ | #11024 | `a8dd398ca1` | ✅ | ✅ | works at `db9bcb85f0` |
 | 26 | A button in another view can use an action that also writes a tab value | SHOW-4 | fix session "button fixes" | | ☐ | | | ☐ | ☐ | #11018 is merged, so it can start; decided: the value belongs to the tab in which the button is pressed; still broken after #10874 |
@@ -443,14 +443,16 @@ Test patterns: [`cases/7-position`](cases/7-position).
 
 ```jsx
 <button aria-label="The bakery. Press where the pin belongs."
-  onClick={(e) => openForm({ x: e.fractionX ?? 0.5, y: e.fractionY ?? 0.5 })}>
+  onClick={(e) => openForm({ x: e.fractionX, y: e.fractionY })}>
 ```
 
 - `onClick`, `onPointerDown`, `onPointerUp` and `onPointerMove` on native elements send `fractionX` and `fractionY`: the place
   inside the element *that has the handler*, from 0 to 1, limited to that range; and `width` and `height` of that element in
   CSS pixels. `onPointerMove` keeps its `x` and `y`.
 - All four are optional. A press with the keyboard or by a screen reader has no place, and then they are absent. They are
-  never invented. The type makes the author handle this.
+  never invented. The handler takes `x?: number` and handles a press without a place, for example with `e.x ?? 0.5`. The
+  arrow computes nothing (item 6). If the handler's field is not optional, the compiler refuses the arrow and says to write
+  `x?: number`.
 - They are right when the person pressed a child of the element, when the page is scrolled or zoomed, and when the element is
   turned or scaled (item 5).
 - `cf-drop-zone`'s `oncf-drop` sends the same four values and the row that was dropped, as `compiled.md` already describes
