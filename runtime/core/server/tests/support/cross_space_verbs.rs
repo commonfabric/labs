@@ -2136,10 +2136,13 @@ async fn a_call_into_another_space_finds_its_arguments_by_name() {
         let value = Value::text(&shown.into());
         spaces.board_shows("shown", value).await;
         // Somebody who may not call the verb does not learn that it changed.
-        for role in [Some(Role::Reader), None] {
+        for (role, class) in [
+            (Some(Role::Reader), ReasonClass::Role(Role::Writer)),
+            (None, ReasonClass::NotFound),
+        ] {
             spaces.role(role).await;
             let hidden = spaces.verb("send", []).await;
-            assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
+            assert_eq!(refused(&hidden), Some(class), "{hidden:?}");
         }
         spaces.stop().await;
     }

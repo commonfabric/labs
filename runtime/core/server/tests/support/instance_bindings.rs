@@ -907,7 +907,8 @@ async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
     assert_eq!(refused(&connected.send(5).await), None);
     connected.shows("Ann to Bob").await;
     let hidden = connected.press(12).await;
-    assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
+    let writer = Some(ReasonClass::Role(Role::Writer));
+    assert_eq!(refused(&hidden), writer, "{hidden:?}");
 
     let renamed = TRANSFERS
         .replace("{from:string;to:string}", "{receiver:string;sender:string}")
@@ -936,7 +937,8 @@ async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
     connected.shows("Ann to Bob").await;
     // Somebody who may not call the verb does not learn that it changed.
     let hidden = connected.press(13).await;
-    assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
+    let writer = Some(ReasonClass::Role(Role::Writer));
+    assert_eq!(refused(&hidden), writer, "{hidden:?}");
 
     // The lock numbers another pattern and its verbs under a hash of what the
     // caller expects of it. A connection has that number, so the author confirms
