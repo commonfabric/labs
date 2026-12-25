@@ -250,14 +250,17 @@ and this section is built on its proposal.
      This request's session accepts evidence for these surfaces and for no
      others. Before the command the worker puts a part of its own with the
      names of the control and its surface, quoted and cut to 80 characters
-     each. It says that the requester did not give the other texts, because
-     the pattern that asks for the run can be another one than the pattern
-     with the control. The server leaves out the evidence of a press that did
+     each. It says that the requester did not give the texts without such a
+     part before them, because the pattern that asks for the run can be another
+     one than the pattern with the control. The server leaves out the evidence of a press that did
      not start this request (LABEL-129). The capture authorizes one turn, so
      only one of two requests that the same press started holds a command. A
      harness knows only the captures in its own store, so where one press
      starts two requests, two harnesses that serve one person can each start a
-     turn with it. A part whose label names another person
+     turn with it. The same holds for one request where a second harness claims
+     it after the lease of the first one has ended: the turn of the second one
+     holds the command too, and a part of its prompt says that an earlier run
+     may have acted. A part whose label names another person
      or an outside source, or holds another person's evidence, is quoted
      material, and every other part is context. The schema of the result is
      the pattern's text. It is a part of the prompt with the request's

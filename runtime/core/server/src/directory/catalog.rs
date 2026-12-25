@@ -1386,11 +1386,6 @@ mod tests {
         );
     }
 
-    /// Regression test for A7 (kills `A7_NORECORDS`): a pre-upgrade catalog
-    /// whose parked space exists only as an on-disk `Registration::Active`
-    /// record (with NO `active` table row) must backfill `charged` from
-    /// `records/` with zero `legacy_charges`, credit cleanly if released
-    /// without waking first, and never double-charge on reopen.
     /// The queue of an older server has no column for presses, and an older
     /// server writes none.
     #[test]
@@ -1421,6 +1416,11 @@ mod tests {
         assert_eq!(rules, [(5, vec![]), (6, writer.presses)]);
     }
 
+    /// Regression test for A7 (kills `A7_NORECORDS`): a pre-upgrade catalog
+    /// whose parked space exists only as an on-disk `Registration::Active`
+    /// record (with NO `active` table row) must backfill `charged` from
+    /// `records/` with zero `legacy_charges`, credit cleanly if released
+    /// without waking first, and never double-charge on reopen.
     #[test]
     fn upgraded_catalog_backfills_charged_from_on_disk_records_without_waking() {
         let dir = tempfile::tempdir().unwrap();

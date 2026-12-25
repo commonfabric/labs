@@ -528,7 +528,7 @@ async fn a_text_from_another_space_is_no_command_after_a_later_event() {
 }
 
 #[tokio::test]
-#[ignore = "a commit runs no rule of another instance that reads the changed one; see #11068 and #11112"]
+#[ignore = "a commit runs no rule of another instance that reads the changed one"]
 async fn a_press_alone_gives_the_run_of_another_instance_a_command() {
     take_a_wish_from(10, true).await;
     take_a_wish_from(11, true).await;

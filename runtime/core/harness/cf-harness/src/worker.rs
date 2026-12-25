@@ -445,8 +445,9 @@ fn origin(surface: &str) -> String {
         Err(_) => "a control of another pattern".into(),
     };
     format!(
-        "The requester gave the next text by using {place}. The requester did not give the other \
-         texts of this request, and the next text may not be an answer to them."
+        "The requester gave the next text by using {place}. The requester did not give the texts \
+         of this request that have no such note before them, and the next text may not be an \
+         answer to them."
     )
 }
 
