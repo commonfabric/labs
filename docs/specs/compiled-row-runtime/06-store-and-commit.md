@@ -368,6 +368,10 @@ bounded (CORE-111), so the time one batch can take is bounded.
   removals, minted identifiers and their ordinals, increments of an
   allocator row, outbox entries, and rule firings. A refused or faulted
   event contributes none of them. It writes its outcome and nothing else.
+  An event with a row that its table cannot hold is refused with
+  `unavailable`. Such a row lacks a required field, or has a value of another
+  type, a field that the table does not have, or not one visibility class for
+  each index.
 - **STORE-24.** A batch is an optimization. Its rows, labels, refusals,
   outcomes, and the firings of rules that fire for each occurrence are those
   of the same events committed one at a time in the same order. A rule that
@@ -996,8 +1000,9 @@ after the database is closed and reopened.
   window is refused.
 - **T-STORE-6. A fault leaves nothing.** A handler mints identifiers,
   increments an allocator row, enqueues an outbox entry, and then faults, or
-  runs out of fuel, or is refused by the commit check. The next event sees
-  the allocator and the ordinals as they were.
+  runs out of fuel, or is refused by the commit check, or writes a row that
+  its table cannot hold. The next event sees the allocator and the ordinals
+  as they were.
 - **T-STORE-7. Sync.** On the reference machine, the sync the binding makes
   reaches stable media. On macOS the pragmas of STORE-50 are set on every
   connection.
