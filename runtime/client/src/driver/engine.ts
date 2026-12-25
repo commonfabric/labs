@@ -3,9 +3,10 @@
 import { browserClock } from "../host/scheduler.ts";
 import {
   bindBootstrapKey,
-  nextSigningSequence,
   onSigningLookup,
+  sendInOrder,
 } from "../host/transport.ts";
+import { signingQueue } from "../host/signing-queue.ts";
 import {
   type Bytes,
   type Described,
@@ -194,9 +195,9 @@ export class EngineSession {
     return ++this.#request;
   }
 
-  /** Uses the same signing sequence for exported verbs and rendered gestures. */
-  nextSequence() {
-    return nextSigningSequence(this.#socket);
+  /** The one order of exported verbs and rendered gestures. */
+  get signing() {
+    return signingQueue(this.#socket);
   }
 
   /** Makes verified directory coordinates available to gestures in any view. */
@@ -348,10 +349,10 @@ export class EngineView {
 
   /** Sends the opening subscription with the time of this sending. */
   #send() {
-    this.#socket.send(encodeMessage({
-      ...this.#subscribe!,
-      sentAtMs: browserClock.now(),
-    }));
+    sendInOrder(
+      this.#socket,
+      encodeMessage({ ...this.#subscribe!, sentAtMs: browserClock.now() }),
+    );
   }
 
   /** Reserves a session-wide request ID for this host. */
@@ -511,7 +512,8 @@ export class EngineView {
     this.#listener = undefined;
     this.#opening?.reject(new Error("Engine connection closed"));
     if (this.#socket.readyState === WebSocket.OPEN) {
-      this.#socket.send(
+      sendInOrder(
+        this.#socket,
         encodeMessage({ kind: "unsubscribe", subId: this.#id }),
       );
     }
