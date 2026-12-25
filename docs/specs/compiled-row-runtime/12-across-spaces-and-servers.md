@@ -638,7 +638,19 @@ fields may carry.
 
 - **XSPACE-37.** A binding is checked against the contract when it is made
   and when either plan is upgraded. An export that does not satisfy what the
-  consumer's plan expects fails the binding.
+  consumer's plan expects fails the binding. If a provider passes on the
+  exports of an input ([LANG-61](02-pattern-language.md)) that leads out of
+  the space, or that the check cannot follow for another reason, an upgrade
+  is checked against what the provider declares for that input. A verb whose
+  arguments fit at an upgrade by their numbers alone, and not by name
+  (XSPACE-38), does not stop the upgrade. The binding stays, and a call of
+  that verb has the outcome `plan-changed` until one of the two plans has the
+  names of the other. A call has the same outcome wherever its verb no longer
+  takes its arguments or returns what the caller expects. A caller without the
+  role for the verb gets the same refusal as before the upgrade. The save, and
+  a check of it, have a notice for each binding of an input in the same space,
+  which names both patterns and the verb. There is no notice for a caller in
+  another space, for a reference in a row, or for a save on a branch.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
@@ -649,6 +661,13 @@ fields may carry.
   record with the same field types in the same positions. That check does
   not tell a tuple from a record: a plan whose only records are tuples
   states no field names.
+
+  The arguments of a verb are matched by name at each call as well. A plan
+  states the names for each verb that it exports and for each verb of an
+  interface that it requires or provides. An optional argument that the caller
+  does not name arrives without a value. A plan without these names comes from
+  an earlier compiler. Its arguments are matched by their numbers, which follow
+  the order of the names in that plan.
 - **XSPACE-39.** A consumer's plan handles all three results of "What a
   source can answer". The compiler rejects a plan that reads a foreign input
   as rows without saying what a refusal and an unavailable source show.

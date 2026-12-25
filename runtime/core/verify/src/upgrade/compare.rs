@@ -1110,6 +1110,8 @@ impl<'a> Pair<'a> {
             delegate_mount,
             presentations,
             record_names,
+            verb_arguments,
+            member_arguments,
             sequences,
             outputs,
             queries,
@@ -1213,6 +1215,11 @@ impl<'a> Pair<'a> {
                 self.contract(part, at, x, y);
             }
         }
+        self.argument_names(verb_arguments, &b.verb_arguments);
+        let none = PlanMap::new();
+        for (x, y) in zip(member_arguments, &b.member_arguments).into_values() {
+            self.argument_names(x.unwrap_or(&none), y.unwrap_or(&none));
+        }
         let exported = [Kind::Interface; 2];
         self.members("sequence", sequences, &b.sequences, |id| id.0, exported);
         let skips = [Kind::ConfidentialityRelaxed, Kind::ConfidentialityTightened];
@@ -1295,6 +1302,22 @@ impl<'a> Pair<'a> {
         self.types(Kind::Interface, part, at, old.1, new.1);
         self.types(Kind::Interface, part, at, old.2, new.2);
         self.policies("caller", at, old.3, new.3);
+    }
+
+    // An earlier compiler did not state the names. A report says so, because
+    // nothing else about the verb has to differ then.
+    fn argument_names(
+        &mut self,
+        old: &PlanMap<VerbId, Vec<Text>>,
+        new: &PlanMap<VerbId, Vec<Text>>,
+    ) {
+        for (id, (old, new)) in zip(old, new) {
+            let part = match old {
+                Some(_) => "argument names",
+                None => "argument names added",
+            };
+            self.same(Kind::Interface, part, id.0, old, new);
+        }
     }
 
     fn contract_verb(

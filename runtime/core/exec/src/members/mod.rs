@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{PlanHash, TypeDef, TypeId},
+    plan::{FieldId, PlanHash, PlanTable, TypeDef},
 };
 use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_verify::upgrade::Arguments;
 
 use crate::{
     Datum, Refusal, Value,
@@ -14,29 +15,31 @@ use crate::{
     instances::{FieldMap, Shape},
 };
 
-/// Supplies the provider's optional fields with the label of the sent record.
+/// Gives each sent argument the number that the provider uses for it, and
+/// supplies the optional arguments that were not sent with the label of the
+/// sent record.
 pub fn member_argument(
     provider: &crate::VerifiedPlan,
-    row: TypeId,
+    sent: Arguments<'_>,
+    received: Arguments<'_>,
     event: &Datum,
 ) -> Result<Datum, Refusal> {
     let (TypeDef::Row { fields }, Value::Record(values)) =
-        (&provider.types[row.0 as usize], &*event.value)
+        (&provider.types[received.row.0 as usize], &*event.value)
     else {
         return Err(Refusal::InvalidInput);
     };
-    let mut normalized = None;
+    let mut record = PlanTable::new();
+    for (&id, value) in values {
+        let slot = sent.slot(FieldId(id), &received);
+        record.insert(slot.ok_or(Refusal::InvalidInput)?.0, value.clone());
+    }
     for (id, field) in fields {
-        if field.optional && !values.contains_key(&id.0) {
-            normalized
-                .get_or_insert_with(|| values.clone())
-                .insert(id.0, Datum::new(Value::Undefined, event.label.clone()));
+        if field.optional && !record.contains_key(&id.0) {
+            record.insert(id.0, Datum::new(Value::Undefined, event.label.clone()));
         }
     }
-    Ok(match normalized {
-        Some(record) => Datum::new(Value::Record(record), event.label.clone()),
-        None => event.clone(),
-    })
+    Ok(Datum::new(Value::Record(record), event.label.clone()))
 }
 
 /// A typed reference resolved by the host at the current snapshot.
@@ -90,11 +93,9 @@ impl Member {
         let handler = reader
             .member_verb(*interface, *verb, provider)
             .map_err(|_| Refusal::Refused)?;
-        let mut argument = member_argument(
-            provider,
-            provider.handlers[&handler].argument_row_type,
-            event,
-        )?;
+        let sent = Arguments::required(reader, *interface, *verb).ok_or(Refusal::Refused)?;
+        let received = Arguments::received(provider, handler).ok_or(Refusal::Refused)?;
+        let mut argument = member_argument(provider, sent, received, event)?;
         let selection = crate::cfc::join(labels, &send.label, &target.label)?;
         argument.label = crate::cfc::join(labels, &selection, &event.label)?;
         Ok((handler, argument))
