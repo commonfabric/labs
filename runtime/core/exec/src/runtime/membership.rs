@@ -101,12 +101,7 @@ impl World {
                     self.withheld.read_instance(id);
                     (None, None)
                 }
-                // An instance that could not be read holds only failed values.
-                None if self
-                    .member_values
-                    .iter()
-                    .any(|((member, _, _), value)| member == id && !value.failed()) =>
-                {
+                None if self.member_values.keys().any(|(member, _, _)| member == id) => {
                     (session.viewer_role, None)
                 }
                 _ => (None, None),

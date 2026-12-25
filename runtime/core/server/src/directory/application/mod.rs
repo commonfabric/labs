@@ -4,7 +4,9 @@
 mod compose;
 pub use compose::Child;
 pub(in crate::directory) use compose::{Attempt, Blocked, Ended};
-pub(crate) use compose::{Program, Trail, passed_on, unavailable_instance, unavailable_member};
+pub(crate) use compose::{
+    Program, Trail, passed_on, unavailable_instance, unavailable_member, unavailable_members,
+};
 pub use inputs::attach;
 mod context;
 mod demand;
