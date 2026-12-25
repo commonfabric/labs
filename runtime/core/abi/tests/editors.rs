@@ -5,6 +5,7 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 #[path = "../../exec/tests/client/list.rs"]
+#[expect(dead_code, reason = "This test sends no change of the list.")]
 mod list;
 
 use commonfabric_core_abi::{Core, encode_first};
@@ -121,9 +122,14 @@ fn a_painted_row_has_a_place_and_an_unknown_one_has_none() {
 }
 
 #[test]
-fn a_shown_instance_is_reached_through_the_slot_that_shows_it() {
+fn a_nested_pattern_is_reached_through_the_instance_that_a_list_shows() {
     let (plan, first) = list::list();
     let mut core = painted(&plan, &first);
-    let places = locate(&mut core, 0..64);
-    assert!(places.iter().flatten().any(|place| place.steps == 1));
+    // The core numbers the instances that slots show from here on.
+    let places = locate(&mut core, 1 << 31..(1 << 31) + 8);
+    let shown: Vec<_> = (places.iter().flatten())
+        .map(|place| (place.instance[0], place.steps))
+        .collect();
+    // The list shows the instances 11 and 12. The first one applies a pattern.
+    assert_eq!(shown, [(11, 0), (11, 1), (12, 0)]);
 }
