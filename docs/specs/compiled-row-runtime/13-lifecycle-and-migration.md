@@ -410,9 +410,11 @@ source with the plan.
 
   The first two cases end with the changes 6.1, 7.3 and 11.6a of [this
   plan](../../plans/runtime-layers/README.md), which remove the settings and
-  the rules. One loss is left. The replacement map of a deprecated lineage
-  names the release's plan (FOLLOW-57), so a space whose plan the server has
-  replaced does not take the lineage that the map names.
+  the rules.
+
+  The replacement map of a deprecated lineage names the release's plan
+  (FOLLOW-57). It also takes effect where the server has compiled that release
+  again.
 
   In this build, writer lists and stored values lose nothing. A writer list
   names only handlers of its own plan, by numbers that the lock keeps, and the

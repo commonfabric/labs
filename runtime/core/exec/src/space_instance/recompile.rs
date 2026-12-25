@@ -95,6 +95,15 @@ impl super::SpaceInstance {
         }))
     }
 
+    /// The plan whose source this space's host compiled to get `running`, or
+    /// the plan of `running` itself. A publisher's statement names that plan.
+    pub fn compiled_from(&self, running: &Saved) -> PlanHash {
+        let mut versions = self.admin.newest_first(running.lineage);
+        versions
+            .find(|saved| saved.actor != HOST)
+            .map_or(running.plan_hash, |saved| saved.plan_hash)
+    }
+
     /// Whether this space's host has replaced the plan of `running` before. The
     /// space has gone back to it since then.
     pub fn replaced_by_host(&self, running: &Saved) -> bool {

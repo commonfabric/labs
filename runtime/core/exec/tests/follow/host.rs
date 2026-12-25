@@ -676,7 +676,7 @@ fn t_follow_15_pairs_only_the_signed_sinks_and_verbs() {
     };
     assert!(
         origin
-            .replacement(review, NOW, Apply::Auto, &old, &target, &next)
+            .replacement(review, NOW, Apply::Auto, (&old, old.hash()), &target, &next)
             .is_none()
     );
     assert!(
@@ -685,7 +685,7 @@ fn t_follow_15_pairs_only_the_signed_sinks_and_verbs() {
                 review,
                 NOW,
                 Apply::Owner(SECOND, store.members()),
-                &old,
+                (&old, old.hash()),
                 &target,
                 &next
             )
@@ -694,13 +694,23 @@ fn t_follow_15_pairs_only_the_signed_sinks_and_verbs() {
     assert!(
         publication(&[&first, &deprecate(99)])
             .unwrap()
-            .replacement(f, NOW, Apply::Auto, &old, &target, &next)
+            .replacement(f, NOW, Apply::Auto, (&old, old.hash()), &target, &next)
             .is_none()
     );
     let map = origin
-        .replacement(f, NOW, Apply::Auto, &old, &target, &next)
+        .replacement(f, NOW, Apply::Auto, (&old, old.hash()), &target, &next)
         .unwrap();
     assert_eq!(map.actor(), OWNER);
+    // The server can have compiled the source of the release again.
+    let mut other = a.clone();
+    other.types.push(TypeDef::Bool);
+    let other = verify_plan(&other).unwrap();
+    let replacement = |released| {
+        let running = (&other, released);
+        origin.replacement(f, NOW, Apply::Auto, running, &target, &next)
+    };
+    assert!(replacement(other.hash()).is_none());
+    assert_eq!(replacement(old.hash()).unwrap().evidence(), map.evidence());
     let sinks = BTreeMap::from([(EffectId(1), "bound"), (EffectId(2), "ignored")]);
     for on in [false, true] {
         assert_eq!(matches(map.evidence(), &old, &next, OWNER, on), on);
@@ -930,12 +940,12 @@ fn different_publisher_and_pointers_wait_for_an_owner() {
     let apply = || Apply::Owner(SECOND, store.members());
     assert!(
         pointer
-            .replacement(f, NOW, apply(), &old, &target, &next)
+            .replacement(f, NOW, apply(), (&old, old.hash()), &target, &next)
             .is_none()
     );
     assert!(
         mapped
-            .replacement(f, NOW, Apply::Auto, &old, &target, &next)
+            .replacement(f, NOW, Apply::Auto, (&old, old.hash()), &target, &next)
             .is_none()
     );
     assert!(
@@ -944,7 +954,7 @@ fn different_publisher_and_pointers_wait_for_an_owner() {
                 f,
                 NOW,
                 Apply::Owner(OWNER, store.members()),
-                &old,
+                (&old, old.hash()),
                 &target,
                 &next
             )
@@ -952,7 +962,7 @@ fn different_publisher_and_pointers_wait_for_an_owner() {
     );
     assert_eq!(
         mapped
-            .replacement(f, NOW, apply(), &old, &target, &next)
+            .replacement(f, NOW, apply(), (&old, old.hash()), &target, &next)
             .unwrap()
             .actor(),
         SECOND

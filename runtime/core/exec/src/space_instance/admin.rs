@@ -347,12 +347,16 @@ impl Administration {
     /// Whether an editor who read `revision` knows the source that runs. What
     /// the host has installed since then has the same source (LIFE-90).
     fn holds_revision(&self, lineage: LineageId, revision: u64) -> bool {
-        let versions = self.versions.get(&lineage).into_iter().flatten();
-        // An entry without a version is a removal, which ends the search.
-        let mut newest_first = versions.rev().map_while(|(_, saved)| *saved);
-        newest_first
+        self.newest_first(lineage)
             .find(|saved| saved.actor != HOST || saved.revision <= revision)
             .is_some_and(|saved| saved.revision == revision)
+    }
+
+    /// The versions of `lineage` since it was last installed, newest first.
+    pub(super) fn newest_first(&self, lineage: LineageId) -> impl Iterator<Item = Saved> + '_ {
+        let versions = self.versions.get(&lineage).into_iter().flatten();
+        // An entry without a version is a removal.
+        versions.rev().map_while(|(_, saved)| *saved)
     }
 
     pub(super) fn running(&self) -> impl Iterator<Item = Saved> + '_ {
