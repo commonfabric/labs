@@ -831,24 +831,25 @@ impl Machine<'_, '_, '_> {
         self.add_evidence(datum, evidence)
     }
 
-    /// The authorship that a firing passes on with a value it stores (LABEL-108).
-    /// A person's own event writes under its own name instead.
-    fn passed_authorship(&self, value: &Datum) -> Step<Vec<IntegrityAtom>> {
+    /// The claims about one value that a firing passes on with a value it stores
+    /// (LABEL-108): who wrote it, and who gave it by a press (LABEL-129). A
+    /// person's own event writes under its own name instead.
+    fn passed_claims(&self, value: &Datum) -> Step<Vec<IntegrityAtom>> {
         if self.environment.origin != EventOrigin::Engine {
             return Ok(vec![]);
         }
         Ok(Self::resolve(self.labels, &written(value).label)?
             .integrity()
             .iter()
-            .filter(|atom| atom.is_authorship())
+            .filter(|atom| atom.is_of_one_value())
             .cloned()
             .collect())
     }
 
-    /// What a stored value keeps of the claims that it arrived with: the authors
-    /// that a firing passes on, and the mark of a text that a person entered.
+    /// What a stored value keeps of the claims that it arrived with: those that a
+    /// firing passes on, and the mark of a text that a person entered.
     fn passed_on(&self, value: &Datum) -> Step<Vec<IntegrityAtom>> {
-        let mut kept = self.passed_authorship(value)?;
+        let mut kept = self.passed_claims(value)?;
         let written = written(value);
         if matches!(*written.value, Value::Text(_)) {
             kept.extend(

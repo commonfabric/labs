@@ -77,7 +77,7 @@ pub use links::{LinkResolver, LinkWindow};
 mod projection;
 pub(crate) use projection::restore_editor;
 mod provider;
-pub(crate) use provider::{Handles, Provider, wished_handles};
+pub(crate) use provider::{Handles, Provider, readable_field, wished_handles};
 mod text;
 pub(crate) use text::Checked;
 pub(crate) use text::PublishedText;
@@ -441,7 +441,7 @@ pub(crate) fn adds_class(label: &FactoredLabel, reviewed: bool) -> bool {
     has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
         || match has(|atom| matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })) {
             true => reviewed,
-            false => has(IntegrityAtom::is_authorship),
+            false => has(IntegrityAtom::is_of_one_value),
         }
 }
 
@@ -967,7 +967,7 @@ fn row_classes(row: &image::Row) -> impl Iterator<Item = u32> + '_ {
         .filter(|&id| id != 0)
 }
 
-fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
+pub(crate) fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
     if id == 0 {
         return Ok(Label::default());
     }
@@ -1115,6 +1115,21 @@ impl BrowserBindings {
             "event"
         };
         report(Some(hash), view, phase, "evaluate", error);
+    }
+
+    /// Whether a page of this session shows `instance` through plan `hash`.
+    fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
+        self.peers.get(&id).is_some_and(|peer| {
+            peer.demand.values().any(|d| {
+                d.subscription.instance == instance && d.subscription.plan == hash
+                    || d.applied.get(&Id::from_bytes(instance)) == Some(&hash)
+                    || d.children.contains(&hash)
+                        && self.assets.installed_plan(hash).is_some_and(|asset| {
+                            self.configured_state(asset.installed.verified().header.lineage)
+                                .is_some_and(|state| state.owner == instance)
+                        })
+            })
+        })
     }
 
     fn evaluate(
@@ -1464,6 +1479,9 @@ impl BrowserBindings {
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let allocations = Default::default();
+        // A program can send the number of a control that no page showed it.
+        let shown = request.message.plan.map_or(verified.hash(), PlanHash);
+        let from_view = self.mounted(actor.id, request.target.instance, shown);
         let mut evaluator = Evaluator::new(
             &verified,
             world,
@@ -1477,8 +1495,7 @@ impl BrowserBindings {
         }
         if rule.is_none() {
             evaluator.origin = EventOrigin::Session;
-            // A call that names an export runs in the directory writer.
-            evaluator.from_view = true;
+            evaluator.from_view = from_view;
         }
         evaluator.allocations = Some(&allocations);
         evaluator.session_inputs = Some(&values);
@@ -3882,18 +3899,7 @@ impl ExecSpaceCore {
     }
 
     pub(crate) fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
-        self.bindings.peers.get(&id).is_some_and(|peer| {
-            peer.demand.values().any(|d| {
-                d.subscription.instance == instance && d.subscription.plan == hash
-                    || d.applied.get(&Id::from_bytes(instance)) == Some(&hash)
-                    || d.children.contains(&hash)
-                        && self.assets.installed_plan(hash).is_some_and(|asset| {
-                            self.bindings
-                                .configured_state(asset.installed.verified().header.lineage)
-                                .is_some_and(|state| state.owner == instance)
-                        })
-            })
-        })
+        self.bindings.mounted(id, instance, hash)
     }
 
     /// A review binds the root template and its session controls to the
@@ -4609,9 +4615,16 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 );
                 // The class of a field decides the class of an index, so a second
                 // run can name another one. More runs would only repeat it.
-                if resources.worlds.new_classes.is_empty() || runs == 3 {
-                    resources.worlds.new_classes.clear();
+                if resources.worlds.new_classes.is_empty() {
                     break result?;
+                }
+                if runs == 3 {
+                    resources.worlds.new_classes.clear();
+                    let refused = refused(ReasonClass::Policy);
+                    break EventOverlay::new(EventOutcome::Invocation {
+                        receipt: Box::new(receipt(request, generation, refused)),
+                        applied: false,
+                    });
                 }
                 runs += 1;
             };

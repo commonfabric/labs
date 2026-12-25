@@ -237,13 +237,12 @@ async fn t_label_42_an_event_of_a_session_without_a_page_has_no_mark() {
     Open::committed(&mut session, 1).await;
     open.check(1, url, false).await;
 
-    // Only a control of the page can name the handler of another control.
+    // The number of a control does not show that the session has its page. The
+    // person may write the text, so it is stored without the mark.
+    let url = "https://example.org/sent-as-a-control";
     open.send(&mut session, "entry#note", url, 2).await;
-    let outcomes = Open::outcomes(&mut session, 1).await;
-    assert!(
-        !matches!(outcomes[..], [Outcome::Committed { .. }]),
-        "{outcomes:?}"
-    );
+    Open::committed(&mut session, 1).await;
+    open.check(1, url, false).await;
     drop(session);
     server.stop().await;
 }

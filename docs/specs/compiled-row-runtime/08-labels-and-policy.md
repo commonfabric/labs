@@ -358,6 +358,21 @@ Checks run in four places:
   asymmetric signature verified through `@commonfabric/identity`. A keyed
   hash is called a keyed hash, and the holders of its key are named as
   trusted.
+- **LABEL-129.** `PromptSlotBound` in the integrity of a text is the evidence
+  that a person gave this text by a press. It names the person, the control, the
+  event of the press and the digest of the text. The interface section of a plan
+  can list the text fields in which the press of a control leaves this evidence
+  (`commands`). A server opens a space that has such a text, and runs a plan
+  that has such a list. Neither is made yet: the compiler writes no list, and no
+  press leaves the evidence.
+  The evidence is a claim about one value, as authorship is. An unchanged copy
+  that a firing writes keeps it (LABEL-108), and any other value and a join do
+  not. It adds no reader of the text. It goes to another space or server with
+  the rest of the label. It does not go to a harness: a press counts only for
+  the run that it started, and the request of a run does not say which press
+  that is. A harness that gets it takes no text as a command because of it.
+  [specs#169](https://github.com/commonfabric/specs/pull/169) proposes when the
+  text of a press is a command.
 - **LABEL-110.** When evaluating exchange rules and policy clauses that
   name a space, the kernel generates the `HasRole` point fact (`reader` or
   higher under
@@ -656,13 +671,17 @@ timing the engine reports, and an audit record.
   A text counts as entered when it arrives: the event comes from a binding of a
   page that the server gave to the person's own session, and every binding of
   that handler fills the field with the text of a text control. A call by the
-  handler's export identifier, an agent's event, the message of a guest frame
-  and a value that the session kept mark nothing. A check, a loop, a helper or a
+  handler's export identifier, an event of a session that shows no page of the
+  instance, an agent's event, the message of a guest frame and a value that the
+  session kept mark nothing. The server cannot tell a page from a program that
+  signs in with the person's key and asks for that page. A check, a loop, a helper or a
   choice passes the text on with this evidence, and adds the limits of what
   decided it (LABEL-116). A text that an operation computes does not have it,
   except where LABEL-120 keeps it. A space stores the evidence with each
   combination of readers and authors that a field has. A branch adds no such
-  combination and stores the text without the evidence instead.
+  combination. If the space lacks it, the branch stores the text without the
+  evidence. When a branch is merged, a handler that is also exported marks
+  nothing, because the log does not say whether a page called it.
 
   Open problem: a control can show a text that the pattern gave it. If the
   person sends that text on, it counts as entered, although code may have

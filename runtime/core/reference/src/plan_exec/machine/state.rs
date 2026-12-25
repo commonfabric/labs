@@ -452,9 +452,9 @@ impl Machine<'_, '_, '_> {
             }
             evidence.extend(claim);
         }
-        // LABEL-108, LABEL-109. A firing passes on what its people wrote, and a
-        // stored text keeps the mark that a person entered it. An optional
-        // field, or one of several types, wraps the value.
+        // LABEL-108, LABEL-109, LABEL-129. A firing passes on who wrote a value and
+        // who gave it by a press, and a stored text keeps the mark that a person
+        // entered it. An optional field, or one of several types, wraps the value.
         let mut written = value;
         while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
             written = inner;
@@ -467,7 +467,7 @@ impl Machine<'_, '_, '_> {
                 .integrity()
                 .iter()
                 .filter(|atom| {
-                    firing && atom.is_authorship() || text && links::is_direct_event(atom)
+                    firing && atom.is_of_one_value() || text && links::is_direct_event(atom)
                 })
                 .cloned(),
         );
@@ -809,10 +809,11 @@ impl Machine<'_, '_, '_> {
         };
         let previous = self.labels.resolve(previous)?.integrity();
         let replacement = self.labels.resolve(replacement)?.integrity();
-        // What names a writer, and transformations, belong to the previous value.
-        // A declared floor can require evidence for its replacement.
+        // What names a writer or a press, and transformations, belong to the
+        // previous value. A declared floor can require evidence for its replacement.
         Ok(previous.iter().all(|atom| {
-            atom.names_writer()
+            atom.is_of_one_value()
+                || links::is_direct_event(atom)
                 || matches!(atom, IntegrityAtom::TransformedBy(_))
                 || replacement.binary_search(atom).is_ok()
         }))

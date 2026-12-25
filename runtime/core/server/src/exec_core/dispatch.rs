@@ -260,12 +260,14 @@ impl Edits {
         // A row that refers to a new class is never committed, so any number
         // stands for it until the loop has found the others.
         let new = RefCell::new(Vec::<FactoredLabel>::new());
+        let incomplete = std::cell::Cell::new(false);
         let find = |shape: &FactoredLabel, admitted: bool| {
             labels.find_class(shape).or_else(|| {
                 let mut new = new.borrow_mut();
                 if admitted && !new.contains(shape) {
                     new.push(shape.clone());
                 }
+                incomplete.set(admitted);
                 admitted.then_some(0)
             })
         };
@@ -351,6 +353,7 @@ impl Edits {
             {
                 row.issuer = Some(actor.principal.0);
             }
+            incomplete.set(false);
             row.labels.existence = resolve(&data.existence)?;
             row.occurrence = world
                 .row_order
@@ -458,9 +461,12 @@ impl Edits {
             if session_only {
                 continue;
             }
-            index_classes(&mut row, &plan.relations[&r], labels, |shape| {
-                find(shape, true)
-            })?;
+            // The label of an index follows from the classes of the fields.
+            if !incomplete.get() {
+                index_classes(&mut row, &plan.relations[&r], labels, |shape| {
+                    find(shape, true)
+                })?;
+            }
             result.upserts.push((k, row));
         }
         for entry in self.text {
@@ -744,11 +750,16 @@ impl Transaction<'_, '_> {
             participants.insert(destination, target);
             pending.extend(sends(destination, next));
         }
-        for ((_, hash), participant) in participants {
+        let mut new = Vec::new();
+        for ((_, hash), Participant { projection, edits }) in participants {
             let plan = host.assets.entries[&hash].installed.verified();
-            participant
-                .edits
-                .persist(self, plan.executable(), &participant.projection, result)?;
+            match edits.persist(self, plan.executable(), &projection, result) {
+                Ok(()) => {}
+                Err(error) => new.extend(error.downcast::<NewClasses>()?.0),
+            }
+        }
+        if !new.is_empty() {
+            return Err(NewClasses(new).into());
         }
         Ok(None)
     }
