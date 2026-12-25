@@ -1183,10 +1183,13 @@ pub(crate) fn mapped_edit(
         return Err(ReasonClass::Invalid);
     };
     let history = world.text.get(address).ok_or(ReasonClass::Invalid)?;
-    let prior = history.since(base).map_err(|error| match error {
-        commonfabric_core_ir::collaborative::Error::Stale => ReasonClass::Expired,
-        _ => ReasonClass::Invalid,
-    })?;
+    let prior = history
+        .edits
+        .get(
+            base.checked_sub(history.floor)
+                .ok_or(ReasonClass::Expired)? as usize..,
+        )
+        .ok_or(ReasonClass::Invalid)?;
     let units = previous.to_utf16();
     let len = prior.first().map_or(units.len() as u32, Edit::input_len);
     let edit = Edit::new(len, changes)

@@ -699,9 +699,8 @@ impl Read<'_> {
                 demand.cache.park();
                 commonfabric_core_store::measure::add(&commonfabric_core_store::measure::PARKS, 1);
             }
-            let edits = mode == ProjectionMode::Reference;
             self.store
-                .read_accounted(|s| projection.restore_text(plan, self.labels, s, edits))?;
+                .read_accounted(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
         }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;

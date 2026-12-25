@@ -3142,17 +3142,6 @@ impl Execution<'_> {
             }
             Ok(Some(result))
         };
-        let text_edits = |address: &commonfabric_core_exec::runtime::collaborative::Address,
-                          version: u64| {
-            use commonfabric_core_store::sequencer::text;
-            let field = super::text_field(plan, address);
-            let edits = self
-                .reader
-                .borrow_mut()
-                .read(|s| text::since(s, field, version));
-            let edits = edits.ok()?.ok()?;
-            Some(edits.into_iter().map(|kept| kept.edit).collect())
-        };
         let trigger;
         let mut evaluator = Evaluator::new(
             &verified,
@@ -3184,7 +3173,6 @@ impl Execution<'_> {
         if recompute || !seeks.is_empty() {
             evaluator.seek = Some(&seek);
         }
-        evaluator.text_edits = Some(&text_edits);
         let allocations = Default::default();
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input

@@ -3,7 +3,7 @@
 use super::*;
 use crate::runtime::{
     PositionBinding, Reference, TextBinding,
-    collaborative::{Address, TextWrite, map_position},
+    collaborative::{Address, TextWrite},
     numeric,
 };
 use commonfabric_core_ir::collaborative::{Change, Edit};
@@ -171,33 +171,20 @@ impl Machine<'_, '_, '_> {
         } else {
             let count = if op == LibraryOpId::TEXT_RANGE { 2 } else { 1 };
             let base = rest.get(count).map(integer).transpose()?.unwrap_or(version);
-            if base > version {
-                return Err(Failure::invalid_value());
-            }
-            let read;
-            let edits = if base < committed {
-                let state = state.ok_or_else(Failure::invalid_value)?;
-                let edits = if let Some(from) = self.environment.text_edits
-                    && state.omits(base)
-                {
-                    read = from(&address, base).ok_or_else(Failure::invalid_value)?;
-                    if read.len() as u64 != committed - base {
-                        return Err(Failure::invalid_value());
-                    }
-                    &read[..]
-                } else {
-                    state.since(base).map_err(|_| Failure::invalid_value())?
-                };
-                self.charge((edits.len() * count) as u64)?;
-                edits
-            } else {
-                &[]
-            };
             let mut fields = PlanTable::new();
             let mut prior = 0;
             for (i, arg) in rest[..count].iter().enumerate() {
-                let mut n =
-                    map_position(edits, offset(arg)?).map_err(|_| Failure::invalid_value())?;
+                let mut n = offset(arg)?;
+                if base > version {
+                    return Err(Failure::invalid_value());
+                }
+                if base < committed {
+                    let state = state.ok_or_else(Failure::invalid_value)?;
+                    self.charge(state.edits.len() as u64)?;
+                    n = state
+                        .position(base, n)
+                        .map_err(|_| Failure::invalid_value())?;
+                }
                 for edit in &pending[base.saturating_sub(committed) as usize..] {
                     self.charge(1 + edit.changes().len() as u64)?;
                     n = edit

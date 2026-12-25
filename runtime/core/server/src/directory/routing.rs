@@ -6663,9 +6663,6 @@ pub(super) mod tests {
         lifecycle::{Deployment, open_bytes},
         protocol::{Outcome, SubscribeMessage, ViewWindow},
     };
-    use commonfabric_core_abi::collaborative::{
-        Action, Delivery, Editor, Request as Control, Selection, Update,
-    };
     use commonfabric_core_abi::session::{ClientKind, Open};
     use commonfabric_core_exec::space_instance::{Genesis, SpaceInstance};
     use commonfabric_core_identity::SigningKey;
@@ -11875,21 +11872,6 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         Ok(known)
     }
 
-    const LISTED_EDITOR: &str = r#"
-import {handler,pattern,UI,type Default,type PatternState,type PerUser,type Text} from "@commonfabric/pattern-language";
-interface Item { name: string }
-interface ListState { body: Default<Text,"">; items: Default<Item[],[]>; latest?: PerUser<Item> }
-const add = handler<{ value: string },ListState>(({ value },s)=>{
-    for (let n = 0; n < 40; n += 1) s.items.push({ name: value });
-    s.latest = s.items.at(-1);
-});
-export const Listed = pattern((s: PatternState<ListState>) => ({
-    add: add(s),
-    latest: s.latest?.name,
-    [UI]: <div><cf-code-editor $value={s.body} />{s.items.map((item) => <p>{item.name}</p>)}</div>
-}));
-"#;
-
     const CONFIDENTIAL_EDITOR: &str = r#"
 import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type Text} from "@commonfabric/pattern-language";
 type SecretText = Confidential<Default<Text,"">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
@@ -12570,22 +12552,14 @@ export const Page = pattern((s: PatternState<PageState>) => ({
         subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 5)
     }
 
-    /// Opens a page of `source` and gives its first editor.
-    fn with_editor(
-        source: &str,
-        visit: impl FnOnce(
-            &Shared,
-            &mut Turn,
-            &Arc<Peer>,
-            &mut DeliveryQueue,
-            &super::super::views::InstancePlan,
-            SpaceId,
-            Editor,
-        ) -> HostResult<()>,
-    ) -> HostResult<()> {
+    fn check_editor_stream(source: &str) -> HostResult<()> {
+        use commonfabric_core_abi::collaborative::{
+            Action, Delivery, Editor, Request as Control, Update,
+        };
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, mut peer, mut output) = connect(&host);
         Arc::get_mut(&mut peer).unwrap().engine = true;
+        use commonfabric_core_protocol::presence::{Channel, Owner};
         connect_presence(&peer);
         let root = tempfile::tempdir()?;
         let directory = super::super::Directory::open(
@@ -12609,106 +12583,6 @@ export const Page = pattern((s: PatternState<PageState>) => ({
             hole: holes.first_key_value().unwrap().0.0,
         };
         subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view.0, 1)?;
-        visit(
-            shared,
-            &mut turn,
-            &peer,
-            &mut output,
-            &plan,
-            instance,
-            editor,
-        )
-    }
-
-    #[test]
-    fn a_caret_reads_no_row_of_a_list() -> HostResult<()> {
-        with_editor(
-            LISTED_EDITOR,
-            |shared, turn, peer, output, plan, instance, editor| {
-                let id = turn.id;
-                let mut serve = |request| -> HostResult<Vec<Vec<u8>>> {
-                    shared.serve(
-                        &mut turn.slot,
-                        peer,
-                        request,
-                        Default::default(),
-                        Default::default(),
-                        Default::default(),
-                        &mut false,
-                    )?;
-                    Ok(std::iter::from_fn(|| output.try_recv().ok())
-                        .map(|packet| packet.0.to_vec())
-                        .collect())
-                };
-                let control = |action| Request::Editor(Control { editor, action });
-                serve(control(Action::Snapshot))?;
-                serve(control(Action::Join))?;
-                let mut moves = vec![];
-                for n in 1..=2 {
-                    let caret = Selection {
-                        version: 0,
-                        from: 0,
-                        to: 0,
-                        name: vec![n],
-                    };
-                    let before = crate::exec_core::DECODED.get();
-                    let sent = serve(control(Action::Publish(caret)))?;
-                    moves.push(crate::exec_core::DECODED.get() - before);
-                    let updates = sent
-                        .iter()
-                        .filter_map(|bytes| Some(Delivery::decode(bytes)?.update))
-                        .collect::<Vec<_>>();
-                    assert_eq!(
-                        updates,
-                        [Update::Presence {
-                            admitted: true,
-                            records: vec![],
-                        }]
-                    );
-                    // The second caret moves beside a list of forty rows, one of
-                    // which the page's own state refers to.
-                    let sent = serve(Request::View(
-                        ClientMessage::Event(crate::protocol::EventMessage {
-                            space: id.to_vec(),
-                            instance: instance.to_vec(),
-                            handler: plan.plan.handlers.keys().next().unwrap().0,
-                            plan: Some(plan.hash.0),
-                            session_values: vec![],
-                            ..setter_message(n as u8, "row")
-                        }),
-                        Default::default(),
-                    ))?;
-                    assert!(sent.iter().any(|bytes| {
-                        FrameMessage::decode_batch(bytes).is_ok_and(|(frame, _)| {
-                            let mut outcomes = frame.outcomes.iter();
-                            outcomes.any(|o| matches!(o.kind, Outcome::Committed { .. }))
-                        })
-                    }));
-                }
-                assert_ne!(moves[0], 0);
-                if !crate::exec_core::cursor::check_loads() {
-                    assert_eq!(moves[0], moves[1]);
-                }
-                Ok(())
-            },
-        )
-    }
-
-    fn check_editor_stream(source: &str) -> HostResult<()> {
-        with_editor(source, visit_editor_stream)
-    }
-
-    fn visit_editor_stream(
-        shared: &Shared,
-        turn: &mut Turn,
-        peer: &Arc<Peer>,
-        output: &mut DeliveryQueue,
-        plan: &super::super::views::InstancePlan,
-        instance: SpaceId,
-        editor: Editor,
-    ) -> HostResult<()> {
-        use commonfabric_core_protocol::presence::{Channel, Owner};
-        let id = turn.id;
         let has_caret = || {
             peer.presence_reads
                 .lock()
@@ -12725,7 +12599,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({
         let mut request = |editor, action| -> HostResult<Update> {
             shared.serve(
                 &mut turn.slot,
-                peer,
+                &peer,
                 Request::Editor(Control { editor, action }),
                 Default::default(),
                 Default::default(),
@@ -12783,7 +12657,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({
         for (event, valid) in [(wrong, false), (message.clone(), true)] {
             shared.serve(
                 &mut turn.slot,
-                peer,
+                &peer,
                 Request::View(ClientMessage::Event(event), Default::default()),
                 Default::default(),
                 Default::default(),

@@ -163,9 +163,6 @@ pub(super) struct Projection {
     inputs: BrowserPolicy,
     grants: (usize, usize),
     time: u64,
-    // The only field with a value, if this world serves one editor. The other
-    // rows are then those of the inputs, without fields.
-    only: Option<(RelationId, FieldId)>,
 }
 
 pub(super) fn load(store: &Store) -> HostResult<MemoryImage> {
@@ -592,8 +589,6 @@ impl ProjectionScan<'_> {
 thread_local! {
     /// How often this thread loaded the rows of a page.
     pub(super) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many rows this thread decoded for readers of a space.
-    pub(crate) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn loaded_relations(plan: &ExecutablePlan, root: &image::Root) -> BTreeSet<RelationId> {
@@ -1016,40 +1011,8 @@ impl Worlds {
         root: &image::Root,
         overlay: Option<&OverlayView>,
     ) -> HostResult<Projected<'a>> {
-        self.project_only(verified, viewer, policy, labels, root, overlay, None)
-    }
-
-    /// Whether this holds the rows of a page that `actor` has open.
-    pub(super) fn holds(
-        &self,
-        plan: &ExecutablePlan,
-        instance: [u8; 32],
-        actor: ActingSession,
-    ) -> bool {
-        let session = columns::session_local(plan).then_some(actor.id);
-        let key = (plan.header.lineage, instance, actor.principal.0);
-        self.entries.contains_key(&(key, session))
-    }
-
-    /// Projects the rows of the inputs alone, with one field of them, or every
-    /// row if `only` names no field. The rows of a list are not read for a
-    /// field, and neither are the targets of the fields left out.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn project_only<'a, 'r, 'store: 'r>(
-        &'a mut self,
-        verified: &commonfabric_core_exec::VerifiedPlan<'a>,
-        viewer: impl Into<columns::Viewer<'r, 'store>>,
-        policy: &BrowserPolicy,
-        labels: &LabelStore,
-        root: &image::Root,
-        overlay: Option<&OverlayView>,
-        only: Option<(RelationId, FieldId)>,
-    ) -> HostResult<Projected<'a>> {
         let plan = verified.executable();
-        let mut loaded = loaded_relations(plan, root);
-        if only.is_some() {
-            loaded.retain(|r| policy.inputs.values().any(|input| input.relation == *r));
-        }
+        let loaded = loaded_relations(plan, root);
         let viewer = viewer.into();
         let reader = &viewer.reader;
         let cache_key = (plan.header.lineage, policy.instance, reader.principal.0);
@@ -1072,7 +1035,6 @@ impl Worlds {
         entry.inputs.time = policy.time;
         entry.inputs.position.grants = policy.position.grants;
         let mut rebuild = entry.head != head
-            || entry.only != only
             || entry.loaded != loaded
             || entry.dirty.iter().any(|(k, _)| {
                 entry.activated.contains(&k.relation) || entry.inspected.contains_key(&k.relation)
@@ -1160,7 +1122,6 @@ impl Worlds {
                 plan: Some(verified.hash()),
                 session,
                 loaded,
-                only,
                 head,
                 dirty: std::mem::take(&mut entry.dirty),
                 ..Default::default()
@@ -1407,19 +1368,9 @@ impl Projection {
         plan: &ExecutablePlan,
         policy: &BrowserPolicy,
         labels: &LabelStore,
-        mut changed: Vec<ConfirmedRow>,
+        changed: Vec<ConfirmedRow>,
         incremental: bool,
     ) -> HostResult<()> {
-        #[cfg(test)]
-        DECODED.set(DECODED.get() + changed.len());
-        if let Some(only) = self.only {
-            for ConfirmedRow { relation, row } in &mut changed {
-                let kept = |field: &u32| only == (*relation, FieldId(*field));
-                row.fields.retain(|field, _| kept(field));
-                row.field_labels.retain(|field, _| kept(field));
-                row.reference_labels.retain(|field, _| kept(field));
-            }
-        }
         for row in &changed {
             if incremental && plan.relations[&row.relation].scope != Scope::PerSpace {
                 self.local_classes

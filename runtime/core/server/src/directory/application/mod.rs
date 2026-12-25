@@ -587,21 +587,6 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
     }
 }
 
-/// The stored field that holds a shared text of `plan`.
-fn text_field(
-    plan: &ExecutablePlan,
-    (row, column): &commonfabric_core_exec::runtime::collaborative::Address,
-) -> commonfabric_core_store::sequencer::text::Field {
-    commonfabric_core_store::sequencer::text::Field {
-        relation: RelationKey {
-            lineage: plan.header.lineage,
-            relation: row.relation,
-        },
-        row: *row.id.as_bytes(),
-        field: column.0,
-    }
-}
-
 /// During merge the sequencer owns the main writer. Only branch reads
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
@@ -1121,7 +1106,6 @@ impl Execution<'_> {
         let mut seeks = BTreeMap::new();
         let mut pending_windows = Vec::new();
         let posting_query = named.as_ref().and_then(|n| n.posting_query);
-        let text_edits = named.as_ref().is_none_or(|n| n.text_edits);
         let mut pending_search = None;
         let mut loaded = None;
 
@@ -2022,12 +2006,24 @@ impl Execution<'_> {
             }
             inputs::attach(plan, &policy, &mut world)?;
             if installed.branch.is_none() {
-                use commonfabric_core_exec::runtime::collaborative::durable;
-                for (address, history) in &mut world.text {
-                    let field = text_field(plan, address);
-                    let anchors = std::mem::take(&mut history.anchors);
-                    *history = reader.read(|s| durable::load(s, field, text_edits)).ok()?;
-                    history.anchors = anchors;
+                use commonfabric_core_store::sequencer::text;
+                for ((row, column), history) in &mut world.text {
+                    let field = text::Field {
+                        relation: RelationKey {
+                            lineage: plan.header.lineage,
+                            relation: row.relation,
+                        },
+                        row: *row.id.as_bytes(),
+                        field: column.0,
+                    };
+                    history.floor = reader.read(|s| text::floor(s, field)).ok()?;
+                    history.edits = reader
+                        .read(|s| text::since(s, field, history.floor))
+                        .ok()?
+                        .ok()?
+                        .into_iter()
+                        .map(|e| e.edit)
+                        .collect();
                 }
             }
             crate::exec_core::composition::Frame::prepare(plan, &mut world, labels).ok()?;
