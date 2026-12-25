@@ -654,7 +654,11 @@ impl<'a> Lower<'a, '_> {
             self.event_prediction(handler, h)
         };
         let argument_row_type = h.argument_row_type;
-        let mut session_reads = Set::new();
+        // The rows of a list have fields of their own.
+        let mut session_reads: Set<_> = (h.effects.reads.fields.iter())
+            .filter(|field| self.plan.relations[&field.relation].scope == Scope::PerSession)
+            .cloned()
+            .collect();
         for (param, fields) in &h.effects.reads.through_parameters {
             for slot in self.state.values() {
                 if slot.writable.as_ref() == h.state.get(param)
