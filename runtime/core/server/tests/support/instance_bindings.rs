@@ -10101,6 +10101,10 @@ async fn a_read_back_in_an_event_is_the_same_in_every_space() {
     use super::part_lookups::{Tab, paints};
 
     let (dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    // The event also stores a value that all readers of the page may see, so what it reads
+    // in the other space has to be for everyone.
+    let everyone = SpaceVerb::Grant(Subject::Everyone, Role::Reader);
+    commit(&mut owner, middle, 95, everyone).await;
     let source = r#"
 import {handler,isUnavailable,pattern,UI,type Confidential,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
@@ -10177,20 +10181,22 @@ async fn a_value_that_is_read_back_is_for_the_readers_of_both_spaces() {
         let inputs = [("card", address(&server, card))];
         let (page, lock) = made(&mut owner, near, SHOWS_A_CARD, n + 4, &inputs).await;
         let first = shows(open(&server, 1, page, &lock).await, "bound");
-        let of_card = if place == far {
-            &[1, 2, 3][..]
-        } else {
-            &[1, 5]
-        };
+        // The label names its reader and hides every other one. Readers 1, 2 and 4 can read
+        // the page, and 1, 2 and 3 or 1 and 5 the card.
+        let viewer = Atom::User(did(&id(1)));
+        let expected = if place == far { (3, 3, 2) } else { (2, 3, 1) };
         for label in bound_labels(&first) {
-            for people in [&[1, 2, 4][..], of_card] {
-                let is_theirs = |clause: &Vec<Atom>| {
-                    let mut readers = people.iter().map(|&n| Atom::User(did(&id(n))));
-                    clause.len() == people.len() && readers.all(|reader| clause.contains(&reader))
-                };
-                if !label.confidentiality.iter().any(is_theirs) {
-                    wrong.push(format!("{people:?} are missing in {label:?}"));
+            let mut clauses = label.confidentiality.clone();
+            clauses.sort_by_key(Vec::len);
+            let found = match &clauses[..] {
+                [one, other] if one.contains(&viewer) => {
+                    let common = one.iter().filter(|atom| other.contains(atom));
+                    Some((one.len(), other.len(), common.count()))
                 }
+                _ => None,
+            };
+            if found != Some(expected) {
+                wrong.push(format!("{label:?} has not the readers {expected:?}"));
             }
         }
         let ServerMessage::First(first) = open(&server, 2, page, &lock).await else {
