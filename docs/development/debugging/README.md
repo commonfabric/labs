@@ -30,5 +30,5 @@ address and first failing command with the report. Omit private keys.
    the page names no limit, test as a viewer who may read all of the view's
    rows. An open page that shows a server's limit loads again by itself when a
    row that it reads changes
-   ([CLIENT-25](../../specs/compiled-row-runtime/09-client-and-rendering.md)). A failure in the browser for another reason shows only "Core ABI call
-   failed".
+   ([CLIENT-25](../../specs/compiled-row-runtime/09-client-and-rendering.md)). A
+   failure in the browser for another reason shows only "Core ABI call failed".
