@@ -78,8 +78,10 @@ const PARTS: readonly {
   },
 ];
 
-/** The tests that drive the shell and its hosts in WebKit as well as Chrome. */
+/** The tests that drive WebKit as well as Chrome. */
 const WEBKIT = [
+  "runtime/client/src/guest/t-client-16.browser.test.ts",
+  "runtime/client/src/identity/device-key.browser.test.ts",
   "runtime/shell/test/row-entry.test.ts",
   "runtime/shell/test/row-host-browser.test.ts",
 ];
