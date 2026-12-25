@@ -5511,6 +5511,10 @@ interface State {",
             assert_eq!(app.view(1).one("cf-input").value, "", "{form}");
             assert!(!app.received(1, "Milk"), "{form}");
             assert!(!app.commands_hold(1, "Milk"), "{form}");
+            app.shutdown().await;
+        }
+    }
+}
 
 /// A condition can have readers of its own. The control shows each of them their
 /// own text, because they may read both the text and the condition.
