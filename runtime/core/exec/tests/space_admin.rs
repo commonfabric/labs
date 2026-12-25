@@ -2155,7 +2155,7 @@ fn opening_finds_retained_saves_without_decoding_their_batches() {
     );
     assert_eq!(damaged.unwrap(), 1);
     drop(db);
-    let mut reopened = f.open();
+    let reopened = f.open();
     assert_eq!(reopened.running(LINEAGE), Some(last));
     assert_eq!(
         reopened.saved_receipt(OWNER, &[1; 16]).unwrap(),
