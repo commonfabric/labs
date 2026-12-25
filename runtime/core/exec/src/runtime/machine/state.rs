@@ -497,6 +497,33 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    /// Marks the state inputs that require integrity. The instruction that uses
+    /// one tests it, however the value got there (LABEL-93). A wish with no
+    /// binding was checked when it resolved.
+    pub(super) fn mark_state(&self, id: HandlerId, slots: &mut [Slot]) -> Step<()> {
+        let (plan, world) = (self.plan, self.environment.world);
+        for (input, slot) in plan.handlers[&id].state.values().zip(slots) {
+            let def = plan.inputs.get(input).ok_or_else(Failure::invalid_plan)?;
+            if def.wish.is_none() || world.inputs.contains_key(input) {
+                slot.requires = def.requires_integrity;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tests a state input before an instruction uses it. An absent value meets
+    /// every requirement here, while a view refuses one whose label lacks the
+    /// integrity.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn check_use(&mut self, requirement: Option<PolicyId>, value: &Datum) -> Step<()> {
+        // RULING-PENDING(LABEL-93) Absence is an observation too.
+        self.branch_on()?;
+        if matches!(*value.value, Value::Undefined) {
+            return Ok(());
+        }
+        self.check_integrity(requirement, &value.label)
+    }
+
     fn check_event_field(&mut self, field: &FieldType, value: Option<&Datum>) -> Step<()> {
         let Some(value) = value else {
             return if field.optional {

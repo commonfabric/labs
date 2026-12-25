@@ -4,8 +4,8 @@ use commonfabric_core_compiler::*;
 use commonfabric_core_ir::plan::{
     Attribute, Block, Cardinality, Constant, ConstantId, EventArgument, ExecutablePlan, Exit,
     ExportName, ExportQuery, ExportQueryId, FunctionKind, Instruction, JsonShape, Literal,
-    Operation, Operator, Prediction, QueryId, Scope, SubPlanUseId, TemplateNode, Text, TypeDef,
-    TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
+    Operation, Operator, Prediction, QueryId, RefKind, Scope, SubPlanUseId, TemplateNode, Text,
+    TypeDef, TypeId, ValueId, ValueShape, WorkCounts, decode_hashed_executable,
 };
 use commonfabric_core_verify::{PlanRejection, verify_plan};
 use std::time::Duration;
@@ -2528,6 +2528,90 @@ fn child_verb_captures_only_the_compacted_handler_arguments() {
         *state,
         [(ParameterId(1), Binding::Input { input: count })].into()
     );
+}
+
+/// XSPACE-56. No member is an input of a handler, so one that the handler does
+/// not get to cannot refuse its event.
+#[test]
+fn a_handler_reads_the_members_of_an_instance_when_it_runs() {
+    use commonfabric_core_ir::plan::{LibraryOpId, Operation};
+    use std::collections::BTreeSet;
+    let (app, plan) = linked(&request(
+        r#"
+        import {pattern,handler,isSyncing,isUnavailable,UI,type Default,type InstanceRef,type JSX,
+            type PatternState} from '@commonfabric/pattern-language';
+        type Board={note:string;count:number;[UI]:JSX.Element};
+        type State={board:InstanceRef<Board>;other:InstanceRef<Board>;total:Default<number,0>;kept:Default<{board:InstanceRef<Board>}[],[]>};
+        function record(s:PatternState<State>,extra:number):void { s.total=s.board.count+extra; }
+        function size(board:InstanceRef<Board>):number { return board.count; }
+        function hidden(board:InstanceRef<Board>):boolean { return isUnavailable(board.count); }
+        function closed(board:InstanceRef<Board>):boolean { return hidden(board); }
+        const touch=handler<{},State>((_,s)=>{s.total+=1;});
+        const keep=handler<{},State>((_,s)=>{s.kept.push({board:s.board});});
+        const copy=handler<{},State>((_,s)=>{if(s.total===0) s.total=s.board.count;});
+        const add=handler<{extra:number},State>(({extra},s)=>{record(s,extra);});
+        const both=handler<{},State>((_,s)=>{s.total=s.board.count+s.board.note.length;});
+        const helped=handler<{},State>((_,s)=>{s.total=size(s.board);});
+        const ask=handler<{},State>((_,s)=>{if(s.total===0&&isUnavailable(s.board.note)) s.total=1;});
+        const waits=handler<{},State>((_,s)=>{if(!isSyncing(s.board.note)) s.total=1;});
+        const asked=handler<{},State>((_,s)=>{if(closed(s.board)) s.total=1;});
+        const filtered=handler<{},State>((_,s)=>{s.total=s.kept.filter(row=>row.board===s.board&&hidden(s.board)).length;});
+        const each=handler<{},State>((_,s)=>{for(const row of s.kept) if(isUnavailable(row.board.count)) s.total=1;});
+        const seen=handler<{},State>((_,s)=>{if(!isUnavailable(s.board[UI])) s.total=1;});
+        const second=handler<{},State>((_,s)=>{const {other}=s; if(hidden(other)) s.total=1;});
+        const either=handler<{},State>((_,s)=>{const chosen=s.total===0?s.board:s.other; if(isUnavailable(chosen.note)) s.total=1;});
+        export const App=pattern((s:PatternState<State>)=>({
+            touch:touch(s), keep:keep(s), copy:copy(s), add:add(s), both:both(s),
+            helped:helped(s), ask:ask(s), waits:waits(s), asked:asked(s), filtered:filtered(s), each:each(s), seen:seen(s),
+            second:second(s), either:either(s)
+        }));
+    "#,
+    ));
+    let mut inputs = app.updated_lock.exports.active.iter();
+    assert!(inputs.any(|(name, _)| name == "member:entry#App.board.count"));
+    for (verb, expected) in [
+        ("touch", vec![]),
+        ("keep", vec![]),
+        ("copy", vec!["count"]),
+        ("add", vec!["count"]),
+        ("both", vec!["count", "note"]),
+        ("helped", vec!["count"]),
+        // A question about a member does not read it.
+        ("ask", vec![]),
+        ("waits", vec![]),
+        ("asked", vec![]),
+        ("filtered", vec![]),
+        ("second", vec![]),
+        ("either", vec![]),
+        ("each", vec![]),
+        ("seen", vec![]),
+    ] {
+        let mut verbs = plan.interface.verbs.values();
+        let export = verbs.find(|v| v.name.current == verb.into()).unwrap();
+        let handler = &plan.handlers[&export.handler];
+        for (name, &input) in &app.updated_lock.exports.active {
+            let taken = handler.state.values().any(|id| id.0 == input);
+            assert!(!taken || !name.starts_with("member:"), "{verb} {name}");
+        }
+        let mut read = BTreeSet::new();
+        let mut pending = vec![handler.function];
+        while let Some(id) = pending.pop() {
+            let function = &plan.functions[id.0 as usize];
+            pending.extend(&function.calls);
+            function.body.operations(&mut |op| {
+                if let Operation::Library { op, .. } = op
+                    && let Some((LibraryOpId::MEMBER_VALUE, ty, field)) = op.member_parts()
+                    && let TypeDef::Reference {
+                        kind: RefKind::Instance { interface },
+                    } = plan.types[ty.0 as usize]
+                {
+                    let output = &plan.interface.requires[&interface].outputs[&field];
+                    read.insert(String::from_utf16(&output.name.current.to_utf16()).unwrap());
+                }
+            });
+        }
+        assert!(read.iter().eq(&expected), "{verb}: {read:?}");
+    }
 }
 
 #[test]
@@ -7210,7 +7294,7 @@ fn session_handlers_omit_every_kind_of_unused_input() {
 }
 
 #[test]
-fn session_handlers_keep_evaluated_reads_and_required_integrity() {
+fn session_handlers_keep_evaluated_reads_and_leave_out_unused_requirements() {
     use commonfabric_core_ir::plan::{InputId, Prediction, TemplateNode};
     let src = r#"
     import {handler,pattern,UI,type PatternState,type Default,type PerSession,type Wish,type Writable,
@@ -7219,11 +7303,10 @@ fn session_handlers_keep_evaluated_reads_and_required_integrity() {
     const set=handler<void,S>((_,s)=>{BODY s.draft=1;});
     export const App=pattern((s:PatternState<S>)=>({set:set(s),[UI]:<button onClick={set(s)}>Set</button>}));
     "#;
+    let authored = "RequiresIntegrity<Default<number,1>,readonly [{kind:'authored-by';subject:CurrentPrincipal}]>";
     for (field, body) in [
-        (
-            "RequiresIntegrity<Default<number,1>,readonly [{kind:'authored-by';subject:CurrentPrincipal}]>",
-            "",
-        ),
+        (authored, ""),
+        (authored, "const ignored=s.b;"),
         ("Default<number,1>", "const ignored=s.b;"),
         ("Default<number,1>", "if (s.draft>0) {s.b=1;}"),
     ] {
@@ -7231,37 +7314,23 @@ fn session_handlers_keep_evaluated_reads_and_required_integrity() {
             accepted(&request(&src.replace("FIELD", field).replace("BODY", body)));
         let handler = plan.handlers.values().next().unwrap();
         let other = InputId(compiled.updated_lock.exports.active["state:entry#App.b"]);
-        assert_eq!(handler.state.len(), 2, "{field} {body}");
-        assert!(handler.state.values().any(|&input| input == other));
-        if !body.is_empty() {
-            let TemplateNode::Element { events, .. } =
-                &plan.templates.values().next().unwrap().root
-            else {
-                panic!()
-            };
-            assert_ne!(
-                events.values().next().unwrap().prediction,
-                Prediction::SessionLocal
-            );
-        }
-    }
-}
-
-#[test]
-fn handlers_keep_a_member_that_requires_integrity() {
-    let src = r#"
-    import {handler,pattern,type PatternState,type Default,type InstanceRef,type PerSpace,
-        type RequiresIntegrity} from '@commonfabric/pattern-language';
-    type Certified=readonly [{type:'https://commonfabric.org/cfc/atom/PolicyCertified';policy:'first'}];
-    interface Board {title:TITLE; plain:string}
-    type S={board:InstanceRef<Board>; count:PerSpace<Default<number,0>>};
-    const add=handler<void,S>((_,s)=>{s.count+=1;});
-    export const App=pattern((s:PatternState<S>)=>({add:add(s)}));
-    "#;
-    for (title, inputs) in [("RequiresIntegrity<string,Certified>", 2), ("string", 1)] {
-        let (_, plan) = accepted(&request(&src.replace("TITLE", title)));
-        let handler = plan.handlers.values().next().unwrap();
-        assert_eq!(handler.state.len(), inputs, "{title} {:?}", handler.state);
+        let used = !body.is_empty();
+        assert_eq!(
+            handler.state.values().any(|&input| input == other),
+            used,
+            "{field} {body}"
+        );
+        assert_eq!(handler.state.len(), 1 + usize::from(used), "{field} {body}");
+        let TemplateNode::Element { events, .. } = &plan.templates.values().next().unwrap().root
+        else {
+            panic!()
+        };
+        let prediction = &events.values().next().unwrap().prediction;
+        assert_eq!(
+            *prediction == Prediction::SessionLocal,
+            !used,
+            "{field} {body}"
+        );
     }
 }
 
@@ -7329,6 +7398,41 @@ fn session_local_needs_only_session_state_and_no_server_authority() {
         .replace("VALUE", "1")
         .replace("onClick={set(s)}", "onClick={()=>set(s)({n:1})}");
     assert_eq!(prediction(&trusted), Prediction::ConfirmedOnly);
+}
+
+/// CLIENT-50. The browser does not hold the members of another instance.
+#[test]
+fn a_handler_that_uses_a_member_of_an_instance_waits_for_the_server() {
+    use commonfabric_core_ir::plan::{Prediction, TemplateNode};
+    let source = r#"
+    import {handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession} from '@commonfabric/pattern-language';
+    type Board=InstanceRef<{count:number}>;
+    type S={board:PerSession<Board>; total:Default<number,0>; draft:PerSession<Default<number,0>>};
+    const size=(board:Board):number=>board.count;
+    const set=handler<void,S>((_,s)=>{BODY});
+    export const App=pattern((s:PatternState<S>)=>({[UI]:<button onClick={set(s)}>Set</button>}));
+    "#;
+    for (body, confirmed) in [
+        ("s.total=1;", false),
+        ("s.draft=1;", false),
+        ("s.total=s.board.count;", true),
+        ("s.total=s.board.count; s.draft=0;", true),
+        ("s.total=size(s.board);", true),
+        ("s.total=size(s.board); s.draft=0;", true),
+        ("if(isUnavailable(s.board.count)) s.total=1;", true),
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("BODY", body)));
+        let TemplateNode::Element { events, .. } = &plan.templates.values().next().unwrap().root
+        else {
+            panic!()
+        };
+        let prediction = &events.values().next().unwrap().prediction;
+        assert_eq!(
+            *prediction == Prediction::ConfirmedOnly,
+            confirmed,
+            "{body}: {prediction:?}"
+        );
+    }
 }
 
 #[test]

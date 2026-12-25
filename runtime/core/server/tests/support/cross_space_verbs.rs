@@ -558,6 +558,58 @@ async fn a_call_carries_typed_input_and_the_boards_own_data() {
     spaces.stop().await;
 }
 
+/// A view that requires its boards, so its handlers get as inputs what they
+/// read of them.
+const READING_VIEW: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb,type Default}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{n:number;add:Verb<{by:number}>}>;
+type State = {board:Board; other:Board; saved:Default<number,5>};
+const addNext = handler<void,State>((_,s)=>{s.board.add({by:s.board.n+1});});
+const addIfOne = handler<void,State>((_,s)=>{if (s.board.n===1) s.board.add({by:1});});
+const addOther = handler<void,State>((_,s)=>{s.board.add({by:s.other.n});});
+const addSaved = handler<void,State>((_,s)=>{s.board.add({by:s.board.n+s.saved});});
+export const View = pattern((s:PatternState<State>)=>({
+    addNext:addNext(s), addIfOne:addIfOne(s), addOther:addOther(s), addSaved:addSaved(s)
+}));
+"#;
+
+/// What a handler read of the board goes back to it without a label of the
+/// view's space. The view names the same board twice, which is data of its own
+/// space.
+#[tokio::test]
+async fn a_call_carries_what_its_handler_gets_of_the_board_as_an_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = serde_json::json!({"creators": {(did(&id(1))): 3}});
+    fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (_, board, _) = installed(&server, 10, BOARD, &[]).await;
+    let address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&board.0),
+        hex::encode(board.1)
+    );
+    let address = Value::text(&address.as_str().into());
+    let inputs = [("View.board", address.clone()), ("View.other", address)];
+    let (_, view, _) = installed(&server, 11, READING_VIEW, &inputs).await;
+    let mut owner = server.connect(1).await;
+    let count = export(&described(&mut owner, board).await, "n").id;
+    for (nonce, (name, expected, n)) in (20..).zip([
+        ("addNext", None, 1.0f64),
+        ("addIfOne", None, 2.0),
+        ("addOther", Some(ReasonClass::Policy), 2.0),
+        ("addSaved", Some(ReasonClass::Policy), 2.0),
+    ]) {
+        let event = unit_event(&mut owner, view, name, nonce).await;
+        let called = reply(&mut owner, event).await;
+        assert_eq!(refused(&called), expected, "{name}: {called:?}");
+        let shown = read_rows(&mut owner, board, count).await;
+        assert_value(&shown, Value::Number(n.to_bits()));
+    }
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn a_call_carries_a_structured_argument() {
     let item = "{items:{name:string;n:number}[]}";
@@ -877,6 +929,14 @@ const addAsOwner = handler<RequiresOwner<void>,State>((_,{board})=>{
 });
 "#;
 
+/// A handler that returns to the board what it reads of it.
+const DOUBLE: &str = r#"
+const double = handler<void,State>((_,{board})=>{
+    if (board===undefined) throw new Error("Not connected.");
+    board.add({by:board.n});
+});
+"#;
+
 /// The view's space gives a person the right to read the page. Whether the
 /// person may write is a question for the board, since a press writes nothing
 /// beside the view.
@@ -890,6 +950,7 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
                 "<button onClick={send(s)}>Send</button>",
                 &format!(
                     "<button onClick={{send(s)}}>Send</button>{button}
+                     <button onClick={{double(s)}}>Double</button>
                      <button onClick={{save(s)}}>Save</button>
                      <button onClick={{addAndSave(s)}}>Both</button>
                      <button onClick={{addAndLog(s)}}>Log</button>
@@ -897,7 +958,7 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
                      <button onClick={{reset(s)}}>Reset</button>"
                 ),
             )
-            .replacen(saving, &format!("{NOT_FOR_READERS}{saving}"), 1)
+            .replacen(saving, &format!("{DOUBLE}{NOT_FOR_READERS}{saving}"), 1)
             .replace("type Default,", "type Default,type RequiresOwner,")
             .replace(
                 "type State = {",
@@ -918,6 +979,10 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
         assert_eq!(refused(&called), None, "{called:?}");
         assert!(shows(&frame, "Sent"), "{frame:?}");
         spaces.count(7.0).await;
+        let press = spaces.press("double");
+        let called = reply(&mut page, press).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(14.0).await;
 
         // These can change what is saved beside the view, or are for its owner.
         for name in ["save", "addAndSave", "addAndLog", "addAsOwner"] {
@@ -935,7 +1000,7 @@ async fn a_reader_of_a_view_calls_a_board_where_they_may_write() {
             let called = reply(&mut page, press).await;
             assert_eq!(refused(&called), Some(ReasonClass::NotFound), "{called:?}");
         }
-        spaces.count(7.0).await;
+        spaces.count(14.0).await;
         spaces.stop().await;
     }
 }

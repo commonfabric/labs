@@ -724,30 +724,13 @@ impl<'a> Lower<'a, '_> {
     /// Omits each state argument that no instruction uses, as if the author
     /// had left the field out of the handler's state type. A browser holds
     /// only some of an instance's inputs and refuses a handler that asks for
-    /// another. An input or a member of an instance that requires integrity
-    /// (LABEL-93) keeps its argument, and so does a captured row.
+    /// another. A captured row keeps its argument.
     fn compact_state(&self, f: &mut Frame) -> Result<Option<Map<ValueId, ValueId>>> {
-        let requires_integrity =
-            |input: &InputId| self.plan.inputs[input].requires_integrity.is_some();
-        let required = |name: &str| {
-            self.state
-                .get(name)
-                .is_some_and(|slot| requires_integrity(&slot.input))
-                || self.projections.iter().any(|((source, label), input)| {
-                    requires_integrity(input)
-                        && name
-                            .strip_prefix(source.as_str())
-                            .and_then(|rest| rest.strip_prefix('.'))
-                            == Some(label.as_str())
-                })
-        };
         let candidates = f
             .slots
-            .iter()
-            .filter(|(name, value)| {
-                (value.id.0 as usize) < f.block.parameters.len() && !required(name)
-            })
-            .map(|(_, value)| value.id)
+            .values()
+            .map(|value| value.id)
+            .filter(|id| (id.0 as usize) < f.block.parameters.len())
             .collect();
         view::compact_arguments(&mut f.block, candidates)
     }
@@ -978,13 +961,6 @@ impl<'a> Lower<'a, '_> {
                             let v = f.param(self.plan.inputs[&input].ty);
                             state.insert(ParameterId(v.id.0), input);
                             f.slots.insert(name.clone(), v);
-                            for ((source, label), &member) in &self.projections {
-                                if input == slot.input && name == source {
-                                    let value = f.param(self.plan.inputs[&member].ty);
-                                    state.insert(ParameterId(value.id.0), member);
-                                    f.slots.insert(format!("{source}.{label}"), value);
-                                }
-                            }
                         }
                     }
                     f.bind(&p.pattern, Binding::State)?;

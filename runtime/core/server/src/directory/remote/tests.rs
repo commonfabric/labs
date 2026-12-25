@@ -15,7 +15,7 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
 };
 use commonfabric_core_exec::{Datum, Value};
-use commonfabric_core_ir::plan::{PlanHash, TypeDef, ViewId};
+use commonfabric_core_ir::plan::{InputId, PlanHash, TypeDef, ViewId};
 use commonfabric_core_kernel::Atom;
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
@@ -97,6 +97,30 @@ export default pattern((s:PatternState<State>)=>({
 const TAGS: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{tags:Default<string,"">}>)=>({tags:s.tags.split(",")}));
+"#;
+
+/// Calls a verb of the instance that an event names.
+const RELAY: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default,
+    type Verb} from "@commonfabric/pattern-language";
+type Entry = {profile:InstanceRef<{name:string}>};
+type State = {profiles:Default<Entry[],[]>; greeting:Default<string,"none">};
+const addProfile = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+const removeProfile = handler<Entry,State>(({profile},s)=>{
+    const row = s.profiles.find(row=>row.profile===profile);
+    if (row!==undefined) s.profiles.remove(row);
+});
+const greetLast = handler<{},State>((_,s)=>{
+    s.greeting="nobody";
+    for (const row of s.profiles) s.greeting=row.profile.name;
+});
+const relay = handler<{people:InstanceRef<{greetLast:Verb<{}>}>},State>(({people})=>{
+    people.greetLast({});
+});
+export default pattern((s:PatternState<State>)=>({
+    addProfile:addProfile(s), removeProfile:removeProfile(s), greetLast:greetLast(s),
+    relay:relay(s), greeting:s.greeting
+}));
 "#;
 
 const NOTES: &str = r#"
@@ -394,20 +418,7 @@ impl Place {
         turn.slot.wake(&directory.shared, home)?;
         let live = turn.slot.live.as_mut().unwrap();
         live.save_system(peer.session, lineage, request, compiled)?;
-        let people = *live
-            .core
-            .instantiate_event(
-                peer.session,
-                lineage,
-                &bindings,
-                false,
-                crate::lifecycle::now() as i64,
-                Some((&[33; 32], live.position + 1)),
-            )
-            .unwrap()
-            .instance_id
-            .as_bytes();
-        live.position += 1;
+        let people = instantiate(live, peer, lineage, &bindings, 33);
         for label in crate::exec_core::principal_labels(peer.session.principal) {
             live.core.admin_class(label).unwrap();
         }
@@ -496,6 +507,16 @@ impl Host {
             requests,
             place,
         })
+    }
+
+    /// Creates another instance of the pattern, which `client` may name.
+    async fn instance(&self, client: &Client) -> HostResult<[u8; 32]> {
+        let lineage = self.plan.verified().header.lineage;
+        let mut turn = self.directory.shared.turn(self.home).await?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let id = instantiate(live, &client.peer, lineage, &Default::default(), 34);
+        client.peer.ids.lock().unwrap().sent(self.home, id);
+        Ok(id)
     }
 
     /// Sends what follows to an instance of `source` in a space of its own.
@@ -803,6 +824,29 @@ impl Host {
         .await??;
         Ok(())
     }
+}
+
+/// Commits a new instance of `lineage` as event `key`.
+fn instantiate(
+    live: &mut crate::directory::create::Live,
+    peer: &Peer,
+    lineage: commonfabric_core_ir::plan::LineageId,
+    bindings: &BTreeMap<InputId, Binding>,
+    key: u8,
+) -> [u8; 32] {
+    let created = live
+        .core
+        .instantiate_event(
+            peer.session,
+            lineage,
+            bindings,
+            false,
+            crate::lifecycle::now() as i64,
+            Some((&[key; 32], live.position + 1)),
+        )
+        .unwrap();
+    live.position += 1;
+    *created.instance_id.as_bytes()
 }
 
 /// The space position at which an event committed.
@@ -1177,6 +1221,31 @@ async fn a_handler_that_reads_a_remote_value_commits_nothing() -> HostResult<()>
         .settle(&mut client, host.remote("addProfile", 3))
         .await?;
     assert_eq!(committed(stored), before + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_forwarded_call_that_reads_a_remote_value_can_be_sent_again() -> HostResult<()> {
+    let host = Host::with(RELAY, ready(profile("Ada", 1))).await?;
+    let mut client = host.connect();
+    committed(
+        host.settle(&mut client, host.remote("addProfile", 1))
+            .await?,
+    );
+    let sender = host.instance(&client).await?;
+    let relay = || {
+        let mut event = host.event("relay", Argument::Handle(host.people), 2);
+        event.instance = sender.to_vec();
+        event
+    };
+    let outcome = host.settle(&mut client, relay()).await?;
+    assert_eq!(rejected(outcome), ReasonClass::Unavailable);
+    // Without the row, the called handler reads no remote value. The same event
+    // now runs and commits, so its refusal was not recorded.
+    let removal = host.remote("removeProfile", 3);
+    let before = committed(host.settle(&mut client, removal).await?);
+    let outcome = host.settle(&mut client, relay()).await?;
+    assert_eq!(committed(outcome), before + 1);
     Ok(())
 }
 

@@ -596,8 +596,10 @@ impl Machine<'_, '_, '_> {
             } => {
                 if *op == LibraryOpId::UNAVAILABLE
                     && let [value] = arguments.as_slice()
-                    && matches!(*self.datum(frame.slot(*value)?)?.value, Value::Reason(_))
+                    && let slot = frame.slot(*value)?
+                    && matches!(*self.peek(slot)?.value, Value::Reason(_))
                 {
+                    self.datum(slot)?;
                     self.branch_on()?;
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));

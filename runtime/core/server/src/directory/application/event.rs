@@ -3279,18 +3279,19 @@ impl Execution<'_> {
             Ok(invoked)
         };
         let (execution, observation) = invoke(args, &mut labels)?;
+        let ended = |d: Disposition, observation| {
+            let failure = match &d {
+                Disposition::Refused { reason } => Some(reason.class()),
+                _ => None,
+            };
+            let mut prepared = declined(d)?;
+            prepared.2.issue_failure = failure;
+            prepared.0.commit_decision.record_observation(observation);
+            Ok(prepared)
+        };
         let (mut run, mut disposition) = match execution {
             Ok(run) => run,
-            Err(d) => {
-                let failure = match &d {
-                    Disposition::Refused { reason } => Some(reason.class()),
-                    _ => None,
-                };
-                let mut prepared = declined(d)?;
-                prepared.2.issue_failure = failure;
-                prepared.0.commit_decision.record_observation(observation);
-                return Ok(prepared);
-            }
+            Err(d) => return ended(d, observation),
         };
         for argument in batch {
             let (execution, _) = invoke(vec![argument], &mut labels)?;
@@ -3503,6 +3504,7 @@ impl Execution<'_> {
                 frame.session.bind_session_key(signer.as_str().into());
             }
             frame.origin = EventOrigin::Engine;
+            frame.bind_arguments(recipient.home_inputs);
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
@@ -3542,7 +3544,7 @@ impl Execution<'_> {
                     &mut labels,
                     number,
                 )
-                .map_err(|_| ReasonClass::Policy)?;
+                .map_err(|_| self.application.unread(&frame.world, ReasonClass::Policy))?;
             if forwarded
                 .plan
                 .interface
@@ -3556,18 +3558,34 @@ impl Execution<'_> {
             if self.application.reviewed.contains(&(forwarded.hash, verb)) {
                 return Err(ReasonClass::Evidence);
             }
-            run = frame
-                .run(
+            // The caller learns what a direct call of the verb would say.
+            let (_, display) = recipient.policy.session(&recipient.session, 0, &labels)?;
+            let (execution, observation) = frame
+                .invoke(
                     &destination,
                     &self.application.identity,
                     &mut labels,
                     handler,
                     argument,
                     event.ingress,
+                    &display,
                 )
-                .map_err(|_| ReasonClass::Policy)?;
+                .map_err(|error| self.application.unread(&frame.world, error.into()))?;
+            if frame.world.withheld.read().is_some() {
+                return Err(self
+                    .application
+                    .unread(&frame.world, ReasonClass::Unavailable));
+            }
+            match execution {
+                Ok((received, seen)) => {
+                    run = received;
+                    if seen == Disposition::Undisclosed {
+                        disposition = seen;
+                    }
+                }
+                Err(d) => return ended(d, observation),
+            }
             // The receiver's own policies protect what it stores.
-            let (_, display) = recipient.policy.session(&session, 0, &labels)?;
             let plan = &forwarded.plan;
             if let Some(disposition) = refuse_foreign_files(&run, plan, &display, &mut labels) {
                 return declined(disposition);

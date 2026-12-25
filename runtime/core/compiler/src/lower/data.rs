@@ -689,13 +689,17 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Reference {
                 kind: RefKind::Instance { interface },
             } => {
+                // A handler reads the member when its code gets here, so that
+                // one it does not need cannot refuse the event.
                 let projection = self
                     .projections
                     .iter()
-                    .find_map(|((source, field), input)| {
-                        (field == name && f.slots.get(source).is_some_and(|slot| slot.id == v.id))
-                            .then_some((source, *input))
-                    });
+                    .find(|((source, field), _)| {
+                        f.pure
+                            && field == name
+                            && f.slots.get(source).is_some_and(|slot| slot.id == v.id)
+                    })
+                    .map(|((source, _), &input)| (source, input));
                 let Some((source, input)) = projection else {
                     let interface = *interface;
                     let (&field, def) = self.plan.interface.requires[&interface]
