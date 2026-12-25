@@ -1301,11 +1301,22 @@ export const List=pattern((s:PatternState<State>)=>({
             row.field_labels
                 .insert(lock.fields[&number].active["note"], class);
             row.expiry = expiry.map(|t| TimestampSecs(t as i64));
-            tx.upsert_row(relation, &row)?;
             Ok(class)
         })
         .unwrap();
     assert_eq!(labels.label(class).is_none(), expiry.is_some());
+    // An index has the labels of the fields that it holds, as after an event.
+    let plans = store.retained_plans().unwrap();
+    let plan = plans.iter().find(|p| p.header.lineage == relation.lineage);
+    let def = &plan.unwrap().relations[&relation.relation];
+    for index in row.visibility.keys().copied().collect::<Vec<_>>() {
+        let label = row.index_label(def, index, |id| labels.class_shape(id));
+        let class = labels.find_class(&label.unwrap()).unwrap();
+        row.visibility.insert(index, class);
+    }
+    labels
+        .write(&mut store, |tx| tx.upsert_row(relation, &row))
+        .unwrap();
     (app, view)
 }
 
@@ -1402,7 +1413,7 @@ async fn a_press_reads_what_the_session_may_read_for_a_person() {
     // Person 2 can write to the space, but the note is private to person 1.
     let frame = invoke(&mut server.connect(2).await, press(9)).await;
     assert!(
-        matches!(&frame.replies[0].kind, Outcome::Rejected { reason } if reason.class() == ReasonClass::NotFound),
+        matches!(receipt(&frame).disposition, Disposition::Undisclosed),
         "{frame:?}"
     );
     let session = read_session(&server, &mut owner, 10, false).await;
