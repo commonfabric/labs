@@ -17372,7 +17372,7 @@ type Place={name:string; note?:string; marks:readonly {at:number}[]};
 interface Visit {key:string; place:Place; tags:readonly string[]; last:Place|null}
 interface State {visits:Default<Visit[],[]>; seen:PerSpace<Default<string,"">>}
 const fill=handler<void,State>((_,s)=>{s.visits.push({key:"copy",place:{name:"elsewhere",marks:[]},tags:[],last:null});});
-const add=handler<void,State>((_,s)=>{s.visits.push({key:"one",place:{name:"home",marks:[{at:1},{at:2}]},tags:["a","b"],last:null});});
+const add=handler<void,State>((_,s)=>{s.visits.push({key:"one",place:{name:"house",marks:[{at:1},{at:2}]},tags:["a","b"],last:null});});
 const read=handler<void,State>((_,s)=>{
     const visit=s.visits.find((v)=>v.key==="one");
     if (visit) s.seen=`${visit.place.name} ${visit.place.note??"no note"} ${visit.place.marks.map((m)=>m.at).join(" ")} ${visit.tags.join(" ")} ${visit.last===null}`;
@@ -17392,9 +17392,9 @@ const again=handler<void,State>((_,s)=>{
 });
 export const Visits=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),read:read(s),move:move(s),again:again(s)}));"#;
         let verbs = [
-            ("read", "home no note 1 2 a b true"),
+            ("read", "house no note 1 2 a b true"),
             ("move", "moved"),
-            ("again", "work late 3 c home"),
+            ("again", "work late 3 c house"),
         ];
         let [small, large] = rows_of_lookups(code, "tags", verbs).await?;
         if !crate::exec_core::cursor::check_loads() {
