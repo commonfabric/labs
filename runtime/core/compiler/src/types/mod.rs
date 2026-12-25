@@ -303,6 +303,15 @@ impl Ty {
     pub(crate) fn string_enum(&self) -> bool {
         matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
     }
+    /// Whether a page can show this value in one place: elements, or an instance
+    /// that can be absent or `null`.
+    pub(crate) fn placed(&self) -> bool {
+        matches!(self, Self::View) || self.shows_instance()
+    }
+    /// Whether this is an instance, or nothing in its place.
+    pub(crate) fn shows_instance(&self) -> bool {
+        matches!(self.present(), Self::Instance(_))
+    }
     pub(crate) fn nullable_view(&self) -> bool {
         matches!(self, Self::Nullable(t) if **t == Self::View)
     }
@@ -1432,6 +1441,13 @@ impl<'a> Checker<'a, '_> {
         }
         if a.wide() == b.wide() && !matches!(a, T::Literal(_)) {
             return Ok(a.wide());
+        }
+        // Each side takes the place of the other on a page.
+        if a.placed() && b.placed() && a.present() != b.present() {
+            return Ok(T::View);
+        }
+        if [&a, &b].iter().all(|t| t.placed() || t.nullable_view()) {
+            return Ok(T::Nullable(T::View.into()));
         }
         self.union(vec![a, b], s)
     }

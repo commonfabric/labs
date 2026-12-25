@@ -1381,7 +1381,7 @@ impl<'a> Checker<'a, '_> {
                             self.facts
                                 .expressions
                                 .get(&(self.file.clone(), span.start, span.end)),
-                            Some(T::View)
+                            Some(ty) if ty.placed()
                         )
                         || self
                             .facts
@@ -1582,6 +1582,8 @@ impl<'a> Checker<'a, '_> {
                     } else {
                         c.union(parts, s)?
                     }
+                } else if op == "&&" && b.shows_instance() {
+                    T::View
                 } else if op == "||" {
                     match a.present() {
                         // The left side is never truthy.

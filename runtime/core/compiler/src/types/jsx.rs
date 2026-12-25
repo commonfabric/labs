@@ -24,6 +24,9 @@ impl<'a> Checker<'a, '_> {
                     if let T::Temporal(kind) = inner {
                         return Err(self.error(x.span(), &kind.text()));
                     }
+                    if let Some(message) = unshown(&value, inner, x) {
+                        return Err(self.error(x.span(), message));
+                    }
                     if matches!(value, T::Principal) {
                         return Err(self.error(x.span(), "use cf-principal to display a principal"));
                     }
@@ -743,6 +746,32 @@ impl<'a> Checker<'a, '_> {
         }
         c.children(&x.children)?;
         Ok(T::View)
+    }
+}
+/// Says what to write instead of a child for which a page would show nothing.
+/// `item` is what `value` holds if it is a list.
+fn unshown(value: &Ty, item: &Ty, child: &Expression) -> Option<&'static str> {
+    let listed = matches!(value, Ty::Array(..));
+    let mapped = matches!(child.get_inner_expression(), Expression::CallExpression(call)
+        if call.callee.as_member_expression().and_then(|m| m.static_property_name())
+            == Some("map"));
+    match item {
+        Ty::Row(..) | Ty::Ref(_) | Ty::Record(_) | Ty::Union(_) if !item.printable() => {
+            Some(if listed {
+                "A page cannot show a record. Write what to show of each one, as in \
+                 `items.map((item) => <li>{item.title}</li>)`"
+            } else {
+                "A page cannot show a record. Write the field to show, as in `{item.title}`"
+            })
+        }
+        Ty::Instance(_) if listed && !mapped => {
+            Some("Write where each instance goes, as in `boards.map((board) => <li>{board}</li>)`")
+        }
+        Ty::Map(..) | Ty::Set(_) => Some(
+            "A page cannot show a `Map` or a `Set`. Make a list of its entries, as in \
+             `[...tags].map((tag) => <li>{tag}</li>)`",
+        ),
+        _ => None,
     }
 }
 

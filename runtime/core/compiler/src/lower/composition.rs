@@ -362,7 +362,7 @@ pub(super) fn declarations<'a>(
                     if matches!(method,Ty::Method(_,name) if name=="map")
                         && let Some(Ty::Array(item, _)) =
                             graph.facts.expressions.get(&(module.clone(), *start, *end))
-                        && (matches!(&**item, Ty::View | Ty::Instance(_)) || item.nullable_view())
+                        && (item.placed() || item.nullable_view())
                     {
                         let list = format!("{path}/list/{list_index}");
                         list_index += 1;

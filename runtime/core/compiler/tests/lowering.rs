@@ -3251,6 +3251,70 @@ fn row_snapshot_helpers_can_read_through_a_captured_reference() {
 }
 
 #[test]
+fn a_page_shows_an_instance_that_can_be_absent() {
+    use commonfabric_core_ir::plan::TemplateNode;
+    let source = |shown: &str| {
+        request(&format!(
+            r#"
+import {{pattern,UI,type Default,type InstanceRef,type PatternState}} from '@commonfabric/pattern-language';
+type Notes = InstanceRef<{{ count: number }}>;
+type Tasks = InstanceRef<{{ open: number }}>;
+type Row = {{ name: string; notes?: Notes }};
+type State = {{
+  notes: Notes; tasks: Tasks; maybe?: Notes; empty: Notes | null;
+  rows: Default<Row[], []>; show: Default<boolean, false>; tags: Default<string[], []>;
+}};
+export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</main> }}));"#
+        ))
+    };
+    // How many places for an instance the page has, and how many conditions.
+    for (shown, instances, regions) in [
+        ("s.notes", 1, 0),
+        ("s.maybe", 1, 0),
+        ("s.empty", 1, 0),
+        ("s.show ? s.maybe : null", 1, 0),
+        ("s.show && s.maybe", 1, 1),
+        ("s.show ? s.maybe : <b>closed</b>", 1, 1),
+        ("s.show ? <b>closed</b> : s.empty", 1, 1),
+        ("s.show ? s.notes : s.tasks", 2, 1),
+        ("s.maybe ?? <b>none</b>", 1, 1),
+        ("s.empty || <b>none</b>", 1, 1),
+        ("s.rows.map((row) => row.notes)", 1, 0),
+        (
+            "s.rows.map((row) => <li>{row.notes ?? <b>{row.name}</b>}</li>)",
+            1,
+            1,
+        ),
+    ] {
+        let (_, plan) = accepted(&source(shown));
+        let (mut places, mut conditions) = (0, 0);
+        let mut nodes = plan.templates.values().map(|t| &t.root).collect::<Vec<_>>();
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::MemberView { .. } => places += 1,
+                TemplateNode::Region { .. } => conditions += 1,
+                TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. }
+                | TemplateNode::Fragment { children } => nodes.extend(children),
+                _ => {}
+            }
+        }
+        assert_eq!((places, conditions), (instances, regions), "{shown}");
+    }
+    for (shown, message) in [
+        ("s.rows", "items.map((item) => <li>{item.title}</li>)"),
+        ("s.rows.at(0)", "Write the field to show"),
+        (
+            "s.rows.map((row) => row.notes).slice(1)",
+            "Write where each instance goes",
+        ),
+        ("new Set(s.tags)", "a `Map` or a `Set`"),
+    ] {
+        refused_with(&source(shown), message, shown);
+    }
+}
+
+#[test]
 fn open_members_mount_and_dispatch_events_by_contract() {
     use commonfabric_core_ir::plan::{Operator, TemplateNode};
     let (compiled, plan) = accepted(&request(

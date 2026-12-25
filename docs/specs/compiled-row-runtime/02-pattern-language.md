@@ -771,7 +771,8 @@ ends.
   a child of an element. A conditional child may pair an inline JSX
   view with the literal `null` in either arm. Selecting `null` renders no
   children and binds no event handlers for that arm. A child whose value is
-  `null` or absent shows no text. No field, input,
+  `null` or absent shows no text. A row, a record, a `Map`, or a `Set` is
+  refused as a child, because a page would show nothing for it. No field, input,
   event, or output has a view type, and `[UI]` is a key of an object
   literal and of no written type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
@@ -936,9 +937,12 @@ ends.
   (CLIENT-41). A member that cannot be drawn leaves the rest of the page as
   it is, and a short text stands in its place. The form holds inside an item
   of the reader's own sub-pattern, beside the reader's own elements, as in a
-  chat message that frames a body of a kind the chat does not name. The
-  spelling is a placeholder that [the language survey](#the-language-survey)
-  settles.
+  chat message that frames a body of a kind the chat does not name. A
+  reference that is absent or `null` has nothing in its place. In a
+  conditional, one arm can be a reference and the other an element or a
+  reference with another interface, and an element can follow a reference after
+  `??` (LANG-96) or `||`. The spelling is a placeholder that
+  [the language survey](#the-language-survey) settles.
 - **LANG-85.** An interface can export a field typed `Writable<T>` and a
   verb. A reader writes such a field with `set`, and sends such a verb an
   event, through any member. The reader's plan declares the write and the
