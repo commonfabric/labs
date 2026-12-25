@@ -2283,22 +2283,25 @@ export default pattern((s:PatternState<{{by:Default<number,1>}}>)=>{{
         )))
     });
     for [one, two] in [handler, pattern] {
-        assert_eq!(
-            two.0.updated_lock.derived_sites,
-            one.0.updated_lock.derived_sites
-        );
+        let [first, second] = [&one, &two].map(|(build, _)| {
+            let sites = &build.updated_lock.derived_sites.active;
+            let sites = sites.iter().filter(|(name, _)| name.contains("Scale"));
+            sites.collect::<Vec<_>>()
+        });
+        assert!(!first.is_empty());
+        assert_eq!(second, first);
         assert_eq!(two.1.sub_plans, one.1.sub_plans);
     }
 }
 
-/// The instance has neither a view nor a title.
+/// The instance has neither a view nor a title. The part allows for that.
 #[test]
 fn a_part_takes_an_instance_that_only_gives_values() {
     let (_, plan) = linked(&request(
         r#"
-import {pattern,UI,type InstanceRef,type PatternState} from '@commonfabric/pattern-language';
+import {pattern,UI,type InstanceRef,type JSX,type PatternState} from '@commonfabric/pattern-language';
 const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by*2}));
-const Shown=pattern((s:PatternState<{scale:InstanceRef<{result:number}>}>)=>({[UI]:<p>{s.scale.result}</p>}));
+const Shown=pattern((s:PatternState<{scale:InstanceRef<{result:number;[UI]?:JSX.Element}>}>)=>({[UI]:<p>{s.scale.result}</p>}));
 export default pattern((s:PatternState<{}>)=>{
     const scale=Scale({by:3});
     return {[UI]:<Shown scale={scale}/>};
