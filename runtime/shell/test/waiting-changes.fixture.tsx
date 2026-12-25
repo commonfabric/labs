@@ -61,47 +61,50 @@ const tick = handler<{ item: Item }, Pick<State, "items">>(({ item }) => {
   item.done = true;
 });
 
-export default pattern((state: PatternState<State>) => ({
-  [UI]: (
-    <section>
-      <h1>{state.title}</h1>
-      <p>Published: {state.published}</p>
-      <p>People: {state.people.length}</p>
-      {state.other !== undefined && (
-        <p>
-          <button
-            type="button"
-            onClick={() => join(state)({ plan: state.other! })}
-          >
-            Join
-          </button>
-          <button
-            type="button"
-            onClick={() => sign(state)({ plan: state.other! })}
-          >
-            Sign
-          </button>
-        </p>
-      )}
-      <button type="button" onClick={publish(state)}>Publish</button>
-      <button type="button" onClick={add(state)}>Add</button>
-      <ul>
-        {state.items.map((item) => (
-          <li>
-            {item.text} is {item.done ? "done" : "open"}
-            <button type="button" onClick={() => tick(state)({ item })}>
-              Tick
+export default pattern((state: PatternState<State>) => {
+  const { other } = state;
+  return {
+    [UI]: (
+      <section>
+        <h1>{state.title}</h1>
+        <p>Published: {state.published}</p>
+        <p>People: {state.people.length}</p>
+        {other !== undefined && (
+          <p>
+            <button
+              type="button"
+              onClick={() => join(state)({ plan: other })}
+            >
+              Join
             </button>
-          </li>
-        ))}
-      </ul>
-    </section>
-  ),
-  title: state.title,
-  connect: connect(state),
-  join: join(state),
-  sign: sign(state),
-  publish: publish(state),
-  add: add(state),
-  published: state.published,
-}));
+            <button
+              type="button"
+              onClick={() => sign(state)({ plan: other })}
+            >
+              Sign
+            </button>
+          </p>
+        )}
+        <button type="button" onClick={publish(state)}>Publish</button>
+        <button type="button" onClick={add(state)}>Add</button>
+        <ul>
+          {state.items.map((item) => (
+            <li>
+              {item.text} is {item.done ? "done" : "open"}
+              <button type="button" onClick={() => tick(state)({ item })}>
+                Tick
+              </button>
+            </li>
+          ))}
+        </ul>
+      </section>
+    ),
+    title: state.title,
+    connect: connect(state),
+    join: join(state),
+    sign: sign(state),
+    publish: publish(state),
+    add: add(state),
+    published: state.published,
+  };
+});
