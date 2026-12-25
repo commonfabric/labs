@@ -18,13 +18,19 @@ fn comparisons(plan: &ExecutablePlan) -> usize {
 }
 
 fn page(handler: &str, shown: &str) -> CompileRequest {
+    source("s.signed = false;", handler, shown)
+}
+
+fn source(event: &str, handler: &str, shown: &str) -> CompileRequest {
     request(&format!(
         r#"import {{ type CurrentPrincipal, type Default, handler, hasIntegrity, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
 type Author = readonly [{{ kind: "authored-by"; subject: CurrentPrincipal }}];
 interface Note {{ text: string; tag: string }}
-type State = {{ mine: Default<string, "">; signed: Default<boolean, false>; notes: Default<Note[], []> }};
+interface Pin {{ note: Note }}
+type State = {{ mine: Default<string, "">; signed: Default<boolean, false>; notes: Default<Note[], []>; pins: Default<Pin[], []>; last?: Note }};
+const keep = handler<{{ note: Note }}, State>(({{ note }}, s) => {{ {event} }});
 const judge = handler<void, State>((_, s) => {{ {handler} }});
-export default pattern((s: PatternState<State>) => ({{ judge: judge(s), [UI]: <main>{shown}</main> }}));"#
+export default pattern((s: PatternState<State>) => ({{ judge: judge(s), keep: keep(s), [UI]: <main>{shown}</main> }}));"#
     ))
 }
 
@@ -45,8 +51,50 @@ fn a_view_and_a_handler_compare_the_label_of_a_value() {
             "{s.notes.map((note) => <p>{hasIntegrity<Author>(note.text) ? 'whole' : 'part'}</p>)}",
             1,
         ),
+        // A record inside a record is not a value of its own.
+        (
+            "s.signed = hasIntegrity<Author>({ a: { b: s.mine, c: s.mine }, d: s.mine });",
+            "",
+            3,
+        ),
     ] {
         let (_, plan) = accepted(&page(handler, shown));
         assert_eq!(comparisons(&plan), expected, "{handler} {shown}");
     }
+}
+
+/// The label of a reference says who chose a row, and not who wrote it.
+#[test]
+fn a_row_behind_a_field_or_in_a_list_is_not_tested_by_its_reference() {
+    let message = "does not test the rows that this value refers to";
+    for value in ["{ choice: note }", "[note]", "{ a: { b: [note] } }"] {
+        let event = format!("s.signed = hasIntegrity<Author>({value});");
+        refused_with(&source(&event, "s.signed = false;", ""), message, value);
+    }
+    accepted(&source(
+        "s.signed = hasIntegrity<Author>(note);",
+        "s.signed = false;",
+        "",
+    ));
+    for value in ["s.last", "s.notes"] {
+        let shown = format!("{{hasIntegrity<Author>({value}) ? 'whole' : 'part'}}");
+        refused_with(&page("s.signed = false;", &shown), message, value);
+    }
+    let shown = "{s.pins.map((pin) => <p>{hasIntegrity<Author>(pin) ? 'whole' : 'part'}</p>)}";
+    refused_with(&page("s.signed = false;", shown), message, "a stored row");
+    let shown = "{s.last && hasIntegrity<Author>(s.last) ? 'whole' : 'part'}";
+    accepted(&page("s.signed = false;", shown));
+}
+
+/// The answer about a private value is as private as the value.
+#[test]
+fn an_answer_about_a_private_value_is_not_stored_as_public() {
+    let source = r#"import { handler, hasIntegrity, pattern, type Confidential, type PatternState } from "@commonfabric/pattern-language";
+type Team = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }];
+type Author = readonly [{ kind: "authored-by"; subject: "alice" }];
+type State = { secret: Confidential<string, Team>; visible: boolean };
+const copy = handler<void, State>((_, s) => { s.visible = hasIntegrity<Author>(s.secret); });
+export default pattern((s: PatternState<State>) => ({ copy: copy(s) }));"#;
+    let diagnostic = refused(&request(source), "D18");
+    assert!(diagnostic.message.contains("alice"));
 }

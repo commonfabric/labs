@@ -448,8 +448,17 @@ impl<'a> Lower<'a, '_> {
                 "authored-for" => atom_kind::AUTHORED_FOR,
                 _ => atom_kind::REPRESENTS_PRINCIPAL,
             };
-            let (values, trace) = self.evidence(f, args[0])?;
-            let values = values.iter().map(|value| value.id).collect();
+            let (source, names) = self.fields_of(f, args[0])?;
+            let mut trace = source.trace.clone();
+            let mut values = vec![];
+            for name in names {
+                let field = self.member(f, source.clone(), &name, args[0].span())?;
+                trace.extend(field.trace);
+                values.push(field.id);
+            }
+            if values.is_empty() {
+                values.push(source.id);
+            }
             let principal = self.ty(TypeDef::Principal);
             let result = self.optional(principal);
             return Ok(f.push(result, Operation::PrincipalOf { values, kind }, trace));
@@ -618,14 +627,20 @@ impl<'a> Lower<'a, '_> {
         }
         // RULING-PENDING(LABEL-92) Test what each value carries.
         if name == "hasIntegrity" {
-            let requirement = self.required(f, c)?;
-            let (values, _) = self.evidence(f, args[0])?;
-            return self.each_meets(f, &values, requirement);
+            let hint = "test integrity in the body of a pattern or a handler";
+            let requirement = self.required(f, c, hint)?;
+            let (mut value, names) = self.fields_of(f, args[0])?;
+            let fields = names.into_iter().rev().map(|name| (value.clone(), name));
+            let mut rest: Vec<_> = fields.collect();
+            if let Some((source, name)) = rest.pop() {
+                value = self.member(f, source, &name, c.span)?;
+            }
+            return self.each_meets(f, value, rest, requirement, c.span);
         }
         // RULING-PENDING(LABEL-92) Check evidence before the listing takes a value.
         if name == "requireIntegrity" {
             let value = self.expr(f, args[0])?;
-            let requirement = self.required(f, c)?;
+            let requirement = self.required(f, c, "require integrity in a view")?;
             let meets = f.push(
                 self.ty(TypeDef::Bool),
                 Operation::LabelMeets {
@@ -707,13 +722,12 @@ impl<'a> Lower<'a, '_> {
             .map(|(v, _)| v)
     }
 
-    /// The values whose labels say what `value` carries: each field of a row or a
-    /// record, and otherwise the value itself.
-    fn evidence(
+    /// A value, and the names of its fields if it is a row or a record.
+    fn fields_of(
         &mut self,
         f: &mut Frame,
         value: &'a Expression<'a>,
-    ) -> Result<(Vec<Value>, Trace)> {
+    ) -> Result<(Value, Vec<String>)> {
         let source = match self.binding(f, value) {
             Some(Binding::Row(relation, id)) => Value {
                 id,
@@ -723,34 +737,22 @@ impl<'a> Lower<'a, '_> {
             },
             _ => self.expr(f, value)?,
         };
-        let mut trace = source.trace.clone();
-        let mut values = vec![];
         let span = value.get_inner_expression().span();
         let ty = self.graph.checked(&f.file, span)?;
         let fields = match ty {
             Ty::Ref(key) => self.row_types.get(key).map(|(_, fields)| fields),
             _ => ty.fields(),
         };
-        if let Some(fields) = fields {
-            let names: Vec<_> = fields.keys().cloned().collect();
-            for name in names {
-                let field = self.member(f, source.clone(), &name, span)?;
-                trace.extend(field.trace.iter().cloned());
-                values.push(field);
-            }
-        }
-        if values.is_empty() {
-            values.push(source);
-        }
-        Ok((values, trace))
+        let names = fields.map(|fields| fields.keys().cloned().collect());
+        Ok((source, names.unwrap_or_default()))
     }
 
     /// The policy with the integrity that a call names as its type argument.
-    fn required(&mut self, f: &Frame, c: &'a CallExpression<'a>) -> Result<PolicyId> {
+    fn required(&mut self, f: &Frame, c: &'a CallExpression<'a>, hint: &str) -> Result<PolicyId> {
         let path = self
             .sites
             .get(&(f.file.clone(), c.span.start))
-            .ok_or_else(|| f.fail("test integrity in the body of a pattern or a handler"))?
+            .ok_or_else(|| f.fail(hint))?
             .clone();
         let (_, _, types) = &self.graph.facts.calls[&(f.file.clone(), c.span.start, c.span.end)];
         let mut claim = Field::new(Ty::Void);
@@ -761,27 +763,48 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("expected an integrity policy"))
     }
 
-    /// Whether every value meets the requirement. No value is read after one that
-    /// does not.
+    /// Whether `value` meets the requirement, and then each of the fields in
+    /// `rest`, from the last to the first. A record meets it if each of its
+    /// fields does. No field is read after one that does not.
     fn each_meets(
         &mut self,
         f: &mut Frame,
-        values: &[Value],
+        mut value: Value,
+        mut rest: Vec<(Value, String)>,
         requirement: PolicyId,
+        span: Span,
     ) -> Result<Value> {
+        while matches!(self.plan.types[value.ty.0 as usize], TypeDef::Record { .. })
+            && let Some(names) = self.names.get(&value.ty).filter(|names| !names.is_empty())
+        {
+            let fields = names.iter().rev().map(|name| (value.clone(), name.clone()));
+            rest.extend(fields);
+            let (source, name) = rest.pop().unwrap();
+            value = self.member(f, source, &name, span)?;
+        }
+        if self.leads_to_a_row(value.ty) {
+            // The label of a reference says who chose the row.
+            return Err(self.plan_error(
+                &f.file,
+                span,
+                "`hasIntegrity` does not test the rows that this value refers to. Test each row, \
+                 as in `rows.map((row) => hasIntegrity<Claim>(row))`, and a row that can be \
+                 missing after a test that it is there",
+            ));
+        }
         let boolean = self.ty(TypeDef::Bool);
-        let (first, rest) = values.split_first().unwrap();
         let meets = Operation::LabelMeets {
-            value: first.id,
+            value: value.id,
             requirement,
         };
-        let meets = f.push(boolean, meets, first.trace.clone());
-        if rest.is_empty() {
+        let meets = f.push(boolean, meets, value.trace);
+        let Some((source, name)) = rest.pop() else {
             return Ok(meets);
-        }
+        };
         let mut other = self.branch_frame(f, 0)?;
         other.branch.extend(meets.trace.iter().cloned());
-        let others = self.each_meets(&mut other, rest, requirement)?;
+        let next = self.member(&mut other, source, &name, span)?;
+        let others = self.each_meets(&mut other, next, rest, requirement, span)?;
         let mut trace = meets.trace.clone();
         trace.extend(others.trace.iter().cloned());
         let exit = Exit::Yield {
@@ -791,6 +814,36 @@ impl<'a> Lower<'a, '_> {
         let yes = Box::new(other.arm(boolean, Some(others.id)));
         let condition = meets.id;
         Ok(f.push(boolean, Operation::If { condition, yes, no }, trace))
+    }
+
+    /// Whether a value of this type is or holds a reference to a row.
+    fn leads_to_a_row(&self, ty: TypeId) -> bool {
+        let mut seen = Set::new();
+        let mut open = vec![ty];
+        while let Some(ty) = open.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match &self.plan.types[ty.0 as usize] {
+                TypeDef::Row { .. }
+                | TypeDef::Reference {
+                    kind:
+                        RefKind::RowRef { .. }
+                        | RefKind::Collection { .. }
+                        | RefKind::Query { .. }
+                        | RefKind::Members { .. },
+                } => return true,
+                TypeDef::Record { fields } => open.extend(fields.values().map(|field| field.ty)),
+                TypeDef::Union { cases } => open.extend(cases.values()),
+                TypeDef::Map { key, value } => open.extend([*key, *value]),
+                TypeDef::Array { element: value }
+                | TypeDef::Set { element: value }
+                | TypeDef::Optional { value }
+                | TypeDef::Available { value } => open.push(*value),
+                _ => {}
+            }
+        }
+        false
     }
 
     pub(super) fn vector_metric(&self, f: &Frame, c: &'a CallExpression<'a>) -> Result<Metric> {

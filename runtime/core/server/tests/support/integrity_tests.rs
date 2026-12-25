@@ -32,6 +32,8 @@ export const Page = pattern((s:PatternState<State>)=>({
     write:write(s),add:add(s),judge:judge(s),leak:leak(s),
     [UI]:<main>
         <p>{hasIntegrity<Author>(s.mine) ? "mine signed" : "mine open"}</p>
+        <p>{hasIntegrity<Author>({a:{b:s.mine}}) ? "record signed" : "record open"}</p>
+        <p>{hasIntegrity<Author>({a:{b:s.mine,c:s.fixed}}) ? "mixed signed" : "mixed open"}</p>
         <p>{hasIntegrity<Author>(s.fixed) ? "fixed signed" : "fixed open"}</p>
         {s.notes.map(note=><p>{hasIntegrity<Author>(note) ? "note signed" : "note open"}</p>)}
         {s.notes.map(note=><p>{hasIntegrity<Author>(note.text) ? "text signed" : "text open"}</p>)}
@@ -62,6 +64,8 @@ async fn a_page_tells_what_its_viewer_wrote_from_other_values() {
     let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
     for text in [
         "mine signed",
+        "record signed",
+        "mixed open",
         "fixed open",
         "note open",
         "text signed",

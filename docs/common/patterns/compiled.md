@@ -1992,12 +1992,17 @@ a signed click. A [module policy](../../../runtime/core/compiler/README.md#modul
 can satisfy its own clause. It cannot remove the bakers' clause.
 Making the draft public and hiding it in the view leaves it unprotected.
 
-`hasIntegrity<Reviewed>(value)` tells a view or a handler whether a value has a
-claim, so that it can treat other values differently instead of losing them:
-`{hasIntegrity<Reviewed>(note.text) ? note.text : "Not reviewed yet"}`. A row or
-a record has the claim if each of its fields does. The answer is as private as
-the value, so a handler cannot store the answer about a private text in a public
-field.
+`hasIntegrity<Author>(value)` tells whether a value has a claim, so that a
+pattern can treat other values differently instead of losing them. With
+`type Author = readonly [{ kind: "authored-by"; subject: CurrentPrincipal }]`, a
+page shows who wrote a text:
+`{hasIntegrity<Author>(note.text) ? "You wrote this" : "From somebody else"}`.
+Call it in the body of a pattern or a handler. A row or a record has the claim
+if each of its fields does. Test the rows of a list one by one, in its `map`.
+The compiler refuses a list of rows, and a record with a row in a field, because
+a reference tells who chose the row and not who wrote it. The answer is as
+private as the value, so a handler cannot store the answer about a private text
+in a public field.
 
 The compiler [checks handler flows](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking)
 by default. If the compiler can establish that a write fails on every path
