@@ -27,14 +27,18 @@ pub(crate) fn open<'a>(
         .filter_map(|(&id, input)| Some((id, input.wish.as_ref()?)))
 }
 
-/// Whether `part` has a field of its own, which `bound` does not supply. Only
-/// the browser has its value, so only the browser can compose such a part.
+/// Whether `part` has a field of its own, which `bound` does not supply, and
+/// which does not read as its default on the server too. Only the browser has the
+/// value of a session field, so only the browser can compose such a part.
 pub(crate) fn keeps_field(part: &ExecutablePlan, bound: impl Fn(&InputId) -> bool) -> bool {
     part.inputs.iter().any(|(id, input)| {
         !bound(id)
             && input.wish.is_none()
-            && (input.default.is_some()
-                || matches!(input.scope, Some(Scope::PerUser | Scope::PerSession)))
+            && match input.scope {
+                Some(Scope::PerSession) => true,
+                Some(Scope::PerUser) => input.default.is_none(),
+                _ => false,
+            }
     })
 }
 

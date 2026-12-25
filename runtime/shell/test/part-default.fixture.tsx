@@ -12,13 +12,17 @@ export const Card = pattern((
   s: PatternState<{ title: string; count: Default<number, 7> }>,
 ) => ({ [UI]: <p>{`${s.title} counts ${s.count}`}</p> }));
 
+export const Given = pattern((
+  s: PatternState<{ title: string; count: Default<number, 7> }>,
+) => ({ [UI]: <p>{`${s.title} counts ${s.count}`}</p> }));
+
 export const Page = pattern((
   s: PatternState<{ title: Default<string, "Oven"> }>,
 ) => ({
   [UI]: (
     <main>
       <Card title={s.title} />
-      <Card title="Pan" count={3} />
+      <Given title="Pan" count={3} />
     </main>
   ),
 }));

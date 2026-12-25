@@ -729,28 +729,27 @@ pub(crate) fn singleton_inputs(
     Some((input, writable))
 }
 
-/// Binds the fields of a part that has no installation of its own. The browser
-/// keeps the session fields. Nothing stores a value for the others yet, so each
-/// reads as its default (DATA-37), and a handler has no field to write.
-pub(super) fn part_inputs(
+pub(super) fn session_inputs(
     plan: &ExecutablePlan,
     lock: &PlanLock,
     inputs: &mut BTreeMap<InputId, FieldUse>,
 ) -> super::HostResult<()> {
     for (root, number, relation, def) in singletons(plan, lock) {
-        let session = def.scope == Scope::PerSession;
-        let fields = lock.fields.get(&number).ok_or("Missing child fields")?;
+        if def.scope != Scope::PerSession {
+            continue;
+        }
+        let fields = lock
+            .fields
+            .get(&number)
+            .ok_or("Missing child session fields")?;
         for (name, &id) in &fields.active {
             let field = FieldId(id);
             let Some((input, writable)) = singleton_inputs(plan, lock, root, name, def, field)
             else {
                 continue;
             };
-            if !session && plan.inputs[&input].default.is_none() {
-                continue;
-            }
             let binding = FieldUse { relation, field };
-            for id in std::iter::once(input).chain(writable.filter(|_| session)) {
+            for id in std::iter::once(input).chain(writable) {
                 // Keep explicit bindings, but let an unbound wish resolve
                 // against its root instead of an empty session column.
                 if id == input && plan.inputs[&input].wish.is_some() {
@@ -760,7 +759,7 @@ pub(super) fn part_inputs(
                     .insert(id, binding.clone())
                     .is_some_and(|old| old != binding)
                 {
-                    return Err("Ambiguous child binding".into());
+                    return Err("Ambiguous child session binding".into());
                 }
             }
         }

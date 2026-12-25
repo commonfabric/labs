@@ -56,7 +56,9 @@ across viewers is in
   the read's row mode (LABEL-40, VIEW-82), and an aggregate over the rows
   is typed as LABEL-91 says. The outcome carries the confidentiality of
   the value tested, and where it decides which rows appear it goes to
-  their existence (LABEL-36). Nothing gains integrity by being read. This
+  their existence (LABEL-36). Nothing gains integrity by being read. An
+  input that its page leaves out has no value to test. It reads as the
+  default that the reader declares, which carries no integrity. This
   requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
 - **LABEL-93.** A handler that requires integrity of an input is not run

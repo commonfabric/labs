@@ -15,8 +15,6 @@ pub(super) struct Demand {
     pub deferred: BTreeMap<ViewId, BTreeSet<RelationId>>,
     pub children: BTreeSet<PlanHash>,
     pub project_children: bool,
-    /// Whether a part has a field that nothing binds, which only the browser has.
-    pub keeps_field: bool,
     pub captures: BTreeSet<RelationId>,
     // Dynamic providers in the last successfully released projection.
     pub applied: BTreeMap<Id, PlanHash>,
@@ -672,7 +670,6 @@ impl Demand {
             wishes,
             children: children_plans,
             project_children,
-            keeps_field,
             captures,
             applied: BTreeMap::new(),
             member_interfaces,

@@ -1676,15 +1676,14 @@ impl BrowserBindings {
                     return Err("Ambiguous child state binding".into());
                 }
             }
-            // A directory mount can own columns without a separate
+            // A directory mount can own session columns without a separate
             // installation. Resolve them from its enclosing bundle's lock.
             if demand.children.contains(&hash)
                 && self.assets.installed_plan(hash).is_none()
-                && (demand.keeps_field
-                    || child
-                        .relations
-                        .values()
-                        .any(|r| r.scope == Scope::PerSession))
+                && child
+                    .relations
+                    .values()
+                    .any(|r| r.scope == Scope::PerSession)
                 && let Some(lock) = self
                     .installations
                     .get(&policy.instance)
@@ -1698,7 +1697,7 @@ impl BrowserBindings {
                             .map_err(|_| "Invalid session input lock")?,
                     ),
                 };
-                cursor::part_inputs(child, lock, &mut inputs)?;
+                cursor::session_inputs(child, lock, &mut inputs)?;
             }
             if demand.children.contains(&hash) && self.assets.installed_plan(hash).is_some() {
                 policy.targets.insert(

@@ -11,7 +11,7 @@ use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World,
     cfc::{PartPolicies, Session, meets_requirements},
     client::projected,
-    eval::{OutputRow, constant_datum},
+    eval::{OutputRow, left_out},
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use std::{
@@ -473,7 +473,7 @@ fn mount(
                 hash
             })?;
             let child = assets.entries.get(&hash)?.installed.verified();
-            let Some((mut values, relations)) =
+            let Some((values, relations)) =
                 captured(eval, &child, row, &captures, configured, labels)
             else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
@@ -481,7 +481,6 @@ fn mount(
                 }
                 return None;
             };
-            add_defaults(&child, &captures, &mut values, labels)?;
             // A position whose child has a failed input shows nothing (LANG-92).
             // A value below what the child requires is one (LABEL-92).
             let own = match parts.policies.entry(hash) {
@@ -544,7 +543,9 @@ fn mount(
             };
             looks_up = !matches!(part.found, Found::Nothing);
             let captured = (values, relations);
-            let world = application(eval, (&part.found, own), &child, row.id, captured, labels);
+            let passed = |id: &InputId| captures.contains_key(id);
+            let found = (&part.found, &*own);
+            let world = application(eval, found, &child, row.id, captured, passed, labels);
             let Some(world) = world else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
                     return Some(());
@@ -850,35 +851,6 @@ fn captured(
     Some((values, relations))
 }
 
-/// Adds the default of each field that only the part declares. Nothing stores a
-/// value for such a field yet (DATA-37). The browser has the session fields.
-fn add_defaults(
-    child: &VerifiedPlan,
-    captures: &BTreeMap<InputId, commonfabric_core_ir::plan::Binding>,
-    values: &mut BTreeMap<InputId, Datum>,
-    labels: &LabelDictionary,
-) -> Option<()> {
-    for (&id, input) in &child.inputs {
-        // The page can pass a list as a relation, which has no value here.
-        if captures.contains_key(&id)
-            || values.contains_key(&id)
-            || child.interface.member_inputs.contains_key(&id)
-            || input.wish.is_some()
-            || input.scope == Some(Scope::PerSession)
-        {
-            continue;
-        }
-        let Some(default) = input.default else {
-            continue;
-        };
-        let Constant::Value { value, .. } = child.constants.get(default.0 as usize)? else {
-            return None;
-        };
-        values.insert(id, constant_datum(value, &labels.public()));
-    }
-    Some(())
-}
-
 /// Gives a part the rows and values that `row` binds. A part that looks nothing
 /// up has the context of its page.
 fn application(
@@ -887,6 +859,8 @@ fn application(
     child: &VerifiedPlan,
     row: Id,
     (mut values, mut relations): Captured,
+    // Whether the page passes an input, also as a list that has no value here.
+    passed: impl Fn(&InputId) -> bool,
     labels: &mut LabelDictionary,
 ) -> Option<World> {
     use commonfabric_core_exec::{
@@ -925,6 +899,9 @@ fn application(
         }
         values.entry(id).or_insert(value);
     }
+    let left_out = left_out(child, |id| passed(id) || values.contains_key(id))
+        .map(|id| (id, row))
+        .collect();
     let mut parameters = BTreeMap::new();
     for (id, value) in values {
         let mut pending = vec![&value];
@@ -964,6 +941,7 @@ fn application(
     };
     world.query_parameters.extend(parameters);
     world.member_arrays.extend(arrays);
+    world.left_out = left_out;
     for (input, source) in withheld {
         world.withheld.input(input, source);
         for (&q, query) in &child.queries {
@@ -1009,6 +987,7 @@ pub(crate) fn captured_world(
         text: parent.text.clone(),
         wishes: parent.wishes.clone(),
         inputs: Default::default(),
+        left_out: Default::default(),
         embeddings: parent.embeddings.clone(),
         partitions: parent.partitions.clone(),
         policies: Default::default(),

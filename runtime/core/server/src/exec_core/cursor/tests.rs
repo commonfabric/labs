@@ -71,72 +71,19 @@ fn child_session_columns_leave_wish_bindings_alone() {
         },
     );
     let mut inputs = BTreeMap::new();
-    part_inputs(&plan, &lock, &mut inputs).unwrap();
+    session_inputs(&plan, &lock, &mut inputs).unwrap();
     assert!(!inputs.contains_key(&input));
     let binding = FieldUse {
         relation: REL,
         field: KEY,
     };
     inputs.insert(input, binding.clone());
-    part_inputs(&plan, &lock, &mut inputs).unwrap();
+    session_inputs(&plan, &lock, &mut inputs).unwrap();
     assert_eq!(inputs[&input], binding);
     plan.inputs.get_mut(&input).unwrap().wish = None;
     inputs.clear();
-    part_inputs(&plan, &lock, &mut inputs).unwrap();
+    session_inputs(&plan, &lock, &mut inputs).unwrap();
     assert_eq!(inputs[&input], binding);
-}
-
-/// DATA-37: a field that is not stored yet reads as its default. A field without
-/// one has no value, and no handler gets a field to write.
-#[test]
-fn a_part_binds_a_stored_field_only_to_read_its_default() {
-    for scope in [Scope::PerUser, Scope::PerSpace] {
-        let mut plan = fixture();
-        plan.relations.get_mut(&REL).unwrap().scope = scope;
-        let row_type = plan.relations[&REL].row_type;
-        let mut lock = PlanLock::new("01".repeat(32)).unwrap();
-        let name = plan.relations[&REL].scope_name();
-        lock.relations.active.insert(format!("child/{name}"), REL.0);
-        let fields = &mut lock.fields.entry(REL.0).or_default().active;
-        fields.insert("count".into(), KEY.0);
-        let (input, state) = (InputId(17), InputId(18));
-        lock.exports
-            .active
-            .insert("input:child.count".into(), input.0);
-        lock.exports
-            .active
-            .insert("state:child.count".into(), state.0);
-        let writable = TypeId(plan.types.len() as u32);
-        plan.types.push(TypeDef::Reference {
-            kind: RefKind::Writable {
-                row_type,
-                field: KEY,
-            },
-        });
-        for (id, ty) in [(input, INT), (state, writable)] {
-            plan.inputs.insert(
-                id,
-                InputDef {
-                    ty,
-                    kind: InputKind::Value,
-                    default: None,
-                    requires_integrity: None,
-                    scope: None,
-                    wish: None,
-                },
-            );
-        }
-        let mut inputs = BTreeMap::new();
-        part_inputs(&plan, &lock, &mut inputs).unwrap();
-        assert!(inputs.is_empty(), "{scope:?}");
-        plan.inputs.get_mut(&input).unwrap().default = Some(ConstantId(0));
-        part_inputs(&plan, &lock, &mut inputs).unwrap();
-        let binding = FieldUse {
-            relation: REL,
-            field: KEY,
-        };
-        assert_eq!(inputs, [(input, binding)].into(), "{scope:?}");
-    }
 }
 
 #[test]
