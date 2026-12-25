@@ -356,6 +356,16 @@ found" for a missing role on something that the person can see, and never use
 another, the reason of the inner part reaches the person unchanged, if they may
 read it.
 
+Two of these reasons can also describe work that is not over (statement 11):
+
+- *Conflict.* The runtime tries again before it answers. The person was not told
+  that the act failed, so nothing has to be said while it tries. If it gives up,
+  the act is refused and does not run later.
+- *Unavailable.* A page that waits for data says so and shows the data when it
+  arrives. An act that the runtime keeps and will still carry out says that it
+  waits, and for what. An act that ended with this reason is refused: the person
+  can repeat it, and the runtime does not.
+
 ## Reasons for a restriction that do not hold
 
 These thoughts usually come before a restriction that has to be removed later.
@@ -489,7 +499,7 @@ choice between mechanisms.
 | Ask for more evidence before some kind of act | The one place that states what each kind of act needs | A handler, a component, the harness |
 | Decide who reads a pattern's source | The label on the source, as for any value | The kind of session, a review step |
 | Tell an author about a mistake early | The compiler, with the kernel's own decision and the source line | A rule that only the compiler has |
-| Get rid of what a person removed | Storage, which deletes the rows, and after a stated time the history and the backups | A mark that hides rows and that nothing deletes later |
+| Get rid of what a person removed | Storage, which deletes the rows, then the history after the history window, and the backups after a stated time of their own | A mark that hides rows and that nothing deletes later |
 | Hide that something exists | The label on its existence, and the reason "not found" | A different error for each case |
 | Give Home a capability | A capability that every pattern has | Its hash or lineage in the runtime or the shell |
 
