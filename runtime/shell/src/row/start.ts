@@ -68,7 +68,11 @@ if (script?.src === import.meta.url) {
     }
     // A login does not use a prepared connection, and a link's holder has
     // still to confirm it.
-    early = startEarly(new URL(location.origin), { worker, wasm }, !link);
+    early = startEarly(
+      new URL(location.origin),
+      { worker, wasm },
+      link.kind === "absent",
+    );
   }
   await startRowShell(
     initial,

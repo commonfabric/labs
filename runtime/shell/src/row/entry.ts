@@ -42,11 +42,11 @@ import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
 import { joinRowSpace } from "./leave.ts";
 import {
+  isPersonal,
   openExternalUrl,
   pageParameters,
   readLocation,
   rowLocation,
-  showRowPath,
 } from "./location.ts";
 import { committed, previewInvitation, reviewRows } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
@@ -354,18 +354,11 @@ async function browserRuntime(
     }
   }
   const principal = device.principal;
-  if (route === "personal") {
-    history.replaceState(
-      history.state,
-      "",
-      rowLocation(new URL(location.href), {
-        address: `cf://${location.host}/${principal}/~root`,
-        embed: false,
-      }),
-    );
-  }
   const current = route === "personal"
-    ? readLocation(new URL(location.href))
+    ? {
+      address: `cf://${location.host}/${principal}/~root`,
+      embed: false,
+    }
     : route;
   // A framed page has no URL that a person can see or copy.
   const urlParameters = current && !current.embed && self === top
@@ -617,6 +610,7 @@ async function browserRuntime(
     "meta[name=embedding-origin]",
   )?.content;
   const runtime: Runtime = {
+    location: current,
     device,
     deployment: server,
     host: current?.embed && origin
@@ -1020,13 +1014,8 @@ export async function startRowShell(
       },
     }, async () => {
       const server = await deployment(await initialDescription, sockets);
-      const personal = ["/", "/index.html"].includes(
-        location.pathname,
-      );
-      const state = personal
-        ? "personal"
-        : readLocation(new URL(location.href));
-      if (state !== "personal") showRowPath(state);
+      const url = new URL(location.href);
+      const state = isPersonal(url) ? "personal" : readLocation(url);
       if (state !== "personal" && state.embed) await embeddingBuild(server);
       const app = await browserRuntime(server, login, state, assets);
       return app.runtime;
