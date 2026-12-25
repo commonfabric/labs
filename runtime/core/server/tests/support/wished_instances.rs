@@ -21,12 +21,14 @@ export const Home = pattern((s:PatternState<State>)=>({
 
 /// A card that finds another through a lookup, or that stores a reference to it
 /// if `finds` is empty. It shows its own title, the title of the card it finds,
-/// and what that card finds.
+/// and what that card finds. Its note is for the first person, who alone reads the
+/// spaces.
 fn card(finds: &str) -> String {
     let source = r#"
-import {pattern,handler,UI,isUnavailable,type PatternState,type InstanceRef,type Default,type Wish} from "@commonfabric/pattern-language";
+import {pattern,handler,UI,isUnavailable,type PatternState,type InstanceRef,type Confidential,type Default,type Wish} from "@commonfabric/pattern-language";
 type Card = {title:string;finds:string};
-type State = {title:string;note:Default<string,"no note">;card?:Wish<InstanceRef<Card>,"home","FINDS">};
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {title:string;note:Confidential<Default<string,"no note">,Owner>;card?:Wish<InstanceRef<Card>,"home","FINDS">};
 const copy = handler<{},State>((_,s)=>{s.note="note: "+(s.card===undefined ? "nothing" : s.card.finds);});
 const mark = handler<{},State>((_,s)=>{s.note="note: ";});
 export const Page = pattern((s:PatternState<State>)=>({
@@ -40,7 +42,8 @@ export const Page = pattern((s:PatternState<State>)=>({
     </ol>
 }));
 "#
-    .replace("FINDS", finds);
+    .replace("FINDS", finds)
+    .replace("OWNER", &did(&id(1)));
     if finds.is_empty() {
         source
             .replace(
@@ -75,6 +78,8 @@ struct Cards {
     server: Server,
     owner: Socket,
     home: Space,
+    /// The space of the home, and then that of each card.
+    spaces: Vec<Space>,
     cards: Vec<(Space, PlanLock)>,
 }
 
@@ -95,6 +100,7 @@ impl Cards {
             panic!("{frame:?}")
         };
         let home = (space.0, root.as_slice().try_into().unwrap());
+        let mut spaces = vec![space];
         let mut made: Vec<(Space, PlanLock)> = vec![];
         for (n, &(number, title, finds)) in cards.iter().enumerate() {
             let title = Value::text(&title.into());
@@ -107,6 +113,7 @@ impl Cards {
                     bindings.push(("card", Value::Ref(made.last().unwrap().0.1)));
                 }
                 let app = instance(&mut owner, space, &lock, n + 1, &bindings).await;
+                spaces.push(spaces[0]);
                 made.push((app, lock));
             } else {
                 let bindings = |lock: &PlanLock| {
@@ -119,6 +126,7 @@ impl Cards {
                 let Value::Bytes(app) = result(&frame) else {
                     panic!("{frame:?}")
                 };
+                spaces.push(space);
                 made.push(((space.0, app.as_slice().try_into().unwrap()), lock));
             }
         }
@@ -146,6 +154,7 @@ impl Cards {
             server,
             owner,
             home,
+            spaces,
             cards: made,
         }
     }
@@ -219,10 +228,10 @@ async fn a_card_that_the_home_gets_later_reaches_an_open_page() {
     let (mut tab, first) = Tab::open(&cards.server, "a card", *app, lock).await;
     assert_eq!(shown(&first), ["Grace", "nothing", "nothing", "no note"]);
 
-    let home = cards.home;
-    let lock = pattern(&mut cards.owner, home, &card("c1"), 40).await;
+    let (home, space) = (cards.home, cards.spaces[0]);
+    let lock = pattern(&mut cards.owner, space, &card("c1"), 40).await;
     let title = [("title", Value::text(&"Ada".into()))];
-    let added = instance(&mut cards.owner, home, &lock, 41, &title).await;
+    let added = instance(&mut cards.owner, space, &lock, 41, &title).await;
     let added = vec![("card", Argument::Handle(added.1))];
     call(&mut cards.owner, home, "add", 95, added).await;
     // The added card finds itself.
@@ -236,7 +245,7 @@ async fn a_card_that_the_home_gets_later_reaches_an_open_page() {
 #[tokio::test]
 async fn a_handler_runs_without_the_card_that_it_does_not_read() {
     let mut cards = Cards::new(&[(11, "Ada", "c1"), (12, "Grace", "c0")]).await;
-    let [app, other] = [cards.cards[0].0, cards.cards[1].0];
+    let (app, other) = (cards.cards[0].0, cards.spaces[2]);
     let grant = SpaceVerb::Grant(person(2), Role::Owner);
     commit(&mut cards.owner, other, 70, grant).await;
     let mut second = cards.server.connect(2).await;

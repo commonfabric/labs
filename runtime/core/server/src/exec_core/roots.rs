@@ -599,12 +599,12 @@ fn collect_stored_refs(value: &commonfabric_core_store::schema::Value, out: &mut
 }
 
 /// Returns the instances that `handles` name, each under the handle that other
-/// spaces have for it. `home` is the space itself if other spaces can read what
-/// its root offers. They reach its own instances too.
+/// spaces have for it. `own` is the space itself if other spaces can read what its
+/// root offers. They reach its own instances too.
 fn resolve_external_map(
     store: &Store,
     handles: BTreeSet<Id>,
-    home: Option<[u8; 32]>,
+    own: Option<[u8; 32]>,
 ) -> HostResult<Arc<BTreeMap<Id, ExternalInstance>>> {
     if handles.is_empty() {
         return Ok(Arc::new(BTreeMap::new()));
@@ -612,7 +612,7 @@ fn resolve_external_map(
     let resolved = store.read(|s| {
         let handles: Vec<_> = handles.into_iter().collect();
         let mut out = s.external_instances(&handles)?;
-        let Some(space) = home else {
+        let Some(space) = own else {
             return Ok(out);
         };
         for instance in handles {
@@ -630,7 +630,7 @@ fn snapshot_externals_from_rows(
     store: &Store,
     plan: &ExecutablePlan,
     rows: &[client::ConfirmedRow],
-    home: Option<[u8; 32]>,
+    own: Option<[u8; 32]>,
 ) -> HostResult<Arc<BTreeMap<Id, ExternalInstance>>> {
     if !plan_exports_instance_handles(plan) {
         return Ok(Arc::new(BTreeMap::new()));
@@ -648,14 +648,14 @@ fn snapshot_externals_from_rows(
             }
         }
     }
-    resolve_external_map(store, handles, home)
+    resolve_external_map(store, handles, own)
 }
 
 fn snapshot_externals_from_image(
     store: &Store,
     plan: &ExecutablePlan,
     image: &image::Root,
-    home: Option<[u8; 32]>,
+    own: Option<[u8; 32]>,
 ) -> HostResult<Arc<BTreeMap<Id, ExternalInstance>>> {
     if !plan_exports_instance_handles(plan) {
         return Ok(Arc::new(BTreeMap::new()));
@@ -687,7 +687,7 @@ fn snapshot_externals_from_image(
             }
         }
     }
-    resolve_external_map(store, handles, home)
+    resolve_external_map(store, handles, own)
 }
 
 pub(crate) struct Snapshot {
