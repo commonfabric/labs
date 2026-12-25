@@ -431,38 +431,23 @@ impl Evaluator<'_> {
         id: InputId,
         labels: &mut LabelDictionary,
     ) -> Result<QueryOutput, Refusal> {
-        let (shape, output) = self.offer(id, labels).map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })?;
+        let (shape, output) = self.offer(id, labels).map_err(|_| Refusal::Refused)?;
         if shape.field.is_some() {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
         let existence = Datum::new(Value::Undefined, output.existence.clone());
         if !cfc::readable(&existence, self.session.clearance(), labels).unwrap_or(false) {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            });
+            return Err(Refusal::Refused);
         }
         self.wish_integrity(
             self.plan.inputs[&id].requires_integrity,
             std::iter::once(&output.existence).chain(output.rows.iter().map(|r| &r.record.label)),
             labels,
         )
-        .map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })?;
+        .map_err(|_| Refusal::Refused)?;
         for row in &output.rows {
             if !cfc::readable(&row.record, self.session.clearance(), labels).unwrap_or(false) {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                });
+                return Err(Refusal::Refused);
             }
         }
         Ok(output)

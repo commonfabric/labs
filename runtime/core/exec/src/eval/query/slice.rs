@@ -270,12 +270,7 @@ impl Read<'_, '_> {
                 id,
             });
             let order = self
-                .window_order(spec, id, input, &|_| {
-                    Err({
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::InvalidInput
-                    })
-                })
+                .window_order(spec, id, input, &|_| Err(Refusal::InvalidInput))
                 .ok()?;
             rows.push(OutputRow {
                 id,

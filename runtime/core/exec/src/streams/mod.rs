@@ -217,18 +217,12 @@ impl Streams {
         displays: &mut Displays<'_>,
     ) -> Result<Option<StreamCompletion>, Refusal> {
         if self.active.contains_key(&request.id) || displays.now_ms >= request.expires_at_ms {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
         let label = displays
             .labels
             .intern(request.response_label.clone())
-            .map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
+            .map_err(|_| Refusal::Refused)?;
         let previous = self.owner(&target).map(|id| {
             let mut old = self.active.remove(&id).expect("active owner");
             // A reset caused by a confidential replacement can itself
@@ -257,20 +251,11 @@ impl Streams {
         displays: &mut Displays<'_>,
     ) -> Result<(), Refusal> {
         if self.owner(&target).is_some_and(|owner| owner != id) {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
-        let live = self.active.get_mut(&id).ok_or_else(|| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Missing
-        })?;
+        let live = self.active.get_mut(&id).ok_or(Refusal::Missing)?;
         if displays.now_ms >= live.request.expires_at_ms {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            });
+            return Err(Refusal::Refused);
         }
         live.mount(target, displays);
         Ok(())

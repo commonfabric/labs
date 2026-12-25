@@ -214,10 +214,7 @@ impl Session {
         let (clearance, display) = access.clearances(time, position);
         Ok((
             Self {
-                time: time.try_into().map_err(|_| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                })?,
+                time: time.try_into().map_err(|_| Refusal::InvalidInput)?,
                 clearance,
                 ..self.clone()
             },
@@ -268,20 +265,11 @@ pub(crate) fn event_admitted(
     clearance: &Clearance,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
-    let result = run.result.as_ref().map_err(|_| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Refused
-    })?;
+    let result = run.result.as_ref().map_err(|_| Refusal::Refused)?;
     if !labels
         .can_access_id(clearance, &run.fuel_label)
-        .map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })?
-        || !readable(result, clearance, labels).map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })?
+        .map_err(|_| Refusal::Refused)?
+        || !readable(result, clearance, labels).map_err(|_| Refusal::Refused)?
     {
         return Err(Cause::Clearance.refused());
     }
@@ -303,10 +291,7 @@ pub(crate) fn join(
     left: &TimedLabel,
     right: &TimedLabel,
 ) -> Result<TimedLabel, Refusal> {
-    labels.join_ids(left, right).map_err(|_| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Refused
-    })
+    labels.join_ids(left, right).map_err(|_| Refusal::Refused)
 }
 
 /// Whether no label within a value restricts a reader. Integrity does not matter.
@@ -323,10 +308,9 @@ pub(crate) fn observe(
     if observation == &labels.public() {
         return Ok(value.clone());
     }
-    labels.observe(value, observation).map_err(|_| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Refused
-    })
+    labels
+        .observe(value, observation)
+        .map_err(|_| Refusal::Refused)
 }
 
 /// Stands in a view for a field that the reader may not read (VIEW-83). `place`
@@ -354,10 +338,9 @@ pub(crate) fn declare(
     if declared == &labels.public() {
         return Ok(value.clone());
     }
-    labels.declare(value, declared).map_err(|_| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Refused
-    })
+    labels
+        .declare(value, declared)
+        .map_err(|_| Refusal::Refused)
 }
 
 /// The label of a read of a whole collection. The read is refused if the host
@@ -368,10 +351,7 @@ pub(crate) fn membership(
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
     if world.withholds_any(relation) {
-        return Err({
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        });
+        return Err(Refusal::Refused);
     }
     membership_bound(world, relation, labels)
 }
@@ -384,10 +364,7 @@ pub(crate) fn row_membership(
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
     if world.omitted.contains_key(key) {
-        return Err({
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        });
+        return Err(Refusal::Refused);
     }
     membership_bound(world, key.relation, labels)
 }
@@ -398,10 +375,7 @@ fn membership_bound(
     relation: ir::RelationId,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    let declared = world.existence.get(&relation).ok_or_else(|| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Refused
-    })?;
+    let declared = world.existence.get(&relation).ok_or(Refusal::Refused)?;
     // RULING-PENDING(LABEL-80)
     let bound = world.existence_ceilings.get(&relation).or_else(|| {
         world
@@ -423,10 +397,7 @@ pub(crate) fn project_field(
     stored: Option<&Datum>,
     labels: &mut LabelDictionary,
 ) -> Result<Datum, Refusal> {
-    let declared = world.field_labels.get(&field).ok_or_else(|| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Refused
-    })?;
+    let declared = world.field_labels.get(&field).ok_or(Refusal::Refused)?;
     let mut value = stored
         .cloned()
         .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
@@ -462,17 +433,8 @@ pub(crate) fn project_label(
 ) -> Result<TimedLabel, Refusal> {
     if let Some(floor) = ty.requires_integrity
         && !labels
-            .satisfies_integrity_id(
-                world.integrity.get(&floor).ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                })?,
-                stored,
-            )
-            .map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?
+            .satisfies_integrity_id(world.integrity.get(&floor).ok_or(Refusal::Refused)?, stored)
+            .map_err(|_| Refusal::Refused)?
     {
         return Err(Cause::Integrity.refused());
     }
@@ -578,10 +540,7 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
             kind @ (atom_kind::USER | atom_kind::SERVICE | atom_kind::DISPLAYABLE_TO_USER),
             [AtomParameter::Principal { value }],
         ) => {
-            let name = std::str::from_utf8(value.index_key()).map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
+            let name = std::str::from_utf8(value.index_key()).map_err(|_| Refusal::Refused)?;
             match kind {
                 atom_kind::USER => Atom::User(name.into()),
                 atom_kind::SERVICE => Atom::Service(name.into()),
@@ -589,16 +548,10 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
             }
         }
         (atom_kind::EXPIRES, [AtomParameter::Time { ticks }]) => {
-            Atom::Expires((*ticks).try_into().map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?)
+            Atom::Expires((*ticks).try_into().map_err(|_| Refusal::Refused)?)
         }
         (atom_kind::TTL, [AtomParameter::Int { value }]) => {
-            Atom::Ttl((*value).try_into().map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?)
+            Atom::Ttl((*value).try_into().map_err(|_| Refusal::Refused)?)
         }
         _ => return Ok(None),
     };
@@ -642,29 +595,17 @@ fn readers(
         let mut alternatives = Vec::new();
         for atom in &clause.alternatives {
             if !atom.guards.is_empty() || !atom.evidence.is_empty() {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                });
+                return Err(Refusal::Refused);
             }
             match (atom.kind, atom.parameters.as_slice()) {
                 (atom_kind::MODULE_POLICY, _) => {
-                    let (plan, space) = source.ok_or_else(|| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Refused
-                    })?;
+                    let (plan, space) = source.ok_or(Refusal::Refused)?;
                     alternatives.push(exchange::reference(plan, atom, Some(space))?);
                 }
                 (atom_kind::USER, [AtomParameter::Input { input }]) => {
-                    let readers = roles.get(input).ok_or_else(|| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Refused
-                    })?;
+                    let readers = roles.get(input).ok_or(Refusal::Refused)?;
                     if readers.is_empty() || readers.iter().any(String::is_empty) {
-                        return Err({
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::Refused
-                        });
+                        return Err(Refusal::Refused);
                     }
                     alternatives.extend(readers.iter().cloned().map(Atom::User));
                 }
@@ -676,17 +617,11 @@ fn readers(
                         },
                     ],
                 ) if !principal.is_empty() => alternatives.push(Atom::User(principal.to_owned())),
-                _ => alternatives.push(lower_atom(atom.clone())?.ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                })?),
+                _ => alternatives.push(lower_atom(atom.clone())?.ok_or(Refusal::Refused)?),
             }
         }
         if alternatives.is_empty() {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            });
+            return Err(Refusal::Refused);
         }
         result.push(alternatives);
     }
@@ -704,10 +639,10 @@ pub(crate) fn check_roles(
 ) -> Result<(), Refusal> {
     let policies = &plan.relations[&relation].policies;
     let mut require = |label: &TimedLabel| {
-        if labels.can_access_id(clearance, label).map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })? {
+        if labels
+            .can_access_id(clearance, label)
+            .map_err(|_| Refusal::Refused)?
+        {
             Ok(())
         } else {
             Err(Cause::Policy.refused())
@@ -724,10 +659,11 @@ pub(crate) fn check_roles(
     .into_iter()
     .flatten()
     {
-        require(resolved.and_then(|map| map.get(&id)).ok_or_else(|| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })?)?;
+        require(
+            resolved
+                .and_then(|map| map.get(&id))
+                .ok_or(Refusal::Refused)?,
+        )?;
     }
     Ok(())
 }
@@ -775,20 +711,10 @@ pub fn resolve(
                 confidentiality: clauses,
                 integrity: vec![],
             })
-            .map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
+            .map_err(|_| Refusal::Refused)?;
         if let Some(class) = policy.bindings.get(&id) {
             if *class != 0 {
-                label = join(
-                    labels,
-                    &label,
-                    classes.get(class).ok_or_else(|| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Refused
-                    })?,
-                )?;
+                label = join(labels, &label, classes.get(class).ok_or(Refusal::Refused)?)?;
             }
         } else if def.authorship.is_some()
             || def.represented_principal.is_some()
@@ -816,10 +742,7 @@ pub fn resolve(
     let public = labels.public();
     let get = |id: Option<ir::PolicyId>| match id {
         None => Ok(public.clone()),
-        Some(id) => world.policies.get(&id).cloned().ok_or_else(|| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        }),
+        Some(id) => world.policies.get(&id).cloned().ok_or(Refusal::Refused),
     };
     let write = |id: Option<ir::PolicyId>| -> Result<_, Refusal> {
         Ok(WritePolicy {
@@ -860,10 +783,7 @@ pub fn resolve(
                     world
                         .integrity
                         .get(&requirement)
-                        .ok_or_else(|| {
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::Refused
-                        })?
+                        .ok_or(Refusal::Refused)?
                         .clone(),
                 );
             }
@@ -941,28 +861,10 @@ mod tests {
         reader
             .parameters
             .push(AtomParameter::Digest { bytes: [7; 32] });
-        assert_eq!(
-            lower_atom(reader.clone()),
-            Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })
-        );
+        assert_eq!(lower_atom(reader.clone()), Err(Refusal::Refused));
         reader.kind = u32::MAX;
         reader.parameters.remove(0);
-        assert_eq!(
-            lower_atom(reader.clone()),
-            Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })
-        );
-        assert_eq!(
-            resolve(reader),
-            Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })
-        );
+        assert_eq!(lower_atom(reader.clone()), Err(Refusal::Refused));
+        assert_eq!(resolve(reader), Err(Refusal::Refused));
     }
 }

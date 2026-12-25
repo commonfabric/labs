@@ -103,10 +103,7 @@ pub(super) fn project(
     let input_rows = provider.input(input, &Default::default())?.rows;
     for row in &input_rows {
         let Value::Reference(Reference::Handle(id)) = *row.record.value else {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         };
         occurrences.entry(id).or_default().push(row.id);
     }
@@ -148,15 +145,9 @@ pub(super) fn project(
         let principal = evaluator
             .session
             .parameter(&ParameterSource::Viewer, labels)
-            .ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            })?;
+            .ok_or(Refusal::Missing)?;
         let Value::Principal(viewer) = &*principal.value else {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         };
         source.project(
             Request {
@@ -164,14 +155,13 @@ pub(super) fn project(
                 input,
                 interface,
                 mounts,
-                viewer: String::from_utf16(&viewer.to_utf16()).map_err(|_| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                })?,
-                time: evaluator.session.event_time().try_into().map_err(|_| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                })?,
+                viewer: String::from_utf16(&viewer.to_utf16())
+                    .map_err(|_| Refusal::InvalidInput)?,
+                time: evaluator
+                    .session
+                    .event_time()
+                    .try_into()
+                    .map_err(|_| Refusal::InvalidInput)?,
                 identity: evaluator.identity,
             },
             &mut output.members,

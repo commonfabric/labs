@@ -58,10 +58,7 @@ pub trait Snapshot {
         _row: Option<&OutputRow>,
         _binding: &Binding,
     ) -> Result<Datum, Refusal> {
-        Err({
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Missing
-        })
+        Err(Refusal::Missing)
     }
 
     fn minimum(
@@ -206,28 +203,16 @@ impl Composition {
                     break 'find (&child.key, mount);
                 }
             }
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            });
+            return Err(Refusal::Missing);
         };
         if mount.plan != plan.hash() {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            });
+            return Err(Refusal::Refused);
         }
         let def = &plan.executable().templates[&mount.template];
-        let (name, binding) = event_binding(&def.root, &mut (gesture.binding as usize))
-            .ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            })?;
+        let (name, binding) =
+            event_binding(&def.root, &mut (gesture.binding as usize)).ok_or(Refusal::Missing)?;
         if *name != gesture.event_type {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            });
+            return Err(Refusal::Refused);
         }
         Ok((key, binding, mount.row.as_ref()))
     }
@@ -363,13 +348,7 @@ impl Frame<'_> {
                 let sub = &evaluator.plan().sub_plans[id];
                 let owner = match sub.mode {
                     SubPlanMode::Once => None,
-                    SubPlanMode::PerRow { .. } => Some(
-                        row.ok_or_else(|| {
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::Missing
-                        })?
-                        .id,
-                    ),
+                    SubPlanMode::PerRow { .. } => Some(row.ok_or(Refusal::Missing)?.id),
                 };
                 let mut target = sub.target.clone();
                 if matches!(target, SubPlanTarget::Reference { .. }) {
@@ -389,10 +368,7 @@ impl Frame<'_> {
                                     .insert(sub_plan, pattern)
                                     .is_some_and(|old| old != pattern)
                             {
-                                return Err({
-                                    eprintln!("REF {}:{}", file!(), line!());
-                                    Refusal::InvalidInput
-                                });
+                                return Err(Refusal::InvalidInput);
                             }
                         }
                         let pattern = fields.get(id).copied();
@@ -400,22 +376,11 @@ impl Frame<'_> {
                         pattern
                     };
                     if let Some(pattern) = pattern {
-                        let reference = row
-                            .ok_or_else(|| {
-                                eprintln!("REF {}:{}", file!(), line!());
-                                Refusal::Missing
-                            })?
-                            .field(pattern)?;
+                        let reference = row.ok_or(Refusal::Missing)?.field(pattern)?;
                         if !cfc::readable(reference, evaluator.session.clearance(), self.labels)
-                            .map_err(|_| {
-                                eprintln!("REF {}:{}", file!(), line!());
-                                Refusal::Refused
-                            })?
+                            .map_err(|_| Refusal::Refused)?
                         {
-                            return Err({
-                                eprintln!("REF {}:{}", file!(), line!());
-                                Refusal::Refused
-                            });
+                            return Err(Refusal::Refused);
                         }
                         if reference.reason().is_some() {
                             self.clear(&address, old);
@@ -432,10 +397,7 @@ impl Frame<'_> {
                         let Value::Reference(Reference::Pattern { use_id, bindings }) =
                             &*reference.value
                         else {
-                            return Err({
-                                eprintln!("REF {}:{}", file!(), line!());
-                                Refusal::InvalidInput
-                            });
+                            return Err(Refusal::InvalidInput);
                         };
                         let Some(bound) = evaluator.plan().sub_plans.get(use_id) else {
                             self.slot_error(&address, old);
@@ -470,10 +432,7 @@ impl Frame<'_> {
                                 .rows
                                 .get(row)
                                 .and_then(|r| r.fields.get(field))
-                                .ok_or_else(|| {
-                                    eprintln!("REF {}:{}", file!(), line!());
-                                    Refusal::Missing
-                                })?
+                                .ok_or(Refusal::Missing)?
                                 .clone();
                             datum.label = cfc::observe(self.labels, &datum.label, &value.label)?;
                             value = datum;
@@ -525,10 +484,7 @@ impl Frame<'_> {
                     let resolved = evaluator
                         .plan()
                         .member_view(*interface, *view, &verified)
-                        .map_err(|_| {
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::Refused
-                        })?;
+                        .map_err(|_| Refusal::Refused)?;
                     self.providers.insert(pair, resolved);
                     resolved
                 }
@@ -540,10 +496,7 @@ impl Frame<'_> {
                 if let SubPlanTarget::Plan { hash } = target
                     && *hash != verified.hash()
                 {
-                    return Err({
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Refused
-                    });
+                    return Err(Refusal::Refused);
                 }
                 if let SubPlanTarget::Reference { interface } =
                     evaluator.plan().sub_plans[id].target
@@ -557,10 +510,7 @@ impl Frame<'_> {
                         self.slot_error(&address, old);
                         return Ok(());
                     }
-                    return Err({
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Refused
-                    });
+                    return Err(Refusal::Refused);
                 }
                 if evaluator.plan().interface.ref_outputs.contains_key(id) {
                     let Some((view, field)) = evaluator.plan().slot_output(*id, &verified) else {
@@ -592,23 +542,14 @@ impl Frame<'_> {
                 .requires
                 .get(&interface)
                 .or_else(|| evaluator.plan().interface.provides.get(&interface))
-                .ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Missing
-                })?;
+                .ok_or(Refusal::Missing)?;
             let (field, text) = self.snapshot.minimum(interface, instance)?;
-            let column = contract.outputs.get(&field).ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
+            let column = contract.outputs.get(&field).ok_or(Refusal::Refused)?;
             let mut matches = plan.interface.provides[&interface]
                 .outputs
                 .values()
                 .filter(|f| f.name.accepts(&column.name));
-            let provided = matches.next().ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
+            let provided = matches.next().ok_or(Refusal::Refused)?;
             if matches.next().is_some()
                 || plan.types[provided.ty.ty.0 as usize] != TypeDef::String
                 || evaluator.plan().types[column.ty.ty.0 as usize] != TypeDef::String
@@ -624,10 +565,7 @@ impl Frame<'_> {
                     self.labels,
                 )?
             {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                });
+                return Err(Refusal::Refused);
             }
             if same.and_then(|old| old.minimum.as_ref()) != Some(&text) {
                 self.clear(&address, old);
@@ -644,10 +582,7 @@ impl Frame<'_> {
             }
             let sub = Subscription {
                 plan: verified.hash(),
-                view: view.ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Missing
-                })?,
+                view: view.ok_or(Refusal::Missing)?,
                 instance: child.instance,
                 parameters: vec![],
                 window: Default::default(),
@@ -657,10 +592,7 @@ impl Frame<'_> {
             };
             let mut world = std::borrow::Cow::Borrowed(child.world);
             for (id, datum) in inputs.iter_mut() {
-                let input = plan.inputs.get(id).ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                })?;
+                let input = plan.inputs.get(id).ok_or(Refusal::InvalidInput)?;
                 *datum = crate::eval::with_presence(plan, input.ty, datum.clone());
                 // The child goes on without what its viewer may not read, which can
                 // be one field of a record.
@@ -778,13 +710,7 @@ impl Frame<'_> {
                 Some(value) => value.clone(),
                 None => evaluator.passed_input(input, self.labels)?,
             },
-            Binding::Column { field } => row
-                .ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Missing
-                })?
-                .field(field)?
-                .clone(),
+            Binding::Column { field } => row.ok_or(Refusal::Missing)?.field(field)?.clone(),
             Binding::Constant { constant } => evaluator.constant(constant, self.labels)?,
             Binding::Compute { function } => {
                 let (value, used) =
@@ -794,12 +720,7 @@ impl Frame<'_> {
                 return Ok(value);
             }
             Binding::FieldRef { row: column, field } => {
-                let source = row
-                    .ok_or_else(|| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Missing
-                    })?
-                    .field(column)?;
+                let source = row.ok_or(Refusal::Missing)?.field(column)?;
                 match &*source.value {
                     Value::Reference(Reference::Row(key)) => Datum::new(
                         Value::Reference(Reference::Field {
@@ -810,24 +731,15 @@ impl Frame<'_> {
                         source.label.clone(),
                     ),
                     Value::Reason(_) => source.clone(),
-                    _ => {
-                        return Err({
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::InvalidInput
-                        });
-                    }
+                    _ => return Err(Refusal::InvalidInput),
                 }
             }
             _ => self.snapshot.reference(request, row, binding)?,
         };
-        if !cfc::readable(&value, evaluator.session.clearance(), self.labels).map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })? {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            });
+        if !cfc::readable(&value, evaluator.session.clearance(), self.labels)
+            .map_err(|_| Refusal::Refused)?
+        {
+            return Err(Refusal::Refused);
         }
         Ok(value)
     }
@@ -850,18 +762,10 @@ impl Evaluator<'_> {
             .is_empty()
         {
             args.push(
-                Self::capture_row(
-                    labels,
-                    self.plan(),
-                    function,
-                    row.ok_or_else(|| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Missing
+                Self::capture_row(labels, self.plan(), function, row.ok_or(Refusal::Missing)?)
+                    .inspect_err(|_| {
+                        cfc::Cause::ChildInput.refused();
                     })?,
-                )
-                .inspect_err(|_| {
-                    cfc::Cause::ChildInput.refused();
-                })?,
             );
         }
         let run = self
@@ -870,18 +774,9 @@ impl Evaluator<'_> {
                 cfc::Cause::ChildInput.refused();
             })?;
         cfc::event_admitted(&run, self.session.clearance(), labels)?;
-        let value = run.result.map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })?;
-        if !cfc::readable(&value, self.session.clearance(), labels).map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })? {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            });
+        let value = run.result.map_err(|_| Refusal::Refused)?;
+        if !cfc::readable(&value, self.session.clearance(), labels).map_err(|_| Refusal::Refused)? {
+            return Err(Refusal::Refused);
         }
         Ok((value, run.fuel_used))
     }
@@ -896,10 +791,7 @@ impl Evaluator<'_> {
     ) -> Result<Datum, Refusal> {
         let ty = plan.functions[function.0 as usize].body.parameters[0];
         let TypeDef::Row { fields } = &plan.types[ty.0 as usize] else {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         };
         let mut record = None;
         let columns = row.fields()?;
@@ -907,10 +799,7 @@ impl Evaluator<'_> {
             let Value::Some(inner) = &*value.value else {
                 continue;
             };
-            let field = fields.get(&FieldId(id)).ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            })?;
+            let field = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
             if field.optional
                 && !matches!(plan.types[field.ty.0 as usize], TypeDef::Optional { .. })
             {

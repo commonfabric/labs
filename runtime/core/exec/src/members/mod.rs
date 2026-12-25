@@ -27,22 +27,12 @@ pub fn member_argument(
     let (TypeDef::Row { fields }, Value::Record(values)) =
         (&provider.types[received.row.0 as usize], &*event.value)
     else {
-        return Err({
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::InvalidInput
-        });
+        return Err(Refusal::InvalidInput);
     };
     let mut record = PlanTable::new();
     for (&id, value) in values {
         let slot = sent.slot(FieldId(id), &received);
-        record.insert(
-            slot.ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            })?
-            .0,
-            value.clone(),
-        );
+        record.insert(slot.ok_or(Refusal::InvalidInput)?.0, value.clone());
     }
     for (id, field) in fields {
         if field.optional && !record.contains_key(&id.0) {
@@ -72,21 +62,12 @@ impl Member {
         write: bool,
     ) -> Result<crate::runtime::collaborative::Address, Refusal> {
         if self.plan != provider.hash() {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            });
+            return Err(Refusal::Refused);
         }
         let input = reader
             .member_text(interface, field, provider, write)
-            .map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
-        world.inputs.get(&input).cloned().ok_or_else(|| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })
+            .map_err(|_| Refusal::Refused)?;
+        world.inputs.get(&input).cloned().ok_or(Refusal::Refused)
     }
 
     /// Resolves an admitted send against the host's current instance binding.
@@ -101,10 +82,7 @@ impl Member {
     ) -> Result<(commonfabric_core_ir::plan::HandlerId, crate::Datum), Refusal> {
         use crate::runtime::{Change, Destination};
         let Change::SendMember(target, interface, verb, event) = &send.change else {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         };
         if self.plan != provider.hash()
             || !matches!(&*target.value, crate::Value::Reference(crate::Reference::Handle(id)) if *id == self.instance)
@@ -114,18 +92,9 @@ impl Member {
         }
         let handler = reader
             .member_verb(*interface, *verb, provider)
-            .map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
-        let sent = Arguments::required(reader, *interface, *verb).ok_or_else(|| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })?;
-        let received = Arguments::received(provider, handler).ok_or_else(|| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })?;
+            .map_err(|_| Refusal::Refused)?;
+        let sent = Arguments::required(reader, *interface, *verb).ok_or(Refusal::Refused)?;
+        let received = Arguments::received(provider, handler).ok_or(Refusal::Refused)?;
         let mut argument = member_argument(provider, sent, received, event)?;
         let selection = crate::cfc::join(labels, &send.label, &target.label)?;
         argument.label = crate::cfc::join(labels, &selection, &event.label)?;
@@ -169,10 +138,7 @@ impl Collection {
     /// Checks the plan on first use and records one occurrence.
     pub fn add(&mut self, occurrence: Id, member: Member, exports: &Shape) -> Result<(), Refusal> {
         if self.occurrences.contains_key(&occurrence) {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
         if let std::collections::btree_map::Entry::Vacant(entry) = self.plans.entry(member.plan) {
             entry.insert(Export {
@@ -194,10 +160,7 @@ impl Collection {
         before: Id,
     ) -> Result<(), Refusal> {
         if !self.occurrences.contains_key(&before) {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            });
+            return Err(Refusal::Missing);
         }
         self.add(occurrence, member, exports)?;
         self.move_before(occurrence, before)
@@ -209,10 +172,7 @@ impl Collection {
             self.order
                 .iter()
                 .position(|&key| key == target)
-                .ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Missing
-                })
+                .ok_or(Refusal::Missing)
         };
         let from = index(occurrence)?;
         let to = index(before)?;

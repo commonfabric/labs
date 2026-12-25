@@ -68,17 +68,11 @@ where
     F: Fn(&[(&OutputRow, &Datum)]) -> Result<Vec<Datum>, Refusal>,
 {
     fn input(&self, _: InputId, _: &BTreeMap<ParameterId, Datum>) -> Result<QueryOutput, Refusal> {
-        Err({
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Missing
-        })
+        Err(Refusal::Missing)
     }
 
     fn collection_point(&self, _: &FieldUse, _: &Datum) -> Result<QueryOutput, Refusal> {
-        Err({
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Missing
-        })
+        Err(Refusal::Missing)
     }
 
     fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal> {
@@ -86,16 +80,10 @@ where
             pattern, sub_plan, ..
         } = operator
         else {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         };
         if *sub_plan != self.site {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
         let input = rows
             .iter()
@@ -103,10 +91,7 @@ where
             .collect::<Result<Vec<_>, Refusal>>()?;
         let values = (self.apply)(&input)?;
         if values.len() != rows.len() {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
         Ok(QueryOutput {
             existence: self.existence.clone(),

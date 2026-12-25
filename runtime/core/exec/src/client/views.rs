@@ -53,10 +53,7 @@ pub fn window_id(plan: &ExecutablePlan, window: &Window) -> Result<u32, Refusal>
             }
         }
     }
-    Err({
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Missing
-    })
+    Err(Refusal::Missing)
 }
 
 /// Pairs each list occurrence in renderer order with its projection slot.
@@ -125,15 +122,9 @@ pub struct Undrawn {
 pub type Edit = commonfabric_core_store::schema::projection::Edit<Field>;
 
 pub(super) fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<Label, Refusal> {
-    let shape = labels.resolve(label).map_err(|_| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Refused
-    })?;
+    let shape = labels.resolve(label).map_err(|_| Refusal::Refused)?;
     if !shape.exchange_units().is_empty() {
-        return Err({
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        });
+        return Err(Refusal::Refused);
     }
     Ok(Label {
         confidentiality: shape.confidentiality().to_vec(),
@@ -254,15 +245,9 @@ impl Field {
     ) -> Result<Datum, Refusal> {
         if let Some(reason) = self.reason {
             let ([label], None) = (self.labels.as_slice(), &self.value) else {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                });
+                return Err(Refusal::InvalidInput);
             };
-            let label = labels.intern(label.clone()).map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
+            let label = labels.intern(label.clone()).map_err(|_| Refusal::Refused)?;
             return Ok(Datum::new(Value::Reason(reason), label));
         }
         let optional = matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. });
@@ -278,21 +263,15 @@ impl Field {
         ) && let Some(Stored::Opaque(bytes)) = &self.value
         {
             let [label] = self.labels.as_slice() else {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                });
+                return Err(Refusal::InvalidInput);
             };
-            let label = labels.intern(label.clone()).map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
-            let use_id = SubPlanUseId(u32::from_le_bytes(bytes.as_slice().try_into().map_err(
-                |_| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                },
-            )?));
+            let label = labels.intern(label.clone()).map_err(|_| Refusal::Refused)?;
+            let use_id = SubPlanUseId(u32::from_le_bytes(
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refusal::InvalidInput)?,
+            ));
             let value = Datum::new(
                 Value::Reference(Reference::Pattern {
                     use_id,
@@ -303,10 +282,7 @@ impl Field {
             return match (self.wrapped, optional || ty.optional) {
                 (true, true) => Ok(Datum::new(Value::Some(value), label)),
                 (false, _) => Ok(value),
-                _ => Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                }),
+                _ => Err(Refusal::InvalidInput),
             };
         }
         let mut value = match &self.value {
@@ -326,19 +302,8 @@ impl Field {
             labels: &mut LabelDictionary,
         ) -> Result<(), Refusal> {
             value.label = labels
-                .intern(
-                    classes
-                        .next()
-                        .ok_or_else(|| {
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::InvalidInput
-                        })?
-                        .clone(),
-                )
-                .map_err(|_| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                })?;
+                .intern(classes.next().ok_or(Refusal::InvalidInput)?.clone())
+                .map_err(|_| Refusal::Refused)?;
             match Rc::make_mut(&mut value.value) {
                 Value::Some(child) | Value::Union { payload: child, .. } => {
                     visit(child, classes, labels)?
@@ -358,44 +323,29 @@ impl Field {
             Ok(())
         }
         if !valid_input(plan, ty, &value) {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
         // An optional column can have an explicit presence wrapper with
         // its own label. Durable storage erases that wrapper.
         if self.wrapped {
             if !ty.optional || self.value.is_none() {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                });
+                return Err(Refusal::InvalidInput);
             }
             value = Datum::new(Value::Some(value), labels.public());
         }
         let mut classes = self.labels.iter();
         visit(&mut value, &mut classes, labels)?;
         if classes.next().is_some() {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
         Ok(value)
     }
 }
 
 fn columns(plan: &ExecutablePlan, id: ViewId) -> Result<&PlanTable<FieldId, FieldType>, Refusal> {
-    let view = plan.views.get(&id).ok_or_else(|| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Missing
-    })?;
+    let view = plan.views.get(&id).ok_or(Refusal::Missing)?;
     let TypeDef::Row { fields } = &plan.types[view.row_type.0 as usize] else {
-        return Err({
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::InvalidInput
-        });
+        return Err(Refusal::InvalidInput);
     };
     Ok(fields)
 }
@@ -594,24 +544,20 @@ fn pack_output(
     let types = columns(plan, id)?;
     // Direct delivery must apply the declared export floor even when
     // the query reads only public arguments or returns a constant.
-    let view = plan.views.get(&id).ok_or_else(|| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::InvalidInput
-    })?;
+    let view = plan.views.get(&id).ok_or(Refusal::InvalidInput)?;
     let existence = if let LabelExpr::Declared { .. } = &view.label {
         let floor = evaluator.view_label(&view.label, view.query, &[], labels)?;
-        labels.join_ids(&output.existence, &floor).map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })?
+        labels
+            .join_ids(&output.existence, &floor)
+            .map_err(|_| Refusal::Refused)?
     } else {
         output.existence.clone()
     };
     for clearance in [evaluator.session.clearance(), display] {
-        if !labels.can_access_id(clearance, &existence).map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })? {
+        if !labels
+            .can_access_id(clearance, &existence)
+            .map_err(|_| Refusal::Refused)?
+        {
             return Err(crate::cfc::Cause::Clearance.refused());
         }
     }
@@ -667,20 +613,14 @@ fn pack_output(
             for clearance in [evaluator.session.clearance(), display] {
                 if !labels
                     .can_access_id(clearance, &row.record.label)
-                    .map_err(|_| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Refused
-                    })?
+                    .map_err(|_| Refusal::Refused)?
                 {
                     return Err(crate::cfc::Cause::Clearance.refused());
                 }
             }
             let mut fields = PlanTable::new();
             for (&id, datum) in row.fields()? {
-                let ty = types.get(&FieldId(id)).ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                })?;
+                let ty = types.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
                 // A link or a title without a value keeps its place empty.
                 if display_only.contains(&FieldId(id)) && *datum.value == Value::Undefined {
                     fields.insert(id, withheld());
@@ -695,25 +635,16 @@ fn pack_output(
                     _ => false,
                 };
                 if above
-                    || !crate::cfc::readable(datum, evaluator.session.clearance(), labels).map_err(
-                        |_| {
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::Refused
-                        },
-                    )?
-                    || !crate::cfc::readable(datum, display, labels).map_err(|_| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Refused
-                    })?
+                    || !crate::cfc::readable(datum, evaluator.session.clearance(), labels)
+                        .map_err(|_| Refusal::Refused)?
+                    || !crate::cfc::readable(datum, display, labels)
+                        .map_err(|_| Refusal::Refused)?
                 {
                     // The row stays, and its reader learns that this value is
                     // withheld, and nothing about it (VIEW-83).
                     let place = &row.record.label;
-                    let datum =
-                        crate::cfc::withheld(place, evaluator.session, labels).map_err(|_| {
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::Refused
-                        })?;
+                    let datum = crate::cfc::withheld(place, evaluator.session, labels)
+                        .map_err(|_| Refusal::Refused)?;
                     fields.insert(id, Field::pack(plan, ty, &datum, labels)?);
                     continue;
                 }
@@ -857,41 +788,28 @@ pub(super) fn support_row(
     if !evaluator.in_scope(key)
         || (selected.is_none() && plan.relations[&key.relation].scope != Scope::PerSpace)
     {
-        return Err({
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        });
+        return Err(Refusal::Refused);
     }
     let clearances = [evaluator.session.clearance(), display];
     let base = crate::cfc::row_membership(evaluator.world, key, labels)?;
     for c in clearances {
-        if !labels.can_access_id(c, &base).map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })? {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            });
+        if !labels
+            .can_access_id(c, &base)
+            .map_err(|_| Refusal::Refused)?
+        {
+            return Err(Refusal::Refused);
         }
     }
-    let target = evaluator.world.rows.get(key).ok_or_else(|| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Refused
-    })?;
-    let existence = labels.join_ids(&base, &target.existence).map_err(|_| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Refused
-    })?;
+    let target = evaluator.world.rows.get(key).ok_or(Refusal::Refused)?;
+    let existence = labels
+        .join_ids(&base, &target.existence)
+        .map_err(|_| Refusal::Refused)?;
     for c in clearances {
-        if !labels.can_access_id(c, &existence).map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })? {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            });
+        if !labels
+            .can_access_id(c, &existence)
+            .map_err(|_| Refusal::Refused)?
+        {
+            return Err(Refusal::Refused);
         }
     }
     let mut fields = PlanTable::new();
@@ -907,10 +825,7 @@ pub(super) fn support_row(
         if plan.interface.field_scopes.contains_key(&address)
             && !evaluator.world.scoped_fields.contains(&address)
         {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            });
+            return Err(Refusal::Refused);
         }
         let ty = &column.ty;
         let mut value = crate::cfc::project_field(
@@ -921,16 +836,10 @@ pub(super) fn support_row(
             labels,
         )?;
         for c in clearances {
-            if !crate::cfc::readable(&value, c, labels).map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })? {
+            if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
                 // The row's other fields stay (VIEW-83).
-                value =
-                    crate::cfc::withheld(&existence, evaluator.session, labels).map_err(|_| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Refused
-                    })?;
+                value = crate::cfc::withheld(&existence, evaluator.session, labels)
+                    .map_err(|_| Refusal::Refused)?;
                 break;
             }
         }
@@ -1018,46 +927,26 @@ pub(super) fn restore_row(
     sub: &Subscription,
     labels: &mut LabelDictionary,
 ) -> Result<crate::Row, Refusal> {
-    let relation = plan.relations.get(&key.relation).ok_or_else(|| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Missing
-    })?;
-    let existence = labels.intern(row.label.clone()).map_err(|_| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Refused
-    })?;
+    let relation = plan.relations.get(&key.relation).ok_or(Refusal::Missing)?;
+    let existence = labels
+        .intern(row.label.clone())
+        .map_err(|_| Refusal::Refused)?;
     let mut fields = PlanTable::new();
     for (&id, field) in &row.fields {
         let id = FieldId(id);
-        let ty = &relation
-            .fields
-            .get(&id)
-            .ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            })?
-            .ty;
+        let ty = &relation.fields.get(&id).ok_or(Refusal::Missing)?.ty;
         fields.insert(id, field.restore(plan, ty, labels)?);
     }
     for clearance in [sub.session.clearance(), &sub.display] {
-        if !labels.can_access_id(clearance, &existence).map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })? {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            });
+        if !labels
+            .can_access_id(clearance, &existence)
+            .map_err(|_| Refusal::Refused)?
+        {
+            return Err(Refusal::Refused);
         }
         for value in fields.values() {
-            if !crate::cfc::readable(value, clearance, labels).map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })? {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                });
+            if !crate::cfc::readable(value, clearance, labels).map_err(|_| Refusal::Refused)? {
+                return Err(Refusal::Refused);
             }
         }
     }
@@ -1115,10 +1004,9 @@ pub(super) fn restore_delta(
         let mut positions = None;
         let mut output = QueryOutput {
             rows: Vec::new(),
-            existence: labels.intern(rows.existence.clone()).map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?,
+            existence: labels
+                .intern(rows.existence.clone())
+                .map_err(|_| Refusal::Refused)?,
             cursors: Default::default(),
         };
         for (i, row) in rows.rows.iter().enumerate() {
@@ -1136,10 +1024,7 @@ pub(super) fn restore_delta(
             }
             let mut fields = PlanTable::new();
             for (&key, field) in &row.fields {
-                let ty = types.get(&FieldId(key)).ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                })?;
+                let ty = types.get(&FieldId(key)).ok_or(Refusal::InvalidInput)?;
                 // Only the server may supply a display encoding. It cannot
                 // replace an event argument or a general reference column.
                 if let Some(Stored::Opaque(bytes)) = &field.value
@@ -1159,10 +1044,7 @@ pub(super) fn restore_delta(
                         })
                 {
                     let [label] = field.labels.as_slice() else {
-                        return Err({
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::InvalidInput
-                        });
+                        return Err(Refusal::InvalidInput);
                     };
                     let shown = if bytes.is_empty() {
                         Value::Undefined
@@ -1173,10 +1055,7 @@ pub(super) fn restore_delta(
                         key,
                         Datum::new(
                             shown,
-                            labels.intern(label.clone()).map_err(|_| {
-                                eprintln!("REF {}:{}", file!(), line!());
-                                Refusal::Refused
-                            })?,
+                            labels.intern(label.clone()).map_err(|_| Refusal::Refused)?,
                         ),
                     );
                     continue;
@@ -1185,27 +1064,22 @@ pub(super) fn restore_delta(
                 if field.wrapped
                     && let Value::Some(inner) = &*value.value
                 {
-                    let label = labels.join_ids(&value.label, &inner.label).map_err(|_| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Refused
-                    })?;
+                    let label = labels
+                        .join_ids(&value.label, &inner.label)
+                        .map_err(|_| Refusal::Refused)?;
                     value = Datum::new((*inner.value).clone(), label);
                 }
                 fields.insert(key, value);
             }
-            let label = labels.intern(row.label.clone()).map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
+            let label = labels
+                .intern(row.label.clone())
+                .map_err(|_| Refusal::Refused)?;
             let record = Datum::new(Value::Record(fields), label);
             if types
                 .iter()
                 .any(|(key, ty)| !ty.optional && !row.fields.contains_key(&key.0))
             {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                });
+                return Err(Refusal::InvalidInput);
             }
             output.rows.push(OutputRow {
                 id: row.id,
@@ -1520,10 +1394,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                     }
                 )
             }) {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                });
+                return Err(Refusal::InvalidInput);
             }
             &mut output.members
         };
@@ -1549,10 +1420,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                         .get(id)
                         .map(|&i| &mut by_id[i])
                         .and_then(Option::take)
-                        .ok_or_else(|| {
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::InvalidInput
-                        })?;
+                        .ok_or(Refusal::InvalidInput)?;
                     order.retain(|x| x != id);
                 }
                 Edit::Place { id, at } => {
@@ -1560,10 +1428,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                         order.retain(|x| x != id);
                     }
                     if *at as usize > order.len() || order.len() >= MAX_ROWS {
-                        return Err({
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::InvalidInput
-                        });
+                        return Err(Refusal::InvalidInput);
                     }
                     order.insert(*at as usize, *id);
                 }
@@ -1580,13 +1445,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                     if let Some(label) = label {
                         let mut values = PlanTable::new();
                         for (&key, value) in fields {
-                            values.insert(
-                                key,
-                                value.clone().ok_or_else(|| {
-                                    eprintln!("REF {}:{}", file!(), line!());
-                                    Refusal::InvalidInput
-                                })?,
-                            );
+                            values.insert(key, value.clone().ok_or(Refusal::InvalidInput)?);
                         }
                         support_rows.insert(
                             key,
@@ -1597,10 +1456,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                             },
                         );
                     } else if !fields.is_empty() || support_rows.remove(&key).is_none() {
-                        return Err({
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::InvalidInput
-                        });
+                        return Err(Refusal::InvalidInput);
                     }
                 }
                 Edit::Update {
@@ -1618,10 +1474,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                         Some(row) => row,
                         None => slot.insert(Row {
                             id: *id,
-                            label: label.clone().ok_or_else(|| {
-                                eprintln!("REF {}:{}", file!(), line!());
-                                Refusal::InvalidInput
-                            })?,
+                            label: label.clone().ok_or(Refusal::InvalidInput)?,
                             fields: Default::default(),
                         }),
                     };
@@ -1632,10 +1485,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                         if let Some(v) = v {
                             row.fields.insert(k, v.clone());
                         } else {
-                            row.fields.remove(&k).ok_or_else(|| {
-                                eprintln!("REF {}:{}", file!(), line!());
-                                Refusal::InvalidInput
-                            })?;
+                            row.fields.remove(&k).ok_or(Refusal::InvalidInput)?;
                         }
                     }
                 }
@@ -1647,17 +1497,11 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                     .get(&key)
                     .map(|&i| &mut by_id[i])
                     .and_then(Option::take)
-                    .ok_or_else(|| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::InvalidInput
-                    })?,
+                    .ok_or(Refusal::InvalidInput)?,
             );
         }
         if by_id.iter().any(Option::is_some) {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
     }
     Ok(())
@@ -2128,10 +1972,9 @@ fn replace(
         return replace(drafts, body, copy, value, labels);
     }
     if let Some(input) = copies.get(&slot) {
-        let label = labels.join_ids(&input.label, &datum.label).map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })?;
+        let label = labels
+            .join_ids(&input.label, &datum.label)
+            .map_err(|_| Refusal::Refused)?;
         *datum = Datum::new((*input.value).clone(), label);
         return Ok(());
     }

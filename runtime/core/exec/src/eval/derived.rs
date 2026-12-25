@@ -28,27 +28,15 @@ impl Group {
         mut resolve: impl FnMut(u32, u32) -> Option<TimedLabel>,
     ) -> Result<TimedLabel, Refusal> {
         let mut parts = self.parts.iter();
-        let first = parts.next().ok_or_else(|| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::InvalidInput
-        })?;
-        let seed = resolve(first.class, first.integrity).ok_or_else(|| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })?;
+        let first = parts.next().ok_or(Refusal::InvalidInput)?;
+        let seed = resolve(first.class, first.integrity).ok_or(Refusal::Refused)?;
         parts.try_fold(seed, |label, p| {
             labels
                 .join_ids(
                     &label,
-                    &resolve(p.class, p.integrity).ok_or_else(|| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Refused
-                    })?,
+                    &resolve(p.class, p.integrity).ok_or(Refusal::Refused)?,
                 )
-                .map_err(|_| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                })
+                .map_err(|_| Refusal::Refused)
         })
     }
 }
@@ -64,14 +52,11 @@ pub fn top(
     if limit == 0 {
         return Ok(vec![]);
     }
-    if snapshot.aggregate_has_expiries(target).map_err(|_| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::Missing
-    })? {
-        return Err({
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::InvalidInput
-        });
+    if snapshot
+        .aggregate_has_expiries(target)
+        .map_err(|_| Refusal::Missing)?
+    {
+        return Err(Refusal::InvalidInput);
     }
     let classes = classes.iter().copied().collect::<BTreeSet<_>>();
     let score = |key: &[u8]| -> Result<Group, Refusal> {
@@ -83,29 +68,23 @@ pub fn top(
         };
         let mut total = 0i128;
         for &c in &classes {
-            for part in snapshot.partials(target, key, c).map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            })? {
+            for part in snapshot
+                .partials(target, key, c)
+                .map_err(|_| Refusal::Missing)?
+            {
                 group.count = group.count.checked_add(part.count).ok_or(Refusal::Limit)?;
                 total += i128::from(part.value);
                 group.parts.push(part);
             }
         }
-        group.value = total.try_into().map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::InvalidInput
-        })?;
+        group.value = total.try_into().map_err(|_| Refusal::InvalidInput)?;
         Ok(group)
     };
     let approved = classes.iter().copied().collect::<Vec<_>>();
     let combined = |build| -> Result<Option<Vec<Group>>, Refusal> {
         snapshot
             .combined_groups(target, &approved, limit, build)
-            .map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            })?
+            .map_err(|_| Refusal::Missing)?
             .map(|keys| keys.into_iter().map(|key| score(&key)).collect())
             .transpose()
     };
@@ -119,18 +98,14 @@ pub fn top(
     for &class in &classes {
         streams.push((
             class,
-            snapshot.next_group(target, class, None).map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            })?,
+            snapshot
+                .next_group(target, class, None)
+                .map_err(|_| Refusal::Missing)?,
         ));
     }
     loop {
         if budget == 0 {
-            return combined(true)?.ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            });
+            return combined(true)?.ok_or(Refusal::Missing);
         }
         budget -= 1;
         let mut bound = 0i128;
@@ -157,10 +132,7 @@ pub fn top(
             }
             *head = snapshot
                 .next_group(target, *class, head.as_ref())
-                .map_err(|_| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Missing
-                })?;
+                .map_err(|_| Refusal::Missing)?;
         }
         if !any {
             break;
@@ -249,20 +221,14 @@ pub(super) fn representatives(
     let mut rows = vec![];
     let mut counts = BTreeMap::new();
     for group in top(snapshot, target, classes, limit)? {
-        let key = integer_group(&group.key).map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::InvalidInput
-        })?;
+        let key = integer_group(&group.key).map_err(|_| Refusal::InvalidInput)?;
         let mut seek = WindowRead::new(index, 1);
         let prefix = [Some(Value::Int(key))];
         seek.prefix = &prefix;
         let first = seek
             .read(Source::Sqlite(snapshot, source), classes)?
             .pop()
-            .ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            })?;
+            .ok_or(Refusal::Missing)?;
         counts.insert(
             commonfabric_core_ir::identity::Id::from_bytes(first.id),
             group.count,

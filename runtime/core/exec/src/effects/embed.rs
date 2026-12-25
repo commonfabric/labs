@@ -15,19 +15,11 @@ pub fn decode_embedding_components(
 ) -> Result<Vec<Component>, Refusal> {
     let (words, tail) = bytes.as_chunks::<4>();
     if dimension == 0 || words.len() != dimension || !tail.is_empty() {
-        return Err({
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::InvalidInput
-        });
+        return Err(Refusal::InvalidInput);
     }
     words
         .iter()
-        .map(|word| {
-            Component::new(f32::from_be_bytes(*word)).map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            })
-        })
+        .map(|word| Component::new(f32::from_be_bytes(*word)).map_err(|_| Refusal::InvalidInput))
         .collect()
 }
 

@@ -13,17 +13,13 @@ fn position(row: &Row) -> (bool, &[u8], [u8; 32]) {
 impl Source<'_> {
     pub(in crate::eval) fn classes(&self, index: Index, now: i64) -> Result<Vec<u32>, Refusal> {
         match self {
-            Source::Loaded(image) => image.live_classes(index, now).map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            }),
+            Source::Loaded(image) => image
+                .live_classes(index, now)
+                .map_err(|_| Refusal::InvalidInput),
             #[cfg(not(target_arch = "wasm32"))]
-            Source::Sqlite(snapshot, relation) => {
-                snapshot.live_classes(*relation, index, now).map_err(|_| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                })
-            }
+            Source::Sqlite(snapshot, relation) => snapshot
+                .live_classes(*relation, index, now)
+                .map_err(|_| Refusal::InvalidInput),
         }
     }
 }
@@ -49,10 +45,7 @@ impl Evaluator<'_> {
         let relation = window.relation;
         let key = access.source.relation();
         if key.lineage != self.plan.header.lineage || key.relation != relation {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
         let Index::Declared(grouped) = first.grouped else {
             return Ok(None);
@@ -72,26 +65,16 @@ impl Evaluator<'_> {
         let order_classes = access.source.classes(window.index, now)?;
         let mut observation = crate::cfc::membership(self.world, relation, labels)?;
         for class in classes.iter().chain(&order_classes) {
-            let label = access.classes.get(class).ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
+            let label = access.classes.get(class).ok_or(Refusal::Refused)?;
             if !labels
                 .can_access_id(self.session.clearance(), label)
-                .map_err(|_| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                })?
+                .map_err(|_| Refusal::Refused)?
             {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                });
+                return Err(Refusal::Refused);
             }
-            observation = labels.join_ids(&observation, label).map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
+            observation = labels
+                .join_ids(&observation, label)
+                .map_err(|_| Refusal::Refused)?;
         }
         let count = count as usize;
         let mut order = WindowRead::new(window.index, 1);
@@ -120,10 +103,7 @@ impl Evaluator<'_> {
             };
             cursor = page.cursor;
             let Some(Value::Number(bits)) = candidate.fields.get(&rank.0) else {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                });
+                return Err(Refusal::InvalidInput);
             };
             let score = f64::from_bits(*bits);
             if kept.len() >= count && boundary != Some(score) {
@@ -137,10 +117,7 @@ impl Evaluator<'_> {
                 candidate
                     .fields
                     .get(&group.0)
-                    .ok_or_else(|| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::InvalidInput
-                    })?
+                    .ok_or(Refusal::InvalidInput)?
                     .clone(),
             )];
             let mut seek = WindowRead::new(first.grouped, 1);

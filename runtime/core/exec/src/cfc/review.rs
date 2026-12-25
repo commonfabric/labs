@@ -178,10 +178,7 @@ impl ReviewTarget {
             let event = world
                 .reviewed_events
                 .get(&(handler, policy))
-                .ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Missing
-                })?;
+                .ok_or(Refusal::Missing)?;
             let (row, _) = Self::reference_binding(relation, event)?;
             if !world.rows.contains_key(&row) {
                 return Err(Refusal::Target);
@@ -242,14 +239,8 @@ impl Session {
         if request.session != hex(&self.trust_context) || self.trust_context.is_empty() {
             return Err(Refusal::Session);
         }
-        let signed = request.gesture.ok_or_else(|| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Missing
-        })?;
-        let evidence = crypto.decode(&signed.payload).ok_or_else(|| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Missing
-        })?;
+        let signed = request.gesture.ok_or(Refusal::Missing)?;
+        let evidence = crypto.decode(&signed.payload).ok_or(Refusal::Missing)?;
         if evidence.plan_hash != hex(&target.plan.0)
             || evidence.action_node != target.contract.action
             || evidence.template_hash
@@ -276,19 +267,8 @@ impl Session {
         self.template_review = None;
         self.review = None;
         let evidence = crypto
-            .decode(
-                &request
-                    .gesture
-                    .ok_or_else(|| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Missing
-                    })?
-                    .payload,
-            )
-            .ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            })?;
+            .decode(&request.gesture.ok_or(Refusal::Missing)?.payload)
+            .ok_or(Refusal::Missing)?;
         if evidence.plan_hash != hex(&target.plan.0)
             || evidence.instance != hex(&target.instance)
             || evidence.template_hash != hex(&target.template)

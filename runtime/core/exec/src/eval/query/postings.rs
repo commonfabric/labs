@@ -196,10 +196,7 @@ impl Evaluator<'_> {
         page: Page,
         labels: &mut LabelDictionary,
     ) -> Result<Option<Prepared>, Refusal> {
-        let site = source.sites.get(&id).ok_or_else(|| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Missing
-        })?;
+        let site = source.sites.get(&id).ok_or(Refusal::Missing)?;
         let query = &self.plan.queries[&id];
         let budget = 16_777_216;
         let mut read = Read {
@@ -283,10 +280,7 @@ impl Read<'_, '_> {
             }));
         }
         let Value::Text(text) = &*text.value else {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         };
         let SearchSpec::Text {
             weights,
@@ -294,10 +288,7 @@ impl Read<'_, '_> {
             prefix,
         } = &site.spec
         else {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         };
         let options = Options {
             weights: weights
@@ -349,20 +340,14 @@ impl Read<'_, '_> {
             let numbers = source
                 .snapshot
                 .text_numbers(site.index, page.owner)
-                .map_err(|_| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Missing
-                })?;
+                .map_err(|_| Refusal::Missing)?;
             let input = self.scan(site.relation, false, true)?;
             let mut documents = Vec::with_capacity(input.len());
             let mut order = Vec::with_capacity(input.len());
             let mut ids = Vec::with_capacity(input.len());
             for item in &input {
                 if let Some(fields) = self.row_texts(site, item, &parts)? {
-                    order.push(*numbers.get(item.id.as_bytes()).ok_or_else(|| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Missing
-                    })?);
+                    order.push(*numbers.get(item.id.as_bytes()).ok_or(Refusal::Missing)?);
                     ids.push(item.id);
                     documents.push(fields);
                 }
@@ -460,10 +445,7 @@ impl Read<'_, '_> {
             } else {
                 source.snapshot.text_presence(site.index, part.equality)
             };
-            classes.extend(held.map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            })?);
+            classes.extend(held.map_err(|_| Refusal::Missing)?);
         }
         for (class, components) in classes {
             known.extend(components.first());
@@ -473,10 +455,7 @@ impl Read<'_, '_> {
                     0 => None,
                     class => {
                         let next = source.classes.label(class, self.labels);
-                        Some(next.ok_or_else(|| {
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::Refused
-                        })?)
+                        Some(next.ok_or(Refusal::Refused)?)
                     }
                 };
                 let declared = field.map(|field| {
@@ -485,19 +464,13 @@ impl Read<'_, '_> {
                 });
                 for next in stored.iter().chain(&declared) {
                     let joined = self.labels.join_ids(&label, next);
-                    label = joined.map_err(|_| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Refused
-                    })?;
+                    label = joined.map_err(|_| Refusal::Refused)?;
                 }
             }
             if self
                 .labels
                 .can_access_id(self.evaluator.session.clearance(), &label)
-                .map_err(|_| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                })?
+                .map_err(|_| Refusal::Refused)?
             {
                 readable.insert(class, label);
             }
@@ -521,22 +494,11 @@ impl Read<'_, '_> {
             Err(fts::SearchError::NeedsRebuild) if page.is_some() => return Ok(None),
             Err(fts::SearchError::NeedsRebuild) => return scan(self),
             Err(fts::SearchError::Operation(op)) => return Err(search::fault(op)),
-            Err(_) => {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                });
-            }
+            Err(_) => return Err(Refusal::Refused),
         };
         for key in &failed {
             let held = source.snapshot.text_presence(site.index, key);
-            if !held
-                .map_err(|_| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Missing
-                })?
-                .is_empty()
-            {
+            if !held.map_err(|_| Refusal::Missing)?.is_empty() {
                 return match page {
                     Some(_) => Ok(None),
                     None => scan(self),
@@ -547,15 +509,9 @@ impl Read<'_, '_> {
         // value that the filter compared, also for the rows left out.
         for (key, parameter) in &tested {
             let held = source.snapshot.text_presence(site.index, key);
-            let held = held.map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Missing
-            })?;
+            let held = held.map_err(|_| Refusal::Missing)?;
             for (class, _) in &held {
-                self.observe(readable.get(class).ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                })?)?;
+                self.observe(readable.get(class).ok_or(Refusal::Refused)?)?;
             }
             if let Some(parameter) = parameter.filter(|_| !held.is_empty()) {
                 self.observe(&parameter.label)?;
@@ -583,10 +539,7 @@ impl Read<'_, '_> {
                 let at = hits
                     .iter()
                     .position(|hit| hit.cursor.row.id == after.as_bytes())
-                    .ok_or_else(|| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Missing
-                    })?;
+                    .ok_or(Refusal::Missing)?;
                 hits.drain(..=at);
                 cursor_applied = true;
             }
@@ -613,10 +566,7 @@ impl Read<'_, '_> {
                 }
                 Ok(texts)
             })
-            .map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::Refused
-            })?;
+            .map_err(|_| Refusal::Refused)?;
         Ok(Some(Prepared {
             query: id,
             site: site.clone(),
@@ -641,10 +591,14 @@ impl Read<'_, '_> {
         let count = counts(self.evaluator.plan, query);
         let mut rows = vec![];
         for (i, hit) in hits.hits.iter().enumerate() {
-            let id = Id::from_bytes(hit.cursor.row.id.as_slice().try_into().map_err(|_| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            })?);
+            let id = Id::from_bytes(
+                hit.cursor
+                    .row
+                    .id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Refusal::InvalidInput)?,
+            );
             let key = RowKey {
                 relation: site.relation,
                 id,
@@ -661,10 +615,12 @@ impl Read<'_, '_> {
                     ),
                 }
             } else {
-                let row = self.evaluator.world.rows.get(&key).ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::Refused
-                })?;
+                let row = self
+                    .evaluator
+                    .world
+                    .rows
+                    .get(&key)
+                    .ok_or(Refusal::Refused)?;
                 self.scan_row(
                     &key,
                     row,

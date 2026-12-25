@@ -178,10 +178,7 @@ impl Functions {
     ) -> Result<bool, Refusal> {
         if let Some(filter) = self.filter {
             let Value::Bool(admitted) = *run.call(filter)?.value else {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                });
+                return Err(Refusal::InvalidInput);
             };
             if !admitted || self.parts.is_empty() {
                 tested.push((Part::Tested(0).key(owner, &[]), run.classes()));
@@ -213,15 +210,9 @@ pub(super) fn search_texts(value: &Value, width: usize) -> Result<Vec<Text>, Ref
     match value {
         Value::Array(texts) if texts.len() == width => try_map(texts, |text| match &*text.value {
             Value::Text(text) => Ok(text.clone()),
-            _ => Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            }),
+            _ => Err(Refusal::InvalidInput),
         }),
-        _ => Err({
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::InvalidInput
-        }),
+        _ => Err(Refusal::InvalidInput),
     }
 }
 
@@ -321,18 +312,12 @@ impl<'a> RowRun<'a> {
         self.budget = self.budget.saturating_sub(run.fuel_used);
         self.reads
             .extend(run.observations.fields.keys().map(|(_, field)| *field));
-        run.result.map_err(|_| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::Refused
-        })
+        run.result.map_err(|_| Refusal::Refused)
     }
 
     fn constant(&self, id: ConstantId) -> Result<Value, Refusal> {
         let Some(Constant::Value { value, .. }) = self.plan.constants.get(id.0 as usize) else {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         };
         Ok(Value::literal(value, &self.labels.public()))
     }

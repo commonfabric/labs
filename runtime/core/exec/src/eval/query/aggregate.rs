@@ -15,10 +15,7 @@ impl Read<'_, '_> {
         let key_field = *columns
             .keys()
             .find(|field| !aggregates.contains_key(&FieldId(**field)))
-            .ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            })?;
+            .ok_or(Refusal::InvalidInput)?;
         let mut positions = crate::Positions::default();
         let mut groups = Vec::<(_, Datum, Vec<&OutputRow>)>::new();
         for row in rows {
@@ -57,10 +54,7 @@ impl Read<'_, '_> {
             }
             let mut fields = PlanTable::from([(key_field, key)]);
             for (field, aggregate) in aggregates {
-                let ty = columns.get(&field.0).ok_or_else(|| {
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                })?;
+                let ty = columns.get(&field.0).ok_or(Refusal::InvalidInput)?;
                 let rows = if aggregate.kind == AggregateKind::Collect {
                     source_order.as_deref().unwrap_or(&members)
                 } else {
@@ -69,15 +63,9 @@ impl Read<'_, '_> {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(counts) = &self.grouped_counts {
                     let [first] = rows else {
-                        return Err({
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::InvalidInput
-                        });
+                        return Err(Refusal::InvalidInput);
                     };
-                    let n = counts.get(&first.id).ok_or_else(|| {
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::Missing
-                    })?;
+                    let n = counts.get(&first.id).ok_or(Refusal::Missing)?;
                     fields.insert(
                         field.0,
                         Datum::new(Value::Int(*n), self.observation.clone()),
@@ -104,10 +92,7 @@ impl Read<'_, '_> {
             .plan()
             .types
             .get(ty.0 as usize)
-            .ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            })?;
+            .ok_or(Refusal::InvalidInput)?;
         let mut count = 0;
         let mut values = Vec::new();
         for row in rows {
@@ -133,12 +118,7 @@ impl Read<'_, '_> {
             AggregateKind::Count => match ty {
                 TypeDef::Int => Value::Int(count),
                 TypeDef::Number => Value::Number(Number::new(count as f64)),
-                _ => {
-                    return Err({
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::InvalidInput
-                    });
-                }
+                _ => return Err(Refusal::InvalidInput),
             },
             AggregateKind::Exists => Value::Bool(count != 0),
             AggregateKind::Collect => Value::Array(values),
@@ -201,12 +181,7 @@ impl Read<'_, '_> {
                     )])),
                     self.observation.clone(),
                 ),
-                _ => {
-                    return Err({
-                        eprintln!("REF {}:{}", file!(), line!());
-                        Refusal::InvalidInput
-                    });
-                }
+                _ => return Err(Refusal::InvalidInput),
             };
             output.push(OutputRow {
                 id,
@@ -241,15 +216,9 @@ fn sum(ty: &TypeDef, values: &[Datum], average: bool) -> Result<Value, Refusal> 
     if *ty == TypeDef::Number {
         let mut numbers = values.iter().map(|value| match *value.value {
             Value::Number(number) => Ok(f64::from_bits(number.bits())),
-            _ => Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            }),
+            _ => Err(Refusal::InvalidInput),
         });
-        let first = numbers.next().ok_or_else(|| {
-            eprintln!("REF {}:{}", file!(), line!());
-            Refusal::InvalidInput
-        })??;
+        let first = numbers.next().ok_or(Refusal::InvalidInput)??;
         let sum = numbers.try_fold(first, |sum, value| Ok(sum + value?))?;
         let result = if average {
             sum / values.len() as f64
@@ -267,10 +236,7 @@ fn sum(ty: &TypeDef, values: &[Datum], average: bool) -> Result<Value, Refusal> 
             {
                 Ok(sum + i128::from(*coefficient))
             }
-            _ => Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            }),
+            _ => Err(Refusal::InvalidInput),
         })?;
     if average {
         let count = values.len() as i128;
@@ -283,21 +249,13 @@ fn sum(ty: &TypeDef, values: &[Datum], average: bool) -> Result<Value, Refusal> 
             sum += sign;
         }
     }
-    let coefficient = i64::try_from(sum).map_err(|_| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::InvalidInput
-    })?;
+    let coefficient = i64::try_from(sum).map_err(|_| Refusal::InvalidInput)?;
     Ok(match ty {
         TypeDef::Int => Value::Int(coefficient),
         TypeDef::Decimal { scale } => Value::Decimal {
             coefficient,
             scale: *scale,
         },
-        _ => {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
-        }
+        _ => return Err(Refusal::InvalidInput),
     })
 }

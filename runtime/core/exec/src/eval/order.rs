@@ -41,12 +41,7 @@ impl<'a> Key<'a> {
             }
             Value::Reference(Reference::Row(row)) => IdentityKey::Identifier(row.id),
             Value::Reference(Reference::Handle(id)) => IdentityKey::Identifier(*id),
-            _ => {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                });
-            }
+            _ => return Err(Refusal::InvalidInput),
         }))
     }
 
@@ -132,12 +127,7 @@ pub(super) fn values(left: &Value, right: &Value, fuel: &mut Fuel) -> Result<Ord
         }
         (Value::Some(l), Value::Some(r)) => values(&l.value, &r.value, fuel)?,
         (Value::Reference(Reference::Row(l)), Value::Reference(Reference::Row(r))) => l.cmp(r),
-        _ => {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
-        }
+        _ => return Err(Refusal::InvalidInput),
     })
 }
 
@@ -184,12 +174,7 @@ pub(super) fn compare(
             }
             directed(order.then_with(|| l.len().cmp(&r.len())), direction)
         }
-        _ => {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
-        }
+        _ => return Err(Refusal::InvalidInput),
     })
 }
 

@@ -256,10 +256,7 @@ impl<'a> Installed<'a> {
             || self.view != key.view
             || self.inputs.iter().ne(current.inputs.keys())
         {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
         Ok(views.acquire(key, consumer, now, floor, current, |old| {
             let mut entry = refresh(old);
@@ -306,10 +303,7 @@ impl Installed<'_> {
             || self.view != request.key.view
             || self.inputs.iter().ne(request.current.inputs.keys())
         {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
         if let Some(entry) = views.entries.get_mut(&request.key)
             && entry.consumers.is_empty()

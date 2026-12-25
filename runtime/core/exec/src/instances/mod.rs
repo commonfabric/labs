@@ -33,10 +33,7 @@ pub fn visit_handles(
     datum: &Datum,
     visit: &mut impl FnMut(Id, InterfaceId),
 ) -> Result<(), Refusal> {
-    let schema = plan.types.get(ty.0 as usize).ok_or_else(|| {
-        eprintln!("REF {}:{}", file!(), line!());
-        Refusal::InvalidInput
-    })?;
+    let schema = plan.types.get(ty.0 as usize).ok_or(Refusal::InvalidInput)?;
     let mut child = |ty, item: &Datum| visit_handles(plan, ty, item, visit);
     match (schema, &*datum.value) {
         (
@@ -48,29 +45,14 @@ pub fn visit_handles(
         (TypeDef::Row { fields }, Value::Record(items)) => {
             for (&id, item) in items {
                 child(
-                    fields
-                        .get(&FieldId(id))
-                        .ok_or_else(|| {
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::InvalidInput
-                        })?
-                        .ty,
+                    fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?.ty,
                     item,
                 )?;
             }
         }
         (TypeDef::Record { fields }, Value::Record(items)) => {
             for (id, item) in items {
-                child(
-                    fields
-                        .get(id)
-                        .ok_or_else(|| {
-                            eprintln!("REF {}:{}", file!(), line!());
-                            Refusal::InvalidInput
-                        })?
-                        .ty,
-                    item,
-                )?;
+                child(fields.get(id).ok_or(Refusal::InvalidInput)?.ty, item)?;
             }
         }
         (TypeDef::Array { element }, Value::Array(items))
@@ -88,13 +70,9 @@ pub fn visit_handles(
         (TypeDef::Optional { value } | TypeDef::Available { value }, Value::Some(item)) => {
             child(*value, item)?
         }
-        (TypeDef::Union { cases }, Value::Union { tag, payload }) => child(
-            *cases.get(tag).ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            })?,
-            payload,
-        )?,
+        (TypeDef::Union { cases }, Value::Union { tag, payload }) => {
+            child(*cases.get(tag).ok_or(Refusal::InvalidInput)?, payload)?
+        }
         _ => {}
     }
     Ok(())
@@ -134,10 +112,7 @@ impl Shape {
     /// Resolves names across locks once. Within a lock IDs match directly.
     pub fn bind(&self, source: &Self) -> Result<FieldMap, Refusal> {
         if self.parameters != source.parameters || (source.allow_skip && !self.allow_skip) {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
+            return Err(Refusal::InvalidInput);
         }
         let mut used = BTreeSet::new();
         let mut map = FieldMap::new();
@@ -151,19 +126,13 @@ impl Shape {
                         (None, None) => local == **id,
                         _ => false,
                     });
-            let (&remote, actual) = matches.next().ok_or_else(|| {
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            })?;
+            let (&remote, actual) = matches.next().ok_or(Refusal::InvalidInput)?;
             if matches.next().is_some()
                 || expected.kind != actual.kind
                 || expected.optional != actual.optional
                 || !used.insert(remote)
             {
-                return Err({
-                    eprintln!("REF {}:{}", file!(), line!());
-                    Refusal::InvalidInput
-                });
+                return Err(Refusal::InvalidInput);
             }
             map.insert(local, remote);
         }
@@ -183,12 +152,7 @@ pub fn owner(
         | (ElementIdentity::Group { site, .. }, Derivation::Group(_))
         | (ElementIdentity::Distinct { site, .. }, Derivation::Distinct(_))
         | (ElementIdentity::SubKey { site, .. }, Derivation::SubKey { .. }) => *site,
-        _ => {
-            return Err({
-                eprintln!("REF {}:{}", file!(), line!());
-                Refusal::InvalidInput
-            });
-        }
+        _ => return Err(Refusal::InvalidInput),
     };
     Ok(mint(space, &Cause::Derived { site, from }))
 }
