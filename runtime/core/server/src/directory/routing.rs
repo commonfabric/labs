@@ -5811,6 +5811,7 @@ impl Live {
                                 && !read.deferred
                                 && read.limit.is_none()
                                 && read.overlay.is_none()
+                                && read.missing_requests.is_empty()
                                 && !read.expiry.passed((crate::lifecycle::now() / 1000) as i64)
                     );
                     if spared && !crate::exec_core::cursor::check_loads() {
@@ -5972,6 +5973,10 @@ impl Live {
                     } else if demand.application.as_ref().is_some_and(|r| r.deferred) {
                         true
                     } else {
+                        assert!(
+                            !spared,
+                            "CF_CHECK_LOADS: another person's rows ended a page"
+                        );
                         ended.push((sub, demand.request));
                         false
                     }
