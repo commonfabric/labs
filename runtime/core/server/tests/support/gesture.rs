@@ -298,11 +298,8 @@ impl Viewer {
         // The delivery number, a count, and the hashes.
         let (count, hashes) = success(&reply)[8..].split_first_chunk().unwrap();
         if matches!(message, ServerMessage::First(_)) {
-            self.held = hashes
-                .chunks_exact(32)
-                .take(u32::from_le_bytes(*count) as usize)
-                .map(|hash| hash.try_into().unwrap())
-                .collect();
+            let count = u32::from_le_bytes(*count) as usize;
+            self.held = hashes.as_chunks().0[..count].to_vec();
         }
         let batch = self.core.tick(&timed(b"CRAB\x01".to_vec()));
         assert!(self.paint(b'T', batch).is_none());
