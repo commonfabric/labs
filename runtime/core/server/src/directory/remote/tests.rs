@@ -1301,8 +1301,19 @@ async fn a_view_tells_a_value_that_can_still_arrive_from_a_refused_one() -> Host
         audience: others,
         ..profile("Ada", 1)
     };
+    // An input that leads to the instance can end.
+    let now = crate::lifecycle::now() / 1000;
+    let until = |time| ExportImage {
+        audience: Label {
+            confidentiality: vec![vec![Atom::Expires(time)]],
+            ..Default::default()
+        },
+        ..profile("Ada", 1)
+    };
     for (answer, expected) in [
         (ready(withheld), "unavailable"),
+        (ready(until(now + 3600)), "Ada"),
+        (ready(until(now - 3600)), "unavailable"),
         (RemoteLookup::Pending, "syncing"),
         (RemoteLookup::Unavailable, "syncing"),
         (ready(waiting), "syncing"),
