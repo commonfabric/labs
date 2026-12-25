@@ -23,10 +23,10 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
 | 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | | ☐ | | | ☐ | ☐ | open again: goes away when `{ref}` in JSX draws an instance in the same tree, which that session builds next. The confirmation of `25cb7e1188` was for a version that does not merge |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ✅ | #10995 | `1ce6a62552` | ✅ | ✅ | merged as `e12c58f59d` (head `a7ddd3ce00`, `main` taken in twice without a conflict); the Two Sleeves chart has 23% of the elements and is not slower |
-| 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ☐ | #11167 | | ☐ | ☐ | building: green at `a79d64177f` with `main`; the checks in Chrome are left and wait for a build on the Mac |
-| 6 | An event arrow can use what the event sends |  | Showcase builder | `claude/showcase-event-arrow` | ☐ | #11259 | | ☐ | ☐ | building: CI is green with `main` at `f3e0bf32b5`; the plan's cases in `cf test` and Chrome are left and wait for builds on the Mac; merges after item 5 |
+| 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ✅ | #11167 | `8fc755ffa5` | ☐ | ☐ | handed over: green, checked in Chrome |
+| 6 | An event arrow can use what the event sends |  | Showcase builder | `claude/showcase-event-arrow` | ☐ | #11259 | | ☐ | ☐ | building: the cases work in Chrome; waits for CI of `e88e35bfa5`, which words one refusal better; merges after item 5 |
 | 7 | Where a press or a drop happened |  | Showcase builder | `claude/showcase-event-place` | ☐ | #11291 | | ☐ | ☐ | building on top of item 6: draft pull request, CI is its first Rust build; `x` and `y` are gone |
-| 33 | A drop says which row was dropped, and where |  | Showcase builder | `claude/showcase-drop-row` | ☐ | #11300 | | ☐ | ☐ | building on top of item 7: draft pull request, CI is its first Rust build |
+| 33 | A drop says which row was dropped, and where |  | Showcase builder | `claude/showcase-drop-row` | ☐ | #11300 | | ☐ | ☐ | building on top of item 7: all tests pass; the coverage check asks for more unit tests |
 | – | A message field has a name for a screen reader | SHOW-52 | Showcase builder | `claude/message-field-name` | ✅ | #11302 | `ff47c6680d` | ✅ | ✅ | merged as `ecdc203f2a` |
 | 21 | A page with a required wish can be the root of a space | SHOW-40 | | | ☐ | | | ☐ | ☐ | not started; found by the builder during item 1 |
 | 25 | A button can use an action of an instance of which the page shows nothing else | SHOW-44 | fix session "button fixes" | | ✅ | #11024 | `a8dd398ca1` | ✅ | ✅ | works at `db9bcb85f0` |
@@ -39,7 +39,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 32 | A page that got too large says so, and can be repaired | SIDE-167 | fix session "pages" | | ☐ | | | ☐ | ☐ | not for the builder; that session takes it after its current repair |
 | 34 | The shell does not write the address before the content |  | Showcase confirmer | | ☐ | | | ☐ | ☐ | not started; TypeScript only, taken next |
 | 35 | Socket, key storage and worker start at once |  |  | | ☐ | | | ☐ | ☐ | not started; with labs#11134 |
-| 36 | Old history is trimmed after the answer |  |  | | ☐ | | | ☐ | ☐ | not started; small |
+| 36 | Old history is trimmed after the answer |  | Showcase builder | | ☐ | | | ☐ | ☐ | claimed; starts while items 6, 7 and 33 wait for builds |
 | 37 | A plan from an older compiler is compiled again |  |  | | ☐ | | | ☐ | ☐ | not started; extends draft #11237 |
 | 38 | The rows of a short list go to the page |  |  | | ☐ | | | ☐ | ☐ | not started; step 1 of the plan in #11304; the largest effect on presses; waits for the ruling of REPLICA-10 |
 | 39 | A verb that a parent passes in can be predicted |  |  | | ☐ | | | ☐ | ☐ | not started; part of step 2 of #11304 |
