@@ -22,7 +22,7 @@ jobs:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 94d3eee072f79be2f74cebc6bfe9852b0a92d160
+          ref: de537663ff34e505ae0dfb90fd6abedfca4b4e3d
           fetch-depth: 0
           persist-credentials: false
       - name: ♻️ Restore the runtime's Rust dependencies
