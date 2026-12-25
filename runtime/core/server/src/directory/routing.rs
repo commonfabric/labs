@@ -18777,10 +18777,20 @@ export const Reader=pattern((s:PatternState<State>)=>{
 
     /// The answer to a request makes events due for the person who began the
     /// chain. If a delegate began it, they have the delegate's limits (VIEW-90),
-    /// also if its session has ended in the meantime.
+    /// also if its session has ended or the server has restarted in the meantime.
+    /// Nothing runs once the person may not write to the space.
     #[tokio::test]
     async fn what_follows_an_answer_keeps_the_limits_of_the_session_that_asked() -> HostResult<()> {
+        use commonfabric_core_store::members::Subject;
         use commonfabric_core_store::schema::Value;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Before {
+            Answer,
+            SessionEnds,
+            Restart,
+            PersonRemoved,
+        }
+        use Before::*;
         let code = r#"
 import {pattern,handler,once,generateText,type PatternState,type Default,type PerUser,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Own=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
@@ -18800,33 +18810,57 @@ export const Tasks=pattern((s:PatternState<State>)=>{
   kept:once<PerUser<boolean>>(store,text?{text}:undefined,task.text).pending};
  })};
 });"#;
-        for ended in [false, true] {
+        for case in [Answer, SessionEnds, Restart, PersonRemoved] {
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (_lease, person, _output) = connect(&host);
+            let (_owner_lease, owner, _owner_output) = connect_as(&host, AuthorityCase::Direct, 6);
             let (lease, delegate, _replies) =
                 connect_writer(&host, AuthorityCase::DelegateToPublic);
             let dir = tempfile::tempdir()?;
-            let directory = open_watched(dir.path())?;
-            let shared = &directory.shared;
-            let space = RuleSpace::install(&directory, &person, code, |_| {}).await?;
+            let mut directory = open_watched(dir.path())?;
+            let space = RuleSpace::install(&directory, &owner, code, |_| {}).await?;
             space.open_to_all(dir.path())?;
+            let path = super::super::sharded_path(&dir.path().join("data"), space.id);
+            let set_role = |role| -> HostResult<()> {
+                let mut store = Store::open(&path.join("space.sqlite"))?;
+                store.set_member(Subject::Principal(person.session.principal), role)?;
+                store.park()?;
+                Ok(())
+            };
+            set_role(Some(Role::Writer))?;
             let asked = Arc::new(Mutex::new(vec![]));
-            let mut turn = shared.turn(space.id).await.unwrap();
+            let services = [(7, "model")];
+            let mut turn = directory.shared.turn(space.id).await.unwrap();
+            let shared = &directory.shared;
             turn.slot.wake(shared, space.id)?;
-            space.connect_services(shared, &mut turn, &person, &[(7, "model")], &asked)?;
+            space.connect_services(shared, &mut turn, &owner, &services, &asked)?;
             space.submit(shared, &mut turn, 1, &person, "write")?;
             // The delegate itself may not do this.
             let refusal = space.refusal(shared, &mut turn, (2, &delegate), "copy", None)?;
             assert!(refusal.is_some());
             space.submit(shared, &mut turn, 3, &delegate, "add")?;
-            if ended {
+            if case != Answer {
                 drop(lease);
                 assert!(!delegate.active());
             }
+            if matches!(case, Restart | PersonRemoved) {
+                drop(turn);
+                directory.shutdown().await;
+                drop(directory);
+                assert!(asked.lock().unwrap().is_empty());
+                if case == PersonRemoved {
+                    set_role(None)?;
+                }
+                directory = open_watched(dir.path())?;
+                turn = directory.shared.turn(space.id).await.unwrap();
+                turn.slot.wake(&directory.shared, space.id)?;
+                space.connect_services(&directory.shared, &mut turn, &owner, &services, &asked)?;
+            }
 
+            let shared = &directory.shared;
             shared.deliver(turn);
             rules_have_run(shared).await?;
-            assert_eq!(*asked.lock().unwrap(), [7]);
+            assert_eq!(*asked.lock().unwrap(), [7], "{case:?}");
             let turn = shared.turn(space.id).await.unwrap();
             let store = turn.slot.live.as_ref().unwrap().core.store();
             let holds = |field: &str, text: &str| -> HostResult<bool> {
@@ -18836,19 +18870,20 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     .iter()
                     .any(|row| row.fields.values().any(|v| *v == text)))
             };
-            assert!(holds("answer", "fruit")?, "ended {ended}");
+            assert_eq!(holds("answer", "fruit")?, case != PersonRemoved, "{case:?}");
             let secrets = store.read(|s| s.scan_relation(space.relation("secret")))?;
             let secret = Value::text(&"private".into());
             let fields = secrets.iter().flat_map(|row| row.fields.values());
             // The person's own row has both fields.
-            assert_eq!(fields.filter(|v| **v == secret).count(), 1, "ended {ended}");
+            assert_eq!(fields.filter(|v| **v == secret).count(), 1, "{case:?}");
             // The delegate's call, and the event that kept the answer.
             let events = 1..=commonfabric_core_store::events::reserved_bound(store)?;
             let mut recorded = 0;
             for ingress in events {
                 recorded += usize::from(store.event_provenance(ingress)?.is_some());
             }
-            assert!(recorded >= 2, "ended {ended}: {recorded}");
+            let least = if case == PersonRemoved { 1 } else { 2 };
+            assert!(recorded >= least, "{case:?}: {recorded}");
         }
         Ok(())
     }
