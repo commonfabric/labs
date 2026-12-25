@@ -2,17 +2,39 @@
 
 use super::*;
 use crate::space_instance::{PrivatePlan, SpaceInstance};
+use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_store::instances::{RetainedBinding, VerbSource};
-use commonfabric_core_verify::{InstalledPlan, PlanSchema};
+use commonfabric_core_verify::{PlanSchema, StoredPlan};
+
+/// A verb that a pattern calls under other argument names than the plan of the
+/// provider has.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct UnmatchedCall {
+    pub caller: LineageId,
+    pub provider: LineageId,
+    pub verb: Text,
+}
+
+/// Finds the calls that end as `plan-changed` after an update that
+/// [`broken_binding`] accepts (XSPACE-37).
+pub fn unmatched_calls(
+    store: &Store,
+    old: &PlanSchema<'_>,
+    new: &VerifiedPlan<'_>,
+) -> binding::Result<BTreeSet<UnmatchedCall>> {
+    let mut calls = BTreeSet::new();
+    let version = |instance: Instance| (instance.plan, None);
+    check_bindings(store, View::Home, old, new, version, &mut calls)?;
+    Ok(calls)
+}
 
 pub(crate) fn broken_binding(
     store: &Store,
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
 ) -> binding::Result<Option<UpgradeRejection>> {
-    check_bindings(store, View::Home, old, new, |instance| {
-        (instance.plan, None)
-    })
+    let version = |instance: Instance| (instance.plan, None);
+    check_bindings(store, View::Home, old, new, version, &mut BTreeSet::new())
 }
 
 pub(super) fn require_generation_bindings(
@@ -48,6 +70,7 @@ pub(super) fn require_generation_bindings(
                     None,
                 )
             },
+            &mut BTreeSet::new(),
         )
     };
     if let Some(reason) = check(None)? {
@@ -99,6 +122,7 @@ pub(crate) fn broken_branch_binding<'a>(
         old,
         new,
         |instance| version(instance.lineage).unwrap_or((instance.plan, None)),
+        &mut BTreeSet::new(),
     )
 }
 
@@ -150,6 +174,7 @@ fn check_bindings<'a>(
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
     version: impl Fn(Instance) -> (PlanHash, Option<PrivatePlan<'a>>),
+    calls: &mut BTreeSet<UnmatchedCall>,
 ) -> binding::Result<Option<UpgradeRejection>> {
     let mut plans = BTreeMap::new();
     let mut delegates = BTreeMap::new();
@@ -233,7 +258,7 @@ fn check_bindings<'a>(
                     if !load_plan(store, home, &view, hash, None, &mut plans)? {
                         return Ok(false);
                     }
-                    stored = plans[&hash].verified();
+                    stored = plans[&hash].schema();
                     &stored
                 };
                 if !handle_identity_fits(schema, &edge) {
@@ -241,23 +266,24 @@ fn check_bindings<'a>(
                 }
             }
             let installed;
-            let other = if let Some((hash, bytes)) = peer {
+            let other: &PlanSchema<'_> = if let Some((hash, bytes)) = peer {
                 if !load_plan(store, home, &view, hash, bytes, &mut plans)? {
                     return Ok(false);
                 }
-                installed = plans[&hash].verified();
+                installed = plans[&hash].schema();
                 &installed
             } else {
                 new
             };
-            let reader = if edge.consumer_moves { new } else { other };
-            let provider = if edge.provider_moves { new } else { other };
+            let reader: &PlanSchema<'_> = if edge.consumer_moves { new } else { other };
+            let provider: &PlanSchema<'_> = if edge.provider_moves { new } else { other };
             if handle {
                 let bound: &PlanSchema<'_> = if edge.provider_moves { old } else { provider };
                 if !edge.binding.fields.is_empty() || edge.binding.allow_skip {
                     return Ok(false);
                 }
                 let mut chain = Vec::new();
+                let mut ends = false;
                 if matches!(edge.binding.source, Source::Instance(_)) {
                     // Read the authenticated links from the same snapshot as
                     // the binding. IDs on either side of a link are local.
@@ -265,8 +291,13 @@ fn check_bindings<'a>(
                     let mut owner = edge.provider;
                     let mut delegate = provider.interface.delegate;
                     while let Some(input) = delegate {
+                        // An input can lead into another space, back to a wrapper, or
+                        // to an instance that not everyone may know of. Reads check
+                        // what is there. The minimum that the wrapper declares for
+                        // the input holds wherever it leads.
+                        ends = true;
                         if seen.len() >= 16 || !seen.insert(owner) {
-                            return Ok(false);
+                            break;
                         }
                         let Some(next) = view.find(home, |s| {
                             let Some(child) = s.instance(owner)? else { return Ok(None) };
@@ -274,24 +305,27 @@ fn check_bindings<'a>(
                             let Some(Source::Instance(link)) = bindings.get(&input).map(|b| &b.source)
                             else { return Ok(None) };
                             Ok((link.label == 0).then_some(Id::from_bytes(link.instance)))
-                        })? else {return Ok(false)};
+                        })? else {break};
                         if seen.contains(&next) || matches!(view, View::Branch { removed, .. } if removed.contains(next.as_bytes())) {
-                            return Ok(false);
+                            break;
                         }
                         let Some((installed, linked)) = view.find(home, |s| s.binding_endpoint(next))? else {
-                            return Ok(false);
+                            break;
                         };
+                        ends = false;
                         let (hash, private) = if linked { (installed.plan, None) } else { version(installed) };
                         if !load_plan(store, home, &view, hash, private, &mut delegates)? {
                             return Ok(false);
                         }
                         chain.push(hash);
-                        delegate = delegates[&hash].verified().interface.delegate;
+                        delegate = delegates[&hash].schema().interface.delegate;
                         owner = next;
                     }
                 }
-                let inherited = chain.iter().map(|h| delegates[h].verified()).collect::<Vec<_>>();
-                return Ok(handle_fits(reader, provider, bound, &edge, &inherited));
+                let inherited = chain.iter().map(|h| delegates[h].schema()).collect::<Vec<_>>();
+                return Ok(handle_fits(
+                    reader, provider, bound, &edge, &inherited, ends, calls,
+                ));
             }
             if edge.consumer_moves
                 && let Source::Reference(link) = &edge.binding.source
@@ -378,15 +412,17 @@ fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBi
     }
 }
 
-// Load the requested executable and its named imports. A linked child can
-// retain an older plan even when both endpoints share a lineage.
+// Load the declarations of the requested executable and its named imports. A
+// linked child can retain an older plan even when both endpoints share a
+// lineage. The other end of a binding can be a plan that this build refuses
+// to run, and its declarations still bind this upgrade.
 fn load_plan(
     store: &Store,
     home: &binding::Snapshot<'_>,
     view: &View<'_>,
     root: PlanHash,
     private: Option<PrivatePlan<'_>>,
-    plans: &mut BTreeMap<PlanHash, InstalledPlan>,
+    plans: &mut BTreeMap<PlanHash, StoredPlan>,
 ) -> binding::Result<bool> {
     if plans.contains_key(&root) {
         return Ok(true);
@@ -394,12 +430,17 @@ fn load_plan(
     if let Some(private) = private
         && !private.imports.is_empty()
     {
-        let imports = private.checked_imports()?;
-        let Ok(plan) = InstalledPlan::install_with_imports(
-            private.root,
-            root,
-            &imports.iter().collect::<Vec<_>>(),
-        ) else {
+        let mut imports = Vec::with_capacity(private.imports.len());
+        for import in private.imports {
+            let hash = PlanHash(content_hash(&import.value));
+            let checked = imports.iter().collect::<Vec<_>>();
+            let Ok(plan) = StoredPlan::read(&import.value, hash, &checked) else {
+                return Ok(false);
+            };
+            imports.push(plan);
+        }
+        let imports = imports.iter().collect::<Vec<_>>();
+        let Ok(plan) = StoredPlan::read(private.root, root, &imports) else {
             return Ok(false);
         };
         plans.insert(root, plan);
@@ -412,7 +453,7 @@ fn load_plan(
         }
         if let Some(bytes) = pending {
             let imports = plans.values().collect::<Vec<_>>();
-            let Ok(plan) = InstalledPlan::install_with_imports(&bytes, hash, &imports) else {
+            let Ok(plan) = StoredPlan::read(&bytes, hash, &imports) else {
                 return Ok(false);
             };
             plans.insert(hash, plan);
@@ -470,8 +511,8 @@ fn referenced_row(ty: &TypeDef) -> Option<(TypeId, Option<FieldId>, bool)> {
 // A consumer can change an unused column's declaration. Only the provider
 // establishes the type of the value when the consumer starts using it again.
 fn reference_fits(
-    reader: &VerifiedPlan<'_>,
-    provider: &VerifiedPlan<'_>,
+    reader: &PlanSchema<'_>,
+    provider: &PlanSchema<'_>,
     edge: &RetainedBinding,
     link: &commonfabric_core_store::instances::Link,
 ) -> bool {
@@ -588,12 +629,16 @@ fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool
     }
 }
 
+/// Checks a handle against `provider` and the plans that it passes on, in their order.
+/// `ends` states that nobody can follow the input of the last one here.
 fn handle_fits(
-    reader: &VerifiedPlan<'_>,
-    provider: &VerifiedPlan<'_>,
+    reader: &PlanSchema<'_>,
+    provider: &PlanSchema<'_>,
     bound: &PlanSchema<'_>,
     edge: &RetainedBinding,
-    inherited: &[VerifiedPlan<'_>],
+    inherited: &[PlanSchema<'_>],
+    ends: bool,
+    calls: &mut BTreeSet<UnmatchedCall>,
 ) -> bool {
     let Some(slot) = reader.inputs.get(&edge.input) else {
         return false;
@@ -611,11 +656,20 @@ fn handle_fits(
             else {
                 return false;
             };
-            let Some(h) = provider.handlers.get(&HandlerId(v.handler)) else {
+            let id = HandlerId(v.handler);
+            let Some((h, received)) = provider
+                .handlers
+                .get(&id)
+                .zip(Arguments::received(provider, id))
+            else {
                 return false;
             };
-            return accepts_arguments(reader, parameters[0], provider, h.argument_row_type)
-                && reader.accepts_export(*result, provider, h.result)
+            return keeps_arguments(
+                reader,
+                Arguments::unnamed(parameters[0]),
+                provider,
+                received,
+            ) && reader.accepts_export(*result, provider, h.result)
                 && verb_fits(bound, provider, v);
         }
         (Source::Instance(t), RefKind::Collection { row_type }) => {
@@ -658,46 +712,61 @@ fn handle_fits(
         }
         _ => return false,
     };
-    let Some(minimum) = reader.interface.requires.get(id) else {
+    let id = *id;
+    let Some(minimum) = reader.interface.requires.get(&id) else {
         return false;
     };
-    if inherited.is_empty() {
-        return minimum_fits(reader, provider, bound, minimum);
-    }
     // A local declaration reserves its name across kinds. Compare stable
     // column, handler and query numbers only within the declaring plan.
     let mut remaining = minimum.clone();
     let mut current = provider;
     let mut prior = bound;
     for next in inherited {
-        let owns = |name: &ExportName| {
-            prior.interface.declares_member(name) || current.interface.declares_member(name)
-        };
-        let mut local = remaining.clone();
-        local.outputs.retain(|_, f| owns(&f.name));
-        local.verbs.retain(|_, v| owns(&v.name));
-        local.queries.retain(|_, q| owns(&q.name));
-        if !minimum_fits(reader, current, prior, &local) {
+        let local = take_declared(&mut remaining, prior, current);
+        if !minimum_fits(reader, current, prior, id, &local, calls) {
             return false;
         }
-        remaining
-            .outputs
-            .retain(|k, _| !local.outputs.contains_key(k));
-        remaining.verbs.retain(|k, _| !local.verbs.contains_key(k));
-        remaining
-            .queries
-            .retain(|k, _| !local.queries.contains_key(k));
         prior = next;
         current = next;
     }
-    minimum_fits(reader, current, prior, &remaining)
+    if !ends {
+        return minimum_fits(reader, current, prior, id, &remaining, calls);
+    }
+    let local = take_declared(&mut remaining, prior, current);
+    minimum_fits(reader, current, prior, id, &local, calls)
+        && reader.accepts_inherited(&remaining, current)
+}
+
+/// Moves the members that either version of a wrapper declares itself out of a contract.
+fn take_declared(
+    remaining: &mut MinimumInterface,
+    prior: &PlanSchema<'_>,
+    current: &PlanSchema<'_>,
+) -> MinimumInterface {
+    let owns = |name: &ExportName| {
+        prior.interface.declares_member(name) || current.interface.declares_member(name)
+    };
+    let mut local = remaining.clone();
+    local.outputs.retain(|_, f| owns(&f.name));
+    local.verbs.retain(|_, v| owns(&v.name));
+    local.queries.retain(|_, q| owns(&q.name));
+    remaining
+        .outputs
+        .retain(|k, _| !local.outputs.contains_key(k));
+    remaining.verbs.retain(|k, _| !local.verbs.contains_key(k));
+    remaining
+        .queries
+        .retain(|k, _| !local.queries.contains_key(k));
+    local
 }
 
 fn minimum_fits(
-    reader: &VerifiedPlan<'_>,
-    provider: &VerifiedPlan<'_>,
+    reader: &PlanSchema<'_>,
+    provider: &PlanSchema<'_>,
     bound: &PlanSchema<'_>,
+    interface: InterfaceId,
     minimum: &MinimumInterface,
+    calls: &mut BTreeSet<UnmatchedCall>,
 ) -> bool {
     if !reader.accepts_minimum(minimum, provider) {
         return false;
@@ -772,7 +841,7 @@ fn minimum_fits(
             }
         }
     }
-    for verb in minimum.verbs.values() {
+    for (&id, verb) in &minimum.verbs {
         let Some((&key, _)) = bound
             .interface
             .verbs
@@ -784,14 +853,22 @@ fn minimum_fits(
         let Some(v) = provider.interface.verbs.get(&key) else {
             return false;
         };
-        if !accepts_arguments(
-            reader,
-            verb.argument_row_type,
-            provider,
-            v.argument_row_type,
-        ) || !reader.accepts_export(verb.result, provider, v.result)
+        let sent = Arguments::required(reader, interface, id);
+        let received = Arguments::exported(provider, key);
+        let Some((sent, received)) = sent.zip(received) else {
+            return false;
+        };
+        if !keeps_arguments(reader, sent, provider, received)
+            || !reader.accepts_export(verb.result, provider, v.result)
         {
             return false;
+        }
+        if !accepts_arguments(reader, sent, provider, received) {
+            calls.insert(UnmatchedCall {
+                caller: reader.header.lineage,
+                provider: provider.header.lineage,
+                verb: verb.name.current.clone(),
+            });
         }
         contract.verbs.insert(key);
     }
@@ -852,7 +929,7 @@ fn minimum_fits(
     contract.accepts(provider)
 }
 
-fn verb_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, v: &VerbSource) -> bool {
+fn verb_fits(old: &PlanSchema<'_>, new: &PlanSchema<'_>, v: &VerbSource) -> bool {
     let id = HandlerId(v.handler);
     let Some((a, b)) = old.handlers.get(&id).zip(new.handlers.get(&id)) else {
         return false;
@@ -873,7 +950,9 @@ fn verb_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, v: &VerbSource) -> bo
         queries: Default::default(),
     };
     contract.accepts(new)
-        && accepts_arguments(old, a.argument_row_type, new, b.argument_row_type)
+        && Arguments::received(old, id)
+            .zip(Arguments::received(new, id))
+            .is_some_and(|(sent, received)| keeps_arguments(old, sent, new, received))
         && old.accepts_export(a.result, new, b.result)
         && a.bound == b.bound
         && a.exported_verb == b.exported_verb

@@ -87,7 +87,6 @@ impl Read<'_> {
     pub(super) fn release_links(
         &self,
         plan: &ExecutablePlan,
-        audience: views::LinkAudience,
         image: &mut views::Image,
         links: &mut links::LinkWindow,
         targets: &mut BTreeSet<Target>,
@@ -96,7 +95,6 @@ impl Read<'_> {
             links.release_checked(
                 plan,
                 self.actor,
-                audience,
                 Some((
                     |handle| resolver.inside(self.store, handle),
                     |url: &str| resolver.outside(url),
@@ -108,14 +106,7 @@ impl Read<'_> {
                 *links = Default::default();
             }
         } else {
-            links.release(
-                plan,
-                self.actor,
-                audience,
-                self.host.links.as_deref(),
-                image,
-                targets,
-            );
+            links.release(plan, self.actor, self.host.links.as_deref(), image, targets);
         }
     }
 
@@ -906,23 +897,31 @@ impl Read<'_> {
             {
                 return Err(Box::new(UnavailableProjection));
             }
+            // A view that cannot be computed without its wish ends and leaves
+            // the others of this session open. A view of an embedded instance
+            // returns when the wish does.
             if matches!(walk, Err(Refusal::Refused))
-                && demand.projected_only
-                && counters
-                    .refused_wish
-                    .is_some_and(|id| demand.wishes.contains(&id))
+                && counters.refused_wish.is_some_and(|id| {
+                    demand.projected_only && demand.wishes.contains(&id)
+                        || supplied.get(&id).is_some_and(|value| {
+                            matches!(*value.value, commonfabric_core_exec::Value::Reason(_))
+                        })
+                })
             {
                 return Err(Box::new(roots::WishRefused));
             }
             if matches!(
                 walk,
                 Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
-            ) && self.host.has_instances(self.policy.instance)
+            ) && (self.host.has_instances(self.policy.instance)
                 && world
                     .member_unavailable
                     .values()
                     .any(|v| !matches!(*v.value, commonfabric_core_exec::Value::Bool(false)))
+                || provider::hides_instance_input(plan, world, session.clearance(), dictionary)?)
             {
+                // A page with an instance input that this reader may not read
+                // fails in the same way whether or not the input is set.
                 // Withdraw the view even if the failure has another cause. A
                 // failed update keeps the rows it sent before, and they can
                 // hold the member's old value. A withheld member refuses the
@@ -948,25 +947,22 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
-            let audience = views::LinkAudience::new(self.store.members());
             let mounts = if demand.project_children {
                 // A mounted reader shares one authorized snapshot per projection.
                 // The parent browser policy receives only its own inputs.
-                let roster = std::cell::OnceCell::new();
+                let complete = std::cell::OnceCell::new();
                 let with_members = |labels: &LabelDictionary| {
-                    roster
-                        .get_or_init(|| {
-                            let auth = self.roots.sessions.get(&self.actor.id)?;
-                            if !auth.cap().can_read() || auth.live(crate::lifecycle::now()).is_err()
-                            {
-                                return None;
-                            }
-                            let mut mounted = self.policy.clone();
-                            mounted.space_members =
-                                self.roots.roles.participants(self.actor.principal)?;
-                            Some(mounted.session(self.session, 0, labels).ok()?.0)
-                        })
-                        .as_ref()
+                    let complete = complete.get_or_init(|| {
+                        let auth = self.roots.sessions.get(&self.actor.id)?;
+                        if !auth.cap().can_read() || auth.live(crate::lifecycle::now()).is_err() {
+                            return None;
+                        }
+                        let mut policy = self.policy.clone();
+                        policy.space_members =
+                            self.roots.roles.participants(self.actor.principal)?;
+                        Some(policy)
+                    });
+                    Some(complete.as_ref()?.session(self.session, 0, labels).ok()?.0)
                 };
                 let owners = views::checked_owners(
                     &evaluator,
@@ -997,8 +993,7 @@ impl Read<'_> {
                     &display,
                     &result,
                     dictionary,
-                    audience,
-                    &with_members,
+                    &mounts::Roster::new(&with_members),
                 )
                 .ok_or("Child projection unavailable")?;
                 Some(children.places)
@@ -1009,7 +1004,6 @@ impl Read<'_> {
             };
             self.release_links(
                 plan,
-                audience,
                 &mut result,
                 &mut demand.links,
                 &mut demand.targets_read,
@@ -1246,23 +1240,28 @@ fn held_since(
 impl ExecSpaceCore {
     /// Computes a catch-up frame against the newly admitted, checked window.
     /// The historical read has private demand and cannot advance the live peer.
+    /// `held` names the plans of the page (SERVER-18).
     pub fn resume(
         &self,
         read: CoreRead,
         actor: ActingSession,
         sub: u32,
         requested: crate::protocol::Positions,
+        held: &[[u8; 32]],
     ) -> HostResult<crate::protocol::FrameMessage> {
-        self.resume_window(read, actor, sub, requested, false)
+        self.resume_window(read, actor, sub, requested, Some(held))
     }
 
+    /// As `resume`. Without `held`, the page still has the session in which it
+    /// got its view. The directory ends the sessions of an engine when the
+    /// running plan changes, so the page shows the version that runs now.
     pub(crate) fn resume_window(
         &self,
         read: CoreRead,
         actor: ActingSession,
         sub: u32,
         requested: crate::protocol::Positions,
-        same_session: bool,
+        held: Option<&[[u8; 32]]>,
     ) -> HostResult<crate::protocol::FrameMessage> {
         let host = &self.bindings;
         let peer = host
@@ -1272,6 +1271,11 @@ impl ExecSpaceCore {
             .ok_or("Unknown session")?;
         let current = peer.demand.get(&sub).ok_or("Unknown subscription")?;
         let subscription = current.subscription.clone();
+        // The changes are those of the version that runs now. A page of an
+        // earlier version shows other views of the rows.
+        if held.is_some_and(|plans| !plans.contains(&subscription.plan.0)) {
+            return Err("The page holds another version of the pattern".into());
+        }
         let verified = host.assets.entries[&subscription.plan].installed.verified();
         let plan = verified.executable();
         let mut policy = host.policy(
@@ -1291,9 +1295,11 @@ impl ExecSpaceCore {
                 .directory
                 .is_some(),
         )?;
-        // These inputs have no historical representation in the row log.
+        // These inputs have no historical representation in the row log. Whether
+        // an instance input is set does not decide this, because a reconnecting
+        // reader sees the difference and may have no access to the input.
         if collaborative::enabled(plan)
-            || host.has_instances(policy.instance)
+            || provider::declares_instances(plan)
             || plan.reads_membership()
             || demand.project_children
             || demand.join_responses
@@ -1376,7 +1382,7 @@ impl ExecSpaceCore {
         // another user's identity can change exposure under redact_for_viewer.
         let depends_on_reader = |atom: &Atom| matches!(atom, Atom::User(id) | Atom::DisplayableToUser(id) if id != &peer.session.principal);
         let resume_classes = |classes: BTreeMap<u32, Label>| -> HostResult<Vec<_>> {
-            if !same_session
+            if held.is_some()
                 && classes.values().any(|label| {
                     label
                         .confidentiality
@@ -1437,17 +1443,19 @@ impl ExecSpaceCore {
             read.labels,
             &current.relations,
         )?;
-        rows.extend(current.prediction_rows(
-            Release {
-                plan: &verified,
-                policy: &policy,
-                session: &peer.session,
-            },
-            root,
-            &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
-            read.labels,
-            next_views,
-        )?);
+        rows.extend(with_release_reader(reader.clone(), || {
+            current.prediction_rows(
+                Release {
+                    plan: &verified,
+                    policy: &policy,
+                    session: &peer.session,
+                },
+                root,
+                &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
+                read.labels,
+                next_views,
+            )
+        })?);
         let mut remaining = baseline
             .rows
             .iter()

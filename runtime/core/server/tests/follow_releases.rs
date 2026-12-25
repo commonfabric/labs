@@ -1107,6 +1107,53 @@ async fn a_branch_shows_a_home_whose_added_field_was_written_later() {
     }
 }
 
+/// Adds a search over texts that a function makes and a part with a plan of its
+/// own to a source from `listed`.
+fn searched(source: &str) -> String {
+    source
+        .replace("import {", "import {searchText, ")
+        .replace(
+            "export const Profile",
+            "const Count = pattern((s: PatternState<{count: number}>) => ({[UI]: <b>{s.count}</b>}));\nexport const Profile",
+        )
+        .replace(
+            "title: s.title,",
+            "title: s.title, hits: searchText(s.notes.map(n => ({text: `note ${n.text}`})), \"first\", {fields: r => [r.text]}).length,",
+        )
+        .replace("</button>", "<Count count={s.notes.length}/></button>")
+}
+
+/// A space that follows a release keeps the plans of its parts with the release.
+#[test]
+fn a_followed_release_indexes_texts_that_a_function_makes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let source = personal();
+    let mut home = RootSpace::home(root, &cli, &source);
+    home.follow_release(&searched(&listed(&source)));
+    home.append("first");
+    let event = "5a".repeat(32);
+    let append = home.export("append");
+    let second = [
+        "call",
+        &append,
+        r#"{"text":"the first again"}"#,
+        "--event-id",
+        &event,
+    ];
+    home.server.call(1, &second);
+    home.assert_reads("notes", 2.0);
+    home.assert_reads("hits", 2.0);
+    let space = home.server.address(&home.path);
+    home.server.call(1, &["undo", &space, &event]);
+    home.assert_reads("notes", 1.0);
+    home.assert_reads("hits", 1.0);
+    let home = home.restart(&cli);
+    home.append("first after a restart");
+    home.assert_reads("hits", 2.0);
+}
+
 #[test]
 fn home_lineage_is_pinned_to_the_original_pattern_names() {
     assert_eq!(
