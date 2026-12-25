@@ -55,6 +55,17 @@ impl Passes {
         }
     }
 
+    /// The passes after a change that a chain of `depth` firings in other spaces
+    /// caused.
+    pub fn after(plan: &ExecutablePlan, depth: u32) -> Self {
+        let first = Self::new(plan);
+        Self {
+            depth: first.depth + depth,
+            last: first.last.max(first.last - HOP_LIMIT + depth),
+            ..first
+        }
+    }
+
     /// The passes of a retry, which sends the events that a commit left held
     /// and what they cause. A held event has a depth of at least one, so the
     /// pass before that sends nothing. It only finds the other events.
