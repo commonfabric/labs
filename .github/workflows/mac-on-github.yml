@@ -1,0 +1,56 @@
+# Builds the programs in .github/checks-on-github/mac.env at one commit on a Mac
+# and keeps them for one day. This file is on a branch of its own and is not for
+# main.
+name: Build for a Mac on GitHub
+
+on:
+  push:
+    branches: [claude/checks-on-github]
+    paths: [.github/checks-on-github/mac.env]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 70
+    steps:
+      - name: 📥 Check out the checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🗺️ Read the list
+        id: list
+        run: grep -E '^(COMMIT|COMMAND|FILES)=' .github/checks-on-github/mac.env >> "$GITHUB_OUTPUT"
+
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.list.outputs.COMMIT }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # rustup installs the toolchain that the commit names.
+      - name: 🛠️ Build the programs
+        working-directory: runtime/core
+        env:
+          COMMAND: ${{ steps.list.outputs.COMMAND }}
+          FILES: ${{ steps.list.outputs.FILES }}
+        run: |
+          git log -1 --oneline
+          rustc --version --verbose
+          echo "$COMMAND"
+          bash -c "$COMMAND"
+          mkdir -p "$RUNNER_TEMP/out"
+          for file in $FILES; do cp "$file" "$RUNNER_TEMP/out/"; done
+          cd "$RUNNER_TEMP/out"
+          shasum -a 256 * | tee SHA256SUMS
+
+      - name: 📤 Keep the programs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mac
+          path: ${{ runner.temp }}/out
+          retention-days: 1
