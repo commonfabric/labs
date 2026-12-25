@@ -1,0 +1,51 @@
+# Repeats two tests with CF_CHECK_LOADS on main and on #11166. This file is on a branch of its own and is not for main.
+name: Load check on main and on the branch
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/workflows/loads-compare.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: load check ${{ matrix.version.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - { name: main, ref: 97bc3ffa96e41ca456a58ceb109a274cac733836 }
+          - { name: "11163", ref: 12e881b749c458db2897f04c7dfc6ae1ed84d393 }
+          - { name: "11166", ref: 65a1e87ce4af93552d4377c99f3c541e0d4bfc96 }
+    steps:
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.version.ref }}
+          persist-credentials: false
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: 🦕 Set up Deno
+        uses: ./.github/actions/deno-setup
+      - name: 🧪 Repeat
+        working-directory: runtime/core
+        env:
+          CF_CHECK_LOADS: "1"
+        run: |
+          cargo fetch --locked
+          cargo test --locked -p commonfabric-core-server --lib --test compile --no-run
+          for n in $(seq 15); do
+            for t in rules_of_two_spaces_that_read_each_other_stop a_page_keeps_the_private_text_of_a_conditional_editor_from_other_readers; do
+              cargo test --locked -q -p commonfabric-core-server --lib -- $t > out 2>&1 && echo "COMPARE $t ok" || { echo "COMPARE $t FAILED"; grep -a "CF_CHECK_LOADS\|left:\|right:" out | cut -c1-300; }
+            done
+          done
+          cargo test --locked -p commonfabric-core-server --test compile
