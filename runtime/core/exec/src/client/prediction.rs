@@ -331,8 +331,8 @@ pub(super) struct Candidate<'a> {
 
 /// Puts what the handler found in the fields of the tab in place of what the run
 /// left there, because the server runs the handler again from these values. A
-/// found value that names a row which the page no longer has stays out, because
-/// the server would refuse the event for it.
+/// found value that names a row which the page does not have stays out. Another
+/// person may have removed that row, and the server would refuse the event.
 pub(super) fn restore_found(
     observed: &mut Observations,
     evaluator: &Evaluator,
