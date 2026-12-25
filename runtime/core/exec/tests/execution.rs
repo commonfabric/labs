@@ -6636,6 +6636,10 @@ mod json;
 mod bytes;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/new_rows.rs"]
+mod new_rows;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/loops.rs"]
 mod loops;
 
