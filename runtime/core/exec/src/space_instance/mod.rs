@@ -245,6 +245,19 @@ impl SpaceInstance {
     fn require_role(&self, principal: PrincipalId) -> std::result::Result<Role, ReasonClass> {
         self.role(principal).ok_or(ReasonClass::NotFound)
     }
+
+    /// The role of `principal`, if it is `needed` or a higher one.
+    fn require(
+        &self,
+        principal: PrincipalId,
+        needed: Role,
+    ) -> std::result::Result<Role, ReasonClass> {
+        let role = self.require_role(principal)?;
+        if role < needed {
+            return Err(ReasonClass::missing_role(Some(role), needed));
+        }
+        Ok(role)
+    }
 }
 
 impl From<commonfabric_core_store::members::Change> for MembershipChange {
