@@ -744,7 +744,9 @@ timing the engine reports, and an audit record.
   inside a `map` has the label of its own row where the rows are evaluated one
   at a time ([VIEW-110](07-queries-views-and-rules.md#rules)), and the label of
   the whole list elsewhere. So has a request that is made for such an event, and
-  a row that fails does not hold back the requests of the others.
+  a row that fails does not hold back the requests of the others. Whether an
+  event is sent depends on the whole key, so the event and the answer of a call
+  of `once` or `agent` also have the label of each value in the key.
 - **LABEL-37.** A viewer who may read an order's flavor and not its delivery
   note can read a list of flavors, unless the note decided which orders are
   listed or how they are sorted.

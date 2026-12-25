@@ -245,6 +245,32 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         )
     }
 
+    /// The value of the first column of a pattern without a list, with the label
+    /// of the value alone.
+    pub(super) fn first_value(&mut self) -> Datum {
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let query = self.query();
+        let output = Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        )
+        .query(
+            query,
+            &[],
+            &mut self.labels,
+            1_000_000,
+            &mut EvalCounters::default(),
+        );
+        first_field(&output.unwrap().rows[0].record)
+    }
+
     /// Checks that `value` has every label that `expected` has.
     fn assert_covers(&mut self, value: &oracle::Datum, expected: &oracle::Datum) {
         let joined = self.labels.join_ids(&value.label, &expected.label);
