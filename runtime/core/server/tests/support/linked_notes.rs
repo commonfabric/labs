@@ -169,6 +169,7 @@ async fn a_text_that_needs_an_unavailable_note_is_unavailable() {
         r#"n.note.shown).join("")"#,
     );
     assert_ne!(whole, NOTE);
+    let whole = whole.replace("link:link(s),", "link:link(s), name:s.title,");
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut notes = Notes::new(&server, &whole, 3).await;
@@ -180,6 +181,13 @@ async fn a_text_that_needs_an_unavailable_note_is_unavailable() {
     assert_value(&rows, text("gone"));
     assert_value(&rows, text("note 2 "));
     assert!(!contains_value(&rows, text("note 1 ")));
+    // Only the text is missing, and not the title that it begins with.
+    let view = notes.lock.views.active["entry#Page.name"];
+    let reply = read(&mut notes.owner, notes.apps[0], view, vec![], None).await;
+    let ServerMessage::First(first) = reply else {
+        panic!("{reply:?}")
+    };
+    assert_value(&first.rows, text("note 0 "));
     server.stop().await;
 }
 
