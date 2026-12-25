@@ -21,7 +21,7 @@ export const start =
       bea.sends(manager.created, {
         root: "cf://localhost/untrusted/~root",
         subjects: [],
-      }).refused("policy"),
+      }).refused("role"),
       ada.sends(manager.created, {
         root: "cf://localhost/untrusted/~root",
         subjects: [],

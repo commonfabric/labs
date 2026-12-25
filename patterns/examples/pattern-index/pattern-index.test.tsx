@@ -24,7 +24,7 @@ export const address = test("edits the default index address", (t) => {
     owner.fills(field("Pattern index URL"), "/local"),
     reader.sees(index.url, "/local"),
     reader.sees(index.name, "Pattern Index: /local"),
-    reader.sends(index.edit, { value: "different" }).refused("policy"),
+    reader.sends(index.edit, { value: "different" }).refused("role"),
     writer.sees(index.url, "/local"),
     writer.fills(field("Pattern index URL"), ""),
     owner.sees(index.url, ""),

@@ -13,6 +13,7 @@ mod host;
 #[path = "support/places.rs"]
 mod places;
 
+use commonfabric_core_exec::space_instance::Role;
 use commonfabric_core_ir::plan::UnavailableReason;
 use commonfabric_core_server::protocol::ReasonClass;
 use places::*;
@@ -86,9 +87,8 @@ async fn a_verb_answers_alike_in_every_place() {
             far_call(call(Writer, "add", by(13)).refused(ReasonClass::Handler)),
             "1.3",
         ),
-        // A person who may only read does not learn whether the verb exists.
-        call(Reader, "add", by(1)).refused(ReasonClass::NotFound),
-        far_call(call(Writer, "reset", json!({})).refused(ReasonClass::Policy)),
+        call(Reader, "add", by(1)).refused(ReasonClass::Role(Role::Writer)),
+        far_call(call(Writer, "reset", json!({})).refused(ReasonClass::Role(Role::Owner))),
         read(Writer, "total", json!(5)),
         far_call(call(Owner, "reset", json!({}))),
         read(Writer, "total", json!(100)),

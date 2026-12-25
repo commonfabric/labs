@@ -83,6 +83,9 @@ fn code(reply: &Value) -> u8 {
             Some("evidence") => 27,
             Some("budget") => 28,
             Some("unavailable") => 29,
+            Some("role") => 30,
+            Some("session") => 31,
+            Some("unsupported") => 32,
             _ => 3,
         },
         Some("rejected") => 4,
@@ -484,6 +487,9 @@ mod tests {
             "evidence",
             "budget",
             "unavailable",
+            "role",
+            "session",
+            "unsupported",
         ] {
             assert!(codes.insert(code(&json!({"status":"refused","class":class}))));
         }

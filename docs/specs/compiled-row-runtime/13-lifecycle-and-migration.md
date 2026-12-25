@@ -448,7 +448,7 @@ that space's queue.
   it changes keeps the value and the label of such a field. A row that it adds
   has the default, with the confidentiality that the installed plan declares
   for the field. An event that would add a row without a value for a required
-  field is refused with `unavailable`. A field that the save removed has the
+  field is refused with `unsupported`. A field that the save removed has the
   default of the earlier plan in every row, unless the label of that default
   depends on the reader. What the instance writes there is dropped, and the
   server's log names the field. A removed field without such a default is
@@ -1299,8 +1299,6 @@ Every row is also in
 
 - **The list of rewritten patterns** is the owner's to choose for each
   deployment.
-- **The retention of the batch log** sets how far undo and recovery reach,
-  and is a product decision.
 - **State of a removed site.** LIFE-11 keeps it for the retention period.
   Whether a later plan may claim it is not decided.
 - **The file-system mount's layout.** [Surfaces](24-surfaces.md#the-file-system-mount)

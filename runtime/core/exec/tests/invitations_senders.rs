@@ -1020,7 +1020,7 @@ fn t_share_13_demoted_owner_is_refused_at_commit() {
     assert!(!s.admits_verb(C, Some(Owner)));
     assert_eq!(
         s.check_sender_commit(C, Some(Owner), [], |_, _| true),
-        Err(Policy)
+        Err(ReasonClass::Role(Owner))
     );
 }
 
@@ -1046,7 +1046,13 @@ fn t_share_10_every_write_needs_a_current_owner_at_commit() {
         s.check_sender_commit(B, Some(Sender), [&a, &private], readable),
         Err(Policy)
     );
-    assert_eq!(s.check_sender_commit(B, None, [&a], readable), Err(Policy));
+    // A sender does not learn that the space has such an act.
+    for declared in [None, Some(Owner)] {
+        assert_eq!(
+            s.check_sender_commit(B, declared, [&a], readable),
+            Err(NotFound)
+        );
+    }
     assert!(s.admits_verb(B, Some(Sender)));
     committed(&reviewed(&mut s, A, 3, Grant(Principal(C), Reader)));
     assert_eq!(

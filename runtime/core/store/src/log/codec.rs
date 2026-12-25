@@ -209,9 +209,11 @@ fn skip_values(cursor: &mut Cursor<&[u8]>, count: usize) -> Option<()> {
 }
 
 impl EventOutcome {
-    /// Encodes the same verdict format for accepted and refused events.
+    /// Encodes the same verdict format for accepted and refused events. A
+    /// refusal states the class of
+    /// [`ReasonClass::recorded`](crate::schema::outcome::ReasonClass::recorded).
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
-        encode(OUTCOME_PREFIX, self)
+        encode(OUTCOME_PREFIX, self.recorded().as_ref().unwrap_or(self))
     }
 
     /// Decodes a complete durable verdict from the events table.
@@ -387,5 +389,35 @@ pub(super) mod visibility {
             Index::Inverse(id) => (1 << 32) | u64::from(id),
             Index::Owner => 2 << 32,
         }
+    }
+}
+
+#[cfg(test)]
+mod recorded_class_tests {
+    use super::*;
+    use crate::{
+        log::RefusalReason,
+        schema::{
+            Role,
+            outcome::{ReasonClass, Unsupported},
+        },
+    };
+
+    #[test]
+    fn a_verdict_states_a_class_that_earlier_servers_read_and_reads_every_class() {
+        let policy = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+        for class in [
+            ReasonClass::Role(Role::Owner),
+            ReasonClass::ENDED,
+            ReasonClass::Unsupported(Unsupported::File),
+        ] {
+            let told = EventOutcome::Refused(RefusalReason::class(class));
+            assert_eq!(told.encode().unwrap(), policy.encode().unwrap());
+            let stated = encode(OUTCOME_PREFIX, &told).unwrap();
+            assert_eq!(EventOutcome::decode(&stated).unwrap(), told);
+        }
+        let guard = EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard));
+        let kept = guard.encode().unwrap();
+        assert_eq!(EventOutcome::decode(&kept).unwrap(), guard);
     }
 }

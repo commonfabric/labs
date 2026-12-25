@@ -20,6 +20,7 @@ use commonfabric_core_server::{
     connectors::{Harness, Registry, SinkBinding},
     directory::Directory,
     http::serve,
+    protocol::ReasonClass,
 };
 use commonfabric_core_store::{binding::Store, events::PrincipalId};
 use harness_kit::wire::{Item, read_request};
@@ -744,8 +745,12 @@ export const Work=pattern((s:PatternState<State>)=>{
     assert!(announcement.to_string().contains(id), "{announcement}");
     assert!(!announcement.to_string().contains("Summarize"));
     // Both signing keys are configured workers. Neither a chain for
-    // another writer nor an unnecessarily broad read bound may claim it.
-    for (signer, issuer, open) in [(3, 4, true), (2, 1, false)] {
+    // another writer nor an unnecessarily broad read bound may claim it. The
+    // other writer gets the answer for a request that does not exist (DATA-61).
+    for (signer, issuer, open, class) in [
+        (3, 4, true, ReasonClass::NotFound),
+        (2, 1, false, ReasonClass::Policy),
+    ] {
         let mut denied = if open {
             writes_openly(dir, addr, signer, issuer).await
         } else {
@@ -762,11 +767,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             matches!(result["status"].as_str(), Some("refused" | "rejected")),
             "{result}"
         );
-        assert_eq!(
-            result["class"],
-            commonfabric_core_server::protocol::ReasonClass::Policy.name(),
-            "{result}"
-        );
+        assert_eq!(result["class"], class.name(), "{result}");
     }
     let read_note = matches!(scenario, Scenario::Authored | Scenario::Private);
     let mut steps = vec![
@@ -980,7 +981,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         };
         status(Some("claimed")).await;
         let request = json!({"requestId":id});
-        // The agent that works for the requester cannot end its own run.
+        // The agent that works for the requester cannot end its own run yet.
         let agent = call(
             &mut worker,
             address(addr, instance, "cancel"),
@@ -988,7 +989,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             90,
         )
         .await;
-        assert_eq!(agent["class"], "policy", "{agent}");
+        assert_eq!(agent["class"], "unsupported", "{agent}");
         let canceled = call(
             &mut owner,
             address(addr, instance, "cancel"),

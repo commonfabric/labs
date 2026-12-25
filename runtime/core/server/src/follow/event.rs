@@ -142,11 +142,11 @@ impl Shared {
         if delegation.value.as_slice() != [u8::from(session.acts_for)] {
             return Err(ReasonClass::Evidence.into());
         }
-        if !peer.active()
-            || peer.verified.live(now()).is_err()
-            || !peer.permits_follow("apply", Verb::Apply)
-        {
-            return Err(ReasonClass::Policy.into());
+        if !peer.active() || peer.verified.live(now()).is_err() {
+            return Err(ReasonClass::ENDED.into());
+        }
+        if !peer.permits_follow("apply", Verb::Apply) {
+            return Err(ReasonClass::SCOPE.into());
         }
         let key = crate::directory::branch::merge_key(branch, input);
         let time = now() as i64;
@@ -206,8 +206,11 @@ impl Shared {
         {
             return Ok(invalid());
         }
-        if peer.access(live) != Some(Role::Owner) || !peer.permits_follow(name, verb) {
-            return Ok(rejected(ReasonClass::Policy));
+        if peer.access(live) != Some(Role::Owner) {
+            return Ok(rejected(peer.missing_role(live, Role::Owner)));
+        }
+        if !peer.permits_follow(name, verb) {
+            return Ok(rejected(ReasonClass::SCOPE));
         }
         let Some(args) = commonfabric_core_abi::space::read_arguments(&m.arguments) else {
             return Ok(invalid());
