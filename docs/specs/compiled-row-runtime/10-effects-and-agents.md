@@ -808,7 +808,8 @@ to them.
   for bytes that no row ever held. Removing the last row that holds a
   file therefore removes the file's bytes. A row brought back by an undo
   or a recovery after its bytes were removed holds a reference whose
-  fetch is refused (EFFECT-59).
+  fetch is refused (EFFECT-59). The retention time is not shorter than the
+  history window (STORE-64), so an undo also brings back a file.
 
 ## Failure modes this design rules out
 

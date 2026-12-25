@@ -306,18 +306,24 @@ following its updates.
 **10. Operators provide infrastructure.** They configure addresses, credentials,
 limits and the services of the deployment, and state what each service
 guarantees. They do not list readers, plan hashes or trusted patterns. They
-cannot see people's data, so nothing waits for an operator to review it.
+cannot see people's data, so nothing waits for an operator to review it. A limit
+on cost counts for the one who pays, states its number and when it ends, and
+counts what an agent does on a person's words as that person's. Work that runs
+while nobody is acting has a smaller limit of its own, so that it never uses up
+what people need.
 
 **11. A refusal gives its true reason, and refusing is not the safe default.**
 "Not allowed" comes only from checks 1 to 4. Everything else says what it is. A
 reason is a value too. It has the label of what decided it, and a person who may
-not read it gets "not found".
+not read it gets "not found". What was refused does not happen later by itself.
+Something that will still happen is not a refusal: it says that it waits, and
+for what.
 
 **12. Patterns compose without extra rules.** What works in a pattern alone
 works when the pattern is embedded, called, or used from another space or
-server. That includes several calls in one handler, a call together with a
-write, a call from a rule, a reference or a file as an argument, and a verb that
-has effects. Embedding is a reference in the template, and the templates are
+server. That includes several calls in one handler, several new instances from
+one event, a call together with a write, a call from a rule, a reference or a
+file as an argument, and a verb that has effects. Embedding is a reference in the template, and the templates are
 combined. Each person sees what they may read, and the author does not have to
 know where the other instance is.
 
@@ -483,6 +489,7 @@ choice between mechanisms.
 | Ask for more evidence before some kind of act | The one place that states what each kind of act needs | A handler, a component, the harness |
 | Decide who reads a pattern's source | The label on the source, as for any value | The kind of session, a review step |
 | Tell an author about a mistake early | The compiler, with the kernel's own decision and the source line | A rule that only the compiler has |
+| Get rid of what a person removed | Storage, which deletes the rows, and after a stated time the history and the backups | A mark that hides rows and that nothing deletes later |
 | Hide that something exists | The label on its existence, and the reason "not found" | A different error for each case |
 | Give Home a capability | A capability that every pattern has | Its hash or lineage in the runtime or the shell |
 
