@@ -267,8 +267,10 @@ Checks run in four places:
   handler's write, a statement, a rule's write, a migration, an undo, and a
   merge.
 - **LABEL-130.** A declaration of readers can name the acting principal
-  (`CurrentPrincipal`). At a read, that is whoever reads. So a write stores
-  the clause bound to the principal of its event: in the label of the field,
+  (`CurrentPrincipal`), who is always the current user. At a write that is
+  the writer, so the value gets the writer's name in its label. At a read it
+  is the reader, whose own limit is compared with that name. The write stores
+  the clause with the principal of its event in it: in the label of the field,
   and, where the declaration is on a collection, in the existence label of
   the row and in the label of each of its fields. Every later reader is
   checked against the stored clause (§8.12.5). The principal is the one of
@@ -276,8 +278,9 @@ Checks run in four places:
   whoever installs. A default in a pattern's source has no writer and gets
   no clause, and neither does a field that each principal has for itself. A
   clause that also names a role is not stored, and is evaluated at each read
-  with the reader as the acting principal. The clause is added after the event is admitted, so it does not limit the
-  other writes of the event. This requirement is proposed, and is a row of
+  with the reader as the acting principal. The clause is added after the
+  event is admitted, so it does not limit the other writes of the event. This
+  requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
 - **LABEL-131.** A write that replaces a value in such a place does not
   depend on the label of that value, if everybody who may know the row may

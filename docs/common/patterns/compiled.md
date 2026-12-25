@@ -1428,6 +1428,10 @@ outside `Confidential` and `Default` innermost. For a private note use
 Protect the collection itself if even the existence of an entry is private.
 A label on a field alone can leave the count visible.
 
+`CurrentPrincipal` is always the current user. When a value is written, that is
+the writer, so the value gets the writer's name. When it is read, that is the
+reader, whose own limit is compared with that name.
+
 A shared field, without `PerUser`, has one value for everybody. If its readers
 name `CurrentPrincipal`, the value belongs to the person who wrote it last, and
 it is unavailable to everybody else. Another person can still replace it by
