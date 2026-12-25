@@ -5,7 +5,9 @@ use crate::try_map;
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, rc::Rc};
 
-use crate::runtime::{ExecutionOrigin, Limit, Positions, QueryCursor, QueryInputs, QueryOrder};
+use crate::runtime::{
+    ExecutionOrigin, Limit, Positions, QueryCursor, QueryInputs, QueryOrder, ScanRows,
+};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
@@ -16,6 +18,7 @@ use commonfabric_core_oplib::{
     collections::{MAX_ELEMENTS, MAX_VALUE_BYTES},
     text::relative_index,
 };
+use commonfabric_core_verify::reads_only_length;
 
 use super::{
     EvalCounters, Evaluator,
@@ -329,6 +332,7 @@ type GraphOutput = (Rows, PlanTable<Id, QueryCursor>);
 #[derive(Clone)]
 struct NodeUse {
     uses: usize,
+    /// The number of rows can exceed the limit of one array.
     windowed: bool,
     fused: Option<(usize, (FieldId, Direction))>,
 }
@@ -1027,7 +1031,7 @@ impl Read<'_, '_> {
         let mask = _mask;
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;
-        let mut demand = node_uses(query);
+        let mut demand = node_uses(self.evaluator.plan, query);
         #[cfg(not(target_arch = "wasm32"))]
         for scan in mask.scans {
             demand[scan].uses = 0;
@@ -1681,7 +1685,8 @@ impl Read<'_, '_> {
                 Ok(output)
             }
             Operator::Apply { sources, function } => {
-                let (args, inputs) = self.query_arrays(*function, sources, graph)?;
+                let counted = reads_only_length(self.evaluator.plan, *function, sources);
+                let (args, inputs) = self.query_arrays(*function, sources, graph, counted)?;
                 let (result, _) = self.call_observed(*function, args, &[], inputs)?;
                 let mut site = self.evaluator.plan().header.lineage.0;
                 let ordinal = (graph.len() as u32).to_le_bytes();
@@ -1696,7 +1701,8 @@ impl Read<'_, '_> {
                 function,
                 site,
             } => {
-                let (mut args, inputs) = self.query_arrays(*function, sources, graph)?;
+                let counted = reads_only_length(self.evaluator.plan, *function, sources);
+                let (mut args, inputs) = self.query_arrays(*function, sources, graph, counted)?;
                 let guarded = self.append_arguments(&mut args, arguments, params)?;
                 let (result, _) = self.call_observed(*function, args, &guarded, inputs)?;
                 self.applied_rows(result, *site, true)
@@ -1770,7 +1776,9 @@ impl Read<'_, '_> {
                 arguments,
                 ..
             } => {
-                let (mut args, mut inputs) = self.query_arrays(*function, sources, graph)?;
+                // The shared values can read the elements that this function
+                // leaves out.
+                let (mut args, mut inputs) = self.query_arrays(*function, sources, graph, false)?;
                 let (fixed, shared) = QueryArgument::split_shared(arguments);
                 let mut guarded = self.append_arguments(&mut args, fixed, params)?;
                 if !input.is_empty() && !shared.is_empty() {
@@ -1970,11 +1978,13 @@ impl Read<'_, '_> {
 
     /// Passes large relation inputs as ordered keys. The parameter's array
     /// shape and each reference are checked before entering the machine.
+    /// A `counted` input holds only the number of its rows.
     fn query_arrays(
         &mut self,
         function: FunctionId,
         sources: &[QueryEdge],
         graph: &[Rows],
+        counted: bool,
     ) -> Result<(Vec<Datum>, QueryInputs), Refusal> {
         let mut inputs = QueryInputs::default();
         let mut bytes = 0usize;
@@ -1983,6 +1993,14 @@ impl Read<'_, '_> {
         for source in sources {
             let rows = &graph[source.node.0 as usize];
             self.charge(rows.len())?;
+            if counted {
+                inputs.scans.push((args.len(), ScanRows::Count(rows.len())));
+                args.push(Datum::new(
+                    Value::Array(Vec::new()),
+                    self.observation.clone(),
+                ));
+                continue;
+            }
             bytes = bytes.saturating_add(rows.len().saturating_mul(128));
             if bytes > MAX_VALUE_BYTES {
                 return Err(self.bound(Limit::ValueBytes, MAX_VALUE_BYTES as u64));
@@ -2006,7 +2024,9 @@ impl Read<'_, '_> {
                     )?;
                     Ok((row_key(&row.record)?.clone(), row.record.label.clone()))
                 })?;
-                inputs.scans.push((args.len(), Rc::new(keys)));
+                inputs
+                    .scans
+                    .push((args.len(), ScanRows::Keys(Rc::new(keys))));
                 Vec::new()
             } else {
                 crate::map_vec(rows, |row| row.record.clone())
@@ -3315,7 +3335,7 @@ fn tuple(keys: Vec<Rc<QueryOrder>>, direction: Direction) -> Rc<QueryOrder> {
 }
 
 /// How the nodes up to the output use each other. The output counts as one use.
-fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
+fn node_uses(plan: &ExecutablePlan, query: &QueryDef) -> Vec<NodeUse> {
     let end = query.output.node.0 as usize;
     let mut demand = vec![
         NodeUse {
@@ -3333,6 +3353,9 @@ fn node_uses(query: &QueryDef) -> Vec<NodeUse> {
             // A final one-to-one map feeds a paged output directly.
             let windowed = demand[index].windowed
                 || matches!(op, Operator::Window { .. })
+                || matches!(op, Operator::Apply { sources, function }
+                    | Operator::ApplyWithArguments { sources, function, .. }
+                    if reads_only_length(plan, *function, sources))
                 || (index == end && matches!(op, Operator::Map { sub_key: None, .. }));
             op.visit_inputs(|edge| {
                 let source = &mut demand[edge.node.0 as usize];

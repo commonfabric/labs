@@ -44,7 +44,7 @@ use crate::types::matches::Group;
 use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
 use composition::{Application, Pattern, declarations, entry, order};
 use first_rows::{Columns, FirstRows};
-use function::{Binding, Frame, Value};
+use function::{Binding, Captures, Frame, Value};
 
 // Input flows travel from callers to children. Hashes become available
 // in the other direction, after the child passes verification.

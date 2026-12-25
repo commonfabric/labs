@@ -143,7 +143,7 @@ impl<'a> Read<'a, '_> {
     fn prepare(&mut self, id: QueryId, steps: &RowSteps) -> Result<Vec<Step<'a>>, Refusal> {
         let query = &self.evaluator.plan().queries[&id];
         let (params, _) = self.parameters(id, query, &[])?;
-        self.scope_legacy_guards(query, &node_uses(query))?;
+        self.scope_legacy_guards(query, &node_uses(self.evaluator.plan(), query))?;
         let prepared = try_map(&steps.nodes, |node| {
             let operator = &query.nodes[node.0 as usize].operator;
             let mut values = Vec::new();

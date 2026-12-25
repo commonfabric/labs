@@ -2748,6 +2748,87 @@ fn admits_typed_library_operations_for_the_bootstrap_profile() {
     });
 }
 
+/// A function that passes gets the number of its source's rows in place of
+/// an array, so no other read of the source may pass.
+#[test]
+fn a_function_that_reads_only_the_length_of_one_source_is_recognized() {
+    const ROWS: ValueId = ValueId(0);
+    const LENGTH: ValueId = ValueId(1);
+    let source = QueryEdge {
+        node: NodeId(0),
+        row_type: ROW,
+    };
+    let recognized = |sources: usize, operations: Vec<Operation>, exit: Option<ValueId>| {
+        let mut plan = fixture();
+        let id = FunctionId(plan.functions.len() as u32);
+        let mut counting = function(NO_ARGS, vec![ROW; sources], FunctionKind::Pure);
+        let steps = operations.into_iter();
+        counting.body.instructions = steps.map(|step| instruction(Some(NUMBER), step)).collect();
+        counting.body.exit = Exit::Return { value: exit };
+        plan.functions.push(counting);
+        reads_only_length(&plan, id, &vec![source.clone(); sources])
+    };
+    let length = || Operation::ArrayLen { array: ROWS };
+    let compare = Operation::NumberCompare {
+        op: Comparison::Less,
+        left: LENGTH,
+        right: LENGTH,
+    };
+    let convert = |value| Operation::Convert {
+        from: NumericType::Int,
+        to: NumericType::Number,
+        value,
+        loss: ConversionLoss::Fault,
+    };
+    let record = |value| Operation::RecordNew {
+        fields: vec![RecordEntry { field: 0, value }],
+    };
+    let list = |value| Operation::ArrayNew {
+        elements: vec![value],
+    };
+    let constant = Operation::Constant {
+        constant: ConstantId(0),
+    };
+    assert!(recognized(1, vec![length()], Some(LENGTH)));
+    let used = [
+        compare,
+        convert(LENGTH),
+        record(LENGTH),
+        list(LENGTH),
+        constant,
+    ];
+    for step in used {
+        let text = format!("{step:?}");
+        assert!(
+            recognized(1, vec![length(), step], Some(ValueId(2))),
+            "{text}"
+        );
+    }
+
+    let element = Operation::ArrayGet {
+        array: ROWS,
+        index: LENGTH,
+        out_of_range: OutOfRange::Absent,
+    };
+    for step in [convert(ROWS), record(ROWS), list(ROWS), element, length()] {
+        let text = format!("{step:?}");
+        assert!(
+            !recognized(1, vec![length(), step], Some(ValueId(2))),
+            "{text}"
+        );
+    }
+    // The function returns its rows, returns nothing, reads something else
+    // first, has no instruction, or has another source.
+    assert!(!recognized(1, vec![length()], Some(ROWS)));
+    assert!(!recognized(1, vec![length()], None));
+    assert!(!recognized(1, vec![list(ROWS)], Some(LENGTH)));
+    assert!(!recognized(1, vec![], Some(LENGTH)));
+    assert!(!recognized(2, vec![length()], Some(ValueId(2))));
+    let plan = fixture();
+    let missing = FunctionId(plan.functions.len() as u32);
+    assert!(!reads_only_length(&plan, missing, &[source]));
+}
+
 #[test]
 fn array_push_and_pop_use_the_length_and_optional_element_result_types() {
     let mut plan = fixture();

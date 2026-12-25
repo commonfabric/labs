@@ -1768,6 +1768,32 @@ pub fn numeric_window_sort(
     Some((FieldId(*field), direction))
 }
 
+/// Whether a function reads only the length of its one source. No later
+/// instruction can read the array, an element, or the source relation.
+pub fn reads_only_length(
+    plan: &ExecutablePlan,
+    function: FunctionId,
+    sources: &[QueryEdge],
+) -> bool {
+    let Some(function) = plan.functions.get(function.0 as usize) else {
+        return false;
+    };
+    let body = &function.body;
+    let Some((first, rest)) = body.instructions.split_first() else {
+        return false;
+    };
+    sources.len() == 1
+        && matches!(first.operation, Operation::ArrayLen { array: ValueId(0) })
+        && rest.iter().all(|step| match &step.operation {
+            Operation::Constant { .. } | Operation::NumberCompare { .. } => true,
+            Operation::Convert { value, .. } => value.0 != 0,
+            Operation::RecordNew { fields } => fields.iter().all(|f| f.value.0 != 0),
+            Operation::ArrayNew { elements } => elements.iter().all(|v| v.0 != 0),
+            _ => false,
+        })
+        && matches!(body.exit, Exit::Return { value: Some(id) } if id.0 != 0)
+}
+
 /// The index key of a window over a sort of a stored relation's rows by one
 /// of their number fields: the field in the sort's direction, then the
 /// collection's order, then the row's identity, which is the order a stable

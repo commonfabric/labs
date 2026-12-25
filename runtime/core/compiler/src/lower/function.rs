@@ -61,8 +61,6 @@ impl Value {
 pub(super) enum Binding {
     State,
     Field(String),
-    Row(RelationId, ValueId),
-    Column(RelationId, ValueId, String),
     Context,
     ContextField(String),
     Event,
@@ -85,6 +83,16 @@ impl Binding {
             _ => None,
         }
     }
+}
+
+/// What an expression reads from the frame around it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Captures {
+    Nothing,
+    /// The parameters of the frame. A query can take them as its own.
+    Inputs,
+    /// The result of an instruction in the frame.
+    Computed,
 }
 
 const NO_VALUE: &str = "This function ends with a change and gives no value here. Return the \
@@ -201,6 +209,23 @@ impl Frame {
             calls: vec![],
             branch: Trace::new(),
             earlier: Rc::default(),
+        }
+    }
+
+    /// Reports whether code that uses `binding` needs a value that this
+    /// frame computes. Parameters have the first value IDs.
+    pub(super) fn captures(&self, binding: &Binding) -> Captures {
+        let parameters = self.block.parameters.len() as u32;
+        match binding {
+            Binding::Local(value) if value.id.0 >= parameters => Captures::Computed,
+            Binding::Mutable(..) => Captures::Computed,
+            Binding::Dialog(fields) => fields
+                .values()
+                .map(|field| self.captures(field))
+                .max()
+                .unwrap_or(Captures::Nothing)
+                .max(Captures::Inputs),
+            _ => Captures::Inputs,
         }
     }
 
@@ -608,7 +633,6 @@ impl Frame {
                             .cloned()
                             .ok_or_else(|| self.fail("unknown dialog output"))?,
                         Binding::State => Binding::Field(name),
-                        Binding::Row(rel, row) => Binding::Column(*rel, *row, name),
                         Binding::Context => Binding::ContextField(name),
                         Binding::Event => Binding::EventField(name),
                         Binding::EventField(root) => Binding::EventPath(root.clone(), vec![name]),
@@ -1060,9 +1084,6 @@ impl<'a> Lower<'a, '_> {
                 Binding::State => Some(Binding::Field(m.property.name.to_string())),
                 Binding::Context => Some(Binding::ContextField(m.property.name.to_string())),
                 Binding::Event => Some(Binding::EventField(m.property.name.to_string())),
-                Binding::Row(rel, row) => {
-                    Some(Binding::Column(rel, row, m.property.name.to_string()))
-                }
                 _ => None,
             },
             _ => None,
@@ -1434,23 +1455,6 @@ impl<'a> Lower<'a, '_> {
                         value = self.member(f, value, &name, s)?
                     }
                     Ok(value)
-                }
-                Binding::Column(relation, row, name) => {
-                    let field = FieldId(
-                        *self.lock.fields[&relation.0]
-                            .active
-                            .get(&name)
-                            .ok_or_else(|| f.fail("unknown row column"))?,
-                    );
-                    let def = &self.plan.relations[&relation].fields[&field];
-                    let trace =
-                        [self.influence(f, &name, s, def.floor, def.write_ceiling.is_some())]
-                            .into();
-                    Ok(f.push(
-                        self.read_type(&def.ty.clone()),
-                        Operation::RowGet { row, field },
-                        trace,
-                    ))
                 }
                 Binding::ContextField(name) if f.pure && name == "time" => Err(self.graph.error(
                     &f.file,
@@ -1848,10 +1852,15 @@ impl<'a> Lower<'a, '_> {
                     result.trace = v.trace;
                     return Ok(result);
                 }
-                if self.plan.types[v.ty.0 as usize] == TypeDef::String {
-                    return Ok(self.library(f, Op::StringLength, TypeDef::Number, vec![v]));
-                }
-                Ok(self.array_length(f, v))
+                Ok(match self.plan.types[v.ty.0 as usize] {
+                    // A field can have this name too.
+                    TypeDef::Row { .. }
+                    | TypeDef::Reference { .. }
+                    | TypeDef::Record { .. }
+                    | TypeDef::Union { .. } => self.member(f, v, "length", s)?,
+                    TypeDef::String => self.library(f, Op::StringLength, TypeDef::Number, vec![v]),
+                    _ => self.array_length(f, v),
+                })
             }
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Pattern(..)) =>
@@ -2213,6 +2222,18 @@ impl<'a> Lower<'a, '_> {
             let no = branch_value(1, branches[1], Some(yes.1.ty))?;
             (yes, no)
         };
+        // The test can show that an optional value is present. The checker then
+        // gives both branches one type, but the stored type stays optional.
+        if a.ty != b.ty
+            && !matches!(
+                self.graph.checked(&f.file, span)?,
+                Ty::Optional(_) | Ty::Nullable(_)
+            )
+            && self.payload(a.ty) == self.payload(b.ty)
+        {
+            a = self.present(&mut yes, a)?;
+            b = self.present(&mut no, b)?;
+        }
         if a.ty != b.ty {
             let checked = self.graph.checked(&f.file, span)?;
             if !checked.printable() {
@@ -2893,9 +2914,6 @@ impl<'a> Lower<'a, '_> {
         };
         for k in captures {
             if let Some(b) = f.env.get(&k) {
-                if matches!(b, Binding::Row(..) | Binding::Column(..)) {
-                    return Err(f.fail("pass the projected field as a scalar helper argument"));
-                }
                 let b = if let Binding::Mutable(local, v, _) = b.clone() {
                     let value = f
                         .push(v.ty, Operation::LocalGet { local }, v.trace.clone())

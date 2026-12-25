@@ -765,6 +765,67 @@ fn summarized(
     id
 }
 
+/// A count reads how many rows there are and none of their values. A hidden
+/// number hides it only if a filter has read the number.
+#[test]
+fn a_query_counts_its_rows() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let rows = add_type(&mut plan, TypeDef::Array { element: ROW });
+    let mut body = Body::new(&[rows]);
+    let count = body.add(Operation::ArrayLen { array: v(0) }, Some(INT));
+    let record = new_record(&mut body, ROW, &[(FIELD, count)]);
+    let elements = vec![record];
+    let counted = body.add(Operation::ArrayNew { elements }, Some(rows));
+    let function = typed_function(
+        &mut plan,
+        body.finish(ret(counted.0)),
+        rows,
+        &[],
+        FunctionKind::Pure,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    // The rows of the first scan, and those that the filter keeps.
+    let mut queries = vec![];
+    for (node, expected) in [(0, 4), (2, 3)] {
+        let sources = vec![edge(node, ROW)];
+        let apply = Operator::Apply {
+            sources: sources.clone(),
+            function,
+        };
+        let with_arguments = Operator::ApplyWithArguments {
+            sources,
+            arguments: vec![],
+            function,
+            site: SiteId([7; 32]),
+        };
+        for operator in [apply, with_arguments] {
+            let id = QueryId(plan.queries.len() as u32);
+            let mut query = plan.queries[&QueryId(2)].clone();
+            query.nodes.truncate(node as usize + 1);
+            query.nodes.push(QueryNode {
+                row_type: ROW,
+                operator,
+            });
+            query.output = edge(node + 1, ROW);
+            plan.queries.insert(id, query);
+            queries.push((id, node == 2, expected));
+        }
+    }
+    for hidden in [false, true] {
+        if hidden {
+            hide_first(&mut fixture, 5);
+        }
+        for &(query, filtered, expected) in &queries {
+            let run = evaluate(&mut fixture, &plan, query, 4096);
+            assert_eq!(integers(&run, FIELD), [expected]);
+            let label = run.result.unwrap().label;
+            assert_eq!(label == fixture.secret, hidden && filtered, "{query:?}");
+        }
+    }
+}
+
 #[test]
 fn a_shared_value_equals_the_value_that_a_row_calculates() {
     let mut fixture = Fixture::new();

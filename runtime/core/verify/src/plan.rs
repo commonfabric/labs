@@ -56,7 +56,7 @@ mod lookup;
 mod profile;
 mod query;
 pub use lookup::{Equality, Lookup, ReferenceLookup, member_lookup, reference_lookup, row_lookup};
-pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
+pub use query::{numeric_window_sort, reads_only_length, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
 pub(crate) use sections::is_svg_number;

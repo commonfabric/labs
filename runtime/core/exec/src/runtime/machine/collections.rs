@@ -8,7 +8,7 @@ use commonfabric_core_oplib::{
     value::ScalarValue,
 };
 
-use super::super::value::{CollectionIndex, LocalCollection, ScalarKey};
+use super::super::value::{CollectionIndex, LocalCollection, ScalarKey, ScanRows};
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::{
     eval::library,
@@ -30,10 +30,18 @@ impl Machine<'_, '_, '_> {
         instruction: &Instruction,
         slot: &Slot,
         local: &LocalCollection,
-        rows: &[(crate::RowKey, commonfabric_core_kernel::TimedLabel)],
+        rows: &ScanRows,
     ) -> Step<Option<Slot>> {
         use Operation::*;
         self.observe_scan(slot, local)?;
+        let rows = match (rows, &instruction.operation) {
+            (ScanRows::Keys(rows), _) => rows,
+            (ScanRows::Count(count), ArrayLen { .. }) => {
+                self.charge(1)?;
+                return self.immutable_result(self.size(instruction.result, *count));
+            }
+            (ScanRows::Count(_), _) => return Err(Failure::invalid_value()),
+        };
         let item = |(key, label): &(crate::RowKey, commonfabric_core_kernel::TimedLabel)| {
             Datum::new(
                 Value::Reference(crate::Reference::Row(key.clone())),
@@ -178,16 +186,16 @@ impl Machine<'_, '_, '_> {
                 };
                 self.charge(items.len() as u64)?;
                 self.allocate(items.len() * 128)?;
-                local.rows = Some(Rc::new(items.iter().map(key).collect::<Step<Vec<_>>>()?));
+                let keys = items.iter().map(key).collect::<Step<Vec<_>>>()?;
+                local.rows = Some(ScanRows::Keys(Rc::new(keys)));
                 local.datum = Datum::new(Value::Undefined, self.operation_label()?);
             }
             self.allocate(128)?;
             local.datum.label = self.operation_label()?;
-            let rows = local
-                .rows
-                .as_mut()
-                .and_then(Rc::get_mut)
-                .ok_or_else(Failure::invalid_value)?;
+            let Some(ScanRows::Keys(rows)) = &mut local.rows else {
+                return Err(Failure::invalid_value());
+            };
+            let rows = Rc::get_mut(rows).ok_or_else(Failure::invalid_value)?;
             rows.push(entry);
             return self.immutable_result(self.size(instruction.result, rows.len()));
         }
