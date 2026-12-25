@@ -21,6 +21,8 @@ const kinds = [
   ["input", "change"],
   ["cf-input", "cf-input"],
   ["cf-input", "cf-change"],
+  ["cf-textarea", "cf-input"],
+  ["cf-textarea", "cf-change"],
 ] as const;
 
 const renderer = new Renderer(document, document.body, {
