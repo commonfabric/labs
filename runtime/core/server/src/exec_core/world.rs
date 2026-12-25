@@ -1889,7 +1889,7 @@ export const Links = pattern((s: PatternState<State>) => ({
         let labels = LabelStore::default();
         let mut policy = BrowserPolicy {
             position: labels.position(),
-            floors: [(id, integrity_floor(&integrity, "reader")?)].into(),
+            floors: [(id, integrity_floor(&integrity, "reader").unwrap())].into(),
             ..Default::default()
         };
         source.policies.insert(
