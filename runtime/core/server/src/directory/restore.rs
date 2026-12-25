@@ -1503,7 +1503,9 @@ fn capture_attempt(
             added.push(ATTEMPT);
         }
         // After a restore the journal can know the end that the space lacks.
-        Some(saved) if saved == *attempt || !ended && saved.reservation == attempt.reservation => {
+        Some(saved)
+            if saved.agrees(attempt) || !ended && saved.reservation == attempt.reservation =>
+        {
             tx.commit()?;
             return Ok(added);
         }

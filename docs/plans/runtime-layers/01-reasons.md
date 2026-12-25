@@ -203,6 +203,8 @@ refused value. *Tests:* `exec/tests/execution/row_labels.rs`,
   stores that differ only in a hidden value that chose between a public and a
   private price send equal bytes.
 
+The exception for 1.5 in `server/tests/places.rs` goes.
+
 *A person notices:* the shopping list opens. +450 −150. Depends on nothing.
 
 **6. A withheld list, total or embedded pattern withholds only its place.**
@@ -211,10 +213,11 @@ refused value. *Tests:* `exec/tests/execution/row_labels.rs`,
 `mounts.rs` and `projection.rs` in `server/src/exec_core/`,
 `exec/src/client/member.rs`). A refused nested query ends one expression,
 through `cfc::withheld`. Lists, regions and embedded patterns draw the mark,
-with no label, count or cause. An embedded instance already loses only its
-place, and its fixed text goes. *Removed:* the option `onUnavailable` in
-`runtime/client/src/render/renderer.ts`, which no host sets, and
-`UnavailableProjection` where the cause is a label. *Tests:*
+with no label, count or cause. A list of another instance that failed or is
+still loading also leaves only a gap. Today it ends the page. An embedded
+instance already loses only its place, and its fixed text goes. *Removed:* the
+option `onUnavailable` in `runtime/client/src/render/renderer.ts`, which no host
+sets, and `UnavailableProjection` where the cause is a label. *Tests:*
 `exec/tests/execution/row_events.rs`, `runtime/client/test/renderer.test.ts` and
 `server/tests/support/instance_bindings.rs`: a second list stays; adding and
 removing the private row changes the mark and nothing else; a member's `PerUser`
