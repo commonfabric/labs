@@ -1,7 +1,7 @@
 //! Reports execution sites without formatting application data or host errors.
 
 use super::{InputId, PlanHash, SubscribeMessage, ViewId};
-use commonfabric_core_exec::Refusal;
+use commonfabric_core_exec::{Refusal, cfc::ComponentProperty};
 use std::{error::Error, fmt};
 
 #[derive(Debug)]
@@ -139,6 +139,21 @@ fn misfit_line(plan: PlanHash, input: InputId) -> String {
     )
 }
 
+/// Reports a component property that stays empty, because it takes public data
+/// only and the page has a private value for it (CLIENT-62). The page shows only
+/// a gap.
+pub(super) fn withheld(page: PlanHash, property: &ComponentProperty) {
+    eprintln!(
+        "{}",
+        crate::auth::scrub_log_text(&withheld_line(page, property))
+    );
+}
+
+fn withheld_line(page: PlanHash, (component, property): &ComponentProperty) -> String {
+    let hash = crate::auth::hex(&page.0[..6]);
+    format!("Property withheld plan={hash} place={component} {property} reason=public-data-only")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +181,13 @@ mod tests {
         assert_eq!(
             misfit_line(PlanHash([0xab; 32]), InputId(3)),
             "Wish unavailable plan=abababababab input=3 reason=shape"
+        );
+        assert_eq!(
+            withheld_line(
+                PlanHash([0xab; 32]),
+                &("cf-copy-button".into(), "text".into())
+            ),
+            "Property withheld plan=abababababab place=cf-copy-button text reason=public-data-only"
         );
         let private = std::io::Error::other("private row value");
         assert_eq!(

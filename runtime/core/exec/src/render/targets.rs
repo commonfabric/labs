@@ -133,9 +133,36 @@ impl Target {
                 hole: id,
             }
             .refused();
+            cfc::withhold_property(|| component_property(&def.root, id));
         }
         Ok(allowed.then_some(value))
     }
+}
+
+/// The component property that a hole fills.
+fn component_property(node: &TemplateNode, id: HoleId) -> Option<crate::cfc::ComponentProperty> {
+    let children = match node {
+        TemplateNode::Component {
+            component,
+            properties,
+            children,
+            ..
+        } => {
+            let named = properties
+                .iter()
+                .find(|(_, value)| value.hole() == Some(id));
+            if let Some((property, _)) = named {
+                let text = |name: &Text| String::from_utf8_lossy(name.index_key()).into_owned();
+                return Some((text(component), text(property)));
+            }
+            children
+        }
+        TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } => children,
+        _ => return None,
+    };
+    children
+        .iter()
+        .find_map(|child| component_property(child, id))
 }
 
 pub(crate) fn hole_targets(node: &TemplateNode) -> PlanTable<HoleId, Target> {

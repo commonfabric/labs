@@ -536,13 +536,15 @@ impl<'a> Frame<'a> {
                 if cfc::readable(value, viewer, self.labels).map_err(|_| Refusal::Refused)?
                     && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
                 {
-                    let mut allowed = true;
+                    // Each place checks the value again before it shows it. The row
+                    // loses a value only if no place of the view may show it.
+                    let mut shown = None;
                     if let Some((template_id, template, targets)) = &template {
                         for (hole_id, _) in
                             template.holes.iter().filter(|(_, hole)| hole.field.0 == id)
                         {
                             let target = targets.get(hole_id).copied().unwrap_or_default();
-                            allowed &= target
+                            let shows = target
                                 .display(
                                     *template_id,
                                     *hole_id,
@@ -552,9 +554,10 @@ impl<'a> Frame<'a> {
                                     self.labels,
                                 )?
                                 .is_some();
+                            shown = Some(shows || shown == Some(true));
                         }
                     }
-                    if allowed {
+                    if shown != Some(false) {
                         continue;
                     }
                     let fields = row.fields()?;

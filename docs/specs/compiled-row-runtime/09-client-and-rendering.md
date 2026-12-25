@@ -1048,6 +1048,11 @@ the server and in the browser.
   `value` of a text control and the text of an editor. That text carries the
   label of its field (LABEL-95), and the editor's stream (CLIENT-82) sends it
   only to a session that may read it.
+  - A property that takes public data only stays empty if it gets a value that
+    this viewer may read and not everyone. The rest of the page stays, and so
+    does the value in every other place that may show it. The viewer's row keeps
+    the value, because the viewer may read it. The server's log names the
+    component and the property once for each page that opens, without the value.
   - `cf-input` and `cf-textarea` show a `value` that not everyone may read only
     if it is a `PerUser` or `PerSession` text field, and their one edit handler
     writes the text to that same field and does nothing else. Otherwise they

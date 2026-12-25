@@ -795,7 +795,8 @@ mod review;
 pub use review::{ReviewTarget, TemplateTarget, disclosure_text, hex as review_hex};
 
 mod diagnostics;
-pub use diagnostics::{Cause, SinkKind, diagnose};
+pub(crate) use diagnostics::withhold_property;
+pub use diagnostics::{Cause, ComponentProperty, SinkKind, diagnose, withheld_properties};
 
 mod exchange;
 #[cfg(not(target_arch = "wasm32"))]
