@@ -117,7 +117,7 @@ async function run(
 }
 
 /** Runs a command that has to succeed, and returns what it prints. */
-async function must(command: string, args: string[], cwd?: string) {
+export async function must(command: string, args: string[], cwd?: string) {
   const result = await run(command, args, { cwd });
   if (!result.success) {
     throw new Error(`${command} ${args.join(" ")} failed\n${result.stderr}`);
@@ -468,11 +468,42 @@ export async function checkVersion(
 }
 
 /**
+ * Calls `use` with a directory that holds the sources of the compiler and of
+ * the patterns at the commit `base`, and removes it afterwards.
+ */
+export async function withBaseTree(
+  base: string,
+  use: (tree: string) => Promise<void>,
+) {
+  const tree = await Deno.makeTempDir({ prefix: "row-plans-base-" });
+  try {
+    const archive = join(tree, "base.tar");
+    await git(
+      "archive",
+      `--output=${archive}`,
+      base,
+      "--",
+      "runtime/core",
+      "base/pattern-language",
+      ROW_PATTERNS_DIR,
+    );
+    await must("tar", ["-xf", archive, "-C", tree]);
+    await Deno.remove(archive);
+    await use(tree);
+  } finally {
+    await Deno.remove(tree, { recursive: true });
+  }
+}
+
+/**
  * Returns the compiler of the commit `base`, whose sources are in `tree`.
  * The program is kept under a hash of what it is built from, so a base commit
  * with the same compiler needs no build.
  */
-async function baseCompiler(base: string, tree: string): Promise<string> {
+export async function baseCompiler(
+  base: string,
+  tree: string,
+): Promise<string> {
   // The base's own list, which can name a crate that this checkout moved.
   const sources = await compilerSources(tree);
   const listing = await git("ls-tree", "-r", base, "--", ...sources);
@@ -480,7 +511,11 @@ async function baseCompiler(base: string, tree: string): Promise<string> {
   const kept = join(REPO_ROOT, ".ci-cache/build/row-compiler-base");
   const program = join(kept, key, "commonfabric-compiler");
   if (await exists(program)) return program;
-  const built = await buildCompiler(tree, join(tree, "target"));
+  const built = await buildCompiler(tree, join(tree, "target")).catch(
+    (error) => {
+      throw new Error(`Cannot build the compiler of ${base}`, { cause: error });
+    },
+  );
   if (await exists(kept)) await Deno.remove(kept, { recursive: true });
   await Deno.mkdir(dirname(program), { recursive: true });
   // An interrupted copy must not be taken for the program.
@@ -497,24 +532,9 @@ async function main() {
     console.log(`The compiler is the one of ${base.slice(0, 10)}.`);
     return;
   }
-  const tree = await Deno.makeTempDir({ prefix: "row-plans-base-" });
-  try {
-    const archive = join(tree, "base.tar");
-    await git(
-      "archive",
-      `--output=${archive}`,
-      base,
-      "--",
-      "runtime/core",
-      "base/pattern-language",
-      ROW_PATTERNS_DIR,
-    );
-    await must("tar", ["-xf", archive, "-C", tree]);
-    await Deno.remove(archive);
+  await withBaseTree(base, async (tree) => {
     const after = await compilerPath();
-    const before = await baseCompiler(base, tree).catch((error) => {
-      throw new Error(`Cannot build the compiler of ${base}`, { cause: error });
-    });
+    const before = await baseCompiler(base, tree);
     const compared = await compareRowPlans(tree, {
       before,
       after,
@@ -529,9 +549,7 @@ async function main() {
       }
     }
     await checkVersion(tree, REPO_ROOT, compared);
-  } finally {
-    await Deno.remove(tree, { recursive: true });
-  }
+  });
 }
 
 if (import.meta.main) await main();

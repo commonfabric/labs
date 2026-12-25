@@ -23,10 +23,9 @@ impl Schema<'_> {
         // Every call (including an array comparator) was checked against
         // this graph. Only facts outside EffectSummary need propagation.
         let mut pending = Vec::new();
-        for index in 0..self.plan.functions.len() {
-            let id = FunctionId(index as u32);
-            if self.runtime_reads[index].get() {
-                pending.push(id);
+        for (index, reads) in self.runtime_reads.iter().enumerate() {
+            if reads.get() {
+                pending.push(FunctionId(index as u32));
             }
         }
         while let Some(id) = pending.pop() {

@@ -19,9 +19,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use commonfabric_core_abi::Core;
+use commonfabric_core_abi::{Core, session::Control};
 use commonfabric_core_compiler::{
-    CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
+    CompileRequest, CompileResponse, CompiledPlan, LockMode, PlanLock, compile_in_process,
     isolated::{read_frame, write_frame},
 };
 use commonfabric_core_ir::plan::{ExecutablePlan, InputId, PlanHash};
@@ -30,7 +30,7 @@ use commonfabric_core_store::{
     binding::Store,
     members::{Role, Subject},
 };
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
@@ -60,12 +60,20 @@ pub fn compile(source: &str) -> CompiledPlan {
 }
 
 pub fn compile_modules(modules: BTreeMap<String, String>) -> CompiledPlan {
+    compile_locked(modules, None)
+}
+
+fn compile_locked(modules: BTreeMap<String, String>, lock: Option<PlanLock>) -> CompiledPlan {
+    let lock_mode = match lock {
+        Some(_) => LockMode::Update,
+        None => LockMode::Init,
+    };
     match compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules,
-        lock: None,
+        lock,
         edits: Default::default(),
-        lock_mode: LockMode::Init,
+        lock_mode,
         limits: Default::default(),
     }) {
         CompileResponse::Analyzed {
@@ -222,6 +230,8 @@ struct Viewer {
     request: u32,
     subscription: u32,
     positions: Positions,
+    /// The plans that the core returned for the last baseline.
+    held: Vec<[u8; 32]>,
     // The core numbers its deliveries across sessions.
     delivered: u64,
 }
@@ -258,6 +268,7 @@ impl Viewer {
             request: first.request_id,
             subscription: first.sub_id,
             positions: first.positions,
+            held: vec![],
             delivered: 0,
         };
         viewer.deliver(&ServerMessage::First(first), 0);
@@ -283,7 +294,13 @@ impl Viewer {
         let mut bytes = message.encode().unwrap();
         bytes[5] |= mode << 4;
         bytes[10..18].copy_from_slice(&self.delivered.to_le_bytes());
-        success(&self.core.deliver(&bytes));
+        let reply = self.core.deliver(&bytes);
+        // The delivery number, a count, and the hashes.
+        let (count, hashes) = success(&reply)[8..].split_first_chunk().unwrap();
+        if matches!(message, ServerMessage::First(_)) {
+            let count = u32::from_le_bytes(*count) as usize;
+            self.held = hashes.as_chunks::<32>().0[..count].to_vec();
+        }
         let batch = self.core.tick(&timed(b"CRAB\x01".to_vec()));
         assert!(self.paint(b'T', batch).is_none());
     }
@@ -303,12 +320,16 @@ impl Viewer {
         let ServerMessage::Frame(frame) = message else {
             panic!("Expected a frame, got {message:?}")
         };
+        self.advance(&frame);
+        frame
+    }
+
+    fn advance(&mut self, frame: &FrameMessage) {
         for delta in &frame.deltas {
             if delta.sub_id == self.subscription {
                 self.positions = delta.positions;
             }
         }
-        frame
     }
 
     /// A peer may have no visible delta. A correlated window reply bounds its
@@ -344,6 +365,10 @@ impl Viewer {
         }
     }
 }
+
+/// A page whose device has no connection.
+#[allow(dead_code)]
+pub struct Offline(Viewer);
 
 /// A single installed space with independently authenticated viewers in caller order.
 pub struct Harness {
@@ -619,6 +644,22 @@ impl Harness {
         app
     }
 
+    /// Saves an edit of the pattern, and opens each page again with its plan.
+    #[allow(dead_code)]
+    pub async fn edit(&mut self, source: &str, lock: PlanLock, revision: u64) {
+        let pages = std::mem::take(&mut self.viewers);
+        let signers: Vec<_> = pages.into_iter().map(|page| page.signer).collect();
+        save_pattern(self.addr, installed::id(SPACE), &lock, revision, source).await;
+        let modules = [("main.tsx".into(), source.into())].into();
+        let plan = compile_locked(modules, Some(lock));
+        self.root = plan.updated_lock.views.active[&format!("{}.[UI]", plan.root)];
+        self.hash = PlanHash(plan.plan_hash);
+        for signer in signers {
+            let page = Viewer::open(self.addr, self.hash, self.root, signer).await;
+            self.viewers.push(page);
+        }
+    }
+
     /// Subscribe directly to the installed provider, independently of the reader.
     pub async fn watch_provider(&mut self, name: &str, signer: u8) -> usize {
         let (instance, view) = self.providers[name];
@@ -812,10 +853,35 @@ impl Harness {
         self.reconnect(submission.actor).await;
     }
 
+    /// Changes the rows that the stored answer to an event lists.
+    pub fn edit_receipt(
+        &self,
+        submission: &Submission,
+        edit: impl FnOnce(&mut Vec<commonfabric_core_store::schema::outcome::Minted>),
+    ) {
+        use commonfabric_core_store::{log::EventOutcome, schema::outcome::Disposition};
+        let db = rusqlite::Connection::open(installed::path(self._dir.path(), SPACE)).unwrap();
+        let id = &submission.event.as_ref().unwrap().client_event_id;
+        let query = "SELECT outcome FROM events WHERE retry_key = ?";
+        let bytes: Vec<u8> = db.query_row(query, [id], |row| row.get(0)).unwrap();
+        let mut outcome = EventOutcome::decode(&bytes).unwrap();
+        let EventOutcome::Invocation { receipt, .. } = &mut outcome else {
+            panic!("Expected a receipt")
+        };
+        let Disposition::Committed { minted, .. } = &mut receipt.disposition else {
+            panic!("Expected a commit")
+        };
+        edit(minted);
+        let update = "UPDATE events SET outcome = ? WHERE retry_key = ?";
+        let changed = db.execute(update, (outcome.encode().unwrap(), id)).unwrap();
+        assert_eq!(changed, 1);
+    }
+
     /// Continues the same page on a new session of its person.
     #[allow(dead_code)]
     pub async fn reconnect(&mut self, index: usize) {
-        self.reconnect_holding(index, vec![self.hash.0]).await;
+        let held = self.viewers[index].held.clone();
+        self.reconnect_holding(index, held).await;
     }
 
     /// Continues the same page and names the plans that it holds.
@@ -823,7 +889,8 @@ impl Harness {
     pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) {
         let values = self.resumed_values(index);
         let viewer = &mut self.viewers[index];
-        viewer.socket.close(None).await.unwrap();
+        // The server can have ended the connection already.
+        let _ = viewer.socket.close(None).await;
         let positions = values.is_none().then_some(viewer.positions);
         let session_values = values.unwrap_or_default();
         let mut socket = authenticate(self.addr, SPACE, viewer.signer).await;
@@ -848,11 +915,19 @@ impl Harness {
         };
         viewer.send(ClientMessage::Subscribe(request)).await;
         let message = receive(&mut viewer.socket).await;
-        let ServerMessage::First(first) = &message else {
-            panic!("Expected a page, got {message:?}")
+        let mode = match &message {
+            ServerMessage::First(first) => {
+                viewer.positions = first.positions;
+                1
+            }
+            // A page whose rows are current gets only what changed since.
+            ServerMessage::Frame(frame) => {
+                viewer.advance(frame);
+                2
+            }
+            _ => panic!("Expected a page, got {message:?}"),
         };
-        viewer.positions = first.positions;
-        viewer.deliver(&message, 1);
+        viewer.deliver(&message, mode);
     }
 
     /// Returns whether the page sends `text` to a new session of `signer`.
@@ -861,6 +936,40 @@ impl Harness {
         let bytes = ServerMessage::First(first).encode().unwrap();
         let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         bytes.windows(text.len()).any(|part| part == text)
+    }
+
+    /// Waits until the server ends a page's connection. Before that, the page
+    /// may only get the notice of it.
+    #[allow(dead_code)]
+    pub async fn ended(&mut self, index: usize) {
+        let socket = &mut self.viewers[index].socket;
+        loop {
+            match timeout(LIMIT, socket.next())
+                .await
+                .expect("The connection stayed open")
+            {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Binary(bytes)))
+                    if matches!(Control::decode(&bytes), Some(Control::Closing { .. })) => {}
+                None | Some(Ok(Message::Close(_)) | Err(_)) => return,
+                message => panic!("Expected the end of the connection, got {message:?}"),
+            }
+        }
+    }
+
+    /// Takes the last viewer off the network, and keeps its page.
+    #[allow(dead_code)]
+    pub async fn go_offline(&mut self) -> Offline {
+        let mut viewer = self.viewers.pop().unwrap();
+        viewer.socket.close(None).await.unwrap();
+        Offline(viewer)
+    }
+
+    /// Continues the page of a viewer that was offline, as the last one.
+    #[allow(dead_code)]
+    pub async fn come_back(&mut self, viewer: Offline) {
+        self.viewers.push(viewer.0);
+        self.reconnect(self.viewers.len() - 1).await;
     }
 
     /// Closes the last viewer's connection.

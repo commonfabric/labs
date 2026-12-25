@@ -85,7 +85,12 @@ type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
 };
 
 /** A directory lookup or view unavailable to this session. */
-export class RowUnavailable extends Error {}
+export class RowUnavailable extends Error {
+  /** `code` is set for an instance whose plan the server cannot run. */
+  constructor(message: string, readonly code?: "unavailable") {
+    super(message);
+  }
+}
 
 /**
  * A lookup or view that the server cannot serve yet, because it has no capacity
@@ -98,10 +103,19 @@ export class DirectoryBusy extends Error {
 }
 
 /** Returns the error for a view that the server refused or cannot serve yet. */
-function refusedView({ reason }: Pick<RefusalMessage, "reason">) {
-  return reason === "busy"
+function refusedView(refusal: RefusalMessage) {
+  return refusal.reason === "busy"
     ? new DirectoryBusy()
-    : new RowUnavailable("View unavailable");
+    : unavailable("View unavailable", refusal);
+}
+
+function unavailable(message: string, refusal: RefusalMessage) {
+  return new RowUnavailable(
+    message,
+    refusal.reason === "refused" && refusal.code === "unavailable"
+      ? refusal.code
+      : undefined,
+  );
 }
 
 /** One retained main batch. */
@@ -1207,7 +1221,7 @@ export class RowDriver {
       ) {
         if (opening) this.#connection.engine?.abandonFirst();
         if (message.reason === "busy") throw new DirectoryBusy();
-        throw new RowUnavailable("Request refused");
+        throw unavailable("Request refused", message);
       }
       if (
         message.kind === "interaction-failure" &&

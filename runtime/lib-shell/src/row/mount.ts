@@ -4,7 +4,6 @@
  */
 
 import {
-  changedReview,
   componentBindings,
   decodeClientMessage,
   DeploymentUnavailable,
@@ -32,6 +31,10 @@ import {
 } from "@commonfabric/client/protocol";
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
+import {
+  type PeopleProvider,
+  providePeople,
+} from "../../../client/src/bindings/people.ts";
 import { registerComponents } from "../../../client/src/boot/components.ts";
 import { guestSession } from "../../../client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
@@ -49,18 +52,25 @@ import {
   RowSession,
   type VerifiedBuild,
 } from "./reload.ts";
+import { RefusalNotice } from "./refusal.ts";
 import { describeSettled, resolveSettled } from "./settle.ts";
 
-export type { HostTheme };
+export type { HostTheme, PeopleProvider };
+export type {
+  PersonAnswer,
+  PersonReference,
+  PersonResult,
+  PersonState,
+} from "../../../client/src/bindings/people.ts";
 
 /** Only public handler text carries displayable detail. */
 export function refusalMessage(reason: Reason): string {
-  if (reason === changedReview) {
-    return "The action changed. Review it and try again.";
-  }
   if (reason.class === "handler" && reason.detail) return reason.detail;
   if (reason.class === "policy") {
     return "This action is not allowed by the space’s policy.";
+  }
+  if (reason.class === "evidence") {
+    return "The page changed before this action arrived. Check the page and try again.";
   }
   return "The action could not be completed (" + reason.class + ").";
 }
@@ -74,6 +84,13 @@ type MountCallbacks =
   & {
     /** Host styling inherited by native controls and sandboxed guests. */
     theme?: HostTheme;
+    /**
+     * Says who a person reference is to this viewer. A face a pattern draws
+     * (`cf-profile-badge`) asks it, in batches, and asks again when it
+     * announces a change. The answers stay in the face: no pattern reads
+     * them. Without one, every face draws as not in the viewer's people.
+     */
+    people?: PeopleProvider;
     /** Keeps a rehearsal branch alive from submission through its receipt. */
     onSubmit?: () => void;
     /** Refreshes the timeline after a pattern action commits. */
@@ -190,12 +207,8 @@ export async function mountPattern(
         read: (location, signal) => files().read(location, signal),
       };
     };
-    const alert = document.createElement("p");
-    alert.setAttribute("role", "alert");
-    const refused = (reason: Reason) => {
-      alert.textContent = refusalMessage(reason);
-      root.prepend(alert);
-    };
+    const notice = new RefusalNotice(root, document.createElement("p"));
+    const refused = (reason: Reason) => notice.show(refusalMessage(reason));
     const guests = guestSession(
       server.base,
       sub.space,
@@ -217,6 +230,7 @@ export async function mountPattern(
       }
     };
     setTheme(callbacks.theme);
+    providePeople(provider, callbacks.people);
     let recovery: Promise<void> | undefined;
     let settleRecovered: Recovered | undefined;
     const forwardRecovered: Recovered = (outcome, problem) =>
@@ -312,17 +326,18 @@ export async function mountPattern(
         });
       },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
+      onInvocation: notice.made.bind(notice),
       onOutcome(outcome) {
         if (closed) return;
         view.acknowledge(outcome.clientEventId, outcome.kind);
         if (outcome.kind !== "busy") issued.delete(outcome.clientEventId);
+        notice.settle(outcome);
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
         );
         if (outcome.kind === "refused" || outcome.kind === "rejected") {
           refused(outcome.reason);
         } else if (outcome.kind === "committed") {
-          alert.remove();
           callbacks.onCommit?.();
         }
       },
@@ -359,7 +374,7 @@ export async function mountPattern(
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
-        alert.remove();
+        notice.remove();
         provider.remove();
         return closing;
       },
@@ -470,6 +485,14 @@ export interface MountOptions extends MountCallbacks {
   onError?: (error: unknown) => void;
 
   /**
+   * Says that the view has lost its connection (`false`), and that it has one
+   * again (`true`). In between, the view shows what it last received, and its
+   * actions wait in the journal. The mount says nothing of its first
+   * connection, of a renewed delegation, or after it has ended.
+   */
+  onConnectionChange?: (connected: boolean) => void;
+
+  /**
    * Names the journal of actions not yet confirmed. A mount given the
    * journal of a mount that ended with `update` sends the actions saved
    * there again. It defaults to a name of the mount's own.
@@ -510,7 +533,7 @@ export interface Mount {
  * renew, and a server restart each move the view onto a new session. The view
  * keeps what it has drawn, focus, text not yet committed, and the values that
  * belong to this tab. While the server cannot be reached, the mount keeps the
- * view and tries again. When the server refuses the view, the mount opens the
+ * view, tries again, and says so with `onConnectionChange`. When the server refuses the view, the mount opens the
  * address again and draws it from the start. Either way the journal checks
  * unconfirmed actions and retries eligible ordinary writes under their
  * original identifiers. Reviewed actions require a fresh gesture after a
@@ -550,7 +573,14 @@ export async function mountAddress(
   let ending = false;
   let restartDelay: number | undefined;
   let unconfirmed: readonly UnconfirmedAction[] = [];
+  let connected = true;
   const backoff = new Backoff();
+
+  function sayConnected(now: boolean) {
+    if (connected === now) return;
+    connected = now;
+    options.onConnectionChange?.(now);
+  }
 
   function release() {
     const active = pattern;
@@ -663,14 +693,16 @@ export async function mountAddress(
       move(active);
       return;
     }
+    sayConnected(true);
     chain = renewal;
     socket.addEventListener("close", () => {
+      if (pattern !== active || active.socket !== socket || done || ending) {
+        return;
+      }
+      sayConnected(false);
       // A move in progress decides: it ends on a new session or opens the
       // address again.
-      if (
-        pattern === active && active.socket === socket &&
-        moving !== active && !done && !ending
-      ) move(active);
+      if (moving !== active) move(active);
     }, { once: true });
     if (renewal !== renewals) move(active);
   }
@@ -713,6 +745,8 @@ export async function mountAddress(
   function move(active: Mounted) {
     const renewal = renewals;
     const { socket } = active;
+    // A renewal moves the view while its connection is open.
+    if (socket.readyState !== WebSocket.OPEN) sayConnected(false);
     moving = active;
     const settled = () => {
       if (moving === active) moving = undefined;

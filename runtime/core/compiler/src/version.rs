@@ -44,6 +44,11 @@ const PLAN_CHANGES: &[&str] = &[
     "The lock names the `fetch` calls of a handler.",
     "A request that only a function with a parameter reads has a query of its own. [refused]",
     "Local arrays are changed in place, and arrays and records are read by index and with a rest.",
+    "Names in a contract's shape are quoted as JSON.",
+    "Casing follows Unicode 18.",
+    "A name in the lock keeps every character of an identifier.",
+    "A handler can add to one list in several places.",
+    "A plan states the names of the arguments of its verbs and of the verbs it calls.",
     "A parameter can have a default, and a record argument can leave out optional fields.",
 ];
 

@@ -93,6 +93,12 @@ struct Lower<'a, 'b> {
     policy_inputs: Map<String, InputId>,
     state: Map<String, Slot>,
     names: Map<TypeId, Vec<String>>,
+    /// The fields that a spread left out of a record type that does not name
+    /// them. JavaScript keeps them.
+    dropped: Set<(TypeId, String)>,
+    /// The optional fields that a conversion took to be absent from a record type
+    /// that does not name them.
+    filled: Set<(TypeId, String)>,
     variants: Map<TypeId, Vec<Ty>>,
     /// The types of matches, with the groups of their regular expressions.
     matches: Map<TypeId, Rc<[Group]>>,
@@ -126,6 +132,8 @@ struct Lower<'a, 'b> {
     /// The function of each `return` lowered before the end of a pure function.
     /// Its value depends on what the earlier passes of a loop around it read.
     early_returns: Vec<FunctionId>,
+    /// The functions with a `return` before their last statement.
+    returned: Set<FunctionId>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
     sites: Map<(String, u32), String>,
@@ -140,6 +148,9 @@ struct Lower<'a, 'b> {
     extra_arms: Option<view::ExtraArms>,
     style_work: usize,
     share_work: usize,
+
+    /// Whether the elements in progress are inside an `svg`.
+    drawing: bool,
 }
 
 struct Slot {
@@ -480,6 +491,8 @@ pub(crate) fn build(
             policy_inputs: Map::new(),
             state: Map::new(),
             names: Map::new(),
+            dropped: Set::new(),
+            filled: Set::new(),
             variants: Map::new(),
             matches: Map::new(),
             named_groups: Map::new(),
@@ -502,6 +515,7 @@ pub(crate) fn build(
             active: Set::new(),
             ordering: None,
             loop_assignments: None,
+            returned: Set::new(),
             early_returns: vec![],
             copies: Set::new(),
             sites,
@@ -516,6 +530,7 @@ pub(crate) fn build(
             tool_views: Map::new(),
             style_work,
             share_work,
+            drawing: false,
         };
         for (key, name, _, _) in &handlers {
             l.handlers
@@ -673,6 +688,7 @@ pub(crate) fn build(
             ));
         }
         l.bind_operations()?;
+        l.name_arguments(&root)?;
         policies.extend(l.plan.policies.clone());
         // A field setter has no instruction of its own in the view's SSA.
         // Check its flow separately from the debug entries keyed by instruction.
@@ -844,6 +860,38 @@ impl Lower<'_, '_> {
         } else {
             error
         }
+    }
+
+    /// States the names of the arguments of each verb that the plan exports,
+    /// requires or provides (XSPACE-38).
+    fn name_arguments(&mut self, root: &str) -> Result<()> {
+        let interface = &mut self.plan.interface;
+        for (&verb, export) in &interface.verbs {
+            let Some(arguments) = self.events.get(&export.handler).filter(|a| !a.is_empty()) else {
+                continue;
+            };
+            self.graph.budget.charge(root, arguments.len() * 8)?;
+            let mut names: Vec<_> = arguments.iter().map(|(name, id)| (id, name)).collect();
+            names.sort();
+            let names = names.iter().map(|(_, name)| Text::from(name.as_str()));
+            interface.verb_arguments.insert(verb, names.collect());
+        }
+        for (&(id, verb), names) in &self.event_names {
+            let declared = [&interface.requires, &interface.provides]
+                .into_iter()
+                .filter_map(|contracts| contracts.get(&id))
+                .any(|contract| contract.verbs.contains_key(&verb));
+            if declared && !names.is_empty() {
+                self.graph.budget.charge(root, names.len() * 8)?;
+                let names = names.iter().map(|name| Text::from(name.as_str()));
+                interface
+                    .member_arguments
+                    .entry(id)
+                    .or_default()
+                    .insert(verb, names.collect());
+            }
+        }
+        Ok(())
     }
 
     fn ty(&mut self, t: TypeDef) -> TypeId {

@@ -238,7 +238,8 @@ impl<'a> Lower<'a, '_> {
             let given = checked
                 .fields()
                 .ok_or_else(|| f.fail("expected a record"))?;
-            self.spread(f, &mut fields, (&source, given), ty, c.span)?;
+            let hidden = self.hidden_fields(source.ty, given);
+            self.spread(f, &mut fields, (&source, given, &hidden), ty, c.span)?;
         }
         self.record_of(f, ty, fields)
     }

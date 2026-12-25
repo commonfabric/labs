@@ -127,10 +127,12 @@ canonical envelopes.
   contiguous u64 delivery number starting at one. The tag's high nibble
   identifies a live delivery (0), replacement first (1), deferred frame fragment
   (2), or window refusal (3). The reply echoes the applied number followed by a
-  sorted list of plan hashes. If the core canceled events, a list of their
-  identifiers follows the hashes. A gap or repeat fails the call. The host
-  advances confirmed positions, settles events, and stops retries for canceled
-  events on this acknowledgment, before the next paint.
+  sorted list of the hashes of the plans that the core holds. After a first,
+  this list has no other version of the pattern that the view shows, and the
+  host sends it when it continues that view. If the core canceled events, a list
+  of their identifiers follows the hashes. A gap or repeat fails the call. The
+  host advances confirmed positions, settles events, and stops retries for
+  canceled events on this acknowledgment, before the next paint.
 - Before delivering views from a new authenticated session to a retained core,
   the host calls `deliver` with a local reconnect control. Its CRAB header is
   followed by kind `0x47` and a zero u32 body length. It consumes no delivery
@@ -436,12 +438,15 @@ command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,
 | 29        | Event argument with a 32-byte target space and a 32-byte instance ID       |
 
 A row target is a confirmed reference (10) or a provisional reference (20). An
-allocation cause carries an event identifier blob, a 32-byte site and a u64
-ordinal at that site. A provisional owning row uses that cause as the contents
-of its identity blob. A confirmed owning row uses 32 bytes. A committed
-outcome's allocation blob is empty or a list of 32-byte site, u64 ordinal and
-32-byte confirmed identity triples. The enclosing outcome names the event.
-Reconciliation matches site and ordinal independently of list order.
+allocation cause carries an event identifier blob, a 32-byte site and a u64. The
+u64 holds the place of the row (CLIENT-46) in bits 24 to 62 with bit 63 set, and
+the ordinal at that site below them. It is the ordinal alone for a row without a
+place. A provisional owning row uses that cause as the contents of its identity
+blob. A confirmed owning row uses 32 bytes. A committed outcome's allocation
+blob is empty or a list of 32-byte site, u64 ordinal and 32-byte confirmed
+identity triples. The enclosing outcome names the event. Reconciliation matches
+site and ordinal independently of list order. The server finds a named row by
+event, site and place, and does not compare the ordinal beside the place.
 
 The [TypeScript codec](browser-codec.ts) implements `HostCoreCodec` for these
 bytes.

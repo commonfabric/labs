@@ -3,6 +3,7 @@ import { isPlainObject } from "@commonfabric/js-values/types";
 import { refusedDeclaration, writeStyle } from "./css.ts";
 import type { DomElement, DomNode } from "./dom.ts";
 import type { SinkClass } from "./ir.ts";
+import { svgTags, updateGeometry } from "./svg.ts";
 
 /**
  * A policy-tagged string minted exclusively by the core ABI or boundary
@@ -48,6 +49,9 @@ export interface ComponentBindingRegistry {
     name: string,
   ): HandleRead;
 
+  /** Reads the text that a component shows, which it may not have reported. */
+  readText?(element: DomElement): string | undefined;
+
   /** Supplies a scalar payload field or returns `undefined` for the DOM reader. */
   readPayload?(element: DomElement, event: Event, name: string): unknown;
 }
@@ -77,7 +81,10 @@ interface Writer {
   /** Releases resources held by the sink. */
   readonly dispose?: () => void;
 
-  /** Names the declaration a style sink refuses, as `refusedDeclaration()`. */
+  /**
+   * Names what the sink refuses: a style declaration, as
+   * `refusedDeclaration()`, or an attribute of a drawing.
+   */
   readonly refused?: (value: unknown, constant: boolean) => string | undefined;
 }
 
@@ -256,8 +263,15 @@ const componentProperties = new Map<string, readonly string[]>([
   ],
   [
     "cf-profile-badge",
-    "fallbackName noNavigate profile showName size variant".split(" "),
+    "fallbackName noNavigate person personAddress personPrincipal profile showName size variant"
+      .split(" "),
   ],
+  [
+    "cf-person-input",
+    "allowAddress excludeAddresses excludePrincipals includeSelf placeholder"
+      .split(" "),
+  ],
+  ["cf-people", "addresses max principals".split(" ")],
   ["cf-render", "cell variant".split(" ")],
   ["cf-resizable-handle", ["withHandle"]],
   [
@@ -319,6 +333,14 @@ export function makeWriter(
   component: boolean,
   styleChanged?: (element: DomElement) => void,
 ): Writer {
+  if (
+    name !== undefined && svgTags.has((node as DomElement).localName)
+  ) {
+    return {
+      write: (value) => updateGeometry(node as DomElement, name, value),
+      refused: () => name,
+    };
+  }
   const writer = name !== undefined && sink.kind === "ComponentProperty"
     ? propertyWriter(node as DomElement, sink.property, registry, component)
     : { write: textOrAttributeWriter(node, name, sink) };
@@ -532,7 +554,14 @@ function propertyWriter(
     component && (
       (element.localName === "cf-cell-link" && property === "$cell") ||
       (element.localName === "cf-profile-badge" &&
-        (property === "profile" || property === "$profile"))
+        (property === "profile" || property === "$profile" ||
+          property === "person" || property === "personPrincipal" ||
+          property === "personAddress")) ||
+      (element.localName === "cf-person-input" &&
+        (property === "excludePrincipals" ||
+          property === "excludeAddresses")) ||
+      (element.localName === "cf-people" &&
+        (property === "principals" || property === "addresses"))
     )
   ) {
     const binding = registry?.bindProperty?.(element, property);

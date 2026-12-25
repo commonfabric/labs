@@ -329,11 +329,22 @@ impl<'a> Lower<'a, '_> {
                     "use a row expression with one parameter, or two for a comparator",
                 ));
             }
+            // The parameters come before what the defaults of their fields compute.
+            let mut rows = vec![];
             for p in &body.params.items {
                 if p.initializer.is_some() || p.optional {
-                    return Err(stage.fail("use a fixed row parameter"));
+                    return Err(self.graph.error(
+                        &module,
+                        p.span,
+                        "PLAN-61",
+                        "A function over stored rows gets a row for each parameter. Leave out \
+                         the default or the `?`. A field can have a default, as in \
+                         `({ size = 1 }) => …`.",
+                    ));
                 }
-                let row = stage.param(row_type);
+                rows.push(stage.param(row_type));
+            }
+            for (p, row) in body.params.items.iter().zip(rows) {
                 self.bind_fields(&mut stage, &p.pattern, Binding::Row(relation, row.id))?;
             }
             let result = body

@@ -8,7 +8,6 @@ pub(super) struct Demand {
     pub join_responses: bool,
     pub missing_requests: Vec<crate::directory::application::Missing>,
     pub parameters: Vec<u8>,
-    pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
     pub targets: BTreeSet<RelationId>,
     pub mounted: BTreeSet<ViewId>,
@@ -288,6 +287,8 @@ impl Demand {
             0,
             labels.dictionary(),
         ))?;
+        // Few pages have a row that a view shows in full, so this waits for one.
+        let mut admission = None;
         let mut rows = BTreeMap::new();
         for &relation in &self.prediction {
             let Some(source) = root.relation(key(plan, relation)) else {
@@ -302,22 +303,24 @@ impl Demand {
                 };
                 if row.partition == 0
                     && viewer.reader.visible(plan, relation, &row)
-                    && row.labels.declared == 0
-                    && row.labels.integrity == 0
-                    && row.labels.link == 0
-                    && row.reference_labels.is_empty()
-                    && row_classes(&row).all(|id| {
-                        labels.class_shape(id).is_some_and(|shape| {
-                            session.clearance().allows(shape) && display.allows(shape)
-                        })
-                    })
                     && !row.fields.is_empty()
                     && row
                         .fields
                         .values()
                         .all(|v| shown.fields.values().any(|f| f.value.as_ref() == Some(v)))
                 {
-                    rows.insert(row.id, confirmed_row(relation, row));
+                    let entry = confirmed_row(relation, row);
+                    let admission = match &mut admission {
+                        Some(admission) => admission,
+                        None => {
+                            let clearances = [session.clearance(), &display];
+                            let class = |id| portable_class(labels, id).ok();
+                            admission.insert(checked(release.admission(clearances, class))?)
+                        }
+                    };
+                    if admission.admits(&entry) {
+                        rows.insert(entry.row.id, entry);
+                    }
                 }
             }
         }
@@ -699,7 +702,6 @@ impl Demand {
             expiry: Default::default(),
             leaves: Default::default(),
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
-            caller_digest: None,
             subscription,
             request_id: 0,
             parameters: Vec::new(),

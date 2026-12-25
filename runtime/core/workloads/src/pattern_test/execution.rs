@@ -6,7 +6,7 @@ use commonfabric_core_exec::{
     cfc::{self, Session, resolve_readers},
     client::views,
     demand::Consumer,
-    eval::{EventOrigin, OutputRow, QueryBindings},
+    eval::{self, EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
         Change, Destination, WritePolicy, apply_rows,
@@ -468,6 +468,13 @@ fn restore_text(
                             FieldId(field.field),
                         ))
                     },
+                    |(row, field)| {
+                        let column = FieldUse {
+                            relation: row.relation,
+                            field: *field,
+                        };
+                        !plan.interface.field_scopes.contains_key(&column)
+                    },
                     |_, class, dictionary| {
                         let invalid = || binding::Error::Format("Unresolved text label");
                         let label = classes.label(class).ok_or_else(invalid)?;
@@ -607,6 +614,7 @@ impl Runner<'_> {
             interface,
             role,
             audience: self.labels.public(),
+            path: Default::default(),
         };
         frame
             .project_reference(
@@ -1466,7 +1474,7 @@ impl Runner<'_> {
         actor: usize,
         index: usize,
         handler: HandlerId,
-        arg: Datum,
+        mut arg: Datum,
         cause: Cause<'_>,
     ) -> Result<Disposition> {
         let (review, firing) = match cause {
@@ -1494,6 +1502,8 @@ impl Runner<'_> {
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
+        let row = plan.handlers[&handler].argument_row_type;
+        eval::event_fields(&plan, row, &mut arg, &mut self.labels).map_err(debug)?;
         // The creator signs nothing that a rule sends for them (VIEW-90).
         if firing.is_some_and(|firing| !firing.personal(&plan)) {
             snap.session.clear_session_key();

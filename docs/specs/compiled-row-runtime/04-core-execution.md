@@ -475,9 +475,10 @@ branch label, and what the callee adds stays after it returns.
   for the value and the destination the evidence names and for nothing
   else (LABEL-76), so a gesture on one instance's surface can release a
   write that another instance's handler makes for it (LABEL-94). The
-  runtime does not support this yet. It refuses as `policy` an event that
-  a press with evidence sends to another instance, and as `evidence` an
-  event for a verb that the deployment lists as reviewed (CLIENT-70). A
+  runtime does not support this yet. A sent event runs without the
+  evidence of the event that caused it. The runtime therefore refuses it
+  as `evidence` if the deployment lists its verb as reviewed (CLIENT-70),
+  and as `policy` if it writes a value that needs a person's gesture. A
   sent event whose target is in another space is a separate event there,
   and the event that sent it settles with its outcome
   ([XSPACE-67](12-across-spaces-and-servers.md#writes-across-spaces)). This
@@ -580,9 +581,14 @@ run's inputs and of nothing else.
   (a string or byte operation, a regular-expression match, an array
   operation, a scan) is charged per byte or per element it examines.
   `array.shift` examines one element and moves the others, which is charged one
-  unit for each 64 of them.
+  unit for each 64 of them. An executor knows the length of a string without
+  reading it, and finds a position in it by reading at most 128 bytes. An
+  operation on a part of a string is therefore charged for that part
+  (LANG-156).
 - **CORE-70.** A charge is made before the work it pays for. A run that
-  cannot pay faults without doing the work.
+  cannot pay faults without doing the work. The distance to a match is not
+  known before the search, so a search in a string reads only as many bytes as
+  the remaining fuel pays for, and is then charged for the bytes that it read.
 - **CORE-71.** A regular expression is matched by simulating all of its
   states together, with no backtracking, so a match takes time proportional
   to the text's length times the expression's size. Finding every match of
