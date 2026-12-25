@@ -539,7 +539,15 @@ ends.
   `break` in a `switch` leaves the `switch`. The parts `init` and `update`
   of a `for` can hold several steps with a comma between them. An
   assignment, `i++` included, is a statement and not a value, so
-  `a.at(i++)` is refused. A `switch` compares its value with `===` with
+  `a.at(i++)` is refused. It can be the whole body of an arrow function, as
+  in `(_, s) => s.open = true`. A function without a declared result that
+  ends with an assignment, with a call that changes stored data, with `set`
+  of a `Map`, or with `add` of a `Set` gives no value, and a caller that uses
+  its result is refused. This covers `return s.items.push(row)` in a handler,
+  which does not answer with the length. `delete` of a `Map` or a `Set`, and
+  a method of a local array such as `push`, give the value that JavaScript
+  gives. A callback whose result is used, as in `map`, returns
+  what JavaScript returns. A `switch` compares its value with `===` with
   each case in the order they are written, and `default` runs where none is
   equal. Cases without statements share those of the next case, and every
   other case but the last ends with `break`, `continue`, `return`, or
@@ -549,19 +557,22 @@ ends.
   after a `break`, a `continue`, a `return`, the test of a loop, or a
   `switch` depends on the values that decided it (LANG-80). This covers the
   rest of the pass, the passes after it, and the statements after the loop.
-  A handler returns a value only in its last statement. A parameter of a
-  helper can be optional, as in `note?: string`, or have a default value, as
-  in `width = 3`. A call can leave out the last arguments whose parameters
-  have a `?` or a default value. A default value stands for `undefined` and
-  not for `null`. It is computed at each call that leaves the argument out or
-  passes `undefined`. It can use the parameters before it, and what it reads,
-  writes and calls belongs to the function. A field that a handler takes from
-  its event, or that a callback takes from a row, can have a default value
-  too, as in `({ title, size = 1 }) => ...`. A default for the whole event is
-  refused, because a handler always gets one. A default for a whole row is
-  refused in a view's `filter` or `toSorted` over stored rows, for the same
-  reason, and a default for a whole value in every comparator, because a sort
-  puts `undefined` last without comparing it. A record as the default of a
+  A handler that gives a value returns only in its last statement. It can
+  return the call of a function, which can return in several places. A handler
+  without a value can stop early with `return;`, or with a call that gives no
+  value, as in `if (s.open) return close(s);`. A parameter of a helper can be
+  optional, as in `note?: string`, or have a default value, as in `width = 3`.
+  A call can leave out the last arguments whose parameters have a `?` or a
+  default value. A default value stands for `undefined` and not for `null`. It
+  is computed at each call that leaves the argument out or passes `undefined`.
+  It can use the parameters before it, and what it reads, writes and calls
+  belongs to the function. A field that a handler takes from its event, or
+  that a callback takes from a row, can have a default value too, as in
+  `({ title, size = 1 }) => ...`. A default for the whole event is refused,
+  because a handler always gets one. A default for a whole row is refused in a
+  view's `filter` or `toSorted` over stored rows, for the same reason, and a
+  default for a whole value in every comparator, because a sort puts
+  `undefined` last without comparing it. A record as the default of a
   parameter does not stand for a stored row that is absent. The call chooses,
   as in `row ? show(row) : show()`. A default for a state field stands in the
   state type (LANG-19), so it is refused in the parameter. A record can stand

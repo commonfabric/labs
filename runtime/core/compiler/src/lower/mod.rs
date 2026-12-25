@@ -127,6 +127,9 @@ struct Lower<'a, 'b> {
     /// The function of each `return` lowered before the end of a pure function.
     /// Its value depends on what the earlier passes of a loop around it read.
     early_returns: Vec<FunctionId>,
+
+    /// Where a function without a declared result ends early.
+    stops: Vec<(FunctionId, Span)>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
     sites: Map<(String, u32), String>,
@@ -507,6 +510,7 @@ pub(crate) fn build(
             ordering: None,
             loop_assignments: None,
             early_returns: vec![],
+            stops: vec![],
             copies: Set::new(),
             sites,
             regions,

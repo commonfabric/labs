@@ -492,6 +492,8 @@ pub(crate) struct Taken<'a> {
 
     /// Whether the variable takes one item of `value` after another.
     pub each: bool,
+
+    pub kind: VariableDeclarationKind,
 }
 
 /// A variable that a parameter declares.
@@ -610,7 +612,7 @@ impl<'a> Source<'a> {
             }
             AstKind::VariableDeclarator(v) if v.id.get_binding_identifier().is_none() => {
                 if let Some(value) = &v.init {
-                    self.take(&v.id, value, false);
+                    self.take(v, value, false);
                 }
             }
             AstKind::SwitchStatement(sw) => {
@@ -620,7 +622,7 @@ impl<'a> Source<'a> {
             AstKind::ForOfStatement(f) => {
                 if let ForStatementLeft::VariableDeclaration(left) = &f.left {
                     for v in &left.declarations {
-                        self.take(&v.id, &f.right, true);
+                        self.take(v, &f.right, true);
                     }
                 }
             }
@@ -728,13 +730,14 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn take(&mut self, pattern: &'a BindingPattern<'a>, value: &'a Expression<'a>, each: bool) {
-        let names = pattern.get_binding_identifiers();
+    fn take(&mut self, v: &'a VariableDeclarator<'a>, value: &'a Expression<'a>, each: bool) {
+        let names = v.id.get_binding_identifiers();
         for symbol in names.iter().filter_map(|id| id.symbol_id.get()) {
             let taken = Taken {
-                pattern,
+                pattern: &v.id,
                 value,
                 each,
+                kind: v.kind,
             };
             self.taken.insert(symbol, taken);
         }
@@ -847,6 +850,30 @@ struct Instantiation<'a> {
 const FACT_WORK: usize = 32;
 
 impl<'a> Facts<'a> {
+    /// Whether `e` is an assignment, or a call that changes stored data, a
+    /// `Map` or a `Set`. A function that ends with one gives no value.
+    pub fn only_changes(&self, file: &str, e: &Expression) -> bool {
+        match e.get_inner_expression() {
+            Expression::AssignmentExpression(_) | Expression::UpdateExpression(_) => true,
+            Expression::CallExpression(c) => {
+                let call = self
+                    .calls
+                    .get(&(file.into(), c.span.start, c.span.end))
+                    .map(|(_, called, _)| called);
+                let Some(Ty::Method(of, name)) = call else {
+                    return false;
+                };
+                match (&**of, name.as_str()) {
+                    (Ty::Map(..), "set") | (Ty::Set(_), "add") => true,
+                    // These give a value, such as the length after a `push`.
+                    (Ty::Array(_, Mode::Mutable), _) => false,
+                    _ => self.writes.contains(&(file.into(), c.span.start)),
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Removes the facts about a part of a file that can depend on a type
     /// argument, and returns them.
     fn take(&mut self, file: &str, span: Span) -> Self {
@@ -997,6 +1024,14 @@ struct Checker<'a, 'b> {
     first_rows: Set<(String, u32)>,
     depth: usize,
     bodies: Vec<Span>,
+
+    /// Whether the function being checked gives no value where it ends with a
+    /// change.
+    gives_no_change: bool,
+
+    /// Whether nothing uses the result of the next function to check: a handler
+    /// or a callback of `forEach`.
+    result_unused: bool,
     for_each: Option<Span>,
     inline_reducer: Option<&'a FunctionBody<'a>>,
     functions: Vec<(Key, bool)>,
@@ -1043,6 +1078,8 @@ pub(crate) fn check<'a>(
         first_rows: Set::new(),
         depth: 0,
         bodies: vec![],
+        gives_no_change: false,
+        result_unused: false,
         for_each: None,
         inline_reducer: None,
         functions: vec![],
