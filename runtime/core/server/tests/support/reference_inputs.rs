@@ -1,8 +1,8 @@
 //! A page that leaves out optional inputs of its parts.
 
 use super::{
-    instance_bindings::{instance, invoke_when_free, pattern},
-    part_lookups::{Tab, call, times},
+    instance_bindings::{instance, pattern},
+    part_lookups::{Tab, call, outcome, times},
     *,
 };
 
@@ -63,14 +63,15 @@ async fn a_part_is_shown_without_an_optional_input() {
             "named", "unset", "set", "vacant", "part", "none", "given", "nothing",
         ];
         let shown = texts.map(|text| times(&render, text));
-        // "unset" contains "set".
-        assert_eq!(shown, [2, 1, 2, 2, 2, 1, 1, 2], "{title:?}");
+        // "unset" contains "set". The two uses of the part that was sent have one
+        // template, which holds "part".
+        assert_eq!(shown, [2, 1, 2, 2, 1, 1, 1, 2], "{title:?}");
         assert_eq!(times(&render, "no title"), usize::from(!title.is_empty()));
     }
 }
 
-/// The page does not say that its parts can require a text, so a program that
-/// sends such a part does not fit the page.
+/// The page does not say that its parts can require a text, so it takes no part
+/// that does.
 #[tokio::test]
 async fn a_program_cannot_send_a_part_that_requires_an_optional_input() {
     let dir = tempfile::tempdir().unwrap();
@@ -79,17 +80,16 @@ async fn a_program_cannot_send_a_part_that_requires_an_optional_input() {
     let (mut owner, space) = setup(&server).await;
     let page = pattern(&mut owner, space, PAGE, 20).await;
     let app = instance(&mut owner, space, &page, 22, &[]).await;
-    for (n, given, fits) in [(30, "text?:string", true), (40, "text:string", false)] {
+    for (n, given, fits) in [(30, "text:string", false), (40, "text?:string", true)] {
         let source = SENDER.replace("GIVEN", given);
         let sender = pattern(&mut owner, space, &source, n).await;
-        let input = sender.exports.active["input:entry#Page.page"];
-        let mut request = instantiate(space, &sender, [(input, Value::Ref(app.1))].into());
-        request.client_event_id = vec![n + 1; 32];
-        let reply = invoke_when_free(&mut owner, request).await;
-        let refused = matches!(
-            reply.outcomes[0].kind,
-            Outcome::Refused { .. } | Outcome::Rejected { .. }
-        );
-        assert_eq!(refused, !fits, "{given}: {reply:?}");
+        let bound = [("page", Value::Ref(app.1))];
+        let sender = instance(&mut owner, space, &sender, n + 1, &bound).await;
+        let sent = outcome(&mut owner, sender, "send", n + 2, vec![]).await;
+        let committed = matches!(sent, Outcome::Committed { .. });
+        assert_eq!(committed, fits, "{given}: {sent:?}");
+        let (_, render) = Tab::open(&server, "Page", app, &page).await;
+        let shown = ["named", "part"].map(|text| times(&render, text));
+        assert_eq!(shown, [2, fits.into()], "{given}");
     }
 }
