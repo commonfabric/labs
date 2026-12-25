@@ -174,8 +174,9 @@ export async function firstScreen(
 
 /**
  * Validates the document against the expected authenticated session before
- * activating any component. The core independently recomputes the change list
- * during delivery. The renderer binds the same element objects in clone order.
+ * activating any component. The renderer binds the same element objects in
+ * clone order. The core renders the change list again during delivery. If its
+ * render differs, its first frame replaces the adopted elements.
  */
 export async function adoptFirst(
   root: HTMLElement,
