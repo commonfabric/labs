@@ -53,6 +53,7 @@ import {
   joinRowSpace,
   pageParameters,
   readLocation,
+  resumeRun,
   rowLocation,
   showRowPath,
   showUnconfirmed,
@@ -376,6 +377,96 @@ function invitations() {
   };
   return { wire, buffers, terms, client };
 }
+
+describe("resumeRun()", () => {
+  const instance = "12".repeat(32);
+  const membershipId = "34".repeat(16);
+  const run = {
+    kind: "leave",
+    did: space,
+    instance,
+    invitationId: "",
+    needsSecret: false,
+    membershipId,
+    id: "23".repeat(32),
+  } as const;
+
+  /** A person who has asked to leave a space that Home still lists. */
+  function leaving(leaves: boolean, instanceOfSpace = instance) {
+    let runs = [run];
+    let saved = [{ did: space, name: "Garden", membershipId, role: "writer" }];
+    let member = true;
+    const sent: number[] = [];
+    const outcome = (clientEventId: string) => ({
+      kind: "committed",
+      generation: 0n,
+      clientEventId,
+      minted: [],
+      positions: { space: 1n },
+      result: { kind: "withheld" },
+    } as const);
+    const unexpected = () => {
+      throw new Error("Unexpected join");
+    };
+    return {
+      sent,
+      home: {
+        principal: "guest",
+        pending: () => Promise.resolve(runs),
+        spaces: () => Promise.resolve(saved),
+        join: unexpected,
+        record: unexpected,
+        remove(_run: unknown, clientEventId: string) {
+          runs = [];
+          saved = [];
+          return Promise.resolve(outcome(clientEventId));
+        },
+      },
+      target: {
+        principal: "guest",
+        did: space,
+        instance: instanceOfSpace,
+        me: () =>
+          Promise.resolve(
+            member ? { membershipId, role: "writer" } : undefined,
+          ),
+        send(handler: number, _args: Uint8Array, clientEventId: string) {
+          sent.push(handler);
+          member = !leaves;
+          return Promise.resolve(outcome(clientEventId));
+        },
+      },
+    };
+  }
+
+  it("removes a space from Home once the person is no longer a member", async () => {
+    const { home, target, sent } = leaving(true);
+    expect(await resumeRun(home, target, run.id)).toBe("complete");
+    expect(sent).toEqual([spaceVerbs.leave]);
+    expect(await home.spaces()).toEqual([]);
+    // A run that has finished sends nothing more.
+    expect(await resumeRun(home, target, run.id)).toBe("complete");
+    expect(sent).toHaveLength(1);
+  });
+
+  it("keeps a space in Home while the person is still a member", async () => {
+    const { home, target } = leaving(false);
+    await expect(resumeRun(home, target, run.id)).rejects.toThrow(
+      "Leave unconfirmed (committed)",
+    );
+    expect(await home.pending()).toEqual([run]);
+    expect(await home.spaces()).toHaveLength(1);
+  });
+
+  it("sends nothing to another instance than the one the person left", async () => {
+    const { home, target, sent } = leaving(true, "45".repeat(32));
+    await expect(resumeRun(home, target, run.id)).rejects.toThrow(
+      "Target instance unconfirmed",
+    );
+    expect(sent).toEqual([]);
+    expect(await home.spaces()).toHaveLength(1);
+  });
+});
 
 describe("joinRowSpace()", () => {
   const principal = "guest";
