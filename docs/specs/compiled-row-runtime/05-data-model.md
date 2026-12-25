@@ -196,8 +196,8 @@ A _reference_ is a value that names something. There are seven kinds:
   of the page lead to and that this reader does not find, if the session
   understands `removed-rows` (CONN-5). A handler that
   reads and writes only `PerSession` fields sends nothing (CLIENT-52), so the
-  server learns of a reference that it copied with the next event that carries
-  the field. Until then, the tab still finds that reference.
+  server does not learn of a reference that it copied. The tab still finds
+  that reference until it stores another value there or loads again.
 
   Nothing in a reference says which collection held a row that is gone, so
   a missing row can also be one that this reader may not know of. The field
