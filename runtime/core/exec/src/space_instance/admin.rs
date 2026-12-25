@@ -47,7 +47,7 @@ use super::{
     PrincipalId, ReviewEvidence, Role, Session, SpaceInstance, SpaceVerbId, projection,
     recompile::RECOMPILES, transaction::Invocation,
 };
-use crate::upgrade::{Succession, can_upgrade_plan};
+use crate::upgrade::can_upgrade_plan;
 use commonfabric_core_store::space::AdminChange;
 
 type Hash = [u8; 32];
@@ -195,7 +195,36 @@ pub struct LineageView {
     pub revision: u64,
     pub has_bundle: bool,
     pub bundle_id: Option<Hash>,
-    pub succession: Vec<Succession>,
+    pub succession: Vec<Replaced>,
+}
+
+/// The replacement of one plan of a lineage by the next (LIFE-62).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Replaced {
+    pub predecessor: PlanHash,
+    pub successor: PlanHash,
+    pub same_bundle: bool,
+
+    /// Whether the server compiled the successor from the predecessor's bundle
+    /// (LIFE-90). Two releases with one bundle do not show that.
+    pub by_host: bool,
+}
+
+impl Replaced {
+    /// The link as the view of the lineages gives it: both hashes, and a byte
+    /// that is two for a plan that the server compiled, one for another plan
+    /// with the same bundle, and otherwise zero.
+    pub fn encode(&self) -> [u8; 65] {
+        let mut link = [0; 65];
+        link[..32].copy_from_slice(&self.predecessor.0);
+        link[32..64].copy_from_slice(&self.successor.0);
+        link[64] = if self.by_host {
+            2
+        } else {
+            self.same_bundle.into()
+        };
+        link
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1083,11 +1112,13 @@ impl SpaceInstance {
                 for &(_, version) in versions {
                     if let (Some(old), Some(new)) = (last, version) {
                         if old.plan_hash != new.plan_hash {
-                            succession.push(Succession {
+                            let same_bundle =
+                                old.bundle_id.is_some() && old.bundle_id == new.bundle_id;
+                            succession.push(Replaced {
                                 predecessor: old.plan_hash,
                                 successor: new.plan_hash,
-                                same_bundle: old.bundle_id.is_some()
-                                    && old.bundle_id == new.bundle_id,
+                                same_bundle,
+                                by_host: same_bundle && new.actor == HOST,
                             });
                         }
                     } else {

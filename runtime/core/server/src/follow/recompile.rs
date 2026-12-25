@@ -116,14 +116,42 @@ fn wanted(
         );
         return Ok(None);
     }
-    // A new space follows a published pattern only if the publisher runs the
-    // plan of the release. Nobody can follow it to a refused plan.
-    let mut published = live.core.store().list_publications()?.into_iter();
-    if !refused && published.any(|p| !p.deprecated && p.plan == running.plan_hash) {
+    // A person who may not read the source of a published pattern can create a
+    // room from it only if the publisher runs the plan of a release. No room
+    // can run a refused one.
+    if !refused && is_released(live, running)? {
         log_error(&plan, "it still runs, and the space has released it");
         return Ok(None);
     }
     Ok(wait(&last(live, running)?))
+}
+
+/// Whether the space offers the plan of `running` as a release.
+fn is_released(live: &Live, running: &Saved) -> HostResult<bool> {
+    let store = live.core.store();
+    let mut actions = vec![];
+    for record in store.list_release_statements(running.lineage.0)? {
+        let signed = SignedStatement::decode_stored(&record.bytes)?;
+        if let Statement::Publication(p) = signed.statement {
+            actions.push((p.number, p.action));
+        }
+    }
+    Ok(offers(actions, running.plan_hash.0))
+}
+
+/// Whether a release of `plan` is left after `actions`. The page that proposes
+/// a room decides in the same way (`publishedRoot` in the shell).
+fn offers(actions: Vec<(u64, Action)>, plan: Hash) -> bool {
+    let mut release = None;
+    for (number, action) in actions {
+        match action {
+            Action::Release { plan: released, .. } if released == plan => release = Some(number),
+            Action::Retract { target, .. } if release == Some(target) => release = None,
+            Action::Deprecate { .. } => release = None,
+            _ => {}
+        }
+    }
+    release.is_some()
 }
 
 /// Returns the last try of this build, or one that has not started.

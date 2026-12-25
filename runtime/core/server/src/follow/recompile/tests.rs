@@ -160,6 +160,50 @@ fn each_further_start_waits_longer() {
     assert_eq!(left(4, 24 * 60 * minute), Some(Duration::ZERO));
 }
 
+#[test]
+fn a_plan_is_offered_until_its_release_is_retracted_or_the_pattern_deprecated() {
+    let release = |number, plan| {
+        let action = Action::Release {
+            plan: [plan; 32],
+            subplans: vec![],
+            lock: [0; 32],
+            bundle: None,
+            revision: number,
+            base: 0,
+            issued_at_ms: 1,
+        };
+        (number, action)
+    };
+    let retract = |target| {
+        let action = Action::Retract {
+            target,
+            reason: String::new(),
+            issued_at_ms: 1,
+        };
+        (target, action)
+    };
+    let deprecate = |number| {
+        let action = Action::Deprecate {
+            note: String::new(),
+            replacement: None,
+        };
+        (number, action)
+    };
+    let plan = [1; 32];
+    for (actions, offered) in [
+        (vec![], false),
+        (vec![release(1, 1)], true),
+        // An owner can go back to an earlier release.
+        (vec![release(1, 1), release(2, 2)], true),
+        (vec![release(1, 1), release(2, 2), retract(2)], true),
+        (vec![release(1, 1), release(2, 2), retract(1)], false),
+        (vec![release(1, 1), deprecate(1)], false),
+        (vec![release(1, 2), deprecate(1), release(2, 1)], true),
+    ] {
+        assert_eq!(offers(actions.clone(), plan), offered, "{actions:?}");
+    }
+}
+
 /// A registry with one binding for `plan`.
 fn bound(plan: PlanHash) -> Registry {
     struct Unused;

@@ -403,10 +403,10 @@ source with the plan.
 
   A person who may only read a published pattern can create a room from it
   while the publisher's space runs the plan of a release. The server therefore
-  also keeps an outdated plan that is the last release of a lineage which the
-  space publishes. It replaces a refused one, which no room can run either. The
-  pattern can be used for a room again once its publisher releases the version
-  that the server made.
+  also keeps an outdated plan of which the space offers a release. It does so
+  until that release is retracted or the lineage is deprecated. It replaces a
+  refused plan, which no room can run either. The pattern can be used for a
+  room again once its publisher releases the version that the server made.
 
   The first two cases end with the changes 6.1, 7.3 and 11.6a of [this
   plan](../../plans/runtime-layers/README.md), which remove the settings and
@@ -938,7 +938,7 @@ an outcome, a retry key, and a place in the batch log
 
   | View | Rows |
   | --- | --- |
-  | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62) |
+  | `lineages` | Each lineage the space holds: its identifier, the hash of the plan it runs, its revision, whether it has a bundle, the bundle's identity, and its succession (LIFE-62), in which each link says whether the server compiled the new plan (LIFE-99) |
   | `instances` | Each visible instance: its identifier, its lineage, the row that owns it where one does, the principal that made it, its creation position, whether it is the root, and the optional delegate (LIFE-84) |
   | `branches` | Each branch: its identifier, the position it was made from, and the principal that made it |
   | `history` | Each durable position within the retention of the batch log, with the time of its batch and nothing else |
@@ -1261,10 +1261,9 @@ an outcome, a retry key, and a place in the batch log
   is replaced, and an owner who goes back to the old plan keeps it. A server
   whose settings name plans by their hashes replaces none, and the next server
   without them does. A server also keeps a plan of the Proposals pattern, every
-  plan of a space with a connector binding, and an outdated plan that is the
-  last release of a pattern which the space publishes. A plan of an older
-  compiler that is neither refused nor outdated is not compiled, and the space
-  records nothing for it.
+  plan of a space with a connector binding, and an outdated plan of which the
+  space offers a release. A plan of an older compiler that is neither refused
+  nor outdated is not compiled, and the space records nothing for it.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

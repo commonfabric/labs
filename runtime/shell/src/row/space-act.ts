@@ -448,25 +448,24 @@ async function roomProposal(
 }
 
 /**
- * Whether the plan at the end of `succession` replaced `plan` without a change
- * of the source. The server of a space can replace an installed plan by what
- * its compiler gives for the same source (LIFE-99). View 8 lists the
- * replacements, each as the old plan, the new one and a byte that is one if
- * both have the same source.
+ * Whether the plan at the end of `succession` is what the space's server made
+ * from the source of `plan` (LIFE-99). View 8 lists the replacements, each as
+ * the old plan, the new one and a byte, which is two if the server compiled the
+ * new plan from the source of the old one.
  */
-export function sameSource(succession: string, plan: string): boolean {
+export function isRecompiled(succession: string, plan: string): boolean {
   let same = false;
   for (let at = 0; at < succession.length; at += 130) {
     const old = succession.slice(at, at + 64);
     same = (same || old === plan) &&
-      succession.slice(at + 128, at + 130) === "01";
+      succession.slice(at + 128, at + 130) === "02";
   }
   return same;
 }
 
 /**
- * Whether the space runs `plan`, or a later plan with the same source. Returns
- * nothing if `lineage` is not installed.
+ * Whether the space runs `plan`, or what its server made from the same source.
+ * Returns nothing if `lineage` is not installed.
  */
 async function runs(
   connection: DeviceConnection,
@@ -478,7 +477,7 @@ async function runs(
     if (field(1) !== lineage) continue;
     const succession = field(6);
     result = field(2) === plan ||
-      typeof succession === "string" && sameSource(succession, plan);
+      typeof succession === "string" && isRecompiled(succession, plan);
   }
   return result;
 }

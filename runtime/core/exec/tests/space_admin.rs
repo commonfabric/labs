@@ -1390,7 +1390,9 @@ fn unused_source_and_recompilation_belong_to_the_lineage_in_one_space() {
     ));
     let next = install(&mut s, 99, &handler(1), "saved");
     assert_eq!((next.revision, next.bundle_id), (2, original.bundle_id));
-    assert!(s.lineages(OWNER).unwrap()[0].succession[0].same_bundle);
+    let link = s.lineages(OWNER).unwrap()[0].succession[0];
+    assert!(link.same_bundle && !link.by_host);
+    assert_eq!(link.encode()[64], 1);
     assert_eq!(s.source(OWNER, LINEAGE).unwrap().1.compiler_version, "v2");
     let mut fork = plan();
     fork.header.lineage = LineageId([12; 32]);
@@ -2458,7 +2460,11 @@ fn a_plan_that_the_server_compiled_can_have_other_writers() {
     let WriterChanges::V1(changes) = record.changes;
     assert_eq!(changes.len(), 1);
 
-    // An upgrade cannot tell yet that only the compiler changed a floor.
+    let link = space.lineages(OWNER).unwrap()[0].succession[0];
+    let plans = [first.plan_hash.0, second.plan_hash.0].concat();
+    assert_eq!(link.encode(), [plans.as_slice(), &[2]].concat()[..]);
+
+    // The comparison with the plan that ran refuses a looser floor.
     let mut open = wider.clone();
     open.policies
         .get_mut(&PolicyId(9))
