@@ -267,7 +267,7 @@ pub(super) struct Loaded {
 }
 
 pub(super) fn extract(
-    store: &Store,
+    reader: &mut commonfabric_core_store::binding::Reader,
     plan: &ExecutablePlan,
     rows: &mut [ConfirmedRow],
 ) -> Option<Vec<Loaded>> {
@@ -287,7 +287,7 @@ pub(super) fn extract(
                 return None;
             };
             let id = Id::from_bytes(digest);
-            let values = store
+            let values = reader
                 .read(|s| s.owned_state(key(plan.header.lineage), &[id]))
                 .ok()?;
             let Stored::Record(m) = &values.get(&id)?.value else {
@@ -299,7 +299,7 @@ pub(super) fn extract(
                 return None;
             };
             let site = SubPlanUseId((*site).try_into().ok()?);
-            let reference = store.read(|s| s.pattern_reference(*slot)).ok()??;
+            let reference = reader.read(|s| s.pattern_reference(*slot)).ok()??;
             if reference.digest().ok()? != digest {
                 return None;
             }
@@ -330,6 +330,8 @@ pub(super) struct Patterns {
     patterns: BTreeMap<(LineageId, PlanHash), Option<Arc<Program>>>,
     /// The plans of the bound instances.
     providers: BTreeMap<PlanHash, Option<Arc<PlanAssets>>>,
+    /// The bound instances as the branch has them.
+    on_branch: BTreeMap<Id, Option<InstancePlan>>,
 }
 
 impl Patterns {
@@ -395,8 +397,10 @@ impl Patterns {
             return false;
         };
         if self.branch.is_some() {
-            let provider = live.instance_plan(peer, *id.as_bytes(), self.branch);
-            return provider.is_some_and(|provider| {
+            let provider = self.on_branch.entry(id);
+            let provider =
+                provider.or_insert_with(|| live.instance_plan(peer, *id.as_bytes(), self.branch));
+            return provider.as_ref().is_some_and(|provider| {
                 pattern
                     .plan
                     .accepts_mount(interface, &provider.plan.verified())
