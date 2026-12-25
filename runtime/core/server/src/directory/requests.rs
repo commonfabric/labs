@@ -64,6 +64,10 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     let Some((id, command)) = args.and_then(|args| Command::parse(verb, &args)) else {
         return Ok(invalid());
     };
+    // A session whose bound hides the space may write there (IDENT-17). What
+    // the request says then refuses it as a missing request does.
+    let hidden = peer.direct_read(live).is_none();
+    let refused = |class| rejected(if hidden { ReasonClass::NotFound } else { class });
     let actor = peer.session.principal;
     let target = EventTarget {
         instance: live.instance,
@@ -92,10 +96,10 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
             sinks: effects.specs(),
         };
         let Ok(sink) = check.verify(live.core.store(), request, time) else {
-            return Ok(rejected(ReasonClass::Policy));
+            return Ok(refused(ReasonClass::Policy));
         };
         if matches!(&command, Command::Settle(result) if result.len() > sink.max_response_bytes) {
-            return Ok(rejected(ReasonClass::Budget));
+            return Ok(refused(ReasonClass::Budget));
         }
     }
     let floor = peer.verified.write_bound();
@@ -110,7 +114,7 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
         written(request, floor.as_ref(), command.writes())
     };
     let Some(mut label) = label else {
-        return Ok(rejected(ReasonClass::Policy));
+        return Ok(refused(ReasonClass::Policy));
     };
     let class = if command.writes() {
         // Whether this text is stored depends on what the runs did before.

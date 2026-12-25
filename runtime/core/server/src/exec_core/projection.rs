@@ -825,7 +825,9 @@ impl Read<'_> {
                                 dictionary,
                             )?;
                         }
-                        if !demand.member_interfaces.is_empty() {
+                        // Where the server draws the parts, it finds the plan
+                        // of each instance and marks one that it cannot draw.
+                        if !demand.member_interfaces.is_empty() && !demand.project_children {
                             provider.resolve_handles(id, &mut packed);
                         }
                         Ok(packed)

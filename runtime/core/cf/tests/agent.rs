@@ -92,6 +92,16 @@ async fn connect(dir: &Path, server: &str, signer: u8) -> Client {
     bounded(dir, server, signer, &[]).await
 }
 
+/// Connects a worker of person 1, as the harness does. Not everyone can read
+/// the queue's space, so it reads there as the person, and writes with a
+/// public bound on a session of its own.
+async fn working(dir: &Path, server: &str, signer: u8) -> Client {
+    let mut worker = bounded(dir, server, signer, &[1]).await;
+    let writer = connect(dir, server, signer).await;
+    worker.submit_through(Some(writer)).unwrap();
+    worker
+}
+
 /// Connects an agent whose reads are bounded to the labels of `readers`.
 async fn bounded(dir: &Path, server: &str, signer: u8, readers: &[u8]) -> Client {
     let now = commonfabric_core_client::now();
@@ -122,7 +132,7 @@ async fn bounded(dir: &Path, server: &str, signer: u8, readers: &[u8]) -> Client
             }),
             deployment: Some(key(99).did().clone()),
         }),
-        Journal(dir.join(format!("journal-{signer}"))),
+        Journal(dir.join(format!("journal-{signer}-{readers:?}"))),
         None,
     )
     .await
@@ -342,7 +352,7 @@ async fn agent_commands_list_show_cancel_and_remove_requests() {
     assert_eq!(again["request"]["status"], "canceled");
 
     // A claimed request stops too, and one with a result does not change.
-    let mut worker = connect(dir, &cli.server, 2).await;
+    let mut worker = working(dir, &cli.server, 2).await;
     let verb = |name: &str| at(&queue, Entity::Row(instance), vec![name.into()]).unwrap();
     for n in [1, 2] {
         commits(&mut worker, &verb("claim"), json!({"requestId":id(n)})).await;
