@@ -13,7 +13,7 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 150
     steps:
       - name: 📥 Check out the script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,6 +30,7 @@ jobs:
             commit=$MAIN_COMMIT
             [ $side = main ] || commit=$CHANGE_COMMIT
             git worktree add --quiet --detach "$RUNNER_TEMP/$side" "$commit"
+            git -C "$RUNNER_TEMP/$side" apply "$PWD/.github/checks-on-github/measure/$side.patch"
             echo "$side: $(git -C "$RUNNER_TEMP/$side" log -1 --format='%h %s')"
           done
 
@@ -41,11 +42,17 @@ jobs:
           nproc
           free -h
 
-      - name: ⏱️ Measure
-        run: |
-          mkdir "$RUNNER_TEMP/out"
+      - name: ⏱️ Build both and measure one round
+        env:
+          ROUNDS: 1
+        run: &measure |
           bash .github/checks-on-github/measure/measure.sh \
-            "$RUNNER_TEMP/main" "$RUNNER_TEMP/change" "$RUNNER_TEMP/out"
+            "$RUNNER_TEMP/main" "$RUNNER_TEMP/change" "$RUNNER_TEMP/out/rounds-$ROUNDS"
+
+      - name: ⏱️ Measure five rounds
+        env:
+          ROUNDS: 5
+        run: *measure
 
       - name: 📤 Keep the results
         if: ${{ !cancelled() }}
