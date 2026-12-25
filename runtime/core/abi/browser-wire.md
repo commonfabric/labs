@@ -288,8 +288,13 @@ transport carries unchanged.
   requested slice and the browser applies the same window to its confirmed query
   output. A window refusal retains the current image. Optional first changes
   encode a render batch in a fresh mount namespace. On delivery one the host can
-  paint it immediately. The core checks the batch against the admitted image and
-  adopts those mounts. Later deliveries use the session's existing mount
+  paint it immediately. It decodes the whole batch before it applies a command.
+  If it cannot, it paints nothing and gives the core the message without the
+  changes. The core's first tick then contains the whole render. With changes,
+  the core renders the admitted image and compares the result with the batch. If
+  they are equal, its first tick is empty. If they differ, its first tick begins
+  with an Unmount of instance 0 and contains the whole render. The core ignores
+  the changes in later deliveries, which use the session's existing mount
   namespace.
 - First rows and support rows are lists of rows. A row is u32 relation, row
   identity, u64 version, u32 existence class, optional u64 occurrence position,
@@ -371,9 +376,8 @@ The browser ABI uses these template node tags.
 
 The core assigns each list a positive window ID with `views::window_id`. The
 host uses this ID for review bindings. Zero identifies the subscription. Tag 4
-is reserved. A server supplying optional first changes and the browser adopting
-them use the same render encoding. The core checks the supplied bytes against
-its own rendering before it adopts the mounts.
+is reserved. Optional first changes use the same render encoding as a tick. The
+core compares the supplied bytes with its own rendering.
 
 Children are lists of nodes. Attributes and properties are lists of name text
 and attribute pairs. Attribute tag 0 carries a u32 constant and tag 1 carries a
@@ -418,6 +422,11 @@ on. Its element is gone, or stands for another row, template or view, or two new
 baselines of its view overtook the gesture. A reviewed gesture also gets it if
 one new baseline of its view overtook it, because the evidence names an earlier
 delivery (CLIENT-65).
+
+No view has instance 0. An Unmount of it is only the first command of the core's
+first tick. It tells the host to remove everything that it painted from the
+changes of the first message, with the templates, before it applies the other
+commands.
 
 A parent is tag 0 for a root or tag 1 followed by a list reference. A Refused
 command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,
