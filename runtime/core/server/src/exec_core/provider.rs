@@ -1909,7 +1909,11 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                     Some(demand),
                     *depth,
                     Some(read),
-                )?
+                )
+                .unwrap_or_else(|error| {
+                    diagnostics::provider(&*error);
+                    Err(UnavailableReason::Error)
+                })
             } else {
                 Err(UnavailableReason::Error)
             };
@@ -1919,7 +1923,8 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 // A contract with nothing but methods has no field that says so.
                 Err(reason) if plan.interface.delegate.is_none() => return Ok(Some(reason)),
                 Err(UnavailableReason::Error) => {
-                    // The other providers of a wrapper do not count then.
+                    // The other providers of a wrapper do not count then. That this
+                    // one fails tells where the wrapper's input leads.
                     let known = passed_on(labels, &existence, path)?;
                     crate::directory::application::unavailable_instance(
                         world,
@@ -1966,11 +1971,11 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 session,
             );
             if let Err(error) = projected {
-                let Some(unfit) = error.downcast_ref() else {
-                    return Err(error);
-                };
+                match error.downcast_ref() {
+                    Some(unfit) => diagnostics::unfit(unfit),
+                    None => diagnostics::provider(&*error),
+                }
                 // The other providers of a wrapper do not count then.
-                diagnostics::unfit(unfit);
                 let known = passed_on(labels, &existence, path)?;
                 crate::directory::application::unavailable_instance(
                     world,
