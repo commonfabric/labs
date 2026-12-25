@@ -230,13 +230,6 @@ impl Step {
         self
     }
 
-    /// Every place gives `answer` until `plan` lands.
-    pub fn until(self, answer: Answer, plan: &'static str) -> Self {
-        PLACES
-            .into_iter()
-            .fold(self, |step, place| step.except(place, answer.clone(), plan))
-    }
-
     /// While the server that holds the pattern does not answer, the page of
     /// another server shows no value for this reason. Until `plan` lands it
     /// gives `answer`. Afterwards it shows the value again.

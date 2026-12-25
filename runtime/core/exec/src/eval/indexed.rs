@@ -579,6 +579,11 @@ impl Evaluator<'_> {
                 .can_access_id(self.session.clearance(), label)
                 .map_err(|_| Refusal::Refused)?
             {
+                // A class covers the whole row. Only the scan can tell a view
+                // which of the fields its reader may not read.
+                if self.isolated {
+                    return Ok(None);
+                }
                 return Err(Refusal::Refused);
             }
             observation = labels

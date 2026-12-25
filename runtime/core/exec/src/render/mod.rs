@@ -394,6 +394,18 @@ impl Builder<'_, '_, '_> {
                     Ok(value) if value.reason().is_none() => {
                         (self.show_hole)(id, *key, target, value)?
                     }
+                    // Text says that its value is withheld, and so does a control,
+                    // which then takes no input (VIEW-83). Another property and an
+                    // attribute keep their default.
+                    Ok(value)
+                        if value.withheld()
+                            && matches!(
+                                hole.sink,
+                                SinkClass::Text | SinkClass::ComponentProperty { .. }
+                            ) =>
+                    {
+                        Some(value.clone())
+                    }
                     _ => None,
                 };
                 if leaf.is_none() {
@@ -522,7 +534,8 @@ impl Builder<'_, '_, '_> {
             } => {
                 let target = match node.holes.get(member).map(|datum| &*datum.value) {
                     Some(Value::Reference(crate::Reference::Handle(id))) => Some(*id),
-                    Some(Value::Undefined) | None => None,
+                    // A withheld instance leaves its place empty.
+                    Some(Value::Undefined | Value::Reason(_)) | None => None,
                     _ => return Err(Refusal::InvalidInput),
                 };
                 node.slots.push(Slot::Member(*interface, *view, target));

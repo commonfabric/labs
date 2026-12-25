@@ -369,6 +369,26 @@ fn shareable(plan: &ExecutablePlan, id: QueryId, seen: &mut PlanKeys<QueryId>) -
         })
 }
 
+fn output_readable(
+    output: &QueryOutput,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<bool, Refusal> {
+    let refused = |_| Refusal::Refused;
+    if !labels
+        .can_access_id(clearance, &output.existence)
+        .map_err(refused)?
+    {
+        return Ok(false);
+    }
+    for row in &output.rows {
+        if !cfc::readable(&row.record, clearance, labels).map_err(refused)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 struct Computation {
     query: QueryId,
     params: Vec<Datum>,
@@ -381,7 +401,6 @@ struct Frame<'a> {
     counters: &'a mut EvalCounters,
     fuel: u64,
     shared: Vec<Computation>,
-    releasing: bool,
 }
 
 impl<'a> Frame<'a> {
@@ -391,7 +410,6 @@ impl<'a> Frame<'a> {
             counters,
             fuel,
             shared: Vec::new(),
-            releasing: false,
         }
     }
 
@@ -413,6 +431,10 @@ impl<'a> Frame<'a> {
                         &computed.viewer,
                         self.labels,
                     )
+                    && let Ok(output) = &computed.output
+                    // A view replaces what its reader may not read, so another
+                    // person can use only a result that they may read whole.
+                    && output_readable(output, evaluator.session.clearance(), self.labels)?
                 {
                     return computed.output.clone();
                 }
@@ -551,13 +573,15 @@ impl<'a> Frame<'a> {
                 if cfc::readable(value, viewer, self.labels).map_err(|_| Refusal::Refused)?
                     && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
                 {
-                    let mut allowed = true;
+                    // Each place checks the value again before it shows it. The row
+                    // loses a value only if no place of the view may show it.
+                    let mut shown = None;
                     if let Some((template_id, template, targets)) = &template {
                         for (hole_id, _) in
                             template.holes.iter().filter(|(_, hole)| hole.field.0 == id)
                         {
                             let target = targets.get(hole_id).copied().unwrap_or_default();
-                            allowed &= target
+                            let shows = target
                                 .display(
                                     *template_id,
                                     *hole_id,
@@ -567,16 +591,24 @@ impl<'a> Frame<'a> {
                                     self.labels,
                                 )?
                                 .is_some();
+                            shown = Some(shows || shown == Some(true));
                         }
                     }
-                    if allowed {
+                    if shown != Some(false) {
                         continue;
-                    } else if self.releasing {
-                        return Err(Refusal::Refused);
                     }
+                    let fields = row.fields()?;
+                    filtered.get_or_insert_with(|| fields.clone()).remove(&id);
+                    continue;
                 }
+                // The row stays and says that this value is withheld (VIEW-83).
+                let place = &row.record.label;
+                let withheld = cfc::withheld(place, evaluator.session, self.labels)
+                    .map_err(|_| Refusal::Refused)?;
                 let fields = row.fields()?;
-                filtered.get_or_insert_with(|| fields.clone()).remove(&id);
+                filtered
+                    .get_or_insert_with(|| fields.clone())
+                    .insert(id, withheld);
             }
             let mut checked = row.clone();
             if let Some(fields) = filtered {
@@ -641,7 +673,6 @@ pub(crate) fn checked_scene(
 ) -> Result<render::Scene, Refusal> {
     let mut counters = EvalCounters::default();
     let mut frame = Frame::new(labels, &mut counters, budget);
-    frame.releasing = true;
     evaluate(evaluator, request, &mut frame, None).map(|(_, scene)| scene)
 }
 
@@ -747,8 +778,6 @@ fn evaluate(
                     )));
                 }
                 Ok(Some(shown))
-            } else if frame.releasing {
-                Err(Refusal::Refused)
             } else {
                 Ok(None)
             }

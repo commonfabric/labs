@@ -146,26 +146,15 @@ impl DirectoryInputs {
             .then_some(&self.roles)
     }
 
-    /// Whether a session may read the inputs. `person` is the one it reads for
-    /// (IDENT-24), whose access also counts for a linked value.
-    pub fn readable(
-        &self,
-        principal: PrincipalId,
-        person: Option<PrincipalId>,
-        labels: &LabelStore,
-        time: u64,
-    ) -> bool {
+    /// Whether a session may follow the bound instances and verbs. A linked value
+    /// goes into the reader's world with its label.
+    pub fn readable(&self, principal: PrincipalId, labels: &LabelStore, time: u64) -> bool {
         let clearance = crate::describe::clearance_at(principal, labels, time);
-        let granted = person.map(|p| crate::describe::clearance_at(p, labels, time));
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
         };
-        let reader = subject(principal);
         bindings.iter().all(|(id, b)| match &b.source {
-            Source::Reference(_) => references.get(id).is_some_and(|r| {
-                let mut access = std::iter::once(&clearance).chain(&granted);
-                access.any(|c| r.readable(&reader, c, time))
-            }),
+            Source::Reference(_) => references.get(id).is_some_and(|r| r.live(time)),
             _ => inputs::readable(b, labels, &clearance).is_some(),
         })
     }

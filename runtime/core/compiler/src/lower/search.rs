@@ -632,6 +632,16 @@ impl<'a> Lower<'a, '_> {
                     arg.trace,
                 ));
             }
+            let wished = matches!(self.binding(f, args[0]), Some(Binding::Field(ref n)) if f.slots.contains_key(&format!("?{n}")));
+            if name == "isRefused" && !wished {
+                let value = self.expr(f, args[0])?;
+                let boolean = self.ty(TypeDef::Bool);
+                let refused = Operation::ReasonIs {
+                    value: value.id,
+                    reason: UnavailableReason::Refused,
+                };
+                return Ok(f.push(boolean, refused, value.trace));
+            }
             let Some(Binding::Field(field)) = self.binding(f, args[0]) else {
                 return Err(f.fail("guard a wished input"));
             };

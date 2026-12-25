@@ -105,7 +105,7 @@ use crate::{
 };
 use commonfabric_core_exec::{
     Value,
-    cfc::{integrity_floor, unwrap_singleton, with_release_reader},
+    cfc::{integrity_floor, unwrap_singleton, with_release_reader, withheld_properties},
     client::{
         self, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedRow,
         release::{CheckedFirst, CheckedFrame, Recipient, Release},
@@ -727,8 +727,7 @@ impl BrowserBindings {
         let mut policy = self.base_policy(instance, labels, actor, time);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
-            let person = self.roots.reader(actor);
-            if !directory.readable(actor.principal, person, labels, policy.time) {
+            if !directory.readable(actor.principal, labels, policy.time) {
                 return Ok(None);
             }
             self.roots.check_shapes(
@@ -1958,16 +1957,21 @@ impl BrowserBindings {
             session: &peer.session,
             policy: &policy,
         };
-        let checked_first = with_release_reader(reader.clone(), || {
-            release.first_views(
-                &first,
-                &support,
-                &classes,
-                request.include_changes,
-                projected,
-            )
-        })
-        .map_err(|error| Failure::new("first_views", error))?;
+        let (checked_first, withheld) = with_release_reader(reader.clone(), || {
+            withheld_properties(|| {
+                release.first_views(
+                    &first,
+                    &support,
+                    &classes,
+                    request.include_changes,
+                    projected,
+                )
+            })
+        });
+        for property in &withheld {
+            diagnostics::withheld(subscription.plan, property);
+        }
+        let checked_first = checked_first.map_err(|error| Failure::new("first_views", error))?;
         let reply = encode_first(
             &checked_first,
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,

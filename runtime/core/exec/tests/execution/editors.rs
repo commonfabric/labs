@@ -277,9 +277,10 @@ fn private_selection_requires_both_clearances_for_every_local_writer() {
     }
 }
 
+/// The rest of the view stays when one of its targets may not have its value.
 #[test]
-fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinates() {
-    use commonfabric_core_exec::cfc::{Cause, SinkKind, diagnose};
+fn release_empties_fetch_and_unreviewed_targets_and_reports_only_coordinates() {
+    use commonfabric_core_exec::cfc::{Cause, SinkKind, diagnose, withheld_properties};
     let mut labels = LabelDictionary::new();
     let reader = session(&labels, "owner", 1);
     let private = labels
@@ -376,7 +377,7 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
             [(KEY, Value::Text(text.into()))],
         );
         data.field_labels.insert((relation, KEY), private.clone());
-        let (result, cause) = diagnose(|| {
+        let check = || {
             views::check(
                 Evaluator::new(
                     &verified,
@@ -391,8 +392,12 @@ fn release_keeps_fetch_and_unreviewed_targets_strict_and_reports_only_coordinate
                 &Default::default(),
                 &mut labels,
             )
-        });
-        assert_eq!(result, Err(Refusal::Refused));
+        };
+        let ((result, cause), named) = withheld_properties(|| diagnose(check));
+        assert_eq!(result, Ok(()));
+        if tag.starts_with("cf-") {
+            assert_eq!(named, [(tag.into(), name.into())].into());
+        }
         assert_eq!(
             cause,
             Some(Cause::SinkCheck {

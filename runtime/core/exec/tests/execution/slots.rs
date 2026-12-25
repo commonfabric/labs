@@ -1075,6 +1075,8 @@ enum Selection {
     Region,
     /// Both arms hold the same application, and the default outlives the selector.
     RegionArms,
+    /// The same, with a row that selects the other arm and does not expire.
+    OtherArm,
     RegionList,
     Member,
     Forwarded,
@@ -1154,11 +1156,11 @@ fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> 
     let mut owner = TemplateId(0);
     let value = match selection {
         Selection::Member => Stored::Ref([4; 32]),
-        Selection::Region | Selection::RegionArms | Selection::RegionList => {
+        Selection::Region | Selection::RegionArms | Selection::OtherArm | Selection::RegionList => {
             host.types[MEMBER.0 as usize] = TypeDef::Bool;
             owner = TemplateId(1);
             let root = application(&mut host, executable_hash(&leaf).unwrap());
-            let swap = matches!(selection, Selection::RegionArms);
+            let swap = matches!(selection, Selection::RegionArms | Selection::OtherArm);
             let children = if swap { vec![root.clone()] } else { vec![] };
             host.templates.insert(
                 owner,
@@ -1203,7 +1205,7 @@ fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> 
                     },
                 );
             }
-            Stored::Bool(true)
+            Stored::Bool(!matches!(selection, Selection::OtherArm))
         }
         Selection::Forwarded => {
             host.types[MEMBER.0 as usize] = TypeDef::Bool;
@@ -1356,9 +1358,12 @@ fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> 
             changes: views::diff(&Default::default(), &image),
         }
     };
-    let expires = Label {
-        confidentiality: vec![vec![Atom::Expires(2)]],
-        ..Default::default()
+    let expires = match selection {
+        Selection::OtherArm => Label::default(),
+        _ => Label {
+            confidentiality: vec![vec![Atom::Expires(2)]],
+            ..Default::default()
+        },
     };
     let public = |parent, template, slot| {
         mount(
@@ -1629,9 +1634,10 @@ fn malformed_nested_mounts_are_refused() {
         let mut first = nested_delivery(selection);
         let mount = &mut first.policy.mounts.as_mut().unwrap()[1];
         match selection {
-            Selection::Region | Selection::RegionArms | Selection::RegionList => {
-                mount.row = Id::from_bytes([9; 32])
-            }
+            Selection::Region
+            | Selection::RegionArms
+            | Selection::OtherArm
+            | Selection::RegionList => mount.row = Id::from_bytes([9; 32]),
             Selection::Member => mount.instance = Id::from_bytes([9; 32]),
             Selection::Forwarded => mount.parent = 2,
             Selection::Dynamic => mount.slot = 2,
@@ -1685,6 +1691,12 @@ fn check_nested_expiry(selection: Selection, first: First) {
     let [nested, sibling] = mounted[..] else {
         panic!("{mounted:?}")
     };
+    if matches!(selection, Selection::Forwarded) {
+        // The child stays without the value that it was given (VIEW-83).
+        let after = core.submit(click(nested), 3000.).unwrap();
+        assert!(after.children.is_empty(), "{:?}", after.children);
+        return;
+    }
     assert_eq!(
         core.submit(click(nested), 3000.).err(),
         Some(Refusal::Refused)
@@ -1741,6 +1753,8 @@ fn replaced_arm(first: First, next: Option<First>) -> (u32, PlanHash, Vec<Comman
             _ => None,
         })
         .unwrap();
+    // `false` selects the other arm. A selector that expired selects none.
+    let other = next.is_some().then_some(0);
     if let Some(next) = next {
         core.first(next).unwrap();
     }
@@ -1748,7 +1762,8 @@ fn replaced_arm(first: First, next: Option<First>) -> (u32, PlanHash, Vec<Comman
     assert!(
         after
             .iter()
-            .any(|c| matches!(c, Command::Render(Change::SetRegion { arm: None, .. })))
+            .any(|c| matches!(c, Command::Render(Change::SetRegion { arm, .. }) if *arm == other)),
+        "{after:?}"
     );
     (nested, leaf, after)
 }
@@ -1765,7 +1780,7 @@ fn replacing_a_region_arm_disposes_its_slots() {
 
 #[test]
 fn replacing_a_region_arm_mounts_the_same_view_in_the_new_arm() {
-    let mut next = nested_delivery(Selection::RegionArms);
+    let mut next = nested_delivery(Selection::OtherArm);
     next.sequence += 1;
     next.request_id += 1;
     next.policy.mounts.as_mut().unwrap()[1].template = TemplateId(2);

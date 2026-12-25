@@ -187,19 +187,39 @@ pub(crate) fn flags(
     Ok(())
 }
 
-/// User singletons with private floors need checked projections. Session
+/// User singletons that a read checks need checked projections. Session
 /// singletons stay local so a committed edit can finalize its own draft.
 pub(super) fn private(plan: &ExecutablePlan) -> bool {
     !plan.interface.field_scopes.is_empty()
-        || plan.relations.values().any(|r| {
-            r.scope == Scope::PerUser
-                && r.policies
-                    .existence
-                    .into_iter()
-                    .chain(r.policies.declared_floor)
-                    .chain(r.fields.values().filter_map(|f| f.floor))
-                    .any(|id| !plan.policies[&id].confidentiality.clauses.is_empty())
-        })
+        || plan
+            .relations
+            .values()
+            .any(|r| r.scope == Scope::PerUser && is_checked(plan, r))
+}
+
+/// Whether the page has a shared singleton with declared readers or a field that
+/// requires evidence. Its stored row would take a private field to every viewer of
+/// the page, and a browser accepts no row with a field that lacks its evidence.
+pub(super) fn checked_inputs(plan: &ExecutablePlan, policy: &BrowserPolicy) -> bool {
+    policy.inputs.values().any(|field| {
+        let relation = &plan.relations[&field.relation];
+        relation.scope == Scope::PerSpace && is_checked(plan, relation)
+    })
+}
+
+/// Whether a read of the relation can withhold a field from somebody. A selection
+/// that starts empty has its evidence from the server.
+fn is_checked(plan: &ExecutablePlan, relation: &RelationDef) -> bool {
+    if relation.fields.values().any(|field| {
+        field.ty.requires_integrity.is_some() && !super::seed::empty_selection(plan, field)
+    }) {
+        return true;
+    }
+    let policies = &relation.policies;
+    (policies.existence.into_iter())
+        .chain(policies.declared_floor)
+        .chain(relation.fields.values().filter_map(|f| f.floor))
+        .any(|id| !plan.policies[&id].confidentiality.clauses.is_empty())
 }
 
 /// Cached provider arguments can carry session state from any depth.

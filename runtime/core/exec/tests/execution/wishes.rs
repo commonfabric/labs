@@ -1,6 +1,4 @@
 use super::*;
-#[cfg(not(target_arch = "wasm32"))]
-use commonfabric_core_exec::wish::Sources;
 use commonfabric_core_exec::wish::{Root, Unavailable, home_space};
 use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
 use std::sync::Arc;
@@ -611,9 +609,9 @@ fn a_refused_wish_fails_a_rule_that_also_reads_an_unmatched_one() {
 /// that each page shows, or nothing for a page that is refused as a whole.
 #[cfg(not(target_arch = "wasm32"))]
 fn pages(wish: &str, body: &str, roots: &[Option<Arc<Source>>]) -> Vec<Option<Vec<String>>> {
-    let attach = |root: &Option<Arc<Source>>, sources: &mut Sources| match root {
-        Some(root) => sources.designate([7; 32], root.clone()),
-        None => sources.no_root([7; 32]),
+    let attach = |root: &Option<Arc<Source>>, data: &mut World, _: InputId, _: &mut _| match root {
+        Some(root) => data.wishes.designate([7; 32], root.clone()),
+        None => data.wishes.no_root([7; 32]),
     };
     pages_from(wish, body, roots, attach)
 }
@@ -623,7 +621,7 @@ fn pages_from<T>(
     wish: &str,
     body: &str,
     sources: &[T],
-    attach: impl Fn(&T, &mut Sources),
+    attach: impl Fn(&T, &mut World, InputId, &mut LabelDictionary),
 ) -> Vec<Option<Vec<String>>> {
     let compiled = compile_pattern(&format!(
         r#"
@@ -635,6 +633,8 @@ export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let verified = verify_plan(&plan).unwrap();
     let query = plan.views.values().next().unwrap().query;
+    let mut inputs = plan.inputs.iter();
+    let (&offer, _) = inputs.find(|(_, def)| def.wish.is_some()).unwrap();
     let mut labels = LabelDictionary::new();
     let viewer = session(&labels, "Bob", 2);
     let identity = SpaceIdentity::new(&[7; 32]);
@@ -662,7 +662,7 @@ export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
             }
         }
         data.wishes.reset([7; 32]);
-        attach(source, &mut data.wishes);
+        attach(source, &mut data, offer, &mut labels);
         let evaluator = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
         let mut counts = EvalCounters::default();
         let output = evaluator
@@ -674,11 +674,17 @@ export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
         let Value::Record(fields) = &*row.record.value else {
             return None;
         };
-        let shown = |value: &Datum| match &*value.value {
-            Value::Text(text) => String::from_utf8(text.index_key().to_vec()).unwrap(),
-            Value::Number(number) => f64::from_bits(number.bits()).to_string(),
-            Value::Reason(reason) => format!("{reason:?}"),
-            value => panic!("{value:?}"),
+        let shown = |value: &Datum| {
+            let value = match &*value.value {
+                Value::Some(value) => value,
+                _ => value,
+            };
+            match &*value.value {
+                Value::Text(text) => String::from_utf8(text.index_key().to_vec()).unwrap(),
+                Value::Number(number) => f64::from_bits(number.bits()).to_string(),
+                Value::Reason(reason) => format!("{reason:?}"),
+                value => panic!("{value:?}"),
+            }
         };
         Some(fields.values().map(shown).collect())
     };
@@ -747,7 +753,8 @@ fn a_source_that_cannot_be_read_leaves_the_rest_of_a_page() {
         r#"offer?: Wish<string, "space", "profile">"#,
     ] {
         for (body, offer) in [(unguarded, "Error"), (guarded, "refused")] {
-            let unread = |(): &(), sources: &mut Sources| sources.unread([7; 32]);
+            let unread =
+                |(): &(), data: &mut World, _: InputId, _: &mut _| data.wishes.unread([7; 32]);
             let shown = pages_from(wish, body, &[()], unread);
             assert_eq!(
                 shown,
@@ -782,6 +789,39 @@ fn a_guard_tells_an_absent_offer_from_one_that_cannot_be_read() {
     );
     let expected = ["none", "none", "error", "refused", "Hello"];
     assert_eq!(shown, expected.map(|text| Some(vec![text.into()])));
+}
+
+/// VIEW-83: Somebody bound a note to the wish that Bob may not read. A page that
+/// asks learns this, and another says that the note is not shown to Bob.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_withheld_value_in_place_of_a_wish_leaves_the_rest_of_a_page() {
+    let bound = |reader: &Label, data: &mut World, offer, labels: &mut LabelDictionary| {
+        let (row, held) = data.rows.iter_mut().next().unwrap();
+        let (&field, note) = held.fields.iter_mut().next().unwrap();
+        note.label = labels.intern(reader.clone()).unwrap();
+        data.inputs.insert(offer, (row.clone(), field));
+    };
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("Alice".into())]],
+        ..Default::default()
+    };
+    let unguarded = "<main><i>{s.saved.length}</i><b>{s.offer}</b></main>";
+    let guarded =
+        r#"<main><i>{s.saved.length}</i><b>{isRefused(s.offer) ? "refused" : "read"}</b></main>"#;
+    for wish in [
+        r#"offer: Wish<string, "space", "profile">"#,
+        r#"offer?: Wish<string, "space", "profile">"#,
+    ] {
+        for (body, [withheld, public]) in [
+            (unguarded, ["Refused", "Hello"]),
+            (guarded, ["refused", "read"]),
+        ] {
+            let page = |offer: &str| Some(vec!["1".into(), offer.into()]);
+            let shown = pages_from(wish, body, &[private.clone(), Label::default()], bound);
+            assert_eq!(shown, [page(withheld), page(public)], "{wish}: {body}");
+        }
+    }
 }
 
 /// VIEW-83: Bob may not learn whether Alice wrote a note.

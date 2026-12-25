@@ -1064,6 +1064,11 @@ the server and in the browser.
   `value` of a text control and the text of an editor. That text carries the
   label of its field (LABEL-95), and the editor's stream (CLIENT-82) sends it
   only to a session that may read it.
+  - A property that takes public data only stays empty if it gets a value that
+    this viewer may read and not everyone. The rest of the page stays, and so
+    does the value in every other place that may show it. The viewer's row keeps
+    the value, because the viewer may read it. The server's log names the
+    component and the property once for each page that opens, without the value.
   - `cf-input` and `cf-textarea` show a `value` that not everyone may read only
     if it is a `PerUser` or `PerSession` text field, and their one edit handler
     writes the text to that same field and does nothing else. Otherwise they
@@ -1071,6 +1076,13 @@ the server and in the browser.
     field of the pattern's state, with or without a literal for an empty one,
     and none of its conditional handlers meets this rule. It accepts a value
     that it cannot trace to one field.
+  - A control in which a person enters its `value` or `checked` state takes no
+    input while that value is refused for them (VIEW-83), and the page says
+    beside it that the value is not shown. The control follows its own
+    `disabled` again when a value arrives, also an empty one. The browser
+    enforces this, so that a person does not replace what they cannot see. It
+    is not a write check: a control without a `value` can write a field that
+    its user may not read.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.

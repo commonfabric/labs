@@ -816,16 +816,16 @@ pub(crate) struct Reference {
 
 impl Reference {
     /// The label that the value has for one reader, because a rule can name the
-    /// person who reads (LABEL-72). Gives nothing if the value lacks evidence that
-    /// its type requires for this reader.
+    /// person who reads (LABEL-72). A value without the evidence that its type
+    /// requires for this reader keeps its readers and has no other evidence.
     pub fn label(&self, reader: &str) -> Option<FactoredLabel> {
-        if !self.has_evidence(reader) {
-            return None;
-        }
         let mut label = Label {
             confidentiality: self.stored.confidentiality().to_vec(),
-            integrity: self.stored.integrity().to_vec(),
+            integrity: vec![],
         };
+        if self.has_evidence(reader) {
+            label.integrity.extend_from_slice(self.stored.integrity());
+        }
         for rule in &self.rules {
             let readers = exec_core::audience(rule, reader, &self.roles).ok()?;
             label.confidentiality.extend(readers.confidentiality);
@@ -833,9 +833,10 @@ impl Reference {
         label.try_into().ok()
     }
 
-    pub fn readable(&self, reader: &str, clearance: &Clearance, time: u64) -> bool {
+    /// Whether the source row has not expired. The value goes into the reader's
+    /// world with its label, so each use of it decides who may read it.
+    pub fn live(&self, time: u64) -> bool {
         self.expiry.is_none_or(|t| t >= time as i64)
-            && self.label(reader).is_some_and(|l| clearance.allows(&l))
     }
 
     fn has_evidence(&self, reader: &str) -> bool {
@@ -986,19 +987,31 @@ pub(crate) fn apply_references(
         let (row, field) = world.inputs.get(input)?;
         let ty = plan.relations.get(&row.relation)?.fields.get(field)?.ty.ty;
         let label = labels.intern(reference.label(reader)?).ok()?;
-        let value = client::decode_field(plan, ty, reference.value.clone(), &label).ok()?;
+        let value = if reference.has_evidence(reader) {
+            client::decode_field(plan, ty, reference.value.clone(), &label).ok()?
+        } else {
+            // Only this value is withheld, for whoever may read it (VIEW-83).
+            commonfabric_core_exec::Datum::new(
+                commonfabric_core_exec::Value::Reason(
+                    commonfabric_core_ir::plan::UnavailableReason::Refused,
+                ),
+                label,
+            )
+        };
         world.rows.get_mut(row)?.fields.insert(*field, value);
     }
     Some(())
 }
 
+/// Whether the reader may follow a bound instance or verb. A bound value goes into
+/// the reader's world with its label, and a view withholds it alone (VIEW-83).
 pub(crate) fn readable(
     binding: &Binding,
     labels: &LabelStore,
     clearance: &commonfabric_core_kernel::Clearance,
 ) -> Option<()> {
     let class = match &binding.source {
-        Source::Value(value) => value.label,
+        Source::Value(_) => return Some(()),
         Source::Instance(edge) => edge.label,
         Source::Verb(edge) => edge.target.label,
         _ => return None,

@@ -639,8 +639,8 @@ impl Runner<'_> {
 
     /// Renders the view of every instance that computes a style, for each
     /// session that can read it, and reports a declaration that no style can
-    /// hold. On a server, such a view shows nothing, which a test that reads
-    /// only outputs would miss. This runs no rule and starts no request.
+    /// hold. A page goes on without such a style, which a test that reads only
+    /// outputs would miss. This runs no rule and starts no request.
     pub(super) fn check_styles(&mut self) -> Result<()> {
         for index in 0..self.instances.len() {
             let computed = self.instances[index]
@@ -724,16 +724,18 @@ impl Runner<'_> {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let hit = hit.ok_or_else(|| format!("control not found; received [{}]", visible()))?;
         let RenderedControl {
             tag,
             template,
             attributes,
+            role,
             events,
             row,
             name,
             presses,
             ..
-        } = hit.ok_or_else(|| format!("control not found; received [{}]", visible()))?;
+        } = hit;
         if matches!(action, Activation::Lacks) || found.next().is_some() {
             return Err(format!(
                 "unexpected or ambiguous control; received [{}]",
@@ -834,6 +836,17 @@ impl Runner<'_> {
                 }
             }
             return Ok(outcome);
+        }
+        // A control whose value its viewer may not see takes no input (VIEW-83).
+        let entered = matches!(role.as_str(), "textbox" | "combobox") || tag == "cf-checkbox";
+        for property in ["value", "checked"] {
+            if entered
+                && attributes.contains_key(&Text::from(property))
+                && *tree.attribute(hit, property)?.1.value
+                    == Value::Reason(commonfabric_core_ir::plan::UnavailableReason::Refused)
+            {
+                return Ok(None);
+            }
         }
         let send = tag == "cf-message-input" && events.contains_key(&Text::from("cf-send"));
         let draft = if send {

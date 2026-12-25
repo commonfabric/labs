@@ -31,5 +31,6 @@ export {
   type ComponentBindingRegistry,
   type HandleRead,
   TrustedValue,
+  UnavailableValue,
 } from "./sinks.ts";
 export { isUrlParameter, type UrlParameters } from "./url-parameter.ts";

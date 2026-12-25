@@ -496,6 +496,10 @@ impl<'a> Library<'a> {
             let mut fields = PlanTable::new();
             for (&field, value) in &row.fields {
                 let ty = &parent.relations[&key.relation].fields[&field].ty;
+                // A view withholds this value, so no member shows it.
+                if !crate::cfc::has_evidence(evaluator.world, ty, &value.label, labels)? {
+                    continue;
+                }
                 fields.insert(
                     field,
                     crate::cfc::project_field(
@@ -683,9 +687,10 @@ impl render::Snapshot for Library<'_> {
             {
                 for (&id, field) in &row.fields {
                     let ty = &relation.fields.get(&id).ok_or(Refusal::InvalidInput)?.ty;
-                    // A value that the row lacks fails only where it is used.
-                    if !field.failed() && !valid_input(plan, ty, field) {
-                        return Err(Refusal::InvalidInput);
+                    // A field can be withheld from this reader (VIEW-83), and the
+                    // row can lack a value, which fails only where it is used.
+                    if !(ty.optional && *field.value == Value::Undefined) {
+                        crate::eval::types::check_bound(plan, ty.ty, field, None, true)?;
                     }
                 }
                 for value in row.fields.values() {

@@ -7,6 +7,7 @@ import { TrustedValue } from "../src/mod.ts";
 import {
   elementAttributes,
   safeUrl,
+  UnavailableValue,
   writeAttribute,
 } from "../src/render/sinks.ts";
 import {
@@ -1105,6 +1106,34 @@ describe("sinks", () => {
     expect(() => decodeServerMessage(bytes)).toThrow(
       "Invalid installation history",
     );
+  });
+
+  it("says that a text is withheld and leaves an attribute at its default", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("p", [{ kind: "Hole", hole: 0 }], [["title", {
+          kind: "Hole",
+          hole: 1,
+        }]]),
+        [{ kind: "Text" }, { kind: "Attribute" }],
+      ),
+    );
+    renderer.apply([mount(1, 1)]);
+    const [paragraph] = root.elements("p");
+    const cases: [unknown, string][] = [
+      ["refused", "refused"],
+      [new UnavailableValue("refused"), "Not shown to you"],
+      [new UnavailableValue("error"), ""],
+      ["9 euros", "9 euros"],
+      [undefined, ""],
+    ];
+    for (const [value, text] of cases) {
+      expect(renderer.apply([setHole(1, 0, value)])).toEqual([]);
+      expect(paragraph.textContent).toBe(text);
+      expect(paragraph.attributes.has("title")).toBe(false);
+    }
   });
 
   it("requires an actual trusted marker for the policy named by the sink", () => {

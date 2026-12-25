@@ -686,7 +686,14 @@ computation never receives an unavailable value as if it were data.
   the request for pending, of the source for syncing, and of the refused
   value for refused. A reason a viewer may not learn is delivered to that
   viewer as refused, with no kind and no message. A guard's answer carries
-  the label of the value it asks about, whether or not there is a value.
+  the label of the value it asks about, whether or not there is a value. A
+  stored field that the viewer may not read is the exception. The view
+  observes the label of the place that holds the field, such as the row, and
+  not the label or the state of the field. Only that viewer can read the
+  reason, which is the same for every value of the field and where the field
+  is absent or failed. The row stays, unless a filter needs the field
+  (VIEW-82). A mounted child that receives the field as an input stays too,
+  and the input is refused in the child's own expressions.
 - **VIEW-84.** A handler is not run while its event, or a state input that
   its code uses, is unavailable. Its event is refused, with the reason and
   the input named as LABEL-50 allows. An input that the handler's state type
