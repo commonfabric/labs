@@ -950,7 +950,7 @@ for (const restart of [false, true]) {
         interface List { a: Principal; b: Principal; c: Principal; address: Default<string, "">; given: Default<string, ""> }
         const created = handler<{root:string;subjects:{role:string;subject:Principal}[];bindings?:{id:number;value:string}[]}, List>((event, state) => {
           state.address = event.root;
-          state.given = (event.bindings ?? []).map((b) => b.id + "=" + b.value).join();
+          state.given = (event.bindings ?? []).map((b) => \`\${b.id}=\${b.value}\`).join();
         });
         export default pattern((s: PatternState<List>) => ({
           created: created(s),
