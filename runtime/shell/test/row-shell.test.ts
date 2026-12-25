@@ -1835,6 +1835,44 @@ describe("Row shell browser", () => {
     expect(page.logs).toEqual([]);
   });
 
+  it("ends the invitation when a join fails after its expiry (SHARE-27)", async () => {
+    using page = browser(link + "#" + fragment);
+    const { client, terms } = invitations();
+    await bootRowShell({
+      preview: () => Promise.resolve({ ...terms, expires: 500n }),
+      join: () => Promise.reject(new Error("Refused")),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    const join = joinButton(page.body, "Join")!;
+    await joinButton(page.body, "Preview invitation")!
+      .onclick!({ isTrusted: true });
+    expect(page.session.size).toBe(1);
+    await join.onclick!({ isTrusted: true });
+    expect(page.session.size).toBe(0);
+    expect(joinButton(page.body, "Join")).toBeUndefined();
+    expect(page.body.children.map((node) => node.textContent)).toContain(
+      "Invitation ended. Ask for a new one.",
+    );
+  });
+
+  it("opens the invitation again when the browser brings the join page back", async () => {
+    // The pages of earlier cases still listen, and do so only once.
+    globalThis.dispatchEvent(new Event("pagehide"));
+    using page = browser(link + "#" + fragment);
+    globalThis.dispatchEvent(new Event("pageshow"));
+    let reloads = 0;
+    Object.assign(page.location, { reload: () => reloads++ });
+    await bootRowShell(invitations().client, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    expect(reloads).toBe(0);
+    globalThis.dispatchEvent(new Event("pagehide"));
+    globalThis.dispatchEvent(new Event("pageshow"));
+    expect(reloads).toBe(1);
+    expect(page.session.size).toBe(1);
+  });
+
   it("refuses path, query, duplicate and short secrets without starting a session", () => {
     for (
       const url of [

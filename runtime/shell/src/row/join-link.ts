@@ -82,6 +82,7 @@ function invitation(
   client: InvitationClient,
   keep: (until: number) => void,
   forget: () => void,
+  ended: () => boolean,
   instance?: string,
 ) {
   let active = true;
@@ -107,6 +108,7 @@ function invitation(
   return {
     address,
     cancel,
+    ended,
     release,
     async preview() {
       const request = begin();
@@ -233,6 +235,7 @@ export function consumeRowJoin(
     client,
     keep,
     () => storage.removeItem(pendingKey),
+    () => Date.now() >= until,
     instance ?? undefined,
   );
 }
@@ -261,7 +264,13 @@ export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
     join,
     cancel,
   );
-  globalThis.addEventListener("pagehide", link.release, { once: true });
+  globalThis.addEventListener("pagehide", () => {
+    link.release();
+    // A page that the browser brings back has no secret, but the tab has a copy.
+    globalThis.addEventListener("pageshow", () => {
+      if (join.isConnected) location.reload();
+    }, { once: true });
+  }, { once: true });
   function finish(status: string) {
     link!.cancel();
     details.textContent = status;
@@ -275,12 +284,20 @@ export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
     problem.textContent = "";
     preview.disabled = join.disabled = true;
   }
-  /** Says that a request failed, and lets the person repeat it. */
+  /**
+   * Says that a request failed, and lets the person repeat it. The server's
+   * refusal is the same for every cause, so only the time can end the link.
+   */
   function fail() {
     // The person can dismiss the invitation during a preview.
     if (!join.isConnected) return;
-    problem.textContent = "Invitation unavailable. Your connection may have " +
-      "failed, or the invitation has ended. You can try again.";
+    if (link!.ended()) {
+      return finish("Invitation ended. Ask for a new one.");
+    }
+    problem.textContent =
+      "Invitation unavailable. It may have ended, or your " +
+      "connection may have failed. If trying again does not help, ask for a " +
+      "new invitation.";
     preview.disabled = join.disabled = cancel.disabled = false;
   }
   cancel.onclick = () => finish("Invitation dismissed");

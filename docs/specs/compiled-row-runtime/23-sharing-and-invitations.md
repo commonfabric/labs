@@ -161,8 +161,9 @@ once, and every page that reads it reads it the same way.
   whichever ends first. The shell reads that copy only on a `/join` page
   that has no query and no fragment, and any other start of the shell in
   the tab removes it. A preview or a join that fails, for example because
-  the network is lost, is none of these ends: the page says that it failed,
-  keeps the link, and lets the person try again.
+  the network is lost, is none of these ends: the page says that it failed
+  and that the invitation may have ended, keeps the link, and lets the person
+  try again.
 - **SHARE-28.** A _carrier_ is a page or server on another origin, such as
   a link domain, that brings a person from a join link to where it is
   redeemed. It is a receiver (SHARE-27), so a messaging app that adds its
