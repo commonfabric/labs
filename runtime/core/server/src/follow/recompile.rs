@@ -29,7 +29,7 @@ const WAITS: [Duration; 3] = [
 
 /// A rule about proposals or a setting of the operator would no longer apply
 /// after the replacement, until LABEL-126 is built.
-const NAMED: &str = "This server names the plan by its hash, and the new plan has another one";
+const NAMED: &str = "a setting or rule of this server names it by its hash";
 
 /// What the bundle of a plan gives, or why it gives no plan.
 type Compiled = Result<(CompileRequest, Box<CompiledPlan>), String>;
@@ -344,11 +344,12 @@ fn finish(
             Ok(Some(()))
         }
         Err(declined) => {
-            // The reason can quote the source, so only the space keeps it.
-            log_error(
-                &plan,
-                "stays as it is: its source gives no plan to replace it",
-            );
+            // Another reason can quote the source, so only the space keeps it.
+            let reason = match declined.reason.as_str() {
+                NAMED => NAMED,
+                _ => "its source gives no plan to replace it",
+            };
+            log_error(&plan, format!("stays as it is: {reason}"));
             if !declined.for_now {
                 let mut entry = last(live, &running)?;
                 entry.refused = Some(declined.reason);

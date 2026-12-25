@@ -519,7 +519,7 @@ async fn a_plan_that_a_setting_names_by_its_hash_stays() {
     let mut desk = desk.restart_after(configure).await;
     desk.withheld(&app).await;
     let reason = ended(&desk, &app).await.refused.unwrap();
-    assert!(reason.contains("names the plan by its hash"), "{reason}");
+    assert!(reason.contains("names it by its hash"), "{reason}");
     desk.withheld(&app).await;
     desk.works(&root, 0).await;
     desk.server.stop().await;

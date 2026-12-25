@@ -368,7 +368,9 @@ source with the plan.
   - A setting of the operator (CLIENT-70) and the server's own rules for agent
     proposals (EFFECT-54) can apply to a plan by its hash, or to one that it
     links. The server then keeps the old plan, refused or outdated, unless a
-    setting or such a rule names the new plan too.
+    setting or such a rule names the new plan too, and its log says so. This
+    case ends with the settings and these rules, which the changes 7.3, 11.6a
+    and 11.6b of [this plan](../../plans/runtime-layers/README.md) remove.
   - The replacement map of a deprecated lineage names the release's plan
     (FOLLOW-57). A space whose plan the server has replaced does not take the
     lineage that the map names.
