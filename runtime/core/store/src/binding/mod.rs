@@ -3022,7 +3022,7 @@ impl Snapshot<'_> {
         }
         let sites = self.db.query(
             "SELECT definition,idx FROM directory_text_sites JOIN search_formats USING(idx)
-             WHERE ready=0 AND substr(definition,1,32)=?",
+             WHERE ready IN (0,-2) AND substr(definition,1,32)=?",
             [lineage],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;

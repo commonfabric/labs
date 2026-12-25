@@ -115,17 +115,26 @@ fn last_number(db: &Database) -> Result<i64> {
 
 impl Store {
     /// Starts to build `index` in turns. A build that goes on already is left
-    /// as it is.
-    pub fn build_text_index(&mut self, index: Index, definition: &[u8], relation: RelationKey) {
-        Arc::make_mut(&mut self.text_builds)
-            .entry(index.id)
-            .or_insert_with(|| Build {
-                index,
-                definition: definition.into(),
-                relation,
-                phase: Phase::Clear,
-                rows: Build::FIRST_ROWS,
-            });
+    /// as it is. From here on every reader sees that the index is not ready.
+    pub fn build_text_index(
+        &mut self,
+        index: Index,
+        definition: &[u8],
+        relation: RelationKey,
+    ) -> Result<()> {
+        if self.text_builds.contains_key(&index.id) {
+            return Ok(());
+        }
+        let mut build = Build {
+            index,
+            definition: definition.into(),
+            relation,
+            phase: Phase::Clear,
+            rows: Build::FIRST_ROWS,
+        };
+        build.phase = self.clear_text_build(&build)?;
+        Arc::make_mut(&mut self.text_builds).insert(index.id, build);
+        Ok(())
     }
 
     /// The indexes that are being built.
@@ -160,7 +169,7 @@ impl Store {
     ) -> Result<bool> {
         let start = Instant::now();
         let step = match &build.phase {
-            Phase::Clear => self.clear_text_build(&build),
+            Phase::Clear => self.clear_text_build(&build).map(Some),
             Phase::Number { after, end } => self.write(|w| {
                 let after = w.number_text_rows(build.relation, after, build.index, build.rows)?;
                 Ok(Some(match after {
@@ -210,14 +219,14 @@ impl Store {
 
     /// Clears what an interrupted build left, and then reserves the numbers of
     /// the rows that the list holds now.
-    fn clear_text_build(&mut self, build: &Build) -> Result<Option<Phase>> {
+    fn clear_text_build(&mut self, build: &Build) -> Result<Phase> {
         if !self.reset_text_site(build.index.id)? {
-            return Ok(Some(Phase::Clear));
+            return Ok(Phase::Clear);
         }
         self.write(|w| {
             w.prepare_text_site(build.index, &build.definition)?;
             let end = w.reserve_text_numbers(build.relation)?;
-            Ok(Some(Phase::Number { after: vec![], end }))
+            Ok(Phase::Number { after: vec![], end })
         })
     }
 
@@ -288,7 +297,7 @@ impl Writer<'_> {
             // The storage of an interrupted build is of no use to anybody.
             let unfinished = self.write_op(|db| {
                 db.query(
-                    "SELECT ready=0 FROM search_formats WHERE idx=?",
+                    "SELECT ready IN (0,-2) FROM search_formats WHERE idx=?",
                     [index.id],
                     |r| r.get::<_, bool>(0),
                 )
