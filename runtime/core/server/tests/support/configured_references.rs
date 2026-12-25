@@ -550,9 +550,13 @@ struct OwnOffer {
 
 impl OwnOffer {
     async fn new() -> Self {
+        Self::of(CHAT).await
+    }
+
+    async fn of(chat: &str) -> Self {
         let mut room = Room::new().await;
         let source = changed(
-            &format!("{TYPES}{CHAT}"),
+            &format!("{TYPES}{chat}"),
             &[
                 (
                     "type State = {",
@@ -822,7 +826,21 @@ async fn an_offer_from_before_an_unfit_change_cannot_be_opened() {
 /// and an offer that no longer gives a pattern. It keeps both.
 #[tokio::test]
 async fn an_older_chat_keeps_an_offer_and_a_later_field_that_it_does_not_write() {
-    let mut own = OwnOffer::new().await;
+    // A list that refers to the entries would stop the save, which adds a field to them.
+    let parts = [
+        (";opened:", "};\nconst install"),
+        ("    if (name===\"now\")", "});\nconst done"),
+        ("const done =", "const rename"),
+        ("const open =", "export const Page"),
+        (" open:open(s),", "\n    names:"),
+        ("    titles:", "    [UI]:"),
+    ];
+    let chat = parts.iter().fold(CHAT.to_owned(), |text, (from, to)| {
+        let start = text.find(from).unwrap();
+        let end = start + text[start..].find(to).unwrap();
+        [&text[..start], &text[end..]].concat()
+    });
+    let mut own = OwnOffer::of(&chat).await;
     let n = own.room.next();
     let copy = vec![("name", Argument::Text("copy".into()))];
     call(&mut own.room.owner, own.sender, "send", n, copy).await;
