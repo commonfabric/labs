@@ -379,7 +379,10 @@ pub struct Kit {
     pub broken: Mutex<bool>,
     /// Whether the provider, once open, says it is not reachable.
     pub unreachable: Mutex<bool>,
+    /// What happens each time a session opens the provider.
+    pub on_open: Mutex<Option<Box<dyn Fn() + Send>>>,
     pub instances: AtomicUsize,
+    pub closed: AtomicUsize,
     in_flight: AtomicUsize,
     order: AtomicUsize,
     changed: Notify,
@@ -431,6 +434,9 @@ impl Provider for KitInstance {
                     message: "The kit's provider does not open.".into(),
                     detail: Some("the operator's detail of the provider".into()),
                 });
+            }
+            if let Some(happens) = &*self.0.on_open.lock().unwrap() {
+                happens();
             }
             self.0.openings.lock().unwrap().push((
                 opening.session.clone(),
@@ -608,7 +614,9 @@ impl Provider for KitInstance {
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
+        Box::pin(async {
+            self.0.closed.fetch_add(1, Ordering::SeqCst);
+        })
     }
 }
 
@@ -812,6 +820,7 @@ pub fn profile() -> Profile {
         attachments: None,
         idle_ms: None,
         pending_ms: None,
+        child_runs_at_once: None,
     }
 }
 
