@@ -1028,18 +1028,18 @@ impl Runner<'_> {
             views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
             let mut evaluator = snapshot();
             evaluator.query_bindings = Some(&inputs);
-            if let Err(error) = views::check(
+            views::check(
                 evaluator,
                 &request,
                 snap.display.clone(),
                 &image,
                 &mut self.labels,
-            ) {
-                let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
-                return Err(match refused_style(&plan, &delivered, view) {
-                    Some(declaration) => format!("{REFUSED_STYLE} `{declaration}`"),
-                    None => format!("display refused: {error:?}"),
-                });
+            )
+            .map_err(|error| format!("display refused: {error:?}"))?;
+            // A page goes on without such a style, and a test names it.
+            let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
+            if let Some(declaration) = refused_style(&plan, &delivered, view) {
+                return Err(format!("{REFUSED_STYLE} `{declaration}`"));
             }
         } else {
             read(view, None)
@@ -2762,7 +2762,7 @@ export const check = test("read a code", t => {
     // A viewer who may not read the code is told the same in both cases
     // (VIEW-83).
     let refused = [3, 4].map(|step| runner.step(&test.steps[step].action).unwrap_err());
-    assert_eq!(refused, ["query refused: Refused"; 2]);
+    assert_eq!(refused, ["Refused"; 2]);
     for step in [5, 6] {
         runner.step(&test.steps[step].action).unwrap();
     }

@@ -82,6 +82,10 @@ impl Machine<'_, '_, '_> {
         };
         #[cfg(target_arch = "wasm32")]
         let current = self.read_field(row, *field, link)?;
+        if current.withheld() {
+            self.operand(&current.label)?;
+            return Err(Failure::unavailable(UnavailableReason::Refused));
+        }
         let Value::Text(text) = &*current.value else {
             return Err(Failure::invalid_value());
         };

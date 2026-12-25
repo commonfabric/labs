@@ -2587,7 +2587,7 @@ fn the_browser_core_draws_a_partly_hidden_page_as_the_engine_does() -> HostResul
         panic!("expected a baseline")
     };
     assert!(first_drawing::redacts(&first.rows, &viewer));
-    assert!(first_drawing::withholds_an_address(&first.rows));
+    assert_eq!(first_drawing::withheld(&first.rows), 1);
     assert!(first.changes.is_some());
     first_drawing::check(&ServerMessage::First(first).encode()?);
     Ok(())

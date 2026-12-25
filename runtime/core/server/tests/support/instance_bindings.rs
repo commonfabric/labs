@@ -113,6 +113,30 @@ pub(super) async fn instance(
     (target.0, id.as_slice().try_into().unwrap())
 }
 
+/// Makes the root of a space that `save_first` created with one. The queue of
+/// the space draws the pages of its root, also if they show instances.
+pub(super) async fn root_instance(
+    owner: &mut Socket,
+    target: Space,
+    lock: &PlanLock,
+    n: u8,
+) -> Space {
+    let lineage = hex::decode(&lock.lineage).unwrap();
+    let args = [
+        (1, Value::Bytes(lineage)),
+        (2, Value::Record(Default::default())),
+        (3, Value::Bool(true)),
+    ];
+    let args = arguments(&args.into()).unwrap();
+    let mut request = event(target, 2, SpaceVerbId::Instantiate, args, None);
+    request.client_event_id = vec![n; 32];
+    let reply = invoke_when_free(owner, request).await;
+    let Value::Bytes(id) = result(&reply) else {
+        panic!("{reply:?}")
+    };
+    (target.0, id.as_slice().try_into().unwrap())
+}
+
 /// Sends an event again for as long as another turn holds a provider's space.
 /// The server says when.
 async fn invoke_when_free(owner: &mut Socket, request: EventMessage) -> FrameMessage {
@@ -738,10 +762,11 @@ async fn a_page_that_reconnects_follows_who_is_in_the_team() {
     let roster = card.exports.active["input:entry#Page.team"];
     bind_input(&mut owner, target, app.1, roster, 13, team(1)).await;
     bind_title(&mut owner, target, app.1, &card, 14, text("secret")).await;
-    assert!(matches!(
-        resumed(&server, 2, app, &card, held).await,
-        ServerMessage::Refusal(_)
-    ));
+    let left = resumed(&server, 2, app, &card, held).await;
+    let changes = !matches!(left, ServerMessage::First(_));
+    let rows = delivered(left);
+    assert!(withholds(&rows, changes));
+    assert!(!contains_value(&rows, text("secret")));
 
     bind_title(&mut owner, target, app.1, &card, 15, text("new title")).await;
     bind_input(&mut owner, target, app.1, roster, 16, team(2)).await;
@@ -781,7 +806,7 @@ async fn a_read_only_field_requires_both_the_edge_and_provider_clauses() {
     assert_eq!(labels.len(), 1);
     assert_eq!(labels[0].confidentiality.len(), 2);
     for viewer in [2, 3] {
-        assert!(matches!(link.read(viewer).await, ServerMessage::Refusal(_)));
+        assert_withheld(link.read(viewer).await, "bound");
     }
     link.server.stop().await;
 }
@@ -808,7 +833,7 @@ async fn a_read_only_field_preserves_the_reference_label() {
         panic!("Expected a field update")
     };
     assert_value(&update.deltas[0].delta, text("updated"));
-    assert!(matches!(link.read(2).await, ServerMessage::Refusal(_)));
+    assert_withheld(link.read(2).await, "updated");
     link.server.stop().await;
 }
 
@@ -861,19 +886,13 @@ async fn a_direct_instance_export_recovers_with_its_providers_field() {
     .await;
     assert_value(&first.rows, text("bound"));
     assert_eq!(bound_labels(&first), &[alice()]);
-    assert!(matches!(
-        open(&link.server, 2, app, &page).await,
-        ServerMessage::Refusal(_)
-    ));
+    assert_withheld(open(&link.server, 2, app, &page).await, "bound");
     let mut writer = link.writer().await;
     link.write(&mut writer, 17, "entry#rename").await;
     assert_value(&direct_delta(&mut reader).await, text("updated"));
     link.write(&mut writer, 18, "entry#clear").await;
-    assert_removed(&direct_delta(&mut reader).await);
-    assert!(matches!(
-        open(&link.server, 1, app, &page).await,
-        ServerMessage::Refusal(_)
-    ));
+    assert_withdrawn(&direct_delta(&mut reader).await);
+    assert_withheld(open(&link.server, 1, app, &page).await, "updated");
     link.write(&mut writer, 19, "entry#rename").await;
     assert_value(&direct_delta(&mut reader).await, text("updated"));
     shows(open(&link.server, 1, app, &page).await, "updated");
@@ -1944,6 +1963,11 @@ async fn a_linked_field_has_the_readers_that_its_pattern_declares() {
             let case = format!("{items}, private instance {private}, person {person}");
             let answer = open(&test.server, person, test.linked, &test.reader).await;
             assert_eq!(gives(&answer, "item"), reads, "{case}: {answer:?}");
+            // The page of somebody who may not read the value says so.
+            let ServerMessage::First(first) = answer else {
+                panic!("{case}: {answer:?}")
+            };
+            assert_eq!(withholds(&first.rows, false), !reads, "{case}");
             let mut socket = test.server.connect(person).await;
             let call = unit_event(&mut socket, test.linked, "copy", 20 + person).await;
             let reply = invoke(&mut socket, call).await;
@@ -2015,7 +2039,7 @@ async fn an_open_page_loses_a_linked_field_with_the_role_that_reads_it() {
         let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
         let mut deltas = frame.deltas.iter().map(|d| &d.delta);
         assert!(!deltas.clone().any(|d| contains_value(d, text("item"))));
-        if !ended.is_empty() || deltas.any(|d| removes(d)) {
+        if !ended.is_empty() || deltas.any(|d| removes(d) || withholds(d, true)) {
             break;
         }
     }
@@ -2220,7 +2244,13 @@ async fn a_private_root_publishes_only_to_its_reader() {
     let page = pattern(&mut owner, target, SPACE_WISH, 3).await;
     let app = instance(&mut owner, target, &page, 4, &[]).await;
     shows(open(&server, 1, app, &page).await, "Alice only");
-    shows(open(&server, 2, app, &page).await, "missing");
+    // This is not the same as no title, so the page does not say "missing" (LANG-114).
+    let ServerMessage::First(other) = open(&server, 2, app, &page).await else {
+        panic!("the page opens without the title")
+    };
+    for title in ["Alice only", "missing"] {
+        assert!(!contains_value(&other.rows, text(title)), "{title}");
+    }
     server.stop().await;
 }
 
@@ -2891,12 +2921,18 @@ async fn check_team_withdrawal(replacement: Value) {
     shows(ServerMessage::decode(&bytes).unwrap(), "sibling");
 
     let roster = card.exports.active["input:entry#Page.team"];
+    let nobody = replacement == Value::Array(vec![]);
     bind_input(&mut owner, target, app.1, roster, 14, replacement).await;
-    assert_removed(&only_delta(&mut reader, 1).await);
-    assert!(matches!(
-        open(&server, 2, app, &card).await,
-        ServerMessage::Refusal(_)
-    ));
+    let update = only_delta(&mut reader, 1).await;
+    let opened = open(&server, 2, app, &card).await;
+    if nobody {
+        // Without a member the role names no readers, and the page is not there.
+        assert_removed(&update);
+        assert!(matches!(opened, ServerMessage::Refusal(_)));
+    } else {
+        assert_withdrawn(&update);
+        assert_withheld(opened, "protected");
+    }
     bind_title(&mut owner, target, app.1, &card, 15, text("new title")).await;
     bind_title(&mut owner, target, sibling.1, &card, 16, text("updated")).await;
     assert_value(&only_delta(&mut reader, view).await, text("updated"));
@@ -2923,9 +2959,16 @@ async fn check_provider_withdrawal(source: &str, bindings: &[(&str, Value)]) {
     shows(ServerMessage::decode(&bytes).unwrap(), "original");
     let private = Value::Record([(1, text("hidden")), (2, Value::Int(class.into()))].into());
     bind_title(&mut owner, target, provider.1, &card, 13, private).await;
-    assert_both_pages(&mut reader, view, None).await;
+    assert_both_pages(&mut reader, view, |_, delta| {
+        assert_withdrawn(delta);
+        assert!(!contains_value(delta, text("hidden")));
+    })
+    .await;
     bind_title(&mut owner, target, provider.1, &card, 14, text("restored")).await;
-    assert_both_pages(&mut reader, view, Some("restored")).await;
+    assert_both_pages(&mut reader, view, |_, delta| {
+        assert_value(delta, text("restored"));
+    })
+    .await;
     result(
         &invoke(
             &mut owner,
@@ -2933,11 +2976,19 @@ async fn check_provider_withdrawal(source: &str, bindings: &[(&str, Value)]) {
         )
         .await,
     );
-    assert_both_pages(&mut reader, view, None).await;
+    // The provider's own page is gone. The other page goes on without its value.
+    assert_both_pages(&mut reader, view, |page, delta| {
+        if page == view {
+            assert_removed(delta);
+        } else {
+            assert_withdrawn(delta);
+        }
+    })
+    .await;
     server.stop().await;
 }
 
-async fn assert_both_pages(reader: &mut Socket, provider: u32, expected: Option<&str>) {
+async fn assert_both_pages(reader: &mut Socket, provider: u32, expected: impl Fn(u32, &[u8])) {
     let ServerMessage::Frame(frame) = ServerMessage::decode(&receive(reader).await).unwrap() else {
         panic!("Expected both subscriptions to update")
     };
@@ -2945,10 +2996,7 @@ async fn assert_both_pages(reader: &mut Socket, provider: u32, expected: Option<
     subscriptions.sort_unstable();
     assert_eq!(subscriptions, [1, provider]);
     for delta in frame.deltas {
-        match expected {
-            Some(title) => assert_value(&delta.delta, text(title)),
-            None => assert_removed(&delta.delta),
-        }
+        expected(delta.sub_id, &delta.delta);
     }
 }
 
@@ -2993,7 +3041,51 @@ pub(super) async fn bind_input(
 }
 
 fn assert_removed(delta: &[u8]) {
-    assert!(removes(delta));
+    assert!(removes(delta), "{}", edits(delta));
+}
+
+fn edits(delta: &[u8]) -> String {
+    format!(
+        "{:?}",
+        commonfabric_core_protocol::payload::decode_projection(delta, true)
+    )
+}
+
+fn assert_withdrawn(delta: &[u8]) {
+    assert!(withholds(delta, true), "{}", edits(delta));
+}
+
+/// Whether rows say that a value is withheld from their reader.
+pub(super) fn withholds(rows: &[u8], delta: bool) -> bool {
+    use commonfabric_core_ir::plan::UnavailableReason::Refused;
+    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+    let edits = decode_projection(rows, delta).unwrap();
+    edits.values().flatten().any(|edit| match edit {
+        Edit::Update { fields, .. } => fields
+            .values()
+            .flatten()
+            .any(|field| field.reason == Some(Refused) && field.value.is_none()),
+        _ => false,
+    })
+}
+
+/// A page opens for a reader who may not read `value`, and says that it is
+/// withheld (VIEW-83).
+pub(super) fn assert_withheld(reply: ServerMessage, value: &str) {
+    let ServerMessage::First(first) = reply else {
+        panic!("{value} refuses the page: {reply:?}")
+    };
+    assert!(withholds(&first.rows, false), "{:?}", first.rows);
+    let wide: Vec<_> = value.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for part in [
+        &first.rows,
+        &first.support_rows,
+        &first.dictionaries.identifiers,
+    ] {
+        for bytes in [&wide[..], value.as_bytes()] {
+            assert!(!part.windows(bytes.len()).any(|at| at == bytes));
+        }
+    }
 }
 
 #[tokio::test]
@@ -3133,10 +3225,7 @@ export const Page = pattern((s:PatternState<{name:string}>):{title:Confidential<
     let provider = instance(&mut owner, target, &card, 12, &[("name", text("Alice"))]).await;
     let (app, page) = direct(&mut owner, target, provider).await;
     shows(open(&server, 1, app, &page).await, "Alice only");
-    assert!(matches!(
-        open(&server, 2, app, &page).await,
-        ServerMessage::Refusal(_)
-    ));
+    assert_withheld(open(&server, 2, app, &page).await, "Alice");
     server.stop().await;
 }
 
@@ -3783,10 +3872,7 @@ export const Page = pattern(({page}:PatternState<State>):{title:Confidential<str
     let (app, installed) = direct(&mut owner, space, wrapped).await;
     shows(open(&server, 2, page, &source).await, "public");
     shows(open(&server, 1, app, &installed).await, "public restricted");
-    assert!(matches!(
-        open(&server, 2, app, &installed).await,
-        ServerMessage::Refusal(_)
-    ));
+    assert_withheld(open(&server, 2, app, &installed).await, "public");
     server.stop().await;
 }
 
@@ -4061,13 +4147,8 @@ export const Page=pattern((s:PatternState<{items:{title:string}[];title:string}>
     bind_title(&mut owner, other, remote.1, &board, 8, text("two")).await;
     assert_value(&direct_delta(&mut reader).await, text("two"));
     commit(&mut owner, other, 9, SpaceVerb::Revoke(person(2))).await;
-    let (frame, ended) = FrameMessage::decode_batch(&receive(&mut reader).await).unwrap();
-    assert!(frame.deltas.is_empty());
-    assert_eq!(ended.len(), 1);
-    assert!(matches!(
-        open(&server, 2, app, &page).await,
-        ServerMessage::Refusal(_)
-    ));
+    assert_withdrawn(&direct_delta(&mut reader).await);
+    assert_withheld(open(&server, 2, app, &page).await, "two");
     commit(
         &mut owner,
         other,
@@ -4268,16 +4349,13 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>,title:string
         SpaceVerb::Grant(person(2), Role::Sender),
     )
     .await;
-    let (frame, ended) = FrameMessage::decode_batch(&receive(&mut second).await).unwrap();
+    // A person who may only send does not get the result, and keeps the page.
+    let withdrawn = direct_delta(&mut second).await;
+    assert_withdrawn(&withdrawn);
+    assert!(!contains_value(&withdrawn, text("one A")));
     assert_value(&direct_delta(&mut watcher).await, text("private"));
     shows(open(&server, 2, optional, &gate).await, "private");
-    assert!(frame.deltas.is_empty());
-    assert_eq!(ended.len(), 1);
-    assert_eq!(ended[0].sub_id, 1);
-    assert!(matches!(
-        open(&server, 2, app, &page).await,
-        ServerMessage::Refusal(_)
-    ));
+    assert_withheld(open(&server, 2, app, &page).await, "one A");
     commit(
         &mut owner,
         other,
@@ -4823,18 +4901,16 @@ async fn revocation_withdraws_open_views_of_the_source() {
     commit(&mut owner, far, 40, SpaceVerb::Revoke(person(2))).await;
     for (n, app, lock, reader) in &mut readers {
         let withdrawn = until(reader, |frame, ended| {
-            ended != 0 || frame.deltas.iter().any(|d| removes(&d.delta))
+            let mut deltas = frame.deltas.iter();
+            ended != 0 || deltas.any(|d| removes(&d.delta) || withholds(&d.delta, true))
         });
         tokio::time::timeout(std::time::Duration::from_secs(8), withdrawn)
             .await
             .unwrap_or_else(|_| panic!("view {n} kept its old value"));
-        assert!(
-            matches!(
-                open(&server, 2, *app, lock).await,
-                ServerMessage::Refusal(_)
-            ),
-            "view {n}"
-        );
+        match open(&server, 2, *app, lock).await {
+            ServerMessage::Refusal(_) => {}
+            page => assert_withheld(page, "old"),
+        }
     }
     let grant = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut owner, far, 41, grant).await;

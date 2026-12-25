@@ -1482,7 +1482,7 @@ fn a_principal_binding_cannot_replace_a_transformation_clause() {
     let tests = report["tests"].as_array().unwrap();
     assert_eq!(tests.len(), 2);
     for test in tests {
-        assert_eq!(test["failure"]["detail"], "query refused: Refused");
+        assert_eq!(test["failure"]["detail"], "Refused");
     }
 }
 
@@ -2042,15 +2042,67 @@ export const status = test("staff editor", t => {
     let dir = scenario(main, &absent);
     run(dir.path(), &["main.test.ts"], 0);
 
-    // An active private column and a private selector each require clearance.
-    for condition in [r#"myRole() === "reader""#, r#"s.note === "Closed""#] {
+    // A reader gets the section without its private values. A selector that they
+    // may not read withholds the section, so the test goes on to the writer.
+    for (condition, step) in [
+        (r#"myRole() === "reader""#, r#"lin.lacks(field("Note"))"#),
+        (
+            r#"s.note === "Closed""#,
+            r#"sam.sees(field("Note").value, "Draft")"#,
+        ),
+    ] {
         let source = main.replace(r#"myRole() === "writer""#, condition);
         let dir = scenario(&source, test);
         let report: Value =
             serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
         let failure = &report["tests"][0]["failure"];
-        assert_eq!(failure["detail"], "projection refused: Refused", "{report}");
+        assert_eq!(failure["step"], step, "{report}");
+        let detail = failure["detail"].as_str().unwrap();
+        assert!(!["Draft", "Jules"].iter().any(|v| detail.contains(v)));
     }
+}
+
+/// A person cannot fill a control whose value they may not see, whatever role the
+/// control has. The staff can.
+#[test]
+fn a_private_control_takes_input_only_from_who_may_read_it() {
+    let dir = scenario(
+        r#"import {
+  type Confidential, type Default, handler, pattern, type PatternState, type Principal, UI,
+  type UserRole,
+} from "@commonfabric/pattern-language";
+type Staff = readonly [UserRole<"staff">];
+interface State {
+  staff: Principal[];
+  fruit: Confidential<Default<string, "pear">, Staff>;
+  tries: Default<number, 0>;
+}
+const pick = handler<{ value: string }, State>((_, s) => { s.tries += 1; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <p role="group" aria-label="Tries">{s.tries}</p>
+    <select value={s.fruit} onChange={pick(s)}><option value="pear">Pear</option><option value="plum">Plum</option></select>
+    <input role="searchbox" aria-label="Fruit" value={s.fruit} onInput={pick(s)} />
+  </main>,
+}));"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import Board from "./main.tsx";
+export const closed = test("only the staff fills a private control", (t) => {
+  const owner = t.owner("Owner");
+  const sam = t.writer("Sam");
+  const lin = t.writer("Lin");
+  const board = Board({ staff: [sam] });
+  return [
+    lin.fills(control("select", ""), "plum"),
+    lin.fills(control("searchbox", "Fruit"), "fig"),
+    lin.sees(control("group", "Tries").textContent, "0"),
+    sam.fills(control("select", ""), "plum"),
+    sam.fills(control("searchbox", "Fruit"), "fig"),
+    sam.sees(control("group", "Tries").textContent, "2"),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
 }
 
 #[test]
@@ -2099,7 +2151,7 @@ export const team = test("only the roster reads the announcement", t => {
         r#"cam.sees(inbox.announcement, "news")"#,
     ]) {
         assert_eq!(test["failure"]["step"], denied, "{report}");
-        assert_eq!(test["failure"]["detail"], "query refused: Refused");
+        assert_eq!(test["failure"]["detail"], "Refused");
     }
 }
 
@@ -2175,7 +2227,7 @@ export const access = test("transfer the note", t => {
         failure["step"], r#"ben.sees(inbox.note, "hello")"#,
         "{report}"
     );
-    assert_eq!(failure["detail"], "query refused: Refused");
+    assert_eq!(failure["detail"], "Refused");
 }
 
 #[test]

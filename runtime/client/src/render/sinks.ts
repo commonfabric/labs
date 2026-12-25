@@ -1,4 +1,5 @@
 import { isPlainObject } from "@commonfabric/js-values/types";
+import type { GuestUnavailable } from "@commonfabric/pattern-language/guest";
 
 import { refusedDeclaration, writeStyle } from "./css.ts";
 import type { DomElement, DomNode } from "./dom.ts";
@@ -28,6 +29,27 @@ export class TrustedValue {
     ) {
       return value.#text;
     }
+  }
+}
+
+/** Words that the page shows for a value that its reader may not see. */
+export const WITHHELD_TEXT = "Not shown to you";
+
+/**
+ * Stands for a value that is unavailable. Decoders return it instead of a
+ * string, so that a text that reads "refused" stays a text.
+ */
+export class UnavailableValue {
+  readonly #reason: GuestUnavailable;
+
+  /** Constructs an instance from the reason that the core sent. */
+  constructor(reason: GuestUnavailable) {
+    this.#reason = reason;
+  }
+
+  /** Why the value is unavailable. */
+  get reason(): GuestUnavailable {
+    return this.#reason;
   }
 }
 
@@ -383,6 +405,11 @@ function textOrAttributeWriter(
 ): Write {
   if (name === undefined) {
     return (value) => {
+      if (value instanceof UnavailableValue) {
+        const withheld = sink.kind === "Text" && value.reason === "refused";
+        node.textContent = withheld ? WITHHELD_TEXT : "";
+        return true;
+      }
       const text = sink.kind === "Trusted"
         ? TrustedValue.read(value, sink.policy)
         : sink.kind === "Text"

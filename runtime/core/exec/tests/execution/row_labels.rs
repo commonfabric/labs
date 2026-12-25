@@ -2,6 +2,7 @@
 use super::*;
 use commonfabric_core_exec::{
     Reference,
+    availability::Reason,
     eval::{DerivationCounters, QueryOutput},
 };
 use commonfabric_core_ir::identity::Id;
@@ -31,7 +32,7 @@ impl Tasks {
     fn source(functions: &str, list: &str) -> String {
         format!(
             r#"
-import {{generateText, handler, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
+import {{generateText, handler, isRefused, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
 type Kind = {{ type: "plain" }} | {{ type: "marked"; mark: string }};
 {functions}
 interface Task {{ text: string; rank: number; parent?: Task }}
@@ -125,6 +126,10 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     /// Evaluates the list without the tasks that Alice may not read. Returns
     /// it and those tasks.
     pub fn skip(&mut self) -> (QueryOutput, Vec<Id>) {
+        self.skip_in(false)
+    }
+
+    fn skip_in(&mut self, view: bool) -> (QueryOutput, Vec<Id>) {
         let relation = self.relation();
         let query = self.query();
         self.plan.relations.get_mut(&relation).unwrap().allow_skip = true;
@@ -148,8 +153,15 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         );
         evaluator.audit = Some(&audit);
         let mut counts = EvalCounters::default();
-        let output = evaluator.query(query, &[], &mut self.labels, 65536, &mut counts);
-        (output.unwrap(), skipped.into_inner())
+        let labels = &mut self.labels;
+        let output = if view {
+            let output = evaluator.available_query(query, &[], labels, 65536, &mut counts);
+            output.unwrap()
+        } else {
+            let output = evaluator.query(query, &[], labels, 65536, &mut counts);
+            output.unwrap()
+        };
+        (output, skipped.into_inner())
     }
 
     /// Evaluates the list by the shortcuts, by plain interpretation, and by the
@@ -598,6 +610,150 @@ fn a_fault_of_a_view_stays_in_its_row_and_under_the_label_of_the_row() {
         }));
     }
     assert_eq!(shown[0], shown[1]);
+}
+
+fn read_by(user: &str) -> Label {
+    Label {
+        confidentiality: vec![vec![Atom::User(user.into())]],
+        ..PUBLIC
+    }
+}
+
+/// What Alice's page receives for each row of `list`, with the labels. Only Bob
+/// may read the text of the second task, which is `text`, or empty.
+fn shown_without(list: &str, text: Option<&str>) -> (Vec<(Id, Datum)>, LabelDictionary) {
+    let mut tasks = Tasks::new(list);
+    tasks.insert(1, PUBLIC, "b", None);
+    tasks.insert(2, read_by("bob"), text.unwrap_or_default(), None);
+    tasks.insert(3, PUBLIC, "c", None);
+    if text.is_none() {
+        let relation = tasks.relation();
+        let field = FieldId(tasks.lock.fields[&relation.0].active["text"]);
+        let label = tasks.labels.intern(read_by("bob")).unwrap();
+        tasks.world.field_labels.insert((relation, field), label);
+        let id = row_id(2);
+        let row = tasks.world.rows.get_mut(&RowKey { relation, id }).unwrap();
+        row.fields.remove(&field);
+    }
+    let output = tasks.view().unwrap();
+    let rows = output.rows.into_iter();
+    let rows = rows.map(|row| (row.id, row.record)).collect();
+    (rows, tasks.labels)
+}
+
+/// Writes out a value with the label of each of its parts.
+fn labeled(datum: &Datum, labels: &LabelDictionary) -> String {
+    let label = labels.resolve(&datum.label).unwrap();
+    match &*datum.value {
+        Value::Record(fields) => {
+            let field = |(id, value): (&u32, &Datum)| format!("{id}: {}", labeled(value, labels));
+            let fields: Vec<_> = fields.iter().map(field).collect();
+            format!("{fields:?} {label:?}")
+        }
+        value => format!("{value:?} {label:?}"),
+    }
+}
+
+/// The fields of the object that each row of the list shows.
+fn cells(rows: &[(Id, Datum)], field: usize) -> Vec<Datum> {
+    let part = |record: &Datum, field: usize| {
+        let Value::Record(fields) = &*record.value else {
+            panic!("{record:?}")
+        };
+        fields.values().nth(field).unwrap().clone()
+    };
+    let cell = |(_, row): &(Id, Datum)| part(&part(row, 0), field);
+    rows.iter().map(cell).collect()
+}
+
+fn column(rows: &[(Id, Datum)], field: usize) -> Vec<Value> {
+    let cells = cells(rows, field).into_iter();
+    cells.map(|cell| (*cell.value).clone()).collect()
+}
+
+/// VIEW-79. Alice sees that the second task is there, and its rank.
+#[test]
+fn a_view_withholds_only_the_field_that_its_reader_may_not_read() {
+    let withheld = Value::Reason(UnavailableReason::Refused);
+    let number = |n: f64| Value::Number(Number::new(n));
+    let list = "{ list: s.tasks.map((t) => ({ a: t.rank, b: t.text, c: t.text + \"!\" })) }";
+    let (rows, _) = shown_without(list, Some("secret"));
+    assert_eq!(column(&rows, 0), [1.0, 2.0, 3.0].map(number));
+    for (field, texts) in [(1, ["b", "c"]), (2, ["b!", "c!"])] {
+        let [first, last] = texts.map(|text| Value::Text(text.into()));
+        assert_eq!(column(&rows, field), [first, withheld.clone(), last]);
+    }
+}
+
+/// VIEW-83. What Alice receives does not depend on the value, on whether there
+/// is one, or on whether a computation with it fails.
+#[test]
+fn a_withheld_field_looks_the_same_for_every_value() {
+    for list in [
+        "{ list: s.tasks.map((t) => ({ a: t.rank, b: t.text })) }",
+        "{ list: s.tasks.map((t) => ({ a: t.rank, b: t.text === \"x\" ? 1 : 2 })) }",
+        "{ list: s.tasks.map((t) => ({ a: t.rank, b: \"x\".repeat(t.text === \"x\" ? -1 : 1) })) }",
+        "{ list: s.tasks.map((t) => ({ a: isRefused(t.text), b: isUnavailable(t.text) })) }",
+    ] {
+        let page = |text| {
+            let (rows, labels) = shown_without(list, text);
+            let row = |(id, record): &(Id, Datum)| (*id, labeled(record, &labels));
+            rows.iter().map(row).collect::<Vec<_>>()
+        };
+        for text in [Some("x"), Some("")] {
+            assert_eq!(page(text), page(Some("secret")), "{list}: {text:?}");
+        }
+        // Here the declared label withholds the whole column.
+        assert_eq!(page(None)[1], page(Some("secret"))[1], "{list}");
+    }
+}
+
+/// VIEW-82. A filter that needs the withheld text withholds the row. A strict
+/// list is then withheld as a whole, and `skip` leaves out the row alone.
+#[test]
+fn a_filter_that_needs_a_withheld_field_withholds_its_row() {
+    let list = r#"{ list: s.tasks.filter((t) => t.text !== "c").map((t) => ({ v: t.rank })) }"#;
+    let insert = |tasks: &mut Tasks| {
+        tasks.insert(1, PUBLIC, "b", None);
+        tasks.insert(2, read_by("bob"), "secret", None);
+        tasks.insert(3, PUBLIC, "c", None);
+    };
+    let mut tasks = Tasks::new(list);
+    insert(&mut tasks);
+    let unavailable = tasks.view().err().unwrap();
+    assert_eq!(unavailable.reason, Reason::Refused);
+
+    let mut tasks = Tasks::new(list);
+    insert(&mut tasks);
+    let (output, skipped) = tasks.skip_in(true);
+    let shown: Vec<_> = output.rows.iter().map(|row| row.id).collect();
+    assert_eq!(shown, [row_id(1)]);
+    assert_eq!(skipped, [row_id(2)]);
+}
+
+/// A `skip` leaves out no row for a field that its reader may not read.
+#[test]
+fn a_list_that_skips_keeps_a_row_with_a_withheld_field() {
+    let mut tasks = Tasks::new("{ list: s.tasks.map((t) => ({ v: t.text })) }");
+    tasks.insert(1, PUBLIC, "a", None);
+    tasks.insert(2, read_by("bob"), "secret", None);
+    let (output, skipped) = tasks.skip_in(true);
+    let rows: Vec<_> = output.rows.into_iter().map(|r| (r.id, r.record)).collect();
+    let withheld = Value::Reason(UnavailableReason::Refused);
+    assert_eq!(column(&rows, 0), [Value::Text("a".into()), withheld]);
+    assert_eq!(skipped, []);
+}
+
+/// Only Alice may read the answer that she may not read the text.
+#[test]
+fn a_view_can_ask_whether_a_field_is_withheld() {
+    let list = "{ list: s.tasks.map((t) => ({ a: isRefused(t.text) })) }";
+    let (rows, _) = shown_without(list, Some("secret"));
+    let answers = [false, true, false].map(Value::Bool);
+    assert_eq!(column(&rows, 0), answers);
+    let public = |cell: &Datum| cell.label == rows[0].1.label;
+    let cells: Vec<_> = cells(&rows, 0).iter().map(public).collect();
+    assert_eq!(cells, [true, false, true]);
 }
 
 #[test]

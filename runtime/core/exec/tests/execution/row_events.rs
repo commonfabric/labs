@@ -187,6 +187,28 @@ fn a_row_the_writer_may_not_read_stops_only_its_own_event() {
     assert_eq!(failures(&sent), [(2, Failure::Clearance)]);
 }
 
+/// VIEW-84. A rule gets no reason in place of a value. It would take one for an
+/// optional field that is there, and send the event.
+#[test]
+fn a_withheld_optional_field_sends_no_event() {
+    let list = r#"{ send, list: s.tasks.map((t) =>
+        once(send, t.parent !== undefined ? { note: "linked" } : undefined).pending) }"#;
+    let mut tasks = Tasks::new(list);
+    tasks.insert(1, PUBLIC, "a", None);
+    tasks.insert(2, PUBLIC, "b", Some(1));
+    tasks.insert(3, PUBLIC, "c", Some(1));
+    let bob = tasks.labels.intern(only_bob()).unwrap();
+    let mut rows = tasks.world.rows.iter_mut();
+    let (_, row) = rows.find(|(key, _)| key.id == row_id(3)).unwrap();
+    let mut fields = row.fields.values_mut();
+    let parent = fields.find(|value| matches!(*value.value, Value::Reference(_)));
+    parent.unwrap().label = bob;
+    let sent = send(&mut tasks).unwrap();
+    let shown = vec![(2, "linked".into())];
+    assert_eq!(public_events(&mut tasks, &sent), (shown, 0));
+    assert_eq!(failures(&sent), [(3, Failure::Clearance)]);
+}
+
 #[test]
 fn a_fault_in_one_row_stops_only_its_own_event() {
     let mut tasks = with_secret(FAILS, "z");

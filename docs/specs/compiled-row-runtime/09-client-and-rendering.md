@@ -1100,6 +1100,13 @@ the server and in the browser.
     field of the pattern's state, with or without a literal for an empty one,
     and none of its conditional handlers meets this rule. It accepts a value
     that it cannot trace to one field.
+  - A control in which a person enters its `value` or `checked` state takes no
+    input while that value is refused for them (VIEW-83), and the page says
+    beside it that the value is not shown. The control follows its own
+    `disabled` again when a value arrives, also an empty one. The browser
+    enforces this, so that a person does not replace what they cannot see. It
+    is not a write check: a control without a `value` can write a field that
+    its user may not read.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.

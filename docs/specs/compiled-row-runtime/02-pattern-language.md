@@ -1168,9 +1168,10 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (LABEL-92): a handler is not run, a derived value is unavailable, and a
   row falls under the read's row mode, so a list typed
   `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
-  kinds only. A pattern that a view applies shows nothing at its position
-  where the view gives its input a value without `R`, and the rest of the
-  view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
+  kinds only. Where a view gives a pattern that it applies a value without
+  `R`, the pattern's input is refused in its own expressions and the rest of
+  the pattern is shown, as for a value that the viewer may not read
+  (VIEW-83). `hasIntegrity<R>(value)` is the guard for a reader that
   wants both cases: it is true when the value carries `R`, and where it is
   true the value's type is `Integrity<T, R>`. Its spelling is a
   placeholder. This requirement is proposed with LABEL-92.
@@ -1179,7 +1180,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `isObsolete`, each a type guard over a value of any type, with `message`
   readable where `hasError` or `isObsolete` holds. An expression that uses
   no guard needs none: it waits or propagates, and the view shows nothing
-  at that position. A guard is how a view shows "Loading" or an error. The
+  at that position, except that text says that its value is not shown where
+  the value is refused. A guard is how a view shows "Loading" or an error. The
   spellings are placeholders.
 - **LANG-123.** `principalOf(value, kind)` gives the principal that the
   label of `value` attests, or `undefined`. `kind` is the literal

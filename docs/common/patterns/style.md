@@ -179,7 +179,7 @@ Where a refused declaration is reported depends on its cause:
   it, or a condition decides one part of it, as in
   `` `float: ${s.wide ? "none" : "left"}` ``. It renders the view of each
   instance that the test created, after the last step, and names the
-  declaration. On a server, the view shows nothing while it holds one.
+  declaration. On a page, the element goes on without its whole `style`.
 - The browser console reports a variable that is not available, under "Pattern
   rendering issues", with the refused `declaration`. For a computed style it
   names the property and leaves out the value. A `style` applies as a whole, so

@@ -248,6 +248,17 @@ fn a_field_carries_a_reason_and_one_label_instead_of_a_value() {
         let mut out = Writer::payload();
         write(&mut out, &sent, &Label::clone).unwrap();
         assert_eq!(read(&mut Reader::payload(&out.finish())).unwrap(), sent);
+        #[cfg(feature = "tooling")]
+        {
+            // A reader without a browser gets the edits of one view, after no rows.
+            let mut out = Writer::payload();
+            out.u32(0).unwrap();
+            write(&mut out, &sent, &Label::clone).unwrap();
+            let bytes = out.finish();
+            let rows = commonfabric_core_protocol::describe::project_rows;
+            let rows = rows(&bytes, false, 1, &[4].into(), 1);
+            assert_eq!(rows, Some((bytes, false)));
+        }
         for labels in [vec![], vec![secret.clone(), Label::default()]] {
             let mut out = Writer::payload();
             write(&mut out, &changes(labels), &Label::clone).unwrap();

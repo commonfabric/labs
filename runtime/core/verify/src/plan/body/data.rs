@@ -650,19 +650,9 @@ impl InstructionCheck<'_, '_, '_> {
                 s.search_record(*self.array_result()?, fields, None)?;
                 0
             }
+            // In a view, a reason can stand in place of a value of any type.
             Operation::ReasonIs { value, .. } => {
-                let ty = self.value(*value)?.ty;
-                let ty = match s.ty(ty)? {
-                    TypeDef::Optional { value } => *value,
-                    _ => ty,
-                };
-                require(
-                    matches!(
-                        s.ty(ty)?,
-                        TypeDef::UnavailableReason | TypeDef::Available { .. }
-                    ),
-                    OperandType,
-                )?;
+                self.value(*value)?;
                 self.result_kind(kind::BOOL)?;
                 0
             }

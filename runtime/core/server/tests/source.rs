@@ -2768,10 +2768,18 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
 }
 
 #[tokio::test]
-async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
+async fn a_visitor_opens_a_page_without_its_private_field() {
     use commonfabric_core_kernel::{Atom, Label};
     use commonfabric_core_store::{binding::Row, labels::LabelStore};
 
+    const PRIVATE: i64 = 0x1234_5678_9abc;
+    let holds = |first: &FirstMessage| {
+        let parts = [&first.rows, &first.support_rows];
+        parts
+            .into_iter()
+            .chain(&first.changes)
+            .any(|part| part.windows(8).any(|at| at == PRIVATE.to_le_bytes()))
+    };
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let mut plan = fixture::fixture();
@@ -2815,7 +2823,7 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
                     labels: Default::default(),
                     reference_labels: Default::default(),
                     field_labels: [(fixture::KEY.0, private)].into(),
-                    fields: [(fixture::KEY.0, Stored::Int(42))].into(),
+                    fields: [(fixture::KEY.0, Stored::Int(PRIVATE))].into(),
                     visibility: indexes.iter().map(|&i| (i, 0)).collect(),
                 },
             )?;
@@ -2848,15 +2856,11 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
             .send(Message::Binary(request.encode().unwrap().into()))
             .await
             .unwrap();
-        assert_eq!(
-            receive(&mut visitor).await,
-            ServerMessage::Refusal(RefusalMessage {
-                seq: request_id.into(),
-                sub_id: 1,
-                request_id,
-                reason: Refusal::Refused,
-            })
-        );
+        let ServerMessage::First(first) = receive(&mut visitor).await else {
+            panic!("The visitor's page is refused")
+        };
+        assert_eq!(first.request_id, request_id);
+        assert!(!holds(&first));
     }
     assert_eq!(
         get(
@@ -2867,7 +2871,8 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
         .0,
         401
     );
-    let (mut owner, _) = connect(addr, 7, hash, 1, true).await;
+    let (mut owner, first) = connect(addr, 7, hash, 1, true).await;
+    assert!(holds(&first));
     owner.close(None).await.unwrap();
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

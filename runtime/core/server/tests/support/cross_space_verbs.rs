@@ -1549,8 +1549,12 @@ async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
             let shown = read_rows(reader, spaces.view, field).await;
             assert_value(&shown, Value::Number(1f64.to_bits()));
         }
-        let hidden = answered(&mut other, spaces.view, field).await;
-        assert!(matches!(hidden, ServerMessage::Refusal(_)), "{hidden:?}");
+        let ServerMessage::First(hidden) = answered(&mut other, spaces.view, field).await else {
+            panic!("{name}")
+        };
+        assert!(super::instance_bindings::withholds(&hidden.rows, false));
+        let value = Value::Number(1f64.to_bits());
+        assert!(!contains_value(&hidden.rows, value), "{hidden:?}");
     }
     // `checked` and `signed` accept only a value with the certificate of `approved`,
     // and a copy keeps it. The space has stored that label, but not the one with
@@ -1724,8 +1728,9 @@ async fn a_called_verb_can_create_an_instance_that_only_the_caller_reads() {
     let text = export(&shape, "text").id;
     let shown = read_rows(&mut spaces.tab, letter, text).await;
     assert_value(&shown, Value::text(&"Hello".into()));
+    // The owner of the space opens the letter, and does not receive its text.
     let owner = answered(&mut spaces.owner, letter, text).await;
-    assert!(matches!(owner, ServerMessage::Refusal(_)), "{owner:?}");
+    super::instance_bindings::assert_withheld(owner, "Hello");
     spaces.stop().await;
 }
 

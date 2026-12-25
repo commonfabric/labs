@@ -727,8 +727,7 @@ impl BrowserBindings {
         let mut policy = self.base_policy(instance, labels, actor, time);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
-            let person = self.roots.reader(actor);
-            if !directory.readable(actor.principal, person, labels, policy.time) {
+            if !directory.readable(actor.principal, labels, policy.time) {
                 return Ok(None);
             }
             self.roots.check_shapes(

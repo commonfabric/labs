@@ -382,7 +382,7 @@ impl Frame<'_> {
                         {
                             return Err(Refusal::Refused);
                         }
-                        if reference.reason().is_some() {
+                        if reference.withheld() || reference.empties_child() {
                             self.clear(&address, old);
                             return Ok(());
                         }
@@ -427,15 +427,8 @@ impl Frame<'_> {
                         };
                         if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
                         {
-                            let mut datum = evaluator
-                                .world
-                                .rows
-                                .get(row)
-                                .and_then(|r| r.fields.get(field))
-                                .ok_or(Refusal::Missing)?
-                                .clone();
-                            datum.label = cfc::observe(self.labels, &datum.label, &value.label)?;
-                            value = datum;
+                            let place = (row, *field);
+                            value = evaluator.passed_field(place, &value.label, self.labels)?;
                         }
                         input = mapped;
                         if inputs.contains_key(&input) {
@@ -455,7 +448,8 @@ impl Frame<'_> {
         };
         let dynamic = matches!(slot,Slot::Application(id,_) if evaluator.plan().interface.ref_sites.contains_key(id));
         // A position whose child has a failed input shows nothing (LANG-92).
-        if inputs.values().any(|value| value.reason().is_some()) {
+        // The child stays without an input that its viewer may not read.
+        if inputs.values().any(Datum::empties_child) {
             self.clear(&address, old);
             return Ok(());
         }
@@ -468,11 +462,7 @@ impl Frame<'_> {
         };
         let verified = child.installed.verified();
         let plan = verified.executable();
-        // A value below what the child requires is a failed input (LABEL-92).
-        if !cfc::meets_requirements(plan, &child.world.integrity, &inputs, self.labels) {
-            self.clear(&address, old);
-            return Ok(());
-        }
+        cfc::withhold_unmet(plan, &child.world.integrity, &mut inputs, self.labels);
         let mut scalar = None;
         let view = match slot {
             Slot::Member(interface, view, _) => {
@@ -593,9 +583,13 @@ impl Frame<'_> {
             for (id, datum) in inputs.iter_mut() {
                 let input = plan.inputs.get(id).ok_or(Refusal::InvalidInput)?;
                 *datum = crate::eval::with_presence(plan, input.ty, datum.clone());
-                crate::eval::types::check(plan, input.ty, datum).inspect_err(|_| {
-                    cfc::Cause::ChildInput.refused();
-                })?;
+                // The child goes on without what its viewer may not read, which can
+                // be one field of a record.
+                crate::eval::types::check_bound(plan, input.ty, datum, None, true).inspect_err(
+                    |_| {
+                        cfc::Cause::ChildInput.refused();
+                    },
+                )?;
                 if world.inputs.contains_key(id) {
                     world.to_mut().inputs.remove(id);
                 }
@@ -703,7 +697,7 @@ impl Frame<'_> {
         let value = match *binding {
             Binding::Input { input } => match source.inputs.get(&input) {
                 Some(value) => value.clone(),
-                None => evaluator.input(input, self.labels)?,
+                None => evaluator.passed_input(input, self.labels)?,
             },
             Binding::Column { field } => row.ok_or(Refusal::Missing)?.field(field)?.clone(),
             Binding::Constant { constant } => evaluator.constant(constant, self.labels)?,

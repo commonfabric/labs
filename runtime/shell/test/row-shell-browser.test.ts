@@ -1136,6 +1136,39 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+
+  it("takes no input in a control whose text the person may not see, until they may", async () => {
+    await exerciseInstance(
+      new URL("./withheld-controls.fixture.tsx", import.meta.url),
+      async (page) => {
+        const note = page.getByText("Not shown to you");
+        await note.first().waitFor();
+        const names = [
+          "cf-input input",
+          "cf-textarea textarea",
+          "select",
+          "cf-checkbox",
+          "main > input",
+          "main > textarea",
+        ];
+        const fields = names.map((name) => page.locator(name).first());
+        for (const field of fields) {
+          await field.evaluate((element: HTMLElement) => element.focus());
+          await page.keyboard.type("p ");
+        }
+        await page.getByRole("button", { name: "Pear" }).click();
+        await page.locator('p:text-is("pear")').waitFor();
+        // Only the button wrote.
+        await page.locator('h2:text-is("1 writes")').waitFor();
+        expect(await note.count()).toBe(0);
+        for (const field of fields) expect(await field.isEnabled()).toBe(true);
+        expect(await fields[0].inputValue()).toBe("pear");
+        await fields[0].press("End");
+        await fields[0].pressSequentially("s");
+        await page.locator('p:text-is("pears")').waitFor();
+      },
+    );
+  });
   it("keeps the row that a handler chose from a stored list", async () => {
     await exerciseInstance(
       new URL("./chosen-row.fixture.tsx", import.meta.url),

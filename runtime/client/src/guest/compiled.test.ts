@@ -4,7 +4,9 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { bumpSecond } from "../../test/guest/compiled.ts";
 import type { RenderEvent } from "../render/change.ts";
-import type { GuestNode } from "../render/ir.ts";
+import type { GuestNode, ValueShape } from "../render/ir.ts";
+import { UnavailableValue } from "../render/sinks.ts";
+import { compiledGuestHost } from "./compiled.ts";
 
 describe("Compiled guest calls", () => {
   it("refuses stale handles and submits only the visible duplicate", async () => {
@@ -73,4 +75,58 @@ describe("Compiled guest calls", () => {
       payload: {},
     }]);
   });
+
+  it("tells the guest that an input is withheld and keeps the others", () => {
+    const file = { specifier: "", hash: "", type: "", size: 0 };
+    const text: ValueShape = { kind: "string", name: "", fields: [] };
+    const row: ValueShape = {
+      kind: "record",
+      name: "",
+      fields: [{ kind: "string", name: "name", fields: [] }],
+    };
+    const host = compiledGuestHost(
+      { viewer: "did:example:viewer", bounds },
+      {
+        kind: "Guest",
+        version: 1,
+        grants: [],
+        document: file,
+        script: file,
+        assets: new Map(),
+        bindings: [
+          { kind: "input", name: "title", hole: 0, shape: text },
+          { kind: "input", name: "price", hole: 1, shape: text },
+          { kind: "input", name: "fruit", hole: 2, shape: row },
+          { kind: "collection", name: "items", hole: 3, shape: row },
+        ],
+        events: new Map(),
+      },
+      1,
+      0,
+      new Map<number, unknown>([
+        [0, "Pears"],
+        ...[1, 2, 3].map((hole) =>
+          [hole, new UnavailableValue("refused")] as const
+        ),
+      ]),
+      () => Promise.reject(new Error("No event is expected")),
+      new AbortController().signal,
+    );
+    const refused = { unavailable: "refused", label: "public" };
+    expect({ ...host.read({ items: { cursor: 0, count: 2 } })?.inputs })
+      .toEqual({
+        title: { value: "Pears", label: "public" },
+        price: refused,
+        fruit: refused,
+        items: refused,
+      });
+  });
 });
+
+const bounds = {
+  eventsPerSecond: 1,
+  queuedEvents: 1,
+  window: 2,
+  presencePerSecond: 1,
+  presenceBytes: 64,
+};

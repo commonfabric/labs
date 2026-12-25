@@ -587,6 +587,8 @@ fn pack_output(
     // Intersect all template destinations here, while the tags are available.
     let mut restricted = PlanTable::new();
     let mut display_only = PlanSet::new();
+    // The columns that only places with a ceiling of their own show.
+    let mut bounded = PlanTable::new();
     for (&template_id, template) in plan.templates.iter().filter(|(_, t)| t.view == id) {
         let mut targets = None;
         for (key, hole) in &template.holes {
@@ -595,6 +597,12 @@ fn pack_output(
                 SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
             ) {
                 display_only.insert(hole.field);
+            }
+            if matches!(hole.sink, SinkClass::Trusted { .. }) {
+                let place = Some((template_id, *key));
+                bounded.entry(hole.field).or_insert(place);
+            } else {
+                bounded.insert(hole.field, None);
             }
             // An untrusted component cannot receive protected annotation
             // ranges. Use an empty decoration list as the component default.
@@ -635,18 +643,31 @@ fn pack_output(
             let mut fields = PlanTable::new();
             for (&id, datum) in row.fields()? {
                 let ty = types.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
-                // Withhold only the destination. The
-                // link's children have independent display checks.
-                if (display_only.contains(&FieldId(id)) && *datum.value == Value::Undefined)
+                // A link or a title without a value keeps its place empty.
+                if display_only.contains(&FieldId(id)) && *datum.value == Value::Undefined {
+                    fields.insert(id, withheld());
+                    continue;
+                }
+                // Nothing shows a value above the ceiling of its only places, so it
+                // is not sent.
+                let above = match bounded.get(&FieldId(id)) {
+                    Some(&Some((template, hole))) => render::Target::default()
+                        .display(template, hole, datum, evaluator, display, labels)?
+                        .is_none(),
+                    _ => false,
+                };
+                if above
                     || !crate::cfc::readable(datum, evaluator.session.clearance(), labels)
                         .map_err(|_| Refusal::Refused)?
                     || !crate::cfc::readable(datum, display, labels)
                         .map_err(|_| Refusal::Refused)?
                 {
-                    if !display_only.contains(&FieldId(id)) {
-                        return Err(crate::cfc::Cause::Clearance.refused());
-                    }
-                    fields.insert(id, withheld());
+                    // The row stays, and its reader learns that this value is
+                    // withheld, and nothing about it (VIEW-83).
+                    let place = &row.record.label;
+                    let datum = crate::cfc::withheld(place, evaluator.session, labels)
+                        .map_err(|_| Refusal::Refused)?;
+                    fields.insert(id, Field::pack(plan, ty, &datum, labels)?);
                     continue;
                 }
                 let blank;
@@ -766,7 +787,7 @@ fn application_support(
 }
 
 /// Packs the requested columns of a delivered row in the session's partition.
-/// Both session and display clearances must admit the entire selection.
+/// A column that the session or the display may not read arrives as refused.
 pub fn pack_reference(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -830,16 +851,27 @@ pub(super) fn support_row(
             return Err(Refusal::Refused);
         }
         let ty = &column.ty;
-        let mut value = crate::cfc::project_field(
-            evaluator.world,
-            (key.relation, field),
-            ty,
-            target.fields.get(&field),
-            labels,
-        )?;
+        let slot = (key.relation, field);
+        let stored = target.fields.get(&field);
+        let declared = evaluator.world.field_labels.get(&slot);
+        let evidence = match stored {
+            Some(value) => &value.label,
+            None => declared.ok_or(Refusal::Refused)?,
+        };
+        let mut value = if crate::cfc::has_evidence(evaluator.world, ty, evidence, labels)? {
+            crate::cfc::project_field(evaluator.world, slot, ty, stored, labels)?
+        } else {
+            let declared = declared.ok_or(Refusal::Refused)?;
+            let label = labels.join_ids(evidence, declared);
+            let label = label.map_err(|_| Refusal::Refused)?;
+            Datum::new(Value::Reason(UnavailableReason::Refused), label)
+        };
         for c in clearances {
             if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
-                return Err(Refusal::Refused);
+                // The row's other fields stay (VIEW-83).
+                value = crate::cfc::withheld(&existence, evaluator.session, labels)
+                    .map_err(|_| Refusal::Refused)?;
+                break;
             }
         }
         if crate::cfc::lost(plan, address, Some(&value)) {

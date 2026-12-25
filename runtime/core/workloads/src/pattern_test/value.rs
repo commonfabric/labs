@@ -460,6 +460,7 @@ pub(super) fn project_with(
             }
             Json::Object(record)
         }
+        Value::Reason(reason) => return Err(format!("{reason:?}")),
         _ => return Err(format!("unsupported export {shape:?}")),
     })
 }

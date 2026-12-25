@@ -1,0 +1,1 @@
+`isRefused` accepts every value in a view, such as a stored field.

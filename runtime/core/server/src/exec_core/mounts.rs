@@ -9,7 +9,7 @@ use crate::{
 };
 use commonfabric_core_exec::{
     Datum, Reference, VerifiedPlan, World,
-    cfc::{PartPolicies, Session, meets_requirements},
+    cfc::{PartPolicies, Session, withhold_unmet},
     client::projected,
     eval::OutputRow,
 };
@@ -475,7 +475,7 @@ fn mount(
                 hash
             })?;
             let child = assets.entries.get(&hash)?.installed.verified();
-            let Some((values, relations)) =
+            let Some((mut values, relations)) =
                 captured(eval, &child, row, &captures, configured, labels)
             else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
@@ -483,8 +483,6 @@ fn mount(
                 }
                 return None;
             };
-            // A position whose child has a failed input shows nothing (LANG-92).
-            // A value below what the child requires is one (LABEL-92).
             let own = match parts.policies.entry(hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
@@ -492,11 +490,12 @@ fn mount(
                     entry.insert(PartPolicies::new(&child, eval.session, space, labels))
                 }
             };
-            if values.values().any(|value| value.reason().is_some())
-                || !meets_requirements(&child, own.floors(), &values, labels)
-            {
+            // A position whose child has a failed input shows nothing (LANG-92).
+            // The child stays without an input that its viewer may not read.
+            if values.values().any(Datum::empties_child) {
                 return Some(());
             }
+            withhold_unmet(&child, own.floors(), &mut values, labels);
             let open = lookups::open(&child, |id| {
                 captures.contains_key(id) || values.contains_key(id)
             })
@@ -809,16 +808,15 @@ fn captured(
         let value = match *binding {
             Capture::Column { field } => row.field(field).ok()?.clone(),
             Capture::Input { input } => {
-                let value = eval.input(input, labels).ok()?;
+                let value = eval.passed_input(input, labels).ok()?;
                 if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
                     && !matches!(
                         child.types[child.inputs.get(&id)?.ty.0 as usize],
                         TypeDef::Reference { .. }
                     )
                 {
-                    let mut datum = eval.world.rows.get(row)?.fields.get(field)?.clone();
-                    datum.label = labels.join_ids(&datum.label, &value.label).ok()?;
-                    datum
+                    let place = (row, *field);
+                    eval.passed_field(place, &value.label, labels).ok()?
                 } else {
                     value
                 }
@@ -873,7 +871,11 @@ fn application(
     // no projection. The choice of the instance adds its confidentiality to
     // each member, as it does for a member the child reads in a function.
     for (&id, member) in &child.interface.member_inputs {
-        let Some(instance) = values.get(&member.instance) else {
+        // The child goes on without an instance that its viewer may not know.
+        let Some(instance) = values
+            .get(&member.instance)
+            .filter(|v| v.reason().is_none())
+        else {
             continue;
         };
         let (Value::Reference(Reference::Handle(handle)), Some(interface)) = (
