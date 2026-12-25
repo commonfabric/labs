@@ -194,7 +194,7 @@ export const Page = pattern((s: PatternState<State>) => ({
 
 /// A session of an agent that may only read for `person`. It is sent private
 /// values, or only what everyone may read.
-async fn agent(server: &Server, person: u8, private: bool) -> Socket {
+pub(super) async fn agent(server: &Server, person: u8, private: bool) -> Socket {
     let start = now() / 1000 * 1000;
     let scope = Scope {
         role: Ceiling::Reader,
