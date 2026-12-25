@@ -9608,9 +9608,10 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title,ro
 "#;
 
 /// A bound on what a session reads limits what the server sends it, and not what its
-/// handler reads, because the result stays in the space (IDENT-17). The handler can also
-/// decide with what it reads whether it calls a verb of another space. A session whose
-/// bound the space does not meet is not told how its event ended.
+/// handler reads, because the result stays in the space (IDENT-17). The handler can call
+/// a verb of another space, and not decide this with the role, which has the label of
+/// the space (LANG-125). A session whose bound the space does not meet is not told how its
+/// event ended.
 #[tokio::test]
 async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
     let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
@@ -9660,8 +9661,9 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
         for (read, runs) in [
             ("title", copies("s.card.title")),
             ("role", copies("s.card.role")),
+            ("call", "s.far.rename({});".into()),
             (
-                "call",
+                "choice",
                 "if(!isUnavailable(s.card.role)) s.far.rename({});".into(),
             ),
         ] {
@@ -9717,6 +9719,7 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
             "call",
             "empty+called | empty+called | empty+called+hidden",
         ),
+        ("near", "choice", "empty | empty | empty+hidden"),
         ("other space", "title", "empty | empty | empty+hidden"),
         ("other space", "role", "empty | empty | empty+hidden"),
         (
@@ -9724,6 +9727,7 @@ async fn a_handler_reads_a_card_beyond_the_bound_of_its_session() {
             "call",
             "empty+called | empty+called | empty+called+hidden",
         ),
+        ("other space", "choice", "empty | empty | empty+hidden"),
     ];
     let expected: Vec<_> = expected
         .into_iter()
