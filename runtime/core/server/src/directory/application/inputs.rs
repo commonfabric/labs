@@ -861,7 +861,7 @@ impl Reference {
         let Some(required) = &self.required else {
             return true;
         };
-        let Ok(floor) = exec_core::integrity_floor(required, reader) else {
+        let Ok(floor) = commonfabric_core_exec::cfc::integrity_floor(required, reader) else {
             return false;
         };
         let nobody = make_principal(0, &[]);
@@ -1048,7 +1048,7 @@ pub(crate) fn bind_roster(
         let shape = exec_core::audience(def, &name, roles).ok()?;
         let class = store.find_class(&shape.try_into().ok()?)?;
         policy.bindings.insert(id, class);
-        let floor = exec_core::integrity_floor(&def.integrity, &name).ok()?;
+        let floor = commonfabric_core_exec::cfc::integrity_floor(&def.integrity, &name).ok()?;
         if !floor.is_empty() {
             policy.floors.insert(id, floor);
         }

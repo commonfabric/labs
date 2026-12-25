@@ -40,33 +40,40 @@ pub(super) async fn pattern(owner: &mut Socket, target: Space, source: &str, n: 
 /// Saves a pattern, with the lineage that `space_for_root` names if it is for
 /// the root.
 async fn save_as(owner: &mut Socket, target: Space, source: &str, n: u8, root: bool) -> PlanLock {
-    let (saved, _) = if root {
-        let bundle = SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), source.into())].into(),
-            lock: Some(
-                PlanLock::new(hex::encode([42; 32]))
-                    .unwrap()
-                    .to_json()
-                    .unwrap()
-                    .into_bytes(),
-            ),
-        };
-        save_message(
-            owner,
-            SourceMessage::SavePattern {
-                request_id: 4,
-                space: target.0.to_vec(),
-                expected_plan_hash: None,
-                lock_mode: LockMode::Update,
-                bundle,
-            },
-            options(n, Condition::First),
-        )
-        .await
-    } else {
-        save(owner, target, source, None, options(n, Condition::First)).await
+    if root {
+        let lock = PlanLock::new(hex::encode([42; 32])).unwrap();
+        return save_with(owner, target, source, n, lock).await;
+    }
+    let (saved, _) = save(owner, target, source, None, options(n, Condition::First)).await;
+    accepted(saved)
+}
+
+/// Saves a pattern with a lock of the author's choice.
+pub(super) async fn save_with(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+    n: u8,
+    lock: PlanLock,
+) -> PlanLock {
+    let bundle = SourceBundle {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: Some(lock.to_json().unwrap().into_bytes()),
     };
+    let message = SourceMessage::SavePattern {
+        request_id: 4,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle,
+    };
+    let (saved, _) = save_message(owner, message, options(n, Condition::First)).await;
+    accepted(saved)
+}
+
+#[track_caller]
+fn accepted(saved: SaveResult) -> PlanLock {
     let SaveResult::Accepted { lock, .. } = saved else {
         panic!("{saved:?}")
     };
@@ -6785,7 +6792,9 @@ async fn a_page_stays_when_it_shows_a_list_that_its_provider_drops() {
     let topic = r#"
 import {pattern,type PatternState} from "@commonfabric/pattern-language";
 type State = {title:string;items:{title:string}[]};
-export const Page = pattern((s:PatternState<State>)=>({heading:s.title, items:s.items}));
+export const Page = pattern((s:PatternState<State>)=>({
+    heading:s.title, items:s.items.map(item=>({title:item.title}))
+}));
 "#;
     let topics = pattern(&mut owner, near, topic, 1).await;
     let inputs = [("title", text("Tea")), ("items", items(&topics, "cup"))];
@@ -6811,7 +6820,7 @@ export const Page = pattern((s:PatternState<{topic:InstanceRef<Topic>}>)=>({
         let live = watch(&server, 1, page, &lock, "cup").await;
         pages.push((live, page, lock));
     }
-    let without = topic.replace(", items:s.items", "");
+    let without = topic.replace(", items:s.items.map(item=>({title:item.title}))", "");
     let updated = upgrade(&mut owner, near, &without, &topics, 20, 1).await;
     assert!(
         matches!(updated, SaveResult::Accepted { .. }),
@@ -9569,10 +9578,11 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
         seen.push(format!("{name}: {owner} | {agent} | {reader} | {profile}"));
     }
     // The sessions in the order above. The main page has the private text as an input,
-    // so nobody without access to the text opens it.
+    // so nobody without access to the text opens it. A page that looks the text up
+    // shows the rest.
     let expected = [
         "main page: secret refused secret | secret refused secret | refused | secret refused",
-        "lookup: secret none secret | secret none secret | none | secret none",
+        "lookup: secret nothing secret | secret nothing secret | nothing | secret nothing",
         "near: secret withheld secret | secret withheld secret | withheld | secret withheld",
         "far: secret withheld secret | secret withheld secret | withheld | withheld withheld",
     ];

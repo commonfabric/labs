@@ -876,7 +876,8 @@ type State = {title:string;names:Default<{name:string}[],[]>;found?:Wish<Instanc
 const keep = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.stored=card;});
 const name = handler<{},State>((_,s)=>{s.names.push({name:s.title});});
 export const Page = pattern((s:PatternState<State>)=>({
-    keep:keep(s), name:name(s), title:s.title, finds:"itself", names:s.names,
+    keep:keep(s), name:name(s), title:s.title, finds:"itself",
+    names:s.names.map(row=>({name:row.name})),
     hit:(q:{of:string})=>q.of+s.title,
     [UI]: <ol><li>{s.title}</li>FOUNDSTORED<li>end</li></ol>
 }));
@@ -916,11 +917,10 @@ export const Page = pattern((s:PatternState<State>)=>({
     }
 }
 
-/// The same for cards that are bound when they are made. The last but one of the levels
-/// asks a wrapper on the last one, whose query comes from the level below. It keeps its
-/// title, and without a guard only what it exports of the answer is unavailable.
+/// An answer that a wrapper takes from its page is as deep as the wrapper, also on the
+/// last level. One level further down the card that asks lacks the whole wrapper.
 #[tokio::test]
-async fn a_query_below_the_last_level_leaves_the_page_that_asks_for_it() {
+async fn an_answer_through_a_wrapper_is_as_deep_as_the_wrapper() {
     let source = r#"
 import {pattern,UI,isUnavailable,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
 type Card = CARD;
@@ -956,25 +956,28 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
     let guarded =
         r#"s.card.title+(isUnavailable(s.card.hit({of:"hit"})) ? "," : s.card.hit({of:"hit"}))"#;
     let open = r#"s.card.title+s.card.hit({of:"hit"})"#;
-    for (n, read, end) in [(30, guarded, "qqw,"), (60, open, "q.")] {
+    for (n, read) in [(30, guarded), (60, open)] {
         let asks = source.replace("CARD", answers).replace("READ", read);
         let asks = pattern(owner, space, &asks, n).await;
         let bindings = [("card", Value::Ref(wrapper.1)), title("q")];
         let mut app = instance(owner, space, &asks, n + 1, &bindings).await;
-        // The wrapper has the last level below these cards and the one that asks.
         let (tab, page) = Tab::open(&cards.server, "asks", app, &asks).await;
         assert_eq!(times(&page, "qwhitb"), 1);
         drop(tab);
-        for level in 0..MOST - 2 {
+        // The wrapper has the last level below `MOST - 2` cards and the one that asks.
+        for level in 1..MOST {
             let bindings = [("card", Value::Ref(app.1)), title("a")];
-            app = instance(owner, space, &step, n + 2 + level as u8, &bindings).await;
+            app = instance(owner, space, &step, n + 1 + level as u8, &bindings).await;
+            let end = match level {
+                _ if level == MOST - 2 => "qqwhitb",
+                _ if level == MOST - 1 => "q.",
+                _ => continue,
+            };
+            let (_, page) = Tab::open(&cards.server, "levels", app, &step).await;
+            // Each step shows its title, and the next one's before what that finds.
+            let shown = format!("{}{end}", "aa".repeat(level).split_off(1));
+            assert_eq!(times(&page, &shown), 1, "{level}: {read}");
+            assert_eq!(times(&page, "end"), 1);
         }
-        let (_, page) = Tab::open(&cards.server, "levels", app, &step).await;
-        // Each step shows its title, and the next one's before what that finds.
-        let shown = format!("{}{end}", "aa".repeat(MOST - 2).split_off(1));
-        let painted = page.iter().copied().filter(u8::is_ascii_graphic);
-        let painted = String::from_utf8(painted.collect()).unwrap();
-        assert_eq!(times(&page, &shown), 1, "{read}: {painted}");
-        assert_eq!(times(&page, "end"), 1);
     }
 }
