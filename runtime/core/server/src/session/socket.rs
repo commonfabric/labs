@@ -133,7 +133,7 @@ type Opened = (
     Lease,
     (SpaceSession, Verified, ClientKind),
     Control,
-    Option<Bytes>,
+    Option<first_view::First>,
 );
 
 pub(super) async fn send(socket: &mut WebSocket, m: Control) -> Option<()> {
@@ -200,7 +200,7 @@ fn authenticate(
     let mut presented = keys.clone();
     let (_, fields) =
         commonfabric_core_protocol::wire::Reader::message(bytes).map_err(|_| invalid())?;
-    let fields = fields.optional_fields::<15>().map_err(|_| invalid())?;
+    let fields = fields.optional_fields::<17>().map_err(|_| invalid())?;
     let mut first_view = match fields[14] {
         Some(address)
             if matches!(kind, ClientKind::Engine(_))
@@ -209,9 +209,13 @@ fn authenticate(
                     .iter()
                     .any(|name| name == session::FIRST_VIEW) =>
         {
-            Some(Bytes::from(
-                Resolve::first_view(address).ok_or_else(invalid)?,
-            ))
+            Some(first_view::First {
+                request: Resolve::first_view(address).ok_or_else(invalid)?.into(),
+                sent_at_ms: fields[16]
+                    .map(crate::protocol::request_time)
+                    .transpose()
+                    .map_err(|_| invalid())?,
+            })
         }
         Some(_) => return Err(invalid()),
         None => None,
@@ -1667,7 +1671,7 @@ async fn run(
                             }
                             lease.live()?;
                             if let Request::View(m,_) = &request {
-                                routing.peer.verified.renders.lock().map_err(|_|Closing::Restart)?.request(m, extensions.branch.is_none());
+                                routing.peer.verified.renders.lock().map_err(|_|Closing::Restart)?.request(m, extensions.branch.is_none(), extensions.sent_at_ms, crate::lifecycle::now());
                             }
                             match &request{
                                 Request::Resolve(m,Some(address)) if lease.signed && address.tokens().is_empty() && Resolve::requests_coordinates(&bytes) => {

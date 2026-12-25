@@ -12,6 +12,8 @@ import {
   FrameReader,
   FrameWriter,
   readEnvelope,
+  readRequestTime,
+  requestTime,
 } from "./binary.ts";
 import { readEditor, writeEditor } from "./collaborative.ts";
 import { limits } from "./limits.ts";
@@ -324,6 +326,9 @@ export function encodeMessage(message: RowMessage): Bytes {
     if (message.sessionValues?.length) {
       extensions.push([10, message.sessionValues]);
     }
+    if (message.sentAtMs !== undefined) {
+      extensions.push([11, requestTime(message.sentAtMs)]);
+    }
   }
   if (
     message.kind === "save" || message.kind === "saved" ||
@@ -398,6 +403,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
     let rows: boolean | undefined;
     let projection: number[] | undefined;
     let sessionValues: Bytes | undefined;
+    let sentAtMs: number | undefined;
     const route = reader.endMessage((tag, value) => {
       if (message.kind === "subscribe" && tag === 6) {
         branch = readBranch(value, branch);
@@ -414,6 +420,13 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
           throw new TypeError("Invalid session values");
         }
         sessionValues = value;
+        return;
+      }
+      if (message.kind === "subscribe" && tag === 11) {
+        if (sentAtMs !== undefined) {
+          throw new TypeError("Duplicate request time");
+        }
+        sentAtMs = readRequestTime(value);
         return;
       }
       if (message.kind === "subscribe" && (tag === 3 || tag === 4)) {
@@ -466,6 +479,7 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
         ...(rows ? { rows } : {}),
         ...(projection ? { projection } : {}),
         ...(sessionValues ? { sessionValues } : {}),
+        ...(sentAtMs !== undefined && { sentAtMs }),
       };
     }
     if (

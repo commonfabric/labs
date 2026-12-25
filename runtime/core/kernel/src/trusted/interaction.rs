@@ -94,11 +94,8 @@ pub struct Delivery<'a> {
     pub expected: &'a Review,
     pub rendered_at_ms: u64,
 
-    /// When the server sent the next delivery of the same subscription.
-    pub replaced_at_ms: Option<u64>,
-
-    /// How long a delivery stays valid after the next one (CLIENT-68).
-    pub validity_ms: u64,
+    /// Until when the action can commit (CLIENT-68).
+    pub valid_until_ms: u64,
     pub acts_for: bool,
 }
 
@@ -113,10 +110,7 @@ impl Delivery<'_> {
         if self.acts_for || self.expected != review || now_ms < self.rendered_at_ms {
             return Err(Refusal::Invalid);
         }
-        if self
-            .replaced_at_ms
-            .is_some_and(|at| now_ms.saturating_sub(at) > self.validity_ms)
-        {
+        if now_ms > self.valid_until_ms {
             return Err(Refusal::StaleRender);
         }
         if snapshot_digest(current, hash) != Some(review.snapshot_digest)

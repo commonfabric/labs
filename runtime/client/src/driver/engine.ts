@@ -1,5 +1,6 @@
 /** One authenticated engine transcript shared by directory reads and mounted views. */
 
+import { browserClock } from "../host/scheduler.ts";
 import {
   bindBootstrapKey,
   nextSigningSequence,
@@ -325,6 +326,7 @@ export class EngineView {
       subId: this.#id,
       requestId,
       heldPlanHashes: [],
+      sentAtMs: browserClock.now(),
     }));
     return ready;
   }

@@ -1656,7 +1656,11 @@ describe("host", () => {
       expect(f.deliveries.map((value) => value.seq)).toEqual([1n, 4n]);
       expect(f.transport.events()).toEqual([pending]);
       f.scheduler.advance(10);
-      expect(f.transport.subscriptions().at(-1)).toEqual(recovery);
+      // The request is the same, and states the page's time again.
+      expect(f.transport.subscriptions().at(-1)).toEqual({
+        ...recovery,
+        sentAtMs: 1010,
+      });
       expect(f.transport.subscriptions().at(-1)?.positions).toEqual({
         space: 10n,
         user: 1n,
@@ -2583,7 +2587,10 @@ describe("host", () => {
       f.scheduler.advance(9);
       expect(f.transport.subscriptions()).toEqual([request]);
       f.scheduler.advance(1);
-      expect(f.transport.subscriptions()).toEqual([request, request]);
+      expect(f.transport.subscriptions()).toEqual([
+        request,
+        { ...request, sentAtMs: 1010 },
+      ]);
       f.stage([mountScreen, setHole(1, 0, "confirmed")]);
       f.transport.receive(first(request, 2n));
       f.scheduler.paint();

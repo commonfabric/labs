@@ -484,7 +484,7 @@ fn signed_slice(
 /// delivery on the space's own turn (CLIENT-68).
 pub(super) fn recent(peer: &Peer, message: &EventMessage) -> bool {
     rendered(peer, message)
-        .is_some_and(|(_, render)| now().saturating_sub(render.at) <= peer.verified.validity)
+        .is_some_and(|(_, render)| render.is_recent(now(), peer.verified.validity))
 }
 
 pub(super) fn original_slice(

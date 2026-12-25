@@ -8,11 +8,20 @@ use commonfabric_core_abi::{
 use commonfabric_core_ir::plan::UiTarget;
 
 use super::{Bytes, Closing, mpsc};
-use crate::protocol::{ClientMessage, SubscribeMessage, ViewWindow};
+use crate::protocol::{ReadOptions, SubscribeMessage, ViewWindow};
 
 enum Awaiting {
     Resolution,
     Description(Describe, Kind),
+}
+
+/// The view that an opening session asks for.
+pub(super) struct First {
+    /// Resolves its address.
+    pub(super) request: Bytes,
+
+    /// The device's time in the opening message (CLIENT-68).
+    pub(super) sent_at_ms: Option<u64>,
 }
 
 /// Holds the client mailbox behind the opening reads. This keeps other
@@ -21,14 +30,16 @@ pub(super) struct Inbox {
     pub(super) mailbox: mpsc::Receiver<Bytes>,
     next: Option<Bytes>,
     awaiting: Option<Awaiting>,
+    sent_at_ms: Option<u64>,
 }
 
 impl Inbox {
-    pub(super) fn new(mailbox: mpsc::Receiver<Bytes>, first: Option<Bytes>) -> Self {
+    pub(super) fn new(mailbox: mpsc::Receiver<Bytes>, first: Option<First>) -> Self {
         Self {
             mailbox,
             awaiting: first.as_ref().map(|_| Awaiting::Resolution),
-            next: first,
+            sent_at_ms: first.as_ref().and_then(|first| first.sent_at_ms),
+            next: first.map(|first| first.request),
         }
     }
 
@@ -99,7 +110,7 @@ impl Inbox {
             _ => None,
         };
         if let Some(ui) = ui {
-            let request = ClientMessage::Subscribe(SubscribeMessage {
+            let request = SubscribeMessage {
                 sub_id: 0x10000,
                 request_id: 3,
                 space: target.space.to_vec(),
@@ -117,8 +128,13 @@ impl Inbox {
                 positions: None,
                 include_changes: false,
                 session_values: vec![],
-            });
-            self.next = Some(request.encode().map_err(|_| Closing::Restart)?.into());
+            };
+            let options = ReadOptions {
+                sent_at_ms: self.sent_at_ms,
+                ..Default::default()
+            };
+            let request = request.encode_read(&options);
+            self.next = Some(request.map_err(|_| Closing::Restart)?.into());
         }
         Ok(())
     }
