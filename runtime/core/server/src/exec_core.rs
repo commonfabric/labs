@@ -1287,13 +1287,16 @@ impl BrowserBindings {
             };
             let Some(input) = self.editor_input(
                 actor,
-                submission.editor,
+                &submission.editor,
                 verified.hash(),
                 &request.target.instance,
             ) else {
                 return decline(ReasonClass::NotFound);
             };
+            let snapshot = overlay.durable_snapshot();
+            let instance = Id::from_bytes(policy.instance);
             if !self.roots.can_read(actor)
+                || !crate::describe::visible_in(snapshot, actor.principal, labels, instance)
                 || policy.inputs.get(&input).is_some_and(|f| {
                     self.installations[&policy.instance].external(f.relation, f.field)
                 })
@@ -2974,7 +2977,16 @@ impl Bindings for BrowserBindings {
                     demand::collections(plan, plan.queries[&rule.query].inputs.iter().cloned()),
                 )?;
                 rule.handler
-            } else if is_refresh(&event.message) || event.message.handler == EDIT {
+            } else if event.message.handler == EDIT {
+                // An editor can write to an instance that no subscription on
+                // this writer has loaded.
+                let state = &self.installations[&event.target.instance];
+                let inputs = state.inputs.values().map(|field| field.relation);
+                let loaded = &self.publication.dependencies;
+                world::promote(loaded, image, store, plan, inputs.collect())?;
+                self.promote_instances(image, store, event.target.instance)?;
+                continue;
+            } else if is_refresh(&event.message) {
                 continue;
             } else {
                 let handler = HandlerId(event.target.handler);

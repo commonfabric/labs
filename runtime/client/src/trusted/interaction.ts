@@ -19,6 +19,7 @@ import {
   FrameWriter,
   readEnvelope,
 } from "../protocol/binary.ts";
+import { editorOccurrence } from "../protocol/collaborative.ts";
 import {
   lockModes,
   writeAdministration,
@@ -892,6 +893,7 @@ export const understoodFeatures = [
   "release-session",
   "mount-reuse",
   "first-view",
+  editorOccurrence,
   "d52",
   compactEvidence,
 ] as const;
@@ -905,7 +907,9 @@ export function interactionFeatures(
   requires: readonly string[] = ["base"],
 ) {
   return {
-    understands: [...new Set([...understands, "d52", compactEvidence])],
+    understands: [
+      ...new Set([...understands, editorOccurrence, "d52", compactEvidence]),
+    ],
     requires: [...new Set([...requires, compactEvidence])],
   };
 }

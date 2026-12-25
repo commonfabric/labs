@@ -46,6 +46,7 @@ import {
 import { rowLocation } from "../src/row/location.ts";
 import {
   installBuild,
+  saveInstance,
   seedCounter,
   withDirectory,
 } from "./row-shell-directory.ts";
@@ -356,6 +357,18 @@ async function revoke(
   }
 }
 
+/** Reads the files of a build, for a host that serves them itself. */
+async function buildFiles(build: Awaited<ReturnType<typeof newestBuild>>) {
+  const served = new Map<string, Bytes>();
+  for (const file of build.manifest.files) {
+    served.set(
+      file.path,
+      new Uint8Array(await (await build.file(file.name).blob()).arrayBuffer()),
+    );
+  }
+  return served;
+}
+
 /** Runs the host page through every case in one browser. */
 async function drive(page: Page) {
   const owner = new SigningKey();
@@ -384,15 +397,7 @@ async function drive(page: Page) {
           new URL(deployment.url),
           deployment.identity,
         );
-        const served = new Map<string, Bytes>();
-        for (const file of build.manifest.files) {
-          served.set(
-            file.path,
-            new Uint8Array(
-              await (await build.file(file.name).blob()).arrayBuffer(),
-            ),
-          );
-        }
+        const served = await buildFiles(build);
         listed.publish(build, deployment, served);
         unlisted.publish(build, deployment, served);
         const network: Network = { down: false };
@@ -679,6 +684,174 @@ describe("row-host-browser", () => {
       ignore: !playwrightInstalled("webkit"),
     },
     () => webkit(drive),
+  );
+
+  it(
+    "saves the last letters that a person typed before the host closed the page",
+    {
+      ignore: noChrome,
+    },
+    async () => {
+      const owner = new SigningKey();
+      const listed = hostServer();
+      const install = installBuild("../shell/src/row/start.ts");
+      try {
+        await withDirectory(
+          owner,
+          owner.did,
+          async (deployment) => {
+            const { url, identity } = deployment;
+            const { space } = await createSpace(url, identity, owner);
+            // A server admits a device only when it hosts the person's home.
+            await createSpace(
+              url,
+              identity,
+              owner,
+              undefined,
+              undefined,
+              owner,
+            );
+            const driver = await RowDriver.connectDirectory(
+              url,
+              owner,
+              identity,
+              space,
+            );
+            const note = await saveInstance(
+              driver,
+              new URL(
+                "../../../patterns/system/notes/note.tsx",
+                import.meta.url,
+              ),
+            );
+            await driver.close();
+            const build = await newestBuild(new URL(url), identity);
+            listed.publish(build, deployment, await buildFiles(build));
+            const did = didFromDigest(Uint8Array.fromHex(space));
+            const address = `cf://${new URL(url).host}/${did}/cfrow1:${note}`;
+            await chrome(async (page) => {
+              // A second letter waits this long for the answer to the first.
+              let answers = true;
+              await page.routeWebSocket(/\/ws$/, (socket) => {
+                const server = socket.connectToServer();
+                server.onMessage((message) => {
+                  if (answers) setTimeout(() => socket.send(message), 300);
+                });
+              });
+              await page.goto(listed.origin + "/");
+              await page.locator("body[data-ready=true]").waitFor({
+                state: "attached",
+              });
+              const key = await page.evaluate(() => host.request());
+              await page.evaluate(
+                ([s, p]) => host.accept(s, p),
+                [delegation(owner, key, identity, 600_000n), owner.did],
+              );
+              const mount = (id: string) =>
+                page.evaluate(([i, a]) => host.mount(i, a), [id, address]);
+              await mount("first");
+              const text = "Milk and honey";
+              await page.locator("#first").locator(
+                "cf-code-editor[data-version] textarea:not([readonly])",
+              ).pressSequentially(text);
+              const [rest, end] = await page.evaluate(async () => {
+                const element = document.getElementById("first")!;
+                const closing = host.close("first");
+                // The element belongs to the host again at once.
+                const rest = element.innerHTML;
+                element.textContent = "Closed";
+                await closing;
+                return [rest, element.textContent];
+              });
+              expect([rest, end]).toEqual(["", "Closed"]);
+              await mount("second");
+              const saved = page.locator(
+                "#second cf-code-editor[data-version][data-pending=false] textarea:not([readonly])",
+              );
+              await saved.waitFor();
+              expect(await saved.inputValue()).toBe(text);
+              expect(await page.evaluate(() => host.errors)).toEqual([]);
+
+              // The host's own page can go without closing the mount.
+              const asked: string[] = [];
+              page.on("dialog", async (dialog) => {
+                asked.push(dialog.type());
+                await dialog.accept();
+              });
+              const more = " for tea";
+              await saved.press("End");
+              await saved.pressSequentially(more);
+              // A browser can end a hidden page without another event.
+              const kept = await page.evaluate(() => {
+                document.dispatchEvent(
+                  new Event("visibilitychange", { bubbles: true }),
+                );
+                return sessionStorage.getItem("cf.row.unsaved.1");
+              });
+              expect(kept).not.toBe(null);
+              await page.reload();
+              expect(asked).toEqual(["beforeunload"]);
+              await page.locator("body[data-ready=true]").waitFor({
+                state: "attached",
+              });
+              await page.evaluate(() => host.restore());
+              await mount("second");
+              await page.waitForFunction(
+                (text) => {
+                  const editor = document.querySelector<HTMLElement>(
+                    "#second cf-code-editor[data-pending=false]",
+                  );
+                  return editor?.shadowRoot?.querySelector("textarea")
+                    ?.value === text;
+                },
+                text + more,
+              );
+
+              // Nothing else has a text that the tab cannot keep.
+              answers = false;
+              const lost = [" and", " coffee"];
+              await saved.press("End");
+              await saved.pressSequentially(lost[0]);
+              const part = await page.evaluate(() => {
+                document.dispatchEvent(
+                  new Event("visibilitychange", { bubbles: true }),
+                );
+                const part = sessionStorage.getItem("cf.row.unsaved.1");
+                const { setItem } = Storage.prototype;
+                Storage.prototype.setItem = function (key, value) {
+                  if (this === sessionStorage) throw new Error("No room");
+                  setItem.call(this, key, value);
+                };
+                return part;
+              });
+              expect(part).not.toBe(null);
+              // The editor still waits for the server.
+              await page.locator("#second cf-code-editor textarea")
+                .pressSequentially(lost[1]);
+              await page.evaluate(() => host.close("second"));
+              const report = page.locator("body > div").filter({
+                hasText: "This text may not have been saved:",
+              });
+              expect(await report.locator("p").textContent()).toBe(
+                lost.join(""),
+              );
+              expect(
+                await page.evaluate(() =>
+                  sessionStorage.getItem("cf.row.unsaved.1")
+                ),
+              ).toBe(null);
+            });
+          },
+          install,
+          false,
+          { host_origins: [listed.origin] },
+          "commonfabric-row-server",
+          3,
+        );
+      } finally {
+        await listed.shutdown();
+      }
+    },
   );
 });
 

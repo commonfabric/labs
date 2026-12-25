@@ -310,6 +310,12 @@ export class RowSession {
     this.flush();
   }
 
+  /** Forgets an event that another sender takes over. */
+  drop(clientEventId: string) {
+    this.#store.drop(clientEventId);
+    this.#wakeSettled();
+  }
+
   /** Waits for the final receipt even if it arrives through recovery. */
   async invoke(event: EventMessage, label: string) {
     const receipt = Promise.withResolvers<EventOutcome>();
@@ -456,13 +462,17 @@ export class RowSession {
     }
   }
 
+  /** Tells a view that waits when no action is pending any more. */
+  #wakeSettled() {
+    if (!this.#wake || this.pending.length) return;
+    const wake = this.#wake;
+    this.#wake = undefined;
+    wake();
+  }
+
   #notify(outcome: EventOutcome, problem?: string) {
     if (outcome.kind === "busy") return;
-    if (this.#wake && !this.pending.length) {
-      const wake = this.#wake;
-      this.#wake = undefined;
-      wake();
-    }
+    this.#wakeSettled();
     const receipt = this.#receipts.get(outcome.clientEventId);
     if (problem) {
       const error = new Error(problem + " for event " + outcome.clientEventId);

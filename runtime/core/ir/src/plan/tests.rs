@@ -1127,6 +1127,33 @@ fn a_type_is_a_text_if_one_of_its_values_is() {
     assert!(!is_text(TypeDef::Optional { value: TypeId(99) }));
 }
 
+// DATA-82. A page names an editor by the template and the hole of its value.
+#[test]
+fn a_shared_editor_is_found_by_the_template_and_the_hole_of_its_value() {
+    let mut plan = generated_plan(0).executable;
+    let [main, part, unlisted] = [0, 1, 2].map(TemplateId);
+    let template = plan.templates[&main].clone();
+    plan.templates.insert(part, template.clone());
+    plan.templates.insert(unlisted, template);
+    let editor = |hole, input| PlanMap::from([(HoleId(hole), InputId(input))]);
+    plan.interface.text_editors.insert(VIEW, editor(0, 4));
+    plan.interface.region_editors.insert(part, editor(1, 5));
+
+    let all: Vec<_> = plan.shared_editors().collect();
+    let expected = [(main, HoleId(0), InputId(4)), (part, HoleId(1), InputId(5))];
+    assert_eq!(all, expected);
+    for (template, hole, input) in expected {
+        assert_eq!(plan.shared_editor(template, hole), Some(input));
+    }
+    // An editor of the view belongs to the template of the view alone.
+    for (template, hole) in [(main, 1), (part, 0), (unlisted, 0), (TemplateId(9), 0)] {
+        assert_eq!(plan.shared_editor(template, HoleId(hole)), None);
+    }
+
+    plan.interface.text_editors.clear();
+    assert_eq!(plan.shared_editor(main, HoleId(0)), None);
+}
+
 // DATA-32, LANG-59. An instance keeps a list that has a default. It takes any
 // other list as a reference to the rows of a collection.
 #[test]

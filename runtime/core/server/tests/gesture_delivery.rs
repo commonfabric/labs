@@ -3219,6 +3219,7 @@ async fn exercise_generation(source: &str) {
                     sub_id: first.sub_id,
                     view: view.0,
                     hole: holes.keys().next().unwrap().0,
+                    at: None,
                 },
                 action: Action::Snapshot,
             };

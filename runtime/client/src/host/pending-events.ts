@@ -428,6 +428,11 @@ export class PendingEvents {
     this.#cancel((_, pending) => pending.subId === subId);
   }
 
+  /** Forgets an event that another sender takes over. */
+  drop(id: string): void {
+    this.#events.delete(id);
+  }
+
   /** Stops retries when local reconciliation rejects an event or its cause. */
   cancel(event: string): void {
     this.#cancel((id) => id === event);
@@ -601,6 +606,11 @@ export class PendingEventsStore {
   track(event: EventMessage, label: string, generation?: bigint): void {
     if (!label.trim()) throw new TypeError("Invalid pending action");
     this.#queue.add(0, event, label, generation);
+  }
+
+  /** Forgets an event that another sender takes over, before `persist`. */
+  drop(id: string): void {
+    this.#queue.drop(id);
   }
 
   /** Validates the entire saved queue before making any event replayable. */

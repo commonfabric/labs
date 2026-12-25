@@ -319,7 +319,10 @@ impl Request {
 
     pub(crate) fn refused(&self) -> Option<Vec<u8>> {
         let view = match self {
-            Self::Editor(m) => return m.refusal().encode(),
+            Self::Editor(m) => {
+                use commonfabric_core_abi::collaborative::End;
+                return m.refusal(End::Withheld).encode();
+            }
             Self::Create(m) => {
                 return Created {
                     seq: 1,

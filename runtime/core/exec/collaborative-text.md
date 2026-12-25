@@ -2,16 +2,32 @@
 
 ## Bind the field
 
-The verified plan maps a view and its editor value hole to an input in
-`interface.text_editors`. Resolve that input in the authenticated instance's
-`World.inputs`. Use the provider's lineage, relation, permanent row ID and field
-ID for the durable address. Two editors of one stored field share this address.
+The verified plan maps a template and its editor value hole to an input. The
+editors of a view's own template are in `interface.text_editors`, by the view.
+Those of its conditional parts and list items are in `interface.region_editors`,
+by their template. `ExecutablePlan::shared_editor` looks in both. Resolve the
+input in the authenticated instance's `World.inputs`. Use the provider's
+lineage, relation, permanent row ID and field ID for the durable address. Two
+editors of one stored field share this address.
 
-An editor in a conditional part of a page is in `interface.region_editors`, by
-its template. A client's address names no template, so the server serves none of
-these editors: they stay empty and read-only. When such an editor has the view
-and the hole of an editor in `interface.text_editors`, the server also refuses
-the other one, because an edit of one would change the field of the other.
+`BrowserCore::locate` gives the space and the instance of a painted template,
+the nested patterns around it, its plan, its view and its row. A press on the
+template takes its instance and plan from the same place. The client adds the
+hole and a number for the mounted element, and sends all of it as the
+`Occurrence` of the editor's [address](../protocol/src/collaborative.rs). The
+server reads the editor in the plan of that instance, under the instance's own
+checks. The page does not have to show the instance.
+
+An address with nested patterns gets the answer `End::Unsupported`. The state of
+a nested pattern has rows of its own, and `ExecSpaceCore::editor_stream` does
+not look for them. Every editor of a template has the same text, so no server
+reads the row.
+
+A client that does not know the feature `editor-occurrence` sends only the
+subscription, the view and the hole. The server takes this for an editor of the
+view's own template. It refuses the address when a part of the view has an
+editor with the same hole, because such a client cannot tell the two apart, and
+an edit of one would change the field of the other.
 
 For a member, `Member::resolve_text` checks the reader's contract and the
 provider's plan hash, then resolves the provider input in its world. Pass the

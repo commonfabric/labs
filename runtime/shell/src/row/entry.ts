@@ -18,6 +18,7 @@ import {
   type RecordStatement,
   type RowSession,
   spaceDigest,
+  unsavedTexts,
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
@@ -39,6 +40,7 @@ import {
 import { buildAssets, importMainModule } from "./build-module.ts";
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
+import { holdNavigation } from "./hold-navigation.ts";
 import { joinRowSpace } from "./leave.ts";
 import {
   openExternalUrl,
@@ -62,7 +64,9 @@ import { installTheme } from "./theme.ts";
 import {
   bootRowShell,
   type Runtime,
+  showUnsaved,
   startSession,
+  unsavedShown,
 } from "./update-controller.ts";
 
 // Embedding applications can serve the same verified inventory independently.
@@ -244,8 +248,11 @@ async function browserRuntime(
     // An untouched preview needs its discard sent before the socket closes.
     const drawn = panels;
     panels = undefined;
-    drawn?.close().catch(report);
+    const inline = [...inlinePatterns];
     inlinePatterns.clear();
+    drawn?.close().catch(report);
+    // This includes the views that were left and still wait for an answer.
+    for (const active of inline) active.close().catch(report);
     closePattern()?.catch(report);
   }
   function closePattern() {
@@ -624,8 +631,45 @@ async function browserRuntime(
       : undefined,
     listen(active) {
       session = active;
+      const views = () => [pattern, ...inlinePatterns];
+      const status = element("p", "");
+      status.setAttribute("role", "status");
+      const say = (text: string) => {
+        status.textContent = text;
+        (document.querySelector(".row-shell") ?? document.body).append(status);
+      };
+      const keep = (leaving = false) => {
+        const saved = !unsavedShown();
+        const kept = views().map((v) => v?.keepTexts(leaving && saved) ?? true);
+        return saved && kept.every(Boolean);
+      };
+      const stopHolding = holdNavigation({
+        saved() {
+          const waiting = views().flatMap((view) => view?.textSaved() ?? []);
+          return waiting.length
+            ? Promise.all(waiting).then(() => {})
+            : undefined;
+        },
+        keep,
+        unsent: () =>
+          unsavedShown() ||
+          !!unsavedTexts(server.identity, device.principal)?.waiting,
+        waiting() {
+          say("Saving what you typed… Press again to leave now.");
+          return () => status.remove();
+        },
+        stays: () =>
+          say(
+            "Some of what you typed was not saved. This page shows it, so that you can copy it before you leave.",
+          ),
+      });
+      // A browser can end a hidden page without another event.
+      const keepNow = () => void keep();
+      document.addEventListener("visibilitychange", keepNow);
       return () => {
         stopped = true;
+        stopHolding();
+        document.removeEventListener("visibilitychange", keepNow);
         release();
         server.channels?.close();
       };
@@ -680,6 +724,7 @@ async function browserRuntime(
           onOpenExternalUrl(url: string) {
             openExternalUrl(url, globalThis);
           },
+          onUnsavedText: showUnsaved,
         });
 
         panels = await displayPanels(
@@ -858,6 +903,8 @@ async function browserRuntime(
             if (!active) return undefined;
             inlinePatterns.add(active);
             return async () => {
+              // While it waits, it moves to another connection as others do.
+              if (inlinePatterns.has(active)) await active.leave();
               inlinePatterns.delete(active);
               await active.close();
             };

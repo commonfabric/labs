@@ -21,11 +21,14 @@ import {
 } from "../trusted/review.ts";
 import {
   CollaborativeEditor,
-  embeddedEditor,
+  type EditorHost,
+  type UnsavedText,
 } from "../bindings/collaborative.ts";
 import {
   type Bytes,
   decodeMessage,
+  type EditorAddress,
+  editorOccurrence,
   encodeMessage,
   encodeOutcomeQuery,
   encodeTextEdit,
@@ -35,6 +38,7 @@ import {
   type KnownClientMessage,
   type KnownServerMessage,
   type LockMode,
+  maxPath,
   type OutcomeQuery,
   outcomeQuery,
   type Positions,
@@ -48,6 +52,7 @@ import {
   type SourceResult,
   type SubscribeMessage,
   type SubscriptionDelta,
+  type TextEdit,
   textHandler,
   type ViewMessage,
   type ViewWindow,
@@ -65,6 +70,7 @@ import {
   type DomContainer,
   type DomElement,
   type DomHost,
+  type PaintedTemplate,
   Renderer,
   type RendererOptions,
   type RenderEvent,
@@ -78,7 +84,7 @@ import type {
   CoreReply,
   EntryCounter,
 } from "../worker/mod.ts";
-import type { HostCoreCodec, RenderBatch } from "./core-codec.ts";
+import type { HostCoreCodec, PaintedPlace, RenderBatch } from "./core-codec.ts";
 import { type Gesture, GestureLine } from "./gesture-line.ts";
 import {
   EVENT_WINDOW,
@@ -154,6 +160,18 @@ export interface RowClientHostOptions {
 
   /** Retains an editor invocation for the shell's reload protocol. */
   readonly onTextEdit?: (event: EventMessage) => void;
+
+  /**
+   * Receives a notice with text that a person typed into an editor and that
+   * was not saved, if the editor is no longer on the page to show it.
+   */
+  readonly onUnsavedText?: (notice: HTMLElement) => void;
+
+  /** Holds typed text that this host could not send before it closed. */
+  readonly unsavedTexts?: UnsavedTexts;
+
+  /** Takes an event out of the journal, because `unsavedTexts` has its text. */
+  readonly dropEvent?: (clientEventId: string) => void;
 
   readonly onError?: (error: unknown) => void;
   /** Maximum bytes retained by queued deliveries. Defaults to two full frames. */
@@ -284,6 +302,86 @@ function compareBytes(a: object, b: object) {
   return true;
 }
 
+/** A code editor and the template that contains it. */
+interface BoundEditor {
+  readonly editor: CollaborativeEditor;
+
+  /** Absent for an editor that only sends what an earlier page has kept. */
+  readonly painted?: PaintedTemplate;
+  readonly hole: number;
+
+  /** Names the text of this editor in `unsavedTexts`. */
+  readonly key: string;
+
+  /** Tells apart the editors of an instance that the page shows twice. */
+  readonly mount: number;
+
+  /** What the template belongs to, once the core has answered. */
+  place?: PaintedPlace;
+
+  /** The history of the space that the editor's text belongs to. */
+  generation?: bigint;
+
+  /** When the edit was created whose answer has not arrived. */
+  sentAtMs?: number;
+
+  /** When an earlier page created the text that this editor sends. */
+  readonly typedAtMs?: number;
+
+  /** Whether `unsavedTexts` has text of this editor. */
+  kept?: boolean;
+
+  /** Whether the editor has left the page. */
+  retired?: boolean;
+}
+
+/** Names an editor to the server. */
+function editorAddress(
+  { hole, mount }: BoundEditor,
+  { subId, view, ...where }: PaintedPlace,
+): EditorAddress {
+  return { subId, view, hole, at: { ...where, mount } };
+}
+
+/** Text that a person typed into one editor, for a later page to send. */
+export interface KeptText {
+  readonly typed: UnsavedText;
+
+  /** Where the editor was. The subscription ended with its page. */
+  readonly place: Omit<PaintedPlace, "subId">;
+  readonly hole: number;
+
+  /** The history of the space that has the text. A restore begins another. */
+  readonly generation: bigint;
+
+  /** When the oldest edit was created. */
+  readonly typedAtMs: number;
+}
+
+/**
+ * How long after its creation a kept text is still sent. A server recognizes
+ * a repeated event for one day, and could store an older one twice.
+ */
+const sendableMs = 86_400_000;
+
+/**
+ * Keeps typed text from one page of a tab to the next. The pages of one tab
+ * share it. It gives a text only to pages of the person who typed it.
+ */
+export interface UnsavedTexts {
+  /**
+   * Stores a text, or removes it once the server has it. Returns whether there
+   * was room for it.
+   */
+  keep(key: string, text?: KeptText): boolean;
+
+  /** Lets another host of this document take the text. */
+  release(key: string): void;
+
+  /** Gives this host the texts of a space that no other host is sending. */
+  take(space: string): (readonly [key: string, text: KeptText])[];
+}
+
 interface PreparedReview {
   readonly sub: Subscription;
   readonly positions: Positions;
@@ -342,7 +440,12 @@ export class RowClientHost {
     cancel?: () => void;
   }>();
   #presence?: PresenceBridge;
-  readonly #editors = new Set<CollaborativeEditor>();
+  readonly #editors = new Set<BoundEditor>();
+
+  /** Editors on the page whose address the core has not given yet. */
+  #unplaced: { bound: BoundEditor; painted: PaintedTemplate }[] = [];
+
+  #editorMounts = 0;
   readonly #sourceRequests = new Map<number, PendingSource>();
   readonly #subscriptions = new Map<number, Subscription>();
   readonly #usedSubIds = new Set<number>();
@@ -394,6 +497,10 @@ export class RowClientHost {
   /** How many new baselines of a shown view the page has painted. */
   #baselines = 0;
   #editorPaints = 0;
+  #textSaved?: PromiseWithResolvers<void>;
+
+  /** Whether the page goes now and the next one sends the typed text. */
+  #handsOver = false;
   #settlement?: PromiseWithResolvers<void>;
   #cancelSettlement?: () => void;
   #cancelTurn: (() => void) | undefined;
@@ -1119,6 +1226,12 @@ export class RowClientHost {
     const sub = this.#subscriptions.get(subId);
     if (!sub) return;
     this.#subscriptions.delete(subId);
+    for (const bound of this.#editors) {
+      if (bound.place?.subId !== subId) continue;
+      // The person may not open this view again, so its text is only shown.
+      bound.editor.close("withheld");
+      this.#retireEditor(bound);
+    }
     this.#presence?.remove(subId);
     this.#cancelRequest(sub);
     for (const [id, a] of this.#activations) {
@@ -1147,6 +1260,12 @@ export class RowClientHost {
   /** Releases the session, rendered DOM, listeners, and scheduled work. */
   close(): Promise<void> {
     if (this.#closing) return this.#closing;
+    this.#handOverTexts();
+    for (const { key } of this.#editors) {
+      this.#options.unsavedTexts?.release(key);
+    }
+    this.#textSaved?.resolve();
+    this.#textSaved = undefined;
     this.#journalUnsent();
     // Cleanup can dispose the renderer once a synchronous callback returns.
     this.#closing = Promise.resolve().then(() => this.#releaseSession());
@@ -1201,6 +1320,8 @@ export class RowClientHost {
       this.#reloadingSpaces.clear();
       this.#options.transport.close();
       this.#renderer.dispose();
+      for (const { editor } of this.#editors) editor.drop();
+      this.#editors.clear();
 
       if (this.#inFlight) {
         // An owned worker can terminate now. A caller-owned core needs its
@@ -1243,69 +1364,308 @@ export class RowClientHost {
     }
   }
 
-  /** Uses a single unambiguous subscription, leaving input resolution to the host. */
-  #bindEditor(
-    element: DomElement,
-    planHash: string,
-    view: number,
-    hole: number,
-    embedded: boolean,
-  ) {
+  /** Shows the template's text until `#placeEditors` knows its address. */
+  #bindEditor(element: DomElement, painted: PaintedTemplate, hole: number) {
     if (
       typeof HTMLElement === "undefined" || !(element instanceof HTMLElement)
     ) return;
-    if (embedded) return embeddedEditor(element);
-    const candidates = [...this.#subscriptions.values()].filter((s) =>
-      s.view.view === view
-    );
-    const target = candidates.length === 1
-      ? candidates[0]!.view
-      : this.#subscriptions.size === 1
-      ? this.#subscriptions.values().next().value?.view
-      : undefined;
-    const instance = target?.instance;
-    if (!target || !instance || target.branch !== undefined) return;
-    const { subId, space } = target;
-    const editor = new CollaborativeEditor(element, { subId, view, hole }, {
-      core: this.#options.core,
-      trackPaint: (paint) => {
-        this.#editorPaints++;
-        paint.then(() => {
-          this.#editorPaints--;
-          this.#checkSettlement();
-        }, (error) => this.#fail(error));
-      },
-      send: (message) => this.#presence?.editor(message) || this.#send(message),
-      submit: (edit) => {
-        const event: EventMessage = {
-          kind: "event",
-          clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-          instance,
-          space,
-          planHash,
-          handler: textHandler,
-          createdAtMs: this.#clock.now(),
-          arguments: encodeTextEdit(edit),
-          dependencies: [],
-          sessionValues: new Uint8Array(),
-        };
-        this.#pending.add(
-          subId,
-          event,
-          undefined,
-          this.#subscriptions.get(subId)?.positions?.generation ?? 0n,
-        );
-        this.#options.onTextEdit?.(event);
-        this.#options.onInvocation?.(event.clientEventId, event.createdAtMs);
-        this.#flushEvents();
-        return event.clientEventId;
-      },
+    const bound = this.#addEditor(element, {
+      painted,
+      hole,
+      key: crypto.randomUUID(),
     });
-    this.#editors.add(editor);
-    return () => {
-      this.#editors.delete(editor);
-      editor.dispose();
+    this.#unplaced.push({ bound, painted });
+    return () => this.#retireEditor(bound);
+  }
+
+  /** Registers an editor, which needs its place before it can open a stream. */
+  #addEditor(
+    element: HTMLElement,
+    fields: Omit<BoundEditor, "editor" | "mount">,
+  ): BoundEditor {
+    const host: EditorHost = {
+      core: this.#options.core,
+      trackPaint: (paint) => this.#track(paint),
+      send: (message) => {
+        const relayed = this.#inView(bound) && this.#presence?.editor(message);
+        // The server also ends the text stream of an editor that leaves.
+        return relayed && message.action !== "leave" || this.#send(message);
+      },
+      submit: (edit, id) => this.#submitEdit(edit, bound, id),
+      settled: (saved) => this.#textSettled(bound, saved),
+      handsOver: () => this.#handsOver,
+      unsaved: (notice) => this.#options.onUnsavedText?.(notice),
     };
+    const bound: BoundEditor = {
+      ...fields,
+      editor: new CollaborativeEditor(element, host),
+      mount: ++this.#editorMounts,
+    };
+    this.#editors.add(bound);
+    return bound;
+  }
+
+  /** Ends an editor that left the page, once the server has its text. */
+  #retireEditor(bound: BoundEditor): void {
+    if (bound.retired) return;
+    bound.retired = true;
+    const { editor, place } = bound;
+    const stop = () => this.#editors.delete(bound);
+    if (!this.#closing && place && this.#subscriptions.has(place.subId)) {
+      return editor.dispose(stop);
+    }
+    stop();
+    editor.dispose();
+  }
+
+  /**
+   * Keeps what the server has not confirmed for a later page of the tab.
+   * Returns whether nothing is missing there.
+   */
+  #keep(bound: BoundEditor): boolean {
+    const { unsavedTexts } = this.#options;
+    const { editor, place, hole, key, generation } = bound;
+    const typed = place && editor.unsaved();
+    if (!typed) return true;
+    if (!unsavedTexts || generation === undefined) return false;
+    const { subId: _, ...where } = place;
+    const now = this.#clock.now();
+    const typedAtMs = bound.typedAtMs ??
+      (typed.sent && bound.sentAtMs || now);
+    const kept = unsavedTexts.keep(key, {
+      typed,
+      place: where,
+      hole,
+      generation,
+      typedAtMs,
+    });
+    bound.kept ||= kept;
+    return kept;
+  }
+
+  /**
+   * Keeps typed text for a later page of the tab, and still sends it. Returns
+   * whether the tab has all of it. With `leaving`, that page comes now, and
+   * until the next call no editor asks the person to stay for a text that the
+   * tab has.
+   */
+  keepTexts(leaving = false): boolean {
+    let all = true;
+    for (const bound of this.#editors) all = this.#keep(bound) && all;
+    this.#handsOver = leaving && all;
+    return all;
+  }
+
+  /**
+   * Leaves typed text to a later page of the tab. It then has one sender: not
+   * this host any more, and not the journal, whose events name editors of this
+   * page. Reports a text that the tab has no room for.
+   */
+  #handOverTexts(): void {
+    for (const bound of this.#editors) {
+      if (!this.#keep(bound)) {
+        // The report has all of the text. The next page must not send the
+        // part that the tab kept earlier.
+        if (bound.kept) this.#options.unsavedTexts?.keep(bound.key);
+        bound.editor.close("unavailable");
+        this.#retireEditor(bound);
+        continue;
+      }
+      const id = bound.editor.unsaved()?.sent?.id;
+      if (!id) continue;
+      this.#pending.drop(id);
+      this.#options.dropEvent?.(id);
+    }
+  }
+
+  /**
+   * Runs when nothing typed into an editor waits any more: the server has
+   * confirmed it, or without `saved` the editor has reported it.
+   */
+  #textSettled(bound: BoundEditor, saved: boolean): void {
+    // A closing host drops its editors. What it has kept has to stay.
+    if (this.#closing) return;
+    if (bound.kept) this.#options.unsavedTexts?.keep(bound.key);
+    bound.kept = false;
+    // What the person types next belongs to the history that is shown now.
+    const sub = bound.place && this.#subscriptions.get(bound.place.subId);
+    bound.generation = sub?.positions?.generation ?? bound.generation;
+    if (saved && this.#textWaits()) return;
+    if (saved) this.#textSaved?.resolve();
+    else this.#textSaved?.reject(new Error("Typed text was not saved"));
+    this.#textSaved = undefined;
+  }
+
+  #textWaits(): boolean {
+    for (const { editor } of this.#editors) if (editor.waits) return true;
+    return false;
+  }
+
+  /**
+   * Resolves once the server has confirmed what a person typed into editors.
+   * Rejects as soon as an editor reports text that was not saved. Returns
+   * nothing when no text waits.
+   */
+  textSaved(): Promise<void> | undefined {
+    if (this.#closing || !this.#textWaits()) return;
+    this.#textSaved ??= Promise.withResolvers<void>();
+    return this.#textSaved.promise;
+  }
+
+  /**
+   * Ends the editors of a page that nobody sees any more. Resolves once each
+   * text is confirmed or reported, and returns nothing when no text waits. The
+   * host stays open for what was typed until `close`.
+   */
+  leave(): Promise<void> | undefined {
+    this.keepTexts();
+    for (const bound of this.#editors) this.#retireEditor(bound);
+    return this.#textWaits() ? this.#textEnds() : undefined;
+  }
+
+  async #textEnds(): Promise<void> {
+    for (let saved; (saved = this.textSaved());) await saved.catch(() => {});
+  }
+
+  /**
+   * Follows a baseline: it can begin another history of the space, and it
+   * shows that the space takes what earlier pages of this tab have kept.
+   */
+  #resumeTexts({ view, positions }: Subscription): void {
+    for (const bound of this.#editors) {
+      // Text that still waits belongs to the history in which it was typed.
+      if (bound.place?.subId === view.subId && !bound.editor.waits) {
+        bound.generation = positions?.generation;
+      }
+    }
+    const { unsavedTexts, transport, document } = this.#options;
+    if (
+      !unsavedTexts || !positions || view.branch !== undefined ||
+      typeof HTMLElement === "undefined" ||
+      !transport.welcome?.offers?.includes(editorOccurrence)
+    ) return;
+    const { generation } = positions;
+    for (const [key, kept] of unsavedTexts.take(view.space)) {
+      const element = document.createElement("div");
+      if (!(element instanceof HTMLElement)) return;
+      const place = { ...kept.place, subId: view.subId };
+      const bound = this.#addEditor(element, {
+        hole: kept.hole,
+        key,
+        place,
+        generation,
+        typedAtMs: kept.typedAtMs,
+        kept: true,
+        retired: true,
+      });
+      const end = () => this.#editors.delete(bound);
+      if (
+        kept.generation !== generation ||
+        this.#clock.now() - kept.typedAtMs > sendableMs
+      ) bound.editor.lose(kept.typed, end);
+      else bound.editor.finish(kept.typed, editorAddress(bound, place), end);
+    }
+  }
+
+  /**
+   * Whether an editor belongs to the view that its page subscribes to. The
+   * core lists the caret rooms of this view alone.
+   */
+  #inView({ place }: BoundEditor): boolean {
+    const view = place && this.#subscriptions.get(place.subId)?.view;
+    return !!view && view.view === place.view &&
+      view.instance === place.instance;
+  }
+
+  /** Keeps the view unsettled until an editor's work is done. */
+  #track(work: Promise<void>) {
+    this.#editorPaints++;
+    work.then(() => {
+      this.#editorPaints--;
+      this.#checkSettlement();
+    }, (error) => this.#fail(error));
+  }
+
+  /**
+   * Asks the core where the editors of the last batch belong. The core
+   * answers before it reads another delivery, which could retire them.
+   */
+  #placeEditors(): void {
+    const editors = this.#unplaced;
+    if (!editors.length) return;
+    this.#unplaced = [];
+    const { core, codec } = this.#options;
+    const request = codec.encodeLocate(editors.map((e) => e.painted.instance));
+    const receive = (reply: Bytes) => {
+      const places = codec.decodeLocate(readCoreReply(reply));
+      for (const [i, { bound, painted: { key } }] of editors.entries()) {
+        const place = places[i];
+        if (
+          !place?.instance || place.planHash !== key.planHash ||
+          place.template !== key.templateId
+        ) {
+          bound.editor.close("changed");
+          continue;
+        }
+        bound.place = place;
+        // A new connection subscribes first, and then opens every stream.
+        if (this.#connected && !this.#restoringConnection) {
+          this.#connectEditor(bound, place);
+        }
+      }
+    };
+    const reply = core.submit(request, 0, "mapping");
+    if (reply instanceof Promise) this.#track(reply.then(receive));
+    else receive(reply);
+  }
+
+  #connectEditor(bound: BoundEditor, place: PaintedPlace): void {
+    const { editor, painted } = bound;
+    const { view, positions } = this.#subscriptions.get(place.subId) ?? {};
+    if (!view) return editor.close("changed");
+    bound.generation = positions?.generation ?? bound.generation;
+    if (view.branch !== undefined || place.path.length > maxPath) {
+      return editor.close("unsupported");
+    }
+    const address = editorAddress(bound, place);
+    const { offers } = this.#options.transport.welcome ?? {};
+    if (offers?.includes(editorOccurrence)) return editor.connect(address);
+    // This server finds an editor by its view and hole in the page's own plan.
+    if (painted?.top) editor.connect({ ...address, at: undefined });
+    else editor.close("unsupported");
+  }
+
+  /** Opens the streams again, but not those the core has yet to place. */
+  #connectEditors(): void {
+    for (const bound of this.#editors) {
+      if (bound.place) this.#connectEditor(bound, bound.place);
+    }
+  }
+
+  #submitEdit(edit: TextEdit, bound: BoundEditor, id: string): void {
+    const { subId, space, instance, planHash } = bound.place!;
+    const createdAtMs = bound.sentAtMs = bound.typedAtMs ?? this.#clock.now();
+    const event: EventMessage = {
+      kind: "event",
+      clientEventId: id,
+      instance,
+      space,
+      planHash,
+      handler: textHandler,
+      createdAtMs,
+      arguments: encodeTextEdit(edit),
+      dependencies: [],
+      sessionValues: new Uint8Array(),
+    };
+    this.#pending.add(
+      subId,
+      event,
+      undefined,
+      this.#subscriptions.get(subId)?.positions?.generation ?? 0n,
+    );
+    this.#options.onTextEdit?.(event);
+    this.#options.onInvocation?.(event.clientEventId, event.createdAtMs);
+    this.#flushEvents();
   }
 
   #connectionChanged(connected: boolean, reason?: "positionReset"): void {
@@ -1328,7 +1688,11 @@ export class RowClientHost {
           );
         },
         (sub, peers) => {
-          for (const editor of this.#editors) editor.carets(sub, peers);
+          for (const bound of this.#editors) {
+            if (bound.place?.subId === sub && this.#inView(bound)) {
+              bound.editor.carets(peers);
+            }
+          }
         },
       );
     }
@@ -1350,7 +1714,7 @@ export class RowClientHost {
     }
     this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
     if (!connected) {
-      for (const editor of this.#editors) editor.disconnect();
+      for (const { editor } of this.#editors) editor.disconnect();
       this.#cancelSources("Row session disconnected", true);
       this.#pending.disconnect([
         this.#deliveringOutcomes,
@@ -1396,7 +1760,7 @@ export class RowClientHost {
       for (const sub of this.#subscriptions.values()) {
         this.#request(sub, "subscribe");
       }
-      for (const editor of this.#editors) editor.connect();
+      this.#connectEditors();
       this.#recoverPending();
       this.#restoringConnection = false;
       return this.#resumeAfterBaseline(this.#recoveryEpoch);
@@ -1613,21 +1977,30 @@ export class RowClientHost {
       this.#sourceReply(message);
       return;
     }
-    if (message.kind === "presence" || message.kind === "editorClosed") {
+    // The text of a session with too many editors comes just before the end.
+    const last = message.kind === "editorClosed" && message.reason === "limit";
+    if (
+      message.kind === "presence" || message.kind === "editorClosed" && !last
+    ) {
       // A pending IME composition must never postpone a revocation.
-      for (const editor of this.#editors) {
+      for (const { editor } of this.#editors) {
         if (!editor.matches(message)) continue;
-        if (message.kind === "editorClosed") editor.close();
+        if (message.kind === "editorClosed") editor.close(message.reason);
         else editor.presence(message);
       }
       return;
     }
-    if (message.kind === "snapshot" || message.kind === "edit") {
+    if (
+      message.kind === "snapshot" || message.kind === "edit" ||
+      message.kind === "editorClosed"
+    ) {
       if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
       this.#enqueue(
         async () => {
-          for (const editor of this.#editors) {
-            if (editor.matches(message)) await editor.receive(message);
+          for (const { editor } of this.#editors) {
+            if (!editor.matches(message)) continue;
+            if (message.kind === "editorClosed") editor.close(message.reason);
+            else await editor.receive(message);
           }
         },
         true,
@@ -2025,7 +2398,7 @@ export class RowClientHost {
       for (const sub of this.#subscriptions.values()) {
         this.#request(sub, "subscribe");
       }
-      for (const editor of this.#editors) editor.connect();
+      this.#connectEditors();
       this.#recoverPending();
       this.#restoringConnection = false;
       this.#flushEvents();
@@ -2109,6 +2482,7 @@ export class RowClientHost {
           ) {
             this.#completeRequest(sub);
             this.#finishBaseline(sub);
+            this.#resumeTexts(sub);
           }
         }
         break;
@@ -2136,7 +2510,10 @@ export class RowClientHost {
           ) {
             const baseline = sub.request.kind === "subscribe";
             this.#completeRequest(sub);
-            if (baseline) this.#finishBaseline(sub);
+            if (baseline) {
+              this.#finishBaseline(sub);
+              this.#resumeTexts(sub);
+            }
           }
         }
         this.#deliveringOutcomes = [];
@@ -2191,7 +2568,7 @@ export class RowClientHost {
                 : { kind: "fault" },
             );
           }
-          for (const editor of this.#editors) editor.settle(reply);
+          for (const { editor } of this.#editors) editor.settle(reply);
           this.#options.onOutcome?.(reply);
         }
         break;
@@ -2582,6 +2959,7 @@ export class RowClientHost {
     }
     const issues = this.#renderer.apply(batch.changes, gesture);
     if (issues.length) this.#options.onRenderIssues?.(issues);
+    this.#placeEditors();
   }
 
   #clearInactiveDisplays(): void {

@@ -219,6 +219,10 @@ export const host = createHost({
     if (outcome.kind === "busy") replay();
     checkDrained();
   },
+  onUnsavedText(notice) {
+    notice.setAttribute("role", "alert");
+    root.before(notice);
+  },
   renderer: { components: first.components },
   entryCounter: {
     count(entry) {

@@ -120,7 +120,13 @@ named features.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
-  including on replay. The optional `replica` feature covers the fields
+  including on replay. The optional `editor-occurrence` feature adds the
+  space, the instance, the nested patterns, the plan, the template, the row
+  and the client's number of an editor to its address, and the reason to the
+  message that closes one
+  ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)). Without the
+  feature, an address names an editor in the page's own view and in no part
+  of it, and the server refuses it if a part has an editor at the same hole. The optional `replica` feature covers the fields
   and the message that [Client replica](30-client-replica.md) adds: a
   hold's kind, an extent, the flag `held`, and `released`. A deployment
   that does not offer it serves every subscription as
@@ -516,6 +522,7 @@ struct Welcome {
   | A resolved identifier | Always, as a designation ([ADDR-14](18-addresses.md#resolution)). What a name resolved to is not kept |
   | The principal's role, and what a refusal said | Never. Each is asked again |
   | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
+  | Text typed into an editor that the server has not confirmed, by principal, in one browser tab ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)) | The server confirms or refuses it, it is a week old, or the tab closes. A tab keeps at most 1,048,576 characters |
 
   An engine client keeps these in its replica, which
   [Client replica](30-client-replica.md) specifies.

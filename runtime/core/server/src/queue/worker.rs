@@ -674,10 +674,18 @@ impl Running {
 
             Turn::View(request, mode) => worker.view(queue, request, mode)?,
         }
-        worker.refresh_editors(&[], &[]);
         if pattern {
             core.refresh_indexes(store, worlds)?;
         }
+        // The streams are read with the plans that are installed now.
+        Worker {
+            core,
+            worlds,
+            sequencer: &mut Sequencer::resume(store, sequencing),
+            labels,
+            subscribed,
+        }
+        .recheck_editors();
 
         Ok(true)
     }
@@ -1001,7 +1009,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
         {
             return Err("The core returned invalid durable outcomes".into());
         }
-        self.refresh_editors(admitted, &delivery.outcomes);
+        self.settle_editors(admitted, &delivery.outcomes);
         for (event, outcome) in admitted.iter().zip(&mut delivery.outcomes) {
             if event.message.handler == commonfabric_core_abi::collaborative::EDIT
                 && let Outcome::Receipt(receipt) = outcome

@@ -123,18 +123,18 @@ evaluation of other instances inside a page's delivery.
    subscription:_ the mount of a root carries it (`Change::Mount` in
    `exec/src/render/mod.rs`, `abi/src/browser/render.rs`,
    `client/src/render/change.ts`), with `RenderEvent` and the target of
-   `onReview`. `#review`, `#reviewPress`, `#reviewReady`, `bindEditor`, `files`
-   and `onSpaceAct` use it, and the three tests for one subscription go. So do
-   `embeddedEditor` (`client/src/bindings/collaborative.ts`) and the test
-   `embedded` for it, so a person can type in the editor of a part. One lookup
-   serves the press and the edit. The title and `cf-url-param` stay with the
-   page's own. _Which applied sub-pattern_ (ways 1, 2): the evidence adds the
-   path from the root, a template, a row and a slot for each level, as `Mount`
-   has them. `ReviewLabels` (`client/src/trusted/interaction.ts`) keeps labels
-   for each mount. `review_path` follows `Application`, and `review_action`
-   evaluates the sub-pattern for that row, as `collect` does. The instance is
-   always the one of the subscription, so `Renders` keeps no list of embedded
-   instances. Plans 3 and 7 need this change.
+   `onReview`. `#review`, `#reviewPress`, `#reviewReady`, `files` and
+   `onSpaceAct` use it, and the three tests for one subscription go. A shared
+   editor already takes its subscription, its instance and the path around it
+   from the lookup that a press uses (`BrowserCore::locate`). The title and
+   `cf-url-param` stay with the page's own. _Which applied sub-pattern_ (ways 1,
+   2): the evidence adds the path from the root, a template, a row and a slot
+   for each level, as `Mount` and the address of an editor have them.
+   `ReviewLabels` (`client/src/trusted/interaction.ts`) keeps labels for each
+   mount. `review_path` follows `Application`, and `review_action` evaluates the
+   sub-pattern for that row, as `collect` does. The instance is always the one
+   of the subscription, so `Renders` keeps no list of embedded instances. Plans
+   3 and 7 need this change.
 2. **The server delivers addresses and chooses the view.** `release_links` in
    `exec/src/client/views.rs` also handles the hole that a `MemberView` names,
    and writes server, space and instance, from `external_instance` or the page's
@@ -208,7 +208,9 @@ evaluation of other instances inside a page's delivery.
      of its owner, so nobody learns of a row that they may not know. The save
      compares the declarations with the stored state in the same pull request.
      Depends on b and on the comparison of stored rows for created instances at
-     a save.
+     a save. This change also makes the server serve the shared text of a
+     sub-pattern. Until then `ExecSpaceCore::editor_stream` answers
+     `End::Unsupported` for an address with a path.
    - _d:_ the same in computed lists, and for a pattern that a value chooses.
      Its state also names that pattern, so another choice starts with the
      defaults, and the first one finds its state again. Depends on c.
