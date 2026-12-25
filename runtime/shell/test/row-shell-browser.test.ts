@@ -660,13 +660,14 @@ describe("a page without its first content", { ignore: unavailable }, () => {
     });
   }
 
-  for (const next of ["", "Bread"]) {
+  for (const [name, next] of [["Send", ""], ["Post", ""], ["Post", "Bread"]]) {
+    const press = name === "Post" ? "a reviewed press" : "a press";
     const rest = next ? "keeps the next one" : "leaves the field empty";
-    it(`shows the text that a person sends before the worker is ready, stores it once and ${rest}`, async () => {
+    it(`shows the text of ${press} before the worker is ready, stores it once and ${rest}`, async () => {
       const source = new URL("./waiting-text.fixture.tsx", import.meta.url);
       await exerciseInstance(source, async (page) => {
         const input = page.locator("cf-input input");
-        const send = page.getByRole("button", { name: "Send" });
+        const send = page.getByRole("button", { name });
         const waiting = page.locator('span[aria-busy=true]:text-is("Milk")');
         const stored = page.locator("p");
         await input.waitFor();
@@ -698,7 +699,11 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         core.resolve();
         await waiting.waitFor();
         await send.and(page.locator(":not([aria-busy])")).waitFor();
-        expect(await input.inputValue()).toBe(next);
+        // The core's reply to the press empties the field.
+        await page.waitForFunction(
+          ({ field, next }) => (field as HTMLInputElement).value === next,
+          { field: await input.elementHandle(), next },
+        );
 
         answers.resolve();
         await waiting.waitFor({ state: "detached" });

@@ -2235,8 +2235,8 @@ the control, or when the view is gone. While the connection is lost, the sign of
 a press stays. Only a press on a reviewed control that still waited in the page
 is refused then, with a message, and its sign ends. A control that sets
 `aria-busy` in the view keeps its own value and gets no sign. Neither does a
-control with a pending text, as the rest of this section describes, once the
-browser has started the program that runs the pattern.
+control while the page shows its pending text, as the rest of this section
+describes.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting

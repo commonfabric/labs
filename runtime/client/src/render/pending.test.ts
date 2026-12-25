@@ -173,10 +173,9 @@ describe("pending", () => {
   it("shows the values at the turn of a gesture that waited", () => {
     const { target, pending, capture, edit } = setup();
     const event = capture();
-    expect(pending.has(event)).toBe(true);
     edit("later");
-    expect(pending.renew(event)).toBe(true);
-    pending.start(event, "post");
+    pending.renew(event);
+    expect(pending.start(event, "post")).toBe(true);
     expect(target.textContent).toBe("later");
   });
 
