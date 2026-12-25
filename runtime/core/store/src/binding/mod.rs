@@ -3214,7 +3214,10 @@ mod tests {
             .into_iter()
             .filter(|step| step.contains("Func"))
             .collect::<Vec<_>>();
-        assert!(computed.is_empty(), "substr runs in the query: {computed:?}");
+        assert!(
+            computed.is_empty(),
+            "substr runs in the query: {computed:?}"
+        );
     }
 
     #[test]
