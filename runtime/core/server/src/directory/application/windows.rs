@@ -3,7 +3,6 @@
 //! membership labels and per-user columns.
 
 use super::*;
-use crate::exec_core::mounts::Traced as _;
 use crate::{
     exec_core::{Handles, composition::Frame, mounts, wished_handles},
     http::{PlanAssets, root_view},
@@ -51,7 +50,7 @@ impl Windows {
         if let Some(assets) = self.assets.get(&hash) {
             return Some(assets.clone());
         }
-        let assets = live.application.assets(live.core.store(), hash).tr().ok()?;
+        let assets = live.application.assets(live.core.store(), hash).ok()?;
         for key in assets.entries.keys() {
             self.assets.insert(*key, assets.clone());
         }
@@ -115,7 +114,7 @@ impl DirectoryWindows<'_> {
         let core = &live.core;
         for &id in open {
             let input = &part.inputs[&id];
-            let wish = input.wish.as_ref().tr()?;
+            let wish = input.wish.as_ref()?;
             if wish.source != WishSource::Space
                 || !matches!(part.types[input.ty.0 as usize], TypeDef::Optional { .. })
             {
@@ -125,7 +124,7 @@ impl DirectoryWindows<'_> {
                 Some(&offer) => offer,
                 None => {
                     let mut reader = live.reader.borrow_mut();
-                    let offer = Offer::read(&mut reader, live, None, &wish.name).tr()?;
+                    let offer = Offer::read(&mut reader, live, None, &wish.name)?;
                     self.windows.offers.insert(wish.name.clone(), offer);
                     offer
                 }
@@ -157,23 +156,24 @@ impl mounts::Source for DirectoryWindows<'_> {
         let (live, peer) = (self.live, self.peer);
         // The instance's row decides which plan it runs. The set at hand can
         // hold that plan only as a sub-pattern of this page.
-        let mut installed = live
-            .instance_with_asset(peer, *id.as_bytes(), self.windows.branch, |hash| {
-                self.windows.assets.get(&hash).tr()?.entries.get(&hash)
-            })
-            .tr()?;
+        let mut installed =
+            live.instance_with_asset(peer, *id.as_bytes(), self.windows.branch, |hash| {
+                self.windows.assets.get(&hash)?.entries.get(&hash)
+            })?;
         let hash = installed.hash;
-        let assets = self.windows.assets(live, hash).tr()?;
-        let asset = assets.entries.get(&hash).tr()?;
-        installed.ui =
-            Some(Ui::load(live.core.store(), &installed.plan, hash, *id.as_bytes()).tr()?);
+        let assets = self.windows.assets(live, hash)?;
+        let asset = assets.entries.get(&hash)?;
+        installed.ui = Some(Ui::load(
+            live.core.store(),
+            &installed.plan,
+            hash,
+            *id.as_bytes(),
+        )?);
         let mut execution = live.execution();
         execution.member_asset = Some(asset);
         // Its values are those of its own page, whichever page draws it.
         let trail = trail.restart(*id.as_bytes());
-        let projection = execution
-            .composed(peer, &installed, true, labels, &trail)
-            .tr()?;
+        let projection = execution.composed(peer, &installed, true, labels, &trail)?;
         self.windows.dependencies.extend(projection.dependencies);
         self.windows.expiry.include(projection.provider_expiry);
 
@@ -194,9 +194,8 @@ impl mounts::Source for DirectoryWindows<'_> {
             .unwrap_or(id);
         let source = self
             .live
-            .instance_plan(self.peer, origin, self.windows.branch)
-            .tr()?;
-        Some((origin, Program::load(self.live, &source).tr()?))
+            .instance_plan(self.peer, origin, self.windows.branch)?;
+        Some((origin, Program::load(self.live, &source)?))
     }
 
     fn look_up(
@@ -213,9 +212,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             principal: did(&actor.0),
             id: peer.id.to_vec(),
         };
-        mounts::set_floors(part, open, &session.principal, page.session, world)
-            .tr()
-            .ok()?;
+        mounts::set_floors(part, open, &session.principal, page.session, world).ok()?;
         world.wishes.reset(live.core.space_id());
         let homes = &live.application.homes;
         let home = homes.attach(actor, Some(&peer.verified), part, &[], world);
@@ -226,10 +223,9 @@ impl mounts::Source for DirectoryWindows<'_> {
         }
         let expiry = home.expiry(part, |id| open.contains(id), self.windows.time);
         self.windows.expiry.include(expiry);
-        self.look_up_in_space(part, open, world).tr()?;
+        self.look_up_in_space(part, open, world)?;
         let supplied = home
             .bind_selected(part, world, page.session, page.identity, labels, Some(open))
-            .tr()
             .ok()?;
         let mut handles = Handles::new();
         {
@@ -244,9 +240,7 @@ impl mounts::Source for DirectoryWindows<'_> {
                 &authority,
             );
             let selected = |id: &InputId| open.contains(id);
-            wished_handles(&eval, &supplied, labels, selected, &mut handles)
-                .tr()
-                .ok()?;
+            wished_handles(&eval, &supplied, labels, selected, &mut handles).ok()?;
         }
         // A branch has no projections of other instances.
         if handles.is_empty() || self.windows.branch.is_some() {
@@ -314,14 +308,10 @@ impl mounts::Source for DirectoryWindows<'_> {
         if member {
             self.windows.providers.insert(*instance.as_bytes(), hash);
         }
-        for h in assets.delivery_hashes([hash]).tr().ok()? {
+        for h in assets.delivery_hashes([hash]).ok()? {
             let asset = &assets.entries[&h];
             if let std::collections::btree_map::Entry::Vacant(entry) = self.windows.plans.entry(h) {
-                entry.insert(
-                    encode_executable(asset.installed.verified().executable())
-                        .tr()
-                        .ok()?,
-                );
+                entry.insert(encode_executable(asset.installed.verified().executable()).ok()?);
             }
         }
 
