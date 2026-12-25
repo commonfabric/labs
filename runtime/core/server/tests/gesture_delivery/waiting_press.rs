@@ -1,0 +1,174 @@
+//! Two presses of one person, both made before the first one has an answer
+//! (CLIENT-140).
+
+use super::*;
+
+const TOPICS: &str = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Topic { title: string }
+interface Task { number: number; done: boolean }
+interface State {
+  open: Default<boolean, true>;
+  topics: Default<Topic[], []>;
+  tasks: Default<Task[], []>;
+  votes: Default<number, 0>;
+  total: Default<number, 0>;
+  title: PerSession<Default<string, "">>;
+  picked: PerSession<Default<number, 0>>;
+  step: PerSession<Default<number, 0>>;
+}
+type Edit = { detail: { value: string } };
+const typed = handler<Edit, State>(({ detail }, s) => { s.title = detail.value; });
+const entered = handler<Edit, State>(({ detail }, s) => {
+  if (detail.value === "") return;
+  s.topics.push({ title: detail.value });
+  s.title = "";
+});
+const file = handler<{ title: string }, State>(({ title }, s) => {
+  if (title === "") return;
+  s.topics.push({ title });
+  s.title = "";
+});
+const strict = handler<{ title: string }, State>(({ title }, s) => {
+  if (!s.open) throw new Error("closed");
+  s.topics.push({ title });
+  s.title = "";
+});
+const count = handler<void, State>((_, s) => {
+  const title = s.title;
+  if (title === "") return;
+  s.votes = s.votes + 1;
+  s.topics.push({ title });
+  s.title = "";
+});
+const close = handler<void, State>((_, s) => { s.open = false; });
+const vote = handler<void, State>((_, s) => { s.votes = s.votes + 1; });
+const next = handler<void, State>((_, s) => {
+  s.step = s.step + 1;
+  s.total = s.total + s.step;
+});
+const add = handler<void, State>((_, s) => {
+  s.tasks.push({ number: s.tasks.length + 1, done: false });
+});
+const pick = handler<void, State>((_, s) => {
+  const task = s.tasks.find((task) => !task.done);
+  s.votes = s.votes + 1;
+  s.picked = task === undefined ? 0 : task.number;
+});
+const finish = handler<void, State>((_, s) => {
+  if (s.picked === 0) return;
+  const task = s.tasks.find((task) => task.number === s.picked);
+  if (task !== undefined) task.done = true;
+});
+export default pattern((s: PatternState<State>) => {
+  const filed = file(s), strictly = strict(s);
+  return { [UI]: <main>
+    <cf-input value={s.title} oncf-input={typed(s)} oncf-submit={entered(s)} />
+    <button onClick={() => filed({ title: s.title })}>File</button>
+    <button onClick={() => strictly({ title: s.title })}>Strict</button>
+    <button onClick={count(s)}>Count</button><button onClick={close(s)}>Close</button>
+    <button onClick={vote(s)}>Vote</button><button onClick={next(s)}>Next</button>
+    <button onClick={add(s)}>Add</button><button onClick={pick(s)}>Pick</button>
+    <button onClick={finish(s)}>Finish</button>
+    <p>{s.votes}</p><p>{s.total}</p><p>{s.tasks.filter((task) => !task.done).length}</p>
+    <ol>{s.topics.map((topic) => <li>{topic.title}</li>)}</ol>
+  </main> };
+});"#;
+
+#[track_caller]
+fn committed(answer: &Delivery) {
+    let outcome = &answer.outcome;
+    assert!(
+        matches!(outcome, Some(Outcome::Committed { .. })),
+        "{outcome:?}"
+    );
+}
+
+fn edit(title: &str) -> Gesture<'_> {
+    on("cf-input", "cf-input", json!({ "value": title }))
+}
+
+/// Opens the page of a person who has typed "Lunch".
+async fn open() -> Harness {
+    let mut app = Harness::install(compile(TOPICS), &[1, 2]).await;
+    app.fire(0, edit("Lunch")).await;
+    app
+}
+
+/// Makes both gestures, and then lets the first one have its answer.
+async fn both(app: &mut Harness, first: Gesture<'_>, second: Gesture<'_>) -> [Delivery; 2] {
+    let first = app.submit(0, first);
+    let second = app.submit(0, second);
+    [app.settle(first).await, app.settle(second).await]
+}
+
+#[tokio::test]
+async fn a_second_press_does_not_use_a_text_again() {
+    for name in ["File", "Count"] {
+        let mut app = open().await;
+        both(&mut app, click(name), click(name)).await;
+        assert_eq!(texts(app.view(1), "li"), ["Lunch"], "{name}");
+        assert!(!app.view(0).refused, "{name}");
+        app.shutdown().await;
+    }
+    let enter = || on("cf-input", "cf-submit", json!({ "value": "Lunch" }));
+    let mut app = open().await;
+    both(&mut app, enter(), enter()).await;
+    assert_eq!(texts(app.view(1), "li"), ["Lunch"]);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_press_uses_what_the_press_before_it_chose() {
+    let mut app = open().await;
+    committed(&app.fire(0, click("Add")).await);
+    let [_, finished] = both(&mut app, click("Pick"), click("Finish")).await;
+    committed(&finished);
+    assert_eq!(texts(app.view(1), "p"), ["1", "0", "0"]);
+
+    let [_, second] = both(&mut app, click("Next"), click("Next")).await;
+    committed(&second);
+    assert_eq!(texts(app.view(1), "p"), ["1", "3", "0"]);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_press_with_a_newly_typed_text_does_not_wait() {
+    let mut app = open().await;
+    let first = app.submit(0, click("File"));
+    app.submit(0, edit("Dinner"));
+    let second = app.submit(0, click("File"));
+    assert!(second.event.is_some());
+    committed(&app.settle(first).await);
+    committed(&app.settle(second).await);
+    assert_eq!(texts(app.view(1), "li"), ["Lunch", "Dinner"]);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_repeated_press_ends_with_a_refused_one() {
+    let mut app = open().await;
+    let first = app.submit(0, click("Strict"));
+    let second = app.submit(0, click("Strict"));
+    committed(&app.fire(1, click("Close")).await);
+    let answer = app.settle(first).await.outcome;
+    assert!(
+        matches!(answer, Some(Outcome::Refused { .. })),
+        "{answer:?}"
+    );
+    assert!(app.settle(second).await.outcome.is_none());
+    assert!(texts(app.view(1), "li").is_empty());
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_press_without_a_field_of_the_tab_does_not_wait() {
+    let mut app = open().await;
+    let presses = ["File", "Vote", "Vote"].map(|name| app.submit(0, click(name)));
+    assert!(presses.iter().all(|press| press.event.is_some()));
+    for press in presses {
+        committed(&app.settle(press).await);
+    }
+    assert_eq!(texts(app.view(1), "p"), ["2", "0", "0"]);
+    app.shutdown().await;
+}
