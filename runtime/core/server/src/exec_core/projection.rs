@@ -427,7 +427,7 @@ impl Read<'_> {
             labels: _,
             policy: _,
             store: _,
-            // Only a page with `text_contracts` reads the shared texts.
+            // An index for a search changes how it is computed, not its result.
             sites: _,
             // These stay the same for the subscription and its plan.
             assets: _,
