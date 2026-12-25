@@ -34,6 +34,7 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_server::{
     auth::did,
+    directory::sharded_path,
     interconnect::{self, SessionBinding, SessionDelegation, read_frame, write_frame},
     lifecycle::chain::Revocations,
 };
@@ -943,6 +944,29 @@ async fn a_stopping_server_closes_its_streams() {
     peer.ended(EndReason::Closing).await;
     let (reader, writer) = tokio::io::split(tokio::io::duplex(1).0);
     assert!(peers.accept(reader, writer).await.is_err());
+}
+
+/// The reader is not told that it may not read the space, so it keeps what it
+/// shows and asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_that_cannot_be_opened_is_unavailable_and_not_refused() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let profile = host.install(&mut owner, 10, PROFILE).await;
+    drop(owner);
+    let dir = host.stop().await;
+    let data = dir.path().canonicalize().unwrap().join("directory/data");
+    let file = sharded_path(&data, profile.space()).join("space.sqlite");
+    let aside = file.with_extension("aside");
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+
+    let host = Host::start_in(dir, None, None).await;
+    host.gate.open(profile.name(), 1);
+    let mut peer = host.open(OWNER, profile.space()).await;
+    peer.watch(1, &profile, ["name"]).await;
+    peer.ended(EndReason::Closing).await;
+    host.stop().await;
 }
 
 /// One watch reads the exports that one plan declares.

@@ -909,7 +909,7 @@ impl Verified {
         members: &SpaceRoles,
         event: &Event<'_>,
     ) -> Result<Option<Provenance>, ReasonClass> {
-        self.live(time).map_err(|_| ReasonClass::Policy)?;
+        self.live(time).map_err(|_| ReasonClass::ENDED)?;
         // RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-15)
         // Gesture evidence binds the instrument that opened this session.
         if let Some(gesture) = &event.evidence {
@@ -924,21 +924,22 @@ impl Verified {
                 return Err(ReasonClass::Evidence);
             }
         } else if event.reviewed {
-            return Err(if self.authority.acts_for {
-                ReasonClass::Policy
-            } else {
-                ReasonClass::Evidence
-            });
+            return Err(ReasonClass::Evidence);
         }
         let access = self.role(space, members).ok_or(ReasonClass::NotFound)?;
-        if access < event.requires.max(Role::Writer)
+        let required = event.requires.max(Role::Writer);
+        let person = role(self.access_principal(), members);
+        if person.is_none_or(|role| role < required) {
+            return Err(ReasonClass::missing_role(person, required));
+        }
+        if access < required
             || !self
                 .authority
                 .scope
                 .verbs
                 .contains(&(event.lineage, event.export.to_owned()))
         {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::SCOPE);
         }
         Ok(self.provenance())
     }

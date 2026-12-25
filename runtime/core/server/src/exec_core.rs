@@ -106,7 +106,7 @@ use crate::{
     plans::verified::{Declared, SpacePlans, declared},
     protocol::{
         Disposition, EventMessage, FirstMessage, Outcome, Reason, ReasonClass, Refusal,
-        ServerMessage, Shown, SubscribeMessage, WindowMessage, call,
+        ServerMessage, Shown, SubscribeMessage, Unsupported, WindowMessage, call,
     },
     queue::{
         AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery,
@@ -808,11 +808,12 @@ fn checked<T>(result: Result<T, commonfabric_core_exec::Refusal>) -> HostResult<
 }
 
 fn encode_first(
-    first: &CheckedFirst,
+    first: &mut CheckedFirst,
     expose: &dyn Fn(&Label) -> Label,
 ) -> HostResult<FirstMessage> {
-    let bytes =
-        commonfabric_core_abi::encode_first_for(first, expose).ok_or("Invalid first encoding")?;
+    let bytes = first
+        .encode_with(|first| commonfabric_core_abi::encode_first_for(first, expose))
+        .ok_or("Invalid first encoding")?;
     let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
         return Err("Expected first".into());
     };
@@ -965,6 +966,19 @@ pub(crate) fn record_fault(
     Ok(())
 }
 
+/// Why a person may not send an event that needs `required` at least. A control
+/// for the owner names the owner, so that nobody asks for a role that would not
+/// be enough.
+fn missing_role(
+    person: Option<Role>,
+    required: Role,
+    plan: &ExecutablePlan,
+    handler: u32,
+) -> ReasonClass {
+    let owner = plan.interface.owner_handlers.contains(&HandlerId(handler));
+    ReasonClass::missing_role(person, if owner { Role::Owner } else { required })
+}
+
 fn refused(class: ReasonClass) -> Disposition {
     Disposition::Refused {
         reason: Reason::new(class),
@@ -1077,12 +1091,17 @@ impl BrowserBindings {
             // linked during this tick was absent at the tick's start.
             && auth.live(crate::lifecycle::now().max(request.admitted_at_ms() as u64)).is_err()
         {
-            return decline(ReasonClass::Policy);
+            return decline(ReasonClass::ENDED);
         }
         let refresh = request.rule.is_none() && is_refresh(&request.message);
         let required = if refresh { Role::Reader } else { Role::Writer };
-        if role(actor.principal, &self.roots.roles).is_none_or(|r| r < required) {
-            return decline(ReasonClass::NotFound);
+        let person = role(actor.principal, &self.roots.roles);
+        if person.is_none_or(|r| r < required) {
+            let handler = match request.rule {
+                Some(id) => plan.rules[&id].handler.0,
+                None => request.target.handler,
+            };
+            return decline(missing_role(person, required, plan, handler));
         }
         if request.rule.is_none()
             && !refresh
@@ -1148,10 +1167,8 @@ impl BrowserBindings {
         if plan.interface.reviewed_writers.contains(&handler) {
             return decline(ReasonClass::Evidence);
         }
-        if plan.interface.owner_handlers.contains(&handler)
-            && role(actor.principal, &self.roots.roles) != Some(Role::Owner)
-        {
-            return decline(ReasonClass::Policy);
+        if plan.interface.owner_handlers.contains(&handler) && person != Some(Role::Owner) {
+            return decline(ReasonClass::missing_role(person, Role::Owner));
         }
         let message = &request.message;
         let mut created = commonfabric_core_abi::NewRows::default();
@@ -1232,12 +1249,17 @@ impl BrowserBindings {
             ) else {
                 return decline(ReasonClass::NotFound);
             };
-            if !self.roots.can_read(actor)
-                || policy.inputs.get(&input).is_some_and(|f| {
-                    self.installations[&policy.instance].external(f.relation, f.field)
-                })
-                || !world.may_receive_presence(dictionary, &viewer, input)
+            if !self.roots.can_read(actor) {
+                return decline(ReasonClass::NotFound);
+            }
+            if policy
+                .inputs
+                .get(&input)
+                .is_some_and(|f| self.installations[&policy.instance].external(f.relation, f.field))
             {
+                return decline(ReasonClass::Unsupported(Unsupported::Linked));
+            }
+            if !world.may_receive_presence(dictionary, &viewer, input) {
                 return decline(ReasonClass::Policy);
             }
             let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
@@ -1360,58 +1382,44 @@ impl BrowserBindings {
         } else {
             None
         };
-        let Some(values) = commonfabric_core_abi::Core::session_inputs(
-            &message.session_values,
-            &supplied,
-            &created,
-        ) else {
+        let Some(values) =
+            commonfabric_core_abi::Core::tab_values(&message.session_values, &supplied, &created)
+        else {
             return unnamed(ReasonClass::Invalid);
         };
         let definition = &plan.handlers[&handler];
-        let declared = client::session_reads(plan, definition, &policy);
-        for ((row, field), value) in &values {
-            let use_field = FieldUse {
-                relation: row.relation,
-                field: *field,
-            };
-            if !declared.contains(&use_field)
-                || !plan
-                    .relations
-                    .get(&row.relation)
-                    .is_some_and(|r| r.scope == Scope::PerSession)
-                || !world
-                    .inputs
-                    .values()
-                    .any(|pair| pair == &(row.clone(), *field))
-                || !crate::resolve::valid_principals(value)
-                || !client::valid_input(
-                    plan,
-                    &plan.relations[&row.relation].fields[field].ty,
-                    value,
-                )
-            {
-                return decline(ReasonClass::Invalid);
-            }
+        if !crate::resolve::valid_tab_values(plan, definition, &policy, world, &values) {
+            return decline(ReasonClass::Invalid);
+        }
+        // Later events of the batch find a projection without these rows.
+        let mut stated = std::borrow::Cow::Borrowed(&*world);
+        if !values.lists.is_empty() {
+            let world = stated.to_mut();
+            client::tab_lists::state_lists(world, &values.lists, &session, &supplied);
         }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let allocations = Default::default();
         let mut evaluator = Evaluator::new(
             &verified,
-            world,
+            &stated,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
             &bindings,
             &authority,
         );
-        if owner.is_some_and(|id| !evaluator.may_name_owner(&id, dictionary)) {
+        if owner.is_some_and(|id| {
+            client::tab_lists::has_row(&values.lists, &id)
+                || !evaluator.may_name_owner(&id, dictionary)
+        }) || !client::tab_lists::may_name(&evaluator, &values.lists, dictionary)
+        {
             return decline(ReasonClass::NotFound);
         }
         if rule.is_none() {
             evaluator.origin = EventOrigin::Session;
         }
         evaluator.allocations = Some(&allocations);
-        evaluator.session_inputs = Some(&values);
+        evaluator.session_inputs = Some(&values.fields);
         let mut fuel = request.fuel();
         let event = if let Some(rule) = rule {
             let mut counters = Default::default();
@@ -1471,11 +1479,11 @@ impl BrowserBindings {
         if run.changes.iter().any(|entry| matches!(&entry.change,
             Change::Set(row, field, _) if self.installations[&policy.instance].external(row.relation, *field)
         )) {
-            return decline(ReasonClass::Policy);
+            return decline(ReasonClass::Unsupported(Unsupported::Linked));
         }
-        if run.observations.fields.keys().any(|key| {
-            plan.relations[&key.0.relation].scope == Scope::PerSession && !values.contains_key(key)
-        }) {
+        if !client::tab_lists::knew_reads(plan, &run, &values)
+            || client::tab_lists::leaves_row(plan, &run)
+        {
             return decline(ReasonClass::Invalid);
         }
         if let Some(disposition) =
@@ -1971,18 +1979,19 @@ impl BrowserBindings {
             session: &peer.session,
             policy: &policy,
         };
-        let checked_first = with_release_reader(reader.clone(), || {
-            release.first_views(
-                &first,
-                &support,
-                &classes,
-                request.include_changes,
-                projected,
-            )
+        let verified_plans = first
+            .plans
+            .iter()
+            .filter_map(|plan| Some((plan.hash, self.assets.entries.get(&plan.hash)?)))
+            .map(|(hash, asset)| (hash, asset.installed.clone()))
+            .collect::<Vec<_>>();
+        let paint = request.include_changes.then_some(verified_plans.as_slice());
+        let mut checked_first = with_release_reader(reader.clone(), || {
+            release.first_views(&first, &support, &classes, paint, projected)
         })
         .map_err(|error| Failure::new("first_views", error))?;
         let reply = encode_first(
-            &checked_first,
+            &mut checked_first,
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
         )?;
         checked(peer.recipient.admit(&checked_first))?;
@@ -2497,10 +2506,10 @@ impl BrowserBindings {
                         .into_iter()
                         .collect::<Vec<_>>();
                     let empty = demand.empty_views();
-                    let checked_first = checked(with_release_reader(reader.clone(), || {
-                        release.first_views(&first, &[], &bindings, false, empty)
+                    let mut checked_first = checked(with_release_reader(reader.clone(), || {
+                        release.first_views(&first, &[], &bindings, None, empty)
                     }))?;
-                    let reset = encode_first(&checked_first, &expose)?;
+                    let reset = encode_first(&mut checked_first, &expose)?;
                     match action {
                         Reset::Retire => replacements.push(reset),
                         Reset::Withdraw => {
@@ -3154,14 +3163,6 @@ impl Bindings for BrowserBindings {
         let supplied = self.supplied.clone();
         let roles = self.roots.roles.clone();
         Box::new(move |actor, message| {
-            let required = if is_refresh(message) {
-                Role::Reader
-            } else {
-                Role::Writer
-            };
-            if role(actor.principal, &roles).is_none_or(|r| r < required) {
-                return Err(ReasonClass::NotFound);
-            }
             let &lineage = targets
                 .get(message.instance.as_slice())
                 .ok_or(ReasonClass::NotFound)?;
@@ -3170,8 +3171,18 @@ impl Bindings for BrowserBindings {
                 .installed_plans()
                 .find(|(_, asset)| asset.installed.verified().header.lineage == lineage)
                 .ok_or(ReasonClass::NotFound)?;
-            let plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
             let verified = asset.installed.verified();
+            let required = if is_refresh(message) {
+                Role::Reader
+            } else {
+                Role::Writer
+            };
+            let person = role(actor.principal, &roles);
+            if person.is_none_or(|r| r < required) {
+                let plan = verified.executable();
+                return Err(missing_role(person, required, plan, message.handler));
+            }
+            let plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
             let supplier = supplied
                 .read()
                 .map_err(|_| ReasonClass::Unavailable)?
@@ -3212,9 +3223,9 @@ impl Bindings for BrowserBindings {
                     .interface
                     .owner_handlers
                     .contains(&HandlerId(message.handler))
-                    && role(actor.principal, &roles) != Some(Role::Owner)
+                    && person != Some(Role::Owner)
                 {
-                    return Err(ReasonClass::Policy);
+                    return Err(ReasonClass::missing_role(person, Role::Owner));
                 }
             }
             // Editor operations carry a separate submission, without an
