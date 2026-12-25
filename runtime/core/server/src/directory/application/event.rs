@@ -2681,6 +2681,9 @@ impl Execution<'_> {
                     .ok_or_else(|| self.application.unshown(ReasonClass::Evidence))?,
             ));
         }
+        let _end = commonfabric_core_store::measure::FreeEnd(
+            &commonfabric_core_store::measure::US_HANDLER_FREE,
+        );
         let Projection {
             seeks,
             configured,
@@ -2697,6 +2700,7 @@ impl Execution<'_> {
             mut contextual,
             ..
         } = projection;
+        let _start = commonfabric_core_store::measure::FreeStart;
         if let Some(request) = &self.request {
             request
                 .bind(&mut world, &mut labels)

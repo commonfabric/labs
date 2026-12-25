@@ -51,9 +51,13 @@ counts!(SQL VIEWS SCANNED PARKS TEXTS EDITS TRIGGER MARKERS COLLECTED EDITORS
     US_WAIT US_SEND
     // In a page: the parts, and the load of a part's rows.
     US_PARTS US_MEMBER
+    // Freeing the world of a page, and that of a handler.
+    US_FREE US_HANDLER_FREE
     // The worlds built, their rows and their time: for the page's own
     // instance, for another one of its space, and for another space.
     WORLDS_OWN ROWS_OWN US_OWN WORLDS_SPACE ROWS_SPACE US_SPACE WORLDS_FAR ROWS_FAR US_FAR
+    // The same outside of a page, as for a handler.
+    WORLDS_PRESS ROWS_PRESS US_PRESS
     // The lists of the page, and those with a field of a person or session.
     LISTS LISTS_SCOPED);
 
@@ -77,16 +81,37 @@ impl Drop for Here {
 }
 
 /// The counts of worlds, rows and time for an instance that a page reads.
-pub fn place(space: [u8; 32], instance: [u8; 32]) -> Option<[&'static AtomicU64; 3]> {
-    HERE.get().map(|here| {
-        if here == (space, instance) {
-            [&WORLDS_OWN, &ROWS_OWN, &US_OWN]
-        } else if here.0 == space {
-            [&WORLDS_SPACE, &ROWS_SPACE, &US_SPACE]
-        } else {
-            [&WORLDS_FAR, &ROWS_FAR, &US_FAR]
+pub fn place(space: [u8; 32], instance: [u8; 32]) -> [&'static AtomicU64; 3] {
+    match HERE.get() {
+        None => [&WORLDS_PRESS, &ROWS_PRESS, &US_PRESS],
+        Some(here) if here == (space, instance) => [&WORLDS_OWN, &ROWS_OWN, &US_OWN],
+        Some((here, _)) if here == space => [&WORLDS_SPACE, &ROWS_SPACE, &US_SPACE],
+        Some(_) => [&WORLDS_FAR, &ROWS_FAR, &US_FAR],
+    }
+}
+
+thread_local! {
+    static FREEING: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Declared before a value, this is dropped after it and adds the time since the
+/// [`FreeStart`] that was declared after the value.
+pub struct FreeEnd(pub &'static AtomicU64);
+pub struct FreeStart;
+
+impl Drop for FreeStart {
+    fn drop(&mut self) {
+        FREEING.set(Some(std::time::Instant::now()));
+    }
+}
+
+impl Drop for FreeEnd {
+    fn drop(&mut self) {
+        if let Some(start) = FREEING.take() {
+            add(self.0, start.elapsed().as_micros() as u64);
         }
-    })
+    }
 }
 
 pub fn add(count: &AtomicU64, n: u64) {

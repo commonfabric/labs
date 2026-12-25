@@ -1255,12 +1255,16 @@ impl Subscription {
         verified: &VerifiedPlan,
         assets: Option<&crate::http::PlanAssets>,
         request: &BrowserSubscription,
-        mut projection: Projection,
+        projection: Projection,
         dependencies: &mut BTreeSet<[u8; 32]>,
         failure: &mut Option<(ReadFailure, bool)>,
         scan: &mut Option<super::TextRead>,
         delta: bool,
     ) -> Option<crate::exec_core::window::Rendered> {
+        use commonfabric_core_store::measure;
+        let _end = measure::FreeEnd(&measure::US_FREE);
+        let mut projection = projection;
+        let _start = measure::FreeStart;
         let plan: &ExecutablePlan = &installed.plan;
         let mut windows = windows::Windows::new(installed, projection.policy.time);
         let browser = self.browser.is_some();

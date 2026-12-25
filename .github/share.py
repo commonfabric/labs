@@ -19,8 +19,8 @@ for line in open(sys.argv[1]):
 names = ["US_PAGE", "US_LOAD", "US_PROJECT", "US_VIEWS", "US_RELEASE"]
 names += ["US_HANDLER_LOAD", "US_REVIEW", "US_REVIEW_LOAD", "US_REVIEW_VIEWS"]
 names += ["US_WAIT", "US_INVOKE", "US_EXECUTE", "US_ISSUES", "US_COMMIT", "US_FLUSH"]
-names += ["US_INSTALL", "US_REOPEN", "US_PUBLISH", "US_SEND", "US_PARTS", "US_MEMBER"]
-names += [n + p for p in ("_OWN", "_SPACE", "_FAR") for n in ("WORLDS", "ROWS", "US")]
+names += ["US_INSTALL", "US_REOPEN", "US_PUBLISH", "US_SEND", "US_PARTS", "US_MEMBER", "US_FREE", "US_HANDLER_FREE"]
+names += [n + p for p in ("_OWN", "_SPACE", "_FAR", "_PRESS") for n in ("WORLDS", "ROWS", "US")]
 names += ["LISTS", "LISTS_SCOPED"]
 names += ["PAGES", "REVIEWS", "VIEWS", "SCANNED"]
 print("demo", "request", "n", "micros", "p99", "rows", *names, sep="\t")

@@ -893,7 +893,7 @@ impl Execution<'_> {
         let plan = &installed.plan;
         let place = self
             .core
-            .and_then(|core| measure::place(core.space_id(), instance));
+            .map(|core| measure::place(core.space_id(), instance));
         let _world = place.map(|[worlds, _, micros]| {
             measure::add(worlds, 1);
             measure::time(micros)
