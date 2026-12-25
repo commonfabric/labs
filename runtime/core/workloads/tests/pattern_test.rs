@@ -1486,6 +1486,127 @@ export const sends = test("sends", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+#[test]
+fn a_button_sends_a_draft_that_only_its_author_reads() {
+    let main = r##"import {type CurrentPrincipal, type Confidential, type Default, handler, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>;
+type State = { note: Default<string, "">; draft: PerSession<Private<Default<string, "">>> };
+const edit = handler<{ value: string }, State>(({ value }, s) => { s.draft = value; });
+const post = handler<{ parts: { text: string }[] }, State>(({ parts }, s) => {
+  for (const part of parts) s.note = part.text;
+});
+const copy = handler<void, State>((_, s) => { s.note = s.draft; });
+export const App = pattern((s: PatternState<State>) => {
+  const send = post(s);
+  return {
+    note: s.note,
+    [UI]: <div>
+      <input aria-label="Draft" value={s.draft} onInput={edit(s)} />
+      <button onClick={() => send({ parts: [{ text: s.draft }] })}>Post</button>
+      <button onClick={copy(s)}>Copy</button>
+    </div>,
+  };
+});"##;
+    let tests = r##"import {button, field, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const posts = test("posts", t => {
+  const ada = t.owner("Ada"), ben = t.writer("Ben");
+  const app = App({});
+  return [
+    ada.fills(field("Draft"), "plum"),
+    ada.presses(button("Copy")).refused("policy"),
+    ada.presses(button("Post")),
+    ben.sees(app.note, "plum"),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// Ada wrote the note. Ben sends its text on with a button, and the server knows
+/// only that Ben sent it.
+#[test]
+fn a_text_that_a_person_sends_on_names_that_person() {
+    let main = r##"import {handler, pattern, principalOf, UI, type Principal, type AuthoredByCurrentUser, type Default, type PatternState, type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+interface Note { text: AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof add>> }
+type State = { notes: Default<Note[], []> };
+const add = handler<{ text: string }, State>(({ text }, s) => { s.notes.push({ text }); });
+export const App = pattern((s: PatternState<State>, ctx) => {
+  const send = add(s);
+  const first = s.notes.at(0)?.text ?? "";
+  const same = (a?: Principal, b?: Principal) => a !== undefined && a === b;
+  return {
+    add: send,
+    first,
+    own: s.notes.map((note) => same(principalOf(note.text, "authored-by"), ctx.viewer)),
+    [UI]: <button onClick={() => send({ text: first })}>Repeat</button>,
+  };
+});"##;
+    let tests = r##"import {button, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const repeats = test("repeats", t => {
+  const ada = t.owner("Ada"), ben = t.writer("Ben");
+  const app = App({});
+  return [
+    ada.sends(app.add, { text: "plum" }),
+    ada.presses(button("Repeat")),
+    ben.presses(button("Repeat")),
+    ada.sees(app.own, [true, true, false]),
+    ben.sees(app.own, [false, false, true]),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// The page shows the items that a private field selects, so what it shows of an
+/// item is private too. The press of a button in it is the person's own event.
+#[test]
+fn a_button_in_a_private_list_leaves_the_fields_that_it_sets_usable() {
+    let main = r##"import {type CurrentPrincipal, type Confidential, type Default, handler, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>;
+type Item = { n: number; note: string };
+type State = {
+  items: Default<Item[], []>;
+  shown: PerSession<Private<Default<number, 9>>>;
+  chosen: PerSession<Private<Default<number, 0>>>;
+  draft: PerSession<Private<Default<string, "">>>;
+};
+const add = handler<{ n: number }, State>(({ n }, s) => { s.items.push({ n, note: "" }); });
+const choose = handler<{ n: number }, State>(({ n }, s) => { s.chosen = n; s.draft = ""; });
+const post = handler<{ n: number; note: string }, State>(({ n, note }, s) => {
+  for (const item of s.items) if (item.n === n) item.note = note;
+  s.draft = "";
+});
+export const App = pattern((s: PatternState<State>) => {
+  const open = choose(s);
+  return {
+    add: add(s),
+    post: post(s),
+    notes: s.items.map((item) => item.note),
+    [UI]: <ul>
+      {s.items.filter((item) => item.n < s.shown).map((item) => (
+        <li><button onClick={() => open({ n: item.n })}>Open</button></li>
+      ))}
+    </ul>,
+  };
+});"##;
+    let tests = r##"import {button, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const comments = test("comments", t => {
+  const ada = t.owner("Ada"), ben = t.writer("Ben");
+  const app = App({});
+  return [
+    ada.sends(app.add, { n: 1 }),
+    ada.presses(button("Open")),
+    ada.sends(app.post, { n: 1, note: "plum" }),
+    ben.sees(app.notes, ["plum"]),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 fn compile_list(source: &str, tests: &str) -> commonfabric_core_ir::pattern_test::TestPlan {
     compile_test_bundle(&CompileRequest {
         entry: "main.test.tsx".into(),
