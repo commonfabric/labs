@@ -1,0 +1,259 @@
+//! Fields that two named people may read, in instances that nobody has opened.
+//! A person who may read such a field can use it from the first call.
+
+use super::{
+    cross_space_verbs::{holds, refused},
+    instance_bindings::{FieldSource, fork_now, instance, items, link, only_row, pattern},
+    observations::created,
+    *,
+};
+
+/// The field that only one handler may write.
+const SIGN: &str = r#"
+type Signed = {signed: Default<{url: WriteAuthorizedBy<string, typeof sign>}[], []>};
+const sign = handler<void, Signed>((_, s) => { s.signed.push({url: "signed"}); });
+"#;
+const SIGNED: &str = "signed: Default<{url: WriteAuthorizedBy<string, typeof sign>}[], []>;";
+const AUTHORED: &str = "own: Default<{url: AuthoredByCurrentUser<string>}[], []>;";
+
+const ANA: u8 = 1;
+const OUTSIDER: u8 = 9;
+
+/// A list and a counter that the two people in `readers` may read. `more` is
+/// a further field, which no handler here uses, after what it needs outside of
+/// the state.
+fn shared(readers: &str, (outside, more): (&str, &str)) -> String {
+    format!(
+        r#"
+import {{handler, pattern, UI, type AnyOf, type AuthoredByCurrentUser, type Confidential,
+    type CurrentPrincipal, type Default, type PatternState, type Principal, type UserRole,
+    type WriteAuthorizedBy}} from "@commonfabric/pattern-language";
+type Person<P> = {{type: "https://commonfabric.org/cfc/atom/User"; subject: P}};
+type Readers = readonly [{readers}];
+{outside}
+type State = {{
+    shared: Confidential<Default<{{url: string}}[], []>, Readers>;
+    count: Confidential<Default<number, 0>, Readers>;
+    {more}
+}};
+const push = handler<void, State>((_, s) => {{ s.shared.push({{url: "pushed"}}); }});
+const count = handler<void, State>((_, s) => {{ s.count = 1; }});
+const readAndPush = handler<void, State>((_, s) => {{
+    if (s.count < 5) s.shared.push({{url: "after a read"}});
+}});
+const readAndCount = handler<void, State>((_, s) => {{ s.count = s.shared.length + 1; }});
+export const Page = pattern((s: PatternState<State>) => ({{
+    push: push(s), count: count(s), readAndPush: readAndPush(s), readAndCount: readAndCount(s),
+    [UI]: <div>{{s.shared.map(item => <p>{{item.url}}</p>)}}</div>
+}}));
+"#
+    )
+}
+
+fn pair(first: &str, second: u8) -> String {
+    let second = did(&id(second));
+    format!("AnyOf<readonly [Person<{first}>, Person<\"{second}\">]>")
+}
+
+/// A space where every person of the tests can write.
+async fn space_for_all(server: &Server) -> (Socket, Space) {
+    let (mut ana, space) = setup(server).await;
+    for member in 2..=OUTSIDER {
+        let grant = SpaceVerb::Grant(person(member), Role::Writer);
+        commit(&mut ana, space, 10 + member, grant).await;
+    }
+    (ana, space)
+}
+
+/// The label of a pair is new to the space in each case, because the second
+/// person of each pair is another one.
+#[tokio::test]
+async fn one_of_two_named_readers_writes_before_anyone_opens_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = space_for_all(&server).await;
+    let named = format!("\"{}\"", did(&id(ANA)));
+    let cases = [
+        ("one reader", format!("Person<{named}>"), ("", "")),
+        ("two readers", pair(&named, 2), ("", "")),
+        (
+            "two readers, authored field",
+            pair(&named, 3),
+            ("", AUTHORED),
+        ),
+        ("two readers, signed field", pair(&named, 4), (SIGN, SIGNED)),
+        (
+            "current person and another",
+            pair("CurrentPrincipal", 5),
+            "",
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (index, (name, readers, more)) in cases.iter().enumerate() {
+        let nonce = 30 + 10 * index as u8;
+        let lock = pattern(&mut ana, space, &shared(readers, *more), nonce).await;
+        let app = instance(&mut ana, space, &lock, nonce + 1, &[]).await;
+        for (n, verb) in ["readAndCount", "readAndPush", "push", "count"]
+            .iter()
+            .enumerate()
+        {
+            let event = unit_event(&mut ana, app, verb, nonce + 2 + n as u8).await;
+            let reply = invoke(&mut ana, event).await;
+            if let Some(class) = refused(&reply.outcomes[0].kind) {
+                refusals.push((name, verb, class));
+            }
+        }
+        // Whoever is not one of the readers gets nothing of the list.
+        let view = lock.views.active["entry#Page.[UI]"];
+        let request = subscription(app.0, app.1, view);
+        let mut outsider = server.connect(OUTSIDER).await;
+        let reply = exchange(&mut outsider, request).await;
+        assert!(
+            !holds(&reply, "pushed") && !holds(&reply, "after a read"),
+            "{name}"
+        );
+        if index > 0 && refusals.is_empty() {
+            let mut second = server.connect(1 + index as u8).await;
+            let shown = rows(&mut second, app, view, None).await;
+            assert!(
+                holds(&shown, "pushed") && holds(&shown, "after a read"),
+                "{name}"
+            );
+        }
+    }
+    assert_eq!(refusals, []);
+    server.stop().await;
+}
+
+/// The other person of the pair and somebody who is not in it call first.
+#[tokio::test]
+async fn each_person_is_judged_by_the_label_and_not_by_an_opened_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = space_for_all(&server).await;
+    let source = shared(&pair(&format!("\"{}\"", did(&id(ANA))), 2), ("", ""));
+    let lock = pattern(&mut ana, space, &source, 30).await;
+    let app = instance(&mut ana, space, &lock, 31, &[]).await;
+
+    let mut outsider = server.connect(OUTSIDER).await;
+    let event = unit_event(&mut outsider, app, "readAndPush", 32).await;
+    let reply = invoke(&mut outsider, event).await;
+    assert!(refused(&reply.outcomes[0].kind).is_some(), "{reply:?}");
+
+    let mut second = server.connect(2).await;
+    invoke_unit(&mut second, app, "readAndPush", 33).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let shown = rows(&mut ana, app, view, None).await;
+    assert!(holds(&shown, "after a read"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_first_call_on_a_branch_needs_no_opened_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = space_for_all(&server).await;
+    let source = shared(&pair("CurrentPrincipal", 2), ("", ""));
+    let lock = pattern(&mut ana, space, &source, 30).await;
+    let app = instance(&mut ana, space, &lock, 31, &[]).await;
+    let branch = fork_now(&mut ana, space, 32).await;
+    let mut event = unit_event(&mut ana, app, "readAndPush", 33).await;
+    event.branch = Some(branch);
+    let reply = invoke(&mut ana, event).await;
+    assert_eq!(refused(&reply.outcomes[0].kind), None, "{reply:?}");
+    let view = lock.views.active["entry#Page.[UI]"];
+    let shown = rows(&mut ana, app, view, Some(branch)).await;
+    assert!(holds(&shown, "after a read"));
+    let shown = rows(&mut ana, app, view, None).await;
+    assert!(!holds(&shown, "after a read"));
+    server.stop().await;
+}
+
+/// The person with a role can come from a field of another instance.
+#[tokio::test]
+async fn a_linked_role_reads_and_writes_from_the_first_call() {
+    const PEOPLE: &str = r#"
+import {pattern, UI, type PatternState, type Principal} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{items: {title: Principal}[]}>) => ({
+    items: s.items, [UI]: <p>{s.items.length}</p>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = space_for_all(&server).await;
+    let page = pattern(&mut ana, space, PEOPLE, 30).await;
+    let people = [("items", items(&page, &did(&id(ANA))))];
+    let app = instance(&mut ana, space, &page, 31, &people).await;
+    let relation = page.relations.active["entry#Page.items"];
+    let list = (app, page.views.active["entry#Page.items"]);
+    let field = FieldSource {
+        instance: app.1,
+        relation,
+        row: only_row(&server, &mut ana, space, list).await,
+        field: page.fields[&relation].active["title"],
+    };
+    let readers = format!(
+        "AnyOf<readonly [UserRole<\"title\">, Person<\"{}\">]>",
+        did(&id(2))
+    );
+    let source = shared(&readers, ("", "title: Principal;"));
+    let lock = pattern(&mut ana, space, &source, 33).await;
+    let app = (
+        space.0,
+        created(&link(&mut ana, space, &lock, field, 34).await),
+    );
+    invoke_unit(&mut ana, app, "readAndPush", 35).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let shown = rows(&mut ana, app, view, None).await;
+    assert!(holds(&shown, "after a read"));
+    server.stop().await;
+}
+
+/// What a page shows of another instance does not depend on who opened that
+/// instance before.
+#[tokio::test]
+async fn a_page_shows_a_value_of_an_instance_that_nobody_opened() {
+    const PAGE: &str = r#"
+import {pattern, UI, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type State = {board: InstanceRef<{name: string}>};
+export const Page = pattern((s: PatternState<State>) => ({[UI]: <p>{s.board.name}</p>}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = space_for_all(&server).await;
+    let readers = pair("CurrentPrincipal", 2);
+    let board = format!(
+        r#"
+import {{pattern, type AnyOf, type Confidential, type CurrentPrincipal, type Default,
+    type PatternState}} from "@commonfabric/pattern-language";
+type Person<P> = {{type: "https://commonfabric.org/cfc/atom/User"; subject: P}};
+type State = {{
+    secret: Confidential<Default<string, "hidden">, readonly [{readers}]>;
+    name: Default<string, "Board">;
+}};
+export const Page = pattern((s: PatternState<State>) => ({{name: s.name, secret: s.secret}}));
+"#
+    );
+    let lock = pattern(&mut ana, space, &board, 30).await;
+    let board = instance(&mut ana, space, &lock, 31, &[]).await;
+    let page = pattern(&mut ana, space, PAGE, 32).await;
+    let app = instance(
+        &mut ana,
+        space,
+        &page,
+        33,
+        &[("board", Value::Ref(board.1))],
+    )
+    .await;
+    let branch = fork_now(&mut ana, space, 34).await;
+    let view = page.views.active["entry#Page.[UI]"];
+    for who in [ANA, 2, OUTSIDER] {
+        let mut reader = server.connect(who).await;
+        for branch in [None, (who == ANA).then_some(branch)] {
+            let shown = rows(&mut reader, app, view, branch).await;
+            assert!(holds(&shown, "Board"), "{who} {branch:?}");
+            assert!(!holds(&shown, "hidden"), "{who} {branch:?}");
+        }
+    }
+    server.stop().await;
+}
