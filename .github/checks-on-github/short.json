@@ -1,9 +1,22 @@
 [
     {
         "pulls": [
-            "readers-on-main"
+            11321
         ],
-        "commit": "afa35fbb4f537045ce089195683c55ff399771d4",
+        "kinds": [
+            "clippy",
+            "rust 1/2",
+            "rust 2/2",
+            "previous deployment"
+        ],
+        "previous": [
+            "0bb94ca639"
+        ]
+    },
+    {
+        "pulls": [
+            11358
+        ],
         "kinds": [
             "clippy",
             "rust 1/2",
