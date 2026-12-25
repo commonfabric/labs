@@ -433,6 +433,43 @@ impl<'a> Frame<'a> {
         output
     }
 
+    /// Reads the rows of one list of a page.
+    fn list(
+        &mut self,
+        evaluator: &Evaluator<'_>,
+        query: QueryId,
+        window: Option<&Window>,
+        args: &[Datum],
+    ) -> Result<Rc<QueryOutput>, Refusal> {
+        if let Some(window) = window
+            && let Some(output) = evaluator.delivered_window(
+                query,
+                window,
+                args,
+                self.labels,
+                self.fuel,
+                self.counters,
+            )?
+        {
+            return Ok(Rc::new(output.clone()));
+        }
+        let output = self.query(evaluator, query, args)?;
+        let Some(window) = window else {
+            return Ok(output);
+        };
+        evaluator
+            .window_from_rows(
+                query,
+                window,
+                args,
+                &output,
+                self.labels,
+                self.fuel,
+                self.counters,
+            )
+            .map(Rc::new)
+    }
+
     fn check_view(
         &mut self,
         evaluator: &Evaluator<'_>,
@@ -673,39 +710,22 @@ fn evaluate(
                 &[]
             };
             frame.check_view(evaluator, view, args, &request.display)?;
-            let output = if let Some(window) = window
-                && let Some(output) = evaluator.delivered_window(
-                    view.query,
-                    window,
-                    args,
-                    frame.labels,
-                    frame.fuel,
-                    frame.counters,
-                )? {
-                Rc::new(output.clone())
-            } else {
-                let output = frame.query(evaluator, view.query, args)?;
-                match window {
-                    Some(window) => Rc::new(evaluator.window_from_rows(
-                        view.query,
-                        window,
-                        args,
-                        &output,
-                        frame.labels,
-                        frame.fuel,
-                        frame.counters,
-                    )?),
-                    None => output,
-                }
+            let output = frame.list(evaluator, view.query, window, args);
+            let readers = [evaluator.session.clearance(), &request.display];
+            let output = match frame.counters.listed(output, readers, frame.labels)? {
+                Ok(output) => output,
+                Err(failure) => return Ok(Err(failure)),
             };
-            frame.project(
-                &output,
-                evaluator.session.clearance(),
-                &request.display,
-                &ViewWindow::default(),
-                evaluator,
-                view,
-            )
+            frame
+                .project(
+                    &output,
+                    readers[0],
+                    readers[1],
+                    &ViewWindow::default(),
+                    evaluator,
+                    view,
+                )
+                .map(Ok)
         },
         &mut |template, id, target, datum| {
             let mut frame = frame.borrow_mut();

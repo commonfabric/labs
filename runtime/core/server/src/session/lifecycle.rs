@@ -103,7 +103,13 @@ impl Requirements {
         unsupported.retain(|name| {
             !matches!(
                 name.as_str(),
-                "d52" | "live-edits" | "restore-gap" | "mount-reuse" | PARTS | RELEASE_SESSION
+                "d52"
+                    | "live-edits"
+                    | "restore-gap"
+                    | "mount-reuse"
+                    | "list-reason"
+                    | PARTS
+                    | RELEASE_SESSION
             )
         });
         if !unsupported.is_empty() {
@@ -486,6 +492,7 @@ impl Deployment {
         let live_edits = supports("live-edits");
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
+        let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
         let parts = supports(PARTS);
         let mut requirements = Requirements {
@@ -585,6 +592,7 @@ impl Deployment {
             live_edits,
             restore_gap,
             mount_reuse,
+            list_reason,
             release_session,
             parts,
             interaction,
@@ -779,6 +787,7 @@ impl Deployment {
             live_edits: false,
             restore_gap: false,
             mount_reuse: false,
+            list_reason: false,
             release_session: false,
             parts: false,
             interaction,
@@ -807,6 +816,8 @@ pub(crate) struct Lease {
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,
+    /// The page can show why a list has no rows.
+    pub list_reason: bool,
     pub release_session: bool,
     pub parts: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,

@@ -197,6 +197,11 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
             write.bytes(from.as_bytes())?;
             write.bytes(to.as_bytes())
         }
+        Change::ListReason { list, reason } => {
+            write.byte(14)?;
+            list_ref(write, list)?;
+            super::optional_reason(write, *reason)
+        }
         Change::Refused { event } => {
             write.byte(8)?;
             write.byte(u8::from(event.is_some()))?;
@@ -525,6 +530,30 @@ mod tests {
         expected.byte(11).unwrap();
         expected.text(&text.to_utf16()).unwrap();
         assert_eq!(output.finish(), expected.finish());
+    }
+
+    #[test]
+    fn the_reason_of_a_list_follows_its_place() {
+        for (reason, bytes) in [
+            (None, [0].as_slice()),
+            (Some(UnavailableReason::Syncing), &[1, 1]),
+            (Some(UnavailableReason::Error), &[1, 3]),
+        ] {
+            let list = ListRef {
+                instance: InstanceRef::Explicit(7),
+                list: 2,
+            };
+            let mut output = Writer::payload();
+            change(&mut output, &Change::ListReason { list, reason }).unwrap();
+
+            let mut expected = Writer::payload();
+            expected.byte(14).unwrap();
+            expected.byte(0).unwrap();
+            expected.u32(7).unwrap();
+            expected.u32(2).unwrap();
+            expected.bytes(bytes).unwrap();
+            assert_eq!(output.finish(), expected.finish());
+        }
     }
 
     #[test]
