@@ -38,8 +38,8 @@ use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
     protocol::{
-        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, Refusal, ServerMessage,
-        SubscribeMessage, ViewWindow,
+        ClientMessage, FirstMessage, FrameMessage, Outcome, Reason, ReasonClass, Refusal,
+        ServerMessage, SubscribeMessage, Unsupported, ViewWindow,
     },
 };
 use commonfabric_core_store::{
@@ -629,7 +629,7 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     send(&mut reader, &denied).await;
     let outcome = receipt(&mut reader, &denied).await;
     assert!(
-        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Role(Role::Writer)),
         "{outcome:?}"
     );
     let (mut browser, after) = socket::connect_view(addr, 7, hash, 1, false, view).await;
@@ -1682,7 +1682,14 @@ async fn create_after_an_edit(source: &str, edited: &str) -> Outcome {
     let (mut other, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
     let make = click(&page, hash, &lock, "make", 2);
     let second = settle(&mut page, &make).await;
-    assert_eq!(settle(&mut page, &make).await, second);
+    let repeated = settle(&mut page, &make).await;
+    if let Outcome::Refused { reason } = &second {
+        // The stored refusal has a class that earlier releases read.
+        let recorded = Reason::new(reason.class().recorded());
+        assert_eq!(repeated, Outcome::Refused { reason: recorded });
+    } else {
+        assert_eq!(repeated, second);
+    }
     // Neither page loses its connection, and other buttons work.
     for (tab, id) in [(&mut other, 3), (&mut page, 4)] {
         let add = click(tab, hash, &lock, "add", id);
@@ -1717,9 +1724,9 @@ fn noted_line() -> String {
 }
 
 #[track_caller]
-fn expect_unavailable(outcome: &Outcome) {
+fn expect_other_tables(outcome: &Outcome) {
     assert!(
-        matches!(outcome, Outcome::Refused { reason, .. } if reason.class() == ReasonClass::Unavailable),
+        matches!(outcome, Outcome::Refused { reason, .. } if reason.class() == ReasonClass::Unsupported(Unsupported::Tables)),
         "{outcome:?}"
     );
 }
@@ -1731,14 +1738,14 @@ async fn an_instance_whose_pattern_got_a_field_is_refused() {
         r#"type NoteInput = { title: Default<string, "Note"> };"#,
         r#"type NoteInput = { title: Default<string, "Note">; color: Default<string, "red"> };"#,
     );
-    expect_unavailable(&create_after_an_edit(NOTES, &field).await);
+    expect_other_tables(&create_after_an_edit(NOTES, &field).await);
 }
 
 #[tokio::test]
 async fn an_instance_with_rows_whose_list_got_a_field_is_refused() {
     let lines = noted_line();
     let column = lines.replace("by?: string };", "by?: string; tone?: string };");
-    expect_unavailable(&create_after_an_edit(&lines, &column).await);
+    expect_other_tables(&create_after_an_edit(&lines, &column).await);
 }
 
 #[tokio::test]
@@ -1748,7 +1755,7 @@ async fn an_instance_whose_list_got_another_index_is_refused() {
         "s.lines.map(",
         "s.lines.toSorted((a, b) => b.rank - a.rank).slice(0, 5).map(",
     );
-    expect_unavailable(&create_after_an_edit(&ranked, &sorted).await);
+    expect_other_tables(&create_after_an_edit(&ranked, &sorted).await);
 }
 
 #[tokio::test]
@@ -2357,7 +2364,7 @@ export const Note = pattern((s: PatternState<Shared>) => ({
         let expected = match &outcome {
             Outcome::Committed { .. } => kind == "keeps",
             Outcome::Refused { reason } => {
-                kind == "shares" && reason.class() == ReasonClass::Policy
+                kind == "shares" && reason.class() == ReasonClass::Unsupported(Unsupported::Linked)
             }
             _ => false,
         };
@@ -3161,7 +3168,11 @@ async fn a_button_calls_an_instance_only_as_the_person_who_presses() {
             Outcome::Refused { reason } | Outcome::Rejected { reason } => reason,
             _ => panic!("{outcome:?}"),
         };
-        assert_eq!(reason.class(), ReasonClass::Policy, "{outcome:?}");
+        assert_eq!(
+            reason.class(),
+            ReasonClass::Role(Role::Owner),
+            "{outcome:?}"
+        );
     }
     assert!(matches!(marked, Outcome::Committed { .. }), "{marked:?}");
     assert!(matches!(told, Outcome::Committed { .. }), "{told:?}");
@@ -3261,13 +3272,13 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
             (2, "vote", None),
             (2, "hidden", None),
             (2, "add", None),
-            (2, "close", Some(ReasonClass::Policy)),
+            (2, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::NotFound)),
-            (3, "add", Some(ReasonClass::NotFound)),
-            (3, "close", Some(ReasonClass::NotFound)),
+            (3, "hidden", Some(ReasonClass::Role(Role::Writer))),
+            (3, "add", Some(ReasonClass::Role(Role::Writer))),
+            (3, "close", Some(ReasonClass::Role(Role::Owner))),
             (3, "vote", None),
-            (3, "hidden", Some(ReasonClass::NotFound)),
+            (3, "hidden", Some(ReasonClass::Role(Role::Writer))),
             (3, "vote", Some(ReasonClass::NotFound)),
         ]
     );

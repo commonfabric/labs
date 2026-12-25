@@ -18,7 +18,7 @@ use crate::{
     exec_core::{ExecSpaceCore, Retry},
     lifecycle::now,
     plans::verified::{SpacePlans, declared},
-    protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
+    protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, Unsupported, call},
     queue::rejected,
 };
 use commonfabric_core_exec::{
@@ -26,6 +26,7 @@ use commonfabric_core_exec::{
     client::{self, BrowserSession},
     eval::{Evaluator, EventOrigin, event_fields},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
+    roles::{self, SpaceRoles},
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance, following},
 };
@@ -37,6 +38,7 @@ use commonfabric_core_store::{
     history::{BranchEvent, Error as HistoryError},
     labels::{ConsumedClaim, LabelStore},
     log::{EventOutcome, LoggedArgument, PlaneRecord, RefusalReason},
+    members::Members,
     schema::RelationKey,
     sequencer::{
         BatchLimits, BatchOptions, BatchReport, EventOverlay, QueuedEvent, Sequencer,
@@ -264,8 +266,9 @@ impl Live {
         preview: bool,
         prefix: &Prefix,
     ) -> Result<(QueuedEvent, EventOverlay, FieldId), ReasonClass> {
-        let (instance, installed, handler, role) =
-            self.authorize(peer, m, None).ok_or(ReasonClass::Invalid)?;
+        let (instance, installed, handler, role) = self
+            .authorize(peer, m, None)
+            .map_err(|_| ReasonClass::Invalid)?;
         let actor = peer.session.principal;
         let plan = &installed.plan;
         let configured = crate::exec_core::install::is_configured(
@@ -472,7 +475,7 @@ impl Live {
         {
             return Ok((self, vec![], false));
         }
-        let Some((instance, installed, _, _)) = self.authorize(first, head, None) else {
+        let Ok((instance, installed, _, _)) = self.authorize(first, head, None) else {
             return Ok((self, vec![], false));
         };
         let plan = &installed.plan;
@@ -538,7 +541,7 @@ impl Live {
             {
                 break;
             }
-            let Some((_, _, handler, role)) = self.authorize(peer, m, None) else {
+            let Ok((_, _, handler, role)) = self.authorize(peer, m, None) else {
                 break;
             };
             if peer
@@ -731,18 +734,23 @@ impl Live {
         registry: &Registry,
         branch: Option<u64>,
     ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
-        let Some(target) = self.authorize(peer, message, branch) else {
-            let withheld = message.instance.as_slice().try_into().ok();
-            if withheld.is_some_and(|id| self.withheld(peer, id, branch).is_some()) {
-                return self.settled(peer, message, rejected(ReasonClass::Unavailable));
+        let target = match self.authorize(peer, message, branch) {
+            Ok(target) => target,
+            Err(class) => {
+                let id = message.instance.as_slice().try_into().ok();
+                if class == ReasonClass::NotFound
+                    && id.is_some_and(|id| self.withheld(peer, id, branch).is_some())
+                {
+                    return self.settled(peer, message, rejected(ReasonClass::Unavailable));
+                }
+                return Ok((self, Some(rejected(class)), None));
             }
-            return Ok((self, Some(rejected(ReasonClass::NotFound)), None));
         };
         self.invoke_application(peer, message, settings, registry, branch, target, false)
     }
 
-    /// Whether a system pattern admits a verb from a session. Any other
-    /// pattern does.
+    /// Whether a system pattern takes a verb from a session. Any other pattern
+    /// does.
     fn system_admits(
         &self,
         registry: &Registry,
@@ -750,25 +758,33 @@ impl Live {
         instance: SpaceId,
         verb: u32,
         acting: Acting<'_>,
-    ) -> bool {
+    ) -> Result<(), ReasonClass> {
         use crate::directory::system::REQUESTS;
-        if let Some(release) = self.application.supplied.proposals(hash)
-            && (acting.principal.0 != self.core.space_id()
-                || release.propose.is_none_or(|propose| {
-                    verb != propose
-                        && (!acting.role.is_some_and(Role::is_owner) || acting.delegated)
-                }))
-        {
-            return false;
+        if let Some(release) = self.application.supplied.proposals(hash) {
+            if acting.principal.0 != self.core.space_id() || release.propose.is_none() {
+                return Err(ReasonClass::Unsupported(Unsupported::Proposal));
+            }
+            if release.propose != Some(verb) {
+                // An agent cannot press for its person.
+                if acting.delegated {
+                    return Err(ReasonClass::Evidence);
+                }
+                if !acting.role.is_some_and(Role::is_owner) {
+                    return Err(ReasonClass::SCOPE);
+                }
+            }
         }
-        match registry.harness_target(instance) {
+        let admitted = match registry.harness_target(instance) {
             None => hash != REQUESTS.hash(),
             Some(_) if hash != REQUESTS.hash() => false,
             // An agent cannot end or erase the run it works for.
             Some(_) if crate::connectors::ends_request(verb) => !acting.delegated,
             // RULING-PENDING(IDENT-4) The worker signs for the requester.
             Some(queue) => queue.workers.iter().any(|key| did(key) == acting.signer),
-        }
+        };
+        admitted
+            .then_some(())
+            .ok_or(ReasonClass::Unsupported(Unsupported::AgentQueue))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -786,7 +802,7 @@ impl Live {
         if peer.access(&self).is_none_or(|r| r < required)
             || !self.core.admits_verb(actor, Some(required))
         {
-            let class = missing_role(required, peer.access(&self));
+            let class = peer.missing_role(&self, required);
             return Ok((self, Some(rejected(class)), None));
         }
         let mut staged_issues = false;
@@ -800,10 +816,13 @@ impl Live {
             delegated: peer.session.acts_for,
             signer: &did(&peer.session.session_signing_key),
         };
-        if branch.is_some() && (proposals.is_some() || queue.is_some())
-            || !self.system_admits(registry, installed.hash, instance, message.handler, acting)
-        {
-            return Ok((self, Some(rejected(ReasonClass::Policy)), None));
+        let taken = if branch.is_some() && (proposals.is_some() || queue.is_some()) {
+            Err(ReasonClass::Unsupported(Unsupported::Branch))
+        } else {
+            self.system_admits(registry, installed.hash, instance, message.handler, acting)
+        };
+        if let Err(class) = taken {
+            return Ok((self, Some(rejected(class)), None));
         }
         let ui = installed.ui.as_ref();
         if ui.is_none()
@@ -883,7 +902,8 @@ impl Live {
         }
         let time = self.application.sequencing.event_time(self.core.store())?;
         if peer.verified.live(now()).is_err() || !peer.active() {
-            return Ok((self, Some(rejected(ReasonClass::Policy)), None));
+            let ended = ReasonClass::ENDED;
+            return Ok((self, Some(rejected(ended)), None));
         }
         if branch.is_none() && self.await_call(peer, message)? {
             return Ok((self, None, None));
@@ -994,7 +1014,10 @@ impl Live {
             let (mut queued, overlay, _) =
                 match self.prepare_setter(peer, &edit, settings, false, &prefix) {
                     Ok(prepared) => prepared,
-                    Err(reason @ ReasonClass::Unavailable) => {
+                    Err(
+                        reason @ (ReasonClass::Unavailable
+                        | ReasonClass::Unsupported(Unsupported::Tables)),
+                    ) => {
                         let outcome = self.before_admission(peer, reason);
                         return Ok((self, Some(outcome), None));
                     }
@@ -1151,7 +1174,8 @@ impl Live {
                         ))
                 {
                     release(&mut self.application)?;
-                    return Ok((self, Some(rejected(ReasonClass::Policy)), None));
+                    let refused = ReasonClass::Unsupported(Unsupported::Proposal);
+                    return Ok((self, Some(rejected(refused)), None));
                 }
                 let mut execution = self.execution();
                 if queue.is_some() {
@@ -1365,11 +1389,9 @@ impl Live {
                         let outcome = self.before_admission(peer, class);
                         (self.core.into_store()?, outcome, false)
                     }
-                    (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => (
-                        self.core.into_store()?,
-                        rejected(ReasonClass::Policy),
-                        false,
-                    ),
+                    (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
+                        (self.core.into_store()?, rejected(ReasonClass::ENDED), false)
+                    }
                     (Ok((mut overlay, _, _)), Some((view, _))) => {
                         let id = view.branch_id;
                         // Contextual rows move into the branch log below. Session
@@ -1407,7 +1429,7 @@ impl Live {
                         // (LIFE-100).
                         let refused = match &committed {
                             Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
-                                Some(ReasonClass::Policy)
+                                Some(ReasonClass::Unsupported(Unsupported::Branch))
                             }
                             Err(AdminError::History(
                                 HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
@@ -1418,9 +1440,11 @@ impl Live {
                             release(&mut self.application)?;
                             return Ok((self, Some(rejected(class)), None));
                         }
-                        committed.map_err(|_| "Branch commit failed")?;
                         // The store can refuse a proposed overlay under live floors.
-                        let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
+                        let decision = committed.map_err(|_| "Branch commit failed")?;
+                        let EventOutcome::Invocation { receipt, .. } = decision else {
+                            return Err("Missing branch receipt".into());
+                        };
                         let applied = applied(&receipt.disposition);
                         changed = writes_rows && applied;
                         (self.core.into_store()?, Outcome::Receipt(receipt), applied)
@@ -1771,7 +1795,7 @@ impl Live {
         }
         self.admit_images(peer, m, p, handler)?;
         let store = self.core.store();
-        let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
+        let roles = SpaceRoles::new(store.members());
         let resolver = crate::resolve::Resolver {
             verified: Some(&peer.verified),
             authority: &peer.authority,
@@ -1913,9 +1937,10 @@ impl Live {
         peer: &Peer,
         m: &EventMessage,
         branch: Option<u64>,
-    ) -> Option<([u8; 32], InstancePlan, HandlerId, Role)> {
-        let instance = m.instance.as_slice().try_into().ok()?;
-        let installed = self.instance_plan(peer, instance, branch)?;
+    ) -> Result<([u8; 32], InstancePlan, HandlerId, Role), ReasonClass> {
+        let nothing = ReasonClass::NotFound;
+        let instance = m.instance.as_slice().try_into().map_err(|_| nothing)?;
+        let installed = self.instance_plan(peer, instance, branch).ok_or(nothing)?;
         let bound = HandlerId(m.handler);
         if peer.engine
             && !peer.verified.calls_export(m)
@@ -1929,10 +1954,12 @@ impl Live {
                     .contains_key(&VerbId(m.handler))
                     && installed.plan.handlers.get(&bound).is_some_and(|h| h.bound))
         {
-            return self.authorize_mount(peer, m, branch, instance, installed);
+            return self
+                .authorize_mount(peer, m, branch, instance, installed)
+                .ok_or(nothing);
         }
-        let (handler, required) = verb_access(peer, m.handler, &installed.plan, Some(&self.core))?;
-        Some((instance, installed, handler, required))
+        let (handler, required) = self.verb_access(peer, m.handler, &installed.plan)?;
+        Ok((instance, installed, handler, required))
     }
 
     /// Actions require a live presentation. Only a review consumes the
@@ -1953,6 +1980,17 @@ impl Live {
             })
     }
 
+    /// [`verb_access`] for a session that this space serves.
+    fn verb_access(
+        &self,
+        peer: &Peer,
+        handler: u32,
+        plan: &ExecutablePlan,
+    ) -> Result<(HandlerId, Role), ReasonClass> {
+        let members = self.core.store().members();
+        verb_access(peer, handler, plan, members, Some(&self.core))
+    }
+
     /// The least role that may send an event from a page. A handler that the
     /// pattern exports admits whoever its verb admits, if that person can read
     /// the page. An exported handler captures nothing from a list row, so the
@@ -1970,7 +2008,7 @@ impl Live {
         let exported = plan
             .handlers
             .get(&handler)
-            .and_then(|def| verb_access(peer, def.exported_verb?.0, plan, Some(&self.core)))
+            .and_then(|def| self.verb_access(peer, def.exported_verb?.0, plan).ok())
             .filter(|&(target, _)| target == handler);
         let declared = match exported {
             Some((_, role)) => role,
@@ -2224,10 +2262,13 @@ impl ExecSpaceCore {
                     live.authorize_mount(peer, message, None, instance, installed)
                 }
             }
-            Invocation::Export(verb) => {
-                verb_access(peer, verb.0, &installed.plan, Some(&live.core))
-                    .map(|(handler, required)| (instance, installed, handler, required))
-            }
+            Invocation::Export(verb) => match live.verb_access(peer, verb.0, &installed.plan) {
+                Ok((handler, required)) => Some((instance, installed, handler, required)),
+                Err(class) => {
+                    refusal = rejected(class);
+                    None
+                }
+            },
         };
         let Some(target) = target else {
             return live.settled(peer, message, refusal);
@@ -2270,16 +2311,6 @@ struct Acting<'a> {
     delegated: bool,
     /// The identifier of the session's key.
     signer: &'a str,
-}
-
-/// Why a verb that needs the role `required` refuses a person who has `role`.
-/// Only a person who may write learns that the verb is there for owners.
-fn missing_role(required: Role, role: Option<Role>) -> ReasonClass {
-    if required == Role::Owner && role.is_some_and(Role::can_write) {
-        ReasonClass::Policy
-    } else {
-        ReasonClass::NotFound
-    }
 }
 
 /// Whether a handler calls other instances and can change nothing in its own
@@ -2330,22 +2361,40 @@ fn only_calls(plan: &ExecutablePlan, handler: HandlerId) -> bool {
         && effects.effects.is_empty()
 }
 
+/// Returns the handler of a verb and the role that it needs, if the access that
+/// the session was given covers the verb.
 fn verb_access(
     peer: &Peer,
     handler: u32,
     plan: &ExecutablePlan,
+    members: &Members,
     core: Option<&SpaceInstance>,
-) -> Option<(HandlerId, Role)> {
+) -> Result<(HandlerId, Role), ReasonClass> {
     let verb = VerbId(handler);
-    let export = plan.interface.verbs.get(&verb)?;
-    let handler = export.handler;
-    let required = verb_role(plan, handler);
-    if plan.handlers.get(&handler)?.exported_verb != Some(verb)
-        || !crate::directory::follow::permits(core, &peer.verified, plan, verb)
-    {
-        return None;
+    let handler = plan
+        .interface
+        .verbs
+        .get(&verb)
+        .map(|export| export.handler)
+        .filter(|id| {
+            plan.handlers
+                .get(id)
+                .is_some_and(|def| def.exported_verb == Some(verb))
+        })
+        .ok_or(ReasonClass::NotFound)?;
+    if !crate::directory::follow::permits(core, &peer.verified, plan, verb) {
+        // Only a session that can read learns which verbs there are (DATA-61).
+        let members = SpaceRoles::new(members);
+        let reads = roles::role(peer.session.principal, &members)
+            .is_some_and(|role| role.min(peer.verified.cap()).can_read())
+            && peer.verified.admits_space(&members);
+        return Err(if reads {
+            ReasonClass::SCOPE
+        } else {
+            ReasonClass::NotFound
+        });
     }
-    Some((handler, required))
+    Ok((handler, verb_role(plan, handler)))
 }
 
 impl Execution<'_> {
@@ -3196,17 +3245,27 @@ impl Execution<'_> {
                     .core
                     .instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
                     .ok_or(ReasonClass::Policy)?;
-                if !live.core.role(creator).is_some_and(Role::can_write)
-                    || !live.core.admits_verb(actor, Some(required))
-                    || plan.interface.trusted_actions.contains_key(&handler)
+                if !live.core.role(creator).is_some_and(Role::can_write) {
+                    return Err(ReasonClass::Role(Role::Writer));
+                }
+                if !live.core.admits_verb(actor, Some(required)) {
+                    return Err(match peer {
+                        Some(peer) => peer.missing_role(live, required),
+                        None => ReasonClass::missing_role(live.core.role(actor), required),
+                    });
+                }
+                if plan.interface.trusted_actions.contains_key(&handler)
                     || plan.interface.reviewed_writers.contains(&handler)
-                    || peer.is_some_and(|peer| {
-                        peer.access(live).is_none_or(|role| role < required)
-                            || !peer.active()
-                            || peer.verified.live(now()).is_err()
-                    })
                 {
-                    return Err(ReasonClass::Policy);
+                    return Err(ReasonClass::Evidence);
+                }
+                if let Some(peer) = peer {
+                    if !peer.active() || peer.verified.live(now()).is_err() {
+                        return Err(ReasonClass::ENDED);
+                    }
+                    if peer.access(live).is_none_or(|role| role < required) {
+                        return Err(peer.missing_role(live, required));
+                    }
                 }
                 self.used.begin();
                 let arg = commonfabric_core_exec::across::transfer(arg, source, &mut labels)?;
@@ -3511,10 +3570,10 @@ impl Execution<'_> {
                 return Ok(refused);
             }
             let (Some(live), Some(peer)) = (self.live, peer) else {
-                return Err(ReasonClass::Policy);
+                return Err(ReasonClass::Unsupported(Unsupported::Call));
             };
             if installed.branch.is_some() {
-                return Err(ReasonClass::Policy);
+                return Err(ReasonClass::Unsupported(Unsupported::Branch));
             }
             let Value::Reference(commonfabric_core_exec::Reference::Handle(id)) = *target.value
             else {
@@ -3561,10 +3620,11 @@ impl Execution<'_> {
                 ))),
                 target.label.clone(),
             );
-            if self.application.supplied.contains(forwarded.hash)
-                || registry.harness_target(id).is_some()
-            {
-                return Err(ReasonClass::Policy);
+            if registry.harness_target(id).is_some() {
+                return Err(ReasonClass::Unsupported(Unsupported::AgentQueue));
+            }
+            if self.application.supplied.contains(forwarded.hash) {
+                return Err(ReasonClass::Unsupported(Unsupported::Proposal));
             }
             let origin =
                 super::compose::Program::load(live, installed).ok_or(ReasonClass::Invalid)?;
@@ -3594,12 +3654,11 @@ impl Execution<'_> {
             let verb = forwarded.plan.handlers[&receiver.export.handler]
                 .exported_verb
                 .ok_or(ReasonClass::NotFound)?;
-            let (_, role) =
-                verb_access(peer, verb.0, &forwarded.plan, self.core).ok_or(ReasonClass::Policy)?;
+            let (_, role) = live.verb_access(peer, verb.0, &forwarded.plan)?;
             if peer.access(live).is_none_or(|r| r < role)
                 || !live.core.admits_verb(actor, Some(role))
             {
-                return Err(missing_role(role, peer.access(live)));
+                return Err(peer.missing_role(live, role));
             }
             if !receiver.fits {
                 return declined(Disposition::PlanChanged);
@@ -3632,7 +3691,7 @@ impl Execution<'_> {
                 .contains_key(&handler)
                 || !forwarded.plan.effects.is_empty()
             {
-                return Err(ReasonClass::Policy);
+                return Err(ReasonClass::Unsupported(Unsupported::Call));
             }
             // The call does not carry the evidence of the press that caused it.
             if self.application.reviewed.contains(&(forwarded.hash, verb)) {
@@ -3760,7 +3819,7 @@ impl Execution<'_> {
             }
             // Branches record rows without installing staged classes.
             if installed.branch.is_some() {
-                return Err(ReasonClass::Policy);
+                return Err(ReasonClass::Unsupported(Unsupported::Branch));
             }
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
@@ -3788,7 +3847,7 @@ impl Execution<'_> {
                     let live = self.live.ok_or(ReasonClass::Policy)?;
                     if effects.child.is_some() || !matches!(input, Input::Verb(..) | Input::Call(_))
                     {
-                        return Err(ReasonClass::Policy);
+                        return Err(ReasonClass::Unsupported(Unsupported::Instance));
                     }
                     // The instance can keep a label that the space has not
                     // stored yet, as a row can.
@@ -3824,7 +3883,8 @@ impl Execution<'_> {
                 }
                 Change::Enqueue(id, payload) => {
                     let effect = &plan.effects[id];
-                    let (sink, binding) = binding(*id).ok_or(ReasonClass::Policy)?;
+                    let (sink, binding) =
+                        binding(*id).ok_or(ReasonClass::Unsupported(Unsupported::Service))?;
                     let ordinal = ordinals.entry(*id).or_default();
                     requests.push(OutboxRequest {
                         sink_id: sink.sink_id,
@@ -3882,14 +3942,14 @@ impl Execution<'_> {
                                 }
                                 Value::Record(_) => {
                                     let Input::Demand(_, activation) = input else {
-                                        return Err(ReasonClass::Policy);
+                                        return Err(ReasonClass::Unsupported(Unsupported::Service));
                                     };
                                     if id.0 != activation.id.0
                                         || entry.label != payload.label
                                             && entry.label != labels.public()
                                         || event.target != activation.site.target().encode()
                                     {
-                                        return Err(ReasonClass::Policy);
+                                        return Err(ReasonClass::Invalid);
                                     }
                                     activation.payload(payload, &labels)?
                                 }
@@ -3947,7 +4007,15 @@ impl Execution<'_> {
                     });
                     *ordinal += 1;
                 }
-                _ => return Err(ReasonClass::Policy),
+                Change::CreateInstance { .. } => {
+                    return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                }
+                Change::Collection(_) => {
+                    return Err(ReasonClass::Unsupported(Unsupported::Linked));
+                }
+                Change::Send(..) | Change::SendMember(..) | Change::SendVerb(..) => {
+                    return Err(ReasonClass::Unsupported(Unsupported::Call));
+                }
             }
         }
         let mut originals = BTreeMap::new();
@@ -3958,7 +4026,7 @@ impl Execution<'_> {
             ) = (&entry.change, &entry.text)
             {
                 if installed.branch.is_some() {
-                    return Err(ReasonClass::Policy);
+                    return Err(ReasonClass::Unsupported(Unsupported::Branch));
                 }
                 let address = commonfabric_core_store::sequencer::text::Field {
                     relation: RelationKey {
@@ -4049,7 +4117,7 @@ impl Execution<'_> {
         let mut tables = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
-                return Err(ReasonClass::Policy);
+                return Err(ReasonClass::Unsupported(Unsupported::Linked));
             }
             let relation = relation_key(k.relation);
             let def = &plan.relations[&k.relation];
@@ -4062,7 +4130,9 @@ impl Execution<'_> {
                     user = true;
                     policy.partition
                 }
-                Scope::PerSession => return Err(ReasonClass::Policy),
+                Scope::PerSession => {
+                    return Err(ReasonClass::Unsupported(Unsupported::TabValue));
+                }
             };
             let id = *k.id.as_bytes();
             // A row of a configured collection or of a person's state carries
@@ -4166,7 +4236,7 @@ impl Execution<'_> {
                         .iter()
                         .any(|s| matches!(&s.change,Change::Set(row,f,_) if *row==k && *f==field))
                     {
-                        return Err(ReasonClass::Policy);
+                        return Err(ReasonClass::Unsupported(Unsupported::Linked));
                     }
                     continue;
                 }
@@ -4226,7 +4296,12 @@ impl Execution<'_> {
                             // row's own label, which the default gets, has the
                             // confidentiality of every value in the `push`.
                             _ if unchanged => {}
-                            _ => return Err(ReasonClass::Policy),
+                            _ if installed.branch.is_some() => {
+                                return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                            }
+                            _ => {
+                                return Err(ReasonClass::Unsupported(Unsupported::TabValue));
+                            }
                         }
                     }
                     stored.fields.insert(field.0, default);
@@ -5152,7 +5227,7 @@ fn invocation(
 
 fn writer_refusal(authorized: bool, deadline: Option<u64>, at: u64) -> Option<ReasonClass> {
     if !authorized {
-        return Some(ReasonClass::Policy);
+        return Some(ReasonClass::ENDED);
     }
     deadline
         .is_some_and(|end| at > end)
@@ -5172,7 +5247,7 @@ fn review_expiring_in_the_writer_queue_requests_a_fresh_render() {
     assert_eq!(writer_refusal(true, None, rendered + validity + 1), None);
     assert_eq!(
         writer_refusal(false, deadline, rendered),
-        Some(ReasonClass::Policy)
+        Some(ReasonClass::ENDED)
     );
 }
 
@@ -5340,11 +5415,15 @@ fn commit_batch(
     if store.holds_foreign_file(effects.owned_values())? {
         overlay
             .commit_decision
-            .refuse(RefusalReason::class(ReasonClass::Policy));
+            .refuse(RefusalReason::class(ReasonClass::Unsupported(
+                Unsupported::File,
+            )));
     } else if !fits {
         overlay
             .commit_decision
-            .refuse(RefusalReason::class(ReasonClass::Unavailable));
+            .refuse(RefusalReason::class(ReasonClass::Unsupported(
+                Unsupported::Tables,
+            )));
     } else if let Some(child) = &effects.child {
         // The creation registers the classes of the new instance's policies.
         // Record the event's own classes first, so that they keep the numbers
@@ -5503,7 +5582,7 @@ fn commit_batch(
                 });
                 if pair_expired {
                     edit.commit_decision
-                        .refuse(RefusalReason::class(ReasonClass::Policy));
+                        .refuse(RefusalReason::class(ReasonClass::ENDED));
                     return Ok((EventOverlay::new(edit.commit_decision), vec![]));
                 }
                 return Ok((edit, vec![]));
@@ -5522,9 +5601,7 @@ fn commit_batch(
             {
                 let Some(message) = message else {
                     return Ok((
-                        EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
-                            ReasonClass::Policy,
-                        ))),
+                        EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
                         vec![],
                     ));
                 };
@@ -5661,16 +5738,20 @@ impl super::Worker {
         };
         let (handler, required) = if event.arguments.len() == 4 {
             let handler = HandlerId(verb);
-            if actor != peer.session.principal
-                || !peer.verified.unrestricted()
-                || peer.session.acts_for
-                || !installed
-                    .plan
-                    .handlers
-                    .get(&handler)
-                    .is_some_and(|h| h.bound)
+            if !peer.verified.unrestricted() || peer.session.acts_for {
+                return Err(ReasonClass::SCOPE.into());
+            }
+            // A merge has only the values of the tab that merges.
+            if actor != peer.session.principal {
+                return Err(ReasonClass::Unsupported(Unsupported::Branch).into());
+            }
+            if !installed
+                .plan
+                .handlers
+                .get(&handler)
+                .is_some_and(|h| h.bound)
             {
-                return Err(ReasonClass::Policy.into());
+                return Err(ReasonClass::NotFound.into());
             }
             installed.ui = Some(
                 Ui::load(store, &installed.plan, installed.hash, instance)
@@ -5678,13 +5759,15 @@ impl super::Worker {
             );
             (handler, Role::Owner)
         } else {
-            verb_access(peer, verb, &installed.plan, None).ok_or(ReasonClass::Policy)?
+            verb_access(peer, verb, &installed.plan, store.members(), None)?
         };
-        if !role(store.members(), actor, false).is_some_and(|r| r.can_write() && r >= required)
-            || !peer.active()
-            || peer.verified.live(now()).is_err()
-        {
-            return Err(ReasonClass::Policy.into());
+        if !peer.active() || peer.verified.live(now()).is_err() {
+            return Err(ReasonClass::ENDED.into());
+        }
+        let needed = required.max(Role::Writer);
+        let person = role(store.members(), actor, false);
+        if person.is_none_or(|role| role < needed) {
+            return Err(ReasonClass::missing_role(person, needed).into());
         }
         let time = self.sequencing.event_time(store)?;
         let key = crate::directory::branch::merge_key(branch, event);
