@@ -21,6 +21,12 @@ class FakePage extends EventTarget {
   /** Whether the tab has room for the text. */
   room = true;
 
+  /** Whether the editors leave the text to the next page. */
+  handsOver = false;
+
+  /** Whether another part of the page asks the person to stay. */
+  eventsWait = false;
+
   /** Whether the tab has text of an earlier page. */
   unsent = false;
   notices = 0;
@@ -36,7 +42,10 @@ class FakePage extends EventTarget {
   readonly stop = holdNavigation(
     {
       saved: () => this.waits ? this.saved.promise : undefined,
-      keep: () => this.room,
+      keep: (leaving) => {
+        this.handsOver = leaving && this.room;
+        return this.room;
+      },
       unsent: () => this.unsent,
       waiting: () => {
         this.notices++;
@@ -56,8 +65,10 @@ class FakePage extends EventTarget {
       ...fields,
     });
     if (!this.navigation.dispatchEvent(event)) return;
-    // An editor registers its question after the shell has started.
-    const ask = (event: Event) => event.preventDefault();
+    // The page registers its questions after the shell has started.
+    const ask = (event: Event) => {
+      if (this.eventsWait || !this.handsOver) event.preventDefault();
+    };
     this.addEventListener("beforeunload", ask);
     const asked = this.close();
     this.removeEventListener("beforeunload", ask);
@@ -135,6 +146,25 @@ describe("holdNavigation", () => {
     page.room = false;
     page.go(origin + "/members");
     expect(page.left.map((l) => l.asked)).toEqual([false, true, true]);
+    page.stop();
+  });
+
+  it("lets the page ask for another reason", () => {
+    const page = new FakePage();
+    page.waits = false;
+    page.eventsWait = true;
+    page.go(origin + "/members");
+    expect(page.left.at(-1)?.asked).toBe(true);
+    page.stop();
+  });
+
+  it("asks for the text again after the person stayed", () => {
+    const page = new FakePage();
+    page.waits = false;
+    page.go(origin + "/members");
+    expect(page.handsOver).toBe(true);
+    page.close();
+    expect(page.handsOver).toBe(false);
     page.stop();
   });
 

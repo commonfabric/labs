@@ -638,9 +638,11 @@ async function browserRuntime(
         status.textContent = text;
         (document.querySelector(".row-shell") ?? document.body).append(status);
       };
-      const keep = () =>
-        !unsavedShown() &&
-        views().map((view) => view?.keepTexts() ?? true).every(Boolean);
+      const keep = (leaving = false) => {
+        const saved = !unsavedShown();
+        const kept = views().map((v) => v?.keepTexts(leaving && saved) ?? true);
+        return saved && kept.every(Boolean);
+      };
       const stopHolding = holdNavigation({
         saved() {
           const waiting = views().flatMap((view) => view?.textSaved() ?? []);

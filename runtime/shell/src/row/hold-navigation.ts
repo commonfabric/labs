@@ -17,9 +17,11 @@ export interface TypedText {
 
   /**
    * Keeps in the tab what the server does not have, for the next page of its
-   * space to send. Returns whether nothing is missing there.
+   * space to send. Returns whether nothing is missing there. With `leaving`,
+   * that page comes now, and until the next call no editor asks the person to
+   * stay.
    */
-  keep(): boolean;
+  keep(leaving: boolean): boolean;
 
   /** Whether a text would be lost or forgotten if the tab closed now. */
   unsent(): boolean;
@@ -61,8 +63,8 @@ export function holdNavigation(text: TypedText, page: Page = globalThis) {
     held = undefined;
     kept = false;
     if (!wait) {
-      const { origin } = new URL(destination.url);
-      kept = origin === location.origin && text.keep();
+      kept = new URL(destination.url).origin === location.origin &&
+        text.keep(true);
       return;
     }
     event.preventDefault();
@@ -93,12 +95,15 @@ export function holdNavigation(text: TypedText, page: Page = globalThis) {
   }
 
   /**
-   * The editors ask the person to stay, which a kept text does not need. It
-   * ends with the tab, and then no editor may be there to ask.
+   * Asks the person to stay if the text would end with the tab, also when no
+   * editor is there to ask. For a kept text neither this nor an editor asks.
+   * The rest of the page can still ask, because it has its own reasons.
    */
   function unload(event: Event) {
-    if (kept) event.stopImmediatePropagation();
-    else if (text.unsent()) event.preventDefault();
+    if (!kept) {
+      if (text.unsent()) event.preventDefault();
+      text.keep(false);
+    }
     kept = false;
   }
 

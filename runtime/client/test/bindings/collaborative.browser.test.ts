@@ -491,9 +491,14 @@ describe("CollaborativeEditor", { ignore: unitOnly }, () => {
         const sent = asks();
         f.editor.disconnect();
         const offline = asks();
+        // The page goes, and the next one sends the letter.
+        f.host.handsOver = () => true;
+        const handsOver = asks();
+        f.host.handsOver = () => false;
+        const again = asks();
         f.editor.dispose();
-        return [sent, offline, asks()];
+        return [sent, offline, handsOver, again, asks()];
       });
-      expect(asks).toEqual([false, true, false]);
+      expect(asks).toEqual([false, true, false, true, false]);
     }));
 });

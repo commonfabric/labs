@@ -77,6 +77,12 @@ export interface EditorHost {
    */
   settled?(saved: boolean): void;
 
+  /**
+   * Whether the page goes now and the next one sends what was typed. The
+   * editor then does not ask the person to stay.
+   */
+  handsOver?(): boolean;
+
   /** Shows a notice of unsaved text after the page has removed its editor. */
   unsaved?(notice: HTMLElement): void;
 }
@@ -161,7 +167,9 @@ export class CollaborativeEditor {
       this.#selection();
     }
   };
-  readonly #warn = (event: BeforeUnloadEvent) => event.preventDefault();
+  readonly #warn = (event: BeforeUnloadEvent) => {
+    if (!this.#host.handsOver?.()) event.preventDefault();
+  };
   #name = "";
   #lastPresence?: string;
 

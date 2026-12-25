@@ -441,6 +441,9 @@ export class RowClientHost {
   #baselines = 0;
   #editorPaints = 0;
   #textSaved?: PromiseWithResolvers<void>;
+
+  /** Whether the page goes now and the next one sends the typed text. */
+  #handsOver = false;
   #settlement?: PromiseWithResolvers<void>;
   #cancelSettlement?: () => void;
   #cancelTurn: (() => void) | undefined;
@@ -1219,6 +1222,7 @@ export class RowClientHost {
       },
       submit: (edit, id) => this.#submitEdit(edit, bound, id),
       settled: (saved) => this.#textSettled(bound, saved),
+      handsOver: () => this.#handsOver,
       unsaved: (notice) => this.#options.onUnsavedText?.(notice),
     };
     const bound: BoundEditor = {
@@ -1270,11 +1274,14 @@ export class RowClientHost {
 
   /**
    * Keeps typed text for a later page of the tab, and still sends it. Returns
-   * whether the tab has all of it.
+   * whether the tab has all of it. With `leaving`, that page comes now, and
+   * until the next call no editor asks the person to stay for a text that the
+   * tab has.
    */
-  keepTexts(): boolean {
+  keepTexts(leaving = false): boolean {
     let all = true;
     for (const bound of this.#editors) all = this.#keep(bound) && all;
+    this.#handsOver = leaving && all;
     return all;
   }
 

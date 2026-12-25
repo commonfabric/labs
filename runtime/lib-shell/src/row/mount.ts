@@ -407,9 +407,10 @@ export async function mountPattern(
           : drawing.textSaved(),
       /**
        * Keeps in the tab what the server does not have yet, for the next page
-       * of the space. Returns whether nothing is missing there.
+       * of the space. Returns whether nothing is missing there. With
+       * `leaving`, that page comes now, and no editor asks the person to stay.
        */
-      keepTexts: () => closed || drawing.keepTexts(),
+      keepTexts: (leaving?: boolean) => closed || drawing.keepTexts(leaving),
       /**
        * Takes the view off the page. It stays open, also on another
        * connection, until the server has what a person typed. Then close it.
