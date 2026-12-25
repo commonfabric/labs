@@ -245,7 +245,8 @@ declares one only where the author asks.
 - **VIEW-23.** A derived relation that a plan upgrade adds to a populated
   space is filled in bounded transactions off the commit path. Until it is
   complete, the views that would read it run on the recomputing evaluator
-  and are named as VIEW-11 says.
+  and are named as VIEW-11 says. SEARCH-17 says at which size a search waits
+  for its text index instead.
 - **VIEW-24.** A change that removes a contribution the derived relation
   does not hold is a fault. The relation is rebuilt from its source, and the
   fault is reported to the operator. It is never ignored.
@@ -641,7 +642,7 @@ computation never receives an unavailable value as if it were data.
 | Reason | Meaning | Ends |
 | --- | --- | --- |
 | Pending | A request it depends on is waiting for its response (EFFECT-8) | When the response settles |
-| Syncing | A source it reads is not loaded or cannot be reached (XSPACE-1) | When the source answers |
+| Syncing | A source it reads is not loaded or cannot be reached (XSPACE-1), or the text index of a list of more than 10,000 rows is not complete (SEARCH-17) | When the source answers, or the index is complete |
 | Refused | The kernel refused a read it depends on: for confidentiality, or because a value does not carry an integrity the reader requires (LABEL-92) | When the state it was decided on changes |
 | Error | A computation it depends on failed. It carries a kind, such as a type that did not match, a failed assertion, or a failed effect, and a message that holds no value, schema, or stack | When its inputs change |
 | Obsolete | Its source was retired. It may carry guidance on what replaces it | Never, for that source |

@@ -262,8 +262,15 @@ CREATE TABLE search_stats (
   of a generated sequence that includes a crash, a removal, an undo, and a
   plan upgrade (VIEW-22). A call site that a plan upgrade adds to a
   populated space has its index filled in bounded transactions off the
-  commit path, and until it is complete its searches run on the recomputing
-  evaluator (VIEW-23). An upgrade keeps the index of each call site that
+  commit path, so commits go on between them, and each holds the space for a
+  bounded time. Until the index is complete, a search over at most 10,000
+  rows runs on the recomputing evaluator (VIEW-23), which gives the same
+  result, because SEARCH-46 scores every match there. A search over more rows
+  is unavailable with the reason syncing (VIEW-79), and only the expressions
+  that read it wait. The end of the build evaluates them again without a
+  commit. An event whose handler searches such a list is answered `busy` and
+  stores nothing. A rule that does so runs again after the build. An upgrade
+  keeps the index of each call site that
   searches the same stored fields of the same relation in the same order,
   and fills no index for it, because an index's entries depend on nothing
   else in the plan. A weight, an option of the search, and the site's place
@@ -572,7 +579,12 @@ export default pattern((state: PatternState<Input>) => {
   its number while it is in the collection. A rebuild of an index
   (SEARCH-36) keeps `search_rows`, and the build of a new one (SEARCH-17)
   numbers the rows it finds in the order of their identifiers, so replay
-  of the log gives every row the number it had. Where a search reads
+  of the log gives every row the number it had. A build that commits go on
+  beside (SEARCH-17) first reserves a number for each row of the
+  collection, so a row that is added during the build has a higher number
+  than all of them. A change to a row that has no number yet gives it none.
+  A build that is interrupted keeps the reserved numbers for its next start.
+  Where a search reads
   several indexes, those of a union (SEARCH-42) or of several spaces
   (SEARCH-37), the rule applies to each, and the result is the best of
   the rows scored in all of them. The reference implementation (SEARCH-5)
@@ -661,6 +673,12 @@ design is known to risk, and the evidence column is empty.
   from the rows: every token's rows, and every row's vector.
   After a recovery and after a rewind no text index over a changed
   collection is published, and a search returns exactly the rows that match.
+  A build that rows are added, changed and removed beside, and that stops
+  and starts again in each of its phases, gives the entries of a build
+  without them. A page of a list of more than 10,000 rows shows the reason
+  syncing until the build ends, and then the result without another commit.
+  A handler that searches it is answered `busy`, and its event is stored
+  once after the build.
 - **T-SEARCH-6. Nothing stays in the file.** A row is written with a
   distinctive token and a distinctive vector, changed to a second token
   and a second vector, and removed. Retention passes it, and the

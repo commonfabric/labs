@@ -1548,6 +1548,7 @@ open orders of one shop by customer and note.
 import {
   type Default,
   handler,
+  isSyncing,
   pattern,
   type PatternState,
   type PerSession,
@@ -1588,6 +1589,7 @@ export default pattern((s: PatternState<State>) => {
           value={s.query}
           oncf-input={setQuery(s)}
         />
+        {isSyncing(hits) && <p>The search is being prepared.</p>}
         <ul>{hits.slice(0, 20).map((hit) => <li>{hit.row.customer}</li>)}</ul>
       </main>
     ),
@@ -1612,6 +1614,14 @@ viewer may not read. A `filter` runs for every row, so this includes rows that
 it leaves out. What follows the `filter` runs only for the rows that it keeps.
 The terms of a `filter` run from left to right, so begin with the one that
 leaves out the rows with such values.
+
+When a new version of a pattern adds a search to a list that has rows already,
+the server builds the index while people go on working. Up to 10,000 rows the
+search gives its results during that time too. In a longer list the search is not
+available until the index is ready, which can take a minute or more, and
+`isSyncing` is true for its result. The example then says so, because without
+the test the page shows nothing there. The results appear on their own.
+A handler that searches such a list runs when the index is ready.
 
 Any other search reads its whole input each time, and is refused when the input
 has more than 4,096 rows. The compiler then gives a notice that names the
