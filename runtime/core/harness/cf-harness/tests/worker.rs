@@ -123,6 +123,39 @@ fn a_private_key_raises_the_conversation_of_a_request() {
     world.gateway.release(1);
 }
 
+// Any pattern can store a row in the form of the connector's, with a certificate
+// and a label that names the requester as the author of the text.
+#[test]
+fn a_text_from_a_queue_that_is_not_the_connectors_is_quoted() {
+    use harness_records::PromptRole::{Context, Quote};
+    for (connector, role) in [(true, Context), (false, Quote)] {
+        let mut pattern = Pattern::private_key();
+        pattern.connector = connector;
+        let mut world = World::new(vec![held(says("done"))], json!({}));
+        let private = vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
+        world.profile.ceiling.0.confidentiality = private.clone();
+        world.write_profiles();
+        world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
+        let _worker = pattern.start(&world, 2, 30_000);
+        assert!(world.gateway.wait_for_step(0, LIMIT));
+        let event = turn_started(&world);
+        let harness_records::EventBody::TurnStarted(start) = &event.body else {
+            panic!("{event:?}")
+        };
+        let mut parts = start.parts.iter();
+        let part = parts.find(|part| part.content.as_text() == Some(PROMPT));
+        let part = part.expect("the text of the request");
+        assert_eq!(part.role, role, "connector: {connector}");
+        if !connector {
+            // The row says that the text is public, and the server that it is not.
+            let label = &part.raw.as_ref().unwrap().label.0;
+            assert_eq!(label.confidentiality, private);
+            assert!(label.integrity.is_empty(), "{label:?}");
+        }
+        world.gateway.release(0);
+    }
+}
+
 #[test]
 fn a_request_in_a_private_space_carries_the_readers_of_the_space() {
     let mut pattern = Pattern::private_key();

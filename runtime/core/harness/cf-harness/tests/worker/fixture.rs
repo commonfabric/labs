@@ -67,6 +67,8 @@ pub struct Pattern {
     pub author: Option<u8>,
     pub response: Option<Label>,
     trigger: Option<Label>,
+    /// The deployment signs the queue's plan as its own request pattern.
+    pub connector: bool,
     /// The label the server states for the space of the queue.
     pub space: Label,
     pub progress: bool,
@@ -89,6 +91,7 @@ impl Pattern {
             author: Some(1),
             response: None,
             trigger: None,
+            connector: true,
             space: Label::default(),
             progress: false,
             history: vec![],
@@ -394,6 +397,8 @@ impl Pattern {
     }
     fn discover(&self, offers: &[&str]) {
         let mut body = json!({"identity":key(99).did().as_str(),"socket":"/ws","offers":offers,"requires":["base"]});
+        let plan = if self.connector { PLAN.0 } else { [6; 32] };
+        body["system_patterns"] = json!({"harness_requests_plan": hex::encode(plan)});
         let host = self.listener.local_addr().unwrap().to_string();
         sign_description(&key(99), &host, &mut body).unwrap();
         let (mut stream, _) = self.listener.accept().unwrap();

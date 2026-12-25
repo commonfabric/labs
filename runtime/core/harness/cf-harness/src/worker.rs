@@ -114,6 +114,10 @@ struct Worker {
     permits: Arc<Semaphore>,
     engine: Delegated,
     plan: Id,
+    /// Whether `plan` is the server's own request pattern. Only the server's
+    /// connector stores requests in it, so what they say about who wrote their
+    /// texts can be believed.
+    connector: bool,
     /// The bound of what the worker reads: every ceiling of the queue's
     /// profiles while it watches, and that of one run while it follows a
     /// request.
@@ -146,6 +150,8 @@ struct Request {
 #[derive(Clone)]
 struct Task {
     parts: Vec<(String, Label)>,
+    /// Nothing says who wrote the parts.
+    quoted: bool,
     tools: Vec<String>,
     profile: String,
     schema: ResultSchema,
@@ -319,11 +325,16 @@ fn narrow(profile: &Label, declared: Option<&Label>) -> Label {
 
 /// Decode the stock projection separately from the direct queue protocol.
 /// The history and optional milestone each contribute nested labels.
+///
+/// Any pattern can certify its fields. So the row states the authors of its
+/// texts only if the queue belongs to the `connector`. In another queue each
+/// text has the label that the server gives the whole field.
 fn stock(
     field: &TypedField,
     row: &std::collections::BTreeMap<u32, Value>,
     issuer: &str,
     signer: &str,
+    connector: bool,
 ) -> Option<Request> {
     let text = |id| {
         if let Value::Text(s) = row.get(&id)? {
@@ -380,7 +391,7 @@ fn stock(
         } else {
             Some(serde_json::from_str(&encoded).ok()?)
         };
-        let parts: Vec<(String, Label)> = serde_json::from_str(&text(9)?).ok()?;
+        let mut parts: Vec<(String, Label)> = serde_json::from_str(&text(9)?).ok()?;
         if ceiling.as_ref().is_some_and(|l| l != &response)
             || parts
                 .iter()
@@ -388,8 +399,14 @@ fn stock(
         {
             return None;
         }
+        if !connector {
+            for (_, label) in &mut parts {
+                label.clone_from(&response);
+            }
+        }
         Some(Task {
             parts,
+            quoted: !connector,
             inputs: serde_json::from_str(&text(3)?).unwrap_or_default(),
             tools: serde_json::from_str(&text(16)?).ok()?,
             schema: serde_json::from_str(&text(14)?).ok()?,
@@ -416,13 +433,13 @@ fn stock(
 /// The system pattern projects one record per row. Its field IDs are in
 /// name order. Labels are in preorder, so the five trailing scalar labels
 /// stay together regardless of the length of the claimant history.
-fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
+fn request(field: &TypedField, issuer: &str, signer: &str, connector: bool) -> Option<Request> {
     let Value::Record(row) = field.value.as_ref()? else {
         return None;
     };
     let principal = |id, did: &str| matches!(row.get(&id), Some(Value::Opaque(v)) if v == Text::from(did).index_key());
     if row.contains_key(&15) {
-        return stock(field, row, issuer, signer);
+        return stock(field, row, issuer, signer, connector);
     }
     if !principal(6, issuer) {
         return None;
@@ -470,6 +487,11 @@ fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
         progress,
         task: None,
     })
+}
+
+/// Whether `plan` is the request pattern that the deployment signed as its own.
+fn is_connectors(engine: &Delegated, plan: Id) -> bool {
+    engine.client.system_lineage("harness_requests_plan") == Some(plan)
 }
 
 /// The role of a prompt part labeled `label` in a run for `subject`. The
@@ -624,6 +646,7 @@ impl Worker {
         if let Some(task) = &row.task {
             context(format!("{RESULT_SCHEMA_HEADING}\n{}", task.schema.text()));
         }
+        let quoted = row.task.as_ref().is_some_and(|task| task.quoted);
         let direct = [(row.prompt.clone(), row.label.clone())];
         for (prompt, label) in row
             .task
@@ -635,7 +658,11 @@ impl Worker {
                 label = confine(&label, &row.response);
             }
             parts.push(PromptPart {
-                role: role(&label, &subject),
+                role: if quoted {
+                    PromptRole::Quote
+                } else {
+                    role(&label, &subject)
+                },
                 content: prompt.clone().into(),
                 label: (!label.is_public()).then_some(label),
                 evidence: None,
@@ -751,6 +778,7 @@ impl Worker {
             permits: self.permits.clone(),
             engine,
             plan: self.plan,
+            connector: self.connector,
             ceiling,
             governed: self.governed.clone(),
             profile,
@@ -1154,6 +1182,7 @@ impl Worker {
             permits: self.permits.clone(),
             engine,
             plan: self.plan,
+            connector: self.connector,
             ceiling: bound,
             governed: self.governed.clone(),
             profile: self.profile.clone(),
@@ -1286,13 +1315,14 @@ impl Worker {
             return Err("Request identity changed".into());
         }
         let plan = engine.client.describe_labeled(&target).await?.plan_hash.0;
-        if engine.client.system_lineage("harness_requests_plan") != Some(plan) {
+        if !is_connectors(&engine, plan) {
             return Err("Unrecognized request queue".into());
         }
         Self {
             permits: self.permits.clone(),
             engine,
             plan,
+            connector: true,
             ceiling: self.ceiling.clone(),
             governed,
             profile: self.profile.clone(),
@@ -1419,6 +1449,10 @@ impl Worker {
             };
             let (stream, delivery, opened) = page?;
             if opened {
+                // The instance can get another plan after it was described.
+                if stream.plan() != Some(self.plan) {
+                    return Err("The request queue has another plan".into());
+                }
                 listing.unread -= 1;
             }
             pages.push(read(None, Some(stream)));
@@ -1442,7 +1476,12 @@ impl Worker {
                             .fields
                             .iter()
                             .find_map(|f| {
-                                request(f, self.engine.issuer.as_str(), &self.engine.signer)
+                                request(
+                                    f,
+                                    self.engine.issuer.as_str(),
+                                    &self.engine.signer,
+                                    self.connector,
+                                )
                             })
                             .filter(|r| client::fixed::<32>(&r.id).ok() == Some(update.id))
                         else {
@@ -1546,6 +1585,7 @@ async fn supervise(
             let worker = Worker {
                 permits: permits.clone(),
                 plan,
+                connector: is_connectors(&engine, plan),
                 ceiling: ceiling.clone(),
                 governed,
                 profile: queue.profiles.first().cloned(),
@@ -1931,17 +1971,43 @@ mod stock_tests {
     #[test]
     fn uncertified_prompt_and_options_never_reach_a_run() {
         let mut field = fixture();
-        assert!(request(&field, "Ada", "worker").is_some());
+        assert!(request(&field, "Ada", "worker", true).is_some());
         for id in [9, 10, 6, 3, 7, 14, 16] {
             let Some(Value::Record(row)) = &field.value else {
                 panic!()
             };
             let index = 1 + row.range(..id).count();
             let stamp = std::mem::take(&mut field.labels[index].integrity);
-            assert!(request(&field, "Ada", "worker").is_none(), "{id}");
+            assert!(request(&field, "Ada", "worker", true).is_none(), "{id}");
             field.labels[index].integrity = stamp;
         }
     }
+    #[test]
+    fn only_the_connectors_queue_states_who_wrote_a_text() {
+        let mut authored = Label::default();
+        authored.0.integrity.push(IntegrityAtom::AuthoredBy {
+            sender: "Ada".into(),
+            message_id: None,
+        });
+        let mut private = Label::default();
+        private.0.confidentiality = vec![vec![Atom::User("Ada".into())]];
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        row.insert(9, Value::Text(json!([["do", authored]]).to_string()));
+        row.insert(10, Value::Text(json!(private).to_string()));
+        for label in &mut field.labels {
+            label.confidentiality.clone_from(&private.0.confidentiality);
+        }
+        for (connector, expected) in [(true, authored), (false, private)] {
+            let request = request(&field, "Ada", "worker", connector).unwrap();
+            let task = request.task.unwrap();
+            assert_eq!(task.quoted, !connector);
+            assert_eq!(task.parts, [("do".into(), expected)]);
+        }
+    }
+
     #[test]
     fn private_prompt_cannot_target_public_response() {
         let mut field = fixture();
@@ -1951,7 +2017,7 @@ mod stock_tests {
         let mut private = Label::default();
         private.0.confidentiality = vec![vec![Atom::User("Ada".into())]];
         row.insert(9, Value::Text(json!([["do", private]]).to_string()));
-        assert!(request(&field, "Ada", "worker").is_none());
+        assert!(request(&field, "Ada", "worker", true).is_none());
     }
     #[test]
     fn omitted_ceiling_is_valid() {
@@ -1960,7 +2026,7 @@ mod stock_tests {
             panic!()
         };
         row.insert(10, Value::Text(String::new()));
-        assert!(request(&field, "Ada", "worker").is_some());
+        assert!(request(&field, "Ada", "worker", true).is_some());
     }
 
     #[test]
@@ -1970,7 +2036,7 @@ mod stock_tests {
             panic!()
         };
         row.insert(3, Value::Text("{".into()));
-        let request = request(&field, "Ada", "worker").expect("claimable for error delivery");
+        let request = request(&field, "Ada", "worker", true).expect("claimable for error delivery");
         assert!(!request.task.unwrap().inputs.is_object());
     }
 
@@ -2007,7 +2073,7 @@ mod stock_tests {
                 panic!()
             };
             row.insert(6, Value::Text(name.into()));
-            request(&field, "Ada", "worker").unwrap()
+            request(&field, "Ada", "worker", true).unwrap()
         };
         let one = queue(json!({"profile": "work"})).unwrap();
         let several = queue(json!({"profiles": ["work", "reader"]})).unwrap();
