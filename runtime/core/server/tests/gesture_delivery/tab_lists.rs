@@ -385,7 +385,9 @@ const act =",
             ["em", "strong"].map(|tag| view.one(tag).text.clone())
         };
         committed(&app.fire(0, click("Remember")).await);
-        assert!(app.fire(0, click("Link")).await.outcome.is_none());
+        // The press runs in the tab. It can ask the server for the views of
+        // `marked`.
+        app.fire(0, click("Link")).await;
         committed(&app.fire(0, click("Act")).await);
         assert_eq!(texts(app.view(0), "p"), ["1", "Rolls, Rolls"]);
         assert_eq!(shown(&app), ["Rolls", "Rolls"]);
@@ -403,7 +405,8 @@ const act =",
 }
 
 /// A modified page puts the note of another person into its line. Neither the
-/// session nor its person was ever sent that note.
+/// session nor its person was ever sent that note. The line reads as one whose
+/// note was removed, so the answer does not say whether there is such a note.
 #[tokio::test]
 async fn a_stated_line_names_no_note_of_another_person() {
     let act = "s.saved = s.lines.at(0)?.note?.body ?? \"no note\";";
@@ -457,12 +460,8 @@ const act =",
         let values = &mut press.event.as_mut().unwrap().session_values;
         let end = values.len() - 32;
         values[end..].copy_from_slice(&other);
-        let answer = app.settle(press).await.outcome;
-        assert!(
-            matches!(answer, Some(Outcome::Refused { .. })),
-            "{answer:?}"
-        );
-        assert_eq!(texts(app.view(1), "p"), ["0", ""]);
+        committed(&app.settle(press).await);
+        assert_eq!(texts(app.view(1), "p"), ["0", "no note"]);
 
         committed(&app.settle(theirs).await);
         assert_eq!(texts(app.view(0), "p"), ["0", "theirs"]);

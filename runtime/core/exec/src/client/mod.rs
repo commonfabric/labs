@@ -658,6 +658,7 @@ impl BrowserCore {
             snapshot.views.keys().map(|key| key.0),
         );
         let policy = self.delivery_policy(id)?;
+        self.forget_removed(&request, &policy)?;
         let inputs = views::session_fields(verified.executable(), &policy, views.into_iter());
         let input = |edit: &Staged| match &edit.change {
             RowChange::Set(key, field, _) => {
@@ -721,17 +722,13 @@ impl BrowserCore {
             if views::guarded_editor(&evaluator, &policy, &input, &mut self.labels) {
                 continue;
             }
-            // The new session does not know that a row which the tab names is
-            // missing.
-            let mut value = value.clone();
-            world.restore_reference(&key, field, &mut value);
             // The message carries no labels. A row that the value names has not
             // been sent to the new session yet.
-            let label = views::joined(&value, &self.labels)?;
-            if refers_to_row(&value) || !label.confidentiality.is_empty() {
+            let label = views::joined(value, &self.labels)?;
+            if refers_to_row(value) || !label.confidentiality.is_empty() {
                 lost.insert((key, field));
             } else {
-                values.insert((key, field), value);
+                values.insert((key, field), value.clone());
             }
         }
         if !lost.is_empty() {
@@ -745,6 +742,44 @@ impl BrowserCore {
             self.session_local.retain(|state| !state.edits.is_empty());
         }
         session_payload(verified.executable(), values, &mut self.labels).map(Some)
+    }
+
+    /// Clears the references of this tab that lead to a missing row. A new
+    /// session does not know that the tab has them, so nothing would tell the tab
+    /// again that the row is missing.
+    fn forget_removed(
+        &mut self,
+        request: &BrowserSubscription,
+        policy: &BrowserPolicy,
+    ) -> Result<(), Refusal> {
+        if policy.removed.is_empty() || self.session_local.is_empty() {
+            return Ok(());
+        }
+        let held = self.world(request, policy)?.held;
+        let forget = |key: &crate::RowKey, field: FieldId, value: &mut Datum| {
+            if let Some((shown, reference)) = held.get(&(key.clone(), field))
+                && value == reference
+            {
+                *value = shown.clone();
+            }
+        };
+        for overlay in &mut self.session_local {
+            if !overlay.belongs(request) {
+                continue;
+            }
+            for edit in &mut overlay.edits {
+                match &mut edit.change {
+                    RowChange::Set(key, field, value) => forget(key, *field, value),
+                    RowChange::Create(key, row) => {
+                        for (field, value) in row.fields.iter_mut() {
+                            forget(key, *field, value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Marks the start of a new socket session before its first delivery.

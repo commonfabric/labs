@@ -70,7 +70,9 @@ dedicated worker.
   view therefore carries the values that the tab gave to the session-scope
   fields that the view reads, encoded as in an `event`, and the `first` is
   evaluated with them. They carry no labels, so the client leaves out a value
-  that has a confidentiality label or refers to a row, and forgets it. It
+  that has a confidentiality label or refers to a row, and forgets it. It also
+  forgets each reference of the tab that reads as absent because its row is
+  missing (DATA-15), in a field that no such view reads too. It
   keeps, but does not send, values that are too large for the message, and a
   value that an event may have replaced, if the event has no outcome yet or
   ended without the client knowing which value it left. If it leaves out a
