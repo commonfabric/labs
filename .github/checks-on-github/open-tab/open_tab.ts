@@ -328,7 +328,7 @@ async function open(
   path: string,
   ready: (lines: string[]) => boolean,
   log?: string,
-) {
+): Promise<Tab> {
   const page = await context.newPage();
   const connections = new Set<unknown>();
   const builds = new Set<string>();
@@ -380,7 +380,18 @@ async function open(
       .click({ timeout: DEADLINE });
     signedIn.add(context);
   }
-  await until(() => visibleLines(page).catch(() => []), ready);
+  const asks = (lines: string[]) => lines.includes("Sign in on this device");
+  const lines = await until(
+    () => visibleLines(page).catch(() => []),
+    (lines) => ready(lines) || asks(lines),
+  );
+  if (asks(lines)) {
+    // The program cannot use the device that the other one stored.
+    info(`${server?.name} asks a profile that has signed in to sign in again`);
+    await page.close();
+    signedIn.delete(context);
+    return open(context, path, ready, log);
+  }
   await page.evaluate(() => {
     Object.assign(globalThis, { openTabCheck: true });
   });

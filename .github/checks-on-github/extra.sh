@@ -50,6 +50,14 @@ damaged() { # KIND WANTED OLD NEW DIR
   fi
 }
 
+# Succeeds if a page of OLD shows the error after the way back from 31261e72ff,
+# which stores a device under the name that OLD reads.
+control() { # OLD DIR
+  local newer
+  newer=$(GH_TOKEN="$GH_TOKEN" deno run -A "$here/published.ts" 31261e72ff "$RUNNER_TEMP/release-control" | tail -1) || return 1
+  deno run -A "$here/open-tab/device_back.ts" "$1" "$newer" "$2" --wants=invalid
+}
+
 for name in "$@"; do
   # NAME@COMMIT has a release before of its own.
   if [[ $name = *@* ]]; then
@@ -111,6 +119,12 @@ for name in "$@"; do
       run=(damaged "${name#open-tab-}" "^== RESULT: [0-9]* faults" "$old" "$cf" "$out") ;;
     open-tab-reload) what="The same with a tab that is loaded again"
       run=(damaged reload "the tab was RELOADED" "$old" "$cf" "$out") ;;
+    device-back) what="A signed-in browser profile over a change to this program and back to $commit"
+      run=(deno run -A "$here/open-tab/device_back.ts" "$old" "$cf" "$out") ;;
+    device-back-kept) what="The same, where a sign-in after the way back is a fault"
+      run=(deno run -A "$here/open-tab/device_back.ts" "$old" "$cf" "$out" --wants=back) ;;
+    device-back-control) what="The same with 31261e72ff in the place of this program, where $commit has to show the error"
+      run=(control "$old" "$out") ;;
     branch-older) what="A branch of the newer program in $commit, with differences reported"
       run=(deno run -A "$here/branch-older/branch_older_server.ts" "$old" "$cf" "$out" --report) ;;
     *) echo "No check has the name $name"; exit 2 ;;
