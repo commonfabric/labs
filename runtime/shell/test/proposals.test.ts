@@ -176,16 +176,19 @@ async function show(installed: Installed[]) {
     },
     read: () =>
       Promise.resolve({
-        edits: installed.map((item) => ({
-          kind: "update",
-          id: item.instance,
-          fields: new Map(
-            [item.instance, item.lineage ?? lineage].map((hex, i) => [
-              i + 1,
-              { value: { kind: "bytes", value: Uint8Array.fromHex(hex) } },
-            ]),
-          ),
-        })),
+        edits: installed.flatMap((item, at) => [
+          { kind: "place", id: item.instance, at },
+          {
+            kind: "update",
+            id: item.instance,
+            fields: new Map(
+              [item.instance, item.lineage ?? lineage].map((hex, i) => [
+                i + 1,
+                { value: { kind: "bytes", value: Uint8Array.fromHex(hex) } },
+              ]),
+            ),
+          },
+        ]),
       }),
     subscribe: (subId: number, _: unknown, options: { instance: string }) =>
       Promise.resolve(delivery(subId, find(options.instance))),
