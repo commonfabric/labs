@@ -403,12 +403,15 @@ pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, Sort
             continue;
         };
         let (fixed, _) = QueryArgument::split_shared(arguments);
+        // The view can map the rows of the window before it draws them.
+        let before = |edge: &QueryEdge| Some(&query.nodes.get(edge.node.0 as usize)?.operator);
+        let mut source = before(from);
+        while let Some(Operator::Map { from, .. }) = source {
+            source = before(from);
+        }
         if !sources.is_empty()
             || !fixed.is_empty()
-            || !matches!(
-                query.nodes.get(from.node.0 as usize).map(|n| &n.operator),
-                Some(Operator::Window { .. })
-            )
+            || !matches!(source, Some(Operator::Window { .. }))
         {
             continue;
         }

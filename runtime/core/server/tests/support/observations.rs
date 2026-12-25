@@ -1458,7 +1458,8 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
                 &plan,
                 &plan.handlers[&verb.handler],
             )
-            .unwrap();
+            .unwrap()
+            .seeks;
             assert!(seeks.iter().any(|(r, _)| *r == relation.relation), "{name}");
         }
         let key = lock.fields[&number].active["key"];

@@ -214,7 +214,7 @@ fn a_missing_effect_query_prevents_a_selective_load() {
 fn an_unresolved_row_reference_prevents_a_selective_load() {
     let mut plan = fixture();
     plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = REF;
-    assert!(verb(&plan).unwrap().relations.contains(&REL));
+    assert!(verb(&plan).unwrap().references.contains(&REL));
     plan.relations.clear();
     assert!(verb(&plan).is_none());
 }
@@ -334,12 +334,15 @@ fn a_borrowed_collection_always_loads_its_rows() {
 }
 
 #[test]
-fn an_argument_target_overrides_an_append() {
-    let plan = fixture();
-    let names = handler(&plan, HANDLER, [REL].into()).unwrap();
+fn an_argument_target_is_read_beside_an_append() {
+    let mut plan = fixture();
+    plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = REF;
+    let names = handler(&plan, HANDLER, [[7; 32]].into()).unwrap();
     let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
-    assert!(load.scan(REL, false));
-    assert!(load.appends.is_empty());
+    assert!(!load.scan(REL, false));
+    assert!(load.appends.contains(&REL));
+    assert!(load.referenced.contains(&REL));
+    assert_eq!(load.arguments, [[7; 32]].into());
 }
 
 fn window() -> SortedWindow {
@@ -1035,6 +1038,37 @@ export const Feed = pattern((s: PatternState<State>) => {{
         let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
         let loaded = named.windows.get(&items).and_then(|window| window.rows);
         assert_eq!(loaded, rows, "{value}");
+    }
+}
+
+#[test]
+fn a_window_whose_rows_are_mapped_first_loads_only_them() {
+    for (maps, rows) in [
+        (".map(i => ({rank: i.rank, n: 0}))", Some(3)),
+        (
+            ".map(i => ({rank: i.rank * 2, n: 1})).map(i => ({rank: i.rank, n: i.n + 1}))",
+            Some(3),
+        ),
+        (".map(i => ({rank: i.rank, n: s.items.length}))", None),
+        (
+            ".map(i => ({rank: i.rank, n: s.items.filter(j => j.rank > i.rank).length}))",
+            None,
+        ),
+    ] {
+        let (plan, lock) = compile(&format!(
+            r#"
+import {{pattern, UI, type PatternState, type Default}} from "@commonfabric/pattern-language";
+interface State {{ items: Default<{{rank: number}}[], []> }}
+export const Feed = pattern((s: PatternState<State>) => ({{
+  [UI]: <main>{{s.items.toSorted((a,b) => b.rank-a.rank).slice(0,3)
+    {maps}.map(i => <p>{{i.rank}} {{i.n}}</p>)}}</main>
+}}));"#
+        ));
+        let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+        let items = RelationId(lock.relations.active["entry#Feed.items"]);
+        let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+        let loaded = named.windows.get(&items).and_then(|window| window.rows);
+        assert_eq!(loaded, rows, "{maps}");
     }
 }
 
