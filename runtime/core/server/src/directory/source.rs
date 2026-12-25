@@ -1581,7 +1581,6 @@ impl Live {
             ) => return Ok((reply.refusal(SaveRefusal::TooLarge), false)),
             Err(e) => return Err(format!("Save failed: {e:?}").into()),
         };
-        let mut notices = notices;
         let running = self.core.running(lineage).map(|v| v.plan_hash);
         if o.branch.is_none() && running == Some(saved.plan_hash) {
             // The save is committed, so a failure here must not hide it.
