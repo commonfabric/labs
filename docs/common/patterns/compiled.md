@@ -298,9 +298,9 @@ A new instance starts with public data only:
 - An input that names the readers of the new instance, as `UserRole<"owner">`
   uses it, must name at least one person. Otherwise the event is refused with
   `invalid`.
-- A web address that a person typed opens as an outside link only from a row that
-  their event added with `push`. An address in an argument or a first row does
-  not open.
+- A web address that a person typed opens as an outside link only from a field
+  that their event wrote, or from a row that it added with `push`. An address in
+  an argument or a first row does not open.
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
 
@@ -678,9 +678,11 @@ unreadable text gives a `reason` that does not repeat it. `from`, for example
 `Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
 texts that you wrote yourself.
 
-- There is no `Temporal.Now`. A handler gets the time of its event in seconds:
-  `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`. A view gets the
-  start of the current period: [Show what depends on the time of
+- There is no `Temporal.Now`. A handler gets the time of its event as
+  `context.time`, in seconds since 1970. `Temporal.Instant` and `Date` take
+  milliseconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)` or
+  `new Date(context.time * 1000)`. A view gets the start of the current period,
+  also in seconds: [Show what depends on the time of
   day](#show-what-depends-on-the-time-of-day).
 - `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
   since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
@@ -1902,12 +1904,21 @@ confirmed result separate.
 
 ## Show a destination
 
-- An `a` with `href={row}` or an instance reference asks the host to show
-  that target. An outside link takes a string with scheme `http`, `https`,
-  `mailto` or `tel`. A string containing a Fabric address cannot stand in
-  for a reference. An absent or withheld destination leaves the children
-  visible. Use a constant or an unchanged URL entered by the person. The kernel
-  withholds URLs composed from query values.
+- An `a` with `href={row}` or an instance reference asks the host to show that
+  target. An outside link takes a string with scheme `http`, `https`, `mailto`
+  or `tel`. A string containing a Fabric address cannot stand in for a
+  reference. An absent or withheld destination leaves the children visible. A
+  `mailto` or `tel` address opens for everyone who sees the link. So does a
+  literal in the pattern, unless data that not everyone may read decides that it
+  is drawn, as in a row of a list whose type names its readers. A URL that a
+  person typed opens for each person whom its limits name, except in the
+  arguments and first rows of a [new
+  instance](#create-an-instance-in-a-handler). It counts as typed if a handler
+  stores the text of an input unchanged, before any check, branch or loop, and
+  the pattern does not export that handler. Do not trim it first: the link
+  ignores spaces around the address. Any other URL is composed by code, and its
+  link does not open. That includes a trimmed one, a template, a literal that
+  code chooses, and one that comes from another server.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive

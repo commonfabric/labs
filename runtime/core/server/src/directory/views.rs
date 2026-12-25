@@ -405,6 +405,8 @@ struct Located {
     hash: PlanHash,
     bytes: Vec<u8>,
     lock: Option<Vec<u8>>,
+    /// Whether the instance keeps its plan when its lineage is saved.
+    linked: bool,
     branch: Option<(
         commonfabric_core_exec::space_instance::BranchView,
         super::branch::Image,
@@ -415,7 +417,7 @@ impl Located {
     /// Verifies the plan with its imports. A branch brings the ones that the
     /// store may lack.
     fn plan(&self, live: &Live) -> crate::HostResult<Option<std::sync::Arc<PlanAsset>>> {
-        let version = self.branch.as_ref();
+        let version = self.branch.as_ref().filter(|_| !self.linked);
         let version = version.and_then(|(_, image)| image.version(self.row.lineage));
         let (plans, store) = (&live.application.plans, live.core.store());
         match version.and_then(|version| version.binding_plan().1) {
@@ -663,13 +665,14 @@ impl Live {
             existence,
             hash,
             mut lock,
+            linked,
             branch: snapshot,
             ..
         } = found;
         if plan.header.lineage != row.lineage {
             return None;
         }
-        if branch.is_none() {
+        if branch.is_none() || linked {
             lock = self.core.instance_lock(row.lineage, hash).ok().flatten();
         }
         Some(InstancePlan {
@@ -702,6 +705,7 @@ impl Live {
         let mut hash = row.plan;
         let mut lock = None;
         let mut bytes = None;
+        let mut linked = false;
         let mut snapshot = None;
         if let Some(branch) = branch {
             let view = self.private_branch(peer, branch)?;
@@ -713,10 +717,14 @@ impl Live {
             if !image.holds(self, &view, id) {
                 return None;
             }
-            let v = image.version(row.lineage)?;
-            hash = PlanHash(v.hash);
-            bytes = v.executable.clone();
-            lock = v.lock.clone();
+            let endpoint = self.reader.borrow_mut().read(|s| s.binding_endpoint(id));
+            (_, linked) = endpoint.ok()??;
+            if !linked {
+                let v = image.version(row.lineage)?;
+                hash = PlanHash(v.hash);
+                bytes = v.executable.clone();
+                lock = v.lock.clone();
+            }
             snapshot = Some((view, image));
         }
         let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
@@ -726,6 +734,7 @@ impl Live {
             hash,
             bytes,
             lock,
+            linked,
             branch: snapshot,
         }))
     }

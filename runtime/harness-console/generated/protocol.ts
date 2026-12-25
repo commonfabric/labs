@@ -431,7 +431,8 @@ export type IntegrityAtom =
   | { "runtime_image": { "image_hash": string } }
   | { "represents_principal": { "subject": string } }
   | { "authored_for": { "delegate": string; "principal": string } }
-  | { "prompt_slot_influence": PromptSlotInfluence };
+  | { "prompt_slot_influence": PromptSlotInfluence }
+  | { "prompt_slot_bound": CommandCapture };
 
 export type SessionOpened = { "profile"?: ProfileName | null };
 
@@ -639,6 +640,14 @@ export type ExternalIngest = {
   "received_at": string;
   "skill": string;
   "value_digest": string;
+};
+
+export type CommandCapture = {
+  "event_id": string;
+  "kernel_name": string;
+  "subject": string;
+  "surface": string;
+  "value_digest": Array<number>;
 };
 
 export type MessageSource = "caller" | "loop";
