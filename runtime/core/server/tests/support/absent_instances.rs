@@ -81,8 +81,38 @@ async fn looks(
     }
 }
 
+// The root of a space and another page get their views in different ways, and so
+// does a page with a text editor.
 #[tokio::test]
 async fn a_page_shows_an_instance_that_comes_and_goes() {
+    comes_and_goes(false, PAGE).await;
+}
+
+#[tokio::test]
+async fn the_main_page_shows_an_instance_that_comes_and_goes() {
+    comes_and_goes(true, PAGE).await;
+}
+
+#[tokio::test]
+async fn a_page_with_a_text_editor_shows_an_instance_that_comes_and_goes() {
+    comes_and_goes(false, &with_editor()).await;
+}
+
+#[tokio::test]
+async fn the_main_page_with_a_text_editor_shows_an_instance_that_comes_and_goes() {
+    comes_and_goes(true, &with_editor()).await;
+}
+
+fn with_editor() -> String {
+    let source = PAGE
+        .replace("type PatternState}", "type PatternState,type Text}")
+        .replace("type State = {", "type State = { body:Default<Text,\"\">;")
+        .replace("<main>", "<main><cf-code-editor $value={s.body}/>");
+    assert_eq!(source.matches("body").count(), 2);
+    source
+}
+
+async fn comes_and_goes(rooted: bool, source: &str) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -93,10 +123,11 @@ async fn a_page_shows_an_instance_that_comes_and_goes() {
     let grant = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut owner, space, 1, grant).await;
 
-    let page = save_as(&mut owner, space, PAGE, 2, true).await;
-    let root = instance(&mut owner, space, &page, 3, &[]).await;
-    designate(&mut owner, root).await;
-    let other = instance(&mut owner, space, &page, 6, &[]).await;
+    let page = save_as(&mut owner, space, source, 2, true).await;
+    let app = instance(&mut owner, space, &page, 3, &[]).await;
+    if rooted {
+        designate(&mut owner, app).await;
+    }
     let card = pattern(&mut owner, space, CARD, 7).await;
     let title = |title: &str| [("title", Value::text(&title.into()))];
     let ann = instance(&mut owner, space, &card, 8, &title("Ann")).await;
@@ -109,44 +140,42 @@ async fn a_page_shows_an_instance_that_comes_and_goes() {
     let found = lookup_address(&mut owner, String::from_utf8(found).unwrap()).await;
     assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
 
-    // The root of a space and another page get their views in different ways.
-    for (n, app) in [(20, root), (40, other)] {
-        let name = |name: &str| vec![("name", Argument::Text(name.into()))];
-        call(&mut owner, app, "add", n, name("first")).await;
-        call(&mut owner, app, "add", n + 1, name("second")).await;
-        let at = (app, &page);
-        let titles = |ann, ben, cleo| [("Ann", ann), ("Ben", ben), ("Cleo", cleo)];
-        let step = |step: &str| ("step", Argument::Text(step.into()));
-        looks(&server, 1, at, titles(0, 0, 0), 1, "new").await;
-        let (mut tab, _) = Tab::open(&server, "open", app, &page).await;
+    let n = 20;
+    let name = |name: &str| vec![("name", Argument::Text(name.into()))];
+    call(&mut owner, app, "add", n, name("first")).await;
+    call(&mut owner, app, "add", n + 1, name("second")).await;
+    let at = (app, &page);
+    let titles = |ann, ben, cleo| [("Ann", ann), ("Ben", ben), ("Cleo", cleo)];
+    let step = |step: &str| ("step", Argument::Text(step.into()));
+    looks(&server, 1, at, titles(0, 0, 0), 1, "new").await;
+    let (mut tab, _) = Tab::open(&server, "open", app, &page).await;
 
-        let take = |card, text| vec![("card", card), step(text)];
-        let card = take(Argument::Handle(ann.1), "one");
-        call(&mut owner, app, "take", n + 2, card).await;
-        tab.follow("one", vec!["Ann", "one"]).await;
-        looks(&server, 1, at, titles(8, 0, 0), 0, "one").await;
+    let take = |card, text| vec![("card", card), step(text)];
+    let card = take(Argument::Handle(ann.1), "one");
+    call(&mut owner, app, "take", n + 2, card).await;
+    tab.follow("one", vec!["Ann", "one"]).await;
+    looks(&server, 1, at, titles(8, 0, 0), 0, "one").await;
 
-        let card = take(Argument::Handle(ben.1), "two");
-        call(&mut owner, app, "take", n + 3, card).await;
-        tab.follow("two", vec!["Ben", "two"]).await;
-        looks(&server, 1, at, titles(0, 8, 0), 0, "two").await;
+    let card = take(Argument::Handle(ben.1), "two");
+    call(&mut owner, app, "take", n + 3, card).await;
+    tab.follow("two", vec!["Ben", "two"]).await;
+    looks(&server, 1, at, titles(0, 8, 0), 0, "two").await;
 
-        call(&mut owner, app, "drop", n + 4, vec![step("three")]).await;
-        let mut texts = NONE.to_vec();
-        texts.push("three");
-        tab.follow("three", texts).await;
-        looks(&server, 1, at, titles(0, 0, 0), 1, "three").await;
+    call(&mut owner, app, "drop", n + 4, vec![step("three")]).await;
+    let mut texts = NONE.to_vec();
+    texts.push("three");
+    tab.follow("three", texts).await;
+    looks(&server, 1, at, titles(0, 0, 0), 1, "three").await;
 
-        // A card that the viewer may not see is still there, so nothing stands
-        // in for it.
-        let card = Argument::ExternalInstance {
-            space: cleo.0,
-            instance: cleo.1,
-        };
-        call(&mut owner, app, "take", n + 5, take(card, "four")).await;
-        tab.follow("four", vec!["Cleo", "four"]).await;
-        looks(&server, 1, at, titles(0, 0, 8), 0, "four").await;
-        looks(&server, 2, at, titles(0, 0, 0), 0, "four").await;
-    }
+    // A card that the viewer may not see is still there, so nothing stands
+    // in for it.
+    let card = Argument::ExternalInstance {
+        space: cleo.0,
+        instance: cleo.1,
+    };
+    call(&mut owner, app, "take", n + 5, take(card, "four")).await;
+    tab.follow("four", vec!["Cleo", "four"]).await;
+    looks(&server, 1, at, titles(0, 0, 8), 0, "four").await;
+    looks(&server, 2, at, titles(0, 0, 0), 0, "four").await;
     server.stop().await;
 }
