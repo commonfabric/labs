@@ -38,6 +38,9 @@ pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
     fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
     fn busy(&self) -> bool;
+    /// After how many milliseconds an event that needs `space` can be sent
+    /// again, or `None` if this host cannot serve the space.
+    fn returns_in_ms(&self, space: [u8; 32]) -> Option<u32>;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
     fn outside(&self, url: &str) -> bool;
     #[allow(clippy::too_many_arguments)]
@@ -105,7 +108,7 @@ use crate::{
 };
 use commonfabric_core_exec::{
     Value,
-    cfc::with_release_reader,
+    cfc::{integrity_floor, unwrap_singleton, with_release_reader},
     client::{
         self, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedRow,
         release::{CheckedFirst, CheckedFrame, Recipient, Release},
@@ -119,7 +122,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label};
+use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, Label};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::PrincipalId,
@@ -258,6 +261,8 @@ pub struct BrowserBindings {
     // Authenticated verb batches supply their own receipts. A session
     // field can change even when the report has no durable row edits.
     session_change: Option<(SessionId, Option<[u8; 32]>)>,
+    /// The space that the last event needs and that cannot be read now.
+    unread: std::sync::Mutex<Option<[u8; 32]>>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
@@ -301,78 +306,6 @@ fn class(labels: &LabelStore, label: Label) -> HostResult<u32> {
     labels
         .find_class(&FactoredLabel::new(label, vec![])?)
         .ok_or_else(|| "Uninstalled class".into())
-}
-
-/// Reads a singleton conjunction or disjunction as its sole requirement
-/// without changing the installed plan or its hash.
-fn unwrap_singleton(mut expr: &IntegrityExpr) -> &IntegrityExpr {
-    while let IntegrityExpr::All { terms } | IntegrityExpr::Any { terms } = expr {
-        let [term] = terms.as_slice() else { break };
-        expr = term;
-    }
-    expr
-}
-
-pub(crate) fn integrity_floor(
-    expr: &IntegrityExpr,
-    name: &str,
-) -> HostResult<Vec<IntegrityPattern>> {
-    // The kernel requires every pattern in the floor. Only a
-    // conjunction of bound atoms can be represented by this list.
-    if matches!(expr, IntegrityExpr::None) {
-        return Ok(Vec::new());
-    }
-    let expr = unwrap_singleton(expr);
-    let terms = match expr {
-        IntegrityExpr::Atom { .. } => std::slice::from_ref(expr),
-        IntegrityExpr::All { terms } if !terms.is_empty() => terms.as_slice(),
-        _ => return Err("Unsupported integrity expression".into()),
-    };
-    let mut floors = Vec::with_capacity(terms.len());
-    for term in terms {
-        let IntegrityExpr::Atom { atom } = unwrap_singleton(term) else {
-            return Err("Unsupported integrity term".into());
-        };
-        if !atom.guards.is_empty() || !atom.evidence.is_empty() {
-            return Err("Unsupported integrity constraints".into());
-        }
-        if atom.kind == commonfabric_core_compiler::POLICY_CERTIFIED {
-            let [AtomParameter::Text { value }] = atom.parameters.as_slice() else {
-                return Err("Unbound certification policy".into());
-            };
-            let policy = String::from_utf16(&value.to_utf16())?;
-            if policy.is_empty() {
-                return Err("Empty certification policy".into());
-            }
-            floors.push(IntegrityPattern::PolicyCertified {
-                policy_id: Some(policy),
-                enforcer: None,
-            });
-            continue;
-        }
-        let who = match atom.parameters.as_slice() {
-            [
-                AtomParameter::Context {
-                    value: ContextValue::Principal,
-                },
-            ] => name.to_owned(),
-            [AtomParameter::Principal { value }] => String::from_utf16(&value.to_utf16())?,
-            _ => return Err("Unbound integrity subject".into()),
-        };
-        let floor = match atom.kind {
-            atom_kind::REPRESENTS_PRINCIPAL => {
-                IntegrityPattern::RepresentsPrincipal { subject: who }
-            }
-            atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
-                sender: Some(who),
-                message_id: None,
-            },
-            atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: who },
-            _ => return Err("Unbound integrity atom".into()),
-        };
-        floors.push(floor);
-    }
-    Ok(floors)
 }
 
 fn confidentiality(def: &PolicyDef, name: &str) -> HostResult<Label> {
@@ -574,6 +507,7 @@ impl BrowserBindings {
             columns: Default::default(),
             sessions: Default::default(),
             session_change: None,
+            unread: Default::default(),
             session_edits: Default::default(),
             session_results: Default::default(),
             guarded_outcomes: Default::default(),
@@ -799,11 +733,18 @@ impl BrowserBindings {
         let mut policy = self.base_policy(instance, labels, actor, time);
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
-            if !directory.readable(actor.principal, labels, policy.time) {
+            let person = self.roots.reader(actor);
+            if !directory.readable(actor.principal, person, labels, policy.time) {
                 return Ok(None);
             }
-            self.roots
-                .check_shapes(actor, labels, directory.reference_labels().map(Some))?;
+            self.roots.check_shapes(
+                actor,
+                labels,
+                directory
+                    .reference_labels(actor.principal)
+                    .iter()
+                    .map(Option::as_ref),
+            )?;
         }
         if let Some(directory) = &state.selection.directory
             && !directory.roles.is_empty()
@@ -820,7 +761,7 @@ impl BrowserBindings {
             for (&id, def) in &plan.policies {
                 let binding = class(labels, self.policy_label(plan, def, &name)?)?;
                 policy.bindings.insert(id, binding);
-                let floors = integrity_floor(&def.integrity, &name)?;
+                let floors = checked(integrity_floor(&def.integrity, &name))?;
                 if !floors.is_empty() {
                     policy.floors.insert(id, floors);
                 }
@@ -1126,6 +1067,8 @@ impl BrowserBindings {
             }))
         };
         let decline = |class| finish(refused(class));
+        // The event of a rule is settled, because nobody sends it again.
+        let repeatable = request.rule.is_none();
         if let Some(auth) = self.roots.sessions.get(&actor.id)
             // The directory checked the grant at admission. A device
             // linked during this tick was absent at the tick's start.
@@ -1498,7 +1441,8 @@ impl BrowserBindings {
             };
             match value {
                 Ok(value) if !matches!(*value.value, Value::Reason(_)) => args.push(value),
-                _ if world.withheld.read().is_some() => {
+                _ if let Some(space) = world.withheld.read() => {
+                    *self.unread.lock().unwrap() = repeatable.then_some(space);
                     return decline(ReasonClass::Unavailable);
                 }
                 value => match (evaluator.wish_refusal(input), value) {
@@ -1511,7 +1455,8 @@ impl BrowserBindings {
         let (execution, observation) =
             evaluator.invoke_labeled(handler, args, request.ingress(), dictionary, fuel, &viewer);
         // The handler ran without a value it asked for.
-        if world.withheld.read().is_some() {
+        if let Some(space) = world.withheld.read() {
+            *self.unread.lock().unwrap() = repeatable.then_some(space);
             return decline(ReasonClass::Unavailable);
         }
         let (mut run, mut disposition) = match execution {
@@ -2667,6 +2612,15 @@ impl BrowserBindings {
 }
 
 impl Bindings for BrowserBindings {
+    fn unsettled(&self, session: SessionId) -> Option<Outcome> {
+        let space = (*self.unread.lock().unwrap())?;
+        let links = self.directory_links.get(&session);
+        Some(match links.and_then(|links| links.returns_in_ms(space)) {
+            Some(retry_after_ms) => Outcome::Busy { retry_after_ms },
+            None => crate::queue::rejected(ReasonClass::Unavailable),
+        })
+    }
+
     fn restore_subscriptions(&self, worlds: &mut Worlds) {
         for peer in self.peers.values() {
             for (&sub, demand) in &peer.demand {
@@ -3370,6 +3324,7 @@ impl Bindings for BrowserBindings {
     ) -> binding::Result<EventOverlay> {
         let hash = verified.hash();
         let scoped = !verified.interface.field_scopes.is_empty();
+        *self.unread.lock().unwrap() = None;
         let result = self
             .evaluate(verified, request, overlay, labels, worlds)
             .map_err(|error| {
@@ -3379,6 +3334,10 @@ impl Bindings for BrowserBindings {
                     .map(|e| *e)
                     .unwrap_or(binding::Error::Format("Event preparation failed"))
             })?;
+        // An error ends the batch before it writes anything.
+        if self.unread.lock().unwrap().is_some() {
+            return Err(binding::Error::Format("An event reads a closed space"));
+        }
         if scoped {
             // Session-only edits do not advance a row version. Rehydrate
             // from the accepted prefix before the next event in this batch.
@@ -3774,6 +3733,11 @@ pub trait Bindings {
         events: &[AdmittedRequest],
         report: BatchReport,
     ) -> HostResult<BatchDelivery>;
+    /// What `session` gets as the answer to an event of the last batch, if that
+    /// batch ended without an outcome.
+    fn unsettled(&self, _session: SessionId) -> Option<Outcome> {
+        None
+    }
     fn redeliver(outcome: EventOutcome) -> HostResult<Outcome> {
         let disposition = match outcome {
             EventOutcome::Invocation { receipt, .. } => return Ok(Outcome::Receipt(receipt)),
@@ -3811,6 +3775,11 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 impl ExecSpaceCore {
     pub(crate) fn bind_effects(&mut self, effects: Arc<crate::connectors::Registry>) {
         self.bindings.effects = effects;
+    }
+
+    /// Returns the space for which the last event was left unsettled.
+    pub(crate) fn take_unread(&self) -> Option<[u8; 32]> {
+        self.bindings.unread.lock().unwrap().take()
     }
 
     pub(crate) fn take_pending_requests(&mut self) -> BTreeMap<SessionId, BTreeSet<u32>> {
@@ -4614,7 +4583,16 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             Ok(report) => report,
             Err(error) => {
                 resources.worlds.reset(self);
-                return Err(error.into());
+                let unsettled = |event: &AdmittedRequest| self.bindings.unsettled(event.session.id);
+                let Some(outcomes) = events.iter().map(unsettled).collect::<Option<Vec<_>>>()
+                else {
+                    return Err(error.into());
+                };
+                complete();
+                return Ok(BatchDelivery {
+                    outcomes,
+                    ..Default::default()
+                });
             }
         };
         self.bindings.commit_columns(&report);
