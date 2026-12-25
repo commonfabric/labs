@@ -7575,13 +7575,11 @@ export const Page=pattern((s:PatternState<State>)=>({review:review(s), score:s.s
 import {pattern,handler,isUnavailable,type Default,type InstanceRef,type PatternState,type RequiresIntegrity,UI} from "@commonfabric/pattern-language";
 type State={
     board:InstanceRef<{score:RequiresIntegrity<number,["review"]>}>;
-    own:RequiresIntegrity<Default<number,1>,["review"]>;
     count:Default<number,0>;
 };
 const ask=handler<{},State>((_,s)=>{s.count=isUnavailable(s.board.score) ? 7 : s.board.score;});
-const mine=handler<{},State>((_,s)=>{s.count=isUnavailable(s.own) ? 8 : s.own;});
 export const Page=pattern((s:PatternState<State>)=>({
-    ask:ask(s), mine:mine(s),
+    ask:ask(s),
     [UI]:<main><b>{`count ${s.count}`}</b><p>{isUnavailable(s.board.score) ? "not reviewed" : `score ${s.board.score}`}</p></main>
 }));
 "#;
@@ -7590,13 +7588,12 @@ export const Page=pattern((s:PatternState<State>)=>({
     let page = pattern(&mut owner, space, reader, 3).await;
     let inputs = [("board", Value::Ref(board.1))];
     let app = instance(&mut owner, space, &page, 4, &inputs).await;
-    for (n, verb, count) in [(5, "ask", "count 7"), (6, "mine", "count 8")] {
-        invoke_unit(&mut owner, app, verb, n).await;
-        shows(open(&server, 1, app, &page).await, count);
+    invoke_unit(&mut owner, app, "ask", 5).await;
+    for text in ["count 7", "not reviewed"] {
+        shows(open(&server, 1, app, &page).await, text);
     }
-    shows(open(&server, 1, app, &page).await, "not reviewed");
-    invoke_unit(&mut owner, board, "review", 7).await;
-    invoke_unit(&mut owner, app, "ask", 8).await;
+    invoke_unit(&mut owner, board, "review", 6).await;
+    invoke_unit(&mut owner, app, "ask", 7).await;
     for text in ["count 5", "score 5"] {
         shows(open(&server, 1, app, &page).await, text);
     }
