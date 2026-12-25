@@ -2,10 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use commonfabric_core_ir::{
-    identity::{Cause, SpaceIdentity, mint},
-    plan::*,
-};
+use commonfabric_core_ir::identity::{Cause, SpaceIdentity, mint};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
     TimedLabel, make_principal,
@@ -1234,6 +1231,126 @@ fn pure_function_pairs_have_the_same_caller_visible_result_and_fuel() {
         fixture.view(&left).comparison_bytes(),
         fixture.view(&right).comparison_bytes()
     );
+}
+
+/// The engine's tests compare more cases with this interpreter
+/// (`exec/tests/execution/elements.rs`).
+#[test]
+fn an_operation_that_chooses_elements_keeps_the_label_of_each() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let list = add_type(&mut plan, TypeDef::Array { element: TEXT });
+    let found = add_type(&mut plan, TypeDef::Optional { value: TEXT });
+    let mut run = |op: Profile, arguments: Vec<(TypeId, Datum)>| {
+        let (types, arguments): (Vec<_>, _) = arguments.into_iter().unzip();
+        let op = LibraryOpId(op as u32);
+        let mut body = Body::new(&types);
+        let operation = Operation::Library {
+            op,
+            arguments: (0..types.len() as u32).map(v).collect(),
+            regex: None,
+        };
+        let result = match op.0 == Profile::ArrayAt as u32 {
+            true => found,
+            false => list,
+        };
+        let result = body.add(operation, Some(result));
+        let body = function(body.finish(ret(result.0)), &[], FunctionKind::Pure);
+        plan.functions.push(body);
+        let environment = Environment {
+            delegate: None,
+            origin: Default::default(),
+            world: &fixture.world,
+            clearance: &fixture.reader,
+            reader: None,
+            library: &[(op, LibraryOp::Collection(Family::Array, "at"))].into(),
+            identity: &fixture.identity,
+            ingress: 1,
+        };
+        let id = FunctionId(plan.functions.len() as u32 - 1);
+        interpret(
+            &plan,
+            id,
+            arguments,
+            &environment,
+            &mut fixture.labels,
+            1_000,
+        )
+        .unwrap()
+        .result
+    };
+    let (public, secret) = (fixture.public.clone(), fixture.secret.clone());
+    let word = |name: &str, label: &TimedLabel| Datum::new(Value::Text(text(name)), label.clone());
+    let place = |n, label: &TimedLabel| {
+        let place = Value::Number(Number::new(n));
+        (NUMBER, Datum::new(place, label.clone()))
+    };
+    let (b, a, c) = (word("b", &public), word("a", &secret), word("c", &public));
+    let many = |items: &[&Datum], label: &TimedLabel| {
+        let items = items.iter().map(|&item| item.clone()).collect();
+        Datum::new(Value::Array(items), label.clone())
+    };
+    let array = || (list, many(&[&b, &a], &public));
+    let item = || (TEXT, c.clone());
+    for (op, arguments, expected) in [
+        (
+            Profile::ArrayConcat,
+            vec![array(), item(), array()],
+            many(&[&b, &a, &c, &b, &a], &public),
+        ),
+        (
+            Profile::ArrayWith,
+            vec![array(), place(1., &public), item()],
+            many(&[&b, &c], &public),
+        ),
+        (
+            Profile::ArrayToSpliced,
+            vec![array(), place(1., &secret)],
+            many(&[&b], &secret),
+        ),
+        // The order says something about each text.
+        (
+            Profile::ArrayToSorted,
+            vec![array()],
+            many(&[&a, &b], &secret),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(0., &public)],
+            b.clone(),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(1., &public)],
+            a.clone(),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(0., &secret)],
+            word("b", &secret),
+        ),
+        (
+            Profile::ArrayAt,
+            vec![array(), place(2., &public)],
+            Datum::new(Value::Undefined, public.clone()),
+        ),
+    ] {
+        assert_eq!(run(op, arguments).unwrap(), expected, "{op:?}");
+    }
+    for (op, arguments, fault) in [
+        (
+            Profile::ArrayWith,
+            vec![array(), place(2., &public), item()],
+            RunFault::Range,
+        ),
+        (
+            Profile::ArrayConcat,
+            vec![item(), array()],
+            RunFault::InvalidValue,
+        ),
+    ] {
+        assert_eq!(run(op, arguments).unwrap_err().fault, fault, "{op:?}");
+    }
 }
 
 #[test]

@@ -326,7 +326,7 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
     }
 }
 
-fn author(name: &str) -> IntegrityAtom {
+pub(super) fn author(name: &str) -> IntegrityAtom {
     IntegrityAtom::AuthoredBy {
         sender: name.into(),
         message_id: None,
@@ -2737,6 +2737,16 @@ fn differential_result(
     args: Vec<Datum>,
     labels: &mut LabelDictionary,
 ) -> Datum {
+    differential(plan, function, args, labels).unwrap()
+}
+
+/// Runs a function in the engine and in the reference and compares the results.
+pub(super) fn differential(
+    plan: &ExecutablePlan,
+    function: FunctionId,
+    args: Vec<Datum>,
+    labels: &mut LabelDictionary,
+) -> Result<Datum, commonfabric_core_exec::runtime::RunFault> {
     let verified = verify_plan(plan).unwrap();
     let viewer = session(labels, "alice", 0);
     let identity = SpaceIdentity::new(&[1; 32]);
@@ -2749,9 +2759,22 @@ fn differential_result(
         .unwrap();
     assert_eq!(run.bound, None);
     assert_eq!(run.fuel_used, expected.fuel_used);
-    let result = run.result.unwrap();
-    assert_eq!(oracle_value(&result), expected.result.unwrap());
-    result
+    assert_eq!(run.fuel_label, expected.fuel_label);
+    match (run.result, expected.result) {
+        (Ok(result), Ok(expected)) => {
+            assert_eq!(oracle_value(&result), expected);
+            Ok(result)
+        }
+        (Err(actual), Err(expected)) => {
+            assert_eq!(actual.label, expected.label);
+            assert_eq!(
+                format!("{:?}", actual.fault),
+                format!("{:?}", expected.fault)
+            );
+            Err(actual.fault)
+        }
+        (actual, expected) => panic!("{actual:?}, not {expected:?}"),
+    }
 }
 
 fn authored_row(labels: &mut LabelDictionary, text: &str) -> Datum {
