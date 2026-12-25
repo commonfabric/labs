@@ -11,7 +11,7 @@ git fetch --quiet origin "$main"
   echo "- Commit: \`$commit\`"
   echo "- Merged with main: \`$main\`"
   echo
-} >> "$GITHUB_STEP_SUMMARY"
+} | tee -a "$GITHUB_STEP_SUMMARY"
 if ! git -c user.name=checks -c user.email=checks@localhost \
   merge --quiet --no-edit "$main"; then
   echo "**Nothing ran: the commit conflicts with main.**" >> "$GITHUB_STEP_SUMMARY"

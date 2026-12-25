@@ -34,20 +34,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # An entry without a commit stands for the head of its pull request now.
       - name: 🗺️ Make the jobs of each entry
         id: plan
         run: |
-          remote="https://github.com/$GITHUB_REPOSITORY"
-          echo "main=$(git ls-remote "$remote" refs/heads/main | cut -f1)" >> "$GITHUB_OUTPUT"
-          list=.github/checks-on-github/entries.json
-          heads=$(jq -r '.[] | "refs/pull/\(.pull)/head"' "$list" | xargs git ls-remote "$remote" |
-            jq -cRn '[inputs | split("\t") | {key: (.[1] | split("/")[2]), value: .[0]}] | from_entries')
-          jobs=$(jq -c --argjson heads "$heads" '[.[]
-            | .commit //= $heads[.pull | tostring]
-            | . + {kind: (.kinds // ["previous deployment", "tests"])[], previous: (.previous | join(" ")),
-              extra: ((.extra // []) | join(" "))}
-            ]' "$list")
+          main=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)
+          echo "main=$main" >> "$GITHUB_OUTPUT"
+          jobs=$(jq -c '[.[] | . + {
+              kind: (.kinds // ["previous deployment", "tests"])[],
+              previous: (.previous | join(" ")),
+              extra: ((.extra // []) | join(" "))
+            }]' .github/checks-on-github/entries.json)
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
 
   check:
@@ -68,15 +64,16 @@ jobs:
     env:
       MAIN: ${{ needs.plan.outputs.main }}
       NAME: "#${{ matrix.entry.pull }}"
-      COMMIT: ${{ matrix.entry.commit }}
       PREVIOUS: ${{ matrix.entry.previous }}
       EXTRA: ${{ matrix.entry.extra }}
       SECONDS_OF_TESTS: ${{ matrix.entry.seconds }}
     steps:
-      - name: 📥 Check out the commit
+      # The head at this moment, so that no job checks an earlier state. The
+      # summary names it.
+      - name: 📥 Check out the pull request
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ matrix.entry.commit }}
+          ref: refs/pull/${{ matrix.entry.pull }}/head
           fetch-depth: 0
           persist-credentials: false
 
@@ -92,7 +89,7 @@ jobs:
         run: |
           mv checks-on-github "$RUNNER_TEMP/tools"
           echo "CHECKS=$RUNNER_TEMP/tools/.github/checks-on-github" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/tools/.github/checks-on-github/tree.sh" "$COMMIT" "$MAIN" "$NAME"
+          "$RUNNER_TEMP/tools/.github/checks-on-github/tree.sh" "$(git rev-parse HEAD)" "$MAIN" "$NAME"
 
       - name: 🦕 Set up Deno
         timeout-minutes: *install-timeout

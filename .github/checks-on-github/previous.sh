@@ -19,4 +19,6 @@ for commit in "$@"; do
     "$result" "$commit" "$code" >> "$GITHUB_STEP_SUMMARY"
   [ $code = 0 ] || failed=1
 done
+# The log can be read from a command line, and the summary cannot.
+cat "$GITHUB_STEP_SUMMARY"
 exit $failed
