@@ -375,8 +375,9 @@ export const Page = pattern((s:PatternState<State>)=>({
 #[tokio::test]
 async fn a_refusal_on_a_branch_does_not_tell_what_the_handler_read() {
     let first = GUARDED.replace("READER", &did(&id(1)));
-    let (mut desk, root) = Desk::rooted(&first).await;
-    desk.add(&root).await;
+    let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let app = desk.install(&first).await;
+    desk.add(&app).await;
     granted(&mut desk, OTHER, Role::Owner).await;
     desk.owner = desk.server.connect(OTHER).await;
     let branch = desk.branch().await;
@@ -392,10 +393,10 @@ async fn a_refusal_on_a_branch_does_not_tell_what_the_handler_read() {
         )
         .replace("/*verbs*/", &verbs)
         .replace("/*exports*/", "writes:writes(s), skips:skips(s), ");
-    let version = save_on(&mut desk, &root, source, branch).await;
+    let version = save_on(&mut desk, &app, source, branch).await;
     let mut answers = Vec::new();
     for name in ["writes", "skips"] {
-        let event = verb_of(&mut desk, &root, &version, name).await;
+        let event = verb_of(&mut desk, &app, &version, name).await;
         for _ in 0..2 {
             let mut reply = answered(&mut desk, &event, branch).await;
             let Outcome::Receipt(mut answer) = reply.replies.remove(0).kind else {
