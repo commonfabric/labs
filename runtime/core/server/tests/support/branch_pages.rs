@@ -22,11 +22,12 @@ export const Page = pattern((s: PatternState<State>) => ({
 "#;
 
 const DESK: &str = r#"
-import {pattern, UI, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+import {isUnavailable, pattern, UI, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
 type Card = {title: string};
 type State = {near: InstanceRef<Card>; far: InstanceRef<Card>; own: string};
 export const Page = pattern((s: PatternState<State>) => ({
-    [UI]: <div><p>{s.own}</p><p>{s.near.title}</p><p>{s.far.title}</p></div>
+    [UI]: <div><p>{s.own}</p><p>{isUnavailable(s.near.title) ? "no card" : s.near.title}</p>
+        <p>{s.far.title}</p></div>
 }));
 "#;
 
@@ -47,8 +48,7 @@ async fn on_branch(owner: &mut Socket, request: EventMessage, branch: u64) {
 }
 
 /// An instance of the same space has the rows of the branch, and one of another
-/// space has its present ones. One that the branch removed withholds only its
-/// own values.
+/// space has its present ones. One that the branch removed is unavailable there.
 #[tokio::test]
 async fn a_page_on_a_branch_shows_the_values_of_other_instances() {
     let (_dir, server, mut owner, [here, there, _]) = three_spaces().await;
@@ -85,7 +85,9 @@ async fn a_page_on_a_branch_shows_the_values_of_other_instances() {
     let remove = event(here, 11, SpaceVerbId::Remove, one(near.1), None);
     on_branch(&mut owner, remove, branch).await;
     let page = shown(&mut owner, app, &desk, Some(branch)).await;
-    assert!(holds(&page, "own text") && holds(&page, "far on main"));
+    for text in ["own text", "no card", "far on main"] {
+        assert!(holds(&page, text), "{text}");
+    }
     assert!(!holds(&page, "near"));
     let main = shown(&mut owner, app, &desk, None).await;
     assert!(holds(&main, "near on main"));
