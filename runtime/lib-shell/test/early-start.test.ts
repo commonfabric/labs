@@ -44,7 +44,13 @@ function description(key: SigningKey, did = key.did, socket = "/ws") {
 function page() {
   const { WebSocket: Socket, Worker: PageWorker } = globalThis;
   const sockets: ReturnType<typeof open>[] = [];
-  const workers: string[] = [];
+  const workers: ReturnType<typeof start>[] = [];
+  const start = (url: string) => ({
+    url,
+    onerror: undefined as ((error: Event) => void) | undefined,
+    postMessage() {},
+    terminate() {},
+  });
   function open(url: string) {
     const socket = Object.assign(new EventTarget(), {
       url,
@@ -68,8 +74,9 @@ function page() {
   });
   globalThis.Worker = new Proxy(PageWorker, {
     construct(_, [url]) {
-      workers.push(String(url));
-      return { postMessage() {}, terminate() {} };
+      const worker = start(String(url));
+      workers.push(worker);
+      return worker;
     },
   });
   return {
@@ -120,7 +127,9 @@ describe("startEarly()", () => {
     expect(started.sockets.map(({ url }) => url)).toEqual([
       "wss://server.invalid/ws",
     ]);
-    expect(started.workers).toEqual(["https://server.invalid/worker.js"]);
+    expect(started.workers.map(({ url }) => url)).toEqual([
+      "https://server.invalid/worker.js",
+    ]);
     sockets.close();
   });
 
@@ -159,6 +168,15 @@ describe("startEarly()", () => {
     const early = startEarly(base, assets);
 
     expect(early.assets.startedWorker?.()).toBeDefined();
+    expect(early.assets.startedWorker?.()).toBeUndefined();
+    early.sockets.close();
+  });
+
+  it("hands over no worker that failed to load", () => {
+    using started = page();
+    const early = startEarly(base, assets);
+    started.workers[0].onerror!(new Event("error"));
+
     expect(early.assets.startedWorker?.()).toBeUndefined();
     early.sockets.close();
   });

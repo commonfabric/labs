@@ -47,7 +47,8 @@ export function startEarly(
       startedWorker() {
         const started = worker;
         worker = undefined;
-        return started;
+        // A view can need the worker minutes after it failed to load.
+        return started?.failed ? undefined : started;
       },
     },
   };
