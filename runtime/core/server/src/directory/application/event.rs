@@ -3454,7 +3454,26 @@ impl Execution<'_> {
                 refused.0.commit_decision.record_observation(observation);
                 return Ok(refused);
             }
-            let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
+            // Where the input leads is data of the space. A session whose bound
+            // hides the space learns of no refusal that depends on it (IDENT-17):
+            // the refusal is recorded, and its outcome is then undisclosed.
+            let hidden = matches!(input, Input::Verb(..)) && peer.direct_read(live).is_none();
+            let unsent = |class| {
+                if !hidden {
+                    return Err(class);
+                }
+                let mut refused = declined(Disposition::Refused {
+                    reason: call::Reason::new(class),
+                })?;
+                refused
+                    .0
+                    .commit_decision
+                    .record_observation(observation.clone());
+                Ok(refused)
+            };
+            let Some((id, owner)) = passed.owner else {
+                return unsent(ReasonClass::NotFound);
+            };
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {
@@ -3473,8 +3492,9 @@ impl Execution<'_> {
             }
             let origin =
                 super::compose::Program::load(live, installed).ok_or(ReasonClass::Invalid)?;
-            let provider =
-                super::compose::Program::load(live, forwarded).ok_or(ReasonClass::Invalid)?;
+            let Some(provider) = super::compose::Program::load(live, forwarded) else {
+                return unsent(ReasonClass::Invalid);
+            };
             let destination = provider.declaration();
             let mut recipient = live
                 .execution()
@@ -3496,15 +3516,16 @@ impl Execution<'_> {
             let receiver = destination
                 .receiver(&origin.declaration(), *interface, *verb)
                 .ok_or(ReasonClass::Policy)?;
-            let verb = forwarded.plan.handlers[&receiver.export.handler]
-                .exported_verb
-                .ok_or(ReasonClass::NotFound)?;
+            let exported = forwarded.plan.handlers[&receiver.export.handler].exported_verb;
+            let Some(verb) = exported else {
+                return unsent(ReasonClass::NotFound);
+            };
             let (_, role) =
                 verb_access(peer, verb.0, &forwarded.plan, self.core).ok_or(ReasonClass::Policy)?;
             if peer.access(live).is_none_or(|r| r < role)
                 || !live.core.admits_verb(actor, Some(role))
             {
-                return Err(missing_role(role, peer.access(live)));
+                return unsent(missing_role(role, peer.access(live)));
             }
             if !receiver.fits {
                 return declined(Disposition::PlanChanged);
