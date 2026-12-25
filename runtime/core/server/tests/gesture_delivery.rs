@@ -642,7 +642,7 @@ const Memo = pattern((s: PatternState<MemoState & { TAKES }>) => ({
     <button onClick={skip(s)}>Skip</button>
   </section>,
 }));
-interface Both { title: string; price: Confidential<string, Owner> }
+interface Both { title: string; price: string }
 const Pair = pattern((s: PatternState<{ both: RequiresIntegrity<Both, ByOwner>; TAKES }>) => ({
   [UI]: <section><h5>{s.both.title}</h5><b>{s.both.price}</b></section>,
 }));

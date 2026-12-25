@@ -733,10 +733,11 @@ async fn a_page_that_reconnects_follows_who_is_in_the_team() {
     let roster = card.exports.active["input:entry#Page.team"];
     bind_input(&mut owner, target, app.1, roster, 13, team(1)).await;
     bind_title(&mut owner, target, app.1, &card, 14, text("secret")).await;
-    assert!(matches!(
-        resumed(&server, 2, app, &card, held).await,
-        ServerMessage::Refusal(_)
-    ));
+    let left = resumed(&server, 2, app, &card, held).await;
+    let changes = !matches!(left, ServerMessage::First(_));
+    let rows = delivered(left);
+    assert!(withholds(&rows, changes));
+    assert!(!contains_value(&rows, text("secret")));
 
     bind_title(&mut owner, target, app.1, &card, 15, text("new title")).await;
     bind_input(&mut owner, target, app.1, roster, 16, team(2)).await;
@@ -4161,16 +4162,13 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>,title:string
         SpaceVerb::Grant(person(2), Role::Sender),
     )
     .await;
-    let (frame, ended) = FrameMessage::decode_batch(&receive(&mut second).await).unwrap();
+    // A person who may only send does not get the result, and keeps the page.
+    let withdrawn = direct_delta(&mut second).await;
+    assert_withdrawn(&withdrawn);
+    assert!(!contains_value(&withdrawn, text("one A")));
     assert_value(&direct_delta(&mut watcher).await, text("private"));
     shows(open(&server, 2, optional, &gate).await, "private");
-    assert!(frame.deltas.is_empty(), "{frame:?} {ended:?}");
-    assert_eq!(ended.len(), 1);
-    assert_eq!(ended[0].sub_id, 1);
-    assert!(matches!(
-        open(&server, 2, app, &page).await,
-        ServerMessage::Refusal(_)
-    ));
+    assert_withheld(open(&server, 2, app, &page).await, "one A");
     commit(
         &mut owner,
         other,
