@@ -323,6 +323,85 @@ async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
     assert_eq!(rows[0].fields[&fields["rank"]], Value::number(9.0));
 }
 
+/// The card stays on its version, so a person can enter a value that no table
+/// has a field for. Only the reply to that person's event says so.
+#[tokio::test]
+async fn an_older_instance_says_when_it_does_not_keep_a_value() {
+    async fn not_kept(socket: &mut Socket, event: EventMessage) -> bool {
+        let reply = invoke(socket, event).await;
+        assert_eq!(result(&reply), &Value::Unit);
+        let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
+            panic!("{reply:?}")
+        };
+        receipt.not_kept
+    }
+    fn source(field: &str, value: &str, fill: &str, clear: &str) -> String {
+        let mut source = page_with(field, value, "", r#"[{text:"first", rank:7}]"#);
+        for (at, with) in [
+            (
+                "change:Verb<void>; ",
+                "change:Verb<void>; fill:Verb<void>; clear:Verb<void>; ",
+            ),
+            (
+                "change:change(s), ",
+                "change:change(s), fill:fill(s), clear:clear(s), ",
+            ),
+        ] {
+            assert_eq!(source.matches(at).count(), 1, "{at}");
+            source = source.replace(at, with);
+        }
+        let verb = |name: &str, body: &str| {
+            format!(
+                "const {name} = handler<void,CardInput>((_,s)=>{{ \
+                 for (const line of s.lines) {body} }});\n"
+            )
+        };
+        let verbs = verb("fill", fill) + &verb("clear", clear);
+        let card = "export const Card";
+        source.replace(card, &format!("{verbs}{card}"))
+    }
+    let mut older = Older::new(&source(
+        r#"; note:Default<string,"none">"#,
+        r#", note:"n""#,
+        r#"line.note = "typed";"#,
+        r#"line.note = "none";"#,
+    ))
+    .await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut older.owner, older.target, 240, grant).await;
+    let view = older.lock.views.active["entry#Card.lines"];
+    let mut other = older.server.connect(2).await;
+    subscribe(&mut other, older.card, view).await;
+    let card = older.card;
+    let fill = unit_event(&mut older.owner, card, "fill", 70).await;
+    assert!(!not_kept(&mut older.owner, fill).await);
+
+    let same = "line.rank = line.rank;";
+    older.save(source("", "", same, same)).await;
+    for (verb, nonce, lost) in [
+        ("fill", 71, true),
+        // The log names the field once, and each event gets its own answer.
+        ("fill", 72, true),
+        ("clear", 73, false),
+        ("change", 74, false),
+        ("add", 75, true),
+    ] {
+        let event = unit_event(&mut older.owner, card, verb, nonce).await;
+        let reply = not_kept(&mut older.owner, event.clone()).await;
+        assert_eq!(reply, lost, "{verb}");
+        // The log answers a repeated event, and it does not keep the notice.
+        assert!(!not_kept(&mut older.owner, event).await, "{verb}");
+    }
+    // The rest of the event is stored, and another page gets rows alone.
+    until(&mut other, |frame, _| {
+        assert!(frame.replies.is_empty() && frame.outcomes.is_empty());
+        let mut deltas = frame.deltas.iter();
+        deltas.any(|d| contains_value(&d.delta, text("added")))
+    })
+    .await;
+    older.shows("lines", text("added")).await;
+}
+
 /// The number of the index that the card uses stands for another key after the
 /// save. Each line has the value there that the card looks for, and the line of
 /// another person comes first.

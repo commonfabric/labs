@@ -135,6 +135,17 @@ impl Layout {
             .map_err(|_| ReasonClass::Invalid)
     }
 
+    /// The fields of `row` whose value the table does not keep. A default is no
+    /// loss, because the writer reads it there anyway.
+    pub fn dropped(&self, row: &Row) -> impl Iterator<Item = FieldId> {
+        let gone = self.later.iter().flat_map(|later| &later.gone);
+        gone.filter(|(id, default)| {
+            let written = row.fields.get(&id.0);
+            written.is_some_and(|value| default.as_ref() != Some(value))
+        })
+        .map(|(id, _)| *id)
+    }
+
     /// Completes a row whose own fields the writer has set, and returns the
     /// definition that the table follows. The row keeps the other fields that
     /// it has. Those that it lacks take their default with the confidentiality
@@ -157,10 +168,9 @@ impl Layout {
         let name = |version, id| field_name(lock(version).as_deref(), relation, id);
         let [present, own] = later.versions;
         let table = &later.plan.relations[&relation];
-        for (id, default) in &later.gone {
-            let written = row.fields.get(&id.0);
-            if written.is_some_and(|value| default.as_ref() != Some(value)) && first(*id) {
-                let name = name(own, *id);
+        for id in self.dropped(row) {
+            if first(id) {
+                let name = name(own, id);
                 crate::auth::log_error(
                     "Dropped a value",
                     format!(
@@ -312,6 +322,7 @@ mod tests {
         assert!(crate::auth::LOGGED.with_borrow(Vec::is_empty));
         for _ in 0..2 {
             row.fields.insert(OTHER.0, Value::Int(7));
+            assert_eq!(layout.dropped(&row).collect::<Vec<_>>(), [OTHER]);
             layout
                 .fit(def, &mut row, class, |_| None, &reported)
                 .unwrap();

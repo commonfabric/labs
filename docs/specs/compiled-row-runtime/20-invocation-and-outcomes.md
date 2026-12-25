@@ -409,6 +409,17 @@ event settles when its batch is durable. The request leaves afterward
   detail. Each carries a nonzero session label identifier (u32) followed
   by its length-delimited kernel label (CLIENT-20). A lookup can thus
   be read without a subscription.
+- **CALL-31.** An event can write a value that the installed version has no
+  field for, because its instance runs an earlier version (LIFE-15). The
+  event commits without that value. The reply to it then carries tag 4 with
+  no content. The sender gets the tag only where the event itself wrote the
+  value, the value is not the default that the instance reads there, and
+  the sender may read the value's label. The tag names neither the field nor
+  the value. A reply that is not `committed` has no such tag, and no other
+  session is told. The recorded outcome does not hold the tag, so a repeated
+  event and a lookup answer without it. A client that does not know the tag
+  skips it. The page shows a message where it shows a refusal, and the
+  command line prints `not_kept`.
 
 ### Four callers
 
@@ -631,10 +642,12 @@ identifier and the step, and it keeps no journal.
   from a server that does not respond is refused with the class
   `unavailable`. The refusal is recorded, a redelivery returns it, and a
   new event sent after the server responds commits.
-- **T-CALL-15. Labels on outcomes.** Round-trip both tagged fields across
+- **T-CALL-15. Labels on outcomes.** Round-trip the tagged fields across
   clients. Resolve a committed result and a refusal detail in one
   session, repeat the lookup, and verify that a session below the
-  detail's clearance receives neither the detail nor its label atoms.
+  detail's clearance receives neither the detail nor its label atoms. An
+  instance on an earlier version writes to a field that a save removed. Only
+  the reply to that event says that a value is not kept (CALL-31).
 
 ## Interfaces to other modules
 

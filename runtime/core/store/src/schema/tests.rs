@@ -357,3 +357,22 @@ fn compound_depth_counts_values_and_excludes_presence_tags() {
             .is_err()
     );
 }
+
+/// A server of the release before reads an outcome by the position of its parts.
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[test]
+fn the_log_keeps_no_notice_of_a_dropped_value() {
+    use super::outcome::{Disposition, Outcome};
+    let mut outcome = Outcome {
+        event: Some(vec![1]),
+        request: None,
+        generation: 2,
+        disposition: Disposition::PlanChanged,
+        not_kept: false,
+        observation: None,
+    };
+    let plain = rmp_serde::to_vec(&outcome).unwrap();
+    outcome.not_kept = true;
+    assert_eq!(rmp_serde::to_vec(&outcome).unwrap(), plain);
+    assert!(!rmp_serde::from_slice::<Outcome>(&plain).unwrap().not_kept);
+}

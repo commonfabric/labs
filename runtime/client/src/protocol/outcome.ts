@@ -228,6 +228,11 @@ export type Disposition =
     readonly opened?: string;
     readonly resultLabel?: ObservationLabel;
     readonly minted: readonly Minted[];
+    /**
+     * The commit dropped a value that the event wrote, because the instance
+     * runs an earlier version and the installed one has no such field.
+     */
+    readonly notKept?: true;
   }
   | {
     readonly kind: "refused";
@@ -555,6 +560,11 @@ export function readResponse(frame: FrameReader): Response {
         ...reply,
         opened: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
       };
+    } else if (tag === 4) {
+      if (reply.kind !== "committed" || reply.notKept || bytes.length) {
+        throw new TypeError("Invalid notice of a dropped value");
+      }
+      reply = { ...reply, notKept: true };
     } else if (tag === 1 || tag === 2) {
       throw new TypeError("Unexpected observation label");
     }
@@ -605,7 +615,12 @@ export function writeResponse(
     ? reply.detailLabel
     : undefined;
   const opened = reply.kind === "committed" ? reply.opened : undefined;
-  w.u32(Number(!!entry) + Number(opened !== undefined));
+  const notKept = reply.kind === "committed" && !!reply.notKept;
+  w.u32(Number(!!entry) + Number(opened !== undefined) + Number(notKept));
+  if (notKept) {
+    w.u8(4);
+    w.blob(new Uint8Array());
+  }
   if (opened !== undefined) {
     w.u8(3);
     w.blob(new TextEncoder().encode(opened));

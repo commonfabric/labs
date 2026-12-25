@@ -798,6 +798,7 @@ impl Worker {
             request: None,
             generation: 1,
             disposition,
+            not_kept: false,
             observation: None,
         }));
         send(

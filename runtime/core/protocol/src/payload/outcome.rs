@@ -51,6 +51,19 @@ impl Response {
                     return None;
                 }
                 receipt.observation = Some(Box::new(decode_label(data)?));
+            } else if tag == 4 {
+                let Self::Settled(Outcome {
+                    disposition: Disposition::Committed { .. },
+                    not_kept: not_kept @ false,
+                    ..
+                }) = &mut response
+                else {
+                    return None;
+                };
+                if !data.is_empty() {
+                    return None;
+                }
+                *not_kept = true;
             }
         }
         r.finish().ok()?;
@@ -104,7 +117,21 @@ impl Response {
             }
         }
         let observed = matches!(self,Self::Settled(receipt) if receipt.observation.is_some());
-        w.u32(u32::from(observed) + u32::from(opened.is_some()))?;
+        // A receipt can lose its result to the delivery check, and the notice
+        // belongs to a commit that the caller sees.
+        let not_kept = matches!(
+            self,
+            Self::Settled(Outcome {
+                disposition: Disposition::Committed { .. },
+                not_kept: true,
+                ..
+            })
+        );
+        w.u32(u32::from(observed) + u32::from(opened.is_some()) + u32::from(not_kept))?;
+        if not_kept {
+            w.byte(4)?;
+            blob_out(w, &[])?;
+        }
         if let Some(address) = opened {
             w.byte(3)?;
             blob_out(w, address.as_bytes())?;
@@ -169,6 +196,7 @@ impl Response {
             _ => return Err(Error::Encoding),
         };
         Ok(Self::Settled(Outcome {
+            not_kept: false,
             observation: None,
             event,
             request,

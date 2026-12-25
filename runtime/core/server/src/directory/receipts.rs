@@ -396,6 +396,7 @@ impl Live {
 
     fn undisclosed(&self, key: Retry) -> SettledState {
         SettledState::Found(call::Outcome {
+            not_kept: false,
             observation: None,
             event: Some(key.event.to_vec()),
             request: None,
@@ -556,6 +557,7 @@ impl Live {
             };
             if let Some(disposition) = disposition {
                 let mut receipt = call::Outcome {
+                    not_kept: false,
                     observation: None,
                     event: Some(key.event.to_vec()),
                     request: None,

@@ -294,6 +294,7 @@ impl SpaceInstance {
 /// Uniform DATA-61 refusal for a missing, deleted or inaccessible space.
 pub fn not_found(event: &[u8]) -> Outcome {
     Outcome {
+        not_kept: false,
         observation: None,
         event: Some(event.to_vec()),
         request: None,

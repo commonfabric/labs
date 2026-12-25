@@ -3,7 +3,7 @@ import { FakeTime } from "@std/testing/time";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { RefusalNotice } from "../src/row/refusal.ts";
+import { NOT_KEPT, RefusalNotice } from "../src/row/refusal.ts";
 
 /** A page whose first element can be the message. */
 function page() {
@@ -65,6 +65,28 @@ describe("RefusalNotice", () => {
       notice.show("The page changed");
       notice.settle({ clientEventId: "between", kind: "committed" });
       expect(shown).toEqual(["The page changed"]);
+    });
+
+    it("says for each event that a value from it is not kept", () => {
+      using time = new FakeTime(1_000);
+      const { notice, shown } = page();
+      const settle = (clientEventId: string, notKept?: true) => {
+        time.tick(10);
+        notice.made(clientEventId, Date.now());
+        notice.settle({
+          clientEventId,
+          kind: "committed",
+          ...(notKept && { notKept }),
+        });
+      };
+      settle("first", true);
+      expect(shown).toEqual([NOT_KEPT]);
+      settle("second", true);
+      expect(shown).toEqual([NOT_KEPT]);
+      settle("kept");
+      expect(shown).toEqual([]);
+      settle("third", true);
+      expect(shown).toEqual([NOT_KEPT]);
     });
 
     it("waits for the outcome of an event that is sent again", () => {

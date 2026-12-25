@@ -4880,6 +4880,7 @@ async fn binary_names_rows_sender_admission_and_delivery() {
     assert!(matches!(
         settled.state,
         SettledState::Found(call::Outcome {
+            not_kept: false,
             observation: None,
             disposition: Disposition::Committed {
                 result: Shown::Withheld,

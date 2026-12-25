@@ -63,6 +63,7 @@ fn t_call_8_closed_classes_and_separate_observations() {
     for disposition in decisions {
         let event = Some(vec![8]);
         let reply = Response::Settled(Outcome {
+            not_kept: false,
             observation: None,
             event: event.clone(),
             request: None,
@@ -77,6 +78,7 @@ fn t_call_8_closed_classes_and_separate_observations() {
 #[test]
 fn t_call_13_only_visible_positions_and_no_sequencer_identifiers() {
     let reply = Response::Settled(Outcome {
+        not_kept: false,
         observation: None,
         event: Some(vec![1]),
         request: None,
@@ -98,6 +100,42 @@ fn t_call_13_only_visible_positions_and_no_sequencer_identifiers() {
     expected.extend([0, 1, 0]);
     expected.extend([0; 8]);
     assert_eq!(reply.encode().unwrap(), expected);
+}
+
+/// An earlier decoder skips the tag, as it does with each one it does not know.
+#[test]
+fn a_committed_reply_says_that_a_value_is_not_kept() {
+    let mut receipt = Outcome {
+        not_kept: true,
+        observation: None,
+        event: None,
+        request: None,
+        generation: 2,
+        disposition: Disposition::Committed {
+            positions: Positions {
+                space: 3,
+                user: None,
+            },
+            result: Shown::Withheld,
+            minted: vec![],
+        },
+    };
+    let bytes = Response::Settled(receipt.clone()).encode().unwrap();
+    // One extension with the tag 4 and no content.
+    let (head, notice) = bytes.split_at(bytes.len() - 9);
+    assert_eq!(notice, [1, 0, 0, 0, 4, 0, 0, 0, 0]);
+    let decoded = Response::decode(None, &bytes);
+    assert_eq!(decoded, Some(Response::Settled(receipt.clone())));
+    let twice = [head, &[2, 0, 0, 0], &notice[4..], &notice[4..]].concat();
+    assert_eq!(Response::decode(None, &twice), None);
+    let content = [head, &[1, 0, 0, 0, 4, 1, 0, 0, 0, 7]].concat();
+    assert_eq!(Response::decode(None, &content), None);
+
+    // A caller who may not learn the outcome does not learn this either.
+    receipt.disposition = Disposition::Undisclosed;
+    let hidden = Response::Settled(receipt.clone()).encode();
+    receipt.not_kept = false;
+    assert_eq!(hidden, Response::Settled(receipt).encode());
 }
 
 #[test]

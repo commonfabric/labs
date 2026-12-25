@@ -323,6 +323,7 @@ pub(super) fn receipt(
 ) -> EventOutcome {
     EventOutcome::Invocation {
         receipt: Box::new(call::Outcome {
+            not_kept: false,
             observation: None,
             event: Some(event.to_vec()),
             request: None,

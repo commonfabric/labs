@@ -204,11 +204,12 @@ instances. If you then add, change or remove a field in the created pattern, an
 event that creates an instance is refused with `unavailable`. The instances that
 exist keep their version of the pattern and go on working. A row that one of
 them adds has the default of each field that its version lacks. What a person
-enters there for a field that you removed is not kept. Creation is also
-refused when its view starts to need another index, for example for the first
-five rows of a list in another order. The server's log names the pattern or the
-list whose fields or indexes changed. Creation works again when you save the
-earlier version. A new list is no problem, because it gets a table of its own.
+enters there for a field that you removed is not kept. The page then says so to
+that person above the instance's view. Creation is also refused when its view
+starts to need another index, for example for the first five rows of a list in
+another order. The server's log names the pattern or the list whose fields or
+indexes changed. Creation works again when you save the earlier version. A new
+list is no problem, because it gets a table of its own.
 
 ```tsx
 // Shown as a compiled pattern.

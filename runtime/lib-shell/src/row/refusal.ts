@@ -1,11 +1,23 @@
-/** Tells a person that an action did nothing, until a later one succeeds. */
+/**
+ * Tells a person that an action did nothing, or that a value from it is lost,
+ * until a later one succeeds.
+ */
 
 import type { EventOutcome } from "@commonfabric/client/protocol";
 
 /** What the message needs of its element. */
 type Alert = Pick<Element, "remove" | "setAttribute" | "textContent">;
 
-/** The message about the last refused action, above the view it belongs to. */
+/** Says no more than that: neither the field nor the value. */
+export const NOT_KEPT =
+  "Something you entered or changed here is not kept. This card runs an earlier version of its pattern.";
+
+/** What the message needs to know of an outcome. */
+type Settled = Pick<EventOutcome, "clientEventId" | "kind"> & {
+  readonly notKept?: true;
+};
+
+/** The message about the last action that failed, above the view it belongs to. */
 export class RefusalNotice<A extends Alert> {
   readonly #root: { prepend(alert: A): void };
   readonly #alert: A;
@@ -36,12 +48,14 @@ export class RefusalNotice<A extends Alert> {
   /**
    * Removes the message if an event committed that the person made after it
    * appeared. The answer to something that they did before does not take it
-   * away.
+   * away. An event that committed without one of its values puts a message
+   * about that in its place.
    */
-  settle(outcome: Pick<EventOutcome, "clientEventId" | "kind">): void {
+  settle(outcome: Settled): void {
     if (outcome.kind === "busy") return;
     const madeAt = this.#made.get(outcome.clientEventId);
     this.#made.delete(outcome.clientEventId);
+    if (outcome.notKept) return this.show(NOT_KEPT);
     if (outcome.kind !== "committed" || madeAt === undefined) return;
     if (madeAt > this.#shownAt) this.remove();
   }

@@ -829,6 +829,7 @@ impl Live {
             };
             controls.lock().expect("branch controls").write(edits, None);
             let outcome = Outcome::Receipt(Box::new(call::Outcome {
+                not_kept: false,
                 observation: peer.verified.entry(Default::default()).map(Box::new),
                 generation: self.generation,
                 event: Some(message.client_event_id.clone()),
@@ -1521,11 +1522,18 @@ impl Live {
                                 report.durable.batch,
                             )?;
                         }
-                        let Some((_, EventOutcome::Invocation { receipt, .. })) =
-                            std::mem::take(&mut report.outcomes).into_iter().last()
+                        let mut outcomes = std::mem::take(&mut report.outcomes);
+                        let Some((_, EventOutcome::Invocation { mut receipt, .. })) =
+                            outcomes.pop()
                         else {
                             return Err("Missing application receipt".into());
                         };
+                        // The answer to a paired edit is read from the log,
+                        // which does not keep this notice (CALL-31).
+                        receipt.not_kept |= outcomes.iter().any(|(_, outcome)| {
+                            matches!(outcome,
+                                EventOutcome::Invocation { receipt, .. } if receipt.not_kept)
+                        });
                         self.application.pending |= !report.outbox.is_empty();
                         changed = !report.changed.is_empty();
                         self.application.pending |= changed && queue.is_some();
@@ -3938,6 +3946,7 @@ impl Execution<'_> {
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
         let mut tables = BTreeMap::new();
+        let mut not_kept = false;
         for k in changed {
             if borrowed.contains(&k.relation) {
                 return Err(ReasonClass::Policy);
@@ -4171,6 +4180,36 @@ impl Execution<'_> {
                     )?)
                 }
             };
+            // A caller learns of a dropped value only if this event wrote it
+            // and the caller may read it (CALL-31).
+            if let Input::Verb(peer, ..) = input
+                && !not_kept
+            {
+                let wrote = |field| {
+                    run.changes.iter().any(|entry| match &entry.change {
+                        Change::Set(row, f, _) => *row == k && *f == field,
+                        Change::Create(row, _) => *row == k,
+                        _ => false,
+                    })
+                };
+                let time = event.admitted_at_seconds();
+                let clearance = crate::describe::clearance_at(actor, &classes, time);
+                let reads = |label| {
+                    labels.resolve(label).is_ok_and(|shape| {
+                        shape.exchange_units().is_empty()
+                            && clearance.allows(shape)
+                            && peer
+                                .verified
+                                .admits_label(&commonfabric_core_kernel::Label {
+                                    confidentiality: shape.confidentiality().to_vec(),
+                                    integrity: shape.integrity().to_vec(),
+                                })
+                    })
+                };
+                not_kept = layout.dropped(&stored).any(|field| {
+                    wrote(field) && row.fields.get(&field).is_some_and(|v| reads(&v.label))
+                });
+            }
             let def = layout.fit(
                 def,
                 &mut stored,
@@ -4222,6 +4261,9 @@ impl Execution<'_> {
             }
             overlay.commit_decision = invocation(self.generation, m, disposition, true);
             overlay.commit_decision.record_observation(observation);
+            if let EventOutcome::Invocation { receipt, .. } = &mut overlay.commit_decision {
+                receipt.not_kept = not_kept;
+            }
         } else if let Input::Call(call) = input {
             overlay.commit_decision = calls::receipt(self.generation, call.key, disposition, true);
             overlay.commit_decision.record_observation(observation);

@@ -148,6 +148,33 @@ describe("protocol", () => {
     }]);
   });
 
+  it("reads that a committed event lost a value, and skips an unknown tag", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const committed = {
+      clientEventId: "62",
+      kind: "committed" as const,
+      generation: 1n,
+      positions: { space: 3n },
+      result: { kind: "withheld" as const },
+      minted: [],
+    };
+    const lost = { ...committed, notKept: true as const };
+    const encoded = encodeMessage({ ...frame, outcomes: [lost] });
+    const read = () => {
+      const message = decodeServerMessage(encoded);
+      if (message.kind !== "frame") throw new Error("Missing event frame");
+      return message.outcomes;
+    };
+    expect(read()).toEqual([lost]);
+    // One extension without content, then the frame's own extension count.
+    const notice = encoded.length - (1 + 4 + 4);
+    expect(encoded.slice(notice - 4, notice + 5)).toEqual(
+      new Uint8Array([1, 0, 0, 0, 4, 0, 0, 0, 0]),
+    );
+    encoded[notice] = 200;
+    expect(read()).toEqual([committed]);
+  });
+
   it("round-trips every CALL-29 bound with its value", () => {
     expect([...limits]).toEqual([
       "event-bytes",

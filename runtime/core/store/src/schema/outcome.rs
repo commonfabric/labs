@@ -300,6 +300,12 @@ pub struct Outcome {
     pub request: Option<u32>,
     pub generation: u64,
     pub disposition: Disposition,
+    /// The commit dropped a value that the event wrote, because the installed
+    /// version has no field for it (LIFE-15). The log does not keep this. Its
+    /// outcomes are read by position, and a new one would make them unreadable
+    /// for a server of the release before.
+    #[cfg_attr(feature = "server", serde(skip))]
+    pub not_kept: bool,
     /// The visible committed value or the visible refusal detail (CALL-28).
     #[cfg_attr(
         feature = "server",

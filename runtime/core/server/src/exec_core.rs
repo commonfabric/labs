@@ -980,6 +980,7 @@ fn policy_time(seq: &Sequencer) -> HostResult<i64> {
 
 fn receipt(request: &AdmittedRequest, generation: u64, disposition: Disposition) -> call::Outcome {
     call::Outcome {
+        not_kept: false,
         observation: None,
         event: Some(request.message.client_event_id.clone()),
         request: None,
@@ -3773,6 +3774,7 @@ pub trait Bindings {
             EventOutcome::Refused(reason) => reason.disposition(),
         };
         Ok(Outcome::Receipt(Box::new(call::Outcome {
+            not_kept: false,
             observation: None,
             event: None,
             request: None,
