@@ -5807,7 +5807,7 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
     ));
     refused(
         &request(&source.replace(CHOOSE, "oncf-click={(e: {label: string}) => pick(s)(e)}")),
-        "PLAN-61",
+        "Type error",
     );
 }
 

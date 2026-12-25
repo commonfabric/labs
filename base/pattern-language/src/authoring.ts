@@ -269,12 +269,14 @@ export interface HandlerContext {
   readonly owner?: object;
 }
 
+/** What a bound handler reads, for a type that has no call signature. */
+type BoundReading<Event> = { readonly [reads]: (event: Event) => void };
+
 /** A handler bound to its state and exposed for a later event. */
-export type Verb<Event> = ((event: Event) => void) & {
-  readonly [verb]: true;
-  /** What the handler reads, for a type that has no call signature. */
-  readonly [reads]: (event: Event) => void;
-};
+export type Verb<Event> =
+  & ((event: Event) => void)
+  & { readonly [verb]: true }
+  & BoundReading<Event>;
 
 /**
  * Reads the viewer's role in this space or the space containing `ref`.
