@@ -975,6 +975,94 @@ pub(crate) fn bind_roster(
     Some(())
 }
 
+/// The readers that the owner of a list declares for it. An instance that was
+/// given the list can run an earlier version, so its own plan can lack a rule that
+/// the owner's plan has now.
+#[derive(Default)]
+pub(crate) struct LentReaders {
+    rows: Option<Label>,
+    fields: BTreeMap<FieldId, Label>,
+}
+
+impl LentReaders {
+    /// Resolves the rules of `plan`, which the owner runs, for one reader. Gives
+    /// nothing if a rule cannot be resolved.
+    pub fn resolve(
+        snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+        owner: &Instance,
+        relation: RelationId,
+        reader: &str,
+        labels: &LabelStore,
+        plan: &ExecutablePlan,
+    ) -> commonfabric_core_store::binding::Result<Option<Self>> {
+        // The owner's plan no longer has the list, so it declares nothing.
+        let Some(def) = plan.relations.get(&relation) else {
+            return Ok(Some(Self::default()));
+        };
+        let bindings = snapshot.bindings(owner.id)?;
+        let readers = |rules: Vec<PolicyDef>| {
+            let parameters = policy_parameters(rules.iter());
+            let roles = resolve_roles(parameters, &bindings, &References::new(), Some(labels))?;
+            let mut label = Label::default();
+            for rule in &rules {
+                let readers = exec_core::audience(rule, reader, &roles).ok()?;
+                label.confidentiality.extend(readers.confidentiality);
+            }
+            Some(label)
+        };
+        let row = &def.policies;
+        let rows = [row.existence, row.write_ceiling].into_iter().flatten();
+        let rows: Option<Vec<_>> = rows.map(|id| plan.policies.get(&id).cloned()).collect();
+        Ok((|| {
+            let restricts = |label: &Label| !label.confidentiality.is_empty();
+            let mut fields = BTreeMap::new();
+            for &field in def.fields.keys() {
+                let label = readers(reader_rules(plan, &FieldUse { relation, field })?)?;
+                if restricts(&label) {
+                    fields.insert(field, label);
+                }
+            }
+            Some(Self {
+                rows: Some(readers(rows?)?).filter(restricts),
+                fields,
+            })
+        })())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_none() && self.fields.is_empty()
+    }
+
+    pub fn labels(&self) -> impl Iterator<Item = &Label> {
+        self.rows.iter().chain(self.fields.values())
+    }
+
+    /// Adds the readers to what the plan of `world` declares for `relation`.
+    pub fn restrict(
+        &self,
+        relation: RelationId,
+        world: &mut World,
+        labels: &mut LabelDictionary,
+    ) -> Option<()> {
+        if let Some(readers) = &self.rows {
+            let readers = labels.intern(readers.clone()).ok()?;
+            let declared = world.existence.get(&relation)?;
+            let joined = labels.join_ids(declared, &readers).ok()?;
+            world.existence.insert(relation, joined);
+        }
+        for (&field, readers) in &self.fields {
+            // The earlier version can lack a field that the owner's plan has.
+            let Some(declared) = world.field_labels.get(&(relation, field)) else {
+                continue;
+            };
+            let readers = labels.intern(readers.clone()).ok()?;
+            let joined = labels.join_ids(declared, &readers).ok()?;
+            world.field_labels.insert((relation, field), joined);
+        }
+        Some(())
+    }
+}
+
 /// Checks the source and role assignments before lending a collection.
 pub(crate) fn collection_owner(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
