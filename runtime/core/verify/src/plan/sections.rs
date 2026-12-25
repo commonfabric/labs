@@ -595,6 +595,21 @@ impl Schema<'_> {
         )
     }
 
+    /// Checks that `names` gives each argument of a row its own name.
+    fn argument_names(&self, row: TypeId, names: &[Text]) -> Check {
+        self.charge(names.len())?;
+        require(
+            !names.is_empty()
+                && self
+                    .row(row)?
+                    .keys()
+                    .map(|id| id.0)
+                    .eq(0..names.len() as u32)
+                && names.iter().collect::<PlanKeys<_>>().len() == names.len(),
+            InvalidBinding,
+        )
+    }
+
     fn exports(&self) -> Check {
         let interface = &self.plan.interface;
         for (&ty, names) in &interface.record_names {
@@ -607,6 +622,23 @@ impl Schema<'_> {
                     && names.iter().collect::<PlanKeys<_>>().len() == names.len(),
                 InvalidBinding,
             )?;
+        }
+        for (id, names) in &interface.verb_arguments {
+            let verb = interface.verbs.get(id).ok_or(UnknownVerb(*id))?;
+            self.argument_names(verb.argument_row_type, names)?;
+        }
+        for (id, verbs) in &interface.member_arguments {
+            require(!verbs.is_empty(), InvalidBinding)?;
+            for (verb, names) in verbs {
+                let mut declared = [&interface.requires, &interface.provides]
+                    .into_iter()
+                    .filter_map(|contracts| contracts.get(id)?.verbs.get(verb))
+                    .peekable();
+                require(declared.peek().is_some(), UnknownVerb(*verb))?;
+                for verb in declared {
+                    self.argument_names(verb.argument_row_type, names)?;
+                }
+            }
         }
         for view in &interface.sequences {
             require(interface.outputs.contains_key(view), InvalidBinding)?;
