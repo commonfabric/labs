@@ -522,22 +522,23 @@ to enter on a device, and IDENT-10 alone would let them link none.
   record ([CALL-14](20-invocation-and-outcomes.md)). A client that lost the
   answer to this verb looks for the delegation in the view before it sends it
   again.
-- **IDENT-20.** The server checks a chain when a session opens and at each
-  use of what it conveys (SERVER-15): when an event is admitted, when it
-  commits, and when a read or a subscription is evaluated. A use after
-  the expiry, or after a revocation the server holds, is refused. A host
-  that takes over the files of a home space holds the revocations recorded
-  in them from then on, without a restart. A session whose chain no longer
-  holds receives `closing`
-  ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
-  the reason `authority`, and its events in the queue are refused with
-  class `session` and the case `ended`. This ends what the session sends, and
-  not what the server has accepted from it. Work that a committed event of a
-  person's own device left waiting, such as a run of an agent, belongs to the
-  person. It starts later with the access that the person has then, also if the
-  device was removed in between. Work that a delegate's event left waiting is
-  the person's too. It starts later with the access that the person has then,
-  within the limits that the chain had when the event was accepted (VIEW-90).
+- **IDENT-20.** The server checks a chain when a session opens and at each use
+  of what it conveys (SERVER-15): when an event is admitted, when it commits,
+  and when a read or a subscription is evaluated. A use after the expiry, or
+  after a revocation the server holds, is refused. A host that takes over the
+  files of a home space holds the revocations recorded in them from then on,
+  without a restart. A session whose chain no longer holds receives `closing`
+  ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with the
+  reason `authority`, and its events in the queue are refused with class
+  `session` and the case `ended`. Work that a committed event left waiting, such
+  as a run of an agent, belongs to the person, and does not need the session. If
+  the event came from a person's own device, the work starts later with the
+  access that the person has then, also if the device was removed in between. If
+  it came from a delegate, the work also starts after the session has ended,
+  with the access that the person has then and within the limits that the chain
+  had (VIEW-90). It is refused once a delegation of that chain has expired or
+  was revoked, with class `session` and the case `ended`. While the server
+  cannot tell whether one was revoked, the work waits.
 - **IDENT-21.** A server that does not hold the issuer's home space reads
   its revocations through a mirror under a lease
   ([XSPACE-17](12-across-spaces-and-servers.md)). A revocation takes

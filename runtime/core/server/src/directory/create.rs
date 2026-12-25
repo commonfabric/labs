@@ -911,6 +911,11 @@ pub(crate) struct Shared {
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
+    /// What tells whether a delegation was revoked, for work that goes on without
+    /// its session. Without this, nobody can say.
+    pub(super) delegations: Mutex<Option<crate::lifecycle::chain::Policy>>,
+    /// The timers for events that a read caused, with the sessions that wait.
+    pub(super) held_reads: Mutex<BTreeMap<super::routing::HeldRead, std::sync::Weak<super::Peer>>>,
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) cold: Mutex<super::catchup::Mounted>,
@@ -1303,6 +1308,9 @@ impl Directory {
             file_deadlines: Default::default(),
             #[cfg(test)]
             collected: Default::default(),
+            // No delegation is revoked in a test that does not say otherwise.
+            delegations: Mutex::new(cfg!(test).then(crate::lifecycle::chain::Policy::local)),
+            held_reads: Default::default(),
             heads: homes.heads.clone(),
             homes,
             cold,
@@ -1408,6 +1416,7 @@ impl Directory {
             Arc::downgrade(&self.shared),
             sessions,
         )?;
+        *self.shared.delegations.lock().unwrap() = Some(policy.clone());
         Ok(())
     }
 

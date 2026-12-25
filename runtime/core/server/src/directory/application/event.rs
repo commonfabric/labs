@@ -13,6 +13,7 @@ use crate::{
     directory::{
         CreationPolicy, SpaceId,
         gesture::{TemplatePress, verify_gesture},
+        restore,
         routing::{NOBODY, Publication, RuleWriter, press_id},
         views::InstancePlan,
     },
@@ -57,7 +58,7 @@ type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
 pub(super) use issues::Settled;
-pub(in crate::directory) use issues::{RuleKey, RuleRetry};
+pub(in crate::directory) use issues::{ISSUE_SCANS, RuleKey, RuleRetry};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
@@ -4468,6 +4469,8 @@ struct Response {
     /// The people whose events began the chains that wait for the answer. A person
     /// whose session had limits is named by these limits.
     causes: Vec<PrincipalId>,
+    /// The random seed of the event that made the request.
+    act: Option<[u8; 32]>,
     target: EventTarget,
     result: ResponseEvent,
     request: commonfabric_core_store::outbox::Request,
@@ -4513,6 +4516,7 @@ impl Response {
                 Ok((origin, history_floor(s)?))
             })?;
             let mut causes = Vec::new();
+            let mut act = None;
             let plan_hash = match origin {
                 Some(origin) => {
                     // `prepare_setter` admits no edit in a plan with effects,
@@ -4527,6 +4531,7 @@ impl Response {
                         return Err("Invalid effect origin".into());
                     }
                     causes = store.request_causes(&source.random_seed)?;
+                    act = Some(source.random_seed);
                     source.plan_hash
                 }
                 // Without its origin the answer has no plan to run in. No plan
@@ -4554,6 +4559,7 @@ impl Response {
             let mut reply = Self {
                 queued,
                 causes,
+                act,
                 target,
                 result,
                 request,
@@ -5076,7 +5082,7 @@ impl Live {
                 )?;
                 let scans = std::mem::take(&mut self.application.sequencing.scan_limits);
                 let store = self.core.into_store()?;
-                crate::directory::restore::record_scan_limits(store.path(), &scans)?;
+                restore::record_scan_limits(store.path(), &scans)?;
                 let mut outbox = super::demand::outbox(store)?;
                 let report = requests.receive_with_firings(
                     &mut outbox,
@@ -5092,6 +5098,10 @@ impl Live {
                 )?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
+                if !reply.causes.is_empty() {
+                    let waited = (reply.target.owning_row, reply.act);
+                    restore::forget_causes(self.core.store(), waited, reply.request.batch)?;
+                }
                 if !report.changed.is_empty() {
                     self.publish_response(reply.target.instance)?;
                     if staged {
@@ -5178,6 +5188,10 @@ impl Live {
                 Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
+            if !reply.causes.is_empty() {
+                let waited = (reply.target.owning_row, reply.act);
+                restore::forget_causes(self.core.store(), waited, reply.request.batch)?;
+            }
             if staged {
                 self = self.drain_issues(person.1, settings)?.0;
             }

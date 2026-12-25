@@ -186,9 +186,11 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    `once` for one person runs as that person, and only their own act or first
    read makes it due. What the session may do depends on who acted:
    - _A session with limits,_ for example that of an agent: the server stores
-     the limits with the event (VIEW-90). They hold after the session has ended,
-     after its delegation has ended, and after a restart. What the person may do
-     when the event runs limits it too. This is done.
+     the limits with the event (VIEW-90). They hold after the session has ended
+     and after a restart. What the person may do when the event runs limits it
+     too. A delegation that ended or was revoked refuses the event with the
+     reason `session`. If nobody can say whether it was revoked, the event
+     waits. This is done.
    - _A tab on the person's own device_ has no limits, so nothing about it is
      stored. The event needs only the person's access when it runs, as a call
      into another space does (XSPACE-70). It also runs if the person has

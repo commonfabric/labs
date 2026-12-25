@@ -799,7 +799,17 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   instance's creation, or the causing event's own record, beside which the
   firing is written (VIEW-65), so no party chooses it afterwards. The check of
   VIEW-67 is made for that principal when the firing runs. A person whose access
-  ended between the write and the firing causes a refusal, which is recorded.
+  ended between the write and the firing causes a refusal, which is recorded. An
+  event of an `agent` call that the budget held back (VIEW-69) then reads as an
+  error: `role` where the person may no longer write to the space, `policy`
+  where they may no longer read the instance, and `session` where they still
+  have access and only the delegation of the session that caused it has expired
+  or was revoked (IDENT-20), or its limits are not known. The error has the
+  label of the event, so it tells this to those who may see the event. An event
+  of a user-scope call is not refused then. The next act or read of the same
+  person sends it, but not while an open session whose read caused it waits to
+  send it. A page that reads the call meanwhile evaluates it again when the
+  budget renews, so it sends the event if the other session has ended by then.
   Where the instance's creator may no longer write to the space or read the
   instance, an event that would run as the creator is refused at the next
   evaluation that a person who may write causes and in which the trigger has the
@@ -820,9 +830,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   one with an `acts-for` link here. The linked device of a person does not,
   because it may do as much as they do (IDENT-10). The server stores the limits
   of the session, and neither its keys nor its chain. They hold for a retry,
-  after the session has ended, and after a restart. The person's own access is
-  checked when the firing runs. A server that cannot read the stored limits
-  sends nothing for that session.
+  after the session has ended, and after a restart, until a delegation of its
+  chain has expired or was revoked. The person's own access is checked when the
+  firing runs. A server that cannot read the stored limits sends nothing for
+  that session.
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an
@@ -838,8 +849,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   cannot use up the budget of public ones. The budget is checked before the
   handler runs. A firing over budget is held until the budget allows it, and
   its handler does not run meanwhile. Every run is charged, including one
-  that faults or is refused. A held firing is recorded and is visible to
-  whoever installed the rule.
+  that faults or is refused. The refusal of a held firing is charged as a run
+  too, and waits for the budget in the same way. An evaluation charges the
+  firings that are due before the refusals. A held firing is recorded and is
+  visible to whoever installed the rule.
 - **VIEW-95.** Where the trigger query of an issue (VIEW-90) is refused, or its
   rows cannot be loaded, the rule fires nothing.
   The operator's instrumentation receives the space, the plan, the rule, and
@@ -860,13 +873,14 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   write causes sends what is due, for that person (VIEW-90). So where the later
   change is by somebody who may not write in the space of the rule, the event
   waits for the next change by a person who may. An event of a person that the
-  budget still holds back (VIEW-69) is refused then. A rule that still has to
-  read the changed space waits too while that space is sealed for a move. If
-  that space leaves the server, the next evaluation with another cause sends
-  what is due. Any other space that is sealed, or that has left the server, is
-  unavailable to the rule, which runs without it: a trigger query that reads
-  that space sends nothing yet, and the event of a handler that reads it fails
-  and is not sent again.
+  budget still holds back (VIEW-69) is not sent any more. It is refused as the
+  budget allows, and its call then reads as the error `unavailable`. A rule that
+  still has to read the changed space waits too while that space is sealed for a
+  move. If that space leaves the server, the next evaluation with another cause
+  sends what is due. Any other space that is sealed, or that has left the
+  server, is unavailable to the rule, which runs without it: a trigger query
+  that reads that space sends nothing yet, and the event of a handler that reads
+  it fails and is not sent again.
   The bound a query passes can depend on rows that a person may not read, so
   anyone else learns of the failure only as LABEL-34 allows.
   A row that fails on its own (VIEW-110) is reported in the same way, without

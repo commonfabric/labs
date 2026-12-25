@@ -60,7 +60,7 @@ use commonfabric_core_store::{
     sequencer::SpacePositions,
 };
 use commonfabric_core_verify::VerifiedPlan;
-pub(super) use event::{RuleKey, RuleRetry, Setter};
+pub(super) use event::{ISSUE_SCANS, RuleKey, RuleRetry, Setter};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
