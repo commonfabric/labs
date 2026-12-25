@@ -535,3 +535,19 @@ fn a_guard_counts_in_each_block_that_the_parameter_reaches() {
         }
     }
 }
+
+#[test]
+fn a_run_with_many_constants_reads_each_as_it_is_declared() {
+    let declared = 100..140;
+    let steps: String = declared
+        .clone()
+        .map(|n| format!("n = (n * 3 + {n}) % 9973; "))
+        .collect();
+    let body = format!("let n = text.length; for (let i = 0; i < 2; i++) {{ {steps} }} return n;");
+    let expected = declared.clone().chain(declared);
+    let expected = expected.fold(4, |n, constant| (n * 3 + constant) % 9973);
+    assert_eq!(
+        run(&body, "text"),
+        crate::runtime::numeric::number(f64::from(expected))
+    );
+}
