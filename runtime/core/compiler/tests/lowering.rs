@@ -1179,13 +1179,10 @@ fn collection_allocations_survive_local_renaming_and_report_scans() {
     let (b, q) = accepted(&r);
     assert_eq!(site(&p), site(&q));
     assert_eq!(a.plan_hash, b.plan_hash);
-    refused(
-        &request(&LIST.replace(
-            "s.items.push({title});",
-            "s.items.push({title});s.items.push({title});",
-        )),
-        "PLAN-12",
-    );
+    // A second row takes the same site.
+    let twice = "s.items.push({title});s.items.push({title});";
+    let (_, two) = accepted(&request(&LIST.replace("s.items.push({title});", twice)));
+    assert_eq!(site(&p), site(&two));
 }
 
 #[test]
@@ -5094,6 +5091,24 @@ export default pattern((s:PatternState<State>)=>({title:s.title}));"#;
     ] {
         refused(&request(&src.replace("POLICY", policy)), "PLAN-50");
     }
+}
+
+/// A plan lists the texts in which a press gives a command only once every
+/// server can read such a plan (LABEL-129).
+#[test]
+fn no_plan_lists_the_commands_of_a_press_yet() {
+    let src = r#"
+    import {handler,pattern,type PatternState,type NAME} from '@commonfabric/pattern-language';
+    const save=handler<void,{title:string}>((_,s)=>{s.title="ok"});
+    type State={title:NAME<string,typeof save,"Save","Surface">};
+    export const App=pattern((s:PatternState<State>)=>({save:save(s)}));"#;
+    let (_, plan) = accepted(&request(&src.replace("NAME", "TrustedActionWrite")));
+    assert!(plan.interface.commands.is_empty());
+    let declared = check_types(&request(&src.replace("NAME", "CommandByAction")));
+    assert!(
+        matches!(declared, CompileResponse::Rejected(_)),
+        "{declared:?}"
+    );
 }
 
 #[test]

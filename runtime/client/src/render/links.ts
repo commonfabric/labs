@@ -1,4 +1,4 @@
-/** Keeps destinations off the DOM until the host receives a trusted gesture. */
+/** Binds anchors to the addresses that the server releases to this viewer. */
 
 import { parseAddressStrict } from "../address/mod.ts";
 import type { DomElement } from "./dom.ts";
@@ -29,7 +29,11 @@ function outsideUrl(value: string): boolean {
     !!url.host && !url.username && !url.password;
 }
 
-/** Binds an inert anchor, retaining its live children across refusals. */
+/**
+ * Binds an anchor, retaining its live children while it has no address. An
+ * outside address is the anchor's `href`, so that the browser shows it and can
+ * copy it or open it in a new tab. The host opens it for a press.
+ */
 export function bindLink(
   anchor: DomElement,
   kind: "InsideLink" | "OutsideLink",
@@ -41,6 +45,7 @@ export function bindLink(
   const start = document.createComment("");
   const end = document.createComment("");
   let activate: ((newTab: boolean) => void) | undefined;
+  let outside: string | undefined;
   function show(visible: boolean) {
     const parent = end.parentNode!;
     if (visible && !anchor.parentNode) {
@@ -64,24 +69,46 @@ export function bindLink(
   anchor.setAttribute("tabindex", "0");
   anchor.style.setProperty("cursor", "pointer");
   anchor.style.setProperty("text-decoration", "underline");
+  if (kind === "OutsideLink") {
+    anchor.setAttribute("rel", "noopener noreferrer");
+    anchor.setAttribute("target", "_blank");
+    // A browser gives an anchor with an address its own color.
+    if (!anchor.style.getPropertyValue?.("color")) {
+      anchor.style.setProperty("color", "inherit");
+    }
+  }
+  // The browser follows an anchor that has an `href` when a click ends. A
+  // control inside the anchor can stop the click before `listener` sees it, so
+  // the anchor has no `href` until the click has ended.
+  const presses = kind === "OutsideLink" ? ["click", "auxclick"] : [];
+  const hold = () => {
+    anchor.removeAttribute("href");
+    setTimeout(() => {
+      if (outside !== undefined) anchor.setAttribute("href", outside);
+    });
+  };
+  for (const type of presses) anchor.addEventListener(type, hold, true);
   const events = ["click", "auxclick", "keydown"];
   const listener: EventListener = (event) => {
-    if (!event.isTrusted || !activate || !live() || event.defaultPrevented) {
-      return;
-    }
+    if (event.defaultPrevented) return;
     const e = event as MouseEvent | KeyboardEvent;
     if (
       "key" in e
-        ? e.key !== "Enter" || e.repeat
+        ? e.key !== "Enter"
         : e.button !== (e.type === "auxclick" ? 1 : 0)
     ) return;
+    // The browser makes a click from Enter on an anchor that has an `href`.
     event.preventDefault();
+    if (
+      !event.isTrusted || !activate || !live() || ("key" in e && e.repeat)
+    ) return;
     activate(e.metaKey || e.ctrlKey || e.shiftKey || e.type === "auxclick");
   };
   for (const type of events) anchor.addEventListener(type, listener);
   return {
     write(value: unknown) {
       activate = undefined;
+      outside = undefined;
       if (typeof value === "string") {
         if (kind === "InsideLink") {
           if (insideAddress(value)) {
@@ -89,12 +116,16 @@ export function bindLink(
           }
         } else if (outsideUrl(value)) {
           activate = () => options.onOpenExternalUrl?.(value);
+          outside = value;
+          anchor.setAttribute("href", value);
         }
       }
+      if (outside === undefined) anchor.removeAttribute("href");
       show(!!activate);
       return true;
     },
     dispose() {
+      for (const type of presses) anchor.removeEventListener(type, hold, true);
       for (const type of events) anchor.removeEventListener(type, listener);
     },
   };
