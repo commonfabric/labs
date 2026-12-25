@@ -422,17 +422,17 @@ fn stock(
             Some(serde_json::from_str(&encoded).ok()?)
         };
         let mut parts: Vec<(String, Label)> = serde_json::from_str(&text(9)?).ok()?;
+        if !connector {
+            for (_, label) in &mut parts {
+                label.clone_from(&response);
+            }
+        }
         if ceiling.as_ref().is_some_and(|l| l != &response)
             || parts
                 .iter()
                 .any(|(_, part)| !can_write(&part.0, &response.0))
         {
             return None;
-        }
-        if !connector {
-            for (_, label) in &mut parts {
-                label.clone_from(&response);
-            }
         }
         Some(Task {
             parts,
@@ -2068,6 +2068,11 @@ mod stock_tests {
         private.0.confidentiality = vec![vec![Atom::User("Ada".into())]];
         row.insert(9, Value::Text(json!([["do", private]]).to_string()));
         assert!(request(&field, "Ada", "worker", true).is_none());
+        // Another queue cannot state the label of a part, so this is no reason
+        // to leave the request.
+        let request = request(&field, "Ada", "worker", false).unwrap();
+        let parts = request.task.unwrap().parts;
+        assert_eq!(parts, [("do".into(), Label::default())]);
     }
     #[test]
     fn omitted_ceiling_is_valid() {
