@@ -234,7 +234,9 @@ the earlier version. A new list is no problem, because it gets a table of its
 own.
 
 If you remove the created pattern from the source, its instances stay too. The
-pages that refer to them still show them.
+pages that refer to them still show them. If the server cannot load the version
+of an instance, only the place of that instance is unavailable, and the rest of
+the page works.
 
 ```tsx
 // Shown as a compiled pattern.
