@@ -124,9 +124,14 @@ named features.
   space, the instance, the nested patterns, the plan, the template, the row
   and the client's number of an editor to its address, and the reason to the
   message that closes one
-  ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)). Without the
-  feature, an address names an editor in the page's own view and in no part
-  of it, and the server refuses it if a part has an editor at the same hole. The optional `replica` feature covers the fields
+  ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)). With it, one
+  message holds the updates for many editors of the session. It has each
+  update once, with the addresses of the editors that get it, and the
+  updates of an editor are in their order. So a change of a text that a page
+  shows in a thousand editors is one message. Without the feature, a message
+  has one update for one editor, an address names an editor in the page's own
+  view and in no part of it, and the server refuses it if a part has an
+  editor at the same hole. The optional `replica` feature covers the fields
   and the message that [Client replica](30-client-replica.md) adds: a
   hold's kind, an extent, the flag `held`, and `released`. A deployment
   that does not offer it serves every subscription as
