@@ -632,6 +632,30 @@ mod tests {
     }
 
     #[test]
+    fn only_an_import_that_the_space_lacks_is_written() {
+        let mut store = space().store;
+        let import = |bytes: &[u8]| (PlanHash(content_hash(bytes)), bytes.to_vec());
+        let (first, second) = (import(b"first"), import(b"second"));
+        retain_imports(&mut store, vec![first.clone()]).unwrap();
+        let kept = projection::load(&store, GENERATIONS).unwrap();
+
+        let unchanged = store.unchanged();
+        retain_imports(&mut store, vec![first.clone()]).unwrap();
+        assert!(unchanged(&store));
+
+        retain_imports(&mut store, vec![first.clone(), second.clone()]).unwrap();
+        let rows = projection::load(&store, GENERATIONS).unwrap();
+        assert!(
+            rows.keys().eq([first.0.0, second.0.0]
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>())
+        );
+        assert!(rows[&first.0.0] == kept[&first.0.0]);
+        let mismatched = vec![(first.0, second.1)];
+        assert!(retain_imports(&mut store, mismatched).is_err());
+    }
+
+    #[test]
     fn a_release_names_a_compiler_only_for_the_bundle_it_was_compiled_from() {
         let mut space = space();
         let (lineage, plan) = (LineageId([3; 32]), PlanHash([4; 32]));

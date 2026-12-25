@@ -15,7 +15,8 @@ import { storeStatement } from "../src/row/entry.ts";
 
 const instance = "0a".repeat(32);
 const statement = Uint8Array.of(1, 2, 3);
-const guard = { kind: "refused", reason: { class: "guard" } };
+const refused = { kind: "refused", reason: { class: "guard" } };
+const guard = { kind: "rejected", reason: { class: "guard" } };
 
 /** A window of the view that lists delegations, holding one of them. */
 function delegations(bytes: Bytes, revoked: boolean, more = false) {
@@ -116,6 +117,38 @@ describe("storeStatement()", () => {
     expect(sent.length).toBe(1);
   });
 
+  it("sends no delegation again that Home already holds", async () => {
+    const { driver, sent } = home({
+      invoke: [],
+      describe: [{ exports: [] }],
+      read: [delegations(statement, false)],
+    });
+    await storeStatement(
+      driver,
+      instance,
+      "record-delegation",
+      statement,
+      true,
+    );
+    expect(sent.length).toBe(0);
+  });
+
+  it("sends a delegation again that Home does not hold", async () => {
+    const { driver, sent } = home({
+      invoke: [{ kind: "committed" }],
+      describe: [{ exports: [] }],
+      read: [delegations(Uint8Array.of(9), false)],
+    });
+    await storeStatement(
+      driver,
+      instance,
+      "record-delegation",
+      statement,
+      true,
+    );
+    expect(sent.length).toBe(1);
+  });
+
   it("throws if Home holds another delegation or has revoked this one", async () => {
     for (
       const held of [
@@ -130,12 +163,12 @@ describe("storeStatement()", () => {
       });
       await expect(
         storeStatement(driver, instance, "record-delegation", statement),
-      ).rejects.toThrow("Space action refused");
+      ).rejects.toThrow("Space action rejected");
     }
   });
 
   it("throws after one attempt at a revocation that is refused", async () => {
-    const { driver, sent } = home({ invoke: [guard] });
+    const { driver, sent } = home({ invoke: [refused] });
     await expect(
       storeStatement(driver, instance, "revoke-delegation", statement),
     ).rejects.toThrow("Space action refused");
