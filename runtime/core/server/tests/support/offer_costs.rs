@@ -1,6 +1,6 @@
 //! Measures a chat by the number of pattern offers that it stores. The program
 //! is for a comparison of two versions of the server and runs only when asked:
-//! `CASE` is `copies` or `distinct`, `SIZES` lists the numbers of offers, and
+//! `CASE` is `plain`, `copies` or `distinct`, `SIZES` lists the numbers of offers, and
 //! `CF_WORK_LOG` names the file for the store's own counts.
 
 use super::{
@@ -45,6 +45,18 @@ const install = handler<{name:string;copy:boolean;home:number;from:number;to:num
         if (a===undefined) throw new Error("Missing team.");
         s.chat.install({name, copy, kind:Banner.bind({home:h.team,away:a.team}), form:Reply.bind({home:h.team,away:a.team})});
     }
+});
+export const Page = pattern((s:PatternState<State>)=>({add:add(s),install:install(s)}));
+"#;
+
+/// Offers the same two patterns without a bound team.
+const PLAIN: &str = r#"
+type State = {chat:InstanceRef<{install:Verb<Offered>}>;teams:Default<{team:InstanceRef<Team>}[],[]>};
+const Banner = pattern((_:PatternState<{}>)=>({title:"T0",[UI]:<b>T0</b>}));
+const Reply = pattern((_:PatternState<{done:Verb<void>}>)=>({title:"T0",[UI]:<i>T0</i>}));
+const add = handler<{team:InstanceRef<Team>},State>(({team},s)=>{s.teams.push({team});});
+const install = handler<{name:string;copy:boolean;home:number;from:number;to:number},State>(({name,copy,from,to},s)=>{
+    for (let i = from; i < to; i++) s.chat.install({name, copy, kind:Banner, form:Reply});
 });
 export const Page = pattern((s:PatternState<State>)=>({add:add(s),install:install(s)}));
 "#;
@@ -231,7 +243,10 @@ fn number(n: usize) -> Argument {
 /// Opens the page of the chat. Returns the connection, the time and size of the
 /// first message, and the message.
 async fn page(url: &str, app: Space, view: u32) -> (Socket, (Duration, usize), Vec<u8>) {
-    let mut tab = socket::authenticate_url(url.into(), 1).await;
+    // A browser lets the server name a part that it already has.
+    let understands = vec!["base".into(), "mount-reuse".into()];
+    let browser = socket::browser();
+    let (mut tab, _) = socket::open_with_features(url.into(), 1, browser, None, understands).await;
     let ClientMessage::Subscribe(mut request) =
         ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap()
     else {
@@ -283,7 +298,7 @@ async fn offer_costs() {
     let set = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("Set {name}."));
     let case = set("CASE");
     let copies = match case.as_str() {
-        "copies" => true,
+        "plain" | "copies" => true,
         "distinct" => false,
         _ => panic!("{case}"),
     };
@@ -301,8 +316,9 @@ async fn offer_costs() {
     let mut owner = server.connect(1).await;
     let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
     let source = |text: &str| format!("{TYPES}{text}");
+    let installs = if case == "plain" { PLAIN } else { INSTALLER };
     let team = pattern(&mut owner, space, &source(TEAM), 1).await;
-    let installer = pattern(&mut owner, space, &source(INSTALLER), 2).await;
+    let installer = pattern(&mut owner, space, &source(installs), 2).await;
     let lock = pattern(&mut owner, space, &source(CHAT), 3).await;
     let chat = instance(&mut owner, space, &lock, 4, &[]).await;
     let bindings = [("chat", Value::Ref(chat.1))];

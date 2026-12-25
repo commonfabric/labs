@@ -30,8 +30,10 @@ printf '\n#[path = "support/offer_costs.rs"]\nmod offer_costs;\n' >> server/test
 build base
 git checkout --quiet --force "$HEAD"
 
-for _ in 1 2; do
-  run new copies "1 100 1000"
-  run base copies "1 100 1000"
+for case in plain copies; do
+  for _ in 1 2; do
+    run new "$case" "1 100 1000"
+    run base "$case" "1 100 1000"
+  done
 done
 run new distinct "1 100 1000"
