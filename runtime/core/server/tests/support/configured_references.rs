@@ -487,9 +487,10 @@ async fn an_offer_shows_fields_of_the_instances_it_gets() {
             (
                 "Banner = pattern((s:PatternState<{team:InstanceRef<Team>}>)",
                 "Host = pattern((s:PatternState<{host:InstanceRef<Team>}>)=>({[UI]:<i>{s.host.name+\" hosts\"}</i>}));
+const Plays = pattern((s:PatternState<{team:InstanceRef<Team>}>)=>({[UI]:<u>{s.team.name+\" plays\"}</u>}));
 const Banner = pattern((s:PatternState<{team:InstanceRef<Team>;host:InstanceRef<Team>}>)",
             ),
-            ("<b>{s.team}</b>", "<b>{s.team.name}<Host host={s.host}/></b>"),
+            ("<b>{s.team}</b>", "<b>{s.team.name}<Host host={s.host}/><Plays team={s.team}/></b>"),
         ],
     );
     let chat = changed(
@@ -520,11 +521,22 @@ const Banner = pattern((s:PatternState<{team:InstanceRef<Team>;host:InstanceRef<
         room.offer(installer, name, other).await;
     }
     let (mut tab, render) = Tab::open(&room.server, "the chat", app, &lock).await;
-    let texts = ["one", "copy", "two", "Greens", "Whites", "Reds hosts"];
+    // Each offer has a part of its own source that shows the team of that offer.
+    let texts = [
+        "one",
+        "copy",
+        "two",
+        "Greens plays",
+        "Whites plays",
+        "Reds hosts",
+    ];
     let shown = texts.map(|text| times(&render, text));
     assert_eq!(shown, [1, 1, 1, 2, 1, 3]);
     // An open page shows the new value of a field.
-    for (team, name, text) in [(greens, "Golds", "Golds"), (host, "Blacks", "Blacks hosts")] {
+    for (team, name, text) in [
+        (greens, "Golds", "Golds plays"),
+        (host, "Blacks", "Blacks hosts"),
+    ] {
         let n = room.next();
         let to = vec![("to", Argument::Text(name.into()))];
         call(&mut room.owner, team, "rename", n, to).await;
@@ -532,7 +544,14 @@ const Banner = pattern((s:PatternState<{team:InstanceRef<Team>;host:InstanceRef<
     }
     // Only the offer that needs the removed instance shows nothing.
     room.remove(whites).await;
-    let texts = ["one", "copy", "two", "Golds", "Whites", "Blacks hosts"];
+    let texts = [
+        "one",
+        "copy",
+        "two",
+        "Golds plays",
+        "Whites",
+        "Blacks hosts",
+    ];
     assert_eq!(room.page(&texts).await, [1, 1, 1, 2, 0, 2]);
 }
 
@@ -938,6 +957,7 @@ async fn a_private_offer_is_painted_only_for_its_reader() {
     let ServerMessage::Refusal(page) = page else {
         panic!("{page:?}")
     };
+    // This is today's rule for a page that shows a private value without a guard.
     assert_eq!(page.reason, Refusal::NotFound);
     let names = lock.views.active["entry#Page.names"];
     let names = rows(&mut reader, *app, names, None).await;
