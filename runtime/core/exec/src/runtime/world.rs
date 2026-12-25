@@ -333,10 +333,11 @@ impl Unwritten {
         })
     }
 
-    /// Takes over what `other` knows about a row that both have.
-    pub(crate) fn copy(&mut self, other: &Self, key: &RowKey) {
-        if let Some(fields) = other.0.get(key) {
-            self.0.insert(key.clone(), fields.clone());
+    /// Takes over what `other` knows about its row `from`, for the copy of that
+    /// row that this world holds as `to`.
+    pub(crate) fn copy(&mut self, other: &Self, from: &RowKey, to: &RowKey) {
+        if let Some(fields) = other.0.get(from) {
+            self.0.insert(to.clone(), fields.clone());
         }
     }
 

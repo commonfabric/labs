@@ -357,6 +357,8 @@ pub(super) struct Library<'a> {
     support: crate::runtime::RowTable<Row>,
     unwritten: crate::runtime::Unwritten,
     members: crate::runtime::RowTable<Row>,
+    /// What `unwritten` is for `support`, for the rows in `members`.
+    unwritten_members: crate::runtime::Unwritten,
     minimum: PlanTable<(InterfaceId, Id), (ExportFieldId, Datum)>,
     pages: Vec<Page>,
     count: Cell<usize>,
@@ -368,7 +370,7 @@ pub(super) struct Library<'a> {
 fn mark_shown(
     world: &World,
     plan: &ExecutablePlan,
-    key: &RowKey,
+    key: &crate::RowKey,
     row: &Row,
     unwritten: &mut crate::runtime::Unwritten,
     labels: &LabelDictionary,
@@ -487,14 +489,18 @@ impl<'a> Library<'a> {
             bases.insert(hash, base);
         }
         let mut members = crate::runtime::RowTable::default();
+        let mut unwritten_members = crate::runtime::Unwritten::default();
         for (key, row) in image.values().flat_map(|o| &o.members) {
             let hash = policy.members.get(&key.id).ok_or(Refusal::Missing)?;
             let installed = core.plans.get(hash).ok_or(Refusal::Missing)?;
             let verified = installed.verified();
-            members.insert(
-                key.clone(),
-                views::restore_row(verified.executable(), key, row, request, labels)?,
-            );
+            let plan = verified.executable();
+            let row = views::restore_row(plan, key, row, request, labels)?;
+            // A mount of a plan without a base fails with the base's own refusal.
+            if let Some(Ok(world)) = bases.get(hash) {
+                mark_shown(world, plan, key, &row, &mut unwritten_members, labels)?;
+            }
+            members.insert(key.clone(), row);
         }
         let parent = evaluator.plan();
         let mut support = views::restore_support(parent, image, request, labels)?;
@@ -572,6 +578,7 @@ impl<'a> Library<'a> {
             support,
             unwritten,
             members,
+            unwritten_members,
             plans: &core.plans,
             policy,
             request,
@@ -726,7 +733,7 @@ impl render::Snapshot for Library<'_> {
                     pending.push(value);
                 }
                 world.rows.insert(key.clone(), row.clone());
-                world.unwritten.copy(&self.unwritten, key);
+                world.unwritten.copy(&self.unwritten, key, key);
             }
             for child in value.children() {
                 pending.push(child);
@@ -760,12 +767,13 @@ impl render::Snapshot for Library<'_> {
                     field.relation,
                     self.policy.partition,
                 );
+                let member = crate::RowKey {
+                    relation: field.relation,
+                    id: collection,
+                };
                 let live =
                     if matches!(key, ChildKey::Member { .. }) && def.scope != Scope::PerSession {
-                        self.members.get(&crate::RowKey {
-                            relation: field.relation,
-                            id: collection,
-                        })
+                        self.members.get(&member)
                     } else {
                         None
                     };
@@ -778,11 +786,9 @@ impl render::Snapshot for Library<'_> {
                         }),
                     );
                 }
-                let mut unwritten = std::mem::take(&mut world.unwritten);
-                if let Some(live) = live {
-                    mark_shown(&world, plan, &row, live, &mut unwritten, labels)?;
+                if live.is_some() {
+                    world.unwritten.copy(&self.unwritten_members, &member, &row);
                 }
-                world.unwritten = unwritten;
                 let current = world.rows.get_mut(&row).ok_or(Refusal::Missing)?;
                 if live.is_none()
                     && let Some(c) = column.default
