@@ -7,6 +7,35 @@ fn null() -> Json {
     json!({ "\0null": null })
 }
 
+/// Gives a value, and all that it holds, one label.
+fn relabel(datum: &mut Datum, label: &TimedLabel) {
+    let each = |child: &mut Datum| relabel(child, label);
+    match std::rc::Rc::make_mut(&mut datum.value) {
+        Value::Record(fields) => fields.values_mut().for_each(each),
+        Value::Object(fields) => fields.iter_mut().for_each(|(_, value)| each(value)),
+        Value::Array(items) | Value::Set(items) => items.iter_mut().for_each(each),
+        Value::Map(entries) => entries.iter_mut().for_each(|(key, value)| {
+            each(key);
+            each(value);
+        }),
+        Value::Some(inner) | Value::Union { payload: inner, .. } => each(inner),
+        Value::Reference(commonfabric_core_exec::Reference::Pattern { bindings, .. }) => {
+            bindings.values_mut().for_each(each);
+        }
+        _ => {}
+    }
+    datum.label = label.clone();
+}
+
+/// The arguments of an event that a page sends. The server gives all of them
+/// the label of what the person of the page supplies, also those that the page
+/// showed under another label.
+pub(super) fn supplied(fields: PlanTable<u32, Datum>, label: &TimedLabel) -> Datum {
+    let mut arguments = Datum::new(Value::Record(fields), label.clone());
+    relabel(&mut arguments, label);
+    arguments
+}
+
 pub(super) fn evaluate(
     e: &Expr,
     space: &[u8; 32],
