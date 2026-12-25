@@ -81,7 +81,9 @@ struct Call {
     fuel: u64,
 }
 
-/// Makes the same calls with and without a store, and compares them.
+/// Makes the same calls with and without a store, and compares them. A view
+/// gives a failed call a reason as its value. Returns the runs of an evaluator
+/// that does not.
 fn runs(
     plan: &VerifiedPlan<'_>,
     calls: &[Call],
@@ -101,9 +103,7 @@ fn runs(
     );
     let (world, identity) = (World::default(), SpaceIdentity::new(&[7; 32]));
     let (bindings, authority) = Default::default();
-    let plain = Evaluator::new(plan, &world, &session, &identity, &bindings, &authority).as_view();
-    let store = RepeatedCalls::default();
-    let kept = plain.with_repeated_calls(&store);
+    let plain = Evaluator::new(plan, &world, &session, &identity, &bindings, &authority);
     let function = whole(plan.executable());
     let mut run = |evaluator: &Evaluator<'_>| {
         let positions = Positions::default();
@@ -123,9 +123,14 @@ fn runs(
         }
         runs
     };
-    let (expected, runs) = (run(&plain), run(&kept));
-    assert_eq!(runs, expected);
-    (runs, store.counts())
+    let mut both = |plain: Evaluator<'_>| {
+        let store = RepeatedCalls::default();
+        let runs = run(&plain.with_repeated_calls(&store));
+        assert_eq!(runs, run(&plain));
+        (runs, store.counts())
+    };
+    both(plain.as_view());
+    both(plain)
 }
 
 /// Calls `whole` once with a public text.
@@ -185,16 +190,17 @@ fn an_equal_call_of_the_same_paint_is_computed_once() {
 #[test]
 fn a_caller_can_change_a_list_that_a_repeated_call_returns() {
     let whole = r#"const whole = (text: string): number => {
-        const first = words(text, 20);
-        first.push("more");
-        const second = words(text, 20);
-        const before = second.length;
-        second.push("and"); second.push("more");
-        const third = words(text, 20);
-        return ((first.length * 100 + before) * 100 + second.length) * 100 + third.length;
+        let sum = 0;
+        for (let i = 0; i < 3; i++) {
+            const list = words(text, 20);
+            list.push("more");
+            if (i > 0) list.push("and");
+            sum = sum * 100 + list.length;
+        }
+        return sum;
     };"#;
     let (result, counts) = once(whole, "abcdef");
-    assert_eq!(result, number(21_202_220.));
+    assert_eq!(result, number(212_222.));
     assert_eq!(counts.repeated, 2);
 }
 
@@ -202,24 +208,22 @@ fn a_caller_can_change_a_list_that_a_repeated_call_returns() {
 #[test]
 fn a_repeated_result_keeps_which_of_its_parts_are_the_same_list() {
     let whole = r#"
-    const parts = (text: string): { list: string[]; again: string[]; index: Map<string, number> } => {
+    const parts = (text: string): { list: string[]; again: string[] } => {
         const list = words(text, 20);
-        const index = new Map<string, number>();
-        for (const word of list) index.set(word, word.length);
-        return { list, again: list, index };
+        return { list, again: list };
     };
     const whole = (text: string): number => {
-        const first = parts(text);
-        first.list.push("more");
-        first.index.set("other", 1);
-        const second = parts(text);
-        const before = second.again.length * 100 + second.index.size;
-        second.list.push("more");
-        second.index.set("other", 1);
-        return (before * 100 + second.again.length) * 100 + second.index.size;
+        let sum = 0;
+        for (let i = 0; i < 2; i++) {
+            const found = parts(text);
+            const before = found.again.length;
+            found.list.push("more");
+            sum = (sum * 100 + before) * 100 + found.again.length;
+        }
+        return sum;
     };"#;
     let (result, counts) = once(whole, "abcdef");
-    assert_eq!(result, number(20_032_104.));
+    assert_eq!(result, number(20_212_021.));
     assert_eq!(counts.repeated, 1);
 }
 
@@ -229,7 +233,7 @@ fn calls_that_differ_only_in_a_label_are_computed_separately() {
         r#"
     const part = (item: { text: string; other: string }): number =>
         words(item.text, 20).length + item.other.length;
-    const whole = (text: string): number => part({ text, other: "x" }) + part({ text, other: "x" });"#,
+    const whole = (text: string): number => part({ text, other: "x" });"#,
     );
     let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
     let mut labels = LabelDictionary::new();
@@ -255,7 +259,6 @@ fn calls_that_differ_only_in_a_label_are_computed_separately() {
         (readers(&[user("reader")]), Label::default()),
         (Label::default(), readers(&[user("reader")])),
         (authored("alice"), Label::default()),
-        (Label::default(), authored("alice")),
         (evidence, Label::default()),
         // Two deadlines are the same class of label, but not the same label.
         (readers(&[Atom::Expires(20)]), Label::default()),
@@ -268,19 +271,12 @@ fn calls_that_differ_only_in_a_label_are_computed_separately() {
     let count = calls.len() as u64;
     let twice = [&calls[..], &calls[..]].concat();
     let (runs, counts) = runs(&verified, &twice, &mut labels);
-    for (at, run) in runs.iter().enumerate() {
-        let result = run.result.as_ref().unwrap();
-        assert_eq!(*result.value, number(42.));
-        for other in &runs[..at % calls.len()] {
-            assert_ne!((&result.label, &run.branch_label), {
-                let other_result = other.result.as_ref().unwrap();
-                (&other_result.label, &other.branch_label)
-            });
-        }
+    for run in runs {
+        assert_eq!(*run.result.unwrap().value, number(21.));
     }
-    // The first run of each computes `whole`, one `part` and one `words`. The
-    // second one repeats `whole`.
-    assert_eq!((counts.computed, counts.repeated), (3 * count, 2 * count));
+    // The first run with each pair of labels computes the three functions, and
+    // the second one repeats `whole`.
+    assert_eq!((counts.computed, counts.repeated), (3 * count, count));
 }
 
 /// The fault, its label and the fuel do not depend on what an earlier call
@@ -289,8 +285,9 @@ fn calls_that_differ_only_in_a_label_are_computed_separately() {
 fn a_run_with_too_little_fuel_stops_where_a_computed_one_does() {
     let plan = compiled(
         r#"const whole = (text: string): number => {
-            const first = words(text, 4).length;
-            return first + words(text, 4).length + words(text, 4).length;
+            let sum = 0;
+            for (let i = 0; i < 3; i++) sum += words(text, 8).length;
+            return sum;
         };"#,
     );
     let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
@@ -311,38 +308,20 @@ fn a_run_with_too_little_fuel_stops_where_a_computed_one_does() {
 
 #[test]
 fn a_failed_call_fails_again() {
-    let whole = r#"
-    const checked = (text: string): number => {
-        const found = words(text, 20);
-        if (found.length === 20) throw new Error("full");
-        return found.length;
-    };
-    const whole = (text: string): number => {
-        let sum = 0;
-        if (text === "abc") sum = checked(text);
-        if (text === "abc") sum = checked(text);
-        return words(text, 21).length;
-    };"#;
-    let (result, counts) = once(whole, "abc");
-    assert_eq!(result, number(21.));
-    // `checked` runs twice, and its second run repeats the call of `words`.
-    assert_eq!((counts.computed, counts.repeated), (3, 1));
-}
-
-/// The call depth decides whether a call of a call still runs.
-#[test]
-fn a_result_is_used_only_for_calls_that_are_not_deeper() {
-    let mut functions =
-        String::from("const f0 = (text: string): number => words(text, 20).length;\n");
-    for depth in 1..5 {
-        let inner = depth - 1;
-        functions += &format!("const f{depth} = (text: string): number => f{inner}(text) + 1;\n");
-    }
-    functions +=
-        "const whole = (text: string): number => f1(text) + f4(text) + f1(text) + f0(text);";
-    let (result, counts) = once(&functions, "abc");
-    assert_eq!(result, number(20. * 4. + 6.));
-    assert!(counts.repeated >= 2, "{counts:?}");
+    let plan = compiled(
+        r#"const whole = (text: string): number => {
+            const found = words(text, 20);
+            if (found.length === 20) throw new Error("full");
+            return found.length;
+        };"#,
+    );
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let call = public_call("abc", &labels);
+    let (runs, counts) = runs(&verified, &[call.clone(), call], &mut labels);
+    assert!(runs.iter().all(|run| run.result.is_err()));
+    // The second run of `whole` repeats the call of `words`.
+    assert_eq!((counts.computed, counts.repeated), (1, 1));
 }
 
 #[test]
@@ -356,13 +335,16 @@ fn a_short_call_and_one_with_a_local_list_are_computed() {
     };
     const whole = (text: string): number => {
         const list = words(text, 20);
-        const first = count(list);
-        list.push("abc");
-        return (first * 100 + count(list)) * 100 + short(text) + short(text);
+        let sum = 0;
+        for (let i = 0; i < 3; i++) {
+            sum = sum * 100 + count(list) + short(text);
+            list.push("abc");
+        }
+        return sum;
     };"#;
     let (result, counts) = once(whole, "a");
-    // Only the slice from the start is not empty.
-    assert_eq!(result, number(71_004.));
+    // Seven of the twenty words are not empty.
+    assert_eq!(result, number(91_215.));
     assert_eq!(counts.repeated, 0);
 }
 

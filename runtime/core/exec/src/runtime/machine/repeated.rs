@@ -38,7 +38,8 @@ const MAX_KEPT_BYTES: usize = 64 * 1024 * 1024;
 const ENTRY_BYTES: usize = 1024;
 
 /// The calls that one paint of one session has computed. An evaluator with this
-/// store uses their results again.
+/// store uses their results again. The compiler makes a copy of a function for
+/// each place that calls it, and the calls of two copies are not compared.
 #[derive(Default)]
 pub struct RepeatedCalls {
     plans: RefCell<HashMap<PlanHash, Rc<Calls>>>,
@@ -110,16 +111,10 @@ impl Calls {
     fn keep(&self, known: &mut Function, hash: u64, kept: Kept) {
         let bytes = self.totals.bytes.get() + ENTRY_BYTES + kept.outcome.allocated;
         let entries = known.kept.entry(hash).or_default();
-        let equal = |other: &Rc<Kept>| {
-            other.start == kept.start && other.args.iter().zip(&kept.args).all(|(a, b)| same(a, b))
-        };
-        match entries.iter().position(equal) {
-            // The result of a deeper call can be used at both depths.
-            Some(at) if entries[at].calls < kept.calls => entries[at] = Rc::new(kept),
-            None if entries.len() < MAX_LABELS => entries.push(Rc::new(kept)),
-            _ => return,
+        if entries.len() < MAX_LABELS {
+            entries.push(Rc::new(kept));
+            self.totals.bytes.set(bytes);
         }
-        self.totals.bytes.set(bytes);
     }
 }
 
@@ -135,6 +130,8 @@ struct Function {
 #[derive(Clone, Eq, PartialEq)]
 struct Start {
     branch: Option<TimedLabel>,
+    /// The depth of the call, which has a limit.
+    calls: usize,
     isolated: bool,
     /// A failure ends within the function that a query or a view calls, and
     /// not within one that it calls in turn.
@@ -162,8 +159,6 @@ struct Kept {
     /// Holding the arguments prevents reuse of the addresses that `same`
     /// compares.
     args: Vec<Datum>,
-    /// The depth of the call. A deeper one could reach a limit.
-    calls: usize,
     result: Datum,
     /// Holds the collections that `result` is an alias of.
     _cells: Vec<Collection>,
@@ -209,12 +204,12 @@ impl Machine<'_, '_, '_> {
         };
         let start = Start {
             branch: self.branch.clone(),
+            calls,
             isolated: self.isolated,
             outermost: calls == self.environment.depth,
             positions: self.positions.is_some(),
         };
         if let Some(kept) = store.find(function, hash, &start, &args)
-            && calls <= kept.calls
             && fuel >= kept.outcome.fuel
             && self.allocated + kept.outcome.allocated <= MAX_VALUE_BYTES
             && let Some((result, cells)) = Copies::of(&kept.result, usize::MAX)
@@ -250,7 +245,6 @@ impl Machine<'_, '_, '_> {
             let kept = Kept {
                 start,
                 args: given,
-                calls,
                 result: copy,
                 _cells: cells,
                 outcome,
