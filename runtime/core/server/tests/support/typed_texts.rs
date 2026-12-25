@@ -78,11 +78,12 @@ impl<'a> Open<'a> {
         socket::subscription(socket.await, space, instance, false, self.view).await
     }
 
-    /// Types `text` into the control that `handler` listens to.
-    async fn send(&self, page: &mut Socket, handler: &str, text: &str, n: u8) {
+    /// The event of typing `text` into the control that `handler` listens to.
+    fn typed(&self, page: &Socket, handler: &str, text: &str, n: u8) -> ClientMessage {
         use commonfabric_core_exec::Value as V;
         let public = commonfabric_core_kernel::LabelDictionary::new().public();
         let mut input = socket::browser_event(page, 10, self.plan, &[n; 32]);
+        input.instance = self.app.1.to_vec();
         input.handler = HandlerId(self.lock.handlers.active[handler]);
         input.arguments = [(0, Datum::new(V::Text(text.into()), public))].into();
         let bytes = commonfabric_core_abi::Core::encode_event(&input).unwrap();
@@ -90,7 +91,11 @@ impl<'a> Open<'a> {
             panic!("Expected an event")
         };
         event.space = self.app.0.to_vec();
-        let bytes = ClientMessage::Event(event).encode().unwrap();
+        ClientMessage::Event(event)
+    }
+
+    async fn send(&self, page: &mut Socket, handler: &str, text: &str, n: u8) {
+        let bytes = self.typed(page, handler, text, n).encode().unwrap();
         page.send(Message::Binary(bytes.into())).await.unwrap();
     }
 
@@ -121,19 +126,21 @@ impl<'a> Open<'a> {
     }
 }
 
+async fn instantiate_page(server: &Server) -> (FrameMessage, PlanLock, Space) {
+    let source = PAGE
+        .replace("ONE", &did(&id(1)))
+        .replace("TWO", &did(&id(2)));
+    let modules = [("main.tsx", &*source)];
+    instantiate_bound_root(server, "main.tsx", &modules, |_| Default::default()).await
+}
+
 /// Each handler stores the address in a field with labels of its own. The space
 /// has no class for them before the first event.
 #[tokio::test]
 async fn t_label_42_a_typed_address_opens_whatever_the_limits_of_its_field() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let source = PAGE
-        .replace("ONE", &did(&id(1)))
-        .replace("TWO", &did(&id(2)));
-    let created = instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &source)], |_| {
-        Default::default()
-    })
-    .await;
+    let created = instantiate_page(&server).await;
     let open = Open::new(&server, &created, "entry#Page.[UI]").await;
     let (mut page, _) = open.show(1).await;
     for (n, handler) in [(1, "entry#share"), (3, "entry#sign"), (5, "entry#note")] {
@@ -157,6 +164,39 @@ async fn t_label_42_a_typed_address_opens_whatever_the_limits_of_its_field() {
     call(&mut caller, open.app, "share", 7, vec![("value", argument)]).await;
     open.check(1, url, false).await;
     drop((page, caller));
+    server.stop().await;
+}
+
+/// A branch adds no class to the space, so it drops the mark of the address.
+#[tokio::test]
+async fn t_label_42_an_address_typed_on_a_branch_is_stored_and_stays_closed_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let created = instantiate_page(&server).await;
+    let open = Open::new(&server, &created, "entry#Page.[UI]").await;
+    let space = created.2;
+    let file = sharded_path(&dir.path().join("directory/data"), space.0).join("space.sqlite");
+    let read = commonfabric_core_store::binding::ParkedRead::open(file).unwrap();
+    let mut owner = server.connect(1).await;
+    let at = one(read.head().batch.to_le_bytes());
+    let fork = invoke(&mut owner, event(space, 9, SpaceVerbId::Branch, at, None)).await;
+    let Value::Bytes(branch) = result(&fork) else {
+        panic!("{fork:?}")
+    };
+    let branch = Some(u64::from_le_bytes(branch.as_slice().try_into().unwrap()));
+
+    let url = "https://example.org/on-a-branch";
+    let typed = open.typed(&owner, "entry#share", url, 1);
+    let reply = exchange(&mut owner, typed.encode_scoped(branch).unwrap()).await;
+    let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert_eq!(result(&reply), &Value::Unit);
+    for (branch, stored) in [(branch, true), (None, false)] {
+        let shown = read_bytes(&mut owner, open.app, open.view, vec![], branch).await;
+        assert_eq!(contains_value(&shown, Value::text(&url.into())), stored);
+        let link = Value::Opaque(url.as_bytes().to_vec());
+        assert!(!contains_value(&shown, link));
+    }
+    drop(owner);
     server.stop().await;
 }
 
