@@ -878,8 +878,8 @@ server's durable store (DATA-24).
   that succeeds this way and that fails without the lists, and the new value
   also takes the labels of what decided that the query has a result. Every other
   expression keeps the server's value. This does not reach rows that the server
-  computed for another list, nor the views of embedded instances, so an
-  expression there finds the session-scope list empty.
+  computed for another list, nor a list that an embedded pattern gets as an
+  input, so an expression there finds the session-scope list empty.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the

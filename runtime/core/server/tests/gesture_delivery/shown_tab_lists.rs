@@ -161,3 +161,35 @@ async fn an_expression_over_the_tab_and_the_space_shows_the_values_of_the_space_
         app.shutdown().await;
     }
 }
+
+/// Another part of the page reads stored rows.
+#[tokio::test]
+async fn an_embedded_pattern_shows_the_rows_of_its_own_list() {
+    let source = r#"
+import { type Default, generateText, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Guest { name: string }
+interface Topic { title: string }
+interface Party { guests: PerSession<Default<Guest[], []>> }
+const add = handler<void, Party>((_, s) => { s.guests.push({ name: "Ana" }); });
+const Guests = pattern((s: PatternState<Party>) => ({ [UI]: <section>
+  <button onClick={add(s)}>Add</button>
+  <p>{s.guests.length} guests</p>{s.guests.map((guest) => <i>{guest.name}</i>)}
+</section> }));
+interface State { topics: Default<Topic[], []> }
+const file = handler<void, State>((_, s) => { s.topics.push({ title: "Lunch" }); });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={file(s)}>File</button><Guests />
+  {s.topics.map((topic) => <b>{topic.title}</b>)}ANSWER
+</main> }));"#;
+    for answer in ["", r#"{generateText({ prompt: "" }).result ?? "idle"}"#] {
+        let plan = compile(&source.replace("ANSWER", answer));
+        let mut app = Harness::install(plan, &[1, 1]).await;
+        app.fire(0, click("Add")).await;
+        app.fire(0, click("File")).await;
+        assert_eq!(texts(app.view(0), "p"), ["1 guests"]);
+        assert_eq!(texts(app.view(0), "i"), ["Ana"]);
+        app.shows(1, "Lunch").await;
+        assert_eq!(texts(app.view(1), "p"), ["0 guests"]);
+        app.shutdown().await;
+    }
+}
