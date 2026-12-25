@@ -82,8 +82,8 @@ export async function checkBundle(survey: "home" | "fabrichat") {
 }
 
 /**
- * Builds in a fresh directory with a new space, browser process and profile. With
- * `opened`, another browser has opened the page before.
+ * Builds in a fresh directory with a new space, browser process and profile. Another
+ * browser opens the page for `before`, if there is one.
  */
 export async function openScreen(
   workload: keyof typeof workloads,
@@ -92,7 +92,10 @@ export async function openScreen(
     origin: string,
     committed: Promise<void>,
   ) => Promise<void>,
-  { redaction = false, opened = false } = {},
+  { redaction = false, before }: {
+    redaction?: boolean;
+    before?: (page: Page) => Promise<void>;
+  } = {},
 ) {
   const dir = await Deno.makeTempDir();
   const [path, bootstrap, text] = workloads[workload];
@@ -124,10 +127,11 @@ export async function openScreen(
     );
     try {
       const origin = await ready.promise;
-      if (opened) {
+      if (before) {
         await chrome(async (page) => {
           await page.goto(origin + "/?viewer=0");
           await page.locator("body[data-ready]").waitFor({ state: "attached" });
+          await before(page);
         });
       }
       const secret = crypto.randomUUID();
@@ -276,23 +280,29 @@ export async function openScreen(
   }
 }
 
+/** Reads the sizes and times of the page's launch, and prints them after `name`. */
+async function launchSample(page: Page, name: string) {
+  const entry = await page.workers()[0].evaluate(() => {
+    const marks = performance.getEntriesByName("row-first-entry", "mark");
+    if (marks.length !== 1) throw new Error("Expected one first core entry");
+    return performance.timeOrigin + marks[0].startTime;
+  });
+  const sample = await page.evaluate(networkSample, entry);
+  console.log(name, JSON.stringify(sample));
+  return sample;
+}
+
 /**
  * Checks the actual single-response launch through worker takeover. The first page
- * that Chrome opens on a machine starts several times slower than the next ones,
- * which says nothing about the page, so that one is not measured.
+ * that Chrome opens on a machine can start several times slower than the next ones.
+ * Its times are printed, and those of the next launch have to meet the budget.
  */
 export async function measure(
   workload: "Lunch Poll" | "Topics",
   strictWasm: boolean,
 ) {
   await openScreen(workload, async (page) => {
-    const entry = await page.workers()[0].evaluate(() => {
-      const marks = performance.getEntriesByName("row-first-entry", "mark");
-      if (marks.length !== 1) throw new Error("Expected one first core entry");
-      return performance.timeOrigin + marks[0].startTime;
-    });
-    const sample = await page.evaluate(networkSample, entry);
-    console.log(workload, JSON.stringify(sample));
+    const sample = await launchSample(page, workload);
     expect(sample.subresources).toBe(0);
     expect(sample.transfer).toBeGreaterThanOrEqual(sample.navigation);
     expect(sample.workerTransfer).toBeGreaterThan(sample.decodedWasm);
@@ -308,7 +318,11 @@ export async function measure(
       ? "ci"
       : "local";
     checkBudget(sample, strictWasm, environment);
-  }, { opened: true });
+  }, {
+    before: async (page) => {
+      await launchSample(page, workload + ", first launch");
+    },
+  });
 }
 
 if (import.meta.main) {
