@@ -1559,8 +1559,10 @@ impl Execution<'_> {
             // alone. The reader gets portable labels, and no class number.
             let principal = did(&actor.0);
             for definition in plan.policies.values() {
-                let shape = crate::exec_core::audience(definition, &principal, &roles).ok()?;
-                store.stage_class(&shape.try_into().ok()?).ok()?;
+                // The step that binds the policies refuses one without readers.
+                if let Ok(shape) = crate::exec_core::audience(definition, &principal, &roles) {
+                    store.stage_class(&shape.try_into().ok()?).ok()?;
+                }
             }
         }
         if uses_roles {
