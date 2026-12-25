@@ -2734,7 +2734,7 @@ fn add_answered_request(file: &Path, instance: [u8; 32]) -> [u8; 32] {
     db.execute(
         "INSERT INTO outbox(idempotency_key,batch,sink,payload,digest,label,principal,
             expires_at_ms,state,enqueued_at_ms,repeatable,binding)
-         VALUES(?,1,zeroblob(32),x'007072697661746520776f726473',zeroblob(32),?,?,?,3,1,0,?)",
+         VALUES(?,1,zeroblob(32),x'007072697661746520776f726473',zeroblob(32),?,?,?,1,1,0,?)",
         rusqlite::params![
             request,
             class,
@@ -2744,6 +2744,12 @@ fn add_answered_request(file: &Path, instance: [u8; 32]) -> [u8; 32] {
         ],
     )
     .unwrap();
+    drop(db);
+    let mut store = Store::open(file).unwrap();
+    assert!(store.write(|w| w.open_lease(request)).unwrap());
+    drop(store);
+    let db = rusqlite::Connection::open(file).unwrap();
+    db.execute("UPDATE outbox SET state=3", []).unwrap();
     db.execute(
         "INSERT INTO outbox_responses VALUES(?,900000,?,?)",
         rusqlite::params![
@@ -2753,9 +2759,6 @@ fn add_answered_request(file: &Path, instance: [u8; 32]) -> [u8; 32] {
         ],
     )
     .unwrap();
-    drop(db);
-    let mut store = Store::open(file).unwrap();
-    store.write(|w| w.open_lease(request)).unwrap();
     request
 }
 
@@ -2797,7 +2800,7 @@ async fn a_removed_request_is_acknowledged_after_the_write_permit() {
     );
     let db = rusqlite::Connection::open(host.database(10)).unwrap();
     let left = db.query_row(
-        "SELECT (SELECT count(*) FROM outbox_leases),length(payload),
+        "SELECT (SELECT count(*) FROM outbox_leases WHERE phase<>4),length(payload),
             instr(response,'private') FROM outbox JOIN outbox_responses USING(request_id)",
         [],
         |r| Ok([r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?]),

@@ -92,8 +92,11 @@ impl AgentPayload {
             confidentiality: asked.confidentiality.clone(),
             integrity: author.into_iter().collect(),
         };
+        // A stored text can hold unpaired surrogates, which no JSON has.
+        let text = commonfabric_core_ir::plan::Text::from_index_key(text).ok()?;
+        let text = String::from_utf16_lossy(&text.to_utf16());
         Some(Self {
-            parts: vec![(String::from_utf8_lossy(text).into_owned(), label)],
+            parts: vec![(text, label)],
             ..Self::default()
         })
     }

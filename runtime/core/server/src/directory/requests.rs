@@ -8,16 +8,16 @@ use commonfabric_core_exec::{
     space_instance::{
         Call,
         following::Event,
-        requests::{Command, PersonRequest, VERBS, told},
+        requests::{Command, PersonRequest, Phase, VERBS, told},
     },
 };
-use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_ir::{bundle::content_hash, identity::Id, plan::Text};
 use commonfabric_core_kernel::{Clearance, FactoredLabel, Label, can_write, join_confidentiality};
 use commonfabric_core_store::{
     LabelClassId,
     events::{EventTarget, PrincipalId},
     labels::LabelStore,
-    outbox::{Outbox, Request},
+    outbox::Request,
     schema::{Value, outcome::Disposition},
 };
 use serde_json::json;
@@ -54,8 +54,10 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     {
         return Ok(invalid());
     }
-    // A session that acts for the person needs this verb in its delegation.
-    if !peer.verified.permits(views::LINEAGE.0, name) {
+    // Those who may read the space have the view and its verbs. A session that
+    // acts for the person needs this verb in its delegation.
+    let member = peer.access(live).is_some_and(|role| role.can_read());
+    if !member || !peer.verified.permits(views::LINEAGE.0, name) {
         return Ok(rejected(ReasonClass::NotFound));
     }
     let args = commonfabric_core_abi::space::read_arguments(&message.arguments);
@@ -74,37 +76,50 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     }
     let entry = live.core.person_request(actor, id)?;
     let classes = LabelStore::open(live.core.store())?;
-    let asked =
-        |entry: &PersonRequest| Reader::new(peer, &classes).stored(entry.request.request_label);
-    let found = entry.and_then(|entry| Some((asked(&entry)?, entry.request)));
-    let Some((asked, request)) = found else {
+    let reader = Reader::new(peer, &classes);
+    let entry = entry.filter(|entry| entry.lease.phase != Phase::Removed);
+    let found = entry.and_then(|e| Some((reader.stored(e.request.request_label)?, e)));
+    let Some((asked, entry)) = found else {
         return Ok(rejected(ReasonClass::NotFound));
     };
+    let request = &entry.request;
     let time = now() as i64;
-    let mut permitted = true;
-    if command.works() {
+    // Once the time for an answer has passed, the state refuses the step.
+    if command.works() && time < request.expires_at_ms {
         let effects = live.application.effects.clone();
         let check = OutboxCheck {
             sinks: effects.specs(),
             subject: did,
         };
-        match (check.verify(live.core.store(), &request, time), &command) {
-            (Ok(sink), Command::Settle(result)) if result.len() > sink.max_response_bytes => {
-                return Ok(rejected(ReasonClass::Budget));
-            }
-            (verified, _) => permitted = verified.is_ok(),
+        let Ok(sink) = check.verify(live.core.store(), request, time) else {
+            return Ok(rejected(ReasonClass::Policy));
+        };
+        if matches!(&command, Command::Settle(result) if result.len() > sink.max_response_bytes) {
+            return Ok(rejected(ReasonClass::Budget));
         }
     }
     let floor = peer.verified.write_bound();
-    let label = match (&command, &floor) {
-        // Everybody who may read the request sees that it is gone.
-        (Command::Remove, Some(floor)) => can_write(floor, &asked).then_some(asked),
-        _ => written(&request, floor.as_ref(), command.writes()),
+    let label = if matches!(command, Command::Remove) {
+        // Everybody who may read the request sees that it is gone, and knows
+        // then that the pattern had its answer. An agent tells them this only
+        // if it may read the state itself.
+        let knows = !peer.session.acts_for || reader.course(&entry).is_some();
+        let hides = floor.is_some_and(|floor| !can_write(&floor, &asked));
+        (knows && !hides).then_some(asked)
+    } else {
+        written(request, floor.as_ref(), command.writes())
     };
-    permitted &= label.is_some();
-    let class = match label {
-        Some(label) if permitted && command.writes() => live.core.intern_label(label)?,
-        _ => 0,
+    let Some(mut label) = label else {
+        return Ok(rejected(ReasonClass::Policy));
+    };
+    let class = if command.writes() {
+        // Whether this text is stored depends on what the runs did before.
+        let before = reader.wrote(&entry).ok_or("Unknown label of a lease")?;
+        label.confidentiality =
+            join_confidentiality(&before.confidentiality, &label.confidentiality);
+        live.core.intern_label(label)?
+    } else {
+        0
     };
     let digest = content_hash(&message.arguments);
     live.core.set_authenticated_call(
@@ -121,7 +136,7 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
         session: peer.session,
         key,
         now_ms: time,
-        permitted,
+        permitted: true,
     };
     let step = command.step(PrincipalId(peer.session.session_signing_key), class);
     let receipt = live.core.step_request(event, verb, digest, id, step);
@@ -142,24 +157,13 @@ pub(super) fn observed(
     let Some(id) = told(outcome) else {
         return Ok(Some(Label::default()));
     };
-    let person = peer.session.principal;
-    let request = Outbox::lookup(live.core.store(), id)?.filter(|r| r.principal == person);
-    let Some(request) = request else {
+    let Some(entry) = live.core.person_request(peer.session.principal, id)? else {
         return Ok(None);
     };
     let classes = LabelStore::open(live.core.store())?;
     let reader = Reader::new(peer, &classes);
-    // The labels of what a run wrote are deleted with the request. The person
-    // may read all of them.
-    let course = match live.core.person_request(person, id)? {
-        Some(entry) => reader.course(&entry),
-        None => peer
-            .verified
-            .owner_metadata()
-            .then(|| request.binding.response_label.clone()),
-    };
-    let asked = reader.stored(request.request_label);
-    Ok(course.filter(|_| asked.is_some()))
+    let asked = reader.stored(entry.request.request_label);
+    Ok(reader.course(&entry).filter(|_| asked.is_some()))
 }
 
 /// The label of what a session writes to the request, or nothing if the limits
@@ -207,21 +211,23 @@ impl<'a> Reader<'a> {
         self.readable(self.classes.class_shape(class)?)
     }
 
-    /// The label of the state, the claims and the times. The course of a run
-    /// can depend on everything that the run read, as its answer does. A run
-    /// without a declared ceiling says what that was when it writes something.
+    /// The label of all that runs have written for the request so far. A run
+    /// without a declared ceiling says what it read when it writes something.
+    fn wrote(&self, entry: &PersonRequest) -> Option<Label> {
+        match entry.lease.label {
+            Some(class) => plain(self.classes.class_shape(class)?),
+            None => Some(entry.request.binding.response_label.clone()),
+        }
+    }
+
+    /// The label of the state, the claims and the times, if the session may
+    /// read them. The course of a run can depend on everything that the run
+    /// read, as its answer does.
     fn course(&self, entry: &PersonRequest) -> Option<Label> {
-        let report = entry.lease.report.as_ref().map(|report| report.label);
-        let result = entry.lease.result.as_ref().map(|(_, class)| *class);
-        let mut course = Label {
-            confidentiality: entry.request.binding.response_label.confidentiality.clone(),
+        let course = Label {
+            confidentiality: self.wrote(entry)?.confidentiality,
             ..Default::default()
         };
-        for class in [report, result].into_iter().flatten() {
-            let label = plain(self.classes.class_shape(class)?)?;
-            course.confidentiality =
-                join_confidentiality(&course.confidentiality, &label.confidentiality);
-        }
         self.readable(&FactoredLabel::new(course, vec![]).ok()?)
     }
 }
@@ -257,7 +263,7 @@ pub(super) fn shown(live: &Live, peer: &Peer) -> HostResult<Vec<Shown>> {
     });
     let rows = requests.iter().filter_map(|entry| {
         let existence = reader.stored(entry.request.request_label)?;
-        let fields = fields(entry, now_ms, &existence, &reader)?.into_iter();
+        let fields = fields(live, entry, now_ms, &existence, &reader)?.into_iter();
         let fields = fields.map(|(value, label)| (value, peer.verified.redact(label)));
         Some(Shown {
             id: entry.request.request_id,
@@ -276,13 +282,11 @@ fn plain(shape: &FactoredLabel) -> Option<Label> {
     })
 }
 
-/// A longer result is only in the pattern that asked. So a row fits in a frame.
-const LONGEST_SHOWN_RESULT: usize = 1 << 20;
-
 /// The columns in the order of [`VIEW`]. `asked` is the label of the request.
 ///
 /// [`VIEW`]: commonfabric_core_exec::space_instance::requests::VIEW
 fn fields(
+    live: &Live,
     entry: &PersonRequest,
     now_ms: i64,
     asked: &Label,
@@ -291,37 +295,47 @@ fn fields(
     let (request, lease) = (&entry.request, &entry.lease);
     // The connector lets no harness claim a request without a prompt.
     let task = AgentPayload::of(request, asked)?;
-    let text = |value: &str| Some(Value::text(&value.into()));
-    let json = |value: serde_json::Value| Some(Value::text(&value.to_string().as_str().into()));
+    // A page carries no longer text. The rest of the row stays without it.
+    let text = |value: &str| {
+        let text = Text::from(value);
+        text.fits_value_limit().then(|| Value::text(&text))
+    };
+    let json = |value: serde_json::Value| text(&value.to_string());
     let bytes = |value: &[u8]| Some(Value::Bytes(value.to_vec()));
     let int = |value: i64| Some(Value::Int(value));
     let ceiling = Label {
         confidentiality: request.binding.response_label.confidentiality.clone(),
         ..Default::default()
     };
+    // The instance can have a label of its own, which hides that it exists.
+    let id = Id::from_bytes(request.binding.instance);
+    let instance = live.readable_instance(reader.peer, id, None);
+    let instance = instance.map(|(_, existence)| Label {
+        confidentiality: join_confidentiality(&asked.confidentiality, &existence.confidentiality),
+        integrity: asked.integrity.clone(),
+    });
     let asked = |value| (value, asked.clone());
     let course = reader.course(entry);
     let course = |value: Option<Value>| match &course {
         Some(label) => (value, label.clone()),
         None => asked(None),
     };
-    // A value whose label the session may not read is absent on its own.
-    let written = |class: Option<LabelClassId>, value: Option<Value>| match class
-        .and_then(|class| reader.stored(class))
-    {
-        Some(label) => (value, label),
+    let wrote = lease.label.and_then(|class| reader.stored(class));
+    let written = |value: Option<Value>| match &wrote {
+        Some(label) => (value, label.clone()),
         None => asked(None),
     };
     let claimed = lease.claims > 0;
     let report = lease.report.as_ref();
-    let reported = report.map(|report| report.label);
-    let result = lease.result.as_ref();
-    let answer = result.filter(|(text, _)| text.len() <= LONGEST_SHOWN_RESULT);
-    let answer = answer.map(|(text, _)| Value::Text(text.clone()));
+    let result = lease.result.as_deref();
+    let result = result.and_then(|result| std::str::from_utf8(result).ok());
     Some(vec![
         asked(bytes(&request.request_id)),
         course(text(entry.state(now_ms))),
-        asked(bytes(&request.binding.instance)),
+        match instance {
+            Some(label) => (bytes(id.as_bytes()), label),
+            None => asked(None),
+        },
         asked(int(request.enqueued_at_ms)),
         asked(int(request.expires_at_ms)),
         asked(json(json!(task.parts))),
@@ -348,9 +362,9 @@ fn fields(
         course(lease.holder.and_then(|key| bytes(&key.0))),
         course(claimed.then_some(Value::Int(lease.claimed_at_ms))),
         course(claimed.then_some(Value::Int(lease.until_ms))),
-        written(reported, report.and_then(|report| text(&report.message))),
-        written(reported, int(lease.reports.into())),
-        written(reported, report.and_then(|report| int(report.at_ms))),
-        written(result.map(|(_, class)| *class), answer),
+        written(report.and_then(|report| text(&report.message))),
+        written(report.and_then(|_| int(lease.reports.into()))),
+        written(report.and_then(|report| int(report.at_ms))),
+        written(result.and_then(text)),
     ])
 }

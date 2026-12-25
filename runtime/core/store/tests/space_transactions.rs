@@ -685,7 +685,7 @@ fn a_copy_replays_each_step_of_a_lease_from_the_history() {
             .unwrap();
         store
     });
-    store.write(|w| w.open_lease(REQUEST)).unwrap();
+    assert!(store.write(|w| w.open_lease(REQUEST)).unwrap());
     let [first, second] = [PrincipalId([11; 32]), PrincipalId([12; 32])];
     let steps = [
         Step::Claim {
@@ -757,6 +757,8 @@ fn a_copy_replays_each_step_of_a_lease_from_the_history() {
         let leases = store.read(|s| s.leases(OWNER)).unwrap();
         assert_eq!(leases.len(), usize::from(batch < last));
         assert_eq!(copy.read(|s| s.leases(OWNER)).unwrap(), leases);
+        let lease = store.read(|s| s.lease(OWNER, REQUEST)).unwrap();
+        assert_eq!(copy.read(|s| s.lease(OWNER, REQUEST)).unwrap(), lease);
     }
     for path in [path, copied] {
         let payload: Vec<u8> = Connection::open(path)

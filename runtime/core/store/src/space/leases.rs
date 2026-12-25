@@ -2,8 +2,8 @@
 //!
 //! The server sends such a request to no address. A harness of the person who
 //! asked claims it for a time, reports progress, and supplies the result. The
-//! request itself stays in the outbox. A row here lives from the time at which
-//! the request can be claimed until the person removes it.
+//! request itself stays in the outbox. A row here begins when the request can be
+//! claimed. After the person removed the request it keeps only its label.
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -22,16 +22,15 @@ CREATE TABLE IF NOT EXISTS outbox_leases(
     phase INTEGER NOT NULL, holder BLOB, claims INTEGER NOT NULL,
     claimed_at_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL,
     reports INTEGER NOT NULL, reported_at_ms INTEGER NOT NULL,
-    message TEXT, message_label INTEGER NOT NULL,
-    result BLOB, result_label INTEGER NOT NULL
+    message TEXT, result BLOB, label INTEGER
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS lease_principal ON outbox_leases(principal);";
+CREATE INDEX IF NOT EXISTS lease_principal ON outbox_leases(principal) WHERE phase<>4;";
 
 /// Names the columns, so that a later server can add one.
 const INSERT: &str = "INSERT INTO outbox_leases(request_id,principal,phase,holder,claims,
-    claimed_at_ms,until_ms,reports,reported_at_ms,message,message_label,result,result_label)";
+    claimed_at_ms,until_ms,reports,reported_at_ms,message,result,label)";
 /// What `INSERT` puts after the person: phase 0 is `Phase::Waiting`.
-const WAITING: &str = "0,NULL,0,0,0,0,0,NULL,0,NULL,0";
+const WAITING: &str = "0,NULL,0,0,0,0,0,NULL,NULL,NULL";
 
 /// How far a request has come. The codes are stored.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -42,14 +41,22 @@ pub enum Phase {
     Claimed,
     Settled,
     Canceled,
+    /// The person removed the request. It never comes back.
+    Removed,
 }
 
 impl Phase {
     fn decode(code: u8) -> Result<Self> {
-        [Self::Waiting, Self::Claimed, Self::Settled, Self::Canceled]
-            .get(code as usize)
-            .copied()
-            .ok_or(Error::Format("Invalid lease phase"))
+        [
+            Self::Waiting,
+            Self::Claimed,
+            Self::Settled,
+            Self::Canceled,
+            Self::Removed,
+        ]
+        .get(code as usize)
+        .copied()
+        .ok_or(Error::Format("Invalid lease phase"))
     }
 }
 
@@ -58,7 +65,6 @@ impl Phase {
 pub struct Report {
     pub message: String,
     pub at_ms: i64,
-    pub label: LabelClassId,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -74,10 +80,14 @@ pub struct Lease {
     /// How many milestones the current holder reported.
     pub reports: u32,
     pub report: Option<Report>,
-    pub result: Option<(Vec<u8>, LabelClassId)>,
+    pub result: Option<Vec<u8>>,
+    /// The label of all that runs have written so far. Whether a later step is
+    /// admitted depends on it, so a new claim and a removal keep it.
+    pub label: Option<LabelClassId>,
 }
 
-/// One step of a harness or of the person who asked.
+/// One step of a harness or of the person who asked. The label of a text joins
+/// the one that the lease already has.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Step {
     Claim {
@@ -123,6 +133,7 @@ impl Lease {
                     claims: self.claims.saturating_add(1),
                     claimed_at_ms: now_ms,
                     until_ms: now_ms.checked_add(*for_ms)?,
+                    label: self.label,
                     ..Self::default()
                 };
             }
@@ -140,15 +151,16 @@ impl Lease {
                 self.report = Some(Report {
                     message: message.clone(),
                     at_ms: now_ms,
-                    label: *label,
                 });
+                self.label = Some(*label);
             }
             Step::Settle { by, result, label } => {
                 if !self.held_by(*by, now_ms) {
                     return None;
                 }
                 self.phase = Phase::Settled;
-                self.result = Some((result.clone(), *label));
+                self.result = Some(result.clone());
+                self.label = Some(*label);
             }
             Step::Cancel => {
                 if !matches!(self.phase, Phase::Waiting | Phase::Claimed) {
@@ -156,7 +168,16 @@ impl Lease {
                 }
                 self.phase = Phase::Canceled;
             }
-            Step::Remove => {}
+            Step::Remove => {
+                if self.phase == Phase::Removed {
+                    return None;
+                }
+                self = Self {
+                    phase: Phase::Removed,
+                    label: self.label,
+                    ..Self::default()
+                };
+            }
         }
         Some(self)
     }
@@ -165,12 +186,11 @@ impl Lease {
 fn read(db: &ReadOnlyDb<'_>, id: RequestId) -> Result<Option<(PrincipalId, Lease)>> {
     db.query(
         "SELECT principal,phase,holder,claims,claimed_at_ms,until_ms,reports,
-            reported_at_ms,message,message_label,result,result_label
+            reported_at_ms,message,result,label
          FROM outbox_leases WHERE request_id=?",
         [id],
         |r| {
             let report = r.get::<_, Option<String>>(8)?;
-            let result = r.get::<_, Option<Vec<u8>>>(10)?;
             Ok((
                 PrincipalId(r.get(0)?),
                 r.get::<_, u8>(1)?,
@@ -185,14 +205,11 @@ fn read(db: &ReadOnlyDb<'_>, id: RequestId) -> Result<Option<(PrincipalId, Lease
                         Some(message) => Some(Report {
                             message,
                             at_ms: r.get(7)?,
-                            label: r.get(9)?,
                         }),
                         None => None,
                     },
-                    result: match result {
-                        Some(bytes) => Some((bytes, r.get(11)?)),
-                        None => None,
-                    },
+                    result: r.get(9)?,
+                    label: r.get(10)?,
                 },
             ))
         },
@@ -235,22 +252,23 @@ fn answered(db: &ReadOnlyDb<'_>, id: RequestId) -> Result<bool> {
 }
 
 impl Writer<'_> {
-    /// Lets the harnesses of the person who asked claim a request.
-    pub fn open_lease(&self, id: RequestId) -> Result<()> {
+    /// Lets the harnesses of the person who asked claim a request that waits
+    /// for its answer. Returns whether the request has a lease now, which one
+    /// that was answered, canceled or removed before does not get.
+    pub fn open_lease(&self, id: RequestId) -> Result<bool> {
         self.write_op(|db| {
             db.batch(TABLE)?;
-            let opened = db.execute(
+            db.execute(
                 &format!(
                     "{INSERT} SELECT idempotency_key,principal,{WAITING}
                      FROM outbox WHERE idempotency_key=? AND binding IS NOT NULL
+                         AND canceled=0 AND state IN (?,?)
                      ON CONFLICT DO NOTHING"
                 ),
-                [id],
+                params![id, State::Pending as u8, State::Reserved as u8],
             )?;
-            if opened == 0 && read(&db.read_only(), id)?.is_none() {
-                return Err(Error::Format("Missing request of a lease"));
-            }
-            Ok(())
+            let lease = read(&db.read_only(), id)?;
+            Ok(lease.is_some_and(|(_, lease)| lease.phase != Phase::Removed))
         })
     }
 
@@ -316,16 +334,17 @@ impl Writer<'_> {
     }
 }
 
-/// Stores the lease that `step` leads to.
+/// Stores the lease that `step` leads to. A removal also deletes what the
+/// request says and what answered it. The outbox keeps its key, so that the
+/// same request is never sent again.
 fn write(db: &crate::binding::Database, id: RequestId, step: &Step, lease: &Lease) -> Result<()> {
     if *step == Step::Remove {
-        return remove(db, id);
+        outbox::empty(db, id)?;
     }
     let report = lease.report.as_ref();
-    let result = lease.result.as_ref();
     db.execute(
         "UPDATE outbox_leases SET phase=?,holder=?,claims=?,claimed_at_ms=?,until_ms=?,
-            reports=?,reported_at_ms=?,message=?,message_label=?,result=?,result_label=?
+            reports=?,reported_at_ms=?,message=?,result=?,label=?
          WHERE request_id=?",
         params![
             lease.phase as u8,
@@ -336,20 +355,12 @@ fn write(db: &crate::binding::Database, id: RequestId, step: &Step, lease: &Leas
             lease.reports,
             report.map_or(0, |r| r.at_ms),
             report.map(|r| r.message.as_str()),
-            report.map_or(0, |r| r.label),
-            result.map(|r| r.0.as_slice()),
-            result.map_or(0, |r| r.1),
+            lease.result,
+            lease.label,
             id
         ],
     )?;
     Ok(())
-}
-
-/// Deletes what the request says and what the run answered. The outbox keeps
-/// its key, so that the same request is never sent again.
-fn remove(db: &crate::binding::Database, id: RequestId) -> Result<()> {
-    db.execute("DELETE FROM outbox_leases WHERE request_id=?", [id])?;
-    outbox::empty(db, id)
 }
 
 impl SpaceTransaction<'_, '_> {
@@ -362,7 +373,7 @@ impl SpaceTransaction<'_, '_> {
 }
 
 impl Snapshot<'_> {
-    /// The lease of a request that `person` made.
+    /// The lease of a request that `person` made, also of one they removed.
     pub fn lease(&self, person: PrincipalId, id: RequestId) -> Result<Option<Lease>> {
         if !self.has_table("outbox_leases")? {
             return Ok(None);
@@ -371,14 +382,15 @@ impl Snapshot<'_> {
         Ok(found.and_then(|(owner, lease)| (owner == person).then_some(lease)))
     }
 
-    /// The leases of the requests that `person` made.
+    /// The leases of the requests that `person` made and has not removed.
     pub fn leases(&self, person: PrincipalId) -> Result<Vec<(RequestId, Lease)>> {
         if !self.has_table("outbox_leases")? {
             return Ok(vec![]);
         }
         let db = self.db().read_only();
         db.query(
-            "SELECT request_id FROM outbox_leases WHERE principal=? ORDER BY request_id",
+            "SELECT request_id FROM outbox_leases WHERE principal=? AND phase<>4
+             ORDER BY request_id",
             [person.0],
             |r| r.get(0),
         )?
@@ -424,7 +436,8 @@ mod tests {
                         params![ID, [5u8; 32], b"private words", [6u8; 32], PERSON.0],
                     )
                 })?;
-                w.open_lease(ID)
+                assert!(w.open_lease(ID)?);
+                Ok(())
             })
             .unwrap();
         store
@@ -511,7 +524,6 @@ mod tests {
         let two = Report {
             message: "two".into(),
             at_ms: 1060,
-            label: 7,
         };
         assert_eq!((held.reports, held.report), (2, Some(two)));
         let renew = |by| Step::Renew { by, for_ms: 100 };
@@ -520,13 +532,17 @@ mod tests {
         assert!(!step(&mut store, 1189, claim(SECOND)));
         assert!(!step(&mut store, 1190, settle(FIRST)));
 
-        // The next harness starts without the milestones of the first.
+        // The next harness starts without the milestones of the first. That it
+        // could claim depends on the first one, whose label stays.
         assert!(step(&mut store, 1190, claim(SECOND)));
         let taken = lease(&store);
         assert_eq!((taken.claims, taken.reports, taken.report), (2, 0, None));
+        assert_eq!(taken.label, Some(7));
         assert!(!step(&mut store, 1200, settle(FIRST)));
         assert!(step(&mut store, 1200, settle(SECOND)));
-        assert_eq!(lease(&store).result, Some((b"done".to_vec(), 8)));
+        let settled = lease(&store);
+        assert_eq!(settled.result, Some(b"done".to_vec()));
+        assert_eq!(settled.label, Some(8));
         assert!(!step(&mut store, 1201, Step::Cancel));
         assert!(!step(&mut store, 5000, claim(FIRST)));
     }
@@ -542,6 +558,20 @@ mod tests {
             }
             assert!(!step(&mut store, 1020, Step::Cancel));
             assert_eq!(lease(&store).phase, Phase::Canceled);
+        }
+    }
+
+    #[test]
+    fn only_a_request_that_waits_for_its_answer_gets_a_lease() {
+        for ended in ["state=3", "canceled=1", "binding=NULL"] {
+            let mut store = waiting();
+            let sql = format!("DELETE FROM outbox_leases; UPDATE outbox SET {ended}");
+            let opened = store.write(|w| {
+                w.write_op(|db| db.batch(&sql))?;
+                w.open_lease(ID)
+            });
+            assert!(!opened.unwrap(), "{ended}");
+            assert_eq!(store.read(|s| s.lease(PERSON, ID)).unwrap(), None);
         }
     }
 
@@ -622,7 +652,18 @@ mod tests {
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         );
         assert_eq!(left.unwrap(), [(0, 0)]);
-        assert!(!step(&mut store, 1020, claim(SECOND)));
+        // The label stays, and the request does not come back.
+        let removed = Lease {
+            phase: Phase::Removed,
+            label: Some(8),
+            ..Lease::default()
+        };
+        let kept = store.read(|s| s.lease(PERSON, ID)).unwrap();
+        assert_eq!(kept, Some(removed));
+        for late in [claim(SECOND), Step::Remove] {
+            assert!(!step(&mut store, 1020, late));
+        }
+        assert!(!store.write(|w| w.open_lease(ID)).unwrap());
 
         // The restore journal still has the answer. Both records name one end.
         let kept = outbox::attempt(&store, ID, 1).unwrap().unwrap();

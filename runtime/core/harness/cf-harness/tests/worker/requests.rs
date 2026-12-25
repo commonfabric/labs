@@ -7,8 +7,9 @@ use super::stock::{
 };
 use commonfabric_core_client::{Address, Client, Entity, Read, at};
 use commonfabric_core_identity::{Covered, Scope};
+use commonfabric_core_ir::plan::ExecutablePlan;
 use commonfabric_core_server::directory::{CreationPolicy, system::HOME_ROOT};
-use commonfabric_core_store::binding::Store;
+use commonfabric_core_store::{binding::Store, outbox::OutboxResponse};
 use serde_json::{Value as Json, json};
 use tokio::time::{Duration, sleep};
 
@@ -29,6 +30,8 @@ export const Work = pattern((s: PatternState<State>) => {
 /// A served shop that asked its owner's harness for one thing.
 struct Asked {
     dir: tempfile::TempDir,
+    plan: ExecutablePlan,
+    queue: [u8; 32],
     serving: Deployment,
     requests: Address,
     /// The request in the form of an argument.
@@ -65,7 +68,7 @@ impl Asked {
         let id: [u8; 32] = outbox.query_row(request, [], |r| r.get(0)).unwrap();
         drop(outbox);
         let mut store = Store::open(&file).unwrap();
-        store.write(|w| w.open_lease(id)).unwrap();
+        assert!(store.write(|w| w.open_lease(id)).unwrap());
         drop(store);
         let policy = CreationPolicy::default();
         let serving = serve_work(root, &plan, queue, &[], policy).await;
@@ -73,8 +76,27 @@ impl Asked {
             requests: address(serving.addr, queue, "requests"),
             serving,
             dir,
+            plan,
+            queue,
             id: id.iter().map(|byte| format!("{byte:02x}")).collect(),
             event: 50,
+        }
+    }
+
+    /// Stops the server, changes the closed space and starts another server.
+    /// All clients have to connect again.
+    async fn change(self, sql: &str) -> Self {
+        stop(self.serving).await;
+        let file = installed::path(self.dir.path(), 10);
+        let store = rusqlite::Connection::open(file).unwrap();
+        store.execute_batch(sql).unwrap();
+        drop(store);
+        let policy = CreationPolicy::default();
+        let serving = serve_work(self.dir.path(), &self.plan, self.queue, &[], policy).await;
+        Self {
+            requests: address(serving.addr, self.queue, "requests"),
+            serving,
+            ..self
         }
     }
 
@@ -207,6 +229,26 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
     let removed = asked.send(&mut owner, "remove-request", json!({})).await;
     assert_eq!(removed, "guard");
     drop((owner, other, theirs, private, first, second));
+
+    // Once it has, an agent of the person can remove the request. Another one
+    // still learns the outcome of that event.
+    let answer = rmp_serde::to_vec_named(&OutboxResponse::Ok(result.into())).unwrap();
+    let answer: String = answer.iter().map(|byte| format!("{byte:02x}")).collect();
+    let answered = format!(
+        "INSERT INTO outbox_responses SELECT idempotency_key,900000,x'{answer}',label FROM outbox;
+         UPDATE outbox SET state=3;"
+    );
+    let mut asked = asked.change(&answered).await;
+    let mut first = asked.worker(2, 1, &[]).await;
+    let mut second = asked.worker(3, 1, &[]).await;
+    let removed = asked.send(&mut first, "remove-request", json!({})).await;
+    assert_eq!(removed, "committed");
+    let removed = asked.repeat(&mut second, "remove-request", json!({}));
+    assert_eq!(removed.await, "committed");
+    assert_eq!(asked.seen(&first).await, None);
+    let claimed = asked.send(&mut second, "claim-request", json!({})).await;
+    assert_eq!(claimed, "not-found");
+    drop((first, second));
     stop(asked.serving).await;
 }
 
@@ -245,29 +287,63 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     let seen = asked.seen(&owner).await.unwrap();
     assert_eq!(seen["milestone"], "read your mail", "{seen}");
 
-    // Neither a step that commits nor one that is refused tells the public
-    // session how far the run has come.
+    // Neither a step that commits nor one that is refused tells a public
+    // session how far the run has come. So it does not see its own milestone
+    // either, and cannot remove the request.
     let renewed = asked.send(&mut public, "renew-request", json!({})).await;
     assert_eq!(renewed, "undisclosed");
+    let still = json!({"message": "still at work"});
+    let reported = asked.send(&mut public, "report-request", still.clone());
+    assert_eq!(reported.await, "undisclosed");
+    let reported = asked.repeat(&mut owner, "report-request", still).await;
+    assert_eq!(reported, "committed");
+    let seen = asked.seen(&owner).await.unwrap();
+    assert_eq!(seen["milestone"], "still at work", "{seen}");
+    let hides_the_run = |seen: Json| {
+        let prompt = seen["promptParts"].as_str().unwrap();
+        assert!(prompt.contains("Order bread"), "{seen}");
+        for hidden in [
+            "state",
+            "claims",
+            "leaseUntilMs",
+            "milestone",
+            "milestoneNumber",
+            "result",
+        ] {
+            assert!(seen.get(hidden).is_none(), "{hidden}: {seen}");
+        }
+    };
+    hides_the_run(asked.seen(&public).await.unwrap());
+    let removed = asked.send(&mut public, "remove-request", json!({})).await;
+    assert_eq!(removed, "policy");
+    drop((owner, run, public, reader));
+
+    // This also holds after another harness has taken the request over, which
+    // it could do only because the first run did not settle.
+    let ended = "UPDATE outbox_leases SET until_ms=0";
+    let mut asked = asked.change(ended).await;
+    let mut public = asked.worker(3, 1, &[]).await;
+    let mut owner = asked.worker(1, 1, &[]).await;
+    let mut run = asked.worker(3, 1, &[1]).await;
+    let claimed = asked.send(&mut public, "claim-request", json!({})).await;
+    assert_eq!(claimed, "undisclosed");
+    let claimed = asked.repeat(&mut owner, "claim-request", json!({})).await;
+    assert_eq!(claimed, "committed");
+    hides_the_run(asked.seen(&public).await.unwrap());
     let result = json!({"result": "\"for me\""});
     let settled = asked.send(&mut run, "settle-request", result).await;
     assert_eq!(settled, "committed");
     let renewed = asked.send(&mut public, "renew-request", json!({})).await;
     assert_eq!(renewed, "undisclosed");
-    let mut other = asked.worker(3, 1, &[]).await;
+    let mut other = asked.worker(2, 1, &[]).await;
     let renewed = asked.repeat(&mut other, "renew-request", json!({})).await;
     assert_eq!(renewed, "undisclosed");
     let renewed = asked.repeat(&mut owner, "renew-request", json!({})).await;
     assert_eq!(renewed, "guard");
-    let seen = asked.seen(&public).await.unwrap();
-    let prompt = seen["promptParts"].as_str().unwrap();
-    assert!(prompt.contains("Order bread"), "{seen}");
-    for hidden in ["state", "claims", "leaseUntilMs", "milestone", "result"] {
-        assert!(seen.get(hidden).is_none(), "{hidden}: {seen}");
-    }
+    hides_the_run(asked.seen(&public).await.unwrap());
     let seen = asked.seen(&owner).await.unwrap();
     assert_eq!(seen["result"], "\"for me\"", "{seen}");
-    drop((owner, run, public, other, reader));
+    drop((owner, run, public, other));
     stop(asked.serving).await;
 }
 
@@ -291,5 +367,14 @@ async fn t_effect_27_a_canceled_request_takes_no_result() {
     let canceled = asked.seen(&owner).await.unwrap();
     assert_eq!(canceled["state"], "canceled", "{canceled}");
     drop((owner, worker, agent));
+
+    // No message carries a text of this length. The rest of the row stays.
+    let long = "UPDATE outbox SET payload=CAST(char(1)||hex(zeroblob(524289)) AS BLOB)";
+    let asked = asked.change(long).await;
+    let owner = asked.worker(1, 1, &[]).await;
+    let seen = asked.seen(&owner).await.unwrap();
+    assert_eq!(seen["state"], "canceled", "{seen}");
+    assert!(seen.get("promptParts").is_none());
+    drop(owner);
     stop(asked.serving).await;
 }

@@ -4953,19 +4953,19 @@ impl Shared {
                         }
                     }
                 };
-                let mut committed = false;
-                if let crate::protocol::Outcome::Receipt(receipt) = &mut result {
-                    // The sender may not be allowed to know that it committed.
-                    committed = matches!(
-                        receipt.disposition,
-                        crate::protocol::Disposition::Committed { .. }
-                    );
-                    live.space_observation(peer, m.handler, receipt)?;
-                }
+                let committed = matches!(
+                    &result,
+                    crate::protocol::Outcome::Receipt(receipt)
+                        if matches!(receipt.disposition, crate::protocol::Disposition::Committed { .. })
+                );
                 if committed && let Err(refusal) = self.finish_administrative(slot, peer, permit)? {
                     return peer.refuse_permit(&request, refusal);
                 }
                 let live = slot.live.as_mut().expect("live directory entry");
+                // The sender may not be allowed to know that it committed.
+                if let crate::protocol::Outcome::Receipt(receipt) = &mut result {
+                    live.space_observation(peer, m.handler, receipt)?;
+                }
                 return live.publish(
                     peer,
                     Some(EventOutcome {

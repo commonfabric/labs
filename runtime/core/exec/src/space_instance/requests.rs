@@ -61,12 +61,12 @@ pub const VIEW: (u32, &str, Columns) = (
     &[
         ("requestId", "bytes"),
         ("state?", "text"),
-        ("instance", "bytes"),
+        ("instance?", "bytes"),
         ("askedAtMs", "int"),
         ("expiresAtMs", "int"),
-        ("promptParts", "text"),
-        ("inputs", "text"),
-        ("tools", "text"),
+        ("promptParts?", "text"),
+        ("inputs?", "text"),
+        ("tools?", "text"),
         ("profile?", "text"),
         ("resultSchema?", "text"),
         ("readCeiling?", "text"),
@@ -144,7 +144,8 @@ impl Command {
         matches!(self, Self::Report(_) | Self::Settle(_))
     }
 
-    /// `label` is the class of what the run wrote.
+    /// `label` is the class of all that runs wrote for the request, with the
+    /// text of this step.
     pub fn step(self, by: PrincipalId, label: LabelClassId) -> Step {
         match self {
             Self::Claim(for_ms) => Step::Claim { by, for_ms },
@@ -169,6 +170,7 @@ impl PersonRequest {
         match self.lease.phase {
             Phase::Settled => "settled",
             Phase::Canceled => "canceled",
+            Phase::Removed => "removed",
             _ if self.request.expires_at_ms <= now_ms => "expired",
             Phase::Claimed if now_ms < self.lease.until_ms => "claimed",
             _ => "waiting",
@@ -195,7 +197,7 @@ impl SpaceInstance {
     /// The requests of the person who looks, also where they may only read the
     /// space. The host checks every label before it shows one.
     pub fn person_requests(&self, person: PrincipalId) -> binding::Result<Vec<PersonRequest>> {
-        if self.role(person).is_none() {
+        if !self.reads(person) {
             return Ok(vec![]);
         }
         let leases = self.store.read(|s| s.leases(person))?;
@@ -209,12 +211,21 @@ impl SpaceInstance {
             .collect()
     }
 
-    /// The request `id`, if this person made it and a harness can carry it out.
+    /// Whether the person has a role that can read the space.
+    fn reads(&self, person: PrincipalId) -> bool {
+        self.role(person).is_some_and(|role| role.can_read())
+    }
+
+    /// The request `id`, if this person made it and a harness could carry it
+    /// out. One that the person removed has only its labels left.
     pub fn person_request(
         &self,
         person: PrincipalId,
         id: RequestId,
     ) -> binding::Result<Option<PersonRequest>> {
+        if !self.reads(person) {
+            return Ok(None);
+        }
         let lease = self.store.read(|s| s.lease(person, id))?;
         Ok(match lease {
             Some(lease) => {
@@ -229,9 +240,9 @@ impl SpaceInstance {
         LabelStore::open(&self.store)?.write(&mut self.store, |tx| tx.intern_class(label))
     }
 
-    /// Settles one verb for a request that the session may read. The outcome
-    /// names the request where it says something about its state, so that the
-    /// host can check who may know that.
+    /// Settles one verb whose limits the host has checked. The outcome names
+    /// the request, because it says something about its state, and the host
+    /// checks who may know that.
     pub fn step_request(
         &mut self,
         event: Event<'_>,
@@ -242,13 +253,14 @@ impl SpaceInstance {
     ) -> binding::Result<Outcome> {
         const REFUSED: &str = "Refused step of a request";
         let actor = event.session.principal;
-        if self.role(actor).is_none() {
+        if !self.reads(actor) {
             return Ok(not_found(event.key));
         }
         let Some(instance) = self
             .call
             .as_ref()
-            .filter(|c| c.key == event.key && c.key.len() >= 16)
+            .filter(|c| c.key == event.key)
+            .filter(|c| (16..=crate::client::MAX_IDENTIFIER_BYTES).contains(&c.key.len()))
             .map(|c| c.instance)
         else {
             let mut out = not_found(event.key);
@@ -267,29 +279,18 @@ impl SpaceInstance {
         }
         let call =
             self.handler_invocation(actor, verb as u32, Some(event.key), digest, event.now_ms)?;
-        let result = if event.permitted {
-            call.submit(&mut self.store, None, None, |tx| {
-                if tx.step_lease(id, step)? {
-                    Ok(Value::Bytes(id.to_vec()))
-                } else {
-                    Err(Error::Format(REFUSED))
-                }
-            })
-        } else {
-            Err(Error::Format(REFUSED))
-        };
-        let refusal = match result {
-            Err(Error::Format(REFUSED)) if event.permitted => Reason::detailed(Detail::Row(id)),
-            Err(Error::Format(REFUSED)) => Reason::new(ReasonClass::Policy),
-            result => return self.fence_unknown(result),
-        };
-        let result = call.submit_in(
-            &mut self.store,
-            None,
-            Some(refusal),
-            None,
-            |_| unreachable!(),
-        );
+        let result = call.submit(&mut self.store, None, None, |tx| {
+            if tx.step_lease(id, step)? {
+                Ok(Value::Bytes(id.to_vec()))
+            } else {
+                Err(Error::Format(REFUSED))
+            }
+        });
+        if !matches!(result, Err(Error::Format(REFUSED))) {
+            return self.fence_unknown(result);
+        }
+        let refusal = Some(Reason::detailed(Detail::Row(id)));
+        let result = call.submit_in(&mut self.store, None, refusal, None, |_| unreachable!());
         self.fence_unknown(result)
     }
 
