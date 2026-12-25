@@ -59,6 +59,7 @@ pub use lookup::{Equality, Lookup, ReferenceLookup, member_lookup, reference_loo
 pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
+pub(crate) use sections::is_svg_number;
 pub use sections::{
     computed_drawing_attribute, drawing_attribute, drawing_element, safe_preview_url,
     safe_property, safe_url, url_parameter,
