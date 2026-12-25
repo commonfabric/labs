@@ -2574,6 +2574,14 @@ impl Snapshot<'_> {
             && self.has_indexes(key, def)
     }
 
+    /// Changes whenever a table or an index is added or removed. An index that
+    /// comes back lacks the changes from the time without it.
+    pub fn layout_version(&self) -> Result<u32> {
+        let sql = "SELECT schema_version FROM pragma_schema_version";
+        let version = self.db.query(sql, [], |row| row.get(0))?.pop();
+        version.ok_or(Error::Format("Missing schema version"))
+    }
+
     /// The executable of this lineage's latest committed installation.
     pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
         active_plan(self.db, lineage)

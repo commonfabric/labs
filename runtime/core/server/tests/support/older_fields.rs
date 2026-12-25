@@ -65,7 +65,7 @@ pub(super) struct Older {
     dir: tempfile::TempDir,
     pub server: Server,
     pub owner: Socket,
-    target: Space,
+    pub target: Space,
     pub lock: PlanLock,
     revision: u64,
     pub page: Space,
@@ -140,10 +140,22 @@ impl Older {
     }
 
     pub async fn shows(&mut self, view: &str, value: Value) {
+        self.shows_on(None, view, value).await;
+    }
+
+    pub async fn shows_on(&mut self, branch: Option<u64>, view: &str, value: Value) {
         let view = self.lock.views.active[&format!("entry#Card.{view}")];
-        let rows = super::rows(&mut self.owner, self.card, view, None).await;
+        let rows = super::rows(&mut self.owner, self.card, view, branch).await;
         let shown = contains_value(&rows, value.clone());
         assert!(shown, "no {value:?} in {}", String::from_utf8_lossy(&rows));
+    }
+
+    pub async fn call_on(&mut self, branch: u64, verb: &str, nonce: u8) {
+        let event = unit_event(&mut self.owner, self.card, verb, nonce).await;
+        let event = ClientMessage::Event(event).encode_scoped(Some(branch));
+        let reply = exchange(&mut self.owner, event.unwrap()).await;
+        let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+        assert_eq!(result(&reply), &Value::Unit);
     }
 
     pub async fn restart(self) -> Self {
@@ -289,23 +301,23 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
 #[tokio::test]
 async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
     fn source(field: &str, value: &str, note: &str, chosen: &str) -> String {
-        let own = "; chosen?:Line";
+        let own = "; chosen:Default<{line:Line}[],[]>";
         let first = format!(r#"[{{text:"first", rank:7{value}}}]"#);
         let mut source = page_with(field, value, own, &first);
         let views = format!(
-            r#"chosen:s.chosen === undefined ? "none" : {chosen},
+            r#"chosen:s.chosen.map(one=>({{note:{chosen}}})),
     noted:s.lines.map(line=>({{text:line.text, note:{note}}})), whole:s.lines, [UI]"#
         );
         for (at, with) in [
             ("{handler,", "{handler,isUnavailable,"),
             (
                 "whole:Line[]; ",
-                "whole:Line[]; chosen:string; noted:{text:string; note:string}[]; ",
+                "whole:Line[]; chosen:{note:string}[]; noted:{text:string; note:string}[]; ",
             ),
             ("whole:s.lines, [UI]", &views),
             (
                 "line.rank = line.rank + 1;",
-                "{ line.rank = line.rank + 1; s.chosen = line; }",
+                "{ line.rank = line.rank + 1; s.chosen.push({line}); }",
             ),
         ] {
             assert_eq!(source.matches(at).count(), 1, "{at}");
@@ -318,7 +330,7 @@ async fn an_older_instance_writes_rows_without_a_field_that_a_save_removed() {
         "; note:string",
         r#", note:"n""#,
         &guarded("line.note"),
-        &guarded("s.chosen.note"),
+        &guarded("one.line.note"),
     );
     let mut older = Older::new(&earlier).await;
     older.shows("noted", text("n")).await;

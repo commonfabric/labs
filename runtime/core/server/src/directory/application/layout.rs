@@ -111,7 +111,7 @@ impl Later {
 impl Layout {
     /// The layout of the table of `relation` for an event of an instance that
     /// runs `writer`. A branch keeps its rows apart from the tables, so it has
-    /// no `plans`.
+    /// no `plans`, and its rows have the indexes that the writer knows.
     pub fn load(
         reader: &mut Reader,
         plans: Option<&SpacePlans>,
@@ -125,8 +125,15 @@ impl Layout {
                     Some(plans) => installed_plan(plans, s, relation, &writer.0.relations[&id])?,
                     None => None,
                 };
+                let mut indexes = s.indexes(relation)?;
+                if plans.is_none() {
+                    let own = &writer.0.relations[&id].indexes;
+                    indexes.retain(|index| {
+                        !matches!(index, Index::Declared(id) if !own.contains_key(&SearchIndexId(*id)))
+                    });
+                }
                 Ok(Self {
-                    indexes: s.indexes(relation)?,
+                    indexes,
                     relation,
                     later: installed
                         .map(|installed| Later::load(id, installed, writer))

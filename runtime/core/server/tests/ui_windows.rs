@@ -665,15 +665,19 @@ export const Inbox=pattern((s:PatternState<State>)=>({
     }
 }
 
-/// What a viewer gets from a view: the rows and their labels, or a refusal.
-type Reply = Result<
-    (
-        Vec<u8>,
-        commonfabric_core_server::protocol::Dictionaries,
-        Vec<u8>,
-    ),
-    Refusal,
->;
+/// What a viewer gets from a view, or a refusal.
+type Reply = Result<Shown, Refusal>;
+
+#[derive(Debug, PartialEq)]
+struct Shown {
+    rows: Vec<u8>,
+    support_rows: Vec<u8>,
+    plans: Vec<u8>,
+    labels: Vec<u8>,
+    /// The space and the instance. The rest of these identifiers has the
+    /// session of the connection and the time.
+    target: Option<([u8; 32], [u8; 32])>,
+}
 
 /// The replies to two viewers for each view of an instance.
 async fn replies(
@@ -681,6 +685,7 @@ async fn replies(
     instance: [u8; 32],
     lock: &PlanLock,
 ) -> Vec<(String, Reply)> {
+    use commonfabric_core_abi::resolve::first_target;
     use commonfabric_core_server::protocol::ServerMessage;
 
     let mut replies = vec![];
@@ -690,9 +695,13 @@ async fn replies(
             tab.instance = instance;
             let view = lock.views.active[&format!("entry#Page.{name}")];
             let reply = match subscribe(&mut tab, view, vec![]).await {
-                ServerMessage::First(first) => {
-                    Ok((first.rows, first.dictionaries, first.support_rows))
-                }
+                ServerMessage::First(first) => Ok(Shown {
+                    rows: first.rows,
+                    support_rows: first.support_rows,
+                    target: first_target(&first.dictionaries.identifiers),
+                    plans: first.dictionaries.plans,
+                    labels: first.dictionaries.labels,
+                }),
                 ServerMessage::Refusal(refused) => Err(refused.reason),
                 other => panic!("{other:?}"),
             };
@@ -786,7 +795,9 @@ export const Page=pattern((s:PatternState<State>)=>({
         for instance in [empty, first, second, both] {
             before.push(replies(addr, instance, lock).await);
         }
-        assert!(alone == before[1], "Other instances changed a reply");
+        for (alone, reply) in alone.iter().zip(&before[1]) {
+            assert_eq!(alone, reply, "Other instances changed a reply");
+        }
         // The second author may not read the lines of the first.
         let refused = |replies: &[(String, Reply)]| {
             let refused = replies.iter().filter(|(_, reply)| reply.is_err());
