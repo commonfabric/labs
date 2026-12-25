@@ -20,10 +20,14 @@ const did = didFromDigest(new Uint8Array(32).fill(2));
 const instance = "03".repeat(32);
 const membership = "04".repeat(16);
 const runId = "05".repeat(32);
+const planHash = "06".repeat(32);
+
+/** Handler of the verb that a control names for its result. */
+const told = 9;
 const root = `cf://shell.invalid/${did}/~root`;
 const proposal = JSON.stringify({
   act: "leave",
-  origin: { address: root, instance, planHash: "06".repeat(32), verb: "left" },
+  origin: { address: root, instance, planHash, verb: "left" },
   did,
   subject: principal,
   role: "writer",
@@ -52,6 +56,10 @@ function interruptedLeave() {
     refuses: false,
     /** Whether the verb that a control names for its result can be reached. */
     listening: true,
+    /** Whether the pattern still has that verb in the space itself. */
+    hasVerb: false,
+    /** The step of Home at which the page goes away. */
+    stopsAt: "",
     spaces: [
       { did, name: "Orders", membershipId: membership, role: "writer" },
     ],
@@ -71,8 +79,11 @@ function interruptedLeave() {
   const driver = {
     resolve(address: string) {
       if (!state.reachable) throw new Error("Connection lost");
+      if (address.endsWith("~root") && !state.hasVerb) {
+        return { kind: "notFound" };
+      }
       // Nobody outside a space learns whether it exists.
-      return state.entry && address.endsWith("~space")
+      return state.entry
         ? {
           kind: "found",
           space: spaceDigest(did),
@@ -97,10 +108,23 @@ function interruptedLeave() {
         }],
       };
     },
+    describe: () => ({
+      planHash,
+      exports: [{
+        kind: "verb",
+        name: "left",
+        id: told,
+        event: { kind: "record", fields: [] },
+      }],
+    }),
     event: (handler: number, _args: unknown, id: string) => ({ handler, id }),
     invoke({ handler, id }: { handler: number; id: string }) {
-      expect(handler).toBe(spaceVerbs.leave);
       return once(id, () => {
+        if (handler === told) {
+          state.log.push(state.entry ? "told as a member" : "told too late");
+          return committed;
+        }
+        expect(handler).toBe(spaceVerbs.leave);
         if (state.refuses) return { kind: "refused" };
         state.log.push("left");
         state.entry = undefined;
@@ -120,6 +144,10 @@ function interruptedLeave() {
     membershipId: string,
     eventId: string = crypto.randomUUID(),
   ) {
+    stop(kind);
+    if (kind === "leave" && state.spaces[0]?.membershipId !== membershipId) {
+      throw new Error("Membership changed");
+    }
     const { minted } = await once(eventId, () => {
       const id = (++count).toString(16).padStart(64, "0");
       state.runs.push({
@@ -139,16 +167,26 @@ function interruptedLeave() {
   }
   const end = (run: { id: string }) =>
     state.runs = state.runs.filter(({ id }) => id !== run.id);
-  const steps = new Set<string>();
+  /** Fails as the page's connection does once the page is gone. */
+  function stop(step: string) {
+    if (state.stopsAt === step) throw new Error("Page closed");
+  }
+  const steps = new Map<string, Set<string>>();
+  const stepsOf = (run: string) => {
+    if (!steps.has(run)) steps.set(run, new Set());
+    return steps.get(run)!;
+  };
   const home = {
     principal,
     spaces: () => Promise.resolve([...state.spaces]),
     pending: () => Promise.resolve([...state.runs]),
     pendingSpaceActs: () => Promise.resolve([...state.acts]),
-    receipts: () => Promise.resolve(steps),
-    acknowledge(_run: string, step: string) {
-      steps.add(step);
-      if (step === "complete") state.acts = [];
+    receipts: (run: string) => Promise.resolve(new Set(stepsOf(run))),
+    acknowledge(run: string, step: string) {
+      stepsOf(run).add(step);
+      if (step === "complete") {
+        state.acts = state.acts.filter((act) => act.runId !== run);
+      }
       return Promise.resolve(committed);
     },
     leave: (_did: string, _instance: string, id: string, event?: string) =>
@@ -166,13 +204,15 @@ function interruptedLeave() {
       run: Runs[number],
       { membershipId, role }: { membershipId: string; role: string },
       id: string,
-    ) =>
-      once(id, () => {
+    ) => {
+      stop("record");
+      return once(id, () => {
         const name = state.spaces[0]?.name ?? "";
         state.spaces = [{ did, name, membershipId, role }];
         end(run);
         return committed;
-      }),
+      });
+    },
     rename(_did: string, name: string) {
       state.spaces[0]!.name = name;
       return Promise.resolve(committed);
@@ -221,7 +261,8 @@ function interruptedLeave() {
     state,
 
     /** Has Home begin to carry out the Leave, as the first attempt did. */
-    begin: () => home.leave(did, instance, membership, "first attempt"),
+    begin: (attempt = "first attempt") =>
+      home.leave(did, instance, membership, attempt),
 
     /** Opens a page and returns the text of its notices. */
     async open() {
@@ -294,7 +335,6 @@ describe("resumeInterrupted()", () => {
     const [name, entry, began] of [
       ["has left", undefined, false],
       ["has left and Home began the Leave", undefined, true],
-      ["has joined again since", "08".repeat(16), false],
     ] as const
   ) {
     it(`cleans up without a notice when the person ${name}`, async () => {
@@ -307,6 +347,87 @@ describe("resumeInterrupted()", () => {
 
       expect(state.log).toEqual([]);
       expect(state).toMatchObject({ entry, spaces: [], runs: [], acts: [] });
+    });
+  }
+
+  it("keeps a later membership and lists it under the name of the space", async () => {
+    using page = interruptedLeave();
+    const { state } = page;
+    const later = "08".repeat(16);
+    await page.begin();
+    state.entry = later;
+
+    expect(await page.open()).toEqual([]);
+
+    expect(state.log).toEqual([]);
+    expect(state).toMatchObject({
+      entry: later,
+      spaces: [{ ...listed[0], membershipId: later }],
+      runs: [],
+      acts: [],
+    });
+  });
+
+  it("tells the control in the space before the person leaves", async () => {
+    using page = interruptedLeave();
+    const { state } = page;
+    state.hasVerb = true;
+    await page.begin();
+    expect(await page.open()).toEqual([]);
+    expect(state.log).toEqual(["told as a member", "left"]);
+  });
+
+  it("shows one notice for two attempts, and ends both", async () => {
+    using page = interruptedLeave();
+    const { state } = page;
+    state.acts.push({ runId: "0a".repeat(32), proposal });
+    await page.begin();
+    await page.begin("second attempt");
+    state.reachable = false;
+    expect(await page.open()).toEqual([notice]);
+
+    expect(await page.press("Dismiss")).toBe(0);
+
+    state.reachable = true;
+    expect(await page.open()).toEqual([]);
+    expect(state.log).toEqual([]);
+    expect(state).toMatchObject({ spaces: listed, runs: [], acts: [] });
+  });
+
+  it("ends a run that another tab began after the notice appeared", async () => {
+    using page = interruptedLeave();
+    const { state } = page;
+    expect(await page.open()).toEqual([notice]);
+    await page.begin();
+
+    expect(await page.press("Dismiss")).toBe(0);
+
+    expect(await page.open()).toEqual([]);
+    expect(state.log).toEqual([]);
+    expect(state).toMatchObject({ spaces: listed, runs: [], acts: [] });
+  });
+
+  for (const step of ["join", "record"]) {
+    it(`never leaves after a dismissal that stops before "${step}"`, async () => {
+      using page = interruptedLeave();
+      const { state } = page;
+      await page.begin();
+      state.reachable = false;
+      await page.open();
+      state.stopsAt = step;
+      await expect(page.press("Dismiss")).rejects.toThrow();
+
+      state.stopsAt = "";
+      state.reachable = true;
+      expect(await page.open()).toEqual([notice]);
+      await page.press("Dismiss");
+      expect(state.log).toEqual([]);
+      expect(state).toMatchObject({
+        entry: membership,
+        spaces: step === "join" ? [] : [{ ...listed[0], name: "" }],
+        runs: [],
+        acts: [],
+      });
     });
   }
 

@@ -45,7 +45,7 @@ type MembershipDirectory = Pick<
 >;
 
 /** Returns the event ID of a run's step, which every client derives alike. */
-const stepId = (run: { id: string }, step: string) =>
+export const stepId = (run: { id: string }, step: string) =>
   deriveProtocolEventId(Uint8Array.fromHex(run.id), step).toHex();
 
 /** Resumes from fresh reads even when neither server retains any receipts. */
@@ -148,48 +148,79 @@ export async function leaveRowSpace(
   return resumeRun(directory, target, id);
 }
 
-/** Removes a membership from Home after the person has left the space. */
-export async function forgetMembership(
+/** One membership of a space that the person has decided to leave. */
+export interface Leaving {
+  did: string;
+  instance: string;
+  membershipId: string;
+}
+
+/** Returns every run in which Home has begun to give up this membership. */
+export async function leaveRuns(
   directory: PersonalDirectory,
-  { did, instance, membershipId }: {
-    did: string;
-    instance: string;
-    membershipId: string;
-  },
+  { did, membershipId }: Pick<Leaving, "did" | "membershipId">,
 ) {
-  let run = (await directory.pending()).find((r) =>
-    r.kind === "leave" && r.did === did && r.membershipId === membershipId
+  return (await directory.pending()).filter((run) =>
+    run.kind === "leave" && run.did === did &&
+    run.membershipId === membershipId
   );
-  if (
-    !run &&
+}
+
+/** Begins another run, unless Home does not list the membership. */
+export async function beginLeave(
+  directory: PersonalDirectory,
+  leaving: Leaving,
+) {
+  const { did, instance, membershipId } = leaving;
+  const listed = async () =>
     (await directory.spaces()).some((s) =>
       s.did === did && s.membershipId === membershipId
-    )
-  ) {
-    const id = await directory.leave(did, instance, membershipId);
-    run = (await directory.pending()).find((r) => r.id === id);
+    );
+  if (!await listed()) return;
+  let id;
+  try {
+    id = await directory.leave(did, instance, membershipId);
+  } catch (error) {
+    // Another tab can have taken the space off the list in the meantime.
+    if (await listed()) throw error;
+    return;
   }
-  if (run) await directory.remove(run, stepId(run, "removeMembership"));
+  return (await leaveRuns(directory, leaving)).find((run) => run.id === id);
 }
 
 /**
- * Ends a leave that has not reached its space. Home has no step that ends the
- * run alone, so this takes the space off the list and puts it back as it was.
- * The run that puts it back begins first, so that the next page finishes it if
- * this one stops in between.
+ * Ends every run of a leave. Home has no step that ends one alone, so this
+ * takes the space off its list. With `entry`, the person is a member, and the
+ * space goes back to the list with that entry and its name.
+ *
+ * The runs end first: a page that stops in between then leaves a space that
+ * Home does not list, and not a run that would leave the space later.
  */
-export async function dismissLeave(
+export async function endLeave(
   directory: PersonalDirectory,
-  run: Awaited<ReturnType<PersonalDirectory["pending"]>>[number],
+  leaving: Leaving,
+  entry?: Partial<Membership>,
 ) {
   const saved = (await directory.spaces()).find((s) =>
-    s.did === run.did && s.membershipId === run.membershipId
+    s.did === leaving.did && s.membershipId === leaving.membershipId
   );
-  const id = saved && await directory.join(run.did, run.instance, "", false);
-  const listing = (await directory.pending()).find((r) => r.id === id);
-  await directory.remove(run, stepId(run, "removeMembership"));
-  if (!saved || !listing) return;
-  await directory.record(listing, saved, stepId(listing, "recordSpace"));
+  let runs = await leaveRuns(directory, leaving);
+  if (!runs.length && entry?.membershipId !== leaving.membershipId) {
+    const run = await beginLeave(directory, leaving);
+    if (run) runs = [run];
+  }
+  await Promise.all(
+    runs.map((run) => directory.remove(run, stepId(run, "removeMembership"))),
+  );
+  if (!saved || !entry || !runs.length) return;
+  const id = await directory.join(saved.did, leaving.instance, "", false);
+  const listing = (await directory.pending()).find((run) => run.id === id);
+  if (!listing) throw new Error("Directory change unconfirmed");
+  await directory.record(
+    listing,
+    { ...saved, ...entry },
+    stepId(listing, "recordSpace"),
+  );
   if (saved.name) await directory.rename(saved.did, saved.name);
 }
 
