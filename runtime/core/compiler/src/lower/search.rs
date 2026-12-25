@@ -631,7 +631,7 @@ impl<'a> Lower<'a, '_> {
             let requirement = self.required(f, c, hint)?;
             let (value, mut names) = self.fields_of(f, args[0])?;
             if names.is_empty() {
-                names = self.record_fields(value.ty);
+                names = self.names_in(value.ty);
             }
             if names.is_empty() {
                 return self.meets(f, &value, requirement, c.span);
@@ -768,7 +768,7 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// The names of the fields of a record type.
-    fn record_fields(&self, ty: TypeId) -> Vec<String> {
+    fn names_in(&self, ty: TypeId) -> Vec<String> {
         match self.plan.types[ty.0 as usize] {
             TypeDef::Record { .. } => self.names.get(&ty).cloned().unwrap_or_default(),
             _ => vec![],
@@ -826,7 +826,7 @@ impl<'a> Lower<'a, '_> {
                 });
             };
             let value = self.member(f, source, &name, span)?;
-            let names = self.record_fields(value.ty);
+            let names = self.names_in(value.ty);
             if names.is_empty() {
                 break value;
             }
