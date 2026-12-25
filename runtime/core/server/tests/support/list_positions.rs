@@ -173,3 +173,67 @@ async fn an_added_row_comes_last_after_changes_removals_and_restarts() {
         assert_eq!(titles(&shown), shown_first);
     }
 }
+
+/// The next event finds the end of the list again if a commit was undone.
+#[tokio::test]
+async fn an_added_row_comes_last_after_a_commit_that_was_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let app = Inbox::install_source(&mut owner, target, LIST).await;
+    let mut n = 20;
+    let mut press = async |owner: &mut Socket, verb: &str| {
+        n += 1;
+        let sent = invoke(owner, app.call(n, verb)).await;
+        *result(&sent) == Value::Unit
+    };
+    for _ in 0..4 {
+        assert!(press(&mut owner, "add").await);
+    }
+    drop(server);
+    // A fifth row makes the commit too large (STORE-83).
+    let path = sharded_path(&dir.path().join("spaces/data"), target.0).join("space.sqlite");
+    let database = rusqlite::Connection::open(path).unwrap();
+    let tables: Vec<String> = database
+        .prepare(
+            "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c
+             WHERE m.type = 'table' AND c.name = 'occurrence'",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let rows = |table: &String| {
+        let count = format!("SELECT count(occurrence) FROM \"{table}\"");
+        database.query_row(&count, [], |row| row.get::<_, u32>(0))
+    };
+    let mut lists = tables.iter().filter(|table| rows(table).unwrap() == 4);
+    let (Some(table), None) = (lists.next(), lists.next()) else {
+        panic!("{tables:?}")
+    };
+    let size = i64::from(commonfabric_core_store::binding::COMMIT_PAGES) * 4096;
+    database
+        .execute_batch(&format!(
+            "CREATE TABLE padding(data BLOB);
+             CREATE TRIGGER large AFTER INSERT ON \"{table}\"
+             WHEN (SELECT count(*) FROM \"{table}\") = 5 BEGIN
+                 INSERT INTO padding VALUES(zeroblob({size}));
+             END;"
+        ))
+        .unwrap();
+    drop(database);
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    assert!(press(&mut owner, "drop").await);
+    assert!(press(&mut owner, "add").await);
+    assert!(!press(&mut owner, "add").await, "The commit is not undone");
+    for verb in ["mark", "drop", "add"] {
+        assert!(press(&mut owner, verb).await, "{verb}");
+    }
+    drop(server);
+    let positions = stored(dir.path(), target.0);
+    let positions: Vec<_> = positions.into_iter().map(|row| row.0).collect();
+    assert_eq!(positions, [0, 1, 2, 3]);
+}
