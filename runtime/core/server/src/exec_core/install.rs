@@ -610,15 +610,15 @@ impl BrowserBindings {
                 let mut bindings = snapshot.authenticated_bindings(instance)?;
                 let mut borrowed = BTreeMap::new();
                 for &relation in plan.relations.keys() {
-                    if let Some(id) = inputs::collection_owner(
+                    if let Some(lender) = inputs::collection_owner(
                         snapshot,
                         &plan,
                         relation,
                         &mut bindings,
-                        labels.as_ref(),
+                        |hash| self.assets.declared(snapshot, hash),
                         |id| space.live_instance(id),
                     )? {
-                        borrowed.insert(relation, id);
+                        borrowed.insert(relation, lender.instance);
                     }
                 }
                 Ok((bindings, borrowed))

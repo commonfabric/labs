@@ -1039,56 +1039,114 @@ pub(crate) fn bind_roster(
     Some(())
 }
 
-/// Checks the source and role assignments before lending a collection.
+/// The instance that owns a list which another instance reads.
+pub(crate) struct Lender {
+    pub instance: [u8; 32],
+    /// The instances that passed the list on, from the reader's supplier to the owner.
+    pub suppliers: Vec<[u8; 32]>,
+}
+
+/// The input through which an instance can get the rows of `relation`, if it is bound.
+fn collection_input(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> Option<InputId> {
+    let rows = plan.relations.get(&relation)?.row_type;
+    let input = |(&input, slot): (&InputId, &InputSlot)| {
+        let collection = TypeDef::Reference {
+            kind: RefKind::Collection { row_type: rows },
+        };
+        (plan.types[slot.ty.0 as usize] == collection && bindings.contains_key(&input))
+            .then_some(input)
+    };
+    plan.inputs.iter().find_map(input)
+}
+
+/// The lists that an instance with these bindings reads from another one. It reads the
+/// bindings only where the plan has an input for a list.
+pub(super) fn lent_lists(
+    plan: &ExecutablePlan,
+    bindings: impl FnOnce() -> commonfabric_core_store::binding::Result<BTreeMap<InputId, Binding>>,
+) -> Vec<RelationId> {
+    let list = |slot: &InputSlot| {
+        let ty = &plan.types[slot.ty.0 as usize];
+        matches!(
+            ty,
+            TypeDef::Reference {
+                kind: RefKind::Collection { .. }
+            }
+        )
+    };
+    if !plan.inputs.values().any(list) {
+        return Vec::new();
+    }
+    let Ok(bindings) = bindings() else {
+        return Vec::new();
+    };
+    let relations = plan.relations.keys().copied();
+    relations
+        .filter(|&relation| collection_input(plan, relation, &bindings).is_some())
+        .collect()
+}
+
+/// Follows a list to the instance that owns it, through every instance that passed it
+/// on, and takes its binding out of `bindings`. `plan_of` returns the plan of an
+/// instance on the way.
 pub(crate) fn collection_owner(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     plan: &ExecutablePlan,
     relation: RelationId,
     bindings: &mut BTreeMap<InputId, Binding>,
-    labels: Option<&LabelStore>,
+    plan_of: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     live: impl Fn(Id) -> bool,
-) -> commonfabric_core_store::binding::Result<Option<[u8; 32]>> {
-    let def = &plan.relations[&relation];
-    let mut collection = None;
-    for (&input, slot) in &plan.inputs {
-        if let TypeDef::Reference {
-            kind: RefKind::Collection { row_type },
-        } = plan.types[slot.ty.0 as usize]
-            && row_type == def.row_type
-            && let Some(binding) = bindings.remove(&input)
+) -> commonfabric_core_store::binding::Result<Option<Lender>> {
+    use commonfabric_core_store::binding::Error::Format;
+    let Some(input) = collection_input(plan, relation, bindings) else {
+        return Ok(None);
+    };
+    if plan.relations[&relation].scope == Scope::PerSession {
+        return Err(Format("Unavailable collection"));
+    }
+    let mut binding = bindings.remove(&input);
+    let mut rows = plan.relations[&relation].row_type;
+    let mut suppliers = Vec::new();
+    while let Some(next) = binding.take() {
+        let Source::Instance(edge) = next.source else {
+            return Err(Format("Invalid collection"));
+        };
+        let source = Id::from_bytes(edge.instance);
+        // The rows do not carry the label of an instance or of a link yet.
+        let labeled = edge.label != 0
+            || edge.consumer == edge.provider && snapshot.instance_label(source)?.unwrap_or(0) != 0;
+        if edge.interface != rows.0
+            || labeled
+            || !live(source)
+            || suppliers.contains(&edge.instance)
         {
-            let Source::Instance(edge) = binding.source else {
-                return Err(commonfabric_core_store::binding::Error::Format(
-                    "Invalid collection",
-                ));
-            };
-            let source = Id::from_bytes(edge.instance);
-            if edge.consumer == edge.provider {
-                let owner = snapshot.bindings(source)?;
-                if snapshot.instance_label(source)?.unwrap_or(0) != 0
-                    || owner.contains_key(&input)
-                    || inputs::roles(plan, &owner, labels)
-                        .is_none_or(|roles| Some(roles) != inputs::roles(plan, bindings, labels))
-                {
-                    return Err(commonfabric_core_store::binding::Error::Format(
-                        "Changed collection authority",
-                    ));
-                }
-            }
-            if edge.interface != row_type.0
-                || edge.label != 0
-                || def.scope != Scope::PerSpace
-                || !live(source)
-            {
-                return Err(commonfabric_core_store::binding::Error::Format(
-                    "Unavailable collection",
-                ));
-            }
-
-            collection = Some(edge.instance);
+            return Err(Format("Unavailable collection"));
+        }
+        suppliers.push(edge.instance);
+        let mut bound = snapshot.bindings(source)?;
+        let lent = |b: &Binding| matches!(b.source, Source::Instance(_));
+        if !bound.values().any(lent) {
+            break;
+        }
+        let supplier = match snapshot.instance(source)? {
+            Some(row) => plan_of(row.plan)?,
+            None => None,
+        };
+        let supplier = supplier.ok_or(Format("Unavailable collection"))?;
+        if let Some(input) = collection_input(&supplier, relation, &bound) {
+            rows = supplier.relations[&relation].row_type;
+            binding = bound.remove(&input);
         }
     }
-    Ok(collection)
+    let instance = *suppliers.last().ok_or(Format("Invalid collection"))?;
+    Ok(Some(Lender {
+        instance,
+        suppliers,
+    }))
 }
 
 /// Gives every collection input its handle, and every text input its history.

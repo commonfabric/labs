@@ -1,0 +1,281 @@
+//! Cards that write to a list which their page gave them.
+
+use super::{
+    cross_space_verbs::refused,
+    instance_bindings::{database, instance, pattern},
+    part_lookups::{Tab, attempt, call, times},
+    *,
+};
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_protocol::argument::Argument;
+
+/// A page gives its list to cards, and to folders, which give it to cards of their own.
+const SOURCE: &str = r#"
+import {handler,once,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState,type PerUser,type Verb,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+interface Line {text:string}
+type Lines = {lines:Line[]};
+interface Shown {[UI]:JSX.Element}
+const add = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text});});
+const change = handler<{from:string;to:string},Lines>(({from,to},s)=>{
+    for (const line of s.lines) if (line.text===from) line.text=to;
+});
+const remove = handler<{text:string},Lines>(({text},s)=>{
+    for (const line of s.lines) if (line.text===text) s.lines.remove(line);
+});
+interface Adds {own:Verb<{text:string}>}
+type Given = {lines:Line[];page:InstanceRef<Adds>};
+const pass = handler<{text:string},Given>(({text},s)=>{s.page.own({text});});
+const Card = pattern((s:PatternState<Given>)=>({
+    add:add(s), change:change(s), remove:remove(s), pass:pass(s),
+    texts:s.lines.map(l=>({text:l.text})), [UI]:<ul>{s.lines.map(l=><li>{l.text}</li>)}</ul>
+}));
+type Inside = Given & {cards:Default<{card:InstanceRef<Shown>}[],[]>};
+const nest = handler<void,Inside>((_,s)=>{
+    const card:InstanceRef<Shown> = Card({lines:s.lines,page:s.page});
+    s.cards.push({card});
+});
+const Folder = pattern((s:PatternState<Inside>)=>({
+    nest:nest(s), [UI]:<section>{s.cards.map(c=><div>{c.card}</div>)}</section>
+}));
+type State = {lines:LINES;cards:Default<{card:InstanceRef<Shown>}[],[]>;count:Default<number,0>};
+const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
+const make = handler<{page:InstanceRef<Adds>},State>(({page},s)=>{
+    const card:InstanceRef<Shown> = Card({lines:s.lines,page});
+    s.cards.push({card});
+});
+const fold = handler<{page:InstanceRef<Adds>},State>(({page},s)=>{
+    const card:InstanceRef<Shown> = Folder({lines:s.lines,page});
+    s.cards.push({card});
+});
+const tally = handler<{count:number},{count:number}>(({count},s)=>{s.count=count;});
+export const Page = pattern((s:PatternState<State>)=>{
+    const next = tally(s);
+    const ran = once(next,{count:s.lines.length},{lines:s.lines.length});
+    return {
+        own:own(s), make:make(s), fold:fold(s), next, problem:ran.error ?? "",
+        texts:s.lines.map(l=>({text:l.text})), counted:`counted ${s.count}`,
+        [UI]:<main>{s.lines.map(l=><p>{l.text}</p>)}{s.cards.map(c=><div>{c.card}</div>)}</main>
+    };
+});
+"#;
+
+/// Counts the lines when their number changes.
+const RULE: &str = "const ran = once(next,{count:s.lines.length},{lines:s.lines.length});";
+
+struct Desk {
+    dir: tempfile::TempDir,
+    server: Server,
+    owner: Socket,
+    page: Space,
+    lock: PlanLock,
+    events: u8,
+}
+
+impl Desk {
+    /// Installs a page whose list has this type.
+    async fn open(lines: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = serde_json::json!({
+            "creators": {(did(&id(1))): 2},
+            "sender_role": true,
+            "invitation_lifetime_ms": 60_000,
+            "invitation_by_secret": true
+        });
+        std::fs::write(dir.path().join("creation.json"), policy.to_string()).unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+        for (n, person, role) in [(11, 2, Role::Writer), (12, 3, Role::Reader)] {
+            commit(
+                &mut owner,
+                space,
+                n,
+                SpaceVerb::Grant(super::person(person), role),
+            )
+            .await;
+        }
+        let mut source = SOURCE.replace("LINES", lines);
+        if lines.contains("PerUser") {
+            // LANG-136. A rule cannot read a personal list.
+            source = source.replace(RULE, "").replace("ran.error ?? ", "");
+        }
+        let lock = pattern(&mut owner, space, &source, 1).await;
+        let page = instance(&mut owner, space, &lock, 2, &[]).await;
+        Self {
+            dir,
+            server,
+            owner,
+            page,
+            lock,
+            events: 20,
+        }
+    }
+
+    async fn restart(self) -> Self {
+        drop(self.owner);
+        self.server.stop().await;
+        let server = Server::start(self.dir.path(), 99).await;
+        let owner = server.connect(1).await;
+        Self {
+            server,
+            owner,
+            ..self
+        }
+    }
+
+    fn next(&mut self) -> u8 {
+        self.events += 1;
+        self.events
+    }
+
+    /// The instances that the page and its folders made.
+    fn made(&self) -> std::collections::BTreeSet<[u8; 32]> {
+        let path = database(self.dir.path(), self.page.0);
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let db = rusqlite::Connection::open_with_flags(path, flags).unwrap();
+        let mut made = db.prepare("SELECT id FROM linked_instances").unwrap();
+        let made = made.query_map([], |row| row.get(0)).unwrap();
+        made.collect::<Result<_, _>>().unwrap()
+    }
+
+    /// Runs a verb of the page or a folder that makes an instance, and returns the
+    /// instance.
+    async fn make(&mut self, target: Space, verb: &str) -> Space {
+        let before = self.made();
+        let mut arguments = vec![];
+        if verb != "nest" {
+            arguments.push(("page", Argument::Handle(self.page.1)));
+        }
+        let n = self.next();
+        call(&mut self.owner, target, verb, n, arguments).await;
+        let made = self.made();
+        let mut made = made.difference(&before);
+        (self.page.0, *made.next().expect("a new instance"))
+    }
+
+    async fn add(&mut self, target: Space, text: &str) {
+        let n = self.next();
+        let text = vec![("text", Argument::Text(text.into()))];
+        call(&mut self.owner, target, "add", n, text).await;
+    }
+
+    /// Lets a person press a button of an instance that takes a text.
+    async fn press(
+        &mut self,
+        person: u8,
+        target: Space,
+        verb: &str,
+        text: &str,
+    ) -> Option<ReasonClass> {
+        let mut caller = self.server.connect(person).await;
+        let n = self.next();
+        let text = vec![("text", Argument::Text(text.into()))];
+        refused(&attempt(&mut caller, target, verb, n, text).await)
+    }
+
+    /// Counts texts in the list as this person reads it from the page or a card.
+    async fn read<const N: usize>(
+        &self,
+        person: u8,
+        target: Space,
+        texts: [&str; N],
+    ) -> [usize; N] {
+        let of = if target == self.page { "Page" } else { "Card" };
+        let view = self.lock.views.active[&format!("entry#{of}.texts")];
+        let mut reader = self.server.connect(person).await;
+        let rows = rows(&mut reader, target, view, None).await;
+        texts.map(|text| times(&rows, text))
+    }
+}
+
+/// LABEL-46, LABEL-47. The list stays the page's, so the page and every card of it show
+/// each change, also a card that got the list through a folder.
+#[tokio::test]
+async fn a_card_changes_the_list_that_its_page_gave_it() {
+    let mut desk = Desk::open("Line[]").await;
+    let page = desk.page;
+    let first = desk.make(page, "make").await;
+    let second = desk.make(page, "make").await;
+    let folder = desk.make(page, "fold").await;
+    let nested = desk.make(folder, "nest").await;
+    let shown = [page, first, second, nested];
+    let (mut tab, _) = Tab::open(&desk.server, "the page", page, &desk.lock).await;
+
+    for (card, text) in [(first, "Milk"), (nested, "Bread")] {
+        desk.add(card, text).await;
+        tab.follow("the page", vec![text]).await;
+    }
+    for target in shown {
+        assert_eq!(desk.read(1, target, ["Milk", "Bread"]).await, [1, 1]);
+    }
+
+    // A second person may write here, and sees the change of the first.
+    assert_eq!(desk.press(2, second, "add", "Salt").await, None);
+    let n = desk.next();
+    let renamed = vec![
+        ("from", Argument::Text("Milk".into())),
+        ("to", Argument::Text("Oats".into())),
+    ];
+    call(&mut desk.owner, second, "change", n, renamed).await;
+    assert_eq!(desk.press(1, nested, "remove", "Bread").await, None);
+    let mut desk = desk.restart().await;
+    for target in shown {
+        for person in [1, 2, 3] {
+            let read = desk.read(person, target, ["Milk", "Bread", "Salt", "Oats"]);
+            assert_eq!(read.await, [0, 0, 1, 1], "{target:?} for {person}");
+        }
+    }
+    desk.add(first, "Rice").await;
+    assert_eq!(desk.read(1, page, ["Rice"]).await, [1]);
+
+    // Who may only read the space changes nothing through a card.
+    let refusal = desk.press(3, first, "add", "Soap").await;
+    assert_eq!(refusal, Some(ReasonClass::Policy));
+    assert_eq!(desk.read(1, page, ["Soap"]).await, [0]);
+}
+
+/// VIEW-90. A rule of the page runs for a row that a card adds.
+#[tokio::test]
+async fn a_row_of_a_card_runs_the_rules_of_the_page() {
+    let mut desk = Desk::open("Line[]").await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    let view = desk.lock.views.active["entry#Page.counted"];
+    for (text, counted) in [("Milk", "counted 1"), ("Bread", "counted 2")] {
+        desk.add(card, text).await;
+        let rows = rows(&mut desk.owner, page, view, None).await;
+        assert_eq!(times(&rows, counted), 1, "{text}");
+    }
+}
+
+/// LABEL-47, LABEL-103. The page names the handler that may write. A card has another
+/// one, so it calls the page.
+#[tokio::test]
+async fn a_card_cannot_write_where_the_page_names_its_own_handler() {
+    let mut desk = Desk::open("WriteAuthorizedBy<Line[],typeof own>").await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    let refusal = desk.press(1, card, "add", "Milk").await;
+    assert_eq!(refusal, Some(ReasonClass::Policy));
+    assert_eq!(desk.read(1, page, ["Milk"]).await, [0]);
+    assert_eq!(desk.press(1, card, "pass", "Bread").await, None);
+    assert_eq!(desk.press(1, page, "own", "Salt").await, None);
+    for target in [page, card] {
+        assert_eq!(desk.read(1, target, ["Bread", "Salt"]).await, [1, 1]);
+    }
+}
+
+/// A personal list stays personal in a card.
+#[tokio::test]
+async fn a_card_writes_a_personal_list_for_the_person_who_presses() {
+    let mut desk = Desk::open("PerUser<Line[]>").await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    for (person, text) in [(1, "Milk"), (2, "Bread")] {
+        assert_eq!(desk.press(person, card, "add", text).await, None);
+    }
+    for target in [page, card] {
+        assert_eq!(desk.read(1, target, ["Milk", "Bread"]).await, [1, 0]);
+        assert_eq!(desk.read(2, target, ["Milk", "Bread"]).await, [0, 1]);
+    }
+}

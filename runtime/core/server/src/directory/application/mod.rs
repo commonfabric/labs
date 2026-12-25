@@ -120,6 +120,9 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The requirements of lent lists that the log already names, by the instance that
+    /// owns the list.
+    pub unmet: RefCell<std::collections::BTreeSet<(super::SpaceId, RelationId, Option<FieldId>)>>,
     /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
@@ -411,6 +414,7 @@ impl Worker {
             watching: Default::default(),
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
+            unmet: Default::default(),
             blocked: Default::default(),
             held: Default::default(),
             remote: Default::default(),
@@ -543,7 +547,7 @@ struct Projection {
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
     origins: BTreeMap<SubPlanUseId, pattern::Origin>,
-    borrowed: std::collections::BTreeSet<RelationId>,
+    borrowed: event::Borrowed,
     external_fields: std::collections::BTreeSet<FieldUse>,
     member_branch: Option<commonfabric_core_store::history::Branch>,
     contextual: context::Rows,
@@ -1056,7 +1060,7 @@ impl Execution<'_> {
             }
         };
         let mut dependencies = std::collections::BTreeSet::new();
-        let mut borrowed = std::collections::BTreeSet::new();
+        let mut borrowed = event::Borrowed::new();
         let mut member_branch = None;
         let mut branch_keys = None;
         let mut contextual = context::Rows::new();
@@ -1225,13 +1229,18 @@ impl Execution<'_> {
                             plan,
                             relation,
                             &mut bindings,
-                            Some(&store),
+                            |hash| {
+                                let bytes = snapshot.plan_bytes(hash)?;
+                                let plans = &self.application.plans;
+                                Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
+                            },
                             |source| self.core.is_some_and(|c| c.live_instance(source)),
                         )?;
-                        if let Some(id) = collection {
-                            dependencies.insert(id);
-                            borrowed.insert(relation);
-                        }
+                        let collection = collection.map(|lender| {
+                            dependencies.extend(lender.suppliers);
+                            borrowed.insert(relation, lender.instance);
+                            lender.instance
+                        });
                         // The bundled queue verbs select exactly one request by ID.
                         if let Some(request) = &self.request {
                             if request.row.relation == relation
@@ -1333,10 +1342,10 @@ impl Execution<'_> {
                         }
                         for mut row in relation_rows(snapshot, key)? {
                             if let Some(source) = collection {
-                                if row.owner != source {
+                                if row.owner != owner(source, principal, def.scope) {
                                     continue;
                                 }
-                                row.owner = instance;
+                                row.owner = owner(instance, principal, def.scope);
                             }
                             collect(key, row);
                         }
@@ -1798,7 +1807,7 @@ impl Execution<'_> {
                 let source = &plan.relations[&relation];
                 if !matches!(source.source, RelationSource::Stored)
                     || source.allow_skip
-                    || borrowed.contains(&relation)
+                    || borrowed.contains_key(&relation)
                     || loaded
                         .as_ref()
                         .is_some_and(|load| !load.scan(relation, false))

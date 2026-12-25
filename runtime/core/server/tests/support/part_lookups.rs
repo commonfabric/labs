@@ -146,7 +146,7 @@ const SHOWN: [&str; 12] = [
     "counted",
 ];
 
-/// Sends an event with named arguments to an exported verb.
+/// Sends an event with named arguments to an exported verb, which commits.
 pub(super) async fn call(
     caller: &mut Socket,
     target: Space,
@@ -154,6 +154,21 @@ pub(super) async fn call(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) {
+    let outcome = attempt(caller, target, verb, n, arguments).await;
+    assert!(
+        matches!(outcome, Outcome::Committed { .. }),
+        "{verb}: {outcome:?}"
+    );
+}
+
+/// Sends an event with named arguments to an exported verb, and returns its outcome.
+pub(super) async fn attempt(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) -> Outcome {
     let describe = Describe {
         request_id: 1,
         space: target.0,
@@ -173,13 +188,12 @@ pub(super) async fn call(
     message.handler = verb.id;
     message.plan = Some(described.plan_hash.0);
     loop {
-        let reply = invoke(caller, message.clone()).await;
-        match reply.outcomes[0].kind {
+        let mut reply = invoke(caller, message.clone()).await;
+        match reply.outcomes.remove(0).kind {
             Outcome::Busy { retry_after_ms } => {
                 tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
             }
-            Outcome::Committed { .. } => return,
-            _ => panic!("{reply:?}"),
+            outcome => return outcome,
         }
     }
 }
@@ -417,7 +431,7 @@ impl Tab {
     }
 
     /// Waits until the open page has painted each text.
-    async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
+    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
         while !texts.is_empty() {
             let update = self.socket.next();
             let Ok(message) = timeout(std::time::Duration::from_secs(20), update).await else {

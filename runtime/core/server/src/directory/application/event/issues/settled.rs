@@ -103,7 +103,7 @@ fn relations(
     for relation in &relations {
         let definition = plan.relations.get(relation)?;
         if !matches!(definition.source, RelationSource::Stored)
-            || projected.borrowed.contains(relation)
+            || projected.borrowed.contains_key(relation)
         {
             return None;
         }

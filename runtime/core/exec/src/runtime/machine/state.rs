@@ -1101,7 +1101,8 @@ impl Machine<'_, '_, '_> {
             .ok_or_else(Failure::policy_unavailable)?;
         let existence_ceiling = match destination {
             Destination::Membership(relation) => {
-                self.environment.world.existence_ceilings.get(relation)
+                let rules = lent.map_or(self.environment.world, Lent::rules);
+                rules.existence_ceilings.get(relation)
             }
             _ => None,
         };

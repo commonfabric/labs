@@ -50,8 +50,11 @@ use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
+mod lent;
 pub(in crate::directory) use issues::RuleRetry;
 pub(super) use issues::{RuleKey, Settled};
+pub(super) use lent::Borrowed;
+pub(in crate::directory) use lent::writes as writes_lent;
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
@@ -1060,7 +1063,7 @@ impl Live {
         let mut returned = None;
         let mut left = None;
         let mut frames = BTreeMap::new();
-        let mut destination = None;
+        let mut others = Vec::new();
         let mut journal_guard = None;
         let mut outcome = match decision {
             Admission::Redelivery { outcome, .. } => {
@@ -1325,10 +1328,9 @@ impl Live {
                     .as_mut()
                     .ok()
                     .map(|(_, _, effects)| std::mem::take(&mut effects.session_columns));
-                destination = prepared
-                    .as_ref()
-                    .ok()
-                    .and_then(|(_, _, effects)| effects.destination.as_ref().map(|(id, _)| *id));
+                if let Ok((_, _, effects)) = &prepared {
+                    others.extend(effects.others().map(|(id, _)| *id));
+                }
                 let applied = |disposition: &Disposition| {
                     matches!(disposition, Disposition::Committed { .. })
                         || branch.is_some() && matches!(disposition, Disposition::Undisclosed)
@@ -1408,8 +1410,8 @@ impl Live {
                         }
                         if let Some(id) = notice {
                             let (decision, _, effects) = &mut overlay;
-                            destination =
-                                self.stage_notice(&queued, target, id, decision, effects)?;
+                            others
+                                .extend(self.stage_notice(&queued, target, id, decision, effects)?);
                         }
                         let person = (actor, Some(peer));
                         staged_issues = self.stage_issues(
@@ -1419,11 +1421,12 @@ impl Live {
                             &installed,
                             &mut overlay.0,
                         )?;
-                        if let Some((target, plan)) = &overlay.2.destination
-                            && *target != instance
-                        {
-                            staged_issues |=
-                                self.stage_issues(&queued, person, *target, plan, &mut overlay.0)?;
+                        for (target, plan) in overlay.2.others() {
+                            if *target != instance {
+                                let overlay = &mut overlay.0;
+                                staged_issues |=
+                                    self.stage_issues(&queued, person, *target, plan, overlay)?;
+                            }
                         }
                         staged_issues |=
                             self.stage_created_issues(&queued, person, &overlay.2, &mut overlay.0)?;
@@ -1635,7 +1638,7 @@ impl Live {
             self.open_reply(peer, &mut outcome);
         }
         let publication = if changed {
-            Some(Publication::Application(instance, destination, origin))
+            Some(Publication::Application(instance, others, origin))
         } else if session_changed {
             Some(Publication::Session(instance, origin))
         } else {
@@ -1674,7 +1677,7 @@ impl Live {
                     None,
                     Some(Publication::Application(
                         instance,
-                        None,
+                        vec![],
                         DeliveryOrigin::Other,
                     )),
                 ));
@@ -2867,6 +2870,20 @@ impl Execution<'_> {
         if matches!(input, Input::Verb(..)) && installed.branch.is_none() {
             self.admit_calls(plan, handler, &mut world, &external, &mut labels);
         }
+        // Only these events write to a list of another instance so far.
+        let lends = installed.branch.is_none()
+            && matches!(input, Input::Verb(..) | Input::Call(_) | Input::Response(_));
+        let mut lenders = lent::Lenders::new();
+        if lends {
+            lenders = self.lend(
+                actor,
+                (plan, handler),
+                &borrowed,
+                &policy,
+                &mut world,
+                &mut labels,
+            );
+        }
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let fetched = std::cell::RefCell::new(commonfabric_core_exec::World::default());
@@ -3247,6 +3264,7 @@ impl Execution<'_> {
         let (mut run, mut disposition) = match execution {
             Ok(run) => run,
             Err(d) => {
+                self.report_unmet(&world, &lenders);
                 let failure = match &d {
                     Disposition::Refused { reason } => Some(reason.class()),
                     _ => None,
@@ -3503,6 +3521,14 @@ impl Execution<'_> {
             if self.application.reviewed.contains(&(forwarded.hash, verb)) {
                 return Err(ReasonClass::Evidence);
             }
+            lenders = self.lend(
+                actor,
+                (&forwarded.plan, handler),
+                &borrowed,
+                &recipient.policy,
+                &mut frame.world,
+                &mut labels,
+            );
             run = frame
                 .run(
                     &destination,
@@ -3512,7 +3538,10 @@ impl Execution<'_> {
                     argument,
                     event.ingress,
                 )
-                .map_err(|_| ReasonClass::Policy)?;
+                .map_err(|_| {
+                    self.report_unmet(&frame.world, &lenders);
+                    ReasonClass::Policy
+                })?;
             // The receiver's own policies protect what it stores.
             let (_, display) = recipient.policy.session(&session, 0, &labels)?;
             let plan = &forwarded.plan;
@@ -3614,7 +3643,7 @@ impl Execution<'_> {
         }
         let staged_labels = std::cell::RefCell::new(Vec::new());
         let class_for = |label: &commonfabric_core_kernel::TimedLabel,
-                         ceiling: Option<PolicyId>| {
+                         ceiling: Option<&PolicyDef>| {
             use commonfabric_core_kernel::IntegrityAtom;
 
             let shape = labels.resolve(label).map_err(|_| ReasonClass::Policy)?;
@@ -3629,10 +3658,7 @@ impl Execution<'_> {
             // field adds to each of its values, where a firing or a call brought
             // the certificate as evidence of its argument, or where the value also
             // has evidence of its ingestion.
-            let condition = |kind| {
-                let policy = ceiling.and_then(|id| plan.policies.get(&id));
-                policy.and_then(|policy| policy.condition(kind))
-            };
+            let condition = |kind| ceiling.and_then(|policy| policy.condition(kind));
             let reviewed = covered && condition(atom_kind::UI_ACTION).is_some();
             let added = condition(atom_kind::ADD_INTEGRITY)
                 .and_then(|add| add.parameters.first()?.certifications())
@@ -3941,11 +3967,23 @@ impl Execution<'_> {
             policy.inputs.values().map(|f| f.relation).collect();
         let mut indexes = BTreeMap::new();
         for k in changed {
-            if borrowed.contains(&k.relation) {
-                return Err(ReasonClass::Policy);
-            }
+            let lender = match lenders.get(&k.relation) {
+                Some(Ok(lender)) => Some(lender),
+                Some(Err(reason)) => return Err(*reason),
+                None if borrowed.contains_key(&k.relation) => return Err(ReasonClass::Policy),
+                None => None,
+            };
+            // The owner of a lent list says how its rows are stored. The values have
+            // the types of the plan that ran.
+            let known = &plan.relations[&k.relation];
+            let holder = lender.map_or(&**plan, |lender| &*lender.installed.plan);
+            let ceiling = |id: Option<PolicyId>| id.and_then(|id| holder.policies.get(&id));
+            let set = |field: FieldId| {
+                let sets = |s: &commonfabric_core_exec::runtime::Staged| matches!(&s.change, Change::Set(row, f, _) if *row == k && *f == field);
+                run.changes.iter().any(sets)
+            };
             let relation = relation_key(k.relation);
-            let def = &plan.relations[&k.relation];
+            let def = &holder.relations[&k.relation];
             let partition = match def.scope {
                 Scope::PerSpace => {
                     space |= !session_only;
@@ -3962,9 +4000,11 @@ impl Execution<'_> {
             // the author. Shared state belongs to the instance, as the row
             // that setup seeds does.
             let shared = def.scope == Scope::PerSpace && singletons.contains(&k.relation);
+            let configured = configured && lender.is_none();
             let owner = if configured && !shared {
                 actor.0
             } else {
+                let instance = lender.map_or(instance, |lender| lender.instance);
                 owner(instance, actor.0, def.scope)
             };
             let previous = if let Some(row) = prefix.and_then(|rows| rows.get(&(relation, id))) {
@@ -3986,7 +4026,7 @@ impl Execution<'_> {
             let Some(row) = world.rows.get(&k) else {
                 if previous.is_some() {
                     if def.scope == Scope::PerSpace
-                        && plan.interface.field_scopes.iter().any(|(column, scope)| {
+                        && holder.interface.field_scopes.iter().any(|(column, scope)| {
                             column.relation == k.relation && *scope == Scope::PerUser
                         })
                     {
@@ -3997,6 +4037,9 @@ impl Execution<'_> {
                 continue;
             };
             let public = self.application.public;
+            // A write to a row of another instance changes only what it sets. The rest
+            // can hold values and labels that this plan does not know.
+            let changes_lent = lender.is_some() && previous.is_some();
             let mut stored = previous.unwrap_or_else(|| Row {
                 id,
                 owner,
@@ -4021,49 +4064,68 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
-            stored.fields.clear();
-            stored.field_labels.clear();
-            stored.labels.existence = class(&row.existence)?;
+            if !changes_lent {
+                stored.fields.clear();
+                stored.field_labels.clear();
+                stored.labels.existence = class(&row.existence)?;
+            }
+            if lender.is_some() && !changes_lent {
+                let label = stored.labels.existence;
+                for (&field, unknown) in &def.fields {
+                    let Some(default) = unknown
+                        .default
+                        .filter(|_| !known.fields.contains_key(&field))
+                    else {
+                        continue;
+                    };
+                    let Constant::Value { value, .. } = &holder.constants[default.0 as usize]
+                    else {
+                        return Err(ReasonClass::Invalid);
+                    };
+                    let value =
+                        commonfabric_core_exec::eval::constant_datum(value, &labels.public());
+                    let value = client::encode_field(holder, unknown.ty.ty, &value)?;
+                    stored.fields.insert(field.0, value);
+                    stored.field_labels.insert(field.0, label);
+                }
+            }
             for (&field, v) in &row.fields {
+                if changes_lent && !set(field) {
+                    continue;
+                }
                 let column = FieldUse {
                     relation: k.relation,
                     field,
                 };
                 if external_fields.contains(&column) {
-                    if run
-                        .changes
-                        .iter()
-                        .any(|s| matches!(&s.change,Change::Set(row,f,_) if *row==k && *f==field))
-                    {
+                    if set(field) {
                         return Err(ReasonClass::Policy);
                     }
                     continue;
                 }
                 if def.scope == Scope::PerSpace
-                    && let Some(scope) = plan.interface.field_scopes.get(&column)
+                    && let Some(scope) = holder.interface.field_scopes.get(&column)
                     && *scope != Scope::PerSpace
                 {
                     // The shared occurrence stores only the declared default.
                     let def = &def.fields[&field];
                     let constant = def.default.ok_or(ReasonClass::Policy)?;
-                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
+                    let Constant::Value { value, .. } = &holder.constants[constant.0 as usize]
+                    else {
                         return Err(ReasonClass::Invalid);
                     };
                     let default =
                         commonfabric_core_exec::eval::constant_datum(value, &labels.public());
-                    let default = client::encode_field(plan, def.ty.ty, &default)?;
-                    let written = run
-                        .changes
-                        .iter()
-                        .any(|s| matches!(&s.change,Change::Set(row,f,_) if *row==k && *f==field));
+                    let default = client::encode_field(holder, def.ty.ty, &default)?;
+                    let written = set(field);
                     let created = run
                         .changes
                         .iter()
                         .any(|s| matches!(&s.change,Change::Create(row,_) if *row==k));
                     if written || created {
                         let value = commonfabric_core_store::instances::Labeled {
-                            value: client::encode_field(plan, def.ty.ty, v)?,
-                            label: class_for(&v.label, def.write_ceiling)?,
+                            value: client::encode_field(plan, known.fields[&field].ty.ty, v)?,
+                            label: class_for(&v.label, ceiling(def.write_ceiling))?,
                         };
                         // Everyone reads the default, so a new row that has it
                         // needs no value of its creator.
@@ -4071,12 +4133,13 @@ impl Execution<'_> {
                         match scope {
                             _ if unchanged && value.label == stored.labels.existence => {}
                             Scope::PerUser if installed.branch.is_none() => {
-                                effects.flag(plan, &k, &column, value)
+                                effects.flag(holder, &k, &column, value)
                             }
                             // The merge of a branch has no live space.
                             Scope::PerSession
                                 if installed.branch.is_none()
                                     && self.core.is_some()
+                                    && lender.is_none()
                                     && matches!(input, Input::Verb(..))
                                     && peer.is_some() =>
                             {
@@ -4104,7 +4167,7 @@ impl Execution<'_> {
                 }
                 stored.field_labels.insert(
                     field.0,
-                    class_for(&v.label, def.fields[&field].write_ceiling)?,
+                    class_for(&v.label, ceiling(def.fields[&field].write_ceiling))?,
                 );
                 if let Some(original) = originals.remove(&(k.clone(), field)) {
                     stored.fields.insert(field.0, original);
@@ -4147,8 +4210,10 @@ impl Execution<'_> {
                 } else if !matches!(*v.value, Value::Undefined) {
                     stored.fields.insert(
                         field.0,
-                        client::encode_field(plan, def.fields[&field].ty.ty, v)?,
+                        client::encode_field(plan, known.fields[&field].ty.ty, v)?,
                     );
+                } else {
+                    stored.fields.remove(&field.0);
                 }
             }
             if session_only {
@@ -4266,6 +4331,7 @@ impl Execution<'_> {
         if let Some(plan) = forwarded {
             effects.destination = Some((instance, plan));
         }
+        effects.lenders = lent::written(lenders, &overlay);
         effects.staged_labels = staged_labels.into_inner();
         Ok((overlay, requests, effects))
     }
@@ -4680,7 +4746,7 @@ impl Live {
                     frames,
                     true,
                     None,
-                    Publication::Application(target.instance, None, DeliveryOrigin::Other),
+                    Publication::Application(target.instance, vec![], DeliveryOrigin::Other),
                 )?;
             }
         }
@@ -4934,16 +5000,13 @@ impl Live {
                     &mut prepared.0,
                 )?;
             }
-            if let Some((target, plan)) = &prepared.2.destination
-                && *target != reply.target.instance
-            {
-                staged |= self.stage_issues(
-                    &reply.queued,
-                    (person, None),
-                    *target,
-                    plan,
-                    &mut prepared.0,
-                )?;
+            let others = prepared.2.others().map(|(id, _)| *id).collect::<Vec<_>>();
+            for (target, plan) in prepared.2.others() {
+                if *target != reply.target.instance {
+                    let person = (person, None);
+                    let overlay = &mut prepared.0;
+                    staged |= self.stage_issues(&reply.queued, person, *target, plan, overlay)?;
+                }
             }
             if !matches!(reply.result.response, OutboxResponse::Ok(_))
                 && prepared.0.commit_decision.applied()
@@ -4983,6 +5046,9 @@ impl Live {
             }
             if !report.changed.is_empty() {
                 self.publish_response(reply.target.instance)?;
+                for other in others {
+                    self.publish_response(other)?;
+                }
             }
         }
         Ok(self)
@@ -5228,17 +5294,13 @@ fn commit_batch(
         Some(Caller { peer, .. }) => (peer.provenance(), peer.creator_delegate()),
         None => (effects.writer.clone(), effects.creator_delegate),
     };
+    // A lineage keeps the text indexes of one plan. The owner of a lent list searches
+    // the rows that the event writes there.
+    let stored_by = effects.lenders.first().or(effects.destination.as_ref());
     let mut text = ExecSpaceCore::directory_text(
         store,
-        effects
-            .destination
-            .as_ref()
-            .map(|(_, p)| &**p.plan)
-            .or(plan),
-        effects
-            .destination
-            .as_ref()
-            .map_or(PlanHash(queued.plan_hash), |(_, p)| p.hash),
+        stored_by.map(|(_, p)| &**p.plan).or(plan),
+        stored_by.map_or(PlanHash(queued.plan_hash), |(_, p)| p.hash),
         &mut sequencing.checked,
         &overlay,
     )?;
