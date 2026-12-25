@@ -192,7 +192,11 @@ evaluation of other instances inside a page's delivery.
    The core refuses the first answer. `captured_world` in
    `server/src/exec_core/mounts.rs` gives a part no inputs of its own, and no
    code creates its state. The rest of the page works, and the place of the part
-   says "This item is not available." (`undrawn`). Three pull requests:
+   says "This item is not available." (`undrawn`). On a page that can show
+   instances, the server draws the part of the last row. A press on it then
+   changes nothing: the event names the plan of the part, the server answers
+   `plan-changed`, and the page is loaded again without a message. Three pull
+   requests:
 
    - _b:_ a handler of the part writes a stored field that the page passes in.
      The rules of that field decide. Depends on the branch
