@@ -2421,6 +2421,82 @@ impl Execution<'_> {
         .map_err(|_| ReasonClass::Unavailable)?
     }
 
+    /// Gives a handler the instance `id`, which is `target` in another space.
+    /// Unless its argument has `named` the instance, a lookup found it, and only
+    /// a handler that reads it needs it (LANG-114). Returns whether the handler
+    /// does without the values of an instance that cannot be read now.
+    #[allow(clippy::too_many_arguments)]
+    fn instance_for(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        reader: &commonfabric_core_exec::VerifiedPlan,
+        (id, interface): (Id, InterfaceId),
+        target: Option<commonfabric_core_store::instances::ExternalInstance>,
+        named: bool,
+        (host, labels): (
+            &mut crate::exec_core::composition::Frame,
+            &mut commonfabric_core_kernel::LabelDictionary,
+        ),
+    ) -> Result<bool, ReasonClass> {
+        let mut audience = labels.public();
+        if let Some(target) = target
+            && let Some(directory) = self.application.directory.upgrade()
+            && directory.elsewhere(target.space)
+        {
+            let edge = (id, interface);
+            let found = live.project_argument(&directory, peer, host, reader, edge, target, labels);
+            if named {
+                return found.map(|()| false);
+            }
+            let reason = match found {
+                Ok(()) if host.world.withheld.withholds(&id) => return Ok(true),
+                // The server of the instance has not answered, or cannot.
+                Ok(()) | Err(ReasonClass::Unavailable) => UnavailableReason::Syncing,
+                Err(_) => UnavailableReason::Refused,
+            };
+            let edge = (id, interface, audience);
+            live.without_projection(&mut host.world, reader, edge, Some(target), reason);
+            return Ok(host.world.withheld.withholds(&id));
+        }
+        let projected = live
+            .project_handle(
+                peer,
+                host,
+                reader,
+                (id, interface, &mut audience),
+                target,
+                (labels, &mut Default::default()),
+                // An event can name the instance that it is sent to.
+                &Trail::outside(),
+            )
+            // An argument does not say that its instance is protected.
+            // A handler could store it where others can read it.
+            .filter(|_| target.is_some() || !named || labels.is_public(&audience));
+        // While the other space is closed, a handler can store a reference that
+        // this space has already, or not use it.
+        let stored = named && self.foreign_instance(&BTreeMap::new(), id).is_some();
+        if projected.is_none() && stored {
+            let edge = (id, interface, audience.clone());
+            if live.withhold(&mut host.world, reader, edge, target) {
+                return Ok(true);
+            }
+        }
+        let projected = projected
+            .ok_or_else(|| live.unprojected(target))
+            .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
+        match projected {
+            Err(class) if named => Err(class),
+            Err(_) => {
+                let edge = (id, interface, audience);
+                let reason = live.absence(target);
+                live.without_projection(&mut host.world, reader, edge, target, reason);
+                Ok(host.world.withheld.withholds(&id))
+            }
+            Ok(_) => Ok(false),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self,
@@ -2433,6 +2509,7 @@ impl Execution<'_> {
         full: bool,
         prefix: Option<&Prefix>,
     ) -> Result<Prepared, ReasonClass> {
+        let _reads = EventReads::new(self.application);
         let plan = &installed.plan;
         let assets;
         let checked;
@@ -2867,68 +2944,20 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
-                for &(id, interface) in edges.union(&wishes) {
+                for &edge in edges.union(&wishes) {
+                    let (id, _) = edge;
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
                     let target = self.foreign_instance(&external, id);
-                    if let Some(target) = target
-                        && let Some(directory) = self.application.directory.upgrade()
-                        && directory.elsewhere(target.space)
-                    {
-                        let edge = (id, interface);
-                        live.project_argument(
-                            &directory,
-                            peer,
-                            &mut host,
-                            &verified,
-                            edge,
-                            target,
-                            &mut labels,
-                        )?;
-                        continue;
-                    }
-                    let wished = !edges.contains(&(id, interface));
-                    let mut audience = labels.public();
-                    let projected = live
-                        .project_handle(
-                            peer,
-                            &mut host,
-                            &verified,
-                            (id, interface, &mut audience),
-                            target,
-                            (&mut labels, &mut Default::default()),
-                            // An event can name the instance that it is sent to.
-                            &Trail::outside(),
-                        )
-                        // An argument does not say that its instance is protected.
-                        // A handler could store it where others can read it.
-                        .filter(|_| target.is_some() || wished || labels.is_public(&audience));
-                    // While the other space is closed, a handler can store a
-                    // reference that this space has already, or not use it.
-                    let stored = !wished && self.foreign_instance(&BTreeMap::new(), id).is_some();
-                    if projected.is_none()
-                        && stored
-                        && live.withhold(
-                            &mut host.world,
-                            plan,
-                            (id, interface, audience.clone()),
-                            target,
-                        )
-                    {
-                        continue;
-                    }
-                    let projected = projected
-                        .ok_or_else(|| live.unprojected(target))
-                        .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
-                    if let Err(class) = projected {
-                        // Only a handler that reads what a lookup found needs it
-                        // (LANG-114).
-                        if wished {
-                            let edge = (id, interface, audience);
-                            let reason = live.absence(target);
-                            live.without_projection(&mut host.world, plan, edge, target, reason);
-                            continue;
-                        }
+                    let space = target.map(|target| target.space);
+                    let found = self.application.apart(space, || {
+                        let named = edges.contains(&edge);
+                        let context = (&mut host, &mut labels);
+                        let found =
+                            self.instance_for(live, peer, &verified, edge, target, named, context);
+                        (found.map(|_| ()), found.is_ok_and(|without| without))
+                    });
+                    if let Err(class) = found {
                         self.application.remote.borrow_mut().missing.clear();
                         return Err(class);
                     }
@@ -3485,7 +3514,7 @@ impl Execution<'_> {
                 return Err(ReasonClass::Invalid);
             };
             if let Some(space) = world.withheld.withheld_by(&id) {
-                self.application.busy_sources.borrow_mut().insert(space);
+                self.application.wait_for(space);
                 return Err(ReasonClass::Unavailable);
             }
             let contract_verb = installed
