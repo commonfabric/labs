@@ -765,8 +765,10 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         Ok(())
     };
     let now = policy_time(&Sequencer::open(&mut store, Default::default())?)?;
-    let mut ends = Label::public();
-    ends.confidentiality = vec![vec![Atom::Expires(now as u64 / 1000 + 1000)]];
+    let ends = Label {
+        confidentiality: vec![vec![Atom::Expires(now as u64 / 1000 + 1000)]],
+        ..Default::default()
+    };
     let ends = labels.intern_labels(&mut store, &[ends])?[0];
     write(&mut store, REL, 1, None, 0)?;
     write(&mut store, REL, 2, Some(now / 1000 + 100), 0)?;
