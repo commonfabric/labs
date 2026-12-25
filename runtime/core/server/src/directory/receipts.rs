@@ -421,6 +421,12 @@ impl Live {
         receipt: &mut call::Outcome,
     ) -> HostResult<()> {
         let mut label = commonfabric_core_kernel::Label::default();
+        if super::requests::is_verb(handler) {
+            match super::requests::observed(self, peer, &receipt.disposition)? {
+                Some(observed) => label = observed,
+                None => receipt.disposition = call::Disposition::Undisclosed,
+            }
+        }
         if handler == SpaceVerbId::Instantiate as u32
             && let call::Disposition::Committed {
                 result: call::Shown::Value(Value::Bytes(bytes)),
@@ -445,6 +451,13 @@ impl Live {
             }
         }
         peer.verified.bind_observation(receipt, label);
+        Ok(())
+    }
+
+    /// Reads the position that the next change of the space follows.
+    pub(crate) fn read_position(&mut self) -> HostResult<()> {
+        let mut reader = self.core.store().reader()?;
+        self.position = reader.read(|s| Ok(s.image_positions()?.space_position + 1))?;
         Ok(())
     }
 

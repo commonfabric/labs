@@ -323,6 +323,44 @@ pub struct Egress {
     pub retry: bool,
 }
 
+impl Egress {
+    /// What is left of this record once its request was removed.
+    fn emptied(&self) -> Self {
+        Self {
+            response: REMOVED,
+            ..self.clone()
+        }
+    }
+}
+
+/// The stored answer to a request that its person removed.
+const REMOVED: OutboxResponse = OutboxResponse::Error(Failure::Canceled);
+
+/// Deletes what a request says and what answered it. The keys, the times and
+/// the labels stay.
+pub(crate) fn empty(db: &crate::binding::Database, id: RequestId) -> Result<()> {
+    db.execute(
+        "UPDATE outbox SET payload=x'' WHERE idempotency_key=?",
+        [id],
+    )?;
+    db.execute(
+        "UPDATE outbox_responses SET response=? WHERE request_id=?",
+        params![encode(&REMOVED)?, id],
+    )?;
+    let outcomes = db.query(
+        "SELECT attempt,outcome FROM outbox_egress WHERE request_id=?",
+        [id],
+        |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?)),
+    )?;
+    for (attempt, outcome) in outcomes {
+        db.execute(
+            "UPDATE outbox_egress SET outcome=? WHERE request_id=? AND attempt=?",
+            params![encode(&decode::<Egress>(&outcome)?.emptied())?, id, attempt],
+        )?;
+    }
+    Ok(())
+}
+
 /// A response is a labeled argument of exactly one internal event.
 #[derive(Clone, Debug)]
 pub struct ResponseEvent {
@@ -347,6 +385,20 @@ pub struct Attempt {
     pub number: u32,
     pub reservation: Reservation,
     pub egress: Option<Egress>,
+}
+
+impl Attempt {
+    /// Whether two records of an attempt name the same end. The space forgets
+    /// the answer of a request that was removed, and the restore journal keeps
+    /// it until its own retention ends.
+    pub fn agrees(&self, other: &Self) -> bool {
+        self.number == other.number
+            && self.reservation == other.reservation
+            && match (&self.egress, &other.egress) {
+                (Some(a), Some(b)) => a == b || a.emptied() == *b || b.emptied() == *a,
+                (a, b) => a == b,
+            }
+    }
 }
 
 /// The requests that have ended and whose time was over at a given moment.
@@ -714,7 +766,7 @@ impl Outbox {
             if existing.reservation != record.reservation
                 || (existing.egress.is_some()
                     && record.egress.is_some()
-                    && existing.egress != record.egress)
+                    && !existing.agrees(record))
             {
                 return Err(Error::Format("Conflicting outbox history"));
             }

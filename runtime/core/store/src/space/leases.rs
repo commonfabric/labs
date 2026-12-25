@@ -12,7 +12,7 @@ use super::{PrincipalId, SpaceTransaction, replay::Mutation};
 use crate::{
     LabelClassId,
     binding::{Error, ReadOnlyDb, Result, Snapshot, Writer},
-    outbox::{Failure, OutboxResponse, RequestId, State},
+    outbox::{self, RequestId, State},
 };
 
 const TABLE: &str = "
@@ -302,8 +302,13 @@ impl Writer<'_> {
                 &format!("{INSERT} VALUES(?,?,{WAITING}) ON CONFLICT DO NOTHING"),
                 params![id, person.0],
             )?;
+            let others = db.query(
+                "SELECT 1 FROM outbox WHERE idempotency_key=? AND principal<>?",
+                params![id, person.0],
+                |_| Ok(()),
+            )?;
             let next = read(&db.read_only(), id)?
-                .filter(|(owner, _)| *owner == person)
+                .filter(|(owner, _)| *owner == person && others.is_empty())
                 .and_then(|(_, lease)| lease.after(step, now_ms))
                 .ok_or(Error::Format("Conflicting lease replay"))?;
             write(db, id, step, &next)
@@ -344,17 +349,7 @@ fn write(db: &crate::binding::Database, id: RequestId, step: &Step, lease: &Leas
 /// its key, so that the same request is never sent again.
 fn remove(db: &crate::binding::Database, id: RequestId) -> Result<()> {
     db.execute("DELETE FROM outbox_leases WHERE request_id=?", [id])?;
-    db.execute(
-        "UPDATE outbox SET payload=x'' WHERE idempotency_key=?",
-        [id],
-    )?;
-    let nothing = rmp_serde::to_vec_named(&OutboxResponse::Error(Failure::Canceled))
-        .map_err(|_| Error::Format("Cannot encode outbox record"))?;
-    db.execute(
-        "UPDATE outbox_responses SET response=? WHERE request_id=?",
-        params![nothing, id],
-    )?;
-    Ok(())
+    outbox::empty(db, id)
 }
 
 impl SpaceTransaction<'_, '_> {
@@ -367,6 +362,15 @@ impl SpaceTransaction<'_, '_> {
 }
 
 impl Snapshot<'_> {
+    /// The lease of a request that `person` made.
+    pub fn lease(&self, person: PrincipalId, id: RequestId) -> Result<Option<Lease>> {
+        if !self.has_table("outbox_leases")? {
+            return Ok(None);
+        }
+        let found = read(&self.db().read_only(), id)?;
+        Ok(found.and_then(|(owner, lease)| (owner == person).then_some(lease)))
+    }
+
     /// The leases of the requests that `person` made.
     pub fn leases(&self, person: PrincipalId) -> Result<Vec<(RequestId, Lease)>> {
         if !self.has_table("outbox_leases")? {
@@ -390,7 +394,11 @@ impl Snapshot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{binding::Store, events::EventAdmission, outbox::Outbox};
+    use crate::{
+        binding::Store,
+        events::EventAdmission,
+        outbox::{Attempt, Binding, Egress, Outbox, OutboxResponse, Reservation},
+    };
 
     const PERSON: PrincipalId = PrincipalId([1; 32]);
     const FIRST: PrincipalId = PrincipalId([2; 32]);
@@ -564,6 +572,45 @@ mod tests {
              INSERT INTO events(ingress,principal,target,batch)
                  SELECT 41,principal,zeroblob(68),1 FROM outbox;",
         );
+        let answer_of = |response| Attempt {
+            number: 1,
+            reservation: Reservation {
+                idempotency_key: ID,
+                sink_id: [5; 32],
+                digest: [6; 32],
+                principal: PERSON.0,
+                binding: Binding {
+                    grant: [7; 32],
+                    idempotent: true,
+                    response_label: Default::default(),
+                    instance: [8; 32],
+                    handler: 1,
+                    owning_row: None,
+                },
+                reserved_at_ms: 1000,
+            },
+            egress: Some(Egress {
+                response,
+                recorded_at_ms: 1005,
+                retry: false,
+            }),
+        };
+        let first = answer_of(OutboxResponse::Ok(b"done".to_vec()));
+        let bytes = |value: &Egress| rmp_serde::to_vec_named(value).unwrap();
+        store
+            .write(|w| {
+                w.write_op(|db| {
+                    db.execute(
+                        "INSERT INTO outbox_attempts VALUES(?,1,?)",
+                        params![ID, rmp_serde::to_vec_named(&first.reservation).unwrap()],
+                    )?;
+                    db.execute(
+                        "INSERT INTO outbox_egress VALUES(?,1,?)",
+                        params![ID, bytes(first.egress.as_ref().unwrap())],
+                    )
+                })
+            })
+            .unwrap();
         assert!(!step(&mut store, 1010, Step::Remove));
         answer(&mut store, "UPDATE events SET outcome=x'00'");
         assert!(step(&mut store, 1010, Step::Remove));
@@ -576,5 +623,15 @@ mod tests {
         );
         assert_eq!(left.unwrap(), [(0, 0)]);
         assert!(!step(&mut store, 1020, claim(SECOND)));
+
+        // The restore journal still has the answer. Both records name one end.
+        let kept = outbox::attempt(&store, ID, 1).unwrap().unwrap();
+        assert_eq!(
+            kept,
+            answer_of(OutboxResponse::Error(outbox::Failure::Canceled))
+        );
+        assert!(kept.agrees(&first) && first.agrees(&kept));
+        let other = answer_of(OutboxResponse::Ok(b"other".to_vec()));
+        assert!(kept.agrees(&other) && !first.agrees(&other));
     }
 }

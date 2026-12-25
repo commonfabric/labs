@@ -860,6 +860,9 @@ impl super::application::Subscription {
 
 impl Demand {
     fn suppress_unchanged(&mut self, live: &Live, peer: &Peer, sub: u32) -> bool {
+        if self.application.is_none() {
+            return self.unchanged;
+        }
         let Some(read) = self.application.as_mut().filter(|read| read.unchanged) else {
             return false;
         };
@@ -4952,12 +4955,17 @@ impl Shared {
                 };
                 let mut committed = false;
                 if let crate::protocol::Outcome::Receipt(receipt) = &mut result {
-                    live.space_observation(peer, m.handler, receipt)?;
+                    // The sender may not be allowed to know that it committed.
                     committed = matches!(
                         receipt.disposition,
                         crate::protocol::Disposition::Committed { .. }
                     );
+                    live.space_observation(peer, m.handler, receipt)?;
                 }
+                if committed && let Err(refusal) = self.finish_administrative(slot, peer, permit)? {
+                    return peer.refuse_permit(&request, refusal);
+                }
+                let live = slot.live.as_mut().expect("live directory entry");
                 return live.publish(
                     peer,
                     Some(EventOutcome {
@@ -5834,7 +5842,10 @@ impl Live {
                     };
                     if let Some(delta) = released {
                         // Do not announce writes that changed no visible row.
-                        if outcome.is_none() && demand.suppress_unchanged(self, &peer, sub) {
+                        // Of a request, not even the sender may know them.
+                        if (outcome.is_none() || demand.view == 18)
+                            && demand.suppress_unchanged(self, &peer, sub)
+                        {
                             return true;
                         }
                         let deltas = if demand.application.as_ref().is_some_and(|r| r.is_browser())

@@ -7,12 +7,8 @@ use super::stock::{
 };
 use commonfabric_core_client::{Address, Client, Entity, Read, at};
 use commonfabric_core_identity::{Covered, Scope};
-use commonfabric_core_server::directory::CreationPolicy;
-use commonfabric_core_store::{
-    binding::Store,
-    events::PrincipalId,
-    members::{Role, Subject},
-};
+use commonfabric_core_server::directory::{CreationPolicy, system::HOME_ROOT};
+use commonfabric_core_store::binding::Store;
 use serde_json::{Value as Json, json};
 use tokio::time::{Duration, sleep};
 
@@ -37,7 +33,8 @@ struct Asked {
     requests: Address,
     /// The request in the form of an argument.
     id: String,
-    next: u8,
+    /// The event of the last verb.
+    event: u8,
 }
 
 impl Asked {
@@ -48,6 +45,7 @@ impl Asked {
         let (plan, lineage) = install_work(root, source);
         let queue = install_queue(root);
         home(root);
+        installed::create(root, 4, &key(4), &HOME_ROOT.plan);
         let policy = CreationPolicy::default();
         let serving = serve_work(root, &plan, queue, &[], policy).await;
         let mut owner = connect(root, serving.addr, 1, 1, &[]).await;
@@ -68,8 +66,6 @@ impl Asked {
         drop(outbox);
         let mut store = Store::open(&file).unwrap();
         store.write(|w| w.open_lease(id)).unwrap();
-        let other = Subject::Principal(PrincipalId(installed::id(4)));
-        store.set_member(other, Some(Role::Writer)).unwrap();
         drop(store);
         let policy = CreationPolicy::default();
         let serving = serve_work(root, &plan, queue, &[], policy).await;
@@ -78,7 +74,7 @@ impl Asked {
             serving,
             dir,
             id: id.iter().map(|byte| format!("{byte:02x}")).collect(),
-            next: 50,
+            event: 50,
         }
     }
 
@@ -93,21 +89,22 @@ impl Asked {
         row(&read.unwrap()).cloned()
     }
 
-    async fn send(&mut self, client: &mut Client, verb: &str, args: Json) -> bool {
-        self.next += 1;
+    /// Sends a verb as a new event and returns the class of a refusal, or the
+    /// status of any other reply.
+    async fn send(&mut self, client: &mut Client, verb: &str, args: Json) -> String {
+        self.event += 1;
+        self.repeat(client, verb, args).await
+    }
+
+    /// Sends the last event again, from a client that has not sent it.
+    async fn repeat(&self, client: &mut Client, verb: &str, args: Json) -> String {
         let mut named = json!({"requestId": self.id});
-        named
-            .as_object_mut()
-            .unwrap()
-            .extend(args.as_object().unwrap().clone());
+        let args = args.as_object().unwrap().clone();
+        named.as_object_mut().unwrap().extend(args);
         let verb = at(&self.requests, Entity::SpaceInstance, vec![verb.into()]);
-        let reply = call(client, verb.unwrap(), named, self.next).await;
-        let status = reply["status"].as_str().unwrap();
-        assert!(
-            ["committed", "refused", "rejected"].contains(&status),
-            "{reply}"
-        );
-        status == "committed"
+        let reply = call(client, verb.unwrap(), named, self.event).await;
+        let said = reply.get("class").unwrap_or(&reply["status"]);
+        said.as_str().unwrap().to_owned()
     }
 
     async fn worker(&self, signer: u8, issuer: u8, readers: &[u8]) -> Client {
@@ -143,80 +140,86 @@ async fn t_effect_25_one_harness_of_the_person_carries_out_a_request() {
 
     // Another writer of the space and their harness see and change nothing.
     let mut other = asked.worker(4, 4, &[]).await;
-    make_home(&mut other).await;
     let mut theirs = asked.worker(2, 4, &[]).await;
     for client in [&mut other, &mut theirs] {
         assert_eq!(asked.seen(client).await, None);
         for verb in ["claim-request", "cancel-request", "remove-request"] {
-            assert!(!asked.send(client, verb, json!({})).await, "{verb}");
+            assert_eq!(asked.send(client, verb, json!({})).await, "not-found");
         }
     }
 
     // The pattern declared the answer public, so a harness that may read the
     // person's own values writes nothing.
     let mut private = asked.worker(5, 1, &[1]).await;
-    assert!(!asked.send(&mut private, "claim-request", json!({})).await);
+    for verb in ["claim-request", "cancel-request", "remove-request"] {
+        assert_eq!(asked.send(&mut private, verb, json!({})).await, "policy");
+    }
 
     let mut first = asked.worker(2, 1, &[]).await;
     let mut second = asked.worker(3, 1, &[]).await;
-    let short = json!({"leaseMs": 1000});
-    assert!(
-        !asked
-            .send(&mut first, "claim-request", json!({"leaseMs": 300_001}))
-            .await
+    let long = json!({"leaseMs": 300_001});
+    assert_eq!(
+        asked.send(&mut first, "claim-request", long).await,
+        "invalid"
     );
-    assert!(asked.send(&mut first, "claim-request", short).await);
-    assert!(!asked.send(&mut second, "claim-request", json!({})).await);
+    let short = json!({"leaseMs": 1000});
+    let claimed = asked.send(&mut first, "claim-request", short).await;
+    assert_eq!(claimed, "committed");
+    let taken = asked.send(&mut second, "claim-request", json!({})).await;
+    assert_eq!(taken, "guard");
     sleep(Duration::from_millis(1100)).await;
     let late = json!({"message": "late"});
-    assert!(!asked.send(&mut first, "report-request", late).await);
-    assert!(asked.send(&mut second, "claim-request", json!({})).await);
-    assert!(!asked.send(&mut first, "renew-request", json!({})).await);
+    let reported = asked.send(&mut first, "report-request", late).await;
+    assert_eq!(reported, "guard");
+    let claimed = asked.send(&mut second, "claim-request", json!({})).await;
+    assert_eq!(claimed, "committed");
+    let renewed = asked.send(&mut first, "renew-request", json!({})).await;
+    assert_eq!(renewed, "guard");
     let half = json!({"message": "half"});
-    assert!(asked.send(&mut second, "report-request", half).await);
+    for _ in 0..2 {
+        let reported = asked.send(&mut second, "report-request", half.clone());
+        assert_eq!(reported.await, "committed");
+        // The person does not hold the request. The same event has the same
+        // outcome, and reports nothing new.
+        let reported = asked.repeat(&mut owner, "report-request", half.clone());
+        assert_eq!(reported.await, "committed");
+    }
     let claimed = asked.seen(&owner).await.unwrap();
     assert_eq!(claimed["state"], "claimed", "{claimed}");
     assert_eq!(claimed["claims"], 2, "{claimed}");
     assert_eq!(claimed["milestone"], "half", "{claimed}");
+    assert_eq!(claimed["milestoneNumber"], 2, "{claimed}");
 
+    // The sink of the request takes 4,096 bytes.
+    let long = json!({"result": "a".repeat(4097)});
+    let settled = asked.send(&mut second, "settle-request", long).await;
+    assert_eq!(settled, "budget");
     let result = r#"{"answer":"done"}"#;
-    assert!(
-        asked
-            .send(&mut second, "settle-request", json!({"result": result}))
-            .await
-    );
+    let settled = json!({"result": result});
+    let settled = asked.send(&mut second, "settle-request", settled).await;
+    assert_eq!(settled, "committed");
     let settled = asked.seen(&owner).await.unwrap();
     assert_eq!(settled["state"], "settled", "{settled}");
     assert_eq!(settled["result"], result, "{settled}");
-    assert!(!asked.send(&mut owner, "cancel-request", json!({})).await);
+    let canceled = asked.send(&mut owner, "cancel-request", json!({})).await;
+    assert_eq!(canceled, "guard");
     // The pattern does not have its answer.
-    assert!(!asked.send(&mut owner, "remove-request", json!({})).await);
+    let removed = asked.send(&mut owner, "remove-request", json!({})).await;
+    assert_eq!(removed, "guard");
     drop((owner, other, theirs, private, first, second));
     stop(asked.serving).await;
 }
 
-/// The answer is only for the person, so a harness that may read only public
-/// values sees the prompt, and neither the state nor the result.
+/// The run names no ceiling, so what it writes has the limits of what its
+/// session may read. A harness that may read only public values then sees the
+/// prompt, and neither the state nor the result, also not from a reply.
 #[tokio::test]
 async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
-    let person = key(1).did().to_string();
-    let answer = format!(
-        r#"agent<MaxConfidentiality<{{ answer: string }}, readonly [
-            {{ type: "https://commonfabric.org/cfc/atom/User"; subject: "{person}" }}]>>"#
-    );
-    let source = SHOP
-        .replace("agent<{ answer: string }>", &answer)
-        .replace(", ceiling: []", "");
-    let mut asked = Asked::new(&source).await;
+    let mut asked = Asked::new(&SHOP.replace(", ceiling: []", "")).await;
     let mut public = asked.worker(2, 1, &[]).await;
     let seen = asked.seen(&public).await.unwrap();
-    assert!(
-        seen["promptParts"]
-            .as_str()
-            .unwrap()
-            .contains("Order bread")
-    );
-    assert!(seen.get("state").is_none(), "{seen}");
+    assert_eq!(seen["state"], "waiting", "{seen}");
+    assert!(seen.get("readCeiling").is_none(), "{seen}");
 
     let verbs = Covered::Only(Default::default());
     let scope = Scope {
@@ -225,34 +228,68 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     };
     let (dir, addr) = (asked.dir.path(), asked.serving.addr);
     let mut reader = scoped(dir, addr, 5, 1, &[1], scope).await;
-    assert!(!asked.send(&mut reader, "claim-request", json!({})).await);
+    let claimed = asked.send(&mut reader, "claim-request", json!({})).await;
+    assert_eq!(claimed, "not-found");
     assert_eq!(asked.seen(&reader).await.unwrap()["state"], "waiting");
 
-    let mut private = asked.worker(3, 1, &[1]).await;
-    assert!(asked.send(&mut private, "claim-request", json!({})).await);
+    // The harness claims the request, and the run reports with its own limits.
+    let claimed = asked.send(&mut public, "claim-request", json!({})).await;
+    assert_eq!(claimed, "committed");
+    let mut run = asked.worker(2, 1, &[1]).await;
+    let claimed = asked.send(&mut run, "claim-request", json!({})).await;
+    assert_eq!(claimed, "policy");
+    let half = json!({"message": "read your mail"});
+    let reported = asked.send(&mut run, "report-request", half).await;
+    assert_eq!(reported, "committed");
+    let mut owner = asked.worker(1, 1, &[]).await;
+    let seen = asked.seen(&owner).await.unwrap();
+    assert_eq!(seen["milestone"], "read your mail", "{seen}");
+
+    // Neither a step that commits nor one that is refused tells the public
+    // session how far the run has come.
+    let renewed = asked.send(&mut public, "renew-request", json!({})).await;
+    assert_eq!(renewed, "undisclosed");
     let result = json!({"result": "\"for me\""});
-    assert!(asked.send(&mut private, "settle-request", result).await);
-    let owner = asked.worker(1, 1, &[]).await;
-    assert_eq!(asked.seen(&owner).await.unwrap()["result"], "\"for me\"");
+    let settled = asked.send(&mut run, "settle-request", result).await;
+    assert_eq!(settled, "committed");
+    let renewed = asked.send(&mut public, "renew-request", json!({})).await;
+    assert_eq!(renewed, "undisclosed");
+    let mut other = asked.worker(3, 1, &[]).await;
+    let renewed = asked.repeat(&mut other, "renew-request", json!({})).await;
+    assert_eq!(renewed, "undisclosed");
+    let renewed = asked.repeat(&mut owner, "renew-request", json!({})).await;
+    assert_eq!(renewed, "guard");
     let seen = asked.seen(&public).await.unwrap();
-    assert!(seen.get("result").is_none(), "{seen}");
-    drop((owner, private, public, reader));
+    let prompt = seen["promptParts"].as_str().unwrap();
+    assert!(prompt.contains("Order bread"), "{seen}");
+    for hidden in ["state", "claims", "leaseUntilMs", "milestone", "result"] {
+        assert!(seen.get(hidden).is_none(), "{hidden}: {seen}");
+    }
+    let seen = asked.seen(&owner).await.unwrap();
+    assert_eq!(seen["result"], "\"for me\"", "{seen}");
+    drop((owner, run, public, other, reader));
     stop(asked.serving).await;
 }
 
-/// The first of a cancellation and a result to commit stands.
+/// The first of a cancellation and a result to commit stands. An agent that
+/// acts for the person may cancel too.
 #[tokio::test]
 async fn t_effect_27_a_canceled_request_takes_no_result() {
     let mut asked = Asked::new(SHOP).await;
-    let mut owner = asked.worker(1, 1, &[]).await;
+    let owner = asked.worker(1, 1, &[]).await;
     let mut worker = asked.worker(2, 1, &[]).await;
-    assert!(asked.send(&mut worker, "claim-request", json!({})).await);
-    assert!(asked.send(&mut owner, "cancel-request", json!({})).await);
+    let mut agent = asked.worker(3, 1, &[]).await;
+    let claimed = asked.send(&mut worker, "claim-request", json!({})).await;
+    assert_eq!(claimed, "committed");
+    let canceled = asked.send(&mut agent, "cancel-request", json!({})).await;
+    assert_eq!(canceled, "committed");
     let result = json!({"result": "\"late\""});
-    assert!(!asked.send(&mut worker, "settle-request", result).await);
-    assert!(!asked.send(&mut worker, "claim-request", json!({})).await);
+    let settled = asked.send(&mut worker, "settle-request", result).await;
+    assert_eq!(settled, "guard");
+    let claimed = asked.send(&mut worker, "claim-request", json!({})).await;
+    assert_eq!(claimed, "guard");
     let canceled = asked.seen(&owner).await.unwrap();
     assert_eq!(canceled["state"], "canceled", "{canceled}");
-    drop((owner, worker));
+    drop((owner, worker, agent));
     stop(asked.serving).await;
 }

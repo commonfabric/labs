@@ -354,7 +354,8 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
         for &(name, verb, cols) in requests::VERBS {
             let mut e = export(verb as u32, name, ExportKind::Verb);
             e.event = Some(fields(cols));
-            e.result = Some(Type::Scalar("unit".into()));
+            // The request, so that a later look at the outcome finds its labels.
+            e.result = Some(Type::Scalar("bytes".into()));
             e.callable = Some(if peer.verified.permits(LINEAGE.0, name) {
                 Callable::AtCommit
             } else {
@@ -1008,6 +1009,9 @@ pub(super) struct Demand {
     pub branch: Option<u64>,
     presented: Option<commonfabric_core_exec::space_instance::Presentation>,
     row: Option<crate::describe::ReferencedRow>,
+    /// Whether the last release of the view `requests` changed nothing.
+    pub(super) unchanged: bool,
+    more: bool,
     pub(super) parameters: Vec<u8>,
     pub(super) application: Option<super::application::Subscription>,
 }
@@ -1044,6 +1048,8 @@ impl Demand {
                 parameters: m.parameters.clone(),
                 presented,
                 row: None,
+                unchanged: false,
+                more: false,
                 branch,
                 view: m.view,
                 window: request.window,
@@ -1107,6 +1113,8 @@ impl Demand {
             parameters: m.parameters.clone(),
             presented,
             row,
+            unchanged: false,
+            more: false,
             branch,
             view: m.view,
             window: m.window.clone(),
@@ -1199,12 +1207,13 @@ impl Demand {
         let mut output = Output::default();
         let mut seeking = !self.window.cursor.is_empty();
         let mut more = false;
+        let mut size = 0;
         let mut add = |id: [u8; 32], values: Vec<Option<Value>>| {
             if seeking {
                 seeking = self.window.cursor != id;
                 return;
             }
-            if output.rows.len() >= self.window.count as usize {
+            if more || output.rows.len() >= self.window.count as usize {
                 more = true;
                 return;
             }
@@ -1228,11 +1237,17 @@ impl Demand {
                     ))
                 })
                 .collect();
-            output.rows.push(Row {
+            let row = Row {
                 id: Id::from_bytes(id),
                 label: Default::default(),
                 fields,
-            });
+            };
+            // A page ends early where its texts could exceed a frame.
+            size += row.fields.values().map(length).sum::<usize>();
+            more = !output.rows.is_empty() && size > PAGE_BYTES;
+            if !more {
+                output.rows.push(row);
+            }
         };
         match self.view {
             18 if branch.is_none() => {
@@ -1583,6 +1598,11 @@ impl Demand {
             edits.get(&slot).map_or(&[], Vec::as_slice),
             delta,
         )?;
+        self.unchanged = self.view == 18
+            && delta
+            && self.more == more
+            && edits.get(&slot).is_none_or(Vec::is_empty);
+        self.more = more;
         self.image = next;
         tables.identifiers.extend(sub.to_le_bytes());
         tables.identifiers.extend(live.instance);
@@ -1590,6 +1610,16 @@ impl Demand {
         tables.identifiers.extend(self.view.to_le_bytes());
         tables.identifiers.push(more.into());
         Some(rows)
+    }
+}
+
+/// How many bytes of texts the rows of one page have, if there are two or more.
+const PAGE_BYTES: usize = commonfabric_core_protocol::MAX_FRAME_BYTES / 4;
+
+fn length(field: &views::Field) -> usize {
+    match &field.value {
+        Some(Value::Text(value) | Value::Bytes(value)) => value.len(),
+        _ => 0,
     }
 }
 

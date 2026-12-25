@@ -1,24 +1,24 @@
 //! A person's own harness finds the requests of that person in the space that
 //! asked, through the view `requests`, and carries them out with verbs of the
-//! space (EFFECT-55). Both need a session of that person or one that acts for
-//! them.
+//! space (EFFECT-84, EFFECT-85). Both need a session of that person or one that
+//! acts for them.
 
 use commonfabric_core_exec::{
     outbox::OutboxCheck,
     space_instance::{
         Call,
         following::Event,
-        requests::{Command, PersonRequest, VERBS},
+        requests::{Command, PersonRequest, VERBS, told},
     },
 };
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_kernel::{FactoredLabel, Label, can_write, join_confidentiality};
+use commonfabric_core_kernel::{Clearance, FactoredLabel, Label, can_write, join_confidentiality};
 use commonfabric_core_store::{
     LabelClassId,
     events::{EventTarget, PrincipalId},
     labels::LabelStore,
-    outbox::{self, Outbox, Request},
-    schema::Value,
+    outbox::{Outbox, Request},
+    schema::{Value, outcome::Disposition},
 };
 use serde_json::json;
 
@@ -37,7 +37,8 @@ pub(super) fn is_verb(handler: u32) -> bool {
     VERBS.iter().any(|&(_, verb, _)| verb as u32 == handler)
 }
 
-/// Carries out one verb. The caller publishes the outcome.
+/// Carries out one verb. The caller hides what the session may not know, and
+/// publishes the outcome.
 pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> HostResult<Outcome> {
     let invalid = || rejected(ReasonClass::Invalid);
     let verb = VERBS.iter().find(|v| v.1 as u32 == message.handler);
@@ -53,13 +54,14 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     {
         return Ok(invalid());
     }
+    // A session that acts for the person needs this verb in its delegation.
+    if !peer.verified.permits(views::LINEAGE.0, name) {
+        return Ok(rejected(ReasonClass::NotFound));
+    }
     let args = commonfabric_core_abi::space::read_arguments(&message.arguments);
     let Some((id, command)) = args.and_then(|args| Command::parse(verb, &args)) else {
         return Ok(invalid());
     };
-    if matches!(&command, Command::Settle(result) if result.len() > outbox::largest_response()) {
-        return Ok(rejected(ReasonClass::Budget));
-    }
     let actor = peer.session.principal;
     let target = EventTarget {
         instance: live.instance,
@@ -70,29 +72,46 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
     if let Some(receipt) = live.core.store().space_receipt(actor, target, key)? {
         return Ok(Outcome::Receipt(Box::new(receipt)));
     }
-    let time = now() as i64;
-    let effects = live.application.effects.clone();
-    let check = OutboxCheck {
-        sinks: effects.specs(),
-        subject: did,
+    let entry = live.core.person_request(actor, id)?;
+    let classes = LabelStore::open(live.core.store())?;
+    let asked =
+        |entry: &PersonRequest| Reader::new(peer, &classes).stored(entry.request.request_label);
+    let found = entry.and_then(|entry| Some((asked(&entry)?, entry.request)));
+    let Some((asked, request)) = found else {
+        return Ok(rejected(ReasonClass::NotFound));
     };
-    let request = Outbox::lookup(live.core.store(), id)?.filter(|r| r.principal == actor);
-    // A session that acts for the person needs this verb in its delegation. What
-    // a run writes has at least the limits of what the run could read.
-    let label = request
-        .as_ref()
-        .filter(|request| {
-            peer.verified.permits(views::LINEAGE.0, name)
-                && (!command.works() || check.verify(live.core.store(), request, time).is_ok())
-        })
-        .and_then(|request| written(request, peer.verified.write_bound().as_ref()));
-    let permitted = label.is_some();
-    let class = live.core.intern_label(label.unwrap_or_default())?;
+    let time = now() as i64;
+    let mut permitted = true;
+    if command.works() {
+        let effects = live.application.effects.clone();
+        let check = OutboxCheck {
+            sinks: effects.specs(),
+            subject: did,
+        };
+        match (check.verify(live.core.store(), &request, time), &command) {
+            (Ok(sink), Command::Settle(result)) if result.len() > sink.max_response_bytes => {
+                return Ok(rejected(ReasonClass::Budget));
+            }
+            (verified, _) => permitted = verified.is_ok(),
+        }
+    }
+    let floor = peer.verified.write_bound();
+    let label = match (&command, &floor) {
+        // Everybody who may read the request sees that it is gone.
+        (Command::Remove, Some(floor)) => can_write(floor, &asked).then_some(asked),
+        _ => written(&request, floor.as_ref(), command.writes()),
+    };
+    permitted &= label.is_some();
+    let class = match label {
+        Some(label) if permitted && command.writes() => live.core.intern_label(label)?,
+        _ => 0,
+    };
+    let digest = content_hash(&message.arguments);
     live.core.set_authenticated_call(
         Call {
             instance: live.instance,
             key: key.clone(),
-            digest: content_hash(&message.arguments),
+            digest,
             created: message.created_at_ms as i64,
             provenance: peer.provenance(),
         },
@@ -105,25 +124,102 @@ pub(super) fn settle(live: &mut Live, peer: &Peer, message: &EventMessage) -> Ho
         permitted,
     };
     let step = command.step(PrincipalId(peer.session.session_signing_key), class);
-    let digest = content_hash(&message.arguments);
-    let receipt = live.core.step_request(event, verb, digest, id, step)?;
+    let receipt = live.core.step_request(event, verb, digest, id, step);
+    live.core.set_call(None);
+    let receipt = receipt?;
+    live.read_position()?;
     Ok(Outcome::Receipt(Box::new(receipt)))
 }
 
-/// The label of what a run writes to the request, or nothing if the limits of
-/// its session exceed those of the answer that the pattern declared.
-fn written(request: &Request, floor: Option<&Label>) -> Option<Label> {
+/// The label of what this outcome of a verb tells, or nothing if the session
+/// may not know it. What it tells about the state of a request has the label
+/// of the column `state`.
+pub(super) fn observed(
+    live: &Live,
+    peer: &Peer,
+    outcome: &Disposition,
+) -> HostResult<Option<Label>> {
+    let Some(id) = told(outcome) else {
+        return Ok(Some(Label::default()));
+    };
+    let person = peer.session.principal;
+    let request = Outbox::lookup(live.core.store(), id)?.filter(|r| r.principal == person);
+    let Some(request) = request else {
+        return Ok(None);
+    };
+    let classes = LabelStore::open(live.core.store())?;
+    let reader = Reader::new(peer, &classes);
+    // The labels of what a run wrote are deleted with the request. The person
+    // may read all of them.
+    let course = match live.core.person_request(person, id)? {
+        Some(entry) => reader.course(&entry),
+        None => peer
+            .verified
+            .owner_metadata()
+            .then(|| request.binding.response_label.clone()),
+    };
+    let asked = reader.stored(request.request_label);
+    Ok(course.filter(|_| asked.is_some()))
+}
+
+/// The label of what a session writes to the request, or nothing if the limits
+/// of the session exceed those of the answer that the pattern declared. `text`
+/// says whether that is a milestone or a result, which can have a label of its
+/// own.
+fn written(request: &Request, floor: Option<&Label>, text: bool) -> Option<Label> {
     let mut label = request.binding.response_label.clone();
     let Some(floor) = floor else {
         return Some(label);
     };
     // RULING-PENDING(IDENT-26) A run with no declared ceiling may raise its
     // result and milestones to the actual conversation.
-    if AgentPayload::decode(&request.payload_bytes).is_some_and(|task| task.unbounded) {
+    if text && AgentPayload::decode(&request.payload_bytes).is_some_and(|task| task.unbounded) {
         label.confidentiality =
             join_confidentiality(&label.confidentiality, &floor.confidentiality);
     }
     can_write(floor, &label).then_some(label)
+}
+
+/// What one session may read.
+struct Reader<'a> {
+    peer: &'a Peer,
+    classes: &'a LabelStore,
+    clearance: Clearance,
+}
+
+impl<'a> Reader<'a> {
+    fn new(peer: &'a Peer, classes: &'a LabelStore) -> Self {
+        Self {
+            peer,
+            classes,
+            clearance: crate::describe::clearance(peer.session.principal, classes),
+        }
+    }
+
+    /// The label, if the session may read what bears it.
+    fn readable(&self, shape: &FactoredLabel) -> Option<Label> {
+        let label = plain(shape)?;
+        let admitted = self.clearance.allows(shape) && self.peer.verified.admits_label(&label);
+        admitted.then_some(label)
+    }
+
+    fn stored(&self, class: LabelClassId) -> Option<Label> {
+        self.readable(self.classes.class_shape(class)?)
+    }
+
+    /// The label of the state, the claims and the times. The course of a run
+    /// can depend on everything that the run read, as its answer does. A run
+    /// without a declared ceiling says what that was when it writes something.
+    fn course(&self, entry: &PersonRequest) -> Option<Label> {
+        let report = entry.lease.report.as_ref().map(|report| report.label);
+        let result = entry.lease.result.as_ref().map(|(_, class)| *class);
+        let mut all = entry.request.binding.response_label.confidentiality.clone();
+        for class in [report, result].into_iter().flatten() {
+            let label = plain(self.classes.class_shape(class)?)?;
+            all = join_confidentiality(&all, &label.confidentiality);
+        }
+        self.readable(&FactoredLabel::new(all, vec![]).ok()?)
+    }
 }
 
 /// A row of the view, whose columns are in the order of its declaration. A
@@ -134,35 +230,30 @@ pub(super) struct Shown {
     pub fields: Vec<(Option<Value>, Label)>,
 }
 
-/// The requests of this session's person that the session may read.
+/// The requests of this session's person that the session may read. The ones
+/// that wait for an answer come first, the oldest before the others. The rest
+/// follow, the latest first.
 pub(super) fn shown(live: &Live, peer: &Peer) -> HostResult<Vec<Shown>> {
-    let requests = live.core.person_requests(peer.session.principal)?;
+    let mut requests = live.core.person_requests(peer.session.principal)?;
     if requests.is_empty() {
         return Ok(vec![]);
     }
-    let classes = LabelStore::open(live.core.store())?;
-    let clearance = crate::describe::clearance(peer.session.principal, &classes);
-    let readable = |shape: &FactoredLabel| -> Option<Label> {
-        let label = plain(shape)?;
-        (clearance.allows(shape) && peer.verified.admits_label(&label)).then_some(label)
-    };
-    let stored = |class: LabelClassId| {
-        let shape = classes.dictionary().resolve(classes.label(class)?);
-        readable(shape.ok()?)
-    };
     let now_ms = now() as i64;
-    let rows = requests.iter().filter_map(|entry| {
-        let existence = stored(entry.request.request_label)?;
-        // The course of a run can depend on everything that the run read, as
-        // its answer does.
-        let course = Label {
-            confidentiality: entry.request.binding.response_label.confidentiality.clone(),
-            ..Default::default()
+    let classes = LabelStore::open(live.core.store())?;
+    let reader = Reader::new(peer, &classes);
+    requests.sort_by_cached_key(|entry| {
+        // The place in the list must not tell a state that is not shown.
+        let state = reader.course(entry).map(|_| entry.state(now_ms));
+        let ended = match state {
+            Some(state) => !matches!(state, "waiting" | "claimed"),
+            None => entry.request.expires_at_ms <= now_ms,
         };
-        let course = FactoredLabel::new(course, vec![]).ok();
-        let course = course.and_then(|shape| readable(&shape));
-        let fields = fields(entry, now_ms, &existence, course.as_ref(), &stored)?;
-        let fields = fields.into_iter();
+        let asked = entry.request.enqueued_at_ms;
+        (ended, if ended { -asked } else { asked })
+    });
+    let rows = requests.iter().filter_map(|entry| {
+        let existence = reader.stored(entry.request.request_label)?;
+        let fields = fields(entry, now_ms, &existence, &reader)?.into_iter();
         let fields = fields.map(|(value, label)| (value, peer.verified.redact(label)));
         Some(Shown {
             id: entry.request.request_id,
@@ -181,19 +272,21 @@ fn plain(shape: &FactoredLabel) -> Option<Label> {
     })
 }
 
-/// The columns in the order of [`VIEW`]. `asked` is the label of the request,
-/// and `course` that of what became of it, if the session may read that.
+/// A longer result is only in the pattern that asked. So a row fits in a frame.
+const LONGEST_SHOWN_RESULT: usize = 1 << 20;
+
+/// The columns in the order of [`VIEW`]. `asked` is the label of the request.
 ///
 /// [`VIEW`]: commonfabric_core_exec::space_instance::requests::VIEW
 fn fields(
     entry: &PersonRequest,
     now_ms: i64,
     asked: &Label,
-    course: Option<&Label>,
-    stored: &dyn Fn(LabelClassId) -> Option<Label>,
+    reader: &Reader<'_>,
 ) -> Option<Vec<(Option<Value>, Label)>> {
     let (request, lease) = (&entry.request, &entry.lease);
-    let task = AgentPayload::decode(&request.payload_bytes)?;
+    // The connector lets no harness claim a request without a prompt.
+    let task = AgentPayload::of(request, asked)?;
     let text = |value: &str| Some(Value::text(&value.into()));
     let json = |value: serde_json::Value| Some(Value::text(&value.to_string().as_str().into()));
     let bytes = |value: &[u8]| Some(Value::Bytes(value.to_vec()));
@@ -203,12 +296,15 @@ fn fields(
         ..Default::default()
     };
     let asked = |value| (value, asked.clone());
-    let course = |value: Option<Value>| match course {
+    let course = reader.course(entry);
+    let course = |value: Option<Value>| match &course {
         Some(label) => (value, label.clone()),
         None => asked(None),
     };
     // A value whose label the session may not read is absent on its own.
-    let written = |class: Option<LabelClassId>, value: Option<Value>| match class.and_then(stored) {
+    let written = |class: Option<LabelClassId>, value: Option<Value>| match class
+        .and_then(|class| reader.stored(class))
+    {
         Some(label) => (value, label),
         None => asked(None),
     };
@@ -216,10 +312,8 @@ fn fields(
     let report = lease.report.as_ref();
     let reported = report.map(|report| report.label);
     let result = lease.result.as_ref();
-    let answer = match result {
-        Some((result, _)) => text(std::str::from_utf8(result).ok()?),
-        None => None,
-    };
+    let answer = result.filter(|(text, _)| text.len() <= LONGEST_SHOWN_RESULT);
+    let answer = answer.map(|(text, _)| Value::Text(text.clone()));
     Some(vec![
         asked(bytes(&request.request_id)),
         course(text(entry.state(now_ms))),
@@ -229,8 +323,16 @@ fn fields(
         asked(json(json!(task.parts))),
         asked(json(json!(task.inputs))),
         asked(json(json!(task.tools))),
-        asked(text(&task.profile)),
-        asked(json(task.schema)),
+        asked(if task.profile.is_empty() {
+            None
+        } else {
+            text(&task.profile)
+        }),
+        asked(if task.schema.is_null() {
+            None
+        } else {
+            json(task.schema)
+        }),
         // A run without a declared ceiling reads what its session may read.
         asked(if task.unbounded {
             None

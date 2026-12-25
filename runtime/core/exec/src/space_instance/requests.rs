@@ -11,7 +11,7 @@ use commonfabric_core_store::{
     outbox::{Outbox, Request, RequestId},
     schema::{
         Value,
-        outcome::{Disposition, Outcome, Reason, ReasonClass},
+        outcome::{Detail, Disposition, Outcome, Reason, ReasonClass, Shown},
     },
 };
 
@@ -67,8 +67,8 @@ pub const VIEW: (u32, &str, Columns) = (
         ("promptParts", "text"),
         ("inputs", "text"),
         ("tools", "text"),
-        ("profile", "text"),
-        ("resultSchema", "text"),
+        ("profile?", "text"),
+        ("resultSchema?", "text"),
         ("readCeiling?", "text"),
         ("progress", "bool"),
         ("claims?", "int"),
@@ -122,7 +122,10 @@ impl Command {
             (RequestVerb::Report, Some(Value::Text(text))) => {
                 Self::Report(String::from_utf8(text.clone()).ok()?)
             }
-            (RequestVerb::Settle, Some(Value::Text(text))) => Self::Settle(text.clone()),
+            // A stored text can hold unpaired surrogates, which no JSON has.
+            (RequestVerb::Settle, Some(Value::Text(text))) => {
+                Self::Settle(String::from_utf8(text.clone()).ok()?.into_bytes())
+            }
             (RequestVerb::Cancel, None) => Self::Cancel,
             (RequestVerb::Remove, None) => Self::Remove,
             _ => return None,
@@ -134,6 +137,11 @@ impl Command {
     /// one of the person who asked.
     pub fn works(&self) -> bool {
         !matches!(self, Self::Cancel | Self::Remove)
+    }
+
+    /// Whether the step stores a text of the run, which needs its label.
+    pub fn writes(&self) -> bool {
+        matches!(self, Self::Report(_) | Self::Settle(_))
     }
 
     /// `label` is the class of what the run wrote.
@@ -168,6 +176,21 @@ impl PersonRequest {
     }
 }
 
+/// The request whose state an outcome of a verb tells.
+pub fn told(outcome: &Disposition) -> Option<RequestId> {
+    match outcome {
+        Disposition::Committed {
+            result: Shown::Value(Value::Bytes(id)),
+            ..
+        } => id.as_slice().try_into().ok(),
+        Disposition::Refused { reason } => match reason.detail() {
+            Some(Detail::Row(id)) => Some(*id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl SpaceInstance {
     /// The requests of the person who looks, also where they may only read the
     /// space. The host checks every label before it shows one.
@@ -186,13 +209,29 @@ impl SpaceInstance {
             .collect()
     }
 
+    /// The request `id`, if this person made it and a harness can carry it out.
+    pub fn person_request(
+        &self,
+        person: PrincipalId,
+        id: RequestId,
+    ) -> binding::Result<Option<PersonRequest>> {
+        let lease = self.store.read(|s| s.lease(person, id))?;
+        Ok(match lease {
+            Some(lease) => {
+                Outbox::lookup(&self.store, id)?.map(|request| PersonRequest { request, lease })
+            }
+            None => None,
+        })
+    }
+
     /// Finds or stores the class of a label.
     pub fn intern_label(&mut self, label: Label) -> Result<LabelClassId, labels::Error> {
         LabelStore::open(&self.store)?.write(&mut self.store, |tx| tx.intern_class(label))
     }
 
-    /// Settles one verb. A request of somebody else, one that does not exist,
-    /// and one whose state does not admit the step are refused alike.
+    /// Settles one verb for a request that the session may read. The outcome
+    /// names the request where it says something about its state, so that the
+    /// host can check who may know that.
     pub fn step_request(
         &mut self,
         event: Event<'_>,
@@ -231,7 +270,7 @@ impl SpaceInstance {
         let result = if event.permitted {
             call.submit(&mut self.store, None, None, |tx| {
                 if tx.step_lease(id, step)? {
-                    Ok(Value::Unit)
+                    Ok(Value::Bytes(id.to_vec()))
                 } else {
                     Err(Error::Format(REFUSED))
                 }
@@ -240,11 +279,17 @@ impl SpaceInstance {
             Err(Error::Format(REFUSED))
         };
         let refusal = match result {
-            Err(Error::Format(REFUSED)) if event.permitted => ReasonClass::Guard,
-            Err(Error::Format(REFUSED)) => ReasonClass::Policy,
+            Err(Error::Format(REFUSED)) if event.permitted => Reason::detailed(Detail::Row(id)),
+            Err(Error::Format(REFUSED)) => Reason::new(ReasonClass::Policy),
             result => return self.fence_unknown(result),
         };
-        let result = call.submit(&mut self.store, None, Some(refusal), |_| unreachable!());
+        let result = call.submit_in(
+            &mut self.store,
+            None,
+            Some(refusal),
+            None,
+            |_| unreachable!(),
+        );
         self.fence_unknown(result)
     }
 
@@ -285,6 +330,7 @@ mod tests {
         for (verb, second) in [
             (Report, None),
             (Settle, Some(Value::Int(1))),
+            (Settle, Some(Value::Text(vec![0xed, 0xa0, 0x80]))),
             (Cancel, Some(text("why"))),
             (Remove, Some(Value::Int(1))),
         ] {
