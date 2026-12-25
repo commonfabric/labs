@@ -422,8 +422,10 @@ impl Live {
                         self.publish_for(&own.writer, [target.instance])?;
                     }
                 }
-                // The deadline only names this wait.
-                let at = now();
+                // The deadline names this wait. A space that parks meanwhile comes
+                // back with the stored one, or evaluates the scan when it opens.
+                let stored = scan.retained.as_ref().map(|scan| scan.deadline);
+                let at = stored.unwrap_or_else(now);
                 self.application.issue_deadlines.insert(ingress, at);
                 if let Some((directory, limits)) = self.directory().zip(limits) {
                     let scan = (self.core.space_id(), ingress, at);
