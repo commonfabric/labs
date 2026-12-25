@@ -1156,7 +1156,15 @@ impl<'a> Sequencer<'a> {
                 derived: BTreeMap::new(),
             };
             let mut overlay = handler.run(&event, &mut view)?;
+            // A row that its table cannot hold costs the event. Later the
+            // sender's limits or the commit would fail, and with them the
+            // space. A replay repeats a commit that succeeded.
+            let unfit = match overlay.commit_decision.applied() {
+                true => pending.rows.fit(snapshot, &mut overlay.upserts)?.err(),
+                false => None,
+            };
             if overlay.commit_decision.applied()
+                && unfit.is_none()
                 && let Some(limits) = overlay.sender_limits
                 && !snapshot.fits_sender(
                     limits,
@@ -1174,11 +1182,8 @@ impl<'a> Sequencer<'a> {
             if let Some(reason) = verdict {
                 overlay.commit_decision.refuse(reason);
             }
-            // A row that its table cannot hold costs the event. Later the
-            // commit would fail, and with it the space. A replay repeats a
-            // commit that succeeded.
             if overlay.commit_decision.applied()
-                && let Err(unfit) = pending.rows.fit(snapshot, &mut overlay.upserts)?
+                && let Some(unfit) = unfit
             {
                 if !matches!(mode, BatchMode::Live) {
                     return Err(Error::Format(unfit.reason));
