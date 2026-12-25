@@ -17449,13 +17449,15 @@ export const Cards=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),cr
     -> HostResult<()> {
         let code = r#"
 import {pattern,handler,UI,type InstanceRef,type PatternState,type Default,type PerSpace,type Verb,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
-const say=handler<{text:string},{text:string; said:Default<string,"">}>(({text},s)=>{s.said=text;});
-const Card=pattern((s:PatternState<{text:string; said:Default<string,"">}>)=>({say:say(s),text:s.text,said:s.said,[UI]:<b>{s.said}</b>}));
-type CardRef=InstanceRef<{text:string; said:string; say:Verb<{text:string}>}>;
 type Mine=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+type Text=Confidential<string,Mine>;
+type Said=PerSpace<Confidential<Default<string,"">,Mine>>;
+const say=handler<{text:string},{text:Text; said:Said}>(({text},s)=>{s.said=text;});
+const Card=pattern((s:PatternState<{text:Text; said:Said}>)=>({say:say(s),text:s.text,said:s.said,[UI]:<b>{s.said}</b>}));
+type CardRef=InstanceRef<{text:string; said:string; say:Verb<{text:string}>}>;
 interface State {
     names:Confidential<Default<{name:string}[],[]>,Mine>; cards:Default<{title:string; card:CardRef}[],[]>;
-    seen:PerSpace<Default<string,"">>;
+    seen:Said;
 }
 const fill=handler<void,State>((_,s)=>{s.names.push({name:"copy"});});
 const add=handler<void,State>((_,s)=>{s.names.push({name:"one"});});
@@ -17521,10 +17523,11 @@ export const Books=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),gr
         Ok(())
     }
 
-    /// Whether a private value is in the list is private as well. A lookup that
-    /// does not load the other rows has to say so like a pass over all of them.
+    /// Whether a private value is in the list is private as well, so a handler
+    /// may not write the answer into a shared text. A lookup that does not load
+    /// the other rows is refused like a pass over all of them.
     #[tokio::test]
-    async fn a_lookup_by_a_private_nullable_field_labels_its_answer_like_a_scan() -> HostResult<()>
+    async fn a_lookup_by_a_private_nullable_field_answers_privately_like_a_scan() -> HostResult<()>
     {
         let code = r#"
 import {pattern,handler,type PatternState,type Default,type PerSpace,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
@@ -17553,34 +17556,14 @@ export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),f
         space.submit(shared, &mut turn, 1, &first, "fill")?;
         space.copies(shared, &mut turn, space.relation("closed"), 0..20, true)?;
         space.submit(shared, &mut turn, 2, &first, "add")?;
-        let mut answers = (3..).zip([
-            ("find", "found null"),
-            ("scan", "scanned null"),
-            ("miss", "none"),
-            ("scanMiss", "scanned none"),
-        ]);
-        let mut label = || -> HostResult<_> {
-            let (n, (verb, seen)) = answers.next().unwrap();
-            space.submit(shared, &mut turn, n, &first, verb)?;
-            let store = turn.slot.live.as_ref().unwrap().core.store();
-            let row = store
-                .read(|s| s.scan_relation(space.relation("seen")))?
-                .remove(0);
-            let value = commonfabric_core_store::schema::Value::text(&seen.into());
-            let (field, _) = row.fields.iter().find(|(_, v)| **v == value).expect(verb);
-            let class = row.field_labels.get(field).copied();
-            let class = class.unwrap_or(row.labels.derived);
-            let labels = commonfabric_core_store::labels::LabelStore::open(store)?;
-            Ok(labels
-                .class_shape(class)
-                .unwrap()
-                .confidentiality()
-                .to_vec())
-        };
-        let (found, scanned) = (label()?, label()?);
-        assert!(!scanned.is_empty(), "The answer of the scan is public");
-        assert_eq!(found, scanned);
-        assert_eq!(label()?, label()?);
+        for (n, verb) in (3..).zip(["find", "scan", "miss", "scanMiss"]) {
+            let refusal = space.refusal(shared, &mut turn, (n, &first), verb, None)?;
+            assert_eq!(
+                refusal,
+                Some(crate::protocol::ReasonClass::Policy),
+                "{verb}"
+            );
+        }
         Ok(())
     }
 
