@@ -103,6 +103,13 @@ export async function bootRowShell(
 export async function startSession(runtime: Runtime, current?: RowLocation) {
   const { peer, deployment, device } = runtime;
   const tab = history.state?.cfTab ?? crypto.randomUUID();
+  let written = false;
+  /** Writes once, because the page can move to another address afterwards. */
+  function writeLocation() {
+    if (written) return;
+    written = true;
+    showLocation(tab, current);
+  }
   let connected = false;
   const session = new RowSession(deployment, device.principal, tab, {
     async connect(principal) {
@@ -117,7 +124,7 @@ export async function startSession(runtime: Runtime, current?: RowLocation) {
     buildScope: "startup",
     replace(build) {
       // The new build restores this tab's actions.
-      showLocation(tab, current);
+      writeLocation();
       return peer.replace(build);
     },
     warn: showUnconfirmed,
@@ -129,7 +136,7 @@ export async function startSession(runtime: Runtime, current?: RowLocation) {
     closed = true;
     globalThis.removeEventListener("pagehide", close);
     // A page can be reloaded before the write at the end of the start.
-    showLocation(tab, current);
+    writeLocation();
     session.close(runtime.views?.());
     stop();
   }
@@ -142,7 +149,7 @@ export async function startSession(runtime: Runtime, current?: RowLocation) {
     if (!connected) close();
     throw error;
   } finally {
-    showLocation(tab, current);
+    writeLocation();
   }
   return session;
 }

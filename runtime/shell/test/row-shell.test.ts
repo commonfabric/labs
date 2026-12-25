@@ -727,6 +727,31 @@ describe("startSession()", () => {
     ]);
     globalThis.dispatchEvent(new Event("pagehide"));
   });
+
+  it("keeps an address that the page moved to when the page ends", async () => {
+    const { device } = await linked();
+    const address = `cf://server.invalid/${space}/~space`;
+    using page = browser(
+      "https://server.invalid/" + encodeURIComponent(address),
+    );
+    await startSession({
+      device,
+      deployment: { base: page.location, identity: space },
+      listen: () => () => {},
+      peer: {
+        connect: () => Promise.resolve(),
+        subscribeFresh: () => Promise.resolve(),
+        discard() {},
+        replace() {},
+        send: () => false,
+      },
+      display() {},
+    }, { address, embed: false });
+    const next = `https://server.invalid/${space}/~root`;
+    page.location.href = next;
+    globalThis.dispatchEvent(new Event("pagehide"));
+    expect(page.location.href).toBe(next);
+  });
 });
 
 describe("openingAddress()", () => {
