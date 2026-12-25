@@ -2514,6 +2514,33 @@ async fn a_call_waits_while_the_other_space_fails_and_then_runs_once() {
     spaces.stop().await;
 }
 
+/// The later event names the earlier one, whose call has no outcome yet.
+#[tokio::test]
+async fn an_event_waits_for_the_waiting_call_of_an_earlier_one() {
+    let mut spaces = Spaces::new(VIEW).await;
+    let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
+    spaces.restart(broken).await;
+    spaces.tab = spaces.page(2).await;
+    let called = spaces.press("addOne");
+    send(&mut spaces, &called).await;
+    assert_eq!(settled(&mut spaces, &called).await, SettledState::Admitted);
+    let mut later = spaces.press("addOne");
+    later.dependencies = vec![called.client_event_id.clone()];
+    for _ in 0..2 {
+        let answer = sent(&mut spaces.tab, &later).await;
+        assert!(matches!(answer, Outcome::Busy { .. }), "{answer:?}");
+    }
+    let repaired = |s: &Spaces| repair(&s.database(s.board));
+    spaces.restart(repaired).await;
+    spaces.tab = spaces.page(2).await;
+    for event in [called, later] {
+        let answer = reply(&mut spaces.tab, event).await;
+        assert_eq!(refused(&answer), None, "{answer:?}");
+    }
+    spaces.count(2.0).await;
+    spaces.stop().await;
+}
+
 const TRANSFERS: &str = r#"
 import {pattern,handler,type PatternState,type Default,UI} from "@commonfabric/pattern-language";
 type State = {shown:Default<string,"none">};

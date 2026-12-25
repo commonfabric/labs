@@ -1849,6 +1849,88 @@ mod tests {
         assert!(resolved.is_none());
     }
 
+    /// An event names a row that an earlier event creates by that event and by
+    /// its place in the handler. The server puts the identifier there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_name_gives_way_to_the_identifier_of_its_row() {
+        use commonfabric_core_exec::client::Creation;
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let place = Place::new([0xee; 32]);
+        let name = |site: u8| AllocationCause {
+            event: vec![4; 16],
+            creation: Creation {
+                site: SiteId([site; 32]),
+                ordinal: 1,
+                place: Some(place),
+            },
+        };
+        let row = |write: &mut Writer, row: std::result::Result<[u8; 32], u8>| {
+            write.byte(if row.is_ok() { 10 } else { 20 }).unwrap();
+            write.u32(9).unwrap();
+            match row {
+                Ok(id) => write.bytes(&id).unwrap(),
+                Err(site) => cause(write, &name(site)).unwrap(),
+            }
+        };
+        // The second argument is a list of two rows, one of them stored.
+        let arguments = |new: [std::result::Result<[u8; 32], u8>; 2]| {
+            let mut write = Writer::payload();
+            write.u32(3).unwrap();
+            write.u32(0).unwrap();
+            row(&mut write, new[0]);
+            write.u32(1).unwrap();
+            write.byte(8).unwrap();
+            write.u32(2).unwrap();
+            row(&mut write, Ok([3; 32]));
+            row(&mut write, new[1]);
+            write.u32(2).unwrap();
+            write.bytes(&[1, 1]).unwrap();
+            write.finish()
+        };
+        // The first row holds the field, and the second one is its value.
+        let session = |new: [std::result::Result<[u8; 32], u8>; 2]| {
+            let mut write = Writer::payload();
+            write.u32(1).unwrap();
+            row(&mut write, new[0]);
+            write.u32(6).unwrap();
+            row(&mut write, new[1]);
+            write.finish()
+        };
+        let mut created = NewRows::default();
+        let minted = [(7, 1), (8, 2)].map(|(site, id)| outcome::Minted {
+            site: [site; 32],
+            ordinal: 0,
+            id: [id; 32],
+            place: Some(place),
+        });
+        created.insert(&[4; 16], minted.into());
+
+        let (sent, stored) = ([Err(7), Err(8)], [Ok([1; 32]), Ok([2; 32])]);
+        let found = created.in_arguments(&arguments(sent), &label);
+        assert_eq!(found, Some(arguments(stored)));
+        let found = created.in_session_values(&session(sent), &label);
+        assert_eq!(found, Some(session(stored)));
+        // A message without names stays as it is.
+        let found = created.in_arguments(&arguments(stored), &label);
+        assert_eq!(found, Some(arguments(stored)));
+        assert_eq!(created.in_arguments(&[], &label), Some(vec![]));
+        assert_eq!(created.in_session_values(&[], &label), Some(vec![]));
+        assert!(!created.missed());
+        // Bytes that cannot be read are not a name that stands for no row.
+        let bytes = arguments(sent);
+        let cut = created.in_arguments(&bytes[..bytes.len() - 1], &label);
+        assert_eq!(cut, None);
+        assert!(!created.missed());
+        // The other event created no row at the last of these sites.
+        let missing = arguments([Err(7), Err(9)]);
+        assert_eq!(created.in_arguments(&missing, &label), None);
+        assert!(created.missed());
+        // An attempt that failed leaves nothing behind for the next one.
+        let found = created.in_arguments(&arguments(sent), &label);
+        assert_eq!(found, Some(arguments(stored)));
+    }
+
     #[test]
     fn outbound_provisional_owner_and_nested_reference_use_the_same_cause() {
         use commonfabric_core_exec::{Reference, RowKey, client::Creation};

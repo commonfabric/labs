@@ -52,7 +52,7 @@ rules and the commit.
 | A called handler that uses a `PerSession` value | "Unbound provider session" | `policy` | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
-| A row made by an unsettled event (`dependencies`) | yes | `invalid` | not needed |
+| A row made by an unsettled event (`dependencies`) | yes | yes, not on a branch | not needed |
 | Edits of collaborative text (`EDIT`) | yes | no | own code |
 | A handler whose result opens an instance (`opened_handlers`) | no | yes | no code for it |
 | A refresh of a control (`is_refresh`) | its pages | its pages | no |
@@ -183,10 +183,8 @@ Remove `AdmitsSender` from the handlers of `m1-tracker`, and from `hide` and
 directory. `event_paths.rs` sends one case for each row of the first table
 through both, and compares rows, receipt and frames. 3 to 5 repair what fails.
 
-**3. Events that depend on earlier events.** (+250/-60) `invoke_application`
-accepts `dependencies` and finds their rows in the receipts of the same session.
-`is_refresh` works for every mounted page. Otherwise "Add" and "Rename" pressed
-quickly would fail after 7.
+**3. Refreshes of a control.** (+60/-20) `is_refresh` works for every mounted
+page.
 
 **4a. Calls, on the server.** (+650/-450) Replace the branch for a single
 `SendMember` in `prepare` by a loop over `Participant`s that share one amount of

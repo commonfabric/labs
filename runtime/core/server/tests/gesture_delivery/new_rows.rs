@@ -55,7 +55,11 @@ enum List {
 
 /// Presses Add and then Strike without waiting, and settles both.
 async fn press_twice(scope: &str, add: &str, list: List) -> (Harness, Delivery) {
-    let mut app = Harness::install(compile(&lines(scope, add)), &[1, 2]).await;
+    press_twice_in(&lines(scope, add), list).await
+}
+
+async fn press_twice_in(source: &str, list: List) -> (Harness, Delivery) {
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
     let added = app.submit(1, click("Add"));
     let pressed = app.submit(1, click("Strike"));
     if list == List::Closed {
@@ -65,7 +69,7 @@ async fn press_twice(scope: &str, add: &str, list: List) -> (Harness, Delivery) 
     assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
     assert!(
         !app.view(1).refused,
-        "{add}: the second press has no answer"
+        "{source}: the second press has no answer"
     );
     let answer = app.settle(pressed).await;
     (app, answer)
@@ -102,6 +106,51 @@ async fn a_press_on_a_new_row_reaches_no_other_row() {
             assert_eq!(texts(app.view(1), "p"), ["late:struck"], "{name}");
             app.shutdown().await;
         }
+    }
+}
+
+/// The second press runs outside the page engine, because it also creates an
+/// instance.
+#[tokio::test]
+async fn a_press_on_a_new_row_can_create_an_instance() {
+    let add = format!(r#"if (s.open) {{ put("mine"); {CHOOSE} }} else put("late");"#);
+    let mut source = lines("PerSpace", &add);
+    for (from, to) in [
+        ("{ type Default,", "{ type Default, type InstanceRef,"),
+        (
+            "interface State {",
+            r#"type NoteState = { text: string };
+type Note = InstanceRef<{ text: string }>;
+export const Paper = pattern((s: PatternState<NoteState>) => ({ text: s.text }));
+interface State {
+  note?: Note;"#,
+        ),
+        (r#""lines" | "chosen">"#, r#""lines" | "chosen" | "note">"#),
+        (
+            r#"if (line !== undefined) line.struck = "struck";"#,
+            r#"if (line !== undefined) {
+    line.struck = "struck";
+    const note: Note = Paper({ text: "one" });
+    s.note = note;
+  }"#,
+        ),
+        (
+            "return { [UI]: <main>",
+            "return { [UI]: <main><b>{s.note?.text}</b>",
+        ),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        source = source.replace(from, to);
+    }
+    for (list, line) in [(List::Kept, "mine:struck"), (List::Closed, "late:")] {
+        let (app, answer) = press_twice_in(&source, list).await;
+        if list == List::Closed {
+            refused(&app, &answer, ReasonClass::Evidence, "a new instance");
+        }
+        assert_eq!(texts(app.view(1), "p"), [line], "{:?}", answer.outcome);
+        let made = texts(app.view(1), "b").concat() == "one";
+        assert_eq!(made, list == List::Kept);
+        app.shutdown().await;
     }
 }
 

@@ -704,7 +704,14 @@ the only source of confirmed state.
   order the client sent them. A dependency that names a client event the
   server has no record of is refused at once. When an event is refused, each
   event that depends on it is refused without running, with a reason that
-  says so.
+  says so. While an event of the session was answered with `busy`, or waits
+  for the outcome of a call, each event that depends on it is answered with
+  `busy`. The server looks for an earlier event among those that the same
+  principal sent to the same instance. If the session may not know the
+  outcome of that event, the answer is the one for an event without a
+  record. The rows take the place of their names only for the run: a
+  signature covers the event as the client sent it, and a repeated event is
+  found by it.
 - **CLIENT-48.** On a refusal the core removes the pending event and its
   dependents, computes the visible state again, and returns a `Refused`
   change with the reason, so the view or the shell can show it. A handler
