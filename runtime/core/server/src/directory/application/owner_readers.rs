@@ -162,7 +162,7 @@ impl OwnerReaders {
         } else {
             let earlier = snapshot.versions_before(owner.lineage, owner.plan)?;
             let key = (owner.plan, earlier.len(), hash, relation);
-            plans.owner_rules(key, || {
+            plans.owner_rules(key, || -> Result<_> {
                 for earlier in earlier {
                     // Its rules for the rest are those that `reads` has.
                     if earlier == hash || search.missing.is_empty() {
