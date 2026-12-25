@@ -98,9 +98,12 @@ for (
 
       const shown = await show(trigger);
       expect(shown.trigger.tabIndex).toBe(before);
-      // The control inside or the browser turns a key into one click.
-      if (!shown.trigger.matches("cf-button")) shown.press("Enter");
-      expect(shown.toggles).toEqual([]);
+      // This component makes one click of the key itself. For the others the
+      // browser does, and only when a person presses the key.
+      shown.press("Enter");
+      expect(shown.toggles).toEqual(
+        shown.trigger.matches("cf-button") ? [true] : [],
+      );
     },
   );
 }
