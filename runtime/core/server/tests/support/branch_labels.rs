@@ -2,7 +2,7 @@
 
 use super::{
     cross_space_verbs::holds,
-    instance_bindings::{fork_now, instance, pattern, text},
+    instance_bindings::{fork_now, instance, pattern},
     *,
 };
 use commonfabric_core_protocol::{
@@ -11,14 +11,12 @@ use commonfabric_core_protocol::{
 };
 
 const NOTES: &str = r#"
-import {handler, pattern, type Confidential, type Default, type PatternState, type Principal,
-    type UserRole} from "@commonfabric/pattern-language";
-type State = {
-    everybody: Principal[];
-    team: Principal[];
-    notes: Confidential<Default<{text: string}[], []>, readonly [UserRole<"team">]>;
-};
-type Added = {text: Confidential<string, readonly [UserRole<"everybody">]>};
+import {handler, pattern, type Confidential, type Default, type PatternState} from "@commonfabric/pattern-language";
+type Person<Name extends string> = {type: "https://commonfabric.org/cfc/atom/User"; subject: Name};
+type Two = readonly [Person<"FIRST">, Person<"SECOND">];
+type Three = readonly [Person<"FIRST">, Person<"SECOND">, Person<"THIRD">];
+type State = {notes: Confidential<Default<{text: string}[], []>, Two>};
+type Added = {text: Confidential<string, Three>};
 const add = handler<Added, State>(({text}, s) => { s.notes.push({text}); });
 export const Page = pattern((s: PatternState<State>) => ({
     add: add(s), shown: s.notes.map(note => note.text).join(" ")
@@ -36,13 +34,12 @@ async fn an_event_on_a_branch_stores_a_value_whose_label_is_new() {
         let grant = SpaceVerb::Grant(person(member), Role::Writer);
         commit(&mut owner, space, 10 + member, grant).await;
     }
-    let page = pattern(&mut owner, space, NOTES, 1).await;
-    let people = |who: &[u8]| {
-        let person = |&n: &u8| Some(text(&did(&id(n))));
-        Value::Array(who.iter().map(person).collect())
-    };
-    let given = [("everybody", people(&[1, 2, 3])), ("team", people(&[1, 2]))];
-    let app = instance(&mut owner, space, &page, 2, &given).await;
+    let mut source = NOTES.to_owned();
+    for (name, n) in [("FIRST", 1), ("SECOND", 2), ("THIRD", 3)] {
+        source = source.replace(name, &did(&id(n)));
+    }
+    let page = pattern(&mut owner, space, &source, 1).await;
+    let app = instance(&mut owner, space, &page, 2, &[]).await;
     let shown = page.views.active["entry#Page.shown"];
     let branch = fork_now(&mut owner, space, 3).await;
 
