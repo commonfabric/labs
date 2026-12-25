@@ -18,6 +18,7 @@ use commonfabric_core_client::{
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::outbox::SinkSpec;
 use commonfabric_core_ir::{
+    bundle::content_hash,
     identity::SiteId,
     plan::{Constant, EffectId, Literal},
 };
@@ -54,7 +55,7 @@ async fn save(
         },
         check: false,
         edits: vec![],
-        event_id: [20 + number; 32],
+        event_id: content_hash(&[text.as_bytes(), &[number]].concat()),
     };
     let address = host.address(space);
     committed(host.client.send_save(&address, save).await.unwrap())
