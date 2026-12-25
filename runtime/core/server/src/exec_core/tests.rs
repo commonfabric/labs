@@ -773,7 +773,8 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
     };
     let ends = labels.intern_labels(&mut store, &[ends])?[0];
     write(&mut store, REL, 1, None, 0)?;
-    write(&mut store, REL, 2, Some(now / 1000 + 100), 0)?;
+    let expiry = commonfabric_core_store::TimestampSecs(now / 1000 + 100);
+    write(&mut store, REL, 2, Some(expiry), 0)?;
     let sequencer = Sequencer::open(&mut store, Default::default())?;
     let read = CoreRead {
         worlds: &mut Worlds::default(),
