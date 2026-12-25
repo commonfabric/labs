@@ -179,9 +179,6 @@ impl Peer {
                 let _reader = reader;
                 let result = Self::receive(&mut stream, &mut receive, &weak, send, timeout);
                 let _ = stream.shutdown(Shutdown::Both);
-                if let Failure::Limit(limit) = result {
-                    eprintln!("Closed the connection to another server: {limit}");
-                }
                 if let Some(link) = weak.upgrade()
                     && let Ok(mut state) = link.waiters.lock()
                     && let Some(waiters) = state.take()
@@ -378,10 +375,6 @@ impl Peer {
                 label: labels.public(),
                 reason: match fault {
                     PeerError::Refusal => Reason::Refused,
-                    PeerError::Limit(limit) => Reason::Error {
-                        kind: "limit".into(),
-                        message: limit.into(),
-                    },
                     PeerError::Unavailable(_) => Reason::Syncing,
                     PeerError::TopologyError => Reason::Error {
                         kind: "topology".into(),

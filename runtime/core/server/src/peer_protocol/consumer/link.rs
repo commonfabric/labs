@@ -19,6 +19,7 @@ use crate::{
 };
 use commonfabric_core_abi::peer::{
     EndReason, Framed, Image, Open, Pending, ReadRole, Reply, Request, ViewerEvidence, Watch,
+    beyond_limit,
 };
 use commonfabric_core_exec::space_instance::Role;
 use commonfabric_core_ir::plan::{PlanHash, decode_executable};
@@ -463,6 +464,15 @@ impl Session<'_> {
             Reply::Image(image) => {
                 if image.watch_id >= self.next_watch || image.cut.epoch != self.epoch {
                     return Err(End::Failed);
+                }
+                let values = image.fields.values().flat_map(|field| &field.labels);
+                let mut labels = values.chain([&image.audience_label, &image.existence_label]);
+                if labels.any(|label| *label == beyond_limit()) {
+                    crate::auth::log_error(
+                        "Withheld a value of another server",
+                        "a label has more than 64 KiB, an unknown atom of more than 512 bytes, \
+                         or unknown atoms of more than 16 KiB",
+                    );
                 }
                 // The watch may have ended while the image was in flight.
                 if let Some(watching) = self.watches.get_mut(&image.watch_id) {
