@@ -1,0 +1,108 @@
+#!/bin/bash
+# Usage: extra.sh CF COMMIT NAME... Runs the checks that some pull requests have
+# of their own, with the published COMMIT as the release before and CF as the
+# new one. Runs in the folder that has the check on a previous deployment.
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cf="$1"
+commit="$2"
+shift 2
+[ $# = 0 ] && exit 0
+# Only the downloads get the token, and no program that a check starts.
+export -n GH_TOKEN
+old=$(GH_TOKEN="$GH_TOKEN" deno run -A "$here/published.ts" "$commit" "$RUNNER_TEMP/release-before" | tail -1) || exit 1
+failed=0
+
+# Runs "CF test" for each of two files.
+both() { "$1" "$2" "$3" && "$1" "$2" "$4"; }
+
+# Runs all pattern tests of the checkout. If one fails, all run again with the
+# release before, to see which of the two programs is right.
+patterns() { # CF BEFORE
+  "$1" test "$GITHUB_WORKSPACE/patterns/" && return 0
+  echo "== The same tests with the release before"
+  "$2" test "$GITHUB_WORKSPACE/patterns/" &&
+    echo "== RESULT: all pass with the release before"
+  return 1
+}
+
+# Succeeds if the check of the commands finds a fault with 57846c0882, which
+# has no evidence of a press.
+earlier() {
+  local before
+  before=$(GH_TOKEN="$GH_TOKEN" deno run -A "$here/published.ts" 57846c0882 "$RUNNER_TEMP/without-evidence" | tail -1) || return 1
+  if python3 -I "$here/press/check_commands.py" "$before" "$1" "$2"; then
+    echo "== RESULT: FAULT, no difference to 57846c0882"
+    return 1
+  fi
+  echo "== RESULT: the check fails with 57846c0882, as it has to"
+}
+
+for name in "$@"; do
+  # NAME@COMMIT has a release before of its own.
+  if [[ $name = *@* ]]; then
+    commit=${name#*@} name=${name%@*}
+    old=$(GH_TOKEN="$GH_TOKEN" deno run -A "$here/published.ts" "$commit" "$RUNNER_TEMP/release-$commit" | tail -1) || exit 1
+  fi
+  out="$RUNNER_TEMP/$name-$commit"
+  stores="$here/stores/store_check.py"
+  case $name in
+    press) what="Evidence of a press"
+      run=(python3 -I "$here/press/check_press.py" "$old" "$cf" "$out") ;;
+    reasons) what="Reasons of refusals in a space of the release before"
+      run=(python3 -I "$stores" reasons "$old" "$cf" "$out") ;;
+    homes) what="A home that cannot be opened"
+      run=(python3 -I "$stores" homes "$old" "$cf" "$out") ;;
+    labels) what="A stricter label in a store that either program goes on with"
+      run=(python3 -I "$stores" labels "$old" "$cf" "$out") ;;
+    scans) what="1,000 changes while the home cannot be opened"
+      run=(python3 -I "$stores" scans "$cf" "$cf" "$out" 1000) ;;
+    removed) what="A list with a reference to a removed row"
+      run=(python3 -I "$here/rows/removed_rows.py" "$old" "$cf") ;;
+    removed-tests) what="Pattern tests with a removed row"
+      run=(both "$cf" test "$here/rows/removed-row/main.test.tsx"
+        "$here/rows/removed-row/guarded.test.tsx") ;;
+    services) what="Services by name, in stores of either program"
+      run=(python3 -I "$here/rows/services.py" "$old" "$cf"
+        "$GITHUB_WORKSPACE/patterns/examples/llm/main.tsx") ;;
+    commands) what="Commands with the evidence of a press"
+      run=(python3 -I "$here/press/check_commands.py" "$old" "$cf" "$out") ;;
+    commands-earlier) what="The same with 57846c0882, where it has to fail"
+      run=(earlier "$cf" "$out") ;;
+    older-card) what="A card whose list has a new field after a save"
+      run=(python3 -I "$here/rows/older_card.py" "$old" "$cf") ;;
+    optional-field) what="An optional field, with $commit as the release before"
+      run=(python3 -I "$here/rows/optional_field.py" "$old" "$cf") ;;
+    index-change) what="Lists whose indexes change, with $commit as the release before"
+      run=(python3 -I "$here/rows/index-change/index_change.py" "$old" "$cf") ;;
+    one-index-set) what="Two patterns with different indexes on one list"
+      run=(python3 -I "$here/rows/one-index-set/one_index_set.py" "$old" "$cf") ;;
+    one-index-set-large) what="The same with 200,000 lines"
+      run=(env FILL=400 python3 -I "$here/rows/one-index-set/one_index_set.py" "$old" "$cf") ;;
+    way-back) what="The way back to $commit with a wish that has no value"
+      run=(python3 -I "$here/rows/way_back_beside_a_wish.py" "$old" "$cf") ;;
+    while-saving) what="What others notice while a save builds an index"
+      run=(python3 -I "$here/rows/one-index-set/while_saving.py" "$old" "$cf") ;;
+    patterns) what="All pattern tests"
+      run=(patterns "$cf" "$old") ;;
+    spaces) what="The time to open 1,000 spaces"
+      run=(python3 -I "$here/rows/spaces.py" "$cf" 1000 --services) ;;
+    *) echo "No check has the name $name"; exit 2 ;;
+  esac
+  echo "::group::$what"
+  "${run[@]}" 2>&1 | tee "$out.txt"
+  code=${PIPESTATUS[0]}
+  echo "::endgroup::"
+  {
+    echo "### $what"
+    echo
+    if [ "$code" = 0 ]; then echo "No fault."; else echo "**Failed** (exit code $code)."; fi
+    echo
+    echo '```text'
+    cut -c1-300 "$out.txt" | tail -100
+    echo '```'
+    echo
+  } >> "$GITHUB_STEP_SUMMARY"
+  [ "$code" = 0 ] || failed=1
+done
+exit $failed

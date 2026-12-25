@@ -1,0 +1,17 @@
+[
+  {
+    "pulls": [
+      11112
+    ],
+    "previous": [
+      "83ee3d51e6"
+    ],
+    "kinds": [
+      "previous deployment",
+      "rust 1/2",
+      "rust 2/2",
+      "clippy"
+    ],
+    "commit": "0da63af3bf8f4113669f8df01469a607e966cab0"
+  }
+]
