@@ -89,7 +89,40 @@ fn a_private_key_refuses_a_public_profile_before_dispatch() {
     let mut worker = pattern.start(&world, 2, 30_000);
     let result = worker.event(RESULT);
     assert!(world.gateway.recorded().is_empty());
-    pattern.check_arguments(&worker, &result, "");
+    pattern.check_arguments(
+        &worker,
+        &result,
+        "Your agent did not run. The text for it holds something that its settings or the limit of \
+         this request do not let it see.",
+    );
+    // At its start the worker names the command that lifts the public ceiling.
+    worker.reports("cf-harness config person --profile main");
+}
+
+/// A request of the direct protocol has no task. The scenario
+/// `a_public_profile_ends_a_request_of_a_private_space` has one.
+#[test]
+fn a_direct_request_ends_with_the_reason_when_its_profile_may_not_see_the_space() {
+    use commonfabric_core_kernel::{Atom, Label};
+    let readable = |people: &[u8]| Label {
+        confidentiality: people.iter().map(|&n| vec![Atom::User(did(n))]).collect(),
+        ..Default::default()
+    };
+    let mut pattern = Pattern::new();
+    pattern.history.push((2, commonfabric_core_client::now()));
+    pattern.until = commonfabric_core_client::now() + 30_000;
+    pattern.response = Some(readable(&[1]));
+    // The profile admits what person 1 may read, and not what person 4 has to
+    // agree to as well.
+    pattern.space = readable(&[1, 4]);
+    let mut world = World::new(vec![says("done")], json!({}));
+    world.profile.ceiling = harness_records::Label(readable(&[1]));
+    world.write_profiles();
+    world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let result = worker.event(RESULT);
+    pattern.check_arguments(&worker, &result, PRIVATE_SPACE);
+    assert!(world.gateway.recorded().is_empty());
 }
 
 #[test]
