@@ -6000,26 +6000,14 @@ export const Page = pattern((s:PatternState<State>,{viewer})=>({
 }));
 "#;
 
-/// Returns the lock that the first compile of a source makes.
-fn initial_lock(source: &str) -> PlanLock {
-    compile(source, None).updated_lock
-}
-
 /// Compiles the saved source again to read the numbers of its types.
 fn compiled(source: &str, lock: &PlanLock) -> commonfabric_core_ir::plan::ExecutablePlan {
-    let plan = compile(source, Some(lock)).plan_bytes;
-    commonfabric_core_ir::plan::decode_executable(&plan).unwrap()
-}
-
-fn compile(source: &str, lock: Option<&PlanLock>) -> commonfabric_core_compiler::CompiledPlan {
-    use commonfabric_core_compiler::{
-        CompileRequest, CompileResponse, LockMode, compile_in_process,
-    };
+    use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
     let request = CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
-        lock: lock.cloned(),
-        lock_mode: lock.map_or(LockMode::Init, |_| LockMode::Update),
+        lock: Some(lock.clone()),
+        lock_mode: commonfabric_core_compiler::LockMode::Update,
         limits: Default::default(),
         edits: Default::default(),
     };
@@ -6031,7 +6019,7 @@ fn compile(source: &str, lock: Option<&PlanLock>) -> commonfabric_core_compiler:
     else {
         panic!("{result:?}")
     };
-    *compiled
+    commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes).unwrap()
 }
 
 /// Builds a value that a type accepts.

@@ -614,6 +614,7 @@ fn completed_edits(
                 let decided = |e: &Edits| {
                     e.retire.contains(name) || e.renames.iter().any(|(old, _)| old == name)
                 };
+                let taken = |e: &Edits, new: &str| e.renames.iter().any(|(_, to)| to == new);
                 let Some(new) = renamed(name, &from, to.as_ref().unwrap_or(&from)) else {
                     continue;
                 };
@@ -621,7 +622,8 @@ fn completed_edits(
                     continue;
                 }
                 let edits = all.entry(section.into()).or_default();
-                if to.is_some() && declared.contains(&new) && !scope.active.contains_key(&new) {
+                let free = !scope.active.contains_key(&new) && !taken(edits, &new);
+                if to.is_some() && declared.contains(&new) && free {
                     edits.renames.push((name.clone(), new));
                 } else {
                     edits.retire.push(name.clone());

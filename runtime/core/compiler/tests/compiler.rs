@@ -943,6 +943,87 @@ fn only_contracts_that_changed_together_need_a_decision() {
     assert_eq!(saved.handlers.retired.len(), 2);
 }
 
+/// The author gives a verb a number that the verb with its own name would take.
+#[test]
+fn a_decision_about_a_verb_goes_before_the_name_of_another_one() {
+    let lock = initial(&contracts(&[('a', &["send", "post"], &[])]));
+    let next = contracts(&[('b', &["post"], &[])]);
+    let [send, old, new] = [('a', "send"), ('a', "post"), ('b', "post")]
+        .map(|(digit, verb)| format!("{}.{verb}", contract(digit)));
+    let edits = Edits {
+        renames: vec![(send.clone(), new.clone())],
+        ..Default::default()
+    };
+    let edits = [("handlers".into(), edits)];
+    let (saved, _) = reconciled(LockMode::Update, Some(&lock), &next, &edits).unwrap();
+    assert_eq!(saved.handlers.active[&new], lock.handlers.active[&send]);
+    let retired = &saved.handlers.retired;
+    assert!(retired.contains(&lock.handlers.active[&old]));
+}
+
+/// A contract cannot continue a name that an author wrote, so the question is
+/// only about the author's names.
+#[test]
+fn a_changed_contract_does_not_answer_for_other_names() {
+    let lock = initial(&contracts(&[('a', &[], &[])]));
+    let mut next = contracts(&[('b', &[], &[])]);
+    next.exports[0] = "display".into();
+    assert_eq!(
+        reconciled(LockMode::Update, Some(&lock), &next, &[]),
+        Err(LockError::Ambiguous {
+            section: "exports".into(),
+            missing: vec!["show".into()],
+            added: vec!["display".into()],
+        })
+    );
+}
+
+#[test]
+fn an_author_can_change_the_type_of_an_instance_without_a_decision() {
+    let page = |contract: &str| {
+        let source = r#"
+            import {pattern, type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+            export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=>({title:card.title}));
+        "#;
+        request(&source.replace("CONTRACT", contract))
+    };
+    let lock = |req: &CompileRequest| match parity(req) {
+        CompileResponse::Analyzed {
+            executable: Some(plan),
+            ..
+        } => plan.updated_lock,
+        other => panic!("{other:?}"),
+    };
+    let numbers = |lock: &PlanLock| {
+        let contracts = lock.exports.active.iter();
+        let contracts = contracts.filter(|(name, _)| name.starts_with("interface:"));
+        contracts.map(|(_, id)| *id).collect::<Vec<_>>()
+    };
+    let nested = "{title:string;author:InstanceRef<{name:string}>}";
+    let [one, two] = [page("{title:string}"), page(nested)].map(|req| lock(&req));
+
+    let mut next = page("{title:string;note:string}");
+    next.lock = Some(one.clone());
+    next.lock_mode = LockMode::Check;
+    let error = rejected(&next);
+    assert_eq!(
+        error.message,
+        "lock differs by 0 additions, 0 retirements and 1 renames"
+    );
+    next.lock_mode = LockMode::Update;
+    assert_eq!(numbers(&lock(&next)), numbers(&one));
+
+    // The name of a type changes with each type inside it.
+    let mut next = page(&nested.replace("name:string", "name:string;note:string"));
+    next.lock = Some(two);
+    next.lock_mode = LockMode::Update;
+    let error = rejected(&next);
+    let expected = "confirm renames or retirements in exports (missing `interface:";
+    assert!(error.message.starts_with(expected), "{}", error.message);
+    let explained = "A type has several of them if it contains another such type";
+    assert!(error.message.ends_with(explained), "{}", error.message);
+}
+
 #[test]
 fn site_ids_require_an_active_and_unique_path() {
     let lock = initial(&order_declarations());
