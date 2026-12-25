@@ -2973,6 +2973,7 @@ impl Bindings for BrowserBindings {
                 let inputs = state.inputs.values().map(|field| field.relation);
                 let loaded = &self.publication.dependencies;
                 world::promote(loaded, image, store, plan, inputs.collect())?;
+                self.promote_instances(image, store, event.target.instance)?;
                 continue;
             } else if is_refresh(&event.message) {
                 continue;

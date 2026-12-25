@@ -532,9 +532,12 @@ impl Running {
 }
 
 impl Paused {
-    /// Ends the streams of a subscription that the directory serves.
-    pub(crate) fn forget_editors(&mut self, session: SessionId, sub: u32) {
-        self.subscribed.editors.forget(session, Some(sub));
+    /// Ends the streams of a subscription that the directory serves. Returns
+    /// whether a room has changed whose members do not know it.
+    pub(crate) fn forget_editors(&mut self, session: SessionId, sub: u32) -> bool {
+        let relay = &mut self.subscribed.editors;
+        relay.forget(session, Some(sub));
+        !relay.dirty.is_empty()
     }
 }
 
