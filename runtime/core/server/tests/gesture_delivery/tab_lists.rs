@@ -537,18 +537,19 @@ const act =",
             assert_eq!(texts(app.view(0), "em"), ["none"]);
             let answer = settled.answer.unwrap();
             // An answer may repeat the identifier that the press named.
-            let deltas = answer.deltas.into_iter().map(|delta| {
-                let mut delta = delta.delta;
-                while let Some(at) = delta.windows(32).position(|bytes| bytes == named) {
-                    delta[at..at + 32].fill(0);
+            let unnamed = |mut bytes: Vec<u8>| {
+                while let Some(at) = bytes.windows(32).position(|bytes| bytes == named) {
+                    bytes[at..at + 32].fill(0);
                 }
-                delta
-            });
+                bytes
+            };
+            let deltas = answer.deltas.into_iter().map(|delta| unnamed(delta.delta));
             let deltas: Vec<Vec<u8>> = deltas.collect();
             // The table has a count, the number of the page, two revisions and the
             // time in seconds, which can pass between two presses.
             let mut dictionaries = answer.dictionaries;
             dictionaries.identifiers[24..32].fill(0);
+            dictionaries.identifiers = unnamed(dictionaries.identifiers);
             answers.push((settled.outcome, dictionaries, deltas));
         }
         // Every press raises the revisions of the rows that it writes. No other
