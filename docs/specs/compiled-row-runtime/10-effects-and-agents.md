@@ -350,9 +350,10 @@ leaves from a handler's commit.
   identifier minted from the marker (DATA-17), so the event is admitted once
   however often the firing is delivered (VIEW-65). The key is the instance, the
   call site, the owning row, the user in the user scope, and the author's key.
-  A value of a literal union counts in the author's key as its text, and not as
-  its place in the union, so an update that adds a text to the union changes no
-  key. The key holds no digest of the event and no label class: the event is
+  A value of a literal union counts in the author's key as its text, and not
+  as its place in the union, so an update that adds a text to the union
+  changes no key. A marker that an earlier server named by the place counts
+  too. The key holds no digest of the event and no label class: the event is
   computed once, by the firing's handler, as the firing's acting principal. A
   marker is owned by the instance or the row its call belongs to (DATA-77). It
   is removed with its owner and returns with it on an undo or a recovery, and

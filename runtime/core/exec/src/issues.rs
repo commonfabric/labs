@@ -38,7 +38,7 @@ impl Candidates {
     }
 }
 
-pub fn marker(
+pub(crate) fn marker(
     space: &SpaceIdentity,
     instance: Id,
     site: SiteId,

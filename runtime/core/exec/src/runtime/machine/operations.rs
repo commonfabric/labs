@@ -1,6 +1,6 @@
 //! Evaluation of the plan instruction table.
 
-use crate::{eval::order::Key, try_map};
+use crate::{eval::order::Key, issues::marker, try_map};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::PrincipalClaim;
 use commonfabric_core_oplib::{profile::BootstrapLibraryOp, search, vector};
@@ -1294,8 +1294,6 @@ impl Machine<'_, '_, '_> {
                 let ty = frame.block.value_type(*key);
                 let ty = ty.ok_or_else(Failure::invalid_plan)?;
                 let key = self.frozen_arg(frame, *key)?;
-                let key = Key::of_author(self.plan, ty, &key.value)
-                    .map_err(|_| Failure::invalid_value())?;
                 let owner = if let Some(slot) = owner {
                     let row = self.arg(frame, *slot)?;
                     let Value::Reference(Reference::Row(key)) = &*row.value else {
@@ -1311,23 +1309,31 @@ impl Machine<'_, '_, '_> {
                 else {
                     return Err(Failure::invalid_plan());
                 };
-                let marker = crate::issues::marker(
-                    self.environment.identity,
-                    instance,
-                    site,
-                    owner,
-                    (scope == Scope::PerUser).then(|| self.environment.session.principal_key()),
-                    &key,
-                );
-                let row = crate::RowKey {
+                let environment = self.environment;
+                let user = environment.session.principal_key();
+                let user = (scope == Scope::PerUser).then_some(user);
+                let name = |key: &Key<'_>| crate::RowKey {
                     relation: RelationId(rule.0),
-                    id: marker,
+                    id: marker(environment.identity, instance, site, owner, user, key),
                 };
-                if let Some(prior) = world
-                    .rows
-                    .get(&row)
-                    .filter(|_| self.environment.in_scope(&row))
-                {
+                let find = |row: &crate::RowKey| {
+                    let rows = world.rows.get(row);
+                    rows.filter(|_| environment.in_scope(row))
+                };
+                let types = &self.plan.types;
+                let author = Key::of_author(types, ty, &key.value);
+                let row = name(&author.map_err(|_| Failure::invalid_value())?);
+                let mut prior = find(&row);
+                if prior.is_none() {
+                    // Servers from before December 2026 stored a fixed text by its
+                    // place. Their markers still count, because an event that is
+                    // sent again can be a message, and nobody can take that back.
+                    // This can go once no space has such a marker.
+                    let place = Key::by_place(types, ty, &key.value);
+                    let place = place.map_err(|_| Failure::invalid_value())?;
+                    prior = place.and_then(|key| find(&name(&key)));
+                }
+                if let Some(prior) = prior {
                     self.use_read_label(&prior.existence)?;
                     if let Some(out) = prior.fields.get(&FieldId(11)) {
                         self.use_read_label(&out.label)?;
@@ -1346,7 +1352,7 @@ impl Machine<'_, '_, '_> {
                     pending
                         .events
                         .borrow_mut()
-                        .entry(marker)
+                        .entry(row.id)
                         .or_insert((owner, event));
                 }
                 Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())

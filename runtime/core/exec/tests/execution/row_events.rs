@@ -5,6 +5,7 @@ use super::{
     *,
 };
 use commonfabric_core_exec::issues::{Failure, RowSteps, Sent, trigger};
+use commonfabric_core_ir::identity::Id;
 
 /// Sends the text of each task.
 const EACH: &str = "{ send, list: s.tasks.map((t) => once(send, { note: `${t.text}!` }).pending) }";
@@ -103,45 +104,127 @@ fn a_row_the_writer_may_not_read_stops_only_its_own_event() {
     assert_eq!(failures(&sent), [(2, Failure::Clearance)]);
 }
 
+const OPEN_OR_SENT: &str = r#"type Status = "open" | "sent";
+const state = (text: string): Status => text === "a" ? "open" : "sent";"#;
+
+/// The new text comes before the others in the order of the plan.
+const LATER: &str = r#"type Status = "later" | "open" | "sent";
+const state = (text: string): Status => text === "a" ? "open" : text === "z" ? "later" : "sent";"#;
+
+/// Two tasks with the texts "a" and "b", and a call with `key` for each.
+fn keyed(functions: &str, key: &str) -> Tasks {
+    let list = format!(
+        "{{ send, list: s.tasks.map((t) => once(send, {{ note: t.text }}, {key}).pending) }}"
+    );
+    let mut tasks = Tasks::with_functions(functions, &list);
+    for (row, text) in [(1, "a"), (2, "b")] {
+        tasks.insert(row, PUBLIC, text, None);
+    }
+    tasks
+}
+
+/// The markers of the events that are due, by the row of the call.
+fn due(tasks: &mut Tasks) -> BTreeMap<Option<Id>, Id> {
+    let events = send(tasks).unwrap().events.into_iter();
+    events.map(|event| (event.owner, event.marker)).collect()
+}
+
 /// A key can be one of a set of fixed texts, also in a record. An update of the
 /// pattern can add a text, and the texts before it keep their keys, so no event
 /// is sent a second time.
 #[test]
 fn a_key_of_a_fixed_text_stays_the_same_when_another_text_is_added() {
-    const OPEN: &str = r#"type State = "open" | "sent";
-const state = (text: string): State => text === "a" ? "open" : "sent";"#;
-    const SWAPPED: &str = r#"type State = "open" | "sent";
-const state = (text: string): State => text === "a" ? "sent" : "open";"#;
-    // The new text comes before the others in the order of the plan.
-    const LATER: &str = r#"type State = "open" | "later" | "sent";
-const state = (text: string): State => text === "a" ? "open" : text === "z" ? "later" : "sent";"#;
+    const SWAPPED: &str = r#"type Status = "open" | "sent";
+const state = (text: string): Status => text === "a" ? "sent" : "open";"#;
     const TEXT: &str = r#"const state = (text: string): string => text === "a" ? "open" : "sent";"#;
     let markers = |functions: &str, key: &str| {
-        let list = format!(
-            "{{ send, list: s.tasks.map((t) => once(send, {{ note: t.text }}, {key}).pending) }}"
-        );
-        let mut tasks = Tasks::with_functions(functions, &list);
+        let mut tasks = keyed(functions, key);
         let mut types = tasks.plan.types.iter();
         let is_fixed = types.any(|ty| {
             matches!(ty, TypeDef::Enum { cases } if cases.values().any(|text| *text == "open".into()))
         });
         assert_eq!(is_fixed, functions != TEXT);
-        for (row, text) in [(1, "a"), (2, "b")] {
-            tasks.insert(row, PUBLIC, text, None);
-        }
-        let events = send(&mut tasks).unwrap().events.into_iter();
-        let markers: Vec<_> = events.map(|event| (event.owner, event.marker)).collect();
+        let markers = due(&mut tasks);
         assert_eq!(markers.len(), 2);
-        markers.into_iter().collect::<BTreeMap<_, _>>()
+        markers
     };
     for key in ["state(t.text)", "{ of: t, state: state(t.text) }"] {
-        let before = markers(OPEN, key);
+        let before = markers(OPEN_OR_SENT, key);
         assert_eq!(before, markers(LATER, key), "{key}");
         assert_eq!(before, markers(TEXT, key), "{key}");
         for (row, marker) in markers(SWAPPED, key) {
             assert_ne!(before[&row], marker, "{key}");
         }
     }
+}
+
+/// Stores the marker of the task `row` as a server did that named a fixed text by
+/// its place. The task is a part of the key where `in_record` says so.
+fn store_by_place(tasks: &mut Tasks, row: u16, place: i64, in_record: bool) {
+    use commonfabric_core_ir::identity::{Derivation, IdentityKey};
+    let mut rules = tasks.plan.rules.iter();
+    let (rule, site) = rules
+        .find_map(|(rule, definition)| match definition.principal {
+            RulePrincipal::Writer { site, .. } => Some((*rule, site)),
+            _ => None,
+        })
+        .unwrap();
+    let space = SpaceIdentity::new(&[8; 32]);
+    let derived = |from| mint(&space, &Cause::Derived { site, from });
+    let source = derived(Derivation::Join {
+        left: Id::from_bytes([0; 32]),
+        right: Some(row_id(row)),
+    });
+    let input = derived(Derivation::SubKey {
+        input: source,
+        key: IdentityKey::Absent,
+    });
+    let place = IdentityKey::Integer(place);
+    let parts = [IdentityKey::Identifier(row_id(row)), place];
+    let key = match in_record {
+        true => IdentityKey::Tuple(&parts),
+        false => parts.into_iter().next_back().unwrap(),
+    };
+    let marker = RowKey {
+        relation: RelationId(rule.0),
+        id: derived(Derivation::SubKey { input, key }),
+    };
+    let stored = Row {
+        existence: tasks.labels.public(),
+        fields: Default::default(),
+    };
+    tasks.world.rows.insert(marker, stored);
+}
+
+/// An event that an earlier server sent is not sent again.
+#[test]
+fn a_marker_that_names_a_fixed_text_by_its_place_still_counts() {
+    for (key, in_record) in [
+        ("state(t.text)", false),
+        ("{ of: t, state: state(t.text) }", true),
+    ] {
+        let mut tasks = keyed(OPEN_OR_SENT, key);
+        store_by_place(&mut tasks, 1, 0, in_record);
+        let rows: Vec<_> = due(&mut tasks).into_keys().collect();
+        assert_eq!(rows, [Some(row_id(2))], "{key}");
+    }
+}
+
+/// The limit of such a marker: it says only the place. After an update of the
+/// pattern that moves the texts, it counts for the text that has its place now.
+/// This is so only for events that a server sent which named texts by place.
+#[test]
+fn a_marker_by_place_counts_for_another_text_after_an_update_that_moves_the_texts() {
+    let mut tasks = keyed(LATER, "state(t.text)");
+    // Both events were sent when the texts were "open" and "sent".
+    store_by_place(&mut tasks, 1, 0, false);
+    store_by_place(&mut tasks, 2, 1, false);
+    // "open" has the place 1 now, and "sent" has 2, so both are sent again.
+    assert_eq!(due(&mut tasks).len(), 2);
+    // The place 0 is that of "later", whose event is not sent for the first task.
+    tasks.insert(1, PUBLIC, "z", None);
+    let rows: Vec<_> = due(&mut tasks).into_keys().collect();
+    assert_eq!(rows, [Some(row_id(2))]);
 }
 
 #[test]
