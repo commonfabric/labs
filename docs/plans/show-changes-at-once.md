@@ -24,7 +24,7 @@ were made.
 | 2. Choices, ticks, new and removed rows | A tick changes the box, and the page still says "1 left, 0 done". "Edit" on a row waits | The row, the count, the list and the editor change at once |
 | 3. New rows with a time | The row appears with the answer | The row appears at once. Its time can change by some seconds with the answer |
 | 4. Handlers that read a whole list | "Clear completed" waits | It shows at once if the page holds the whole list |
-| 5. Long lists: Topics, chats | Almost everything waits | Steps 2 to 4 work for the rows that are shown |
+| 5. Long lists: Topics, chats | Almost everything waits | Steps 2 and 3 work for the rows that are shown |
 
 Only steps 1 and 2 together show a person something. A slow connection makes
 every step more visible. With the server nearby, they save one round trip and the
@@ -53,9 +53,9 @@ helps it.
    pending events run.
 
 For most pages the server decides cause 2 for the whole page and not for each
-view (`projected_only` in `demand.rs`). Every instance that is not the root of
-its space gets finished views only. That is each check list, Topics board and
-chat that somebody adds to a space. A root page does too if the pattern has one
+view (`projected_only` in `demand.rs`). Every instance that was not created as
+the root of its space gets finished views only. That is each check list, Topics
+board and chat that somebody adds to a space. A root page does too if the pattern has one
 private field per person, one computed link, title or image, or one trusted
 control.
 
@@ -69,11 +69,11 @@ already on the page.
 
 | What the handler needs | Controls | Shown at once after |
 | --- | ---: | --- |
-| Only fields of the page (all in Home, which checks who acts) | 17 | Step 2 |
+| Only fields of the page (all in Home, which checks who acts) | 17 | Step 2, if their part of the page is not a long list |
 | The row of the click, a new row, a removed row | 65 | Step 2 for a short list, step 5 for a long one |
 | The same, and the time | 9 | Step 3. With a random number: never |
 | A whole list (`find`, `filter`, `length`, `for`) | 93 | Step 4 for a short list, otherwise the answer |
-| A handler of the parent pattern | 6 | With the handler that it calls |
+| A handler of the parent pattern | 6 | Step 2 for a short list, step 5 for a long one |
 | Trusted, only for the owner, a file | 49 | Never. They keep the sign of step 0 |
 
 How many lists are short is not counted yet. The other 125 controls have a
@@ -93,8 +93,8 @@ once #11262 is merged.
 ### 1. Send the rows of a short list
 
 Module 30 specifies an _input hold_
-([REPLICA-8 to REPLICA-10](../specs/compiled-row-runtime/30-client-replica.md#holds)):
-the server sends the rows that a view reads, and the browser computes the view.
+([REPLICA-8 to REPLICA-10](../specs/compiled-row-runtime/30-client-replica.md#holds)).
+The server sends the rows that a view reads, and the browser computes the view.
 This step takes that part of module 30, without the copy on the device.
 
 The browser already computes each view for which the server sends no result, and
@@ -107,9 +107,9 @@ has to do these things:
   reason in `projected_only` is examined before it is narrowed. For example, a
   row can contain the source of a link that the person may not see.
 - **Send the rows of a list** if all of this holds:
-  - The person and the display may read every row and every field of the list
-    that the plan reads. `Admission::admits` decides this, as it does for the
-    rows of `prediction_rows`. If one row fails, the whole list stays a finished
+  - The person and the display may read every row of the list and all of its
+    fields, also a field that a row lacks. `Admission::admits` decides this, as
+    it does for the rows of `prediction_rows`. If one row fails, the whole list stays a finished
     view, because a count over the other rows would be wrong.
   - The list is short. The bound follows from the measurement of the drawing, and
     not from the number of bytes alone.
@@ -136,7 +136,8 @@ reading the whole list before longer lists are sent as rows.
 writes the row of the click, adds a row, or removes a shown row. "Is this row
 still in the list" and "who acts" are allowed, because the page knows both. That
 includes `if (s.items.includes(item)) s.selection = item`, which changes only
-this tab.
+this tab. The compiler and the verifier also allow a handler that the parent
+pattern passes in, if that handler itself is predicted.
 
 **Draw from the visible state.** Presence already works this way: the page is
 composed from a copy of its rows with the pending entries applied
@@ -212,7 +213,7 @@ fields, also for a field that the row lacks. The other steps send nothing new.
 
 A control can then show its result at once on one row and wait on another. What
 the server withholds may follow only from the plan, which names the fields that a
-handler can read, and from the stored labels. It never follows from a value: not
+handler can read, and from the stored labels. It never follows from a value that the person may not read: not
 from its kind, a `null`, its length, or the branch that the handler would take.
 Then a person learns only that there is something that they may not read. A
 proposed rule of the CFC specification accepts that. It is not ruled yet, and
