@@ -1357,8 +1357,19 @@ impl Live {
                         rejected(ReasonClass::Policy),
                         false,
                     ),
-                    (Ok((mut overlay, _, _)), Some((view, _))) => {
+                    (Ok((mut overlay, _, effects)), Some((view, _))) => {
                         let id = view.branch_id;
+                        // A file names its uploader in its label, so most files need a
+                        // class of their own. The branch and the main line share the
+                        // numbers of the classes.
+                        if !effects.staged_labels.is_empty() {
+                            let store = self.core.row_writer()?;
+                            record_classes(store, &effects.staged_labels)?;
+                            let labels = LabelStore::open(store)?;
+                            if let Some(engine) = &mut self.engine {
+                                engine.paused().replace_labels(labels);
+                            }
+                        }
                         // Contextual rows move into the branch log below. Session
                         // edits have already been removed from the overlay.
                         let writes_rows =
@@ -3644,10 +3655,6 @@ impl Execution<'_> {
         let stage = |shape: &commonfabric_core_kernel::FactoredLabel| {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
-            }
-            // Branches record rows without installing staged classes.
-            if installed.branch.is_some() {
-                return Err(ReasonClass::Policy);
             }
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
