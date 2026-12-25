@@ -9894,3 +9894,102 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+/// Does the same as `profile_root_pages` for an instance that somebody added.
+#[tokio::test]
+#[ignore = "a profile and not a check"]
+async fn profile_added_pages() {
+    let setting =
+        |name: &str, default: usize| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    let source = r#"
+import { handler, pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Task { title: string; mark: number }
+interface Link { task: Task; note: string; mark: number }
+interface State {
+  tasks: Default<Task[], []>;
+  links: Default<Link[], []>;
+  presses: Default<number, 0>;
+}
+const start = handler<void, State>((_, s) => {
+  for (let n = 0; n < 20; n += 1) s.tasks.push({ title: `t${n}`, mark: 0 });
+});
+const link = handler<void, State>((_, s) => {
+  for (const task of s.tasks) s.links.push({ task, note: task.title, mark: 0 });
+});
+const fill = handler<void, State>((_, s) => {
+  s.presses += 1;
+  for (let n = 0; n < 100; n += 1) s.tasks.push({ title: `more ${s.presses} ${n}`, mark: 0 });
+});
+const editLink = handler<void, State>((_, s) => {
+  const link = s.links.find((link) => link.note === "t1");
+  if (link) link.mark += 1;
+});
+const other = handler<void, State>((_, s) => { s.presses += 1; });
+export const Page = pattern((s: PatternState<State>) => ({
+  start: start(s), link: link(s), fill: fill(s), editLink: editLink(s), other: other(s),
+  [UI]: <div>
+    {s.links.slice(0, 20).map((link) => <p>{link.note} {link.mark} {link.task.title} {link.task.mark}</p>)}
+  </div>
+}));
+"#;
+    let (rows, count) = (
+        setting("PROFILE_ROWS", 10_000),
+        setting("PROFILE_PAGES", 50),
+    );
+    let one = setting("PROFILE_ONE_PERSON", 0) == 1;
+    let (_dir, server, mut owner, [near, ..]) = three_spaces().await;
+    for member in 3..=50 {
+        let grant = SpaceVerb::Grant(person(member), Role::Reader);
+        commit(&mut owner, near, 100 + member, grant).await;
+    }
+    let lock = pattern(&mut owner, near, source, 1).await;
+    let app = instance(&mut owner, near, &lock, 2, &[]).await;
+    // Describing the instance is no part of a press.
+    let mut verbs = std::collections::BTreeMap::new();
+    for name in ["start", "link", "fill", "editLink", "other"] {
+        verbs.insert(name, unit_event(&mut owner, app, name, 9).await);
+    }
+    let mut events = 0_u32;
+    let mut press = async |owner: &mut Socket, name: &str| {
+        events += 1;
+        let mut event = verbs[name].clone();
+        event.client_event_id = vec![77; 32];
+        event.client_event_id[..4].copy_from_slice(&events.to_le_bytes());
+        let reply = invoke_when_free(owner, event).await;
+        assert_eq!(result(&reply), &Value::Unit);
+    };
+    press(&mut owner, "start").await;
+    press(&mut owner, "link").await;
+    for _ in 0..rows / 100 {
+        press(&mut owner, "fill").await;
+    }
+    let mut viewers = Vec::new();
+    for n in 1..=count {
+        let member = if one { 1 } else { 1 + (n % 50) as u8 };
+        let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), member).await;
+        let view = lock.views.active["entry#Page.[UI]"];
+        shows(
+            open_view(&mut tab, subscription(app.0, app.1, view)).await,
+            "t1",
+        );
+        viewers.push(tab);
+    }
+    for name in ["other", "editLink"] {
+        println!("PHASE {name}");
+        let began = std::time::Instant::now();
+        let mut presses = 0;
+        while began.elapsed().as_secs() < 20 {
+            press(&mut owner, name).await;
+            presses += 1;
+            if name == "editLink" {
+                for viewer in &mut viewers {
+                    socket::receive(viewer).await;
+                }
+            }
+        }
+        let each = began.elapsed().as_secs_f64() * 1000.0 / f64::from(presses);
+        println!("RESULT added {name}: {rows} rows, {count} pages, {each:.1} ms for a press");
+    }
+    drop(viewers);
+    server.stop().await;
+}
