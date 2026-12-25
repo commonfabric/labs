@@ -1554,27 +1554,6 @@ fn carries(message: &ServerMessage, part: &str) -> bool {
     sent.windows(part.len()).any(|bytes| bytes == part)
 }
 
-/// The texts in a message, for the report of a failure.
-fn texts_of(message: &ServerMessage) -> Vec<String> {
-    let bytes = message.encode().unwrap();
-    let mut texts = vec![String::new()];
-    let mut at = 0;
-    while at < bytes.len() {
-        match bytes[at..] {
-            [ch @ b' '..=b'~', 0, ..] => {
-                texts.last_mut().unwrap().push(ch.into());
-                at += 2;
-            }
-            _ => {
-                texts.push(String::new());
-                at += 1;
-            }
-        }
-    }
-    texts.retain(|text| text.len() > 3);
-    texts
-}
-
 /// What the page shows for each name, or why the server does not open it.
 fn private_texts(reply: &ServerMessage) -> String {
     if let ServerMessage::Refusal(refusal) = reply {
@@ -1909,7 +1888,8 @@ export const Page = pattern((s:PatternState<State>)=>{
         [UI]:<ul>
             <li>{"open "+(isUnavailable(s.open) ? "withheld" : tell(s.open))}</li>
             <li>{s.told}</li>
-            <li>{pending ? "waits" : s.sent}</li>
+            <li>{s.sent}</li>
+            <li>{pending ? "waits" : "done"}</li>
             <button onClick={note(s)}>Note</button>
         </ul>
     };
@@ -1937,10 +1917,9 @@ async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
         assert!(carries(&frame, &page), "{page}: {frame:?}");
         let limit = std::time::Duration::from_secs(8);
         while !carries(&frame, &sent) {
-            let last = texts_of(&frame);
-            assert!(!carries(&frame, "sent "), "{page}: {last:?}");
+            assert!(!carries(&frame, "sent "), "{page}: {frame:?}");
             let next = tokio::time::timeout(limit, socket::receive(&mut tab)).await;
-            frame = next.unwrap_or_else(|_| panic!("{page}: the rule sends no event: {last:?}"));
+            frame = next.unwrap_or_else(|_| panic!("{page}: the page does not show {sent}"));
         }
 
         let call = unit_event(&mut member, app, "note", n).await;
@@ -1964,74 +1943,6 @@ async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
         }
     }
     server.stop().await;
-}
-
-/// Temporary: which results of a rule reach a page that is open.
-#[tokio::test]
-async fn results_of_a_rule_reach_an_open_page() {
-    const PAGE: &str = r#"
-import {handler,isUnavailable,once,pattern,type Default,type PatternState,type PerUser,type Wish,UI} from "@commonfabric/pattern-language";
-type State = {WISHES
-    n:Default<number,0>;
-    sent:PerUser<Default<string,"nothing">>;
-};
-const keep = handler<{text:string},State>(({text},s)=>{ s.sent="sent "+text; COUNT });
-const bump = handler<{},State>((_,s)=>{ s.n=s.n+1; });
-export const Page = pattern((s:PatternState<State>)=>{
-    const send = keep(s);
-    const {pending} = once<PerUser<boolean>>(send, {text:TEXT});
-    return {
-        send, bump:bump(s),
-        [UI]:<ul><li>{`n ${s.n}`}</li><li>{pending ? "waits" : s.sent}</li>BUTTON</ul>
-    };
-});
-"#;
-    let mut report = vec![];
-    for (name, wishes, count, sent, button) in [
-        ("bare", "", "", r#""plain""#, ""),
-        ("shared", "", "s.n=s.n+1;", r#""plain""#, ""),
-        (
-            "button",
-            "",
-            "",
-            r#""plain""#,
-            "<button onClick={bump(s)}>Bump</button>",
-        ),
-        (
-            "wish",
-            r#"open?:Wish<string,"space","open">;"#,
-            "",
-            r#"(isUnavailable(s.open) ? "gone" : s.open ?? "none")"#,
-            "",
-        ),
-    ] {
-        let page = PAGE
-            .replace("WISHES", wishes)
-            .replace("COUNT", count)
-            .replace("TEXT", sent)
-            .replace("BUTTON", button);
-        let dir = tempfile::tempdir().unwrap();
-        let server = Server::start(dir.path(), 99).await;
-        let texts = PrivateTexts::empty(&server, &page).await;
-        let mut owner = server.connect(1).await;
-        let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
-        let first = open_view(&mut tab, texts.view()).await;
-        report.push(format!("{name}: first {:?}", texts_of(&first)));
-        for round in 0..2 {
-            let limit = std::time::Duration::from_secs(2);
-            while let Ok(next) = tokio::time::timeout(limit, socket::receive(&mut tab)).await {
-                report.push(format!("{name}: then {:?}", texts_of(&next)));
-            }
-            let again = open(&server, 2, texts.app, &texts.page).await;
-            report.push(format!("{name}: again {:?}", texts_of(&again)));
-            if round == 0 {
-                let bump = unit_event(&mut owner, texts.app, "bump", 90).await;
-                invoke(&mut owner, bump).await;
-            }
-        }
-        server.stop().await;
-    }
-    panic!("{report:#?}");
 }
 
 /// The handler gets the whole state, so its call carries the wish.

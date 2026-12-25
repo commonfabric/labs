@@ -169,15 +169,6 @@ impl Live {
             }
         };
         reading.attach(self, world);
-        eprintln!(
-            "DIAG root: {}",
-            match &reading.found {
-                Found::Open => "open".into(),
-                Found::Nothing => "nothing".into(),
-                Found::Exports(_) => "exports".into(),
-                Found::Failed(class) => format!("failed {class:?}"),
-            }
-        );
         reading
     }
 
