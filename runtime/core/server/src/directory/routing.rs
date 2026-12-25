@@ -4515,6 +4515,7 @@ impl Shared {
                 };
                 let stage = read.as_ref().map(|_| StageGuard::begin(id, peer, live));
                 let mut refused = None;
+                let mut repeats = false;
                 let mut turn = |slot: &mut SpaceSlot, message, permit: &mut Option<WritePermit>| {
                     slot.update(|live| {
                         live.engine_turn(
@@ -4524,6 +4525,7 @@ impl Shared {
                             &self.policy,
                             permit,
                             &mut refused,
+                            &mut repeats,
                         )
                     })
                 };
@@ -4577,6 +4579,9 @@ impl Shared {
                 }
                 if let Some(refusal) = refused {
                     return peer.refuse_permit(&request, refusal);
+                }
+                if repeats && let Request::View(ClientMessage::Event(event), _) = &request {
+                    peer.await_repeat(&admission, id, &event.client_event_id);
                 }
                 return Ok(());
             }

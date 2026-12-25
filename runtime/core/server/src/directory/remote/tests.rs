@@ -1793,12 +1793,14 @@ async fn a_page_keeps_its_rows_while_another_space_cannot_open() -> HostResult<(
     let ada = host.open(&client, 5, NAMED).await?;
     let set = host.event("rename", Argument::Text("Ben".into()), 2);
     committed(host.settle(&mut client, set).await?);
-    let ben = std::mem::replace(&mut host.place, people);
+    let ben = host.open(&client, 6, NAMED).await?;
+    let eve = std::mem::replace(&mut host.place, people);
     for (place, id) in [(&ada, 3), (&ben, 4)] {
         let link = host.link("addProfile", place.home, place.people, id);
         committed(host.settle(&mut client, link).await?);
     }
     host.obstruct(ben.home).await?;
+    host.obstruct(eve.home).await?;
 
     let mut viewer = host.connect();
     let shown = host.subscribe(&mut viewer, "names").await?;
@@ -1808,15 +1810,21 @@ async fn a_page_keeps_its_rows_while_another_space_cannot_open() -> HostResult<(
     assert!(shown.contains(&"Ada".into()), "{shown:?}");
     assert!(shown.contains(&"syncing".into()), "{shown:?}");
 
-    // An event that names something there waits, and the session's later events
-    // wait behind it (SERVER-21). An event of another session does not.
-    let name = host.link("addProfile", ben.home, ben.people, 5);
+    // This space has a reference to Ben's instance already.
+    let again = host.link("addProfile", ben.home, ben.people, 7);
+    committed(host.settle(&mut client, again).await?);
+
+    // An event that gives the address of an instance that is new to this space
+    // waits, and the session's later events wait behind it (SERVER-21). An event
+    // of another session does not.
+    let name = host.link("addProfile", eve.home, eve.people, 5);
     let outcome = host.settle(&mut client, name.clone()).await?;
     assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
     let mut other = host.connect();
     host.commit(&mut other, host.sign("hello", 6)).await?;
 
     host.repair(ben.home)?;
+    host.repair(eve.home)?;
     viewer.shows("Ben").await?;
     host.commit(&mut client, name).await?;
     Ok(())
@@ -2215,5 +2223,73 @@ async fn a_file_here_that_another_server_names_follows_the_label_it_states() -> 
     host.peers.answer(RemoteLookup::Unavailable);
     let fetched = fetch().await?;
     assert!(matches!(fetched, Fetched::Unavailable), "{fetched:?}");
+    Ok(())
+}
+
+/// A page with a shared text, whose events the page engine runs. Only `greet`
+/// reads the profile.
+const NOTEBOOK: &str = r#"
+import {pattern, handler, UI, type PatternState, type InstanceRef, type Default, type Text,
+    type PerUser, type MaxConfidentiality, type CurrentPrincipal}
+    from "@commonfabric/pattern-language";
+type Private = readonly [{type:"https://commonfabric.org/cfc/atom/User";
+    subject:CurrentPrincipal}];
+type Entry = {profile:InstanceRef<{name:string}>};
+type State = {body:Default<Text,"">; profile?:InstanceRef<{name:string}>;
+    presses:Default<number,0>;
+    greeting:PerUser<MaxConfidentiality<Default<string,"none">,Private>>};
+const follow = handler<Entry,State>(({profile},s)=>{s.profile=profile;});
+const greet = handler<void,State>((_,s)=>{s.greeting=s.profile?.name ?? "nobody";});
+const count = handler<void,State>((_,s)=>{s.presses+=1;});
+export default pattern((s:PatternState<State>)=>({
+    follow:follow(s), greeting:s.greeting, presses:s.presses,
+    [UI]:<main><cf-code-editor $value={s.body}/><button onClick={greet(s)}>Greet</button>
+        <button onClick={count(s)}>Count</button><p>{s.presses}</p></main>
+}));
+"#;
+
+impl Host {
+    /// Opens the page of the pattern in a browser session of its own.
+    async fn open_page(&self) -> HostResult<Client> {
+        let mut browser = self.browse();
+        let page = crate::http::web_view(self.plan.verified().executable()).unwrap();
+        self.request(&browser, page).await?;
+        let first = browser.next().await;
+        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        Ok(browser)
+    }
+}
+
+/// Whether an event of a page or a call of a verb committed.
+fn saved(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::Committed { .. } => true,
+        Outcome::Receipt(receipt) => {
+            matches!(receipt.disposition, Disposition::Committed { .. })
+        }
+        _ => false,
+    }
+}
+
+/// SERVER-21. A press on a page waits while another request uses the space that
+/// its handler reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_beside_a_shared_text_waits_for_a_space_in_use() -> HostResult<()> {
+    let mut host = Host::with(NOTEBOOK, RemoteLookup::Refused).await?;
+    host.peers.alone.store(true, Ordering::Relaxed);
+    let mut client = host.connect();
+    let notebook = host.open(&client, 4, PROFILE).await?;
+    let profile = std::mem::replace(&mut host.place, notebook);
+    let follow = host.link("follow", profile.home, profile.people, 1);
+    committed(host.settle(&mut client, follow).await?);
+
+    let mut browser = host.open_page().await?;
+    let greet = host.action("greet", 2);
+    let held = host.directory.shared.turn(profile.home).await?;
+    let outcome = host.settle(&mut browser, greet.clone()).await?;
+    assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+    drop(held);
+    let outcome = host.settle(&mut browser, greet).await?;
+    assert!(saved(&outcome), "{outcome:?}");
     Ok(())
 }

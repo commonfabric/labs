@@ -2888,7 +2888,18 @@ impl Execution<'_> {
                             target.is_some()
                                 || !edges.contains(&(id, interface))
                                 || labels.is_public(&audience)
-                        })
+                        });
+                    // While the other space is closed, a handler can store a
+                    // reference that this space has already, or not use it.
+                    let stored = edges.contains(&(id, interface))
+                        && self.foreign_instance(&BTreeMap::new(), id).is_some();
+                    if projected.is_none()
+                        && stored
+                        && live.withhold(&mut host.world, plan, (id, interface, audience), target)
+                    {
+                        continue;
+                    }
+                    let projected = projected
                         .ok_or_else(|| live.unprojected(target))
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {

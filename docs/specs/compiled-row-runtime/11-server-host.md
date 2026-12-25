@@ -437,16 +437,19 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   connection closes, and the client connects again and gets its other spaces
   back (SERVER-65). A page that shows a value of a fenced space shows the rest
   of itself, and that value reads as syncing until the space reopens. A client
-  sends an event again later if its handler reads such a value, or if its
-  argument names an instance there: it gets `busy` with the delay of SERVER-65.
-  The other events run, in the order of SERVER-21. The same holds for what a
-  pattern wishes for from a fenced home (LANG-114). A subscription to a view
-  that can show nothing without that home gets `busy` too, and the client
-  subscribes again later. An event that already has an outcome gets it at once.
-  An event of a `once` call waits for a home that it reads, also while the
-  server parks its space or restarts (VIEW-95). A call from another space whose
-  verb reads the home of the person who made it waits, and continues when that
-  home has reopened. All of this is for a home on the same server.
+  sends an event again later if its handler reads such a value: it gets `busy`
+  with the delay of SERVER-65. So does an event whose argument gives the address
+  of an instance there that the event's own space has not stored yet, because
+  the server cannot check that the instance exists. The other events run, in the
+  order of SERVER-21, also one that stores a reference which its space already
+  has to an instance in the fenced space. The same holds for what a pattern
+  wishes for from a fenced home (LANG-114). A subscription to a view that can
+  show nothing without that home gets `busy` too, and the client subscribes
+  again later. An event that already has an outcome gets it at once. An event of
+  a `once` call waits for a home that it reads, also while the server parks its
+  space or restarts (VIEW-95). A call from another space whose verb reads the
+  home of the person who made it waits, and continues when that home has
+  reopened. All of this is for a home on the same server.
 - **SERVER-64.** A fenced space reopens only through the recovery checks that
   a start of the server runs. If they fail, the space stays fenced. The first
   attempt comes 250 milliseconds after the failure. Each further failure
@@ -798,14 +801,15 @@ relies on are taken outside the code they measure:
   a space whose database file cannot be opened. It is told to try again, and
   keeps its other spaces. Twenty sessions that ask for it cause one attempt for
   each delay. A page that lists a value of that space with others shows the
-  others, and shows that value when the space has reopened. A page offers to
-  make something where the person's home has none. While the home cannot be
-  opened, the page offers nothing, the event that would make it gets `busy`, and
-  an event that does not read the home commits. After the home has reopened, the
-  same event finds what the home has and makes nothing. An event of a `once`
-  call that reads the home is sent then, with nobody connected in between. A
-  call from another space whose verb reads the caller's home gets its outcome
-  then too, without being sent again.
+  others, and shows that value when the space has reopened. An event that stores
+  a reference to an instance there commits meanwhile, and one that reads a value
+  there gets `busy`. A page offers to make something where the person's home has
+  none. While the home cannot be opened, the page offers nothing, the event that
+  would make it gets `busy`, and an event that does not read the home commits.
+  After the home has reopened, the same event finds what the home has and makes
+  nothing. An event of a `once` call that reads the home is sent then, with
+  nobody connected in between. A call from another space whose verb reads the
+  caller's home gets its outcome then too, without being sent again.
 
 ## Interfaces to other modules
 
