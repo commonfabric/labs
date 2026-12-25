@@ -332,6 +332,38 @@ fn an_assignment_is_refused_where_its_value_is_used() {
     }
 }
 
+/// The last expression of a function can be a change. The function gives no
+/// value then, and only a caller that needs one is refused.
+#[test]
+fn a_function_can_end_with_a_change() {
+    let state = "s: PatternState<State>";
+    for helpers in [
+        format!("const act = ({state}) => s.visible = 3;"),
+        format!("const act = ({state}) => {{ s.visible = 3; }};"),
+        format!(
+            "const act = ({state}) => {{ return void_(s); }}; const void_ = ({state}) => {{ s.visible = 3; }};"
+        ),
+        format!(
+            "const act = ({state}) => set(s, 3); const set = ({state}, n: number) => s.visible = n;"
+        ),
+        format!(
+            "const act = ({state}) => {{ if (s.gate) return set(s); s.visible = 1; }}; const set = ({state}) => {{ s.visible = 3; }};"
+        ),
+    ] {
+        accepted(&handler_with(&helpers, "act(s);"));
+        accepted(&handler_with(&helpers, "return act(s);"));
+        accepted(&handler_with(
+            &helpers,
+            "if (s.gate) return act(s);\ns.out = 'a';",
+        ));
+    }
+    let set = format!("const set = ({state}) => s.visible = 3;");
+    let d = refused(&handler_with(&set, "s.visible = set(s);"), "PLAN-61");
+    assert!(d.message.contains("gives no value here"), "{d:?}");
+    let d = refused(&handler("if (s.gate) return 3;\nreturn 4;"), "PLAN-61");
+    assert!(d.message.contains("only in its last statement"), "{d:?}");
+}
+
 /// Each body runs for a row of the collection that it can remove.
 #[test]
 fn a_case_carries_a_removal_only_to_the_code_that_follows_it() {

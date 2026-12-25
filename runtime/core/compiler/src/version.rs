@@ -48,6 +48,7 @@ const PLAN_CHANGES: &[&str] = &[
     "Casing follows Unicode 18.",
     "A name in the lock keeps every character of an identifier.",
     "A handler can add to one list in several places.",
+    "A function can end with an assignment, and with a call that gives no value.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

@@ -87,6 +87,12 @@ impl Binding {
     }
 }
 
+const NO_VALUE: &str = "This function ends with a change and gives no value here. Return the \
+                        value in a statement after the change, as in \
+                        `(s) => { s.count = 3; return s.count; }`";
+const VALUE_IN_BRANCH: &str = "A handler returns a value only in its last statement. Keep the \
+                               value in a `let` and return it there, or write `return;`";
+
 #[derive(Clone)]
 pub(super) struct Frame {
     pub file: String,
@@ -1936,8 +1942,7 @@ impl<'a> Lower<'a, '_> {
                 ) {
                     return self.intrinsic(f, c);
                 }
-                self.call(f, c)?
-                    .ok_or_else(|| f.fail("expected a value from helper"))
+                self.call(f, c)?.ok_or_else(|| f.fail(NO_VALUE))
             }
             Expression::Identifier(id) => {
                 if let Some(key) = self.graph.target(&f.file, id)
@@ -2967,7 +2972,10 @@ impl<'a> Lower<'a, '_> {
                 + flow::TRACE_ENTRY_WORK * inner.branch.len(),
         )?;
         if let Ty::Function(_, ret, _) = signature
-            && !matches!(ret.as_ref(), Ty::Void | Ty::Undefined)
+            && !matches!(
+                ret.as_ref(),
+                Ty::Void | Ty::Undefined | Ty::Map(..) | Ty::Set(_)
+            )
         {
             inner.returns = Some(self.scalar(ret)?);
         }
@@ -3042,26 +3050,71 @@ impl<'a> Lower<'a, '_> {
         if body.expression
             && let [Statement::ExpressionStatement(st)] = body.body.statements.as_slice()
         {
-            if let Expression::CallExpression(c) = st.expression.get_inner_expression()
-                && self.graph.writes(&f.file, c)
-            {
-                self.action(f, &st.expression)?;
-                return Ok(None);
-            }
             let v = if let Some(ty) = f.returns
                 && self.returns_null(ty, &st.expression)
             {
-                self.expected(f, &st.expression, ty)?
+                Some(self.expected(f, &st.expression, ty)?)
             } else {
-                self.expr(f, &st.expression)?
+                self.last_value(f, &st.expression)?
             };
-            f.block.exit = Exit::Return { value: Some(v.id) };
-            return Ok(Some(v));
+            if let Some(v) = &v {
+                f.block.exit = Exit::Return { value: Some(v.id) };
+            }
+            return Ok(v);
         }
         match self.last_statements(f, &body.body.statements, true)? {
             Some(result) => Ok(result),
             None => self.end(f),
         }
+    }
+
+    /// Lowers the expression that a function without a declared result ends
+    /// with. Gives no value where the expression only acts, as in
+    /// `(_, s) => reset(s)`.
+    fn last_value(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Option<Value>> {
+        if self.only_acts(f, e)? {
+            self.action(f, e)?;
+            return Ok(None);
+        }
+        if let Expression::CallExpression(c) = e.get_inner_expression()
+            && let Ty::Function(..) | Ty::Generic(..) = self.graph.operation(&f.file, c)?
+        {
+            // The last expression of the callee can be one that only acts.
+            return self.call(f, c);
+        }
+        self.expr(f, e).map(Some)
+    }
+
+    /// Whether `e` acts and has no value here: an assignment, a change of stored
+    /// data, a `Map` or a `Set`, an event, or a call of a function without a
+    /// result.
+    fn only_acts(&self, f: &Frame, e: &Expression) -> Result<bool> {
+        Ok(match e.get_inner_expression() {
+            Expression::AssignmentExpression(_) | Expression::UpdateExpression(_) => true,
+            Expression::SequenceExpression(steps) => match steps.expressions.last() {
+                Some(last) => self.only_acts(f, last)?,
+                None => false,
+            },
+            Expression::CallExpression(c) => match self.graph.operation(&f.file, c)? {
+                Ty::Verb(_) => true,
+                Ty::Author(name) if name == "fetch" => true,
+                Ty::Function(_, result, _) => matches!(**result, Ty::Void | Ty::Undefined),
+                Ty::Generic(_) => matches!(
+                    self.graph.checked(&f.file, c.span)?,
+                    Ty::Void | Ty::Undefined
+                ),
+                // These give a value, such as the length after a `push`.
+                Ty::Method(of, _) if matches!(**of, Ty::Array(_, crate::types::Mode::Mutable)) => {
+                    false
+                }
+                Ty::Method(of, name) => match (&**of, name.as_str()) {
+                    (Ty::Map(..), "set") | (Ty::Set(_), "add") | (Ty::Array(..), "forEach") => true,
+                    _ => self.graph.writes(&f.file, c),
+                },
+                _ => self.graph.writes(&f.file, c),
+            },
+            _ => false,
+        })
     }
 
     /// Lowers statements of a function outside its branches. Gives the result
@@ -3078,14 +3131,16 @@ impl<'a> Lower<'a, '_> {
             let result = match st {
                 Statement::BlockStatement(b) => self.last_statements(f, &b.body, last)?,
                 Statement::ReturnStatement(r) => Some(if let Some(e) = &r.argument {
-                    let mut v = if let Some(ty) = f.returns {
-                        self.expected(f, e, ty)?
+                    let v = if let Some(ty) = f.returns {
+                        Some(self.expected(f, e, ty)?)
                     } else {
-                        self.expr(f, e)?
+                        self.last_value(f, e)?
                     };
-                    v.allocations.merge(&f.return_allocations);
-                    f.block.exit = Exit::Return { value: Some(v.id) };
-                    Some(v)
+                    v.map(|mut v| {
+                        v.allocations.merge(&f.return_allocations);
+                        f.block.exit = Exit::Return { value: Some(v.id) };
+                        v
+                    })
                 } else {
                     self.end(f)?
                 }),
@@ -3217,6 +3272,17 @@ impl<'a> Lower<'a, '_> {
             Statement::ExpressionStatement(st) => self.action(f, &st.expression),
             Statement::BlockStatement(b) => self.statements(f, &b.body),
             Statement::ReturnStatement(r) if r.argument.is_none() && !f.path.is_empty() => {
+                f.block.exit = Exit::Return { value: None };
+                Ok(())
+            }
+            Statement::ReturnStatement(r)
+                if !f.path.is_empty()
+                    && let Some(e) = &r.argument =>
+            {
+                if !self.only_acts(f, e)? {
+                    return Err(self.plan_error(&f.file, r.span, VALUE_IN_BRANCH));
+                }
+                self.action(f, e)?;
                 f.block.exit = Exit::Return { value: None };
                 Ok(())
             }

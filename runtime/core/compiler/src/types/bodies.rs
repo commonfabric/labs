@@ -504,6 +504,7 @@ impl<'a> Checker<'a, '_> {
         // An inline reducer returns its accumulator to the next iteration
         // within the same function.
         if result.contains_local_collection()
+            && !(expression && self.changes_collection(body))
             && !self
                 .inline_reducer
                 .is_some_and(|reducer| std::ptr::eq(reducer, body))
@@ -518,6 +519,26 @@ impl<'a> Checker<'a, '_> {
             ),
             write,
         ))
+    }
+    /// Whether a function changes a `Map` or a `Set` in its only expression, as
+    /// in `(n) => seen.add(n)`. JavaScript returns the collection, and the
+    /// lowering gives no value for it.
+    fn changes_collection(&self, body: &FunctionBody) -> bool {
+        let [Statement::ExpressionStatement(st)] = body.statements.as_slice() else {
+            return false;
+        };
+        let Expression::CallExpression(c) = st.expression.get_inner_expression() else {
+            return false;
+        };
+        let place = (self.file.clone(), c.span.start, c.span.end);
+        match self.facts.calls.get(&place).map(|(_, called, _)| called) {
+            Some(T::Function(..)) => true,
+            Some(T::Method(of, name)) => matches!(
+                (&**of, name.as_str()),
+                (T::Map(..), "set") | (T::Set(_), "add")
+            ),
+            _ => false,
+        }
     }
     fn block(
         &mut self,
