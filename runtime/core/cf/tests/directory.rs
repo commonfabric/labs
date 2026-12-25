@@ -3035,6 +3035,14 @@ fn work(s: &Server, kind: &str, step: impl FnOnce()) -> Vec<Value> {
         .collect()
 }
 
+/// Waits until the work log has the line of every event that the space of
+/// `instance` has answered. The server writes that line when the event's turn
+/// ends, which can be after the answer. A read takes a later turn.
+fn logged(s: &Server, instance: &str) {
+    let (space, _) = instance.rsplit_once('/').unwrap();
+    s.ok(&["read", &format!("{space}/~space/lineages")]);
+}
+
 /// The rows the space's reader read for requests of one kind among the
 /// requests `step` made.
 fn rows_read(s: &Server, kind: &str, step: impl FnOnce()) -> u64 {
@@ -3083,7 +3091,10 @@ fn a_request_reads_only_the_relations_it_names() {
             &s.origin.replace("ws://", "cf://"),
         );
         let note = format!("at {size}");
-        let event = rows_read(&s, "event", || rename(&s, &app, &note));
+        let event = rows_read(&s, "event", || {
+            rename(&s, &app, &note);
+            logged(&s, &app);
+        });
         let mut value = Value::Null;
         let scalar = rows_read(&s, "subscribe", || value = read(&s, &app, "note"));
         assert_eq!(value, json!(note));
@@ -4528,8 +4539,10 @@ fn an_append_reads_the_same_at_any_store_size_and_keeps_the_order() {
             stored.extend(next);
         }
         let last = vec![format!("at{size}")];
+        logged(&s, &address(&s));
         measured.push(rows_read(&s, "event", || {
-            committed(&s, "fill", json!({"0": last}))
+            committed(&s, "fill", json!({"0": last}));
+            logged(&s, &address(&s));
         }));
         stored.extend(last);
     }
@@ -4586,6 +4599,7 @@ fn a_checked_read_loads_every_relation_and_answers_the_same() {
     let rows = rows_read(&s, "event", || {
         let reply = call(&s, &format!("{app}/rename"), json!({"0":"checked"}));
         assert_eq!(reply["status"], "committed");
+        logged(&s, &app);
     });
     assert!(rows >= 1000, "the full handler projection read {rows} rows");
     assert_eq!(read("note"), "checked");
@@ -4633,16 +4647,16 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
             let reply = call(&s, &format!("{app}/fill"), titles(500, 8));
             assert_eq!(reply["status"], "committed", "{reply}");
         }
-        // The first event after the fill loads the pages an event of this
-        // kind touches into the writer's cache.
-        rename(&format!("near {size}"));
         let events = work(&s, "event", || {
-            for n in 0..8 {
+            for n in 0..9 {
                 rename(&format!("{n} at {size}"));
             }
+            logged(&s, &app);
         });
-        assert_eq!(events.len(), 8, "{events:?}");
-        measured.push(events.iter().map(writer).collect::<Vec<_>>());
+        assert_eq!(events.len(), 9, "{events:?}");
+        // The first event after the fill loads the pages an event of this
+        // kind touches into the writer's cache.
+        measured.push(events[1..].iter().map(writer).collect::<Vec<_>>());
     }
     let stated = "(rows read, pages read, syncs, syncs of a new log's header) on the writer \
         for each of eight events at 500 rows, then at 3,000";
@@ -4658,13 +4672,15 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     // its own. The event after it gives up the rest of its block and its
     // claim, so it syncs a reservation and a claim before its commit. The
     // event after that syncs once again.
-    s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
     let events = work(&s, "event", || {
+        s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
         rename("after the grant");
         rename("and after that");
+        logged(&s, &app);
     });
-    let syncs = events.iter().map(|e| writer(e).2).collect::<Vec<_>>();
-    assert_eq!(syncs, [3, 1], "{events:?}");
+    assert_eq!(events.len(), 3, "{events:?}");
+    let renames = events[1..].iter().map(|e| writer(e).2);
+    assert_eq!(renames.collect::<Vec<_>>(), [3, 1], "{events:?}");
 }
 
 fn unified_server() -> Server {

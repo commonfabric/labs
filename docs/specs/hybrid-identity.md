@@ -206,8 +206,9 @@ digits instead (`runtime/core/cf/src/keys.rs`).
 
 The identity package carries an identity as its key pair `MLDSA65`. The key
 pair's public key is the ML-DSA-65 key, and its private key is the seed, not ξ.
-Whatever keeps a seed keeps it as bytes, since ML-DSA has no non-extractable
-WebCrypto form.
+Whatever keeps a seed keeps it as bytes. A browser whose WebCrypto has ML-DSA-65
+can hold a device's key without giving out its seed
+([IDENT-10](compiled-row-runtime/22-identity-and-delegation.md#representing-a-principal)).
 
 ## Test vectors
 
