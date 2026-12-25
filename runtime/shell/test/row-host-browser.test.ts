@@ -625,11 +625,14 @@ async function drive(page: Page) {
           encodeControl({ kind: "closing", reason: "authority" }),
         );
         const unconfirmed = () => page.evaluate(() => host.unconfirmed);
+        const told = () => page.evaluate(() => host.connections.splice(0));
         let live = await withhold(6);
         live.send(authority);
         live.close();
         await endedAs("first", "ended authority");
         expect(await unconfirmed()).toBe(0);
+        // An end is not a lost connection.
+        expect(await told()).toEqual([]);
         await mount("first");
         await counter("first", 7).waitFor();
 
@@ -643,6 +646,7 @@ async function drive(page: Page) {
         live.close();
         await endedAs("first", "failed");
         expect(await unconfirmed()).toBe(0);
+        expect(await told()).toEqual([["first", false]]);
         // The view reports why it could not move before it opens again.
         expect(await page.evaluate(() => host.errors.splice(0))).toHaveLength(
           1,
