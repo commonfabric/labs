@@ -86,7 +86,7 @@ impl Evaluator<'_> {
         counts: &mut EvalCounters,
         mut done: impl FnMut(Id, Result<TimedLabel, (Refusal, &EvalCounters)>, &mut LabelDictionary),
     ) -> Result<(), Refusal> {
-        let public = labels.public();
+        let public = labels.observed_public();
         let mut read = Read {
             evaluator: self,
             observation: public.clone(),
@@ -109,7 +109,7 @@ impl Evaluator<'_> {
         let list = self.world.rows.range(RowKey::start(steps.relation)..);
         let list = list.take_while(|(key, _)| key.relation == steps.relation);
         let list = list.filter(|(key, _)| self.in_scope(key));
-        let mut shares = Shares::new(&shared, read.labels)?;
+        let mut shares = Shares::new(&read.computed(), read.labels)?;
         let mut list = list
             .map(|(key, row)| Ok((shares.add(&row.existence, read.labels)?, key, row)))
             .collect::<Result<Vec<_>, _>>()?;
@@ -130,7 +130,7 @@ impl Evaluator<'_> {
             });
             left -= share - read.fuel.remaining();
             match result.map_err(|refusal| read.refused(refusal)) {
-                Ok(()) => done(key.id, Ok(read.observation.clone()), read.labels),
+                Ok(()) => done(key.id, Ok(read.computed()), read.labels),
                 Err(refusal) => done(key.id, Err((refusal, &*read.counts)), read.labels),
             }
         }

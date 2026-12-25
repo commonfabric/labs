@@ -89,7 +89,7 @@ impl Read<'_, '_> {
                 });
             }
         }
-        let label = self.observation.clone();
+        let label = self.computed();
         let result = self.function(
             function,
             vec![

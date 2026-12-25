@@ -629,7 +629,7 @@ impl Evaluator<'_> {
                 ..*self
             },
             (id, &[], None),
-            labels.public(),
+            labels.observed_public(),
             labels,
             budget,
             counters,

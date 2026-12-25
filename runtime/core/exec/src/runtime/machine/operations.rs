@@ -172,7 +172,7 @@ impl Machine<'_, '_, '_> {
             return Ok(value);
         };
         let mut content = content.clone();
-        content.label = self.labels.observe(&content.label, &value.label)?;
+        content.label = self.passed_through(&content.label, &value.label)?;
         Ok(content)
     }
 

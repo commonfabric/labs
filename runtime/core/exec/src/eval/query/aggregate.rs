@@ -66,16 +66,13 @@ impl Read<'_, '_> {
                         return Err(Refusal::InvalidInput);
                     };
                     let n = counts.get(&first.id).ok_or(Refusal::Missing)?;
-                    fields.insert(
-                        field.0,
-                        Datum::new(Value::Int(*n), self.observation.clone()),
-                    );
+                    fields.insert(field.0, Datum::new(Value::Int(*n), self.computed()));
                     continue;
                 }
                 let value = self.aggregate(aggregate, *ty, rows)?;
                 fields.insert(field.0, value);
             }
-            let record = Datum::new(Value::Record(fields), self.observation.clone());
+            let record = Datum::new(Value::Record(fields), self.computed());
             output.push(OutputRow { id, record, order });
         }
         Ok(output)
@@ -124,7 +121,7 @@ impl Read<'_, '_> {
             AggregateKind::Collect => Value::Array(values),
             _ if values.is_empty() => {
                 if let Some(id) = aggregate.empty {
-                    return self.evaluator.constant_with_label(id, &self.observation);
+                    return self.evaluator.constant_with_label(id, &self.computed());
                 }
                 Value::Undefined
             }
@@ -138,7 +135,8 @@ impl Read<'_, '_> {
                         best = value;
                     }
                 }
-                let label = cfc::join(self.labels, &self.observation, &best.label)?;
+                let mut label = best.label.clone();
+                cfc::include(self.labels, &self.observation, &mut label)?;
                 return Ok(Datum::new((*best.value).clone(), label));
             }
             AggregateKind::Sum | AggregateKind::Average => {
@@ -146,7 +144,7 @@ impl Read<'_, '_> {
                 sum(ty, &values, aggregate.kind == AggregateKind::Average)?
             }
         };
-        Ok(Datum::new(value, self.observation.clone()))
+        Ok(Datum::new(value, self.computed()))
     }
 
     pub(super) fn distinct(
@@ -179,7 +177,7 @@ impl Read<'_, '_> {
                         *columns.keys().next().expect("one column"),
                         value,
                     )])),
-                    self.observation.clone(),
+                    self.computed(),
                 ),
                 _ => return Err(Refusal::InvalidInput),
             };
@@ -194,7 +192,8 @@ impl Read<'_, '_> {
 
     pub(super) fn canonical_distinct(&mut self, value: Datum) -> Result<Datum, Refusal> {
         self.charge(1)?;
-        let label = cfc::join(self.labels, &self.observation, &value.label)?;
+        let mut label = value.label.clone();
+        cfc::include(self.labels, &self.observation, &mut label)?;
         let value = match &*value.value {
             Value::Number(number) if number.bits() == (-0.0_f64).to_bits() => {
                 Value::Number(Number::new(0.0))

@@ -295,9 +295,9 @@ besides the owner can, a press that changes a row from before change 1 of plan
 way to give those rows the name of whoever they belong to.
 
 _Person:_ the private price. +500 −250. Depends on 2,
-3a, 5a, 5b, change 5 of plan 1 and change 1 of plan 4. Merge on the same day as
-plan 3, change 5: until then a button stores a private value that it passes on
-without its limits. Change 3 of plan 4 follows.
+3a, 5a, 5b and change 5 of plan 1. Merge on the same day as plan 3, change 5:
+until then a button stores a private value that it passes on without its limits.
+Change 3 of plan 4 follows.
 
 ## Later
 
