@@ -1797,7 +1797,8 @@ async fn a_file_here_that_another_server_names_follows_the_label_it_states() -> 
 }
 
 /// The other server chooses the identities in what it sends, and one of them can be
-/// that of a line here. A page sends a line that it shows back with an event.
+/// that of a line here. It does not say the space of the line, so the page takes it as
+/// a line of the other space. A page sends a line that it shows back with an event.
 async fn name_a_row_of_the_page(page: &str, card: &str, export: &str) -> HostResult<()> {
     let host = Host::with(page, RemoteLookup::Refused).await?;
     let (mut client, mut viewer) = (host.connect(), host.connect());

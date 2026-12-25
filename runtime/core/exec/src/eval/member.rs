@@ -601,10 +601,11 @@ fn names_row(value: &Datum) -> bool {
     false
 }
 
-/// Gives the rows that a value of another server names identities of their own. That
-/// server chooses the identities, and one of them could be that of a row of the
-/// reader. All instances of `space`, which holds the rows, get the same name for a
-/// row. The name is no secret, because `space` is known.
+/// Gives new names to the rows that a value of another server refers to. That server
+/// chooses the identities, and one of them could be that of a row of the reader. An
+/// identity does not say its space yet (DATA-16), so each counts as a row of `space`,
+/// the space of the instance that gave the value. Its instances give a row the same
+/// name. The name is no secret, because `space` is known.
 pub fn rename(value: &mut Datum, space: &[u8; 32]) {
     if !names_row(value) {
         return;
