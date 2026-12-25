@@ -302,6 +302,15 @@ impl Outside {
     ) -> Step {
         let evaluate = || Found::evaluate(live, peer, m, options, None, None);
         let mut place = None;
+        if !matches!(self.stage, Stage::Begin) {
+            // The copy can have kept the log from being copied, and no commit may
+            // follow that would do it.
+            let store = live.core.store();
+            if store.log_is_full().unwrap_or_default() {
+                // The next commit reports an error of the log.
+                let _ = store.copy_log(|_| {});
+            }
+        }
         match std::mem::take(&mut self.stage) {
             Stage::Begin => {
                 let share = Share::new(policy.view_share());

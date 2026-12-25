@@ -2,7 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use rusqlite::{
     OpenFlags,
@@ -28,6 +31,21 @@ pub enum Refused {
     Missing(&'static str),
 }
 
+/// The first thing that a copy has refused. Its read ends then, because the
+/// result cannot be used.
+struct Refusal {
+    first: Mutex<Option<Refused>>,
+    ended: Arc<AtomicBool>,
+}
+
+impl Refusal {
+    fn note(&self, refused: impl FnOnce() -> Refused) {
+        let mut first = self.first.lock().expect("refusal");
+        first.get_or_insert_with(refused);
+        self.ended.store(true, Ordering::Relaxed);
+    }
+}
+
 /// The copy of one store, shared by its connections and by what reads it.
 #[derive(Clone)]
 pub struct Copied(Arc<State>);
@@ -35,7 +53,7 @@ pub struct Copied(Arc<State>);
 struct State {
     /// Connections that no reader uses now. They have the position of the copy.
     idle: Mutex<Vec<Database>>,
-    refused: Arc<Mutex<Option<Refused>>>,
+    refusal: Arc<Refusal>,
     positions: Positions,
     time: u64,
     /// Counts the copy as one read until its last connection has closed.
@@ -54,18 +72,15 @@ impl Copied {
         self.0.time
     }
 
-    /// Notes that the copy cannot do something. The first note stays.
+    /// Notes that the copy cannot do something, and ends its read. The first
+    /// note stays.
     pub fn refuse(&self, refused: Refused) {
-        self.0
-            .refused
-            .lock()
-            .expect("refusal")
-            .get_or_insert(refused);
+        self.0.refusal.note(|| refused);
     }
 
     /// Whether the copy has refused anything.
     pub fn refused(&self) -> Option<Refused> {
-        self.0.refused.lock().expect("refusal").clone()
+        self.0.refusal.first.lock().expect("refusal").clone()
     }
 
     /// Runs `read`, and ends it with [`Error::ReadEnded`] when a commit needs the
@@ -159,7 +174,7 @@ impl Drop for Lent {
 impl Database {
     /// Opens a connection at the store's position now, which stays there. The
     /// caller holds the writer.
-    fn pin(store: &Store, refused: &Arc<Mutex<Option<Refused>>>) -> Result<(Self, Positions)> {
+    fn pin(store: &Store, refusal: &Arc<Refusal>) -> Result<(Self, Positions)> {
         let mut db = Self::open(&store.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.blob_work = store.db.blob_work.clone();
         db.let_reads_end();
@@ -172,12 +187,12 @@ impl Database {
             catalog: &store.catalog,
         }
         .image_positions()?;
-        db.only_reads(refused.clone());
+        db.only_reads(refusal.clone());
         Ok((db, positions))
     }
 
     /// Denies each statement that does more than read, and notes it.
-    fn only_reads(&self, refused: Arc<Mutex<Option<Refused>>>) {
+    fn only_reads(&self, refusal: Arc<Refusal>) {
         let strict = self.authorizing_read();
         self.db
             .authorizer(Some(move |context: AuthContext<'_>| match context.action {
@@ -193,8 +208,7 @@ impl Database {
                     Authorization::Allow
                 }
                 action => {
-                    let mut refused = refused.lock().expect("refusal");
-                    refused.get_or_insert_with(|| Refused::Write(format!("{action:?}")));
+                    refusal.note(|| Refused::Write(format!("{action:?}")));
                     Authorization::Deny
                 }
             }));
@@ -214,11 +228,14 @@ impl Store {
             return Err(Error::Format("A copy requires a file-backed space"));
         }
         let held = self.readers.hold()?;
-        let refused = Arc::default();
-        let (db, positions) = Database::pin(self, &refused)?;
+        let refusal = Arc::new(Refusal {
+            first: Default::default(),
+            ended: held.ended.clone(),
+        });
+        let (db, positions) = Database::pin(self, &refusal)?;
         let mut idle = Vec::with_capacity(readers);
         for _ in 0..readers {
-            let (reader, position) = Database::pin(self, &refused)?;
+            let (reader, position) = Database::pin(self, &refusal)?;
             if position != positions {
                 return Err(Error::Format("The store moved while it was copied"));
             }
@@ -226,7 +243,7 @@ impl Store {
         }
         let copied = Copied(Arc::new(State {
             idle: Mutex::new(idle),
-            refused,
+            refusal,
             positions,
             time,
             held,
@@ -342,6 +359,9 @@ mod tests {
         assert_eq!(copied.refused(), None);
         assert!(copy.reader().is_err());
         assert_eq!(copied.refused(), Some(Refused::Missing("a connection")));
+        // The read cannot use what it finds from here on.
+        let ended = copied.during(|| ());
+        assert!(matches!(ended, Err(Error::ReadEnded)));
         drop(reader);
         assert_eq!(copy.readers_for(4), 1);
         Ok(())
