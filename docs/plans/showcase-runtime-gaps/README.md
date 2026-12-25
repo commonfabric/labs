@@ -38,16 +38,16 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 31 | A copy button with private text of another space does not take the page away | SHOW-48 | Showcase builder | `claude/showcase-private-property` | ☐ | #11336 | | ☐ | ☐ | building on top of item 29: the repair is pushed, and a test for the page as root and as an ordinary page runs in CI (draft) |
 | 32 | A page that got too large says so, and can be repaired | SIDE-167 | fix session "pages" | | ☐ | | | ☐ | ☐ | not for the builder; that session takes it after its current repair |
 | 34 | The shell does not write the address before the content |  | Showcase confirmer | `claude/late-address-write` | ✅ | #11345 | `2725777401` | ☐ | ✅ | merged as `766ee39e15`; saves about 20 ms; reload, back and forward still to be tried in Chrome |
-| 35 | Socket, key storage and worker start at once |  | session of labs#11134 |  | ☐ | #11369 |  | ☐ | ☐ | in review: open; first content 16 to 54 ms earlier in the median |
+| 35 | Socket, key storage and worker start at once |  | session of labs#11134 |  | ✅ | #11369 |  | ☐ | ✅ | merged; first content 16 to 54 ms earlier in the median |
 | 36 | Old history is trimmed after the answer |  | Showcase builder | `claude/showcase-trim-later` | ☐ | #11330 | | ☐ | ☐ | building: CI was green at `f9c5fef61d`; a test that counts transactions and syncs was added since |
 | 37 | A plan from an older compiler is compiled again |  | session "updates-server-recompile" | | ☐ | | | ☐ | ☐ | after #11237; the owner first counts which compiler changes save work |
-| 38 | The rows of a short list go to the page |  | session "incremental-views"; trial by the Showcase confirmer |  | ☐ |  |  | ☐ | ☐ | step 1 of the plan in #11304; the largest effect on presses; a trial for patterns without confidential fields runs in CI (`claude/rows-without-confidentiality`), the others wait for the ruling of REPLICA-10 |
+| 38 | The rows of a short list go to the page |  | session "incremental-views" |  | ☐ |  |  | ☐ | ☐ | step 1 of the plan in #11304. A trial for patterns without confidential fields is dropped: the same bytes, rows and times on three showcases, and two of the benchmark's pages broke. The others wait for the ruling of REPLICA-10 |
 | 39 | A verb that a parent passes in can be predicted |  |  | | ☐ | | | ☐ | ☐ | not started; part of step 2 of #11304 |
-| 40 | The first view is drawn from the server's list of changes |  | Showcase confirmer | `claude/first-view-drawn-at-once` | ☐ | #11361 |  | ☐ | ☐ | building: a draft; three pages show their content after 82 to 92 ms instead of 131 to 168; the review found eight points, whose repairs are being tested |
+| 40 | The first view is drawn from the server's list of changes |  | Showcase confirmer | `claude/first-view-drawn-at-once` | ☐ | #11361 |  | ☐ | ☐ | CI green; first content of four showcases after about 130 to 270 ms instead of 230 to 560, with 35 to 50% more bytes; last review |
 | 41 | The first message is smaller |  | Showcase confirmer | `claude/keep-plans` | ☐ | #11373 |  | ☐ | ☐ | building: a draft on top of #11361; the browser keeps plans, which are 71% of the largest first message; compression waits for an answer in the specification |
-| 42 | Unchanged views and parts are not computed again |  |  | | ☐ | | | ☐ | ☐ | not started; largest effect on the server; count the parts first |
+| 42 | Unchanged views and parts are not computed again |  | Showcase confirmer (opening), session "rules-and-time" (rest) |  | ☐ |  |  | ☐ | ☐ | an opening with unchanged data reuses the finished view: designed, and being measured before it is built; saves 38 to 133 ms on three showcases |
 | 43 | A finished view is checked once |  |  | | ☐ | | | ☐ | ☐ | not started; CFC code |
-| 44 | A first opening does not open spaces one after another |  | Showcase confirmer | `claude/open-spaces-together` | ☐ | #11366 |  | ☐ | ☐ | ready; measurement of presses during an opening is running; merges after #11188, #11235, #11249, #11280 and #11144 |
+| 44 | A first opening does not open spaces one after another |  | Showcase confirmer | `claude/open-spaces-together` | ☐ | #11366 |  | ☐ | ☐ | CI green; 21 paired rounds: a page with 24 spaces completes after 3.8 s instead of 4.5 s, and presses during the opening are not slower; last review |
 | 45 | The shell asks once for what it needs after the content |  |  | | ☐ | | | ☐ | ☐ | not started |
 | 46 | A handler bound directly to `oncf-selection-change` gets the selection, or is refused |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; tried in Chrome: every selection is refused; after the current list |
 | 47 | A child may read a field that only one handler writes |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
@@ -59,7 +59,10 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 53 | A visitor who may not create spaces can sign in, or learns why not | | | | ☐ | | | ☐ | ☐ | not started |
 | 54 | The compiler refuses an element that no renderer has | | | | ☐ | | | ☐ | ☐ | not started; `cf-link-preview` is one, so the Remove button of Bookmarks cannot be reached with the mouse |
 | 55 | A page asks again when the server was too busy for its first view | | Showcase confirmer | `claude/busy-first-view` | ✅ | #11376 | `f471e5ced9` | ✅ | ✅ | merged as `038fd5155b`; the page stayed empty until a reload |
-| 56 | A page that opens slowly says that it is loading | | Showcase confirmer | `claude/page-loading-sign` | ☐ | #11377 | | ☐ | ☐ | building: a draft; still to be seen in Chrome |
+| 56 | A page that opens slowly says that it is loading |  | Showcase confirmer | `claude/page-loading-sign` | ✅ | #11377 |  | ☐ | ✅ | merged as `eef11f290f`; still to be seen in Chrome |
+| 57 | A press leaves before the page is computed again | | Showcase confirmer | `claude/press-without-redraw` | ☐ | | | ☐ | ☐ | building; saves about 25 ms per press on large pages |
+| 58 | An answer does not send unchanged parts again | | Showcase confirmer | `claude/shell-reuses-unchanged-parts` | ☐ | | | ☐ | ☐ | building; a press on Two Sleeves receives 44 KB instead of 342 |
+| 59 | A page whose first connection breaks connects again | | Showcase confirmer | `claude/empty-page-reconnects` | ☐ | #11379 | | ☐ | ☐ | CI green; being joined with item 35 |
 
 Items 34 to 45 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
 [latency.md](latency.md).
@@ -1027,3 +1030,41 @@ first content, and when opening ends without content.
 **Confirm.**
 - [ ] In Chrome, a page that opens within half a second never shows the line.
 - [ ] On a first opening after the server started, the line appears and goes away with the content.
+
+### 57. A press leaves before the page is computed again
+
+**What happens now.** The browser computes the whole page before the event of a
+press leaves, if the clock second has changed since the last paint. That is true
+for nearly every press. On Two Sleeves this takes about 25 ms, and it changes
+nothing, because the browser cannot predict what the press does.
+
+**What it should do.** Time alone changes a page only at a known second: a row
+or a label expires, or a date period ends that the page reads. The core already
+reports that second to its host. A press that the browser cannot predict
+computes the page again only after it.
+
+**Done when** the event of such a press leaves without an evaluation of the
+page, and a press after the deadline still sees the new state.
+
+### 58. An answer does not send unchanged parts again
+
+**What happens now.** An answer sends each embedded part of a page again, also
+if nothing in it changed. The server can leave these parts out for a browser
+that names the feature `mount-reuse`. The shell does not name it.
+
+**What it should do.** The shell names the feature, and the benchmark counts the
+bytes per press.
+
+**Done when** a press on a page with embedded parts receives only the parts that
+changed.
+
+### 59. A page whose first connection breaks connects again
+
+**What happens now.** If the connection breaks before the first view arrives,
+the page stays empty until a reload.
+
+**What it should do.** The page connects again and asks for its view, as a page
+with content does.
+
+**Done when** a page whose first connection is cut shows its content without a
+reload, and starts no second worker.
