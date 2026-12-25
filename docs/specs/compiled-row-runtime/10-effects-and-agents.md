@@ -424,8 +424,9 @@ leaves from a handler's commit.
   space governs (D38). A stated ceiling then admits what the space governs
   too, the harness reads the request in a session bounded by the requester,
   and what the run writes back needs no label for what the space already
-  governs. A profile whose ceiling does not admit that label fails the
-  request before the first model request. An input reaches the run as a
+  governs. A profile whose ceiling does not admit that label ends the
+  request before the first model request, and the error says which settings
+  prevent it. An input reaches the run as a
   handle ([AGENT-37](26-agent-harness.md)), and the run reads through it as
   the requester does. A tool the request names that the harness does not offer
   fails the run before its first model request. No part of the prompt is a
@@ -436,10 +437,12 @@ leaves from a handler's commit.
   request gives its run no authority to change anything
   ([AGENT-30](26-agent-harness.md)). The
   result the run supplies is checked against the result's type and becomes the
-  response row, and a run that fails or is canceled gives an error. While no
+  response row, and a run that fails or is canceled gives an error. A harness
+  that ends a request without a run records the reason as plain text, which is
+  no JSON and so no result, and the call reads it as its `error`. While no
   harness holds the requester's chain, the request waits and the call reads as
   pending. A deployment without an agent queue stores no request, and the call
-  reads as the error `unavailable`. What a person is shown about a request that waits, and where they
+  reads as the error `unsupported`. What a person is shown about a request that waits, and where they
   add a harness, is their home pattern's to decide: it has the notices in the
   home to show it from (EFFECT-64), and the engine holds nothing more for it
   ([SHARE-2](23-sharing-and-invitations.md)).
@@ -992,7 +995,7 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   ready: the run is Ben's, Ana's text is quoted material to it, and it
   changes nothing. Editing the text starts no second run, and changing the key
   starts one. In a deployment without an agent queue the call reads as the
-  error `unavailable`. With a queue and no harness that holds the requester's
+  error `unsupported`. With a queue and no harness that holds the requester's
   chain, it reads as pending, and a harness that is given the chain later
   claims the request. The plan holds no request to the harness's sink in a
   derived value. A run given a list through `inputs` reads its rows as the

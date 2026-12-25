@@ -261,12 +261,12 @@ fn fields(j: &Json) -> &serde_json::Map<String, Json> {
         .unwrap()
 }
 
-fn assert_policy(reply: Json) {
+fn assert_class(reply: Json, class: &str) {
     assert!(
         matches!(reply["status"].as_str(), Some("refused" | "rejected")),
         "{reply}"
     );
-    assert_eq!(reply["class"], ReasonClass::Policy.name(), "{reply}");
+    assert_eq!(reply["class"], class, "{reply}");
 }
 
 fn principal_value(n: u8) -> Stored {
@@ -531,19 +531,15 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     let mut b = connect(dir, addr, 3, 1, readers).await;
     let claim = || json!({"requestId":id});
     let impostor = call(&mut owner, address(addr, instance, "claim"), claim(), 25).await;
-    assert_policy(impostor);
+    // Only a worker of the queue claims, and only for its requester.
+    assert_class(impostor, "unsupported");
     let mut wrong = connect(dir, addr, 2, 4, readers).await;
-    assert_policy(call(&mut wrong, address(addr, instance, "claim"), claim(), 33).await);
+    let claimed = call(&mut wrong, address(addr, instance, "claim"), claim(), 33).await;
+    assert_class(claimed, "not-found");
     for (n, lease) in [(34, 45_001_u64), (35, 9_007_199_254_740_991)] {
-        assert_policy(
-            call(
-                &mut a,
-                address(addr, instance, "claim"),
-                json!({"requestId":id,"leaseMs":lease}),
-                n,
-            )
-            .await,
-        );
+        let args = json!({"requestId":id,"leaseMs":lease});
+        let claimed = call(&mut a, address(addr, instance, "claim"), args, n).await;
+        assert_class(claimed, "invalid");
     }
     let (left, right) = tokio::join!(
         call(&mut a, address(addr, instance, "claim"), claim(), 21),
@@ -569,17 +565,12 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     if first != 2 {
         wrong = connect(dir, addr, first, 4, readers).await;
     }
-    assert_policy(call(&mut wrong, renew.clone(), claim(), 36).await);
-    assert_policy(call(&mut wrong, record.clone(), args.clone(), 37).await);
-    assert_policy(
-        call(
-            winner,
-            renew.clone(),
-            json!({"requestId":id,"leaseMs":1_000_000_000_000_u64}),
-            38,
-        )
-        .await,
-    );
+    let renewed = call(&mut wrong, renew.clone(), claim(), 36).await;
+    assert_class(renewed, "not-found");
+    let recorded = call(&mut wrong, record.clone(), args.clone(), 37).await;
+    assert_class(recorded, "not-found");
+    let long = json!({"requestId":id,"leaseMs":1_000_000_000_000_u64});
+    assert_class(call(winner, renew.clone(), long, 38).await, "invalid");
     assert_ne!(
         call(other, renew.clone(), claim(), 26).await["status"],
         "committed"
@@ -635,15 +626,9 @@ async fn delivery(readers: &[u8], stricter: &[u8]) {
     let _ = timeout(LIMIT, rx.recv()).await.unwrap().unwrap();
     // A stricter bound changes only the current claimant's write floor.
     let mut elevated = connect(dir, addr, successor, 1, stricter).await;
-    assert_policy(
-        call(
-            &mut elevated,
-            record.clone(),
-            json!({"requestId":id,"result":"private"}),
-            39,
-        )
-        .await,
-    );
+    let private = json!({"requestId":id,"result":"private"});
+    let recorded = call(&mut elevated, record.clone(), private, 39).await;
+    assert_class(recorded, "policy");
     let unfinished = owner
         .read(&address(addr, instance, "requests"), Read::default())
         .await
@@ -886,10 +871,13 @@ async fn cancellation(readers: &[u8]) {
 
     // Neither another writer nor any agent can end the request.
     for verb in ["cancel", "remove"] {
-        for client in [&mut other, &mut others, &mut worker] {
-            let event = queue.event();
-            let reply = call(client, address(addr, instance, verb), of(0), event).await;
-            assert_policy(reply);
+        for (client, class) in [
+            (&mut other, "not-found"),
+            (&mut others, "unsupported"),
+            (&mut worker, "unsupported"),
+        ] {
+            let reply = queue.send(client, verb, of(0)).await;
+            assert_class(reply, class);
         }
     }
 

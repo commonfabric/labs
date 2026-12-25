@@ -48,7 +48,7 @@ export const notes =
       }]),
       c.lacks(button("Add Expense")),
       c.sends(app.addExpense, { description: "Lunch", amount: 1 }).refused(
-        "policy",
+        "role",
       ),
       b.presses(button("Remove expense 2")),
       a.sees(app.expenses, [{ description: "pharmacy" }]),

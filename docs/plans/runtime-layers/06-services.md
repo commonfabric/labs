@@ -44,7 +44,7 @@ stays in the space.
 role `writer`. All viewers of a call share `maxRequests`.
 
 **No request of `agent()` is stored.** The call fails at once with
-`unavailable` (`Execution::service` in `event.rs`), because nothing could take
+`unsupported` (`Execution::service` in `event.rs`), because nothing could take
 the request. Only tests call `register_harness`. Nothing in `server/src` fills
 `World::embeddings` for `embed`.
 
