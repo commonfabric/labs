@@ -6,7 +6,7 @@ use commonfabric_core_exec::{
     cfc::{self, Session, resolve_readers},
     client::views,
     demand::Consumer,
-    eval::{EventOrigin, OutputRow, QueryBindings},
+    eval::{self, EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
         Change, Destination, WritePolicy, apply_rows,
@@ -41,7 +41,7 @@ fn refused_style(
 ) -> Option<String> {
     let rows = |view: ViewId, slot| {
         let output = delivered.get(&(plan.views[&view].query, slot));
-        output.into_iter().flat_map(|output| &output.rows)
+        output.into_iter().flatten().flat_map(|output| &output.rows)
     };
     let root = plan.views[&view].template?;
     let mut shown: Vec<_> = rows(view, 0).map(|row| (row, root)).collect();
@@ -91,8 +91,12 @@ fn refused_style(
 
 /// Whose event `execute` runs.
 pub(super) enum Cause<'a> {
-    /// A session's own, with the surface it was reviewed on, if any.
-    Session(Option<gesture::Surface<'a>>),
+    /// A press or an edit on a page that a session shows.
+    Page,
+    /// An action that a session reviewed on this surface.
+    Reviewed(gesture::Surface<'a>),
+    /// A session's call of an exported verb, as from the command line.
+    Verb,
     Rule(&'a rules::Firing),
 }
 
@@ -614,6 +618,7 @@ impl Runner<'_> {
             interface,
             role,
             audience: self.labels.public(),
+            path: Default::default(),
         };
         frame
             .project_reference(
@@ -843,6 +848,7 @@ impl Runner<'_> {
         let query = self.instances[index].plan.verified().views[&view].query;
         projection
             .remove(&(query, 0))
+            .and_then(|delivered| delivered.ok())
             .map(|output| (output, snapshot))
             .ok_or_else(|| "missing delivered view".into())
     }
@@ -945,7 +951,7 @@ impl Runner<'_> {
             existence: self.labels.public(),
         };
         let mut image = views::Image::new();
-        let mut counters = Default::default();
+        let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
         let mut read = |id: ViewId, window: Option<&Window>| {
             let slot = window
                 .map(|w| views::window_id(&plan, w))
@@ -970,19 +976,32 @@ impl Runner<'_> {
                 }
             }
             evaluator.query_bindings = Some(&inputs);
-            let mut output =
-                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters)?;
-            if let Some(window) = window {
-                output = evaluator.template_window(
-                    query,
-                    window,
-                    &args,
-                    &output,
-                    &mut self.labels,
-                    FUEL,
-                    &mut counters,
-                )?;
-            }
+            let output =
+                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters);
+            let mut output = if let Some(window) = window {
+                let output = output.and_then(|rows| {
+                    evaluator.template_window(
+                        query,
+                        window,
+                        &args,
+                        &rows,
+                        &mut self.labels,
+                        FUEL,
+                        &mut counters,
+                    )
+                });
+                let readers = [snap.session.clearance(), &snap.display];
+                match counters.listed(output, readers, &mut self.labels)? {
+                    Ok(output) => output,
+                    Err(failure) => {
+                        let failed = views::Output::failed(&failure, &self.labels)?;
+                        image.insert((id, slot), failed);
+                        return Ok(Err(failure));
+                    }
+                }
+            } else {
+                output?
+            };
             for row in &mut output.rows {
                 value::normalize_fields(
                     &plan,
@@ -993,7 +1012,7 @@ impl Runner<'_> {
             }
             let packed = views::pack(&evaluator, &snap.display, id, &output, &mut self.labels)?;
             image.insert((id, slot), packed);
-            Ok(output.rows)
+            Ok(Ok(output.rows))
         };
         if plan.views[&view].template.is_some() {
             let request = client::BrowserSubscription {
@@ -1023,7 +1042,9 @@ impl Runner<'_> {
                 });
             }
         } else {
-            read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
+            read(view, None)
+                .map(drop)
+                .map_err(|e| format!("query refused: {e:?}"))?;
         }
         views::restore(&plan, &image, &mut self.labels).map_err(debug)
     }
@@ -1454,9 +1475,9 @@ impl Runner<'_> {
         index: usize,
         handler: HandlerId,
         arg: Datum,
-        review: Option<gesture::Surface>,
+        cause: Cause<'_>,
     ) -> Result<Disposition> {
-        let disposition = self.execute(actor, index, handler, arg, Cause::Session(review))?;
+        let disposition = self.execute(actor, index, handler, arg, cause)?;
         if !matches!(
             disposition,
             Disposition::Refused { .. } | Disposition::Fault
@@ -1466,6 +1487,14 @@ impl Runner<'_> {
         Ok(disposition)
     }
 
+    /// The label that the server gives to everything that a page sends for a
+    /// person.
+    pub(super) fn supplier(&mut self, actor: usize) -> Result<TimedLabel> {
+        let person = &self.actors[self.session_principals[actor]].key;
+        let label = client::supplied_label(person.did().to_string());
+        self.labels.intern(label).map_err(debug)
+    }
+
     /// Runs one event against the current snapshot and commits it. A rule's
     /// event commits together with its marker, or not at all.
     pub(super) fn execute(
@@ -1473,11 +1502,21 @@ impl Runner<'_> {
         actor: usize,
         index: usize,
         handler: HandlerId,
-        arg: Datum,
+        mut arg: Datum,
         cause: Cause<'_>,
     ) -> Result<Disposition> {
+        // The server gives all arguments of an event one label. It names the
+        // person for an event of a page, and nobody for a call of a verb. What a
+        // reviewed action shows comes from the view again and keeps its labels,
+        // and a rule sends what it read.
+        let supplied = match cause {
+            Cause::Page => Some(self.supplier(actor)?),
+            Cause::Verb => Some(self.labels.public()),
+            Cause::Reviewed(_) | Cause::Rule(_) => None,
+        };
         let (review, firing) = match cause {
-            Cause::Session(review) => (review, None),
+            Cause::Page | Cause::Verb => (None, None),
+            Cause::Reviewed(review) => (Some(review), None),
             Cause::Rule(firing) => (None, Some(firing)),
         };
         let Some(role) = self.role(actor) else {
@@ -1499,8 +1538,13 @@ impl Runner<'_> {
         if arg.reason().is_some() {
             return Ok(refused(ReasonClass::Invalid));
         }
+        if let Some(label) = &supplied {
+            value::relabel(&mut arg, label);
+        }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
+        let row = plan.handlers[&handler].argument_row_type;
+        eval::event_fields(&plan, row, &mut arg, &mut self.labels).map_err(debug)?;
         // The creator signs nothing that a rule sends for them (VIEW-90).
         if firing.is_some_and(|firing| !firing.personal(&plan)) {
             snap.session.clear_session_key();
@@ -1817,7 +1861,7 @@ impl Runner<'_> {
             if firing.is_none()
                 && creations.next().is_none()
                 && let Ok((pending, state)) =
-                    instance.stage_child(staged, &snap.world, &self.labels, &self.store)
+                    instance.stage_child(staged, &snap.world, &self.labels, &mut self.store)
             {
                 match pending.prepare(&mut self.store, principal).map_err(debug)? {
                     Ok(rows) => {

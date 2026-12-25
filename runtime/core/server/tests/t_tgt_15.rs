@@ -308,7 +308,7 @@ fn reviewed_with_card(
             Stored::text(&"Ada".into()),
             Stored::text(&card.into()),
             Stored::text(&"Owner".into()),
-            Stored::Opaque(vec![]),
+            Stored::Opaque(b"https://example.com".to_vec()),
         ] {
             assert!(fields.contains(&&Some(v)));
         }
@@ -611,13 +611,6 @@ async fn scale(
     assert!(w.materialized > 0 && w.materialized < 150);
     assert_eq!((w.syncs, w.journal, w.other_syncs), (1, 1, 0), "{w:?}");
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
-    let log = fs::read_to_string(std::env::var_os("CF_WORK_LOG").unwrap()).unwrap();
-    let event = log
-        .lines()
-        .rev()
-        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
-        .find(|v| v["request"] == "event")
-        .unwrap();
     let mut peer = server.connect(2).await;
     let mut leave = signed(
         &mut peer,
@@ -627,6 +620,16 @@ async fn scale(
         2,
     )
     .await;
+    // The server writes the line of the reviewed event when the event's turn
+    // ends, which can be after the answer. The review of the next event took a
+    // later turn of the space.
+    let log = fs::read_to_string(std::env::var_os("CF_WORK_LOG").unwrap()).unwrap();
+    let event = log
+        .lines()
+        .rev()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+        .find(|v| v["request"] == "event")
+        .unwrap();
     let created = now() + 30_000;
     leave.created_at_ms = created as f64;
     measure::start();

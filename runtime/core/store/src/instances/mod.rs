@@ -1,6 +1,6 @@
 //! Composition metadata and sparse state share the space writer and snapshot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_ir::{
     identity::{Cause, Id, SiteId, SpaceIdentity, mint},
@@ -210,6 +210,24 @@ impl Store {
         ))
     }
 
+    /// Returns the plans of one instance, or of all, with the live ones last.
+    /// A removed instance has the plan that it ran at the end.
+    pub(crate) fn instance_plans(&self, id: Option<[u8; 32]>) -> Result<Vec<([u8; 32], PlanHash)>> {
+        let tables = "SELECT 1 FROM sqlite_schema WHERE name='retired_instances'";
+        if self.db().query(tables, [], |_| Ok(()))?.is_empty() {
+            return Ok(vec![]);
+        }
+        let filter = if id.is_some() { "=?" } else { ">=?" };
+        self.db().query(
+            &format!(
+                "SELECT id,plan,0 AS live,removed_batch AS at FROM retired_instances WHERE id{filter}1
+                 UNION ALL SELECT id,plan,1,0 FROM instances WHERE id{filter}1 ORDER BY live,at"
+            ),
+            [&id.unwrap_or_default()[..]],
+            |row| Ok((row.get(0)?, PlanHash(row.get(1)?))),
+        )
+    }
+
     /// The initial root principal for a space without a populated ACL.
     pub fn root_founder(&self) -> Result<Option<crate::events::PrincipalId>> {
         Ok(self
@@ -220,6 +238,41 @@ impl Store {
                 |r| Ok(crate::events::PrincipalId(r.get(0)?)),
             )?
             .pop())
+    }
+
+    /// Whether `initialize_root` and `install_root_candidate` would change
+    /// nothing for these root candidates.
+    pub fn roots_installed(
+        &self,
+        owner: Option<crate::events::PrincipalId>,
+        candidates: &[Instance],
+    ) -> Result<bool> {
+        let initialized = self.db().query(
+            "SELECT 1 FROM space_root WHERE singleton=1 AND NOT (
+               length(owner)=0 AND ? AND NOT EXISTS(SELECT 1 FROM root_events))",
+            [owner.is_some()],
+            |_| Ok(()),
+        );
+        if initialized?.is_empty() {
+            return Ok(false);
+        }
+        for candidate in candidates {
+            let installed = self.db().query(
+                "SELECT 1 FROM instances WHERE id=?1 AND plan=?2 AND lineage=?3 AND owner IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM instances WHERE lineage=?3 AND plan<>?2
+                   AND id NOT IN (SELECT id FROM linked_instances))",
+                params![
+                    candidate.id.as_bytes(),
+                    candidate.plan.0,
+                    candidate.lineage.0
+                ],
+                |_| Ok(()),
+            );
+            if installed?.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Installs the space's composition tables before opening readers.
@@ -684,6 +737,13 @@ impl Snapshot<'_> {
         stored_instance(self.db(), id)
     }
 
+    /// Returns which of `ids` are instances of this space.
+    pub fn held_instances(&self, ids: &[Id]) -> Result<BTreeSet<Id>> {
+        let prefix = "SELECT id FROM instances WHERE id";
+        let held = read_window(self.db(), prefix, &[], ids, |_, _| Ok(()))?;
+        Ok(held.into_keys().collect())
+    }
+
     /// Returns the physical owners sharing a schema, including retained rows
     /// of instances that no longer participate in the live directory.
     pub fn instance_owners(&self, lineage: LineageId) -> Result<Vec<[u8; 32]>> {
@@ -1049,6 +1109,48 @@ mod tests {
             store.read(|s| s.row_owned_at(Id::from_bytes([0; 32]), 0))?,
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn roots_are_installed_once_no_write_would_change_them() -> Result<()> {
+        let owner = Some(crate::events::PrincipalId([1; 32]));
+        let mut store = Store::open_in_memory()?;
+        store.prepare_instances()?;
+        let first = Instance {
+            id: Id::from_bytes([2; 32]),
+            plan: PlanHash([3; 32]),
+            lineage: LineageId([4; 32]),
+            owner: None,
+        };
+        let install = |store: &mut Store, owner, row: Instance| {
+            store.write(|w| {
+                w.initialize_root(owner)?;
+                w.install_root_candidate(row)
+            })
+        };
+        assert!(!store.roots_installed(None, &[])?);
+        install(&mut store, None, first)?;
+        assert!(store.roots_installed(None, &[first])?);
+        // A founder that was unknown before is still recorded.
+        assert!(!store.roots_installed(owner, &[first])?);
+        install(&mut store, owner, first)?;
+        assert!(store.roots_installed(owner, &[first])?);
+
+        let upgraded = Instance {
+            plan: PlanHash([5; 32]),
+            ..first
+        };
+        assert!(!store.roots_installed(owner, &[upgraded])?);
+        // Installing a second instance moves its whole lineage to the plan.
+        let second = Instance {
+            id: Id::from_bytes([6; 32]),
+            ..upgraded
+        };
+        assert!(!store.roots_installed(owner, &[first, second])?);
+        install(&mut store, owner, second)?;
+        assert!(store.roots_installed(owner, &[upgraded, second])?);
+        assert!(!store.roots_installed(owner, &[first])?);
         Ok(())
     }
 

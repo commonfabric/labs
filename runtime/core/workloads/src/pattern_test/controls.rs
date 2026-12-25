@@ -1,7 +1,10 @@
 //! Accessible names and event arguments from the active template projection.
 
 use super::*;
-use commonfabric_core_exec::eval::{OutputRow, constant_datum};
+use commonfabric_core_exec::{
+    availability::Reason,
+    eval::{OutputRow, constant_datum},
+};
 
 /// Submit fields are addressed by name. A message belongs to one mounted input.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,6 +56,10 @@ struct PressEvent<'a> {
     /// keeps itself.
     kept: Option<(Toggle, bool)>,
 }
+
+/// What a page shows in the place of a list that could not be computed. The
+/// renderer in `runtime/client` uses the same words.
+const FAILED_LIST: &str = "This list is not available.";
 
 /// What a part of the view gives to the element around it.
 #[derive(Default)]
@@ -265,8 +272,9 @@ impl<'a> Tree<'a> {
     ) -> Result<Self> {
         let t = plan.views[&view].template.ok_or("missing template")?;
         let row = projection[&(plan.views[&view].query, 0)]
-            .rows
-            .first()
+            .iter()
+            .flat_map(|output| &output.rows)
+            .next()
             .ok_or("empty view")?;
         let mut tree = Self {
             plan,
@@ -335,6 +343,14 @@ impl<'a> Tree<'a> {
                     .projection
                     .get(&(query, slot))
                     .ok_or("missing list projection")?;
+                let output = match output {
+                    Ok(output) => output,
+                    // The page still waits for these (VIEW-79).
+                    Err(failure) if matches!(failure.reason, Reason::Pending | Reason::Syncing) => {
+                        return Ok(Shown::default());
+                    }
+                    Err(_) => return default_text(FAILED_LIST.into()),
+                };
                 let mut content = Shown::default();
                 for item_row in &output.rows {
                     content.push(self.visit(
@@ -688,6 +704,7 @@ impl Runner<'_> {
         } else {
             None
         };
+        let supplier = self.supplier(actor)?;
         let (view, projection) = self.control_projection(actor, index)?;
         let plan = self.instances[index].plan.verified();
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
@@ -724,7 +741,8 @@ impl Runner<'_> {
             ));
         }
         if let Some(contract) = review {
-            let root = &projection[&(plan.views[&view].query, 0)].rows[0];
+            let output = projection[&(plan.views[&view].query, 0)].as_ref();
+            let root = &output.map_err(|_| "missing view")?.rows[0];
             let declared = events.get(&Text::from("click")).and_then(|event| {
                 let EventBindingTarget::Reviewed { node, .. } = event.target else {
                     return None;
@@ -808,7 +826,7 @@ impl Runner<'_> {
             }
             let mut outcome = None;
             for (handler, arg) in gestures {
-                let disposition = self.send(actor, index, handler, arg, None)?;
+                let disposition = self.send(actor, index, handler, arg, execution::Cause::Page)?;
                 let committed = matches!(disposition, Disposition::Committed { .. });
                 outcome = Some(disposition);
                 if !committed {
@@ -937,7 +955,7 @@ impl Runner<'_> {
                             _ => None,
                         }
                         .ok_or_else(|| format!("missing field {}", text(name)))?;
-                        value::datum(&plan, fields[&id].ty, v, &tree.public)?
+                        value::datum(&plan, fields[&id].ty, v, &supplier)?
                     }
                     _ => return Err("unresolved event argument".into()),
                 };
@@ -945,13 +963,19 @@ impl Runner<'_> {
             }
             gestures.push((
                 handler,
-                Datum::new(Value::Record(args), tree.public.clone()),
+                Datum::new(Value::Record(args), supplier.clone()),
                 review,
             ));
         }
         let mut outcome = None;
         for (handler, argument, review) in gestures {
-            let disposition = self.send(actor, index, handler, argument, review)?;
+            let disposition = self.send(
+                actor,
+                index,
+                handler,
+                argument,
+                review.map_or(execution::Cause::Page, execution::Cause::Reviewed),
+            )?;
             let committed = matches!(disposition, Disposition::Committed { .. });
             outcome = Some(disposition);
             if !committed {

@@ -192,6 +192,35 @@ describe("Renderer", () => {
       }
     });
 
+    it("gives an outside link its current address and none once it is withheld", () => {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("div", [
+            element("a", [{ kind: "Hole", hole: 1 }], [["href", {
+              kind: "Hole",
+              hole: 0,
+            }]]),
+          ]),
+          [{ kind: "OutsideLink" }, { kind: "Text" }],
+        ),
+      );
+      expect(renderer.apply([mount(1, 1), setHole(1, 1, "Visit")])).toEqual([]);
+      for (const path of ["first", "second"]) {
+        const url = `https://example.com/${path}`;
+        expect(renderer.apply([setHole(1, 0, url)])).toEqual([]);
+        const [link] = root.descendants("a");
+        expect(link.getAttribute("href")).toBe(url);
+        expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+        expect(link.getAttribute("target")).toBe("_blank");
+      }
+      const [link] = root.descendants("a");
+      expect(renderer.apply([setHole(1, 0, "")])).toEqual([]);
+      expect(root.descendants("a")).toHaveLength(0);
+      expect(link.getAttribute("href")).toBeNull();
+    });
+
     it("retains the children when a destination is withheld and resets an empty title", () => {
       const titles: (string | undefined)[] = [];
       const { root, renderer } = fixture({
@@ -217,7 +246,7 @@ describe("Renderer", () => {
           setHole(1, 2, "<Home>"),
         ]),
       ).toEqual([]);
-      expect(root.elements("a")).toHaveLength(0);
+      expect(root.descendants("a")).toHaveLength(0);
       expect(root.textContent).toBe("Private");
       expect(
         renderer.apply([
@@ -226,7 +255,7 @@ describe("Renderer", () => {
           setHole(1, 2, ""),
         ]),
       ).toEqual([]);
-      expect(root.elements("a")).toHaveLength(0);
+      expect(root.descendants("a")).toHaveLength(0);
       expect(root.textContent).toBe("Public");
       expect(titles).toEqual(["<Home>", undefined]);
     });
@@ -835,6 +864,86 @@ describe("Renderer", () => {
       red.dispatch(new Event("click"));
       expect(events.map((event) => event.instance)).toEqual([5, 5]);
       expect(root.textContent).toBe("blueblue");
+    });
+
+    it("shows a failed list in its place and leaves the list beside it", () => {
+      const { root, document, renderer } = fixture();
+      const first = { instance: 1, list: 0 };
+      const second = { instance: 1, list: 1 };
+      renderer.registerTemplate(
+        key(1),
+        template(element("main", [listNode, element("p", [listNode])])),
+      );
+      renderer.registerTemplate(
+        key(2),
+        template(element("span", [{ kind: "Hole", hole: 0 }]), [
+          { kind: "Text" },
+        ]),
+      );
+      renderer.registerTemplate(key(3), template(element("input")));
+      const reason = (reason: "loading" | "failed" | undefined): Change => ({
+        kind: "ListReason",
+        list: second,
+        reason,
+      });
+      expect(renderer.apply([
+        mount(1, 1),
+        ...insert(first, 2, "draft", undefined, 3),
+        ...insert(second, 3, "row"),
+        setHole(3, 0, "Rye"),
+      ])).toEqual([]);
+      const [main] = root.elements("main");
+      const [input] = main.elements("input");
+      input.focus();
+      input.value = "typed";
+      const failed = "This list is not available.";
+      for (
+        const [change, text] of [
+          [[{ kind: "ListRemove", list: second, key: "row" }], ""],
+          [[reason("failed")], failed],
+          [[reason("failed")], failed],
+          [[reason("loading")], ""],
+          [[reason("failed")], failed],
+          [
+            [
+              ...insert(second, 4, "row"),
+              setHole(4, 0, "Oat"),
+              reason(undefined),
+            ],
+            "Oat",
+          ],
+        ] satisfies [Change[], string][]
+      ) {
+        expect(renderer.apply(change)).toEqual([]);
+        expect(main.elements("p")[0].textContent).toBe(text);
+        expect(main.elements("input")[0]).toBe(input);
+        expect(document.activeElement).toBe(input);
+        expect(input.value).toBe("typed");
+      }
+    });
+
+    it("shows a failed list of a drawing or a selection in an element", () => {
+      for (
+        const [parent, child] of [["svg", "text"], ["select", "option"]]
+      ) {
+        const { root, renderer } = fixture();
+        renderer.registerTemplate(
+          key(1),
+          template(element(parent, [listNode])),
+        );
+        const change = (reason?: "failed"): Change => ({
+          kind: "ListReason",
+          list: { instance: 1, list: 0 },
+          reason,
+        });
+        expect(renderer.apply([mount(1, 1), change("failed")])).toEqual([]);
+        const [shown] = root.elements(parent);
+        const [notice] = shown.elements(child);
+        expect(notice.textContent).toBe("This list is not available.");
+        expect(notice.namespaceURI).toBe(shown.namespaceURI);
+        expect(renderer.apply([change()])).toEqual([]);
+        expect(shown.elements(child)).toEqual([]);
+      }
     });
 
     it("tells an editor of an instance inside the page from the page's own", () => {

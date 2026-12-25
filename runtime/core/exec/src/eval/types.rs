@@ -120,7 +120,7 @@ pub(crate) fn present(
 
 /// Gives an optional field of an event the value itself. A row that a query
 /// or a call computed can still hold it as `Some`.
-pub(crate) fn event(
+pub fn event(
     plan: &ExecutablePlan,
     row: TypeId,
     event: &mut Datum,
@@ -275,7 +275,7 @@ fn matches(
         ) => {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(v) = world.and_then(|w| w.configured.get(&(*interface, *use_id))) {
-                return v == value;
+                return v.value == value.value;
             }
             let _ = (world, interface);
             plan.sub_plans.contains_key(use_id)

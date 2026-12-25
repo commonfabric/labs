@@ -132,10 +132,20 @@ the same pull request.
    defines. Other forms give the notice of SEARCH-40.
 8. [ ] **Search across instances of different patterns.** VIEW-77, VIEW-78 and
    VIEW-85 define the relation that holds one row per instance. The engine
-   library implements it, and the server does not use it.
-   _Done when_ a served pattern searches a collection of instances of three
-   patterns, and one instance's change updates only its own row. Measure the
-   cost at 10,000 instances. _Needs_ step 7.
+   library implements it. The server reads its rows for a page and never writes
+   them, so only tests have collections with members. A row names the plan of
+   its member, and an update of that member leaves the old plan there.
+   _Done when_ all of these hold:
+   - A served pattern searches a collection of instances of three patterns, and
+     one instance's change updates only its own row.
+   - An update of a member's pattern writes the member's row again in the same
+     transaction, with the new plan and the values that it supplies (VIEW-77).
+   - If the new plan no longer provides the interface, only that member is
+     unavailable, with the reason `error` (VIEW-80). The page and the other
+     members stay. This replaces the refusal `Incompatible member interface` in
+     `load_members`, which refuses the whole page.
+
+   Measure the cost at 10,000 instances. _Needs_ step 7.
 
 ## Patterns as tools
 
@@ -261,7 +271,7 @@ result on every target
 
 ## Failed values
 
-19. [ ] **A failed value stays local.** When a derived value of a view throws,
+19. [x] **A failed value stays local.** When a derived value of a view throws,
     the whole view becomes unavailable. VIEW-79 and VIEW-80 say that only that
     value and the values computed from it do, with the reason `error`, and that
     an expression can guard it (VIEW-81). A reason is delivered as VIEW-83 says.

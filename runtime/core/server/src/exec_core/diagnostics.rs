@@ -1,6 +1,7 @@
 //! Reports execution sites without formatting application data or host errors.
 
 use super::{InputId, PlanHash, SubscribeMessage, ViewId};
+use crate::protocol::{self, call::Limit};
 use commonfabric_core_exec::Refusal;
 use std::{error::Error, fmt};
 
@@ -10,6 +11,9 @@ pub(super) struct Failure {
     step: &'static str,
     view: Option<ViewId>,
     variant: Refusal,
+    /// The limit that ended the evaluation, and whether the reader may learn
+    /// which one it was (READ-20).
+    bound: Option<(Limit, u64, bool)>,
 }
 
 impl Failure {
@@ -19,6 +23,7 @@ impl Failure {
             step,
             view: None,
             variant,
+            bound: None,
         }
     }
 
@@ -28,6 +33,21 @@ impl Failure {
             view: Some(view),
             ..self
         }
+    }
+
+    pub fn reached(self, bound: Option<(Limit, u64)>, visible: bool) -> Self {
+        Self {
+            bound: bound.map(|(limit, value)| (limit, value, visible)),
+            ..self
+        }
+    }
+}
+
+/// What the reader of a refused view is told.
+pub(super) fn refusal(error: &(dyn Error + 'static)) -> protocol::Refusal {
+    match error.downcast_ref::<Failure>().and_then(|f| f.bound) {
+        Some((limit, value, true)) => protocol::Refusal::Limit { limit, value },
+        _ => protocol::Refusal::Refused,
     }
 }
 
@@ -55,7 +75,14 @@ fn diagnostic(
         .or(view)
         .map_or_else(|| "none".into(), |v| v.0.to_string());
     let hash = plan.map_or_else(|| "unknown".into(), |hash| crate::auth::hex(&hash.0[..6]));
-    format!("Execution refused phase={phase} step={step} plan={hash} view={view} error={variant}")
+    let bound = failure
+        .and_then(|f| f.bound)
+        .map_or_else(String::new, |(limit, value, _)| {
+            format!(" limit={} value={value}", limit.name())
+        });
+    format!(
+        "Execution refused phase={phase} step={step} plan={hash} view={view} error={variant}{bound}"
+    )
 }
 
 /// XSPACE-48. A parameterized method can require a scan even if the
@@ -109,6 +136,21 @@ pub(crate) fn provider(error: &(dyn Error + 'static)) {
     report(None, None, "composition", "provider", error);
 }
 
+/// Reports an instance that lacks what its reader requires (VIEW-80). The page
+/// shows only a gap.
+pub(crate) fn unfit(error: &super::composition::Unfit) {
+    eprintln!("{}", unfit_line(error.reader, error.provider));
+}
+
+fn unfit_line(reader: PlanHash, provider: PlanHash) -> String {
+    let short = |plan: PlanHash| crate::auth::hex(&plan.0[..6]);
+    format!(
+        "Instance unavailable plan={} provider={} reason=shape",
+        short(reader),
+        short(provider)
+    )
+}
+
 /// Reports a wish for another type than the one on offer (VIEW-79). The page
 /// shows only a gap. The line has the input's number and not the wished name,
 /// because not everyone who reads the log may read the pattern's source.
@@ -143,6 +185,26 @@ mod tests {
         assert_eq!(
             describe(&failure),
             "Execution refused phase=projection step=pack plan=abababababab view=1 error=Refused"
+        );
+        let limited = |visible| {
+            Failure::new("read_view", Refusal::Limit)
+                .at("projection", ViewId(1))
+                .reached(Some((Limit::Rows, 65_536)), visible)
+        };
+        assert_eq!(
+            describe(&limited(false)),
+            "Execution refused phase=projection step=read_view plan=abababababab view=1 error=Limit limit=rows value=65536"
+        );
+        let named = protocol::Refusal::Limit {
+            limit: Limit::Rows,
+            value: 65_536,
+        };
+        assert_eq!(refusal(&limited(true)), named);
+        assert_eq!(refusal(&limited(false)), protocol::Refusal::Refused);
+        assert_eq!(refusal(&failure), protocol::Refusal::Refused);
+        assert_eq!(
+            unfit_line(PlanHash([0xab; 32]), PlanHash([0xcd; 32])),
+            "Instance unavailable plan=abababababab provider=cdcdcdcdcdcd reason=shape"
         );
         assert_eq!(
             misfit_line(PlanHash([0xab; 32]), InputId(3)),

@@ -25,6 +25,7 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::{
     BOOTSTRAP_EXECUTION_PROFILE,
     upgrade::{Change, LockScope, LockSnapshot, UpgradeRejection},
+    verify_plan,
 };
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
@@ -453,6 +454,7 @@ fn save_with_imports(
             },
             lock: names,
             previous_lock,
+            recompiled: None,
             consumers: &[],
             diagnostics: vec!["compiled".into()],
         })
@@ -925,9 +927,31 @@ fn undo_before_a_column_addition_preserves_the_new_value_and_its_public_label() 
     assert_eq!(row.field_labels[&6], 0);
 }
 
+/// `with_note`, and a row needs no note.
+fn with_optional_note() -> ExecutablePlan {
+    let mut p = with_note("unused");
+    let field = &mut p.relations.get_mut(&R).unwrap().fields;
+    let field = field.get_mut(&FieldId(3)).unwrap();
+    field.default = None;
+    field.ty.optional = true;
+    let ty = field.ty.clone();
+    let TypeDef::Row { fields } = &mut p.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(3), ty);
+    p
+}
+
 #[test]
 fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
-    for (restore, keep) in [("undo", true), ("undo", false), ("recovery", true)] {
+    for (restore, keep, latest) in [
+        ("undo", true, with_note("second")),
+        ("undo", false, with_note("second")),
+        ("recovery", true, with_note("second")),
+        ("undo", true, with_optional_note()),
+        ("undo", false, with_optional_note()),
+        ("recovery", true, with_optional_note()),
+    ] {
         let f = Fixture::new(restore);
         let mut s = populated_with(&f, |n| {
             let mut change = edit(n);
@@ -942,9 +966,14 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
             change
         });
         install(&mut s, 2, &with_note("first"), "note");
-        install(&mut s, 3, &with_note("second"), "revision");
+        install(&mut s, 3, &latest, "revision");
         drop(s);
         let mut s = f.open();
+        // A branch from before the note reads its rows from the log.
+        let at = s.store().read(|snapshot| {
+            commonfabric_core_store::log::rebuild_at_batch(snapshot, 0, 5, &[REL])
+        });
+        assert!(!at.unwrap()[&REL][&[10; 32]].fields.contains_key(&3));
         if restore == "undo" {
             s.undo(session(WRITER), WRITER, &[20; 16], 120, None)
                 .unwrap();
@@ -963,27 +992,20 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
     }
 }
 
-#[test]
-fn a_deleted_row_with_a_retired_column_is_not_restored() {
-    let f = Fixture::new("retired");
+/// Runs `edit` for 10 and for 20 under `earlier`. Then installs a version that
+/// has retired the third field of `earlier`.
+fn with_retired_field(
+    f: &Fixture,
+    earlier: &ExecutablePlan,
+    edit: impl Fn(i64) -> EventOverlay,
+) -> SpaceInstance {
     let mut s = f.create();
     grant(&mut s, WRITER, Role::Writer);
-    install(&mut s, 1, &with_note("first"), "note");
+    install(&mut s, 1, earlier, "earlier");
     s.instantiate(session(OWNER), LINEAGE, &BTreeMap::new(), false, 100)
         .unwrap();
     let mut store = s.into_store().unwrap();
-    submit(&mut store, |n| {
-        let mut change = edit(n);
-        change.upserts[0]
-            .1
-            .fields
-            .insert(3, Value::text(&Text::from("kept")));
-        if n == 20 {
-            change.deletes.push((REL, [10; 32]));
-            change.upserts.clear();
-        }
-        change
-    });
+    submit(&mut store, edit);
     let mut s = SpaceInstance::open(store, false).unwrap();
     save_with_lock(
         &mut s,
@@ -995,17 +1017,97 @@ fn a_deleted_row_with_a_retired_column_is_not_restored() {
         || true,
     )
     .unwrap();
-    // The history refuses the row before the store checks its columns.
-    let result = s.undo(session(WRITER), WRITER, &[20; 16], 120, None);
-    assert!(
-        matches!(
-            &result,
-            Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
-        ),
-        "{result:?}"
-    );
+    s
+}
+
+/// `edit` with a note. Each stored column has a label.
+fn noted(n: i64) -> EventOverlay {
+    let mut change = edit(n);
+    let row = &mut change.upserts[0].1;
+    row.fields.insert(3, Value::text(&Text::from("kept")));
+    row.field_labels = [(F.0, 0), (3, 0)].into();
+    change
+}
+
+/// Recovers the state after the first edit of `with_retired_field`.
+fn recover_first_edit(s: &mut SpaceInstance) -> Result<(), AdminError> {
+    let digest = recovery_digest(4);
+    let proof = signed(review(s, OWNER, SpaceVerbId::Recover, digest), OWNER);
+    s.recover(&Crypto, session(OWNER), 4, Some(&proof), 110)
+        .map(|_| ())
+}
+
+#[test]
+fn a_deleted_row_with_a_retired_column_is_not_restored() {
+    let f = Fixture::new("retired");
+    let mut s = with_retired_field(&f, &with_note("first"), |n| {
+        let mut change = noted(n);
+        if n == 20 {
+            change.deletes.push((REL, [10; 32]));
+            change.upserts.clear();
+        }
+        change
+    });
+    // The history refuses the row before the store checks its columns. The
+    // server would take an error of the store for a fault of the space.
+    let undone = s.undo(session(WRITER), WRITER, &[20; 16], 120, None);
+    let recovered = recover_first_edit(&mut s);
+    for result in [undone.map(|_| ()), recovered] {
+        assert!(
+            matches!(
+                &result,
+                Err(AdminError::History(history::Error::WriteDenied(at))) if at.field == Some(3)
+            ),
+            "{result:?}"
+        );
+    }
     let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap();
     assert!(row.is_none());
+}
+
+/// The log has lost the value of a retired column that an event did not
+/// change, and still has its label.
+#[test]
+fn an_edit_from_before_a_column_was_retired_is_undone() {
+    for recovery in [false, true] {
+        let f = Fixture::new("retired-label");
+        let mut s = with_retired_field(&f, &with_note("first"), noted);
+        if recovery {
+            recover_first_edit(&mut s).unwrap();
+        } else {
+            let report = s
+                .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+                .unwrap();
+            assert_eq!(report.skipped, []);
+            let fields: Vec<_> = report.restored.iter().map(|at| at.field).collect();
+            assert_eq!(fields, [Some(F.0)]);
+        }
+        let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+        assert_eq!(row.fields, [(F.0, Value::Int(10))].into());
+    }
+}
+
+#[test]
+fn an_undo_names_a_new_value_that_went_with_its_retired_column() {
+    let f = Fixture::new("retired-new-value");
+    let mut s = with_retired_field(&f, &extended(true), |n| {
+        let mut change = edit(n);
+        let row = &mut change.upserts[0].1;
+        row.field_labels.insert(3, 0);
+        if n == 20 {
+            row.fields.insert(3, Value::Bool(true));
+        }
+        change
+    });
+    let report = s
+        .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+        .unwrap();
+    let fields: Vec<_> = report.restored.iter().map(|at| at.field).collect();
+    assert_eq!(fields, [Some(F.0)]);
+    let skipped: Vec<_> = report.skipped.iter().map(|(at, _)| at.field).collect();
+    assert_eq!(skipped, [Some(3)]);
+    let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+    assert_eq!(row.fields, [(F.0, Value::Int(10))].into());
 }
 
 #[test]
@@ -1106,6 +1208,186 @@ fn checks_return_schema_work_and_refusals_without_changing_durable_state() {
         )
     );
     assert_eq!(s.saved_receipt(OWNER, req.client_event_id).unwrap(), None);
+}
+
+/// A plan whose field `F` names these readers.
+fn read_by(readers: &[&str]) -> ExecutablePlan {
+    let policy = PolicyId(8);
+    let mut p = plan();
+    p.policies.insert(
+        policy,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: readers
+                        .iter()
+                        .map(|reader| PolicyAtom {
+                            kind: atom_kind::USER,
+                            parameters: vec![AtomParameter::Principal {
+                                value: (*reader).into(),
+                            }],
+                            guards: Default::default(),
+                            evidence: Default::default(),
+                        })
+                        .collect(),
+                }]
+                .into_iter()
+                .collect(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    let relation = p.relations.get_mut(&R).unwrap();
+    relation.fields.get_mut(&F).unwrap().floor = Some(policy);
+    p
+}
+
+/// Saves `p`, where the plan of `recompiled` is what this compiler makes of
+/// the bundle with that hash.
+fn save_over(
+    space: &mut SpaceInstance,
+    request: SaveRequest<'_>,
+    p: &ExecutablePlan,
+    recompiled: Option<([u8; 32], &ExecutablePlan)>,
+) -> Result<SaveResult, AdminError> {
+    let names = LockSnapshot::new(
+        LINEAGE,
+        [
+            (1, LockScope::Relation, Some("rows")),
+            (2, LockScope::Fields(R), Some("amount")),
+            (8, LockScope::Policy, Some("readers")),
+        ],
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let files = SourceFiles {
+        entry: "main.ts".into(),
+        modules: [("main.ts".into(), request.client_event_id.to_vec())].into(),
+        lock: b"fixed".to_vec(),
+    };
+    let plans = [SourcePlan {
+        plan: p,
+        entry: &files.entry,
+        export: "default",
+        debug: None,
+    }];
+    let previous = space
+        .running(LINEAGE)
+        .map(|saved| (saved.bundle_id, &names));
+    let recompiled = recompiled.map(|(bundle, plan)| (bundle, verify_plan(plan).unwrap()));
+    space.save(session(OWNER), request, || {
+        Ok(CompiledSave {
+            plans: &plans,
+            files: &files,
+            compiler_version: "v1",
+            lock: &names,
+            previous_lock: previous,
+            recompiled: recompiled.as_ref().map(|(bundle, plan)| (*bundle, plan)),
+            consumers: &[],
+            diagnostics: vec![],
+        })
+    })
+}
+
+#[test]
+fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
+    let f = Fixture::new("compiler-loosened");
+    let mut s = f.create();
+    let (strict, loose) = (read_by(&["a"]), read_by(&["a", "b"]));
+    let first = request(&[1; 16], SaveCondition::Absent);
+    let SaveResult::Saved(saved) = save_over(&mut s, first, &strict, None).unwrap() else {
+        panic!()
+    };
+    let bundle = saved.bundle_id.unwrap();
+    let next = request(&[2; 16], SaveCondition::Revision(1));
+    let check = SaveRequest {
+        check: true,
+        ..next
+    };
+
+    // Without the recompiled plan, or with that of another bundle, the
+    // installed plan is the only basis. A recompiled plan that is as strict
+    // shows that the source loosened the label.
+    for recompiled in [None, Some(([0; 32], &loose)), Some((bundle, &strict))] {
+        for request in [check, next] {
+            let refusal = match save_over(&mut s, request, &loose, recompiled) {
+                Ok(SaveResult::Checked(check)) => check.refusal.unwrap(),
+                Err(AdminError::Save(refusal)) => refusal,
+                other => panic!("{other:?}"),
+            };
+            assert!(matches!(
+                refusal,
+                SaveRefusal::Upgrade(UpgradeRejection::LoosenedConfidentiality(_))
+            ));
+        }
+    }
+
+    let basis = Some((bundle, &loose));
+    let SaveResult::Checked(result) = save_over(&mut s, check, &loose, basis).unwrap() else {
+        panic!()
+    };
+    assert_eq!(result.refusal, None);
+    assert_eq!(result.changes.len(), 1);
+    assert_eq!(result.changes[0].change, Change::LoosenedConfidentiality);
+    assert_eq!(result.by_runtime, result.changes);
+    let SaveResult::Saved(second) = save_over(&mut s, next, &loose, basis).unwrap() else {
+        panic!()
+    };
+
+    // Each version keeps the source that a save compiled into its plan.
+    let versions = |s: &SpaceInstance| {
+        for (base, plan, saved) in [(saved.position, &strict, saved), (u64::MAX, &loose, second)] {
+            let (found, source) = s.compiled_version(LINEAGE, base).unwrap().unwrap();
+            assert_eq!(&s.plan(found).unwrap(), plan);
+            assert_eq!(Some(source.bundle_hash), saved.bundle_id);
+        }
+        let unknown = s.compiled_version(LineageId([7; 32]), u64::MAX);
+        assert!(unknown.unwrap().is_none());
+    };
+    versions(&s);
+    drop(s);
+    versions(&f.open());
+}
+
+#[test]
+fn a_plan_is_a_basis_only_once_it_is_known_to_come_from_its_source() {
+    let f = Fixture::new("configured-basis");
+    let mut store = f.create().into_store().unwrap();
+    let (strict, loose) = (read_by(&["a"]), read_by(&["a", "b"]));
+    let bundle = commonfabric_core_store::binding::SourceBundleRecord {
+        bundle_hash: content_hash(b"source"),
+        entry: "main.ts".into(),
+        compiler_version: "v1".into(),
+        bytes: b"source".to_vec(),
+    };
+    store
+        .install_plan_with_source(&strict, Some(&bundle))
+        .unwrap();
+    store.park().unwrap();
+    let mut s = f.open();
+    let running = s.running(LINEAGE).unwrap();
+    assert_eq!(running.bundle_id, Some(bundle.bundle_hash));
+    let save = |s: &mut SpaceInstance, event| {
+        let request = request(event, SaveCondition::None);
+        save_over(s, request, &loose, Some((bundle.bundle_hash, &loose)))
+    };
+    assert!(s.compiled_version(LINEAGE, u64::MAX).unwrap().is_none());
+    assert!(matches!(
+        save(&mut s, &[2; 16]),
+        Err(AdminError::Save(SaveRefusal::Upgrade(
+            UpgradeRejection::LoosenedConfidentiality(_)
+        )))
+    ));
+
+    // A server that compiles the source later can find the same plan.
+    s.record_compiler(running.plan_hash, bundle.bundle_hash, "7")
+        .unwrap();
+    let (plan, _) = s.compiled_version(LINEAGE, u64::MAX).unwrap().unwrap();
+    assert_eq!(plan, running.plan_hash);
+    assert!(matches!(save(&mut s, &[3; 16]), Ok(SaveResult::Saved(_))));
 }
 
 #[test]
@@ -1566,7 +1848,7 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
         branch: Some(id),
         ..request(&[2; 16], SaveCondition::Revision(1))
     };
-    let SaveResult::Rehearsed(saved, changes) =
+    let SaveResult::Rehearsed(saved, changes, _) =
         save(&mut s, owner, req, &extended(true), "upgrade").unwrap()
     else {
         panic!()
@@ -1636,6 +1918,7 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
                             compiler_version: "v1",
                             lock: &lock,
                             previous_lock,
+                            recompiled: None,
                             consumers: &[],
                             diagnostics: vec![],
                         })
@@ -1699,6 +1982,7 @@ fn one_queue_turn_has_one_winner_and_retries_are_scoped_to_the_actor() {
                     compiler_version: "v1",
                     lock,
                     previous_lock: Some((first.bundle_id, lock)),
+                    recompiled: None,
                     consumers: &[],
                     diagnostics: vec![],
                 })
@@ -2972,6 +3256,7 @@ impl Texts {
                     compiler_version: "v1",
                     lock: &lock,
                     previous_lock: previous,
+                    recompiled: None,
                     consumers: &[],
                     diagnostics: vec![],
                 })

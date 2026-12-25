@@ -124,6 +124,32 @@ fn a_private_key_raises_the_conversation_of_a_request() {
 }
 
 #[test]
+fn a_request_in_a_private_space_carries_the_readers_of_the_space() {
+    let mut pattern = Pattern::private_key();
+    pattern.space.confidentiality = vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
+    let mut world = World::new(
+        vec![
+            calls("submit_result", json!({"result":"done"})),
+            says("done"),
+        ],
+        json!({}),
+    );
+    world.profile.ceiling = harness_records::Label(pattern.space.clone());
+    world.write_profiles();
+    world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let result = worker.event(RESULT);
+    pattern.check_arguments(&worker, &result, "\"done\"");
+    let event = turn_started(&world);
+    let label = &first_part(&event).raw.as_ref().unwrap().label.0;
+    let named = json!(label.confidentiality).to_string();
+    assert!(named.contains("space_reader"), "{named}");
+    assert!(named.contains(did(1).as_str()), "{named}");
+    worker.reply(&result, true);
+    worker.stop();
+}
+
+#[test]
 fn t_run_1_a_pattern_job_and_run_have_the_same_events_and_export() {
     let mut pattern = Pattern::new();
     pattern.author = None;
@@ -739,6 +765,9 @@ fn run_27_a_burst_waits_for_a_free_run_before_claiming_more() {
     let next = worker.event(CLAIM);
     assert!(pattern.apply(&mut worker, &next, ""));
     assert!(world.gateway.wait_for_step(8, LIMIT));
+    // The first run is over, and the stop leaves the others as they are.
+    worker.stop();
+    assert_eq!(in_flight(&world), 8);
 }
 
 #[test]

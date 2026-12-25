@@ -15,7 +15,12 @@ import {
 
 import { FrameWriter } from "../src/protocol/binary.ts";
 import { limits } from "../src/protocol/limits.ts";
-import { readResponse, writeResponse } from "../src/protocol/outcome.ts";
+import {
+  readObservation,
+  readResponse,
+  writeObservation,
+  writeResponse,
+} from "../src/protocol/outcome.ts";
 import * as abi from "../../core/abi/browser-codec.ts";
 
 describe("protocol", () => {
@@ -204,6 +209,19 @@ describe("protocol", () => {
       writeResponse(encoded, reply);
       expect(encoded.finish()).toEqual(bytes);
     }
+  });
+
+  it("reads a label with every kind of integrity claim", async () => {
+    const path = new URL(
+      "../../core/protocol/tests/label.hex",
+      import.meta.url,
+    );
+    const label = (await Deno.readTextFile(path)).trim();
+    const entry = { id: 1, label };
+    expect(readObservation(writeObservation(entry))).toEqual(entry);
+    expect(() => writeObservation({ id: 1, label: label.slice(0, -2) }))
+      .toThrow();
+    expect(() => writeObservation({ id: 1, label: `${label}00` })).toThrow();
   });
 
   it("matches the Rust server vectors byte for byte", async () => {
@@ -638,6 +656,52 @@ describe("browserCoreCodec.decodeSubmit", () => {
       event: undefined,
       reason: { class: "handler", detail: "The list is full." },
     }]);
+  });
+});
+
+describe("browserCoreCodec.decodeChanges", () => {
+  it("gives the reason of a list that has no rows", () => {
+    // A list that is pending or syncing still loads. The others failed.
+    for (
+      const [code, reason] of [
+        [undefined, undefined],
+        [0, "loading"],
+        [1, "loading"],
+        [2, "failed"],
+        [3, "failed"],
+      ] as const
+    ) {
+      const write = new FrameWriter("payload");
+      write.u32(0);
+      write.u32(1);
+      write.u8(14);
+      write.u8(0);
+      write.u32(7);
+      write.u32(2);
+      write.u8(code === undefined ? 0 : 1);
+      if (code !== undefined) write.u8(code);
+      const { changes } = abi.browserCoreCodec.decodeChanges(write.finish());
+      expect(changes).toEqual([{
+        kind: "ListReason",
+        list: { instance: 7, list: 2 },
+        reason,
+      }]);
+    }
+  });
+
+  it("refuses a list reason that it does not know", () => {
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(1);
+    write.u8(14);
+    write.u8(0);
+    write.u32(7);
+    write.u32(2);
+    write.u8(1);
+    write.u8(5);
+    expect(() => abi.browserCoreCodec.decodeChanges(write.finish())).toThrow(
+      "Invalid list reason",
+    );
   });
 });
 

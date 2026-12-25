@@ -165,10 +165,10 @@ pub(super) fn arguments(
             }
         };
         // The verifier admits an optional expression for a sparse field.
-        // CLIENT-67 gives reviewed captures to the server to reconstruct.
         if matches!(
             binding.target,
             EventBindingTarget::Handler { .. }
+                | EventBindingTarget::Reviewed { .. }
                 | EventBindingTarget::VerbRef {
                     reference: Binding::Verb { .. }
                 }
@@ -327,6 +327,37 @@ pub(super) struct Candidate<'a> {
     pub revisions: Revisions,
     pub edits: Vec<Staged>,
     pub allocations: PlanTable<Id, Creation>,
+}
+
+/// Puts what the handler found in the fields of the tab in place of what the run
+/// left there, because the server runs the handler again from these values. A
+/// found value that names a row which the page does not have stays out. Another
+/// person may have removed that row, and the server would refuse the event.
+pub(super) fn restore_found(
+    observed: &mut Observations,
+    evaluator: &Evaluator,
+    labels: &mut LabelDictionary,
+) {
+    let (plan, world) = (evaluator.plan.executable(), evaluator.world);
+    for ((row, field), value) in observed.fields.iter_mut() {
+        if plan.relations[&row.relation].scope != Scope::PerSession {
+            continue;
+        }
+        let Some(fields) = world.rows.get(row).map(|row| &row.fields) else {
+            continue;
+        };
+        let found = match (
+            fields.get(field),
+            world.field_labels.get(&(row.relation, *field)),
+        ) {
+            (Some(found), _) => found.clone(),
+            (None, Some(label)) => Datum::new(Value::Undefined, label.clone()),
+            (None, None) => continue,
+        };
+        if evaluator.may_name(&found, labels) {
+            *value = found;
+        }
+    }
 }
 
 pub(super) fn dependencies(

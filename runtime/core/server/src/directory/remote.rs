@@ -105,7 +105,8 @@ pub struct ExportImage {
     /// The viewer's role in the space. A consumer grants at most
     /// [`Role::Reader`] through an image.
     pub role: Role,
-    /// The label of everyone who can read the space.
+    /// The label of everyone who can read the space, joined with that of the
+    /// inputs through which the instance passes on the exports.
     pub audience: Label,
     /// The label on the instance's existence.
     pub existence: Label,
@@ -169,7 +170,7 @@ impl ExportImage {
         session: &Session,
         (handle, interface, known): (Id, InterfaceId, &mut TimedLabel),
         labels: &mut LabelDictionary,
-    ) -> Option<()> {
+    ) -> Option<crate::HostResult<()>> {
         if !peer.active() || peer.verified.live(crate::lifecycle::now()).is_err() {
             return None;
         }
@@ -184,13 +185,14 @@ impl ExportImage {
         let audience = labels.intern(self.audience.clone()).ok()?;
         *known = audience.clone();
         let plan = self.plan.verified();
-        Frame::project_exports(
+        let projected = Frame::project_exports(
             reader,
             ReferenceSite {
                 selected: None,
                 handle,
                 interface,
                 audience: audience.clone(),
+                path: Label::default(),
                 role: Role::Reader,
             },
             &plan,
@@ -210,15 +212,20 @@ impl ExportImage {
                 });
                 Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
-        )
-        .ok()?;
+        );
+        if let Err(error) = projected {
+            // Only a provider that does not fit has a reason of its own. A plan
+            // that delegates stands for an owner that the viewer may not see.
+            let unfit = error.is::<crate::exec_core::composition::Unfit>();
+            return (unfit && plan.interface.delegate.is_none()).then_some(Err(error));
+        }
         if reader.reads_space_members() {
             let members = MemberSnapshot::new(self.members.as_deref()?, audience);
             world
                 .instance_members
                 .insert(handle, (viewer.as_str().into(), members));
         }
-        Some(())
+        Some(Ok(()))
     }
 }
 
@@ -341,35 +348,49 @@ impl Arrivals {
 /// The immutable source of one space's rows in an evaluation.
 #[derive(Clone)]
 pub(super) enum SourceCut {
-    Local(Weak<crate::exec_core::PublishedSpaceHead>),
+    /// A head of a space on this server, and its position in the shared rows,
+    /// which is still known after the writer has retired the head.
+    Local(Weak<crate::exec_core::PublishedSpaceHead>, u64),
     Remote(Weak<ExportImage>),
 }
 
 impl SourceCut {
+    pub fn local(head: &Arc<crate::exec_core::PublishedSpaceHead>) -> Self {
+        Self::Local(Arc::downgrade(head), head.root.positions().space_position)
+    }
+
+    /// The position in the shared rows of a space on this server.
+    pub fn space_position(&self) -> Option<u64> {
+        match self {
+            Self::Local(_, position) => Some(*position),
+            Self::Remote(_) => None,
+        }
+    }
+
     /// Whether both name one cut, given that their positions agree. A local
     /// writer can publish two heads at one position. An image names its cut
     /// by the position alone.
     pub fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Local(a), Self::Local(b)) => a.ptr_eq(b),
+            (Self::Local(a, _), Self::Local(b, _)) => a.ptr_eq(b),
             _ => true,
         }
     }
 
     pub fn is_head(&self, head: &Arc<crate::exec_core::PublishedSpaceHead>) -> bool {
-        matches!(self, Self::Local(old) if old.ptr_eq(&Arc::downgrade(head)))
+        matches!(self, Self::Local(old, _) if old.ptr_eq(&Arc::downgrade(head)))
     }
 
     pub fn image(&self) -> Option<&Weak<ExportImage>> {
         match self {
-            Self::Local(_) => None,
+            Self::Local(..) => None,
             Self::Remote(image) => Some(image),
         }
     }
 
     pub fn head(&self) -> Option<Arc<crate::exec_core::PublishedSpaceHead>> {
         match self {
-            Self::Local(head) => head.upgrade(),
+            Self::Local(head, _) => head.upgrade(),
             Self::Remote(_) => None,
         }
     }
@@ -396,6 +417,10 @@ pub(super) struct Pass {
     /// decide a commit. A commit does not check that the remote cut is still
     /// current, so the remote values are withheld from that evaluation.
     pub display: bool,
+    /// Whether the result is a request to a service. The values of a space that
+    /// is in use are withheld from it, so that it does not depend on their
+    /// absence.
+    pub request: bool,
     /// Whose evaluation this is. One turn can evaluate for several viewers,
     /// whose images arrive separately and can show different cuts.
     viewer: Option<Viewer>,

@@ -43,6 +43,8 @@ pub(super) struct Demand {
     /// projection are current.
     pub expiry: ProviderExpiry,
     pub leaves: mounts::Leaves,
+    /// What the last projection read. `None` if something else can change it.
+    pub read: Option<Box<projection::Basis>>,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
     >,
@@ -182,6 +184,15 @@ pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
 }
 
 impl Demand {
+    /// The relations of which the browser gets rows beside the finished views.
+    pub fn released_relations(&self) -> impl Iterator<Item = RelationId> {
+        let editors = self.projected_editors.values();
+        self.prediction
+            .iter()
+            .copied()
+            .chain(editors.map(|editor| editor.field.relation))
+    }
+
     /// Hydrate response rows for the server-side join, keeping them out of
     /// the relations released to the browser.
     pub fn include_responses(&self, plan: &ExecutablePlan, relations: &mut BTreeSet<RelationId>) {
@@ -287,6 +298,8 @@ impl Demand {
             0,
             labels.dictionary(),
         ))?;
+        // Few pages have a row that a view shows in full, so this waits for one.
+        let mut admission = None;
         let mut rows = BTreeMap::new();
         for &relation in &self.prediction {
             let Some(source) = root.relation(key(plan, relation)) else {
@@ -301,22 +314,24 @@ impl Demand {
                 };
                 if row.partition == 0
                     && viewer.reader.visible(plan, relation, &row)
-                    && row.labels.declared == 0
-                    && row.labels.integrity == 0
-                    && row.labels.link == 0
-                    && row.reference_labels.is_empty()
-                    && row_classes(&row).all(|id| {
-                        labels.class_shape(id).is_some_and(|shape| {
-                            session.clearance().allows(shape) && display.allows(shape)
-                        })
-                    })
                     && !row.fields.is_empty()
                     && row
                         .fields
                         .values()
                         .all(|v| shown.fields.values().any(|f| f.value.as_ref() == Some(v)))
                 {
-                    rows.insert(row.id, confirmed_row(relation, row));
+                    let entry = confirmed_row(relation, row);
+                    let admission = match &mut admission {
+                        Some(admission) => admission,
+                        None => {
+                            let clearances = [session.clearance(), &display];
+                            let class = |id| portable_class(labels, id).ok();
+                            admission.insert(checked(release.admission(clearances, class))?)
+                        }
+                    };
+                    if admission.admits(&entry) {
+                        rows.insert(entry.row.id, entry);
+                    }
                 }
             }
         }
@@ -697,6 +712,7 @@ impl Demand {
             targets_read: Default::default(),
             expiry: Default::default(),
             leaves: Default::default(),
+            read: None,
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
             subscription,
             request_id: 0,
