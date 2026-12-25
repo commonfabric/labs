@@ -9698,7 +9698,8 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
 
 /// A session with a limit gets a page as somebody gets it who may read no more. A private
-/// text withholds only itself, and nothing tells of a row that the session may not know of.
+/// text withholds only itself. A list with a row that they may not know of is refused, and
+/// with it the view (LABEL-39).
 #[tokio::test]
 async fn a_limited_session_reads_the_rows_of_a_page_that_its_limit_admits() {
     use commonfabric_core_protocol::argument::Argument;
@@ -9708,24 +9709,34 @@ async fn a_limited_session_reads_the_rows_of_a_page_that_its_limit_admits() {
     let space = space_for_root(&mut owner).await;
     let grant = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut owner, space, 10, grant).await;
-    let page = SOME_PRIVATE_ROWS.replace("OWNER", &did(&id(1)));
-    let page = pattern(&mut owner, space, &page, 11).await;
-    let app = instance(&mut owner, space, &page, 12, &[]).await;
-    for (n, verb, text) in [(13, "keep", "secret"), (14, "add", "public")] {
-        let text = vec![("text", Argument::Text(text.into()))];
-        super::part_lookups::call(&mut owner, app, verb, n, text).await;
-    }
-    let view = subscription(app.0, app.1, page.views.active["entry#Page.[UI]"]);
+    let both = SOME_PRIVATE_ROWS.replace("OWNER", &did(&id(1)));
+    let drafts = "<ol>{s.drafts.map(draft=><li>{draft.text}</li>)}</ol>";
+    let notes = both.replace(drafts, "");
     let mut wrong = vec![];
-    for (name, private, mut program) in programs(&server).await {
-        let read = open_view(&mut program, view.clone()).await;
-        let ServerMessage::First(first) = read else {
-            panic!("{name}: {read:?}")
-        };
-        let sent = [first.rows, first.dictionaries.identifiers].concat();
-        let sent = ["public", "secret", "hidden"].map(|part| contains_value(&sent, text(part)));
-        if sent != [true, private, private] {
-            wrong.push(format!("{name}: {sent:?}"));
+    for (n, source, all, less) in [
+        (11, notes, "public secret", "public"),
+        (21, both, "public secret hidden", "refused"),
+    ] {
+        let page = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &page, n + 1, &[]).await;
+        for (n, verb, text) in [(n + 2, "keep", "secret"), (n + 3, "add", "public")] {
+            let text = vec![("text", Argument::Text(text.into()))];
+            super::part_lookups::call(&mut owner, app, verb, n, text).await;
+        }
+        let view = subscription(app.0, app.1, page.views.active["entry#Page.[UI]"]);
+        for (name, private, mut program) in programs(&server).await {
+            let shown = match open_view(&mut program, view.clone()).await {
+                ServerMessage::First(first) => {
+                    let sent = [first.rows, first.dictionaries.identifiers].concat();
+                    let mut texts = vec!["public", "secret", "hidden"];
+                    texts.retain(|part| contains_value(&sent, text(part)));
+                    texts.join(" ")
+                }
+                _ => "refused".into(),
+            };
+            if shown != if private { all } else { less } {
+                wrong.push(format!("{n}, {name}: {shown}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
