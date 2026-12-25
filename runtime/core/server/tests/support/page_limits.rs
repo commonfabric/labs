@@ -52,7 +52,7 @@ async fn a_page_that_needs_too_much_names_the_limit_that_it_reached() {
     let other = instance(&mut owner, space, &lock, 4, &[]).await;
     for (n, (app, lock)) in [(root, &root_lock), (other, &lock)].into_iter().enumerate() {
         let nonce = 50 + 10 * n as u8;
-        call(&mut owner, app, "resize", nonce, size(1e9)).await;
+        call(&mut owner, app, "resize", nonce, size(5e7)).await;
         for viewer in [1, 2] {
             let reply = answer(&server, viewer, app, lock).await;
             let ServerMessage::Refusal(refusal) = reply else {
