@@ -344,7 +344,9 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
 - **CLIENT-18.** A client names a row only by an identifier the server sent
   to that session. The server keeps, per session, the set of identifiers it
   has sent. An event that names any other identifier is refused before a
-  handler runs, with the refusal a missing identifier gets.
+  handler runs, with the refusal a missing identifier gets. The exception is
+  the event's target instance, which the server tests against the session's
+  role and bound (IDENT-17).
 - **CLIENT-19.** A message carries the identifiers its own rows need and no
   others.
 - **CLIENT-20.** A row sent to a client carries label identifiers in a
@@ -490,7 +492,8 @@ A template holds:
   its template.
 - **CLIENT-30.** An event binding's arguments are computed by the core from
   rows. The host supplies only what a person entered through a component's
-  handle. No closure from the pattern runs on the main thread.
+  handle. One event can carry arguments of both kinds. No closure from the
+  pattern runs on the main thread.
 - **CLIENT-134.** A template sets only the attributes listed for its
   element. Every element and component takes `class`, `id`, `role`, `slot`,
   `style`, `title`, `data-*` and `aria-*`, except `aria-activedescendant`,
@@ -509,9 +512,9 @@ A template holds:
   the renderer lists those for each component.
 - **CLIENT-137.** A drawing is an `svg` element with the shapes `g`, `path`,
   `circle`, `ellipse`, `rect`, `line`, `polyline` and `polygon`. It has its own
-  list of attributes: geometry, paint, opacity, `role`, `aria-label` and
-  `aria-hidden`. It has no event, link, style, text or reference to another
-  resource. A region and a list inside a drawing hold shapes only, and no
+  list of attributes: geometry, `transform`, paint, opacity, `role`,
+  `aria-label` and `aria-hidden`. It has no event, link, style, text or
+  reference to another resource. A region and a list inside a drawing hold shapes only, and no
   template is used both inside and outside a drawing. Every attribute except
   `role` can have a computed value.
   - The compiler and the verifier check a literal, and the renderer checks every
@@ -519,6 +522,15 @@ A template holds:
   - A computed value passes the clearance check of CLIENT-62 like any other
     attribute. If the renderer then refuses the value, it leaves out that one
     attribute and names it. The rest of the drawing stays.
+- **CLIENT-138.** A `transform`, in a style or in a drawing, has at most eight
+  calls. Each one moves, scales or turns in the plane. In a style, `transform`
+  and `transform-origin` take literal numbers with units and no custom property,
+  and a `transition` can name them. In a drawing, the numbers have no unit. One
+  list of examples tests the verifier and the renderer. A `transform` gives a
+  view no more reach than `position:absolute` with a size and a `z-index`: a
+  dialog of the host opens in the browser's top layer, which no style of a view
+  moves, scales or covers. The shell keeps a view in a layer of its own, below
+  the shell's navigation and messages.
 - **CLIENT-31.** The host builds one HTML template element per template hash,
   clones it to mount an instance, and finds each hole once, by its path in
   the tree.
@@ -2006,6 +2018,9 @@ run in a native application in place of a browser.
   first entry exceeds its budget, or when the JavaScript loaded before the
   first screen exceeds either ceiling. It warns when the WebAssembly build
   exceeds its limit in CLIENT-12, or their combined gzip size the total.
+  The check launches the page twice, each time in a new browser process and
+  profile. The time of the second launch has to meet the budget, and that of
+  the first is only reported.
   A component bundled for the client pulls in no package of the Cell
   runtime.
   T-CORE-16 holds the size.
