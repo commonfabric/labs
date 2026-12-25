@@ -161,18 +161,12 @@ async fn a_stated_value_needs_a_field_of_the_tab_in_this_instance() {
     app.shutdown().await;
 }
 
-/// The page keeps a `Private` text back. A page that states one all the same
-/// shows it to its own person only, as if the person had typed it there.
+/// A page that states a text of a private field shows it to its own person only,
+/// as if the person had typed it there.
 #[tokio::test]
 async fn a_stated_private_text_reaches_nobody_else() {
-    // A page states nothing if it computes all of its texts itself.
+    // The server computes the second text of this page.
     let [_, public] = draft_pages();
-    let mut twin = Harness::install(compile(&public), &[1]).await;
-    twin.fire(0, edit("Noodles")).await;
-    let values = twin.resumed_values(0).unwrap();
-    assert_ne!(values, 0u32.to_le_bytes());
-    twin.shutdown().await;
-
     let private = with(
         &public,
         "draft: PerSession<string | undefined>",
@@ -193,6 +187,11 @@ async fn a_stated_private_text_reaches_nobody_else() {
         "",
     );
     let mut app = Harness::install(compile(&private), &[1, 2]).await;
+    app.fire(0, edit("Noodles")).await;
+    let values = app.resumed_values(0).unwrap();
+    // A new page has no draft, and states the one of the page before it.
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("span").text, "");
     app.reconnect_stating(0, values).await;
     assert_eq!(app.view(0).one("span").text, "Noodles");
     assert_eq!(app.view(1).one("span").text, "");
