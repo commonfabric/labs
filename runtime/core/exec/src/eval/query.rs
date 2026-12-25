@@ -3371,9 +3371,9 @@ impl Evaluator<'_> {
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
-            ParameterSource::Input { input } if self.goes_without(input) => {
-                Some(Datum::new(Value::Undefined, labels.public()))
-            }
+            ParameterSource::Input { input } if self.goes_without(input).is_some() => self
+                .goes_without(input)
+                .map(|label| Datum::new(Value::Undefined, label.clone())),
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             ParameterSource::Input { input }
                 if !self.world.inputs.contains_key(&input)
@@ -3387,7 +3387,7 @@ impl Evaluator<'_> {
                     self.plan.types[parameter.ty.0 as usize],
                     TypeDef::Optional { .. }
                 );
-                Some(self.looked_up(input, optional, labels))
+                Some(self.looked_up(input, optional, labels)?)
             }
             ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
                 Some(self.input(input, labels)?)

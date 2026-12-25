@@ -337,3 +337,23 @@ fn a_loop_visits_the_names_of_a_record() {
         check(body, expected);
     }
 }
+
+#[test]
+fn a_function_starts_with_no_values_of_the_blocks_and_calls_before_it() {
+    let helpers = r#"
+        function sign(n: number): number { return n < 0 ? -1 : 1; }
+        function order(list: number[], up: boolean): number[] {
+            const own = [...list];
+            if (up) own.sort((a, b) => sign(a - b)); else own.sort((a, b) => sign(b - a));
+            return own;
+        }"#;
+    check_with(
+        helpers,
+        "for (const by of [1, -1]) {
+            const own = order([2, 0, 1], by > 0); own.push(3); const kept = own;
+            for (const n of own) { if (n === 1) continue; log += digit(n); }
+            kept.push(by); log += digit(own.length);
+        }",
+        "02352035",
+    );
+}
