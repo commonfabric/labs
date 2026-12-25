@@ -2466,50 +2466,27 @@ export const Page = pattern((s: PatternState<State>) => ({
     server.stop().await;
 }
 
+/// The role that a page shows chooses no address, so it closes no link. An
+/// address that code composed stays closed, also where everyone may read.
 #[tokio::test]
-async fn outside_link_in_a_role_view_requires_public_read_access() {
-    let source = r#"
-import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s: PatternState<{}>) => ({
-    [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
-}));
-"#;
-    check_role_link(source, false).await;
-}
-
-#[tokio::test]
-async fn mounted_role_link_tracks_public_read_access_through_its_parent() {
-    check_role_link(
+async fn a_constant_link_opens_in_a_role_view_and_a_composed_one_does_not() {
+    const LINKS: &str = r#"<a href="https://example.org">Site</a><a href={"https://example.com/"+myRole()}>Role</a>{myRole()==="owner"?"Owner":"Writer"}"#;
+    let page = format!(
         r#"
-import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
-const Badge = pattern((s: PatternState<{}>) => ({
-    [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
-}));
-const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Badge/></section>}));
-export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}));
-"#,
-        true,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn mounted_constant_link_in_a_role_region_tracks_public_read_access() {
-    check_role_link(
+import {{myRole,pattern,UI,type PatternState}} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{{}}>) => ({{[UI]:<div>{LINKS}</div>}}));
+"#
+    );
+    check_role_link(&page, false).await;
+    let mounted = format!(
         r#"
-import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
-const Badge = pattern((s: PatternState<{}>) => ({
-    [UI]:<a href="https://example.com">Site</a>
-}));
-const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Badge/></section>}));
-const Gate = pattern((s: PatternState<{}>) => ({
-    [UI]:<div>{myRole()==="writer"?"Writer":"Other"}{myRole()==="writer" && <Panel/>}</div>
-}));
-export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Gate/></div>}));
-"#,
-        true,
-    )
-    .await;
+import {{myRole,pattern,UI,type PatternState}} from "@commonfabric/pattern-language";
+const Badge = pattern((s: PatternState<{{}}>) => ({{[UI]:<div>{LINKS}</div>}}));
+const Panel = pattern((s: PatternState<{{}}>) => ({{[UI]:<section>{{myRole()==="writer" && <Badge/>}}</section>}}));
+export const Page = pattern((s: PatternState<{{}}>) => ({{[UI]:<div><Panel/></div>}}));
+"#
+    );
+    check_role_link(&mounted, true).await;
 }
 
 #[tokio::test]
@@ -2737,44 +2714,28 @@ async fn check_role_link(source: &str, mounted: bool) {
     };
     let view = lock.views.active["entry#Page.[UI]"];
     let mut owner = server.connect(1).await;
-    let url = b"https://example.com";
-    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
-    let (mut writer, first) =
-        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
-    // The browser policy carries child window edits in the identifier table.
-    let rows = if mounted {
-        &first.dictionaries.identifiers
-    } else {
-        &first.rows
-    };
-    assert_value(rows, Value::text(&"Writer".into()));
-    assert_value(rows, Value::Opaque(vec![]));
-    assert!(!rows.windows(url.len()).any(|bytes| bytes == url));
-
-    // The writer's own role stays the same across both changes.
-    for (nonce, change, expected) in [
-        (
-            11,
-            SpaceVerb::Grant(Subject::Everyone, Role::Reader),
-            url.to_vec(),
-        ),
-        (12, SpaceVerb::Revoke(Subject::Everyone), vec![]),
-    ] {
-        commit(&mut owner, target, nonce, change).await;
-        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
-        assert!(ended.is_empty());
+    for everyone in [false, true] {
+        if everyone {
+            let grant = SpaceVerb::Grant(Subject::Everyone, Role::Reader);
+            commit(&mut owner, target, 11, grant).await;
+        }
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+        let (writer, first) =
+            socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+        // The browser policy carries child window edits in the identifier table.
         let rows = if mounted {
-            &frame.dictionaries.identifiers
+            &first.dictionaries.identifiers
         } else {
-            &frame.deltas[0].delta
+            &first.rows
         };
-        assert_eq!(
-            rows.windows(url.len()).any(|bytes| bytes == url),
-            !expected.is_empty()
-        );
-        assert_value(rows, Value::Opaque(expected));
+        assert_value(rows, Value::text(&"Writer".into()));
+        assert_value(rows, Value::Opaque(b"https://example.org".to_vec()));
+        assert_value(rows, Value::Opaque(vec![]));
+        let composed = b"https://example.com/writer";
+        assert!(!rows.windows(composed.len()).any(|bytes| bytes == composed));
+        drop(writer);
     }
-    drop((writer, owner));
+    drop(owner);
     server.stop().await;
 }
 
@@ -6353,6 +6314,8 @@ mod instance_bindings;
 mod part_lookups;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
+#[path = "support/prediction_rows.rs"]
+mod prediction_rows;
 #[path = "support/refused_plans.rs"]
 mod refused_plans;
 #[path = "support/removed_instances.rs"]

@@ -503,14 +503,7 @@ fn t_view_28_link_release_retains_blob_and_checks_only_changed_destinations() {
     let mut release = |output: views::Output| {
         let mut image = views::Image::from([((VIEW, 0), output)]);
         let mut targets = BTreeSet::new();
-        window.release(
-            &plan,
-            actor,
-            Default::default(),
-            Some(&resolver),
-            &mut image,
-            &mut targets,
-        );
+        window.release(&plan, actor, Some(&resolver), &mut image, &mut targets);
         assert!(targets.contains(&Target::Handle([7; 32])));
         image.remove(&(VIEW, 0)).unwrap()
     };
@@ -2401,6 +2394,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
         actor,
         1,
         positions,
+        &[executable_hash(&plan).unwrap().0],
     )?;
     resumed.seq = 3;
     assert!(resumed.deltas[0].positions.space > positions.space);
