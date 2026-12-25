@@ -614,6 +614,7 @@ impl Demand {
             || project_children
             || directory
             || columns::private(plan)
+            || requires_evidence(plan, &relations)
             || checked_destinations(plan)
             || !plan.interface.text_contracts.is_empty();
         if projected_only {
@@ -712,6 +713,18 @@ impl Demand {
             },
         })
     }
+}
+
+/// Whether a stored value of `relations` can lack evidence that its field requires.
+/// Such a value is withheld (LABEL-92), and a stored row cannot be sent without it.
+/// Session rows stay local, as for `columns::private`.
+fn requires_evidence(plan: &ExecutablePlan, relations: &BTreeSet<RelationId>) -> bool {
+    relations
+        .iter()
+        .map(|id| &plan.relations[id])
+        .filter(|relation| relation.scope != Scope::PerSession)
+        .flat_map(|relation| relation.fields.values())
+        .any(|field| field.ty.requires_integrity.is_some() && !seed::empty_selection(plan, field))
 }
 
 // Row references can be nested in a compound value. Their targets must arrive

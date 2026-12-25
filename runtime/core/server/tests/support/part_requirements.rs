@@ -2,7 +2,7 @@
 //! page.
 
 use super::{
-    instance_bindings::{address, instance, open_view, save_with},
+    instance_bindings::{address, instance, open_view, root_instance, save_with},
     part_lookups::{Tab, call, paints},
     *,
 };
@@ -164,5 +164,55 @@ export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>
                 "{added}"
             );
         }
+    }
+}
+
+/// The default of a field has no author. The queue of a space draws the page of its
+/// root and sent the stored row, which cannot leave out one value. The directory
+/// draws the page of another instance.
+#[tokio::test]
+async fn a_page_opens_without_the_evidence_that_a_field_requires() {
+    let fields = [
+        ("a shared field", "Certified", ""),
+        ("a personal field", "PerUser<Certified>", ""),
+        (
+            "an editor",
+            "Certified",
+            "<cf-code-editor $value={s.body}/>",
+        ),
+    ];
+    for (name, field, editor) in fields {
+        let source = format!(
+            r#"{SHARED}
+import {{type PerUser,type Text}} from "@commonfabric/pattern-language";
+type Certified = RequiresIntegrity<Default<string,"none">,Author>;
+type State = {{
+    text:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"empty">,typeof write>>;
+    note:{field};
+    body:Default<Text,"">;
+}};
+const write = handler<{{text:string}},Pick<State,"text">>(({{text}},s)=>{{s.text=text;}});
+export const Page = pattern((s:PatternState<State>)=>({{
+    write:write(s),
+    [UI]:<main><b>{{`page ${{s.text}}`}}</b>{editor}</main>
+}}));
+export default Page;"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let modules = [("main.tsx", source.as_str())];
+        let (mut owner, lock, space) = save_first(&server, 1, 1, "main.tsx", &modules, true).await;
+        let root = root_instance(&mut owner, space, &lock, 10).await;
+        let other = instance(&mut owner, space, &lock, 20, &[]).await;
+        for (n, page, app) in [(11, "root", root), (21, "another instance", other)] {
+            let page = format!("{name}, {page}");
+            let (mut tab, first) = Tab::open(&server, &page, app, &lock).await;
+            assert!(paints(&first, "page empty"), "{page}");
+            call(&mut owner, app, "write", n, text("text", "written")).await;
+            tab.follow(&page, vec!["page written"]).await;
+            let (_, again) = Tab::open(&server, &page, app, &lock).await;
+            assert!(paints(&again, "page written"), "{page}");
+        }
+        server.stop().await;
     }
 }
