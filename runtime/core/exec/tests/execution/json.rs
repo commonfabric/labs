@@ -107,6 +107,18 @@ impl App {
         event: Value,
         viewer: &str,
     ) -> (Run, Option<Disposition>) {
+        let (run, outcome) = self.outcome(handler, event, viewer);
+        (run, outcome.err())
+    }
+
+    /// Runs a handler as Alice. Returns the run, and the outcome that `viewer`
+    /// receives.
+    pub(super) fn outcome(
+        &mut self,
+        handler: &str,
+        event: Value,
+        viewer: &str,
+    ) -> (Run, Result<Disposition, Disposition>) {
         let handler = self.handler(handler);
         let verified = self.installed.verified();
         let sender = session(&self.labels, "alice", 0);
@@ -131,8 +143,42 @@ impl App {
         let clearance = clearance(viewer);
         let outcome = eval
             .invoke(handler, args, 1, &mut self.labels, 1_000_000, &clearance)
-            .err();
+            .map(|(_, outcome)| outcome);
         (run, outcome)
+    }
+
+    /// Runs a handler without an event for a session that sends `supplied`
+    /// with it. Returns whether the run read data that the space stores.
+    pub(super) fn reads_stored(&mut self, handler: &str, supplied: &[(&str, Value)]) -> bool {
+        let handler = self.handler(handler);
+        let public = self.labels.public();
+        let supplied = supplied.iter().map(|(name, value)| {
+            let place = (self.row.clone(), self.field(name));
+            (place, Datum::new(value.clone(), public.clone()))
+        });
+        let supplied = supplied.collect();
+        let verified = self.installed.verified();
+        let sender = session(&self.labels, "alice", 0);
+        self.world.partitions.insert(self.row.clone(), vec![0]);
+        let identity = SpaceIdentity::new(&[2; 32]);
+        let (bindings, authority) = Default::default();
+        let mut eval = Evaluator::new(
+            &verified,
+            &self.world,
+            &sender,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        eval.session_inputs = Some(&supplied);
+        let mut args = vec![Datum::new(Value::Record(BTreeMap::new()), public)];
+        for input in verified.executable().handlers[&handler].state.values() {
+            args.push(eval.input(*input, &mut self.labels).unwrap());
+        }
+        let run = eval.trace_handler(handler, args, 1, &mut self.labels, 1_000_000);
+        let run = run.unwrap();
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        run.observations.stored
     }
 
     /// Runs the handler `load` in the engine and in the reference interpreter,

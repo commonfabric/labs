@@ -63,6 +63,7 @@ interface HostPage {
   close(id: string): Promise<void>;
   readable(path: string): Promise<number | string>;
   errors: string[];
+  connections: [string, boolean][];
   titles: string[];
   addresses: string[];
   urls: string[];
@@ -87,7 +88,7 @@ const mounts = new Map();
 let request, device;
 const describe = (d) => [d.principal, d.did, String(d.expires)];
 globalThis.host = {
-  errors: [],titles:[],addresses:[],urls:[],
+  errors: [],connections:[],titles:[],addresses:[],urls:[],
   request() {
     request = row.DeviceIdentity.request(localStorage);
     return request.did;
@@ -115,6 +116,7 @@ globalThis.host = {
         onTitleChange: title=>host.titles.push(title),
         onOpenAddress: address=>host.addresses.push(address),
         onOpenExternalUrl:url=>host.urls.push(url),
+        onConnectionChange:connected=>host.connections.push([id,connected]),
         onError: (e) => host.errors.push(String(e)) },
     );
     mounts.set(id, mount);
@@ -223,6 +225,24 @@ function detached(delegation: string) {
   return detachDelegation(Uint8Array.fromHex(delegation)).statement.toHex();
 }
 
+/** What the network does to the page's session sockets. */
+interface Network {
+  /** Set while new sockets close before they reach the server. */
+  down: boolean;
+
+  /** Sessions that opened with this chain receive nothing more. */
+  silent?: string;
+
+  /**
+   * The server is lost as soon as a session that opened with this chain sends
+   * its first request.
+   */
+  lost?: string;
+
+  /** Called for each socket that closed for that reason. */
+  onRefused?: () => void;
+}
+
 /** One session socket of the page, as its route saw it. */
 interface Session {
   /** The client kind in the opening message. */
@@ -243,11 +263,16 @@ interface Session {
  * recording how each opened, and marks `body[data-closed]` with the number
  * of sessions that have closed, so a wait on the page sees each close.
  */
-async function routeSessions(page: Page, server: string) {
+async function routeSessions(page: Page, server: string, network: Network) {
   const sessions: Session[] = [];
   const socket = new URL("/ws", server);
   socket.protocol = "ws:";
   await page.routeWebSocket(socket.href, (route) => {
+    if (network.down) {
+      route.close();
+      network.onRefused?.();
+      return;
+    }
     const upstream = route.connectToServer();
     const session: Session = { kind: "", chain: "", open: true, page: route };
     sessions.push(session);
@@ -260,6 +285,13 @@ async function routeSessions(page: Page, server: string) {
       }, count).catch(() => {});
     };
     route.onMessage((message) => {
+      if (session.kind && session.chain === network.lost) {
+        network.down = true;
+        closed();
+        route.close();
+        upstream.close();
+        return;
+      }
       if (typeof message !== "string" && !session.kind) {
         let control: Control | undefined;
         try {
@@ -274,7 +306,11 @@ async function routeSessions(page: Page, server: string) {
       }
       upstream.send(message);
     });
-    upstream.onMessage((message) => route.send(message));
+    upstream.onMessage((message) => {
+      if (session.chain !== network.silent || !session.chain) {
+        route.send(message);
+      }
+    });
     route.onClose(() => {
       closed();
       upstream.close();
@@ -359,7 +395,8 @@ async function drive(page: Page) {
         }
         listed.publish(build, deployment, served);
         unlisted.publish(build, deployment, served);
-        const sessions = await routeSessions(page, deployment.url);
+        const network: Network = { down: false };
+        const sessions = await routeSessions(page, deployment.url, network);
         const ready = () =>
           page.locator("body[data-ready=true]").waitFor({ state: "attached" });
         const closedAt = (count: number) =>
@@ -379,16 +416,19 @@ async function drive(page: Page) {
           Promise.all(
             ["first", "second"].map((id) => counter(id, count).waitFor()),
           );
-        // Waits for both views drawn again, then marks what they drew.
-        const redrawn = async (count: number) => {
-          await Promise.all(
+        // Waits for the count in both views, on the elements marked before.
+        const kept = (count: number) =>
+          Promise.all(
             ["first", "second"].map((id) =>
-              counter(id, count).and(page.locator(":not([data-stale])"))
+              counter(id, count).and(page.locator("[data-stale=true]"))
                 .waitFor()
             ),
           );
-          await stale(count);
-        };
+        const focusKept = () =>
+          page.evaluate(() =>
+            document.activeElement instanceof HTMLElement &&
+            document.activeElement.dataset.stale === "true"
+          );
         const stale = async (count: number) => {
           for (const id of ["first", "second"]) {
             await counter(id, count).evaluate((button) => {
@@ -474,27 +514,49 @@ async function drive(page: Page) {
           )
             .toEqual(["engine", "engine"]);
           expect(engines(previous).map((s) => s.open)).toEqual([false, false]);
-          expect(
-            await page.evaluate(() =>
-              document.activeElement instanceof HTMLElement
-                ? document.activeElement.dataset.stale
-                : undefined
-            ),
-          ).toBe("true");
+          expect(await focusKept()).toBe(true);
           previous = newer;
         }
         await counter("second", 2).click();
         await both(3);
+        expect(await page.evaluate(() => host.connections)).toEqual([]);
 
-        // A lost connection opens the address again and draws it again.
+        // A lost connection moves each view to a new session and keeps what
+        // it has drawn, also when the first attempts do not reach the server.
+        // A click before that is sent once the view is there.
         await stale(3);
+        await counter("first", 3).focus();
         const lost = sessions.filter((s) => s.open);
         expect(lost.map((s) => s.kind)).toEqual(["engine", "engine"]);
+        const retried = Promise.withResolvers<void>();
+        let refusals = 0;
+        network.down = true;
+        // Two views make three attempts only when one of them tries again.
+        network.onRefused = () => {
+          if (++refusals === 3) retried.resolve();
+        };
         for (const session of lost) session.page.close();
-        await redrawn(3);
-        await counter("first", 3).click();
-        await both(4);
-        await stale(4);
+        await retried.promise;
+        // The page learns of the loss once for each view, however often the
+        // view tries, and of the return.
+        const connections = () => page.evaluate(() => host.connections.sort());
+        expect(await connections()).toEqual([
+          ["first", false],
+          ["second", false],
+        ]);
+        await counter("second", 3).click();
+        await counter("first", 3).focus();
+        network.down = false;
+        await kept(4);
+        await page.waitForFunction(() => host.connections.length === 4);
+        expect(await connections()).toEqual([
+          ["first", false],
+          ["first", true],
+          ["second", false],
+          ["second", true],
+        ]);
+        expect(sessions.filter((s) => s.open).length).toBe(2);
+        expect(await focusKept()).toBe(true);
 
         // So does the server's notice of a restart, after the interval it
         // states.
@@ -506,9 +568,30 @@ async function drive(page: Page) {
           })));
           session.page.close();
         }
-        await redrawn(4);
-        await counter("second", 4).click();
-        await both(5);
+        await counter("first", 4).click();
+        await kept(5);
+
+        // The page also learns of the loss when a renewal's new connection
+        // drops while the journal asks for the answer to a click.
+        await page.evaluate(() => {
+          host.connections.length = 0;
+        });
+        network.silent = detached(previous);
+        await counter("first", 5).click();
+        const last = delegation(owner, did, deployment.identity, 2_400_000n);
+        network.lost = detached(last);
+        await page.evaluate((s) => host.renew(s), last);
+        const heard = (connected: boolean) =>
+          page.waitForFunction(
+            (now) =>
+              host.connections.findLast(([id]) => id === "first")?.[1] === now,
+            connected,
+          );
+        await heard(false);
+        network.lost = undefined;
+        network.down = false;
+        await heard(true);
+        await kept(6);
         expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // After a reload the page restores the renewed device.
@@ -517,7 +600,7 @@ async function drive(page: Page) {
         const restored = await page.evaluate(() => host.restore());
         expect(restored?.slice(0, 2)).toEqual([owner.did, did]);
         await mount("first");
-        await counter("first", 5).waitFor();
+        await counter("first", 6).waitFor();
 
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
@@ -531,7 +614,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 5).waitFor();
+        await counter("third", 6).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);
@@ -915,12 +998,12 @@ describe("compiled guest", () => {
 });
 
 const linkPattern = `
-import { handler,pattern,open,UI,TITLE,type PatternState,type Default,type Confidential } from "@commonfabric/pattern-language";
+import { handler,pattern,open,UI,TITLE,type PatternState,type Default,type Confidential,type PerUser } from "@commonfabric/pattern-language";
 type Room={title:string};
 type Private=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"${
   new SigningKey().did
 }"}];
-type State={captured:Default<string,"">;typed:Default<string,"">;secret:Confidential<Default<number,0>,Private>;hidden:Confidential<Default<Room[],[]>,Private>;bookmark:Confidential<Default<string,"https://private.example.test/">,Private>;rooms:Default<Room[],[]>;title:Default<string,"Rooms">;url:Default<string,"">};
+type State={captured:Default<string,"">;typed:PerUser<Default<string,"">>;secret:Confidential<Default<number,0>,Private>;hidden:Confidential<Default<Room[],[]>,Private>;bookmark:Confidential<Default<string,"https://private.example.test/">,Private>;rooms:Default<Room[],[]>;title:Default<string,"Rooms">;url:Default<string,"">};
 const add=handler<void,State>((_,s)=>{
  s.rooms.push({title:s.title});
  const room=s.rooms.at(-1);
@@ -984,7 +1067,16 @@ async function exerciseLinks(
   const email = page.getByRole("link", { name: "Email" });
   const call = page.getByRole("link", { name: "Call" });
   expect(await page.locator("#first a").count()).toBe(3);
-  expect(await page.locator("#first a[href]").count()).toBe(0);
+  const hrefs = page.locator(
+    '#first a[href][rel="noopener noreferrer"][target="_blank"]',
+  );
+  expect(
+    await hrefs.evaluateAll((all) => all.map((a) => a.getAttribute("href"))),
+  ).toEqual([
+    "https://example.test/constant",
+    "mailto:team@example.org",
+    "tel:+15550123",
+  ]);
   for (
     const name of [
       "First room",
@@ -1024,6 +1116,7 @@ async function exerciseLinks(
     await page.getByText(name, { exact: true }).click();
     expect(await page.getByRole("link", { name }).count()).toBe(0);
   }
+  expect(await room.getAttribute("href")).toBeNull();
   await room.evaluate((element) => (element as HTMLElement).click());
   expect(await page.evaluate(() => host.addresses)).toEqual([destination]);
   await room.click();
@@ -1072,7 +1165,33 @@ async function exerciseLinks(
   const typed = "https://example.test/typed?email=a@b.com";
   await page.getByLabel("Bookmark URL").fill(typed);
   const dialog = page.getByRole("dialog");
-  await opensTab(() => page.getByRole("link", { name: "Typed" }).click());
+  // Only this person may read the address that they typed.
+  const own = page.getByRole("link", { name: "Typed" });
+  await own.waitFor();
+  expect(await own.getAttribute("href")).toBe(typed);
+  await opensTab(() => own.click());
+  // A press on a control inside a link does not follow the link, also if the
+  // control keeps the press from the link. A script cannot follow it either.
+  await own.evaluate((link) => {
+    const control = document.createElement("button");
+    control.textContent = "Inside";
+    for (const type of ["click", "auxclick"]) {
+      control.addEventListener(type, (event) => event.stopPropagation());
+    }
+    link.append(control);
+    for (const button of [0, 1]) {
+      const type = button ? "auxclick" : "click";
+      link.dispatchEvent(
+        new MouseEvent(type, { button, bubbles: true, cancelable: true }),
+      );
+    }
+  });
+  const inside = page.getByRole("button", { name: "Inside" });
+  await inside.click();
+  await inside.click({ button: "middle" });
+  await inside.evaluate((control) => control.remove());
+  await page.locator(`a[href="${typed}"]`).waitFor();
+  expect(page.context().pages()).toHaveLength(1);
   expect(await dialog.count()).toBe(0);
   expect(requests).toEqual(["https://example.test/constant", typed]);
   expect(referrers).toEqual(["", ""]);

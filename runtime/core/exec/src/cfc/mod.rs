@@ -294,6 +294,11 @@ pub(crate) fn join(
     labels.join_ids(left, right).map_err(|_| Refusal::Refused)
 }
 
+/// Whether no label within a value restricts a reader. Integrity does not matter.
+pub(crate) fn is_public(value: &Datum, labels: &LabelDictionary) -> bool {
+    labels.is_public(&value.label) && value.children().all(|child| is_public(child, labels))
+}
+
 /// A read observes additional confidentiality without transforming the value.
 pub(crate) fn observe(
     labels: &mut LabelDictionary,
@@ -779,6 +784,10 @@ pub use diagnostics::{Cause, SinkKind, diagnose};
 mod exchange;
 #[cfg(not(target_arch = "wasm32"))]
 pub use exchange::{reader_fact, records as exchange_records, with_release_reader};
+
+mod parts;
+pub use parts::{PartPolicies, integrity_floor, meets_requirements, unwrap_singleton};
+
 mod sinks;
 pub use sinks::sink_allowed;
 pub(crate) use sinks::sink_at;

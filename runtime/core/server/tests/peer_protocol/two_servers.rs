@@ -2,12 +2,20 @@
 //! routed session on the consumer reads a profile that the source holds.
 
 use super::*;
-use commonfabric_core_abi::describe::{Describe, Described};
-use commonfabric_core_ir::{identity::Id, plan::TypeDef};
+use commonfabric_core_abi::{
+    Core,
+    describe::{Describe, Described},
+    resolve::mount_delivery,
+};
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{BOOTSTRAP_EXECUTION_PROFILE, ExecutablePlan, TemplateNode, TypeDef, ViewId},
+};
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     interaction::{self, Action, Authority, Body, Event, Invocation, Signed},
     payload::{Edit, decode_projection},
+    session::{ClientKind, CoreSupport},
 };
 use commonfabric_core_server::{
     directory::{
@@ -28,6 +36,15 @@ use commonfabric_core_store::events::PrincipalId;
 use futures_util::{FutureExt, StreamExt, stream::BoxStream};
 use std::{io, sync::Mutex};
 
+/// Paints a delivery for a page with the browser's core.
+fn paint(core: &mut Core, message: &ServerMessage) -> Vec<u8> {
+    let reply = core.deliver(&message.encode().unwrap());
+    assert!(reply.starts_with(b"CRAB\x01\0"), "{}", reply.escape_ascii());
+    let page = core.tick(&[b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat());
+    assert!(page.starts_with(b"CRAB\x01\0"), "{}", page.escape_ascii());
+    page
+}
+
 /// The texts a view shows before the expected one if it has no glitch.
 const NOTHING: [&str; 0] = [];
 
@@ -35,16 +52,81 @@ const NOTHING: [&str; 0] = [];
 const AUTHORITY: &str = "peers.test";
 
 const HOME: &str = r#"
-import {pattern, handler, isUnavailable, type PatternState, type InstanceRef, type Default}
+import {pattern, handler, isUnavailable, type PatternState, type InstanceRef, type Default, type Wish}
     from "@commonfabric/pattern-language";
 type Entry = {profile: InstanceRef<{name: string}>};
-type State = {profiles: Default<Entry[], []>; note: Default<string, "none">};
+type State = {
+    profiles: Default<Entry[], []>;
+    note: Default<string, "none">;
+    own?: Wish<string, "home", "name">;
+};
 const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
 const write = handler<{text: string},State>(({text},s)=>{s.note=text;});
 const copy = handler<Entry,State>(({profile},s)=>{s.note=profile.name;});
 export const Home = pattern((s: PatternState<State>)=>({
-    add: add(s), write: write(s), copy: copy(s), note: s.note,
+    add: add(s), write: write(s), copy: copy(s), note: s.note, own: s.own ?? "no home",
     names: s.profiles.map(row=>isUnavailable(row.profile.name) ? "syncing" : row.profile.name)
+}));
+"#;
+
+/// A board that draws each instance it lists, beside its own note. It can list
+/// a board.
+const DRAWING: &str = r#"
+import {pattern, handler, UI, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type State = {profiles: Default<Entry[], []>; note: Default<string, "none">};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), note: s.note, name: s.note,
+    [UI]: <main><p>{s.note}</p>{s.profiles.map(row=><section>{row.profile}</section>)}</main>
+}));
+"#;
+
+/// A board with a public text and a private one of its own. Another engine
+/// prepares the page of a pattern with a text editor.
+const WRITING: &str = r#"
+import {pattern, handler, UI, type PatternState, type InstanceRef, type Default, type Text,
+    type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+type State = {profiles: Default<Entry[], []>; note: Default<string, "none">;
+    open: Default<Text, "">; secret: Confidential<Default<Text, "">, Own>};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), note: s.note, name: s.note,
+    [UI]: <main>
+        <cf-code-editor $value={s.open}/><cf-code-editor $value={s.secret}/>
+        {s.profiles.map(row=><section>{row.profile}</section>)}
+    </main>
+}));
+"#;
+
+/// A card that shows the name of a profile.
+const CARD: &str = r#"
+import {pattern, handler, isUnavailable, UI, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type State = {profiles: Default<Entry[], []>};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+export const Card = pattern((s: PatternState<State>)=>({
+    add: add(s), name: "Card",
+    [UI]: <ul>{s.profiles.map(row=>
+        <li>{isUnavailable(row.profile.name) ? "syncing" : row.profile.name}</li>)}</ul>
+}));
+"#;
+
+/// An instance that exports no view.
+const BLANK: &str = r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+export const Blank = pattern((s: PatternState<{name: Default<string, "Bo">}>)=>({name: s.name}));
+"#;
+
+/// A profile with a view of its own.
+const DRAWN: &str = r#"
+import {pattern, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+export const Profile = pattern((s: PatternState<{name: Default<string,"Ada">}>)=>({
+    name: s.name, [UI]: <b>{s.name}</b>
 }));
 "#;
 
@@ -165,24 +247,42 @@ impl PeerConnector for Peers {
     }
 }
 
-/// A profile on the source, and a home on the consumer that can refer to it.
+/// A profile that a home on the consumer can refer to.
 struct Pair {
     cluster: Arc<Cluster>,
     source: Host,
     consumer: Host,
     view: Arc<RemoteExports>,
-    /// The owner's session on the source.
+    /// The owner's session on the server that holds the profile.
     owner: Client,
     profile: Installed,
     home: Installed,
     /// The public key of the home's space, which an event names.
     space_key: Vec<u8>,
     /// The home's plan and its hash.
-    plan: (commonfabric_core_ir::plan::ExecutablePlan, PlanHash),
+    plan: (ExecutablePlan, PlanHash),
+}
+
+/// Reads the plan of an instance that exports `note`, with its hash.
+async fn plan_of(host: &Host, installed: &Installed) -> (ExecutablePlan, PlanHash) {
+    let mut peer = host.open(OWNER, installed.space()).await;
+    peer.watch(1, installed, ["note"]).await;
+    let hash = peer.image().await.provider_plan_hash;
+    peer.send(Request::Plan { plan_hash: hash }).await;
+    let Reply::PlanData { bytes, .. } = peer.reply().await else {
+        panic!("Expected a plan")
+    };
+    (decode_executable(&bytes).unwrap(), hash)
 }
 
 impl Pair {
+    /// Starts with the profile on the source.
     async fn start() -> Self {
+        Self::start_with("source", HOME, PROFILE).await
+    }
+
+    /// Starts with the profile on the server that `holder` names.
+    async fn start_with(holder: &str, home: &str, profile: &str) -> Self {
         let cluster = Arc::new(Cluster::default());
         let view = Arc::new(RemoteExports::new(
             Arc::new(Peers(cluster.clone())),
@@ -191,26 +291,26 @@ impl Pair {
         let source = Host::start_with(Some(AUTHORITY), None).await;
         let consumer = Host::start_with(Some(AUTHORITY), Some(view.clone())).await;
         cluster.join("source", &source);
-        let mut owner = source.client(OWNER).await;
-        let profile = source.install(&mut owner, 10, PROFILE).await;
-        cluster.serve(profile.space(), "source", 1);
-        // The consumer's gate never opens a space that lives elsewhere.
+        cluster.join("consumer", &consumer);
+        let (holds, lacks) = match holder {
+            "source" => (&source, &consumer),
+            "consumer" => (&consumer, &source),
+            other => panic!("No server {other}"),
+        };
+        let mut owner = holds.client(OWNER).await;
+        let profile = holds.install(&mut owner, 40, profile).await;
+        cluster.serve(profile.space(), holder, 1);
+        // A gate never opens a space that lives elsewhere.
         let name = profile.name().to_owned();
-        consumer.gate.seen.lock().unwrap().insert(name);
+        lacks.gate.seen.lock().unwrap().insert(name);
 
         let mut local = consumer.client(OWNER).await;
-        let home = consumer.install(&mut local, 10, HOME).await;
+        let home = consumer.install(&mut local, 10, home).await;
         grant(&mut local, &home, READER, 13).await;
         // The client that created the space keeps its key.
         let kept = format!("journal-{OWNER}/{}.space", hex::encode(home.space()));
         let space_key = std::fs::read(consumer.dir.path().join(kept)).unwrap();
-        let mut peer = consumer.open(OWNER, home.space()).await;
-        peer.watch(1, &home, ["note"]).await;
-        let hash = peer.image().await.provider_plan_hash;
-        peer.send(Request::Plan { plan_hash: hash }).await;
-        let Reply::PlanData { bytes, .. } = peer.reply().await else {
-            panic!("Expected a plan")
-        };
+        let plan = plan_of(&consumer, &home).await;
         Self {
             cluster,
             source,
@@ -220,12 +320,16 @@ impl Pair {
             profile,
             space_key,
             home,
-            plan: (decode_executable(&bytes).unwrap(), hash),
+            plan,
         }
     }
 
     /// A session of `viewer` that a router brings to the home's space.
     async fn session(&self, viewer: u8) -> Session {
+        self.session_of(viewer, &ClientKind::Row).await
+    }
+
+    async fn session_of(&self, viewer: u8, kind: &ClientKind) -> Session {
         let evidence = self.consumer.evidence(viewer);
         let (address, config) = self.consumer.router.clone();
         let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
@@ -244,7 +348,8 @@ impl Pair {
             }),
             extensions: Default::default(),
         }
-        .with_binding_proof(evidence.binding_proof.clone());
+        .with_binding_proof(evidence.binding_proof.clone())
+        .with_client_kind(kind);
         let (mut send, recv) = connection.open_bi().await.unwrap();
         send.write_all(&header.encode()).await.unwrap();
         let mut session = Session {
@@ -331,13 +436,127 @@ impl Pair {
         session.committed().await;
     }
 
+    /// Puts a profile that the consumer holds on the owner's home.
+    async fn add_in_place(&mut self) {
+        let add = format!("{}/add", self.home.instance);
+        let args = json!({"profile": self.profile.instance.to_string()});
+        call(&mut self.owner, &add, args, 50).await;
+    }
+
+    /// Creates a space on the consumer whose root runs `source`. `home` makes
+    /// it the home of `client`. Its events use the identifiers from `n` to
+    /// `n + 3`.
+    async fn install_root(
+        &self,
+        client: &mut Client,
+        n: u8,
+        source: &str,
+        home: bool,
+    ) -> Installed {
+        // A home names the lineage of its root when it is created.
+        let draft = self.consumer.save(client, &self.home.base, n, source);
+        let draft = draft.await;
+        let lineage: [u8; 32] = hex::decode(draft["lineage"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let created = client.create(home, Some(lineage), [n + 1; 32]).await;
+        let created = created.unwrap();
+        let base = parse_lenient(created["space_instance"].as_str().unwrap(), None).unwrap();
+        let owner = did(&id(OWNER));
+        let save = Save {
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), source.replace("OWNER", &owner))].into(),
+                lock: Some(draft["lock"].as_str().unwrap().into()),
+            },
+            condition: Condition::First,
+            check: false,
+            update_lock: false,
+            edits: vec![],
+            event_id: [n + 2; 32],
+        };
+        let saved = client.send_save(&base, save).await.unwrap();
+        assert_eq!(saved["status"], "committed", "{saved}");
+        let mut args = json!({"lineage": draft["lineage"], "bindings": {}, "root": true});
+        if home {
+            args["initial"] = json!(hex::encode(b"[]"));
+        }
+        let reply = call(client, &format!("{base}/instantiate"), args, n + 3).await;
+        Installed {
+            instance: parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap(),
+            base,
+        }
+    }
+
     /// Opens the view of the names in `session`.
     async fn follow(&self, session: &mut Session) {
+        self.follow_view(session, "names").await;
+    }
+
+    async fn follow_view(&self, session: &mut Session, name: &str) {
         let mut outputs = self.plan.0.interface.outputs.iter();
         let view = outputs
-            .find(|(_, output)| output.name.current == "names".into())
+            .find(|(_, output)| output.name.current == name.into())
             .unwrap()
             .0;
+        self.open(session, *view).await;
+    }
+
+    /// Opens the home's page as a browser does.
+    async fn open_page(&self) -> Session {
+        let browser = ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![BOOTSTRAP_EXECUTION_PROFILE.0],
+        });
+        let mut session = self.session_of(OWNER, &browser).await;
+        let mut templates = self.plan.0.templates.values();
+        let page = templates
+            .find(|template| {
+                matches!(&template.root, TemplateNode::Element { tag, .. } if *tag == "main".into())
+            })
+            .unwrap();
+        self.open(&mut session, page.view).await;
+        session
+    }
+
+    /// Opens the home's page as a browser does, and expects the views of
+    /// `instances`, and no other, in its first screen.
+    async fn draws(&self, instances: &[&Address]) {
+        let mut session = self.open_page().await;
+        loop {
+            let message = session.receive().await;
+            match ServerMessage::decode_positioned(&message).unwrap().0 {
+                ServerMessage::First(mut first) => {
+                    first.seq = 1;
+                    paint(&mut Core::default(), &ServerMessage::First(first.clone()));
+                    let tables = first.dictionaries.identifiers;
+                    let drawn = mount_delivery(&tables, false).unwrap();
+                    assert_eq!(drawn.windows.len(), instances.len());
+                    for instance in instances {
+                        let Some(Entity::Row(row)) = instance.entity() else {
+                            panic!("{instance}")
+                        };
+                        assert!(drawn.ids.contains(row), "No view of {instance}");
+                    }
+                    return;
+                }
+                ServerMessage::Refusal(refusal) => panic!("No page: {:?}", refusal.reason),
+                _ => {}
+            }
+        }
+    }
+
+    /// Creates an instance of `source` in the home's space.
+    async fn neighbor(&self, owner: &mut Client, n: u8, source: &str) -> Address {
+        let base = &self.home.base;
+        let saved = self.consumer.save(owner, base, n, source).await;
+        let args = json!({"lineage": saved["lineage"], "bindings": {}, "root": false});
+        let reply = call(owner, &format!("{base}/instantiate"), args, n + 1).await;
+        parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap()
+    }
+
+    async fn open(&self, session: &mut Session, view: ViewId) {
         let subscribe = ClientMessage::Subscribe(SubscribeMessage {
             sub_id: 1,
             request_id: 9,
@@ -352,6 +571,7 @@ impl Pair {
             held_plan_hashes: vec![],
             positions: None,
             include_changes: false,
+            session_values: vec![],
         });
         session.send(subscribe.encode().unwrap()).await;
     }
@@ -452,6 +672,37 @@ impl Session {
                         before.push(text);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// A page in the browser's core.
+#[derive(Default)]
+struct Page {
+    core: Core,
+    received: u64,
+}
+
+impl Page {
+    /// Paints updates of the page until one paints `text`.
+    async fn shows(&mut self, session: &mut Session, text: &str) {
+        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        loop {
+            let mut message = session.next().await;
+            self.received += 1;
+            match &mut message {
+                ServerMessage::First(first) => first.seq = self.received,
+                ServerMessage::Frame(frame) => frame.seq = self.received,
+                ServerMessage::Refusal(refusal) => panic!("No page: {:?}", refusal.reason),
+                _ => {
+                    self.received -= 1;
+                    continue;
+                }
+            }
+            let painted = paint(&mut self.core, &message);
+            if painted.windows(text.len()).any(|part| part == text) {
+                return;
             }
         }
     }
@@ -575,52 +826,156 @@ async fn a_revocation_on_the_source_empties_the_view_on_the_consumer() {
     pair.stop().await;
 }
 
+/// Closes the profile's space on `from`, and takes its files to `to`. No server
+/// has the space open afterwards.
+async fn carry(profile: &Installed, from: &Host, to: &Host) {
+    let (space, name) = (profile.space(), profile.name());
+    from.gate.seal(name);
+    from.spaces.evict_space(name).await.unwrap();
+    for tree in ["records", "data", "restore"] {
+        let place =
+            |host: &Host| sharded_path(&host.dir.path().join("directory").join(tree), space);
+        let (from, to) = (place(from), place(to));
+        if from.exists() {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::rename(from, to).unwrap();
+        }
+    }
+    let journal = |host: &Host| {
+        let kept = format!("journal-{OWNER}/{}.space", hex::encode(space));
+        host.dir.path().join(kept)
+    };
+    std::fs::create_dir_all(journal(to).parent().unwrap()).unwrap();
+    std::fs::copy(journal(from), journal(to)).unwrap();
+    from.gate.depart(name);
+}
+
+/// Opens the profile's space on `to` at `epoch`, after [`carry`] from `from`.
+/// Returns the owner's session there.
+async fn open_on(profile: &mut Installed, from: &Host, to: &Host, epoch: u64) -> Client {
+    let name = profile.name().to_owned();
+    to.gate.seen.lock().unwrap().insert(name.clone());
+    to.gate.open(&name, epoch);
+    let port = |host: &Host| format!("localhost:{}", host.addr.port());
+    let instance = profile.instance.to_string();
+    let instance = instance.replace(&port(from), &port(to));
+    profile.instance = parse_lenient(&instance, None).unwrap();
+    to.client(OWNER).await
+}
+
 /// The source closes the space, its files move, and a third server opens it at
 /// the next epoch.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_view_follows_its_source_to_another_server() {
-    let pair = Pair::start().await;
+    let mut pair = Pair::start().await;
     let mut session = pair.session(OWNER).await;
     pair.add(&mut session, 1).await;
     pair.follow(&mut session).await;
     session.shows("Ada").await;
 
     let next = Host::start_with(Some(AUTHORITY), None).await;
-    let (space, name) = (pair.profile.space(), pair.profile.name());
+    let space = pair.profile.space();
     pair.cluster.join("next", &next);
-    pair.source.gate.seal(name);
-    pair.source.spaces.evict_space(name).await.unwrap();
-    for tree in ["records", "data", "restore"] {
-        let place =
-            |host: &Host| sharded_path(&host.dir.path().join("directory").join(tree), space);
-        let (from, to) = (place(&pair.source), place(&next));
-        if from.exists() {
-            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-            std::fs::rename(from, to).unwrap();
-        }
-    }
-    pair.source.gate.forget(name);
-    next.gate.seen.lock().unwrap().insert(name.to_owned());
-    next.gate.open(name, 2);
+    carry(&pair.profile, &pair.source, &next).await;
+    pair.owner = open_on(&mut pair.profile, &pair.source, &next, 2).await;
     pair.cluster.serve(space, "next", 2);
-
-    let journal = |host: &Host| {
-        let kept = format!("journal-{OWNER}/{}.space", hex::encode(space));
-        host.dir.path().join(kept)
-    };
-    let mut owner = next.client(OWNER).await;
-    std::fs::create_dir_all(journal(&next).parent().unwrap()).unwrap();
-    std::fs::copy(journal(&pair.source), journal(&next)).unwrap();
-    let instance = pair.profile.instance.to_string();
-    let port = |host: &Host| format!("localhost:{}", host.addr.port());
-    let instance = instance.replace(&port(&pair.source), &port(&next));
-    call(&mut owner, &format!("{instance}/rename"), json!({}), 20).await;
+    pair.rename(30).await;
     // The lease outlasted the move, so the view had no gap.
     assert_eq!(session.shows("Grace").await, NOTHING);
     let opened = pair.cluster.opened();
     assert_eq!(opened.last().unwrap().expected_epoch, 2);
-    drop(owner);
+    pair.stop().await;
     next.stop().await;
+}
+
+/// The view read the space in place, so no stream tells it of the move. The
+/// space is parked on the way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_follows_its_source_off_its_own_server() {
+    let mut pair = Pair::start_with("consumer", HOME, PROFILE).await;
+    pair.add_in_place().await;
+    let mut session = pair.session(OWNER).await;
+    pair.follow(&mut session).await;
+    session.shows("Ada").await;
+    assert!(pair.cluster.opened().is_empty());
+
+    let space = pair.profile.space();
+    pair.cluster.route(space, Route::Parked);
+    carry(&pair.profile, &pair.consumer, &pair.source).await;
+    // Nothing vouches for the value until a server has the space open.
+    assert_eq!(session.shows("syncing").await, NOTHING);
+    pair.owner = open_on(&mut pair.profile, &pair.consumer, &pair.source, 2).await;
+    pair.cluster.serve(space, "source", 2);
+    session.shows("Ada").await;
+    pair.rename(30).await;
+    assert_eq!(session.shows("Grace").await, NOTHING);
+    pair.stop().await;
+}
+
+/// The view reads the space in place again as soon as its server opens it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_follows_its_source_onto_its_own_server() {
+    let mut pair = Pair::start().await;
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 1).await;
+    pair.follow(&mut session).await;
+    session.shows("Ada").await;
+
+    let space = pair.profile.space();
+    pair.cluster.route(space, Route::Moving);
+    carry(&pair.profile, &pair.source, &pair.consumer).await;
+    // The image lapses, and no stream can bring another.
+    session.shows("syncing").await;
+    pair.owner = open_on(&mut pair.profile, &pair.source, &pair.consumer, 2).await;
+    session.shows("Ada").await;
+    pair.rename(30).await;
+    assert_eq!(session.shows("Grace").await, NOTHING);
+    pair.stop().await;
+}
+
+/// A move that is given up opens the space where it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_opened_during_a_move_shows_its_source_once_it_reopens() {
+    let mut pair = Pair::start_with("consumer", HOME, PROFILE).await;
+    pair.add_in_place().await;
+    let mut session = pair.session(OWNER).await;
+    let name = pair.profile.name().to_owned();
+    pair.consumer.gate.seal(&name);
+    pair.consumer.spaces.evict_space(&name).await.unwrap();
+    pair.follow(&mut session).await;
+    session.shows("syncing").await;
+    pair.consumer.gate.open(&name, 1);
+    session.shows("Ada").await;
+    pair.rename(30).await;
+    assert_eq!(session.shows("Grace").await, NOTHING);
+    pair.stop().await;
+}
+
+/// Only the server that holds a home reads it for a wish. The view keeps its
+/// value while the home is away, and follows the home once it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_keeps_what_it_wished_from_a_home_that_is_away() {
+    let pair = Pair::start().await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let own = pair.install_root(&mut owner, 60, PROFILE, true).await;
+    let mut session = pair.session(OWNER).await;
+    pair.follow_view(&mut session, "own").await;
+    session.shows("Ada").await;
+
+    let name = own.name();
+    pair.consumer.gate.seal(name);
+    pair.consumer.spaces.evict_space(name).await.unwrap();
+    pair.consumer.gate.forget(name);
+    pair.consumer.gate.open(name, 2);
+    call(
+        &mut owner,
+        &format!("{}/rename", own.instance),
+        json!({}),
+        70,
+    )
+    .await;
+    assert_eq!(session.shows("Grace").await, NOTHING);
+    drop(owner);
     pair.stop().await;
 }
 
@@ -686,4 +1041,161 @@ async fn a_directory_without_a_gate_refuses_to_read_other_servers() {
         refused.contains("needs a directory with a gate"),
         "{refused}"
     );
+}
+
+/// Lists `shown` on `board`, as client event `n`.
+async fn show(owner: &mut Client, board: &Address, shown: &Address, n: u8) {
+    let args = json!({"profile": shown.to_string()});
+    call(owner, &format!("{board}/add"), args, n).await;
+}
+
+/// CLIENT-41. A profile of another space on this server does not keep the page
+/// that draws it from arriving.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_that_draws_a_profile_of_another_space_arrives() {
+    let pair = Pair::start_with("source", DRAWING, DRAWN).await;
+    pair.draws(&[]).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let near = pair.consumer.install(&mut owner, 40, DRAWN).await;
+    show(&mut owner, &pair.home.instance, &near.instance, 50).await;
+    pair.draws(&[]).await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// CLIENT-41. A profile of another server does not keep the page that draws it
+/// from arriving.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_that_draws_a_profile_of_another_server_arrives() {
+    let pair = Pair::start_with("source", DRAWING, DRAWN).await;
+    pair.draws(&[]).await;
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 1).await;
+    pair.draws(&[]).await;
+    pair.stop().await;
+}
+
+/// CLIENT-41. An instance without a view and one that was removed leave the
+/// others drawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_outlives_an_instance_that_it_draws() {
+    let pair = Pair::start_with("source", DRAWING, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let home = &pair.home.instance;
+    let removed = pair.neighbor(&mut owner, 40, DRAWN).await;
+    let kept = pair.neighbor(&mut owner, 44, DRAWING).await;
+    show(&mut owner, home, &removed, 50).await;
+    show(&mut owner, home, &kept, 51).await;
+    pair.draws(&[&removed, &kept]).await;
+    let blank = pair.neighbor(&mut owner, 54, BLANK).await;
+    show(&mut owner, home, &blank, 56).await;
+    pair.draws(&[&removed, &kept]).await;
+    let Some(Entity::Row(row)) = removed.entity() else {
+        panic!("{removed}")
+    };
+    let args = json!({"instance": hex::encode(row)});
+    let remove = format!("{}/remove", pair.home.base);
+    call(&mut owner, &remove, args, 52).await;
+    pair.draws(&[&kept]).await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// CLIENT-41. A nested place that stays empty leaves the instance around it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_draws_a_board_that_lists_another_space() {
+    let pair = Pair::start_with("source", DRAWING, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let far = pair.consumer.install(&mut owner, 40, DRAWN).await;
+    let inner = pair.neighbor(&mut owner, 44, DRAWING).await;
+    show(&mut owner, &inner, &far.instance, 50).await;
+    show(&mut owner, &pair.home.instance, &inner, 51).await;
+    pair.draws(&[&inner]).await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// CLIENT-41. Boards that list each other, and themselves, are drawn once on
+/// each way down.
+#[tokio::test(flavor = "multi_thread")]
+async fn boards_that_draw_each_other_end_somewhere() {
+    let pair = Pair::start_with("source", DRAWING, DRAWN).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let home = &pair.home.instance;
+    show(&mut owner, home, home, 40).await;
+    pair.draws(&[]).await;
+    let other = pair.neighbor(&mut owner, 44, DRAWING).await;
+    show(&mut owner, home, &other, 50).await;
+    show(&mut owner, &other, home, 51).await;
+    show(&mut owner, &other, &other, 52).await;
+    pair.draws(&[&other]).await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// CLIENT-41. A card whose source is away is drawn again when only the source
+/// comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_shows_the_source_of_its_card_once_it_reopens() {
+    let mut pair = Pair::start_with("consumer", DRAWING, PROFILE).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let card = pair.neighbor(&mut owner, 44, CARD).await;
+    show(&mut owner, &card, &pair.profile.instance, 50).await;
+    show(&mut owner, &pair.home.instance, &card, 51).await;
+    let name = pair.profile.name().to_owned();
+    pair.consumer.gate.seal(&name);
+    pair.consumer.spaces.evict_space(&name).await.unwrap();
+    let mut session = pair.open_page().await;
+    let mut page = Page::default();
+    page.shows(&mut session, "syncing").await;
+    pair.consumer.gate.open(&name, 1);
+    page.shows(&mut session, "Ada").await;
+    pair.rename(30).await;
+    page.shows(&mut session, "Grace").await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// CLIENT-41. A page with text editors draws the same instances as one without.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_with_editors_draws_the_instances_that_it_lists() {
+    let pair = Pair::start_with("source", WRITING, DRAWN).await;
+    pair.draws(&[]).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let home = &pair.home.instance;
+    let far = pair.consumer.install(&mut owner, 40, DRAWN).await;
+    show(&mut owner, home, &far.instance, 50).await;
+    show(&mut owner, home, home, 51).await;
+    pair.draws(&[]).await;
+    let other = pair.neighbor(&mut owner, 44, DRAWN).await;
+    show(&mut owner, home, &other, 52).await;
+    pair.draws(&[&other]).await;
+    let same = pair.neighbor(&mut owner, 46, WRITING).await;
+    show(&mut owner, home, &same, 53).await;
+    pair.draws(&[&other, &same]).await;
+    drop(owner);
+    pair.stop().await;
+}
+
+/// CLIENT-41. The root of a space draws the same instances as any other page,
+/// with a text editor, without one, and with no field beside the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_draws_the_instances_that_it_lists() {
+    let mut pair = Pair::start_with("consumer", DRAWING, PROFILE).await;
+    let mut owner = pair.consumer.client(OWNER).await;
+    let bare = DRAWING
+        .replace("; note: Default<string, \"none\">", "")
+        .replace("<p>{s.note}</p>", "")
+        .replace("s.note", "\"none\"");
+    for (source, n) in [(WRITING, 50), (DRAWING, 70), (bare.as_str(), 90)] {
+        pair.home = pair.install_root(&mut owner, n, source, false).await;
+        pair.plan = plan_of(&pair.consumer, &pair.home).await;
+        let home = &pair.home.instance;
+        let card = pair.neighbor(&mut owner, n + 4, DRAWN).await;
+        show(&mut owner, home, &pair.profile.instance, n + 6).await;
+        show(&mut owner, home, &card, n + 7).await;
+        pair.draws(&[&card]).await;
+    }
+    drop(owner);
+    pair.stop().await;
 }

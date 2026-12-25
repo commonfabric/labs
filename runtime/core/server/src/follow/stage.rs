@@ -169,6 +169,8 @@ struct Material {
     lock: Vec<u8>,
     imports: Vec<(Hash, Vec<u8>)>,
     bundle: Option<SourceBundle>,
+    /// Whether the plan and its imports meet the rules for new plans.
+    admitted: bool,
 }
 
 impl Material {
@@ -200,6 +202,7 @@ impl Material {
                 imports.push((*hash, bytes));
             }
         }
+        let admitted = checked.iter().all(|p| p.verified().admit_new().is_ok());
         let plan = checked.pop()?;
         let lock = source.read(release.lock)?;
         let bundle = if let Some(id) = release.bundle.filter(|_| keep) {
@@ -235,7 +238,20 @@ impl Material {
             lock,
             imports,
             bundle,
+            admitted,
         })
+    }
+}
+
+impl Material {
+    /// Returns the plan for a space whose lineage runs the plan `running`. A
+    /// plan that only a space already holding it may keep is refused unless
+    /// the release changes nothing about it.
+    fn plan_after(&self, running: Option<PlanHash>) -> HostResult<&InstalledPlan> {
+        if !self.admitted && running != Some(self.plan.verified().hash()) {
+            return Err("The release sets an attribute that a new plan may not set".into());
+        }
+        Ok(&self.plan)
     }
 }
 
@@ -258,16 +274,28 @@ struct Prior {
     imports: Vec<(PlanHash, ExecutablePlan)>,
 }
 
+/// This build cannot compare any release with the running plan. That says
+/// nothing about the release, which a later build can install.
+#[derive(Debug)]
+struct Predecessor(PlanHash, String);
+
+impl std::fmt::Display for Predecessor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(hash, reason) = self;
+        write!(
+            f,
+            "Cannot compare with plan {} ({reason})",
+            crate::auth::hex(&hash.0)
+        )
+    }
+}
+
+impl std::error::Error for Predecessor {}
+
 impl Prior {
     fn schema(&self) -> HostResult<commonfabric_core_verify::PlanSchema<'_>> {
         commonfabric_core_verify::PlanSchema::stored_bundle(&self.plan, self.hash, &self.imports)
-            .map_err(|e| {
-                format!(
-                    "Invalid predecessor schema for {} ({e})",
-                    crate::auth::hex(&self.hash.0)
-                )
-                .into()
-            })
+            .map_err(|e| Predecessor(self.hash, e.to_string()).into())
     }
 }
 
@@ -278,17 +306,15 @@ fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> 
     let bytes = core
         .executable_bytes(saved.plan_hash)?
         .ok_or("Missing prior executable")?;
-    let plan = commonfabric_core_ir::plan::decode_executable(&bytes)?;
+    let plan = commonfabric_core_ir::plan::decode_executable(&bytes)
+        .map_err(|e| Predecessor(saved.plan_hash, e.to_string()))?;
     if plan.header.lineage != lineage {
         return Err("Wrong prior lineage".into());
     }
     Ok(Some(Prior {
-        imports: core.schema_imports(saved, &plan).map_err(|e| {
-            format!(
-                "Could not load predecessor imports for {} ({e})",
-                crate::auth::hex(&saved.plan_hash.0)
-            )
-        })?,
+        imports: core
+            .schema_imports(saved, &plan)
+            .map_err(|e| Predecessor(saved.plan_hash, e.to_string()))?,
         plan,
         hash: saved.plan_hash,
     }))
@@ -422,7 +448,8 @@ impl Prepared<'_> {
         }
         let old = prior(core, lineage)?;
         let before = old.as_ref().map(Prior::schema).transpose()?;
-        let plan = self.material.plan.verified();
+        let running = old.as_ref().map(|prior| prior.hash);
+        let plan = self.material.plan_after(running)?.verified();
         if plan.header.lineage != lineage {
             return Err("Wrong release lineage".into());
         }
@@ -562,6 +589,15 @@ impl Prepared<'_> {
 fn refused(view: &mut Stage, reason: String) {
     view.state = State::Refused;
     view.refusal = Some(reason);
+}
+
+/// Shows why a release was not installed. The release itself is refused only
+/// if this build could compare it with the running plan.
+fn not_installed(view: &mut Stage, error: &(dyn std::error::Error + Send + Sync + 'static)) {
+    refused(view, error.to_string());
+    if error.is::<Predecessor>() {
+        view.state = State::Unavailable;
+    }
 }
 
 fn acquire_turn(dir: &Shared, id: SpaceId) -> HostResult<crate::directory::create::Turn> {
@@ -820,7 +856,7 @@ fn look(
                 }
                 return Ok(());
             }
-            Err(err) => refused(v, err.to_string()),
+            Err(err) => not_installed(v, &*err),
             Ok(None) => {}
         }
         if v.state == State::Refused {
@@ -847,12 +883,17 @@ fn look(
             }
             Err(e) => {
                 if let Some(v) = &mut view {
-                    refused(v, e.to_string())
+                    not_installed(v, &*e);
                 }
             }
             _ => {}
         }
     }
+    // A cutover can record its refusal, which takes a batch.
+    if !installed {
+        dest.advance_image(dir)?;
+    }
+    let Ok(live) = dest.live() else { return Ok(()) };
     let prior = live.stages.remove(&f.follow_id);
     let changed = prior != view;
     if let Some(v) = view {
@@ -931,6 +972,67 @@ async fn a_refresh_skips_a_follower_the_gate_refuses_until_the_gate_changes() {
     assert!(poll!(&mut again.gated[0]).is_ready());
     assert!(refresh().await.gated.is_empty());
     directory.shutdown().await;
+}
+
+#[cfg(test)]
+#[test]
+fn a_release_offers_no_new_plan_that_sets_an_unlisted_attribute() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_ir::plan::{TemplateNode, decode_hashed_executable, executable_hash};
+
+    let source = r#"
+        import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+        export const Page = pattern((_: PatternState<{}>) => ({
+            [UI]: <div title="text">text</div>
+        }));"#;
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    })
+    else {
+        panic!("The pattern does not compile")
+    };
+    let (listed, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let mut unlisted = listed.clone();
+    let mut renamed = 0;
+    for template in unlisted.templates.values_mut() {
+        if let TemplateNode::Element { attributes, .. } = &mut template.root
+            && let Some(value) = attributes.remove(&"title".into())
+        {
+            attributes.insert("popover".into(), value);
+            renamed += 1;
+        }
+    }
+    assert_eq!(renamed, 1);
+    let offers = |plan: &ExecutablePlan, running| {
+        let hash = executable_hash(plan).unwrap();
+        let plan = InstalledPlan::from_executable(plan.clone(), hash).unwrap();
+        Material {
+            admitted: plan.verified().admit_new().is_ok(),
+            plan: Arc::new(plan),
+            lock: vec![],
+            imports: vec![],
+            bundle: None,
+        }
+        .plan_after(running)
+        .is_ok()
+    };
+    let before = executable_hash(&listed).unwrap();
+    assert!(offers(&listed, None));
+    assert!(!offers(&unlisted, None));
+    assert!(!offers(&unlisted, Some(before)));
+    // A release can name the plan that the space already runs.
+    let held = executable_hash(&unlisted).unwrap();
+    assert!(offers(&unlisted, Some(held)));
 }
 
 pub(super) fn apply(

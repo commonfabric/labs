@@ -33,11 +33,11 @@ use commonfabric_core_abi::{
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, PlanHash, SubPlanTarget, TemplateNode, ViewId, decode_executable, decode_plan,
-    encode_executable, executable_hash,
+    ExecutablePlan, LineageId, PlanHash, SubPlanTarget, TemplateNode, ViewId, decode_executable,
+    decode_plan, encode_executable, executable_hash,
 };
 use commonfabric_core_store::binding::Store;
-use commonfabric_core_verify::InstalledPlan;
+use commonfabric_core_verify::{InstalledPlan, PlanRejection};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -57,7 +57,10 @@ use crate::{
     HostResult,
     auth::{Auth, PROTOCOL, hex},
     compile::{CompileConfig, CompileError, CompilePool},
+    directory::files::Location,
+    exec_core::lookups,
     page_policy,
+    plans::verified::{PlanAsset, SpacePlans, configured, intact},
     protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
 };
 
@@ -73,39 +76,33 @@ const LINGER_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Verified plans and their dependencies for an embedded execution core.
 #[derive(Default)]
 pub struct PlanAssets {
-    pub(crate) entries: BTreeMap<PlanHash, PlanAsset>,
-    order: Vec<PlanHash>,
-    libraries: BTreeSet<PlanHash>,
-    registered: BTreeSet<PlanHash>,
+    pub(crate) entries: BTreeMap<PlanHash, Arc<PlanAsset>>,
+    pub(crate) order: Vec<PlanHash>,
+    pub(crate) libraries: BTreeSet<PlanHash>,
+    pub(crate) registered: BTreeSet<PlanHash>,
+    /// The plans that a directory runs instances of and this build refuses.
+    pub(crate) refused: BTreeMap<PlanHash, LineageId>,
 }
 
-/// The configured providers are recorded before verification classifies
-/// same-lineage imports as libraries.
-pub(crate) struct RetainedPlans {
-    root: PlanHash,
-    providers: BTreeSet<PlanHash>,
-    assets: Arc<PlanAssets>,
+/// A plan on its way into a [`PlanAssets`].
+enum Pending {
+    Verified(Arc<PlanAsset>),
+    Decoded(Vec<u8>, Box<ExecutablePlan>),
 }
 
-impl RetainedPlans {
-    pub(crate) fn for_root(&self, root: PlanHash) -> Option<Arc<PlanAssets>> {
-        (self.root == root).then(|| self.assets.clone())
+impl Pending {
+    fn executable(&self) -> &ExecutablePlan {
+        match self {
+            Self::Verified(plan) => plan,
+            Self::Decoded(_, plan) => plan,
+        }
     }
-}
 
-pub(crate) struct PlanAsset {
-    pub(crate) bytes: Bytes,
-    pub(crate) installed: InstalledPlan,
-    executable: std::sync::OnceLock<Arc<ExecutablePlan>>,
-}
-
-impl PlanAsset {
-    /// Keeps the directory's shared executable alive for the lifetime of its verification.
-    pub(crate) fn executable(&self, bytes: &[u8]) -> Option<Arc<ExecutablePlan>> {
-        (self.bytes.as_ref() == bytes).then(|| {
-            self.executable
-                .get_or_init(|| Arc::new(self.installed.verified().executable().clone()))
-                .clone()
+    fn imports(&self) -> impl Iterator<Item = PlanHash> {
+        let plans = &self.executable().sub_plans;
+        plans.values().filter_map(|sub| match sub.target {
+            SubPlanTarget::Plan { hash } => Some(hash),
+            SubPlanTarget::Reference { .. } => None,
         })
     }
 }
@@ -147,7 +144,55 @@ impl Manifest {
     }
 }
 
+/// Finds a plan that the store keeps only with a release or in the installation
+/// descriptor of a visited lineage, or that only a branch has.
+#[derive(Default)]
+struct Links {
+    lineages: Vec<LineageId>,
+    imports: Vec<Vec<u8>>,
+}
+
+impl Links {
+    fn find(
+        &mut self,
+        store: &Store,
+        hash: PlanHash,
+        plans: &SpacePlans,
+    ) -> HostResult<Option<Vec<u8>>> {
+        for lineage in self.lineages.drain(..) {
+            if let Some(bytes) = store.installation(lineage)? {
+                self.imports
+                    .extend(crate::exec_core::install::imports(&bytes)?);
+            }
+        }
+        for data in &self.imports {
+            if plans.verified(hash, data).is_some() {
+                return Ok(Some(data.clone()));
+            }
+        }
+        if let Ok(Some(bytes)) =
+            commonfabric_core_exec::space_instance::following::release_bytes(store, hash)
+        {
+            return Ok(Some(bytes));
+        }
+        for data in &self.imports {
+            if intact(hash, data) {
+                return Ok(Some(data.clone()));
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl PlanAssets {
+    /// Describes the parts of `plan`, whose imports are here.
+    pub(crate) fn parts(&self, plan: &ExecutablePlan) -> lookups::Parts {
+        lookups::in_parts(plan, |hash| {
+            let part = self.entries.get(&hash)?;
+            Some((&***part, &part.parts))
+        })
+    }
+
     /// Loads compiled plan files, resolving imports against the supplied files.
     pub fn load(paths: &[PathBuf]) -> HostResult<Self> {
         Self::with_libraries(paths, &[])
@@ -232,59 +277,79 @@ impl PlanAssets {
                     paths.push((resolve(hash), Some(hash)));
                 }
             }
-            pending.insert(hash, (bytes, executable));
+            pending.insert(hash, Pending::Decoded(bytes, executable.into()));
         }
-        Self::verify(assets, pending)
+        Self::verify(assets, pending, None)
     }
 
+    /// Verifies the decoded plans after their imports. A plan of a space that
+    /// this build refuses stays out, with every plan that links it. A refused
+    /// plan of a catalog is an error.
     fn verify(
         mut assets: Self,
-        mut pending: BTreeMap<PlanHash, (Vec<u8>, ExecutablePlan)>,
+        mut pending: BTreeMap<PlanHash, Pending>,
+        space: Option<&SpacePlans>,
     ) -> HostResult<Self> {
+        let refusal = |hash| space.and_then(|plans| plans.refusal(hash));
         while !pending.is_empty() {
             let ready = pending
                 .iter()
-                .find(|(_, (_, executable))| {
-                    executable.sub_plans.values().all(|sub| match sub.target {
-                        SubPlanTarget::Plan { hash } => assets.entries.contains_key(&hash),
-                        SubPlanTarget::Reference { .. } => true,
-                    })
+                .find(|(_, plan)| {
+                    plan.imports()
+                        .all(|hash| assets.entries.contains_key(&hash) || refusal(hash).is_some())
                 })
                 .map(|(&hash, _)| hash)
                 .ok_or("An installed plan has an unresolved import")?;
-            let (bytes, executable) = pending.remove(&ready).expect("ready plan exists");
-            let mut imports: Vec<_> = executable
-                .sub_plans
-                .values()
-                .filter_map(|sub| match sub.target {
-                    SubPlanTarget::Plan { hash } => Some(hash),
-                    SubPlanTarget::Reference { .. } => None,
-                })
-                .collect();
+            let plan = pending.remove(&ready).expect("ready plan exists");
+            let mut imports: Vec<_> = plan.imports().collect();
             imports.sort_unstable();
             imports.dedup();
+            let (bytes, executable) = match plan {
+                Pending::Verified(asset) => {
+                    assets.order.push(ready);
+                    assets.entries.insert(ready, asset);
+                    continue;
+                }
+                Pending::Decoded(bytes, executable) => (bytes, executable),
+            };
+            if let Some(plans) = space
+                && let Some((import, reason)) = imports
+                    .iter()
+                    .find_map(|&hash| Some((hash, refusal(hash)?)))
+            {
+                plans.refuse_importer(ready, import, reason);
+                continue;
+            }
             let imports: Vec<_> = imports
                 .iter()
-                .map(|hash| &assets.entries[hash].installed)
+                .map(|hash| &*assets.entries[hash].installed)
                 .collect();
             #[cfg(feature = "measure")]
             crate::directory::measurement::record(
                 crate::directory::measurement::Observation::PlanVerification,
             );
-            let installed = InstalledPlan::install_with_imports(
+            let installed = match InstalledPlan::install_with_imports(
                 &encode_executable(&executable)?,
                 ready,
                 &imports,
-            )?;
-            assets.order.push(ready);
-            assets.entries.insert(
-                ready,
-                PlanAsset {
-                    bytes: Bytes::from(bytes),
-                    executable: Default::default(),
-                    installed,
+            ) {
+                Ok(installed) => installed,
+                Err(reason) => match space {
+                    Some(plans) if reason != PlanRejection::HashMismatch => {
+                        plans.refuse(ready, reason);
+                        continue;
+                    }
+                    _ => return Err(reason.into()),
                 },
-            );
+            };
+            let parts = assets.parts(installed.verified().executable());
+            let asset = PlanAsset::new(bytes.into(), installed, parts);
+            let asset = match space {
+                Some(plans) => plans.keep(ready, asset),
+                None => Arc::new(asset),
+            };
+            assets.order.push(ready);
+            assets.entries.insert(ready, asset);
         }
         for (&hash, asset) in &assets.entries {
             let plan = asset.installed.verified().executable();
@@ -327,8 +392,10 @@ impl PlanAssets {
         if replacements.is_empty() {
             return Ok(self.clone());
         }
-        let mut next = Self::default();
-        let pending = BTreeMap::new();
+        let mut next = Self {
+            refused: self.refused.clone(),
+            ..Default::default()
+        };
         let mut stack = Vec::new();
         for (&hash, _) in self.installed_plans() {
             let version = *replacements.get(&hash).unwrap_or(&hash);
@@ -338,20 +405,36 @@ impl PlanAssets {
             }
             stack.push(version);
         }
-        self.hydrate(store, next, stack, pending)
+        let plans = SpacePlans::default();
+        let next = self.hydrate(
+            store,
+            next,
+            stack.clone(),
+            Links::default(),
+            &plans,
+            &mut BTreeSet::new(),
+        )?;
+        match stack.into_iter().find_map(|hash| plans.refusal(hash)) {
+            Some(reason) => Err(reason.into()),
+            None => Ok(Arc::new(next)),
+        }
     }
 
     /// Resolves the live top-level plans and their imports at the writer cut.
+    /// The plans that this build refuses are named in `refused`.
     pub(crate) fn directory(
         space: &commonfabric_core_exec::space_instance::SpaceInstance,
         root: Option<commonfabric_core_store::instances::Instance>,
+        retained: &SpacePlans,
     ) -> HostResult<Arc<Self>> {
         let store = space.store();
         let root =
             root.filter(|row| crate::exec_core::install::primary(space, row.lineage, row.plan));
         let mut plans = BTreeMap::<PlanHash, BTreeSet<Id>>::new();
+        let mut lineages = BTreeMap::new();
         if let Some(row) = root {
             plans.entry(row.plan).or_default().insert(row.id);
+            lineages.insert(row.plan, row.lineage);
         }
         store.read(|snapshot| {
             for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
@@ -359,147 +442,144 @@ impl PlanAssets {
                     && crate::exec_core::install::primary(space, row.lineage, row.plan)
                 {
                     plans.entry(row.plan).or_default().insert(row.id);
+                    lineages.insert(row.plan, row.lineage);
                 }
             }
             Ok(())
         })?;
-        Self::load_plans(store, root.map(|r| r.plan), &mut None, Some((space, plans)))
+        if plans.is_empty() {
+            return Err("Missing directory plan".into());
+        }
+        let mut next = Self::default();
+        let mut stack: Vec<_> = plans.keys().copied().collect();
+        for row in configured(store)? {
+            // The store still has the instance of a removed root.
+            if Some(row.plan) == root.map(|r| r.plan) || space.removed_instance(row.id) {
+                continue;
+            }
+            stack.push(row.plan);
+            lineages.insert(row.plan, row.lineage);
+            next.registered.insert(row.plan);
+            // A configured library receives its arguments from its parent.
+            // Only an independent instance of that plan also needs a root.
+            if let Some(ids) = plans.get_mut(&row.plan) {
+                ids.remove(&row.id);
+            }
+        }
+        // The descriptor of a refused root can hold an import that another
+        // plan needs.
+        let links = Links {
+            lineages: lineages.values().copied().collect(),
+            ..Default::default()
+        };
+        let mut current = BTreeSet::new();
+        let mut assets =
+            Self::default().hydrate(store, next, stack, links, retained, &mut current)?;
+        lineages.retain(|hash, _| !assets.entries.contains_key(hash));
+        assets.refused = lineages;
+        // A live instance can also supply an import to another root.
+        assets
+            .libraries
+            .retain(|id| plans.get(id).is_none_or(BTreeSet::is_empty));
+        Ok(Arc::new(assets))
     }
 
     pub(crate) fn from_store(store: &Store, root: PlanHash) -> HostResult<Arc<Self>> {
-        Self::load_retained(store, root, &mut None)
+        SpacePlans::default().imports(store, root)
     }
 
-    pub(crate) fn load_retained(
+    /// Resolves a root and the configured providers with all of their imports.
+    /// `current` names the plans whose stored bytes need no new comparison, and
+    /// `private` holds the bytes of plans that the store may lack. A refused
+    /// root is an error. A refused provider only stays out.
+    pub(crate) fn linked(
         store: &Store,
         root: PlanHash,
-        cache: &mut Option<RetainedPlans>,
-    ) -> HostResult<Arc<Self>> {
-        Self::load_plans(store, Some(root), cache, None)
-    }
-
-    fn load_plans(
-        store: &Store,
-        root: Option<PlanHash>,
-        cache: &mut Option<RetainedPlans>,
-        mut directory: Option<(
-            &commonfabric_core_exec::space_instance::SpaceInstance,
-            BTreeMap<PlanHash, BTreeSet<Id>>,
-        )>,
-    ) -> HostResult<Arc<Self>> {
-        let mut next = Self::default();
-        let mut stack: Vec<_> = match &directory {
-            Some((_, plans)) => plans.keys().copied().collect(),
-            None => root.into_iter().collect(),
+        registered: BTreeSet<PlanHash>,
+        plans: &SpacePlans,
+        current: &mut BTreeSet<PlanHash>,
+        private: Vec<Vec<u8>>,
+    ) -> HostResult<Self> {
+        let stack = [root].into_iter().chain(registered.clone()).collect();
+        let next = Self {
+            registered,
+            ..Default::default()
         };
-        if stack.is_empty() {
-            return Err("Missing directory plan".into());
+        let known = Self {
+            entries: plans.on_branch(root),
+            ..Default::default()
+        };
+        let links = Links {
+            lineages: vec![],
+            imports: private,
+        };
+        let assets = known.hydrate(store, next, stack, links, plans, current)?;
+        match plans.refusal(root) {
+            Some(reason) => Err(reason.into()),
+            None => Ok(assets),
         }
-        let previous = cache.as_ref().filter(|entry| Some(entry.root) == root);
-        let mut matched = 0;
-        for (hash, bytes) in store.retained_plan_bytes()? {
-            let lineage = if let Some(asset) = previous.and_then(|p| p.assets.entries.get(&hash))
-                && asset.bytes.as_ref() == bytes
-            {
-                matched += 1;
-                asset.installed.verified().header.lineage
-            } else {
-                decode_executable(&bytes)?.header.lineage
-            };
-            let configured = match &directory {
-                Some((space, _)) => crate::exec_core::install::installed(space, lineage)?,
-                None => crate::exec_core::install::configured(store, lineage)?,
-            };
-            if let Some(row) = configured
-                && Some(row.plan) != root
-            {
-                stack.push(row.plan);
-                next.registered.insert(row.plan);
-                // A configured library receives its arguments from its parent.
-                // Only an independent instance of that plan also needs a root.
-                if let Some(ids) = directory
-                    .as_mut()
-                    .and_then(|(_, plans)| plans.get_mut(&row.plan))
-                {
-                    ids.remove(&row.id);
-                }
-            }
-        }
-        // The root and registered providers determine the import closure. Require
-        // every frame in it to come directly from the current store. Descriptor
-        // and release fallbacks must go through hydration again.
-        if let Some(previous) = previous
-            && matched == previous.assets.entries.len()
-            && next.registered == previous.providers
-        {
-            return Ok(previous.assets.clone());
-        }
-        let providers = next.registered.clone();
-        let mut assets = Self::default().hydrate(store, next, stack, BTreeMap::new())?;
-        if let Some((_, plans)) = directory {
-            // A live instance can also supply an import to another root.
-            Arc::get_mut(&mut assets)
-                .expect("fresh assets")
-                .libraries
-                .retain(|id| plans.get(id).is_none_or(BTreeSet::is_empty));
-            return Ok(assets);
-        }
-        *cache = Some(RetainedPlans {
-            root: root.ok_or("Missing retained plan")?,
-            providers,
-            assets: assets.clone(),
-        });
-        Ok(assets)
     }
 
+    /// Reads and verifies the plans in `stack` with their imports. `plans`
+    /// records the ones that this build refuses.
     fn hydrate(
         &self,
         store: &Store,
         mut next: Self,
         mut stack: Vec<PlanHash>,
-        mut pending: BTreeMap<PlanHash, (Vec<u8>, ExecutablePlan)>,
-    ) -> HostResult<Arc<Self>> {
-        let mut links = BTreeMap::new();
+        mut links: Links,
+        plans: &SpacePlans,
+        current: &mut BTreeSet<PlanHash>,
+    ) -> HostResult<Self> {
+        let mut pending = BTreeMap::new();
         while let Some(hash) = stack.pop() {
-            if pending.contains_key(&hash) {
+            if pending.contains_key(&hash) || plans.refusal(hash).is_some() {
                 continue;
             }
-            let bytes = match self.entries.get(&hash) {
-                Some(asset) => asset.bytes.to_vec(),
-                None => store
-                    .read(|s| s.plan_bytes(hash))?
-                    .or_else(|| links.remove(&hash))
-                    .or_else(|| {
-                        commonfabric_core_exec::space_instance::following::release_bytes(
-                            store, hash,
-                        )
-                        .ok()
-                        .flatten()
-                    })
-                    .ok_or("Missing installed plan")?,
-            };
-            let plan = match decode_plan(&bytes) {
-                Ok(plan) => plan.executable,
-                Err(_) => decode_executable(&bytes)?,
-            };
-            if executable_hash(&plan)? != hash {
-                return Err("Installed plan hash mismatch".into());
-            }
-            if let Some(bytes) = store.installation(plan.header.lineage)? {
-                for data in crate::exec_core::install::imports(&bytes)? {
-                    let plan = decode_executable(&data)?;
-                    links.insert(executable_hash(&plan)?, data);
+            let known = self.entries.get(&hash).cloned();
+            let plan = match known.or_else(|| plans.current(hash, current)) {
+                Some(asset) => Pending::Verified(asset),
+                None => {
+                    let bytes = match store.read(|s| s.plan_bytes(hash))? {
+                        Some(bytes) => bytes,
+                        None => links
+                            .find(store, hash, plans)?
+                            .ok_or("Missing installed plan")?,
+                    };
+                    let plan = match plans.verified(hash, &bytes) {
+                        Some(asset) => Pending::Verified(asset),
+                        None => {
+                            let plan = match decode_plan(&bytes) {
+                                Ok(plan) => plan.executable,
+                                Err(_) => match decode_executable(&bytes) {
+                                    Ok(plan) => plan,
+                                    Err(reason) if intact(hash, &bytes) => {
+                                        plans.refuse(hash, reason.into());
+                                        continue;
+                                    }
+                                    Err(damage) => return Err(damage.into()),
+                                },
+                            };
+                            if executable_hash(&plan)? != hash {
+                                return Err("Installed plan hash mismatch".into());
+                            }
+                            Pending::Decoded(bytes, plan.into())
+                        }
+                    };
+                    current.insert(hash);
+                    plan
                 }
-            }
-            for sub in plan.sub_plans.values() {
+            };
+            links.lineages.push(plan.executable().header.lineage);
+            for sub in plan.executable().sub_plans.values() {
                 if let SubPlanTarget::Plan { hash } = sub.target {
                     next.libraries.insert(hash);
                     stack.push(hash);
                 }
             }
-            pending.insert(hash, (bytes, plan));
+            pending.insert(hash, plan);
         }
-        Ok(Arc::new(Self::verify(next, pending)?))
+        Self::verify(next, pending, Some(plans))
     }
 
     pub(crate) fn provider(
@@ -519,13 +599,13 @@ impl PlanAssets {
         providers.next().is_none().then_some(hash)
     }
 
-    pub(crate) fn roots(&self) -> impl Iterator<Item = (&PlanHash, &PlanAsset)> {
+    pub(crate) fn roots(&self) -> impl Iterator<Item = (&PlanHash, &Arc<PlanAsset>)> {
         self.entries
             .iter()
             .filter(|(id, _)| !self.libraries.contains(id))
     }
 
-    pub(crate) fn root(&self, id: PlanHash) -> Option<&PlanAsset> {
+    pub(crate) fn root(&self, id: PlanHash) -> Option<&Arc<PlanAsset>> {
         self.entries
             .get(&id)
             .filter(|_| !self.libraries.contains(&id))
@@ -533,13 +613,13 @@ impl PlanAssets {
 
     /// Only an explicitly registered library with its own lineage gets
     /// independent durable state and exported event targets.
-    pub(crate) fn installed_plan(&self, hash: PlanHash) -> Option<&PlanAsset> {
+    pub(crate) fn installed_plan(&self, hash: PlanHash) -> Option<&Arc<PlanAsset>> {
         self.entries
             .get(&hash)
             .filter(|_| !self.libraries.contains(&hash) || self.registered.contains(&hash))
     }
 
-    pub(crate) fn installed_plans(&self) -> impl Iterator<Item = (&PlanHash, &PlanAsset)> {
+    pub(crate) fn installed_plans(&self) -> impl Iterator<Item = (&PlanHash, &Arc<PlanAsset>)> {
         self.order
             .iter()
             .filter_map(|hash| self.installed_plan(*hash).map(|asset| (hash, asset)))
@@ -564,6 +644,21 @@ impl PlanAssets {
             }
         }
         Ok(seen)
+    }
+
+    /// Whether a page of the plan `hash` can mount an instance that it names.
+    /// A part that names an instance contract counts, because it can mount or
+    /// read what the page passes to it.
+    pub(crate) fn mounts_instances(&self, hash: PlanHash) -> Option<bool> {
+        let page = self.entries.get(&hash)?.installed.verified();
+        let parts = self.delivery_hashes([hash]).ok()?;
+        Some(
+            crate::exec_core::window::mounts_instances(&page)
+                || parts.iter().filter(|part| **part != hash).any(|part| {
+                    let part = self.entries[part].installed.verified();
+                    !part.interface.requires.is_empty()
+                }),
+        )
     }
 
     pub(crate) fn delivery(
@@ -1020,9 +1115,18 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
     )
         .into_response();
     if let Some(policy) = &asset.policy {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, policy.clone());
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy.clone());
+        // Opening a page tells no other site where it was opened from, and the
+        // browser looks up the host of a link only for a press (CLIENT-110).
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        headers.insert(
+            header::X_DNS_PREFETCH_CONTROL,
+            HeaderValue::from_static("off"),
+        );
     }
     if gzip {
         response
@@ -1103,6 +1207,10 @@ async fn cross_origin(
     h.append(header::VARY, HeaderValue::from_static("Origin"));
     if let Some(origin) = listed {
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("retry-after"),
+        );
     }
     response
 }
@@ -2138,21 +2246,20 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
     let peer = session_peer(state, headers)?;
     let request: FileRequest = serde_json::from_slice(body).ok()?;
     let decode = crate::auth::decode_hex::<32>;
-    let at = crate::directory::files::Location {
+    let at = Location {
         instance: decode(&request.instance)?,
         row: decode(&request.row)?,
         view: request.view,
         column: request.column,
         path: request.path,
     };
-    let directory = state.directory.shared.clone();
-    let Some(turn) = open_turn(&directory, decode(&request.space)?).await else {
-        return Some(unavailable());
+    let space = decode(&request.space)?;
+    let directory = &state.directory.shared;
+    let read = directory.read_file(&state.lookups, space, peer.clone(), at);
+    let (media, bytes) = match read.await? {
+        Ok(file) => file,
+        Err(()) => return Some(unavailable()),
     };
-    let (media, bytes) = state
-        .lookup(move || directory.fetch(turn, &peer, at))
-        .await
-        .ok()??;
     let size = bytes.len();
     let mut reply = if let Some(header) = headers.get(header::RANGE) {
         let Some((start, end)) = byte_range(header.to_str().ok()?, size) else {

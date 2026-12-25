@@ -761,11 +761,44 @@ fn an_embedded_pattern_that_receives_other_data_is_listed() {
         let moved = [(Reads, "embedded pattern", Some(13))];
         assert_eq!(kinds(column(FIELD), input.clone()), moved);
         assert_eq!(kinds(column(FIELD), compute(0)), moved);
+        // What the child can write.
+        let both = [
+            (Writers, "embedded pattern", Some(13)),
+            (Reads, "embedded pattern", Some(13)),
+        ];
         assert_eq!(
             kinds(given(FIELD, FieldId(0)), given(FieldId(20), FieldId(0))),
-            moved
+            both
         );
-        assert_eq!(kinds(verb(HANDLER, 0), verb(HandlerId(20), 0)), moved);
+        assert_eq!(kinds(verb(HANDLER, 0), verb(HandlerId(20), 0)), both);
+        let state = [(ParameterId(0), input.clone())].into_iter().collect();
+        let captures = Binding::Verb {
+            handler: HANDLER,
+            state,
+        };
+        assert_eq!(kinds(verb(HANDLER, 0), captures), moved);
+        let collection = Binding::Collection { relation: RELATION };
+        assert_eq!(kinds(input.clone(), collection), both);
+        for kind in [
+            RefKind::Writable {
+                row_type: ROW,
+                field: FIELD,
+            },
+            RefKind::Collection { row_type: ROW },
+        ] {
+            let [one, other] = [20, 21].map(|id| {
+                let mut plan = with(&Binding::Input { input: InputId(id) });
+                let ty = TypeId(plan.types.len() as u32);
+                plan.types.push(TypeDef::Reference { kind: kind.clone() });
+                for id in [20, 21] {
+                    let mut input = plan.inputs[&INPUT].clone();
+                    input.ty = ty;
+                    plan.inputs.insert(InputId(id), input);
+                }
+                plan
+            });
+            assert_eq!(between(&one, &other), both);
+        }
         // Positions.
         assert_eq!(kinds(verb(HANDLER, 0), verb(HANDLER, 1)), []);
         assert_eq!(kinds(column(FIELD), column(FieldId(20))), []);
@@ -780,6 +813,11 @@ fn an_embedded_pattern_that_receives_other_data_is_listed() {
     }
     let found = between(&in_use(&column(FIELD)), &plan());
     assert_eq!(found, [(Reads, "embedded pattern", Some(13))]);
+
+    // The page can bind what the use bound before.
+    let verb = verb(HANDLER, 0);
+    let found = between(&in_use(&verb), &in_page(&verb));
+    assert!(found.iter().all(|(kind, ..)| *kind != Writers), "{found:?}");
 }
 
 #[test]
@@ -1269,6 +1307,37 @@ fn every_kind_of_change_is_listed_at_its_number() {
         changed(|plan| handler(plan).effects.writes_through_parameters.clear()),
         [(Writers, "handler", Some(5))]
     );
+    // A second handler, and a second rule.
+    let second = |plan: &mut ExecutablePlan| {
+        let handler = handler(plan).clone();
+        plan.handlers.insert(HandlerId(20), handler);
+    };
+    let found = [
+        (Writers, "handler", Some(20)),
+        (Interface, "handler", Some(20)),
+    ];
+    assert_eq!(changed(second), found);
+    let mut two = plan();
+    second(&mut two);
+    assert_eq!(between(&two, &plan()), found);
+    assert_eq!(
+        changed(|plan| {
+            second(plan);
+            let handler = plan.handlers.get_mut(&HandlerId(20)).unwrap();
+            handler.effects.writes_through_parameters.clear();
+        }),
+        [(Interface, "handler", Some(20))]
+    );
+    let mut other = two.clone();
+    other.rules.get_mut(&RULE).unwrap().handler = HandlerId(20);
+    let found = [(Writers, "rule", Some(10)), (Sends, "rule", Some(10))];
+    assert_eq!(between(&two, &other), found);
+    let mut two = plan();
+    let rule = two.rules[&RULE].clone();
+    two.rules.insert(RuleId(20), rule);
+    let found = [(Writers, "rule", Some(20)), (Sends, "rule", Some(20))];
+    assert_eq!(between(&plan(), &two), found);
+    assert_eq!(between(&two, &plan()), found);
     // Another parameter bound to the same input writes one more field.
     assert_eq!(
         changed(|plan| {
@@ -1278,6 +1347,22 @@ fn every_kind_of_change_is_listed_at_its_number() {
             writes.insert(ParameterId(1), [FieldId(20)].into());
         }),
         [(Writers, "handler", Some(5))]
+    );
+    // The same input refers to another field.
+    let refers = |field| {
+        let mut plan = plan();
+        plan.inputs.get_mut(&INPUT).unwrap().ty = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Writable {
+                row_type: ROW,
+                field,
+            },
+        });
+        plan
+    };
+    assert_eq!(
+        between(&refers(FIELD), &refers(FieldId(20))),
+        [(Writers, "input", Some(4)), (Interface, "input", Some(4))]
     );
     // The same writes through a parameter at another position.
     assert_eq!(
@@ -1341,6 +1426,25 @@ fn every_kind_of_change_is_listed_at_its_number() {
         changed(|plan| handler(plan).effects.effects = [REQUEST].into()),
         [(Sends, "handler", Some(5))]
     );
+    // A press on "Order" now leaves its evidence in a text.
+    let command = |plan: &mut ExecutablePlan| {
+        let (relation, field) = (RELATION, FIELD);
+        let columns = PlanKeys::from([FieldUse { relation, field }]);
+        let order = CommandControl {
+            handler: HANDLER,
+            action: "Order".into(),
+            surface: "Bakery".into(),
+            integrity: vec!["Bakery".into()],
+        };
+        plan.interface.commands.insert(order, columns);
+    };
+    assert_eq!(changed(command), [(Sends, "command", Some(5))]);
+    // A command that stays is no change.
+    let (mut old, mut new) = (plan(), plan());
+    command(&mut old);
+    command(&mut new);
+    request(&mut new).sink = "mail".into();
+    assert_eq!(between(&old, &new), [(Sends, "sink", Some(9))]);
     assert_eq!(
         changed(|plan| {
             template(plan).holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::Url;
@@ -1426,6 +1530,40 @@ fn every_kind_of_change_is_listed_at_its_number() {
         }),
         [(Interface, "exports", None)]
     );
+    // The report tells names that a later compiler adds from names that an
+    // author changes.
+    let [unnamed, named, renamed] = [None, Some("count"), Some("total")].map(|name| {
+        let mut plan = plan();
+        let verb = *plan.interface.verbs.first_key_value().unwrap().0;
+        let names = name.map(|name| (verb, vec![name.into()]));
+        plan.interface.verb_arguments = names.into_iter().collect();
+        plan
+    });
+    for (old, new, part) in [
+        (&unnamed, &named, "argument names added"),
+        (&named, &renamed, "argument names"),
+    ] {
+        let changes = between(old, new);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!((changes[0].0, changes[0].1), (Interface, part));
+    }
+    // The same for a verb that the plan calls.
+    let [unnamed, named, renamed] = [None, Some("from"), Some("sender")].map(|name| {
+        let mut plan = plan();
+        let called = name.map(|name| {
+            let verbs = [(VERB, vec![name.into()])].into_iter().collect();
+            (InterfaceId(14), verbs)
+        });
+        plan.interface.member_arguments = called.into_iter().collect();
+        plan
+    });
+    for (old, new, part) in [
+        (&unnamed, &named, "argument names added"),
+        (&named, &renamed, "argument names"),
+        (&named, &unnamed, "argument names"),
+    ] {
+        assert_eq!(between(old, new), [(Interface, part, Some(6))]);
+    }
     // Two fields of one type change places. A stored record has no names, so
     // the new code reads the first value as the second.
     let [old, new] = [["width", "height"], ["height", "width"]].map(|names| {
@@ -1963,7 +2101,7 @@ fn the_nodes_of_a_page_are_compared_by_what_they_send_and_receive() {
         |reference| EventBindingTarget::VerbRef { reference },
         |reference| EventBindingTarget::FieldRef { reference },
     ];
-    for target in targets {
+    for (target, writes) in targets.into_iter().zip([false, true]) {
         let [old, new] = [0, 1].map(|id| click(target(column(id)), value()));
         assert_eq!(between(&old, &new), []);
         let query = |query| Binding::Query {
@@ -1971,7 +2109,9 @@ fn the_nodes_of_a_page_are_compared_by_what_they_send_and_receive() {
             captured: [(ParameterId(0), column(query))].into_iter().collect(),
         };
         let [old, new] = [8, 9].map(|id| click(target(query(id)), value()));
-        assert_eq!(between(&old, &new), changed_event);
+        let written = writes.then_some((Writers, "page event", Some(11)));
+        let found: Vec<_> = written.into_iter().chain(changed_event).collect();
+        assert_eq!(between(&old, &new), found);
     }
     let handler = || EventBindingTarget::Handler { handler: HANDLER };
     let guest_row = |name: &str, collection| {

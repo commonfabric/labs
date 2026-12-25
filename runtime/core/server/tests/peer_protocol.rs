@@ -38,7 +38,7 @@ use commonfabric_core_server::{
     http::serve_directory,
     interconnect::{
         self, GateRefusal, GateTable, Interconnect, InterconnectGate, SessionBinding,
-        SessionDelegation, SpaceControl, WritePermit, read_frame, write_frame,
+        SessionDelegation, SpaceControl, SpaceLocation, WritePermit, read_frame, write_frame,
     },
     lifecycle::{
         SessionConfig,
@@ -184,12 +184,22 @@ impl Revocations for Records {
 struct Gate {
     table: GateTable,
     seen: std::sync::Mutex<BTreeSet<String>>,
+    /// The spaces that have moved to another server.
+    moved: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl std::ops::Deref for Gate {
     type Target = GateTable;
     fn deref(&self) -> &GateTable {
         &self.table
+    }
+}
+
+impl Gate {
+    /// Forgets `space`, which has moved to another server.
+    fn depart(&self, space: &str) {
+        self.moved.lock().unwrap().insert(space.to_owned());
+        self.table.forget(space);
     }
 }
 
@@ -215,6 +225,14 @@ impl InterconnectGate for Gate {
 
     fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()> {
         self.table.drained(space)
+    }
+
+    fn space_location(&self, space: &str) -> SpaceLocation {
+        if self.moved.lock().unwrap().contains(space) {
+            SpaceLocation::Elsewhere
+        } else {
+            SpaceLocation::Unknown
+        }
     }
 }
 
@@ -347,7 +365,7 @@ impl Host {
             auth,
             dir.path().join("directory"),
             CreationPolicy {
-                creators: [(did(&id(OWNER)), 4)].into(),
+                creators: [(did(&id(OWNER)), 5)].into(),
                 ..Default::default()
             },
             commonfabric_core_server::compile::CompileConfig {
@@ -875,6 +893,10 @@ async fn t_xspace_21_a_closed_gate_ends_the_stream_instead_of_renewing() {
 
     let mut late = host.open(OWNER, profile.space()).await;
     late.ended(EndReason::Moving).await;
+    // The answer stays the same once the gate has forgotten the moved space.
+    host.gate.depart(profile.name());
+    let mut late = host.open(OWNER, profile.space()).await;
+    late.ended(EndReason::Moving).await;
     // Evidence comes first, so the gate tells a stranger nothing it can use.
     let mut forged = host.evidence(OWNER);
     forged.principal = id(STRANGER);
@@ -1324,6 +1346,64 @@ async fn an_inherited_export_needs_its_own_watch() {
     let inherited = peer.image().await;
     assert_eq!(text(&inherited, "name"), "Ada");
     assert_ne!(inherited.provider_plan_hash, both.provider_plan_hash);
+    host.stop().await;
+}
+
+/// XSPACE-40. An image has one audience. An export with another label, because it
+/// comes through a private input or because it does not, needs its own watch.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_through_a_private_input_does_not_label_the_others() {
+    let host = Host::start().await;
+    let mut owner = host.client(OWNER).await;
+    let profile = host.install(&mut owner, 10, PROFILE).await;
+    let private = FRAMED
+        .replace("{pattern,", "{pattern, type Confidential,")
+        .replace(
+            "export const",
+            r#"type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+export const"#,
+        )
+        .replace(
+            "InstanceRef<{name: string}>}>",
+            "Confidential<InstanceRef<{name: string}>, Owner>}>",
+        );
+    let saved = host.save(&mut owner, &profile.base, 20, &private).await;
+    let framed = Installed {
+        instance: host.instantiate_over(&profile, &saved).await,
+        base: profile.base.clone(),
+    };
+    let mut peer = host.open(OWNER, framed.space()).await;
+
+    peer.watch(1, &framed, ["absent", "heading", "name"]).await;
+    let first = peer.image().await;
+    assert_eq!(text(&first, "name"), "Ada");
+    assert_eq!(
+        first.pending,
+        BTreeMap::from([
+            ("absent".into(), Pending::Unavailable),
+            ("heading".into(), Pending::Separate),
+        ])
+    );
+    peer.watch(2, &framed, ["heading"]).await;
+    let public = peer.image().await;
+    assert_eq!(text(&public, "heading"), "Profile");
+    let clauses = |image: &Image| image.audience_label.confidentiality.len();
+    assert!(clauses(&first) > clauses(&public));
+
+    // For someone who may not read the input, the wrapper has no such export.
+    grant(&mut owner, &framed, READER, 30).await;
+    let mut other = host.open(READER, framed.space()).await;
+    other.watch(1, &framed, ["absent", "heading", "name"]).await;
+    let theirs = other.image().await;
+    assert_eq!(text(&theirs, "heading"), "Profile");
+    assert_eq!(
+        theirs.pending,
+        BTreeMap::from([
+            ("absent".into(), Pending::Unavailable),
+            ("name".into(), Pending::Unavailable),
+        ])
+    );
+    assert_eq!(clauses(&theirs), clauses(&public));
     host.stop().await;
 }
 

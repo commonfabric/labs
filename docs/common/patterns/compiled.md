@@ -44,8 +44,10 @@ export default pattern((state: PatternState<State>) => ({
 Keep views and derived values pure. Read fields directly and derive lists
 with `.toSorted(compare)`, `.toReversed()`, `.filter()`, `.map()` and `.slice()`.
 Sorting stored rows requires a comparator.
-Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
-`.splice()` or `.push()`.
+`.sort()`, `.reverse()`, `.splice()` and `.push()` change their array. Use them
+in a handler or in a function at module scope, on an array that this code made
+itself
+([Work with local arrays and records](#work-with-local-arrays-and-records)).
 
 If a function that computes a displayed value throws, that value shows nothing
 and the rest of the view stays. Use `isUnavailable` to show something in its
@@ -60,8 +62,19 @@ statement that only checks something, such as `check(state.total)`. Inside the
 function of a row, such a statement makes only that row's values unavailable.
 
 A loop, search or lookup table above a list runs once for the list, however many
-rows use its result, and not at all for a list without rows. Work that depends on the row, such as a `.find()` that
-compares with the row, runs for each row.
+rows use its result, and not at all for a list without rows. Work that depends on
+the row, such as a `.find()` that compares with the row, runs for each row. The
+work above a list also runs for each row if the rows use more than about 60
+filtered or sorted lists from above it, or if the pattern is so large that the
+compiler stops looking for shared work. The compiler then gives a notice at the
+list.
+
+A function, a handler, a row's callback and a page each use at most 64 separate
+values from outside them, such as state fields and parameters. The event of a
+handler and the row of a callback each count as one of them. The compiler
+refuses more at the line of that code. An object counts as one value. For a row,
+the results of work above the list, and of its own work that is the same for
+every row, do not count, however many there are.
 
 To hide a child, use a conditional such as
 `{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
@@ -72,6 +85,12 @@ explicitly. Use string literal unions or tagged records for state variants.
 Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
+
+A handler refuses an action with a `throw` inside an `if`, as in
+`if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
+that it wrote is kept. The page shows the message to the person who acted, if
+that person may read the values that led to the `throw` and the page may show
+them.
 
 To look up a row in a handler, compare its fields with `===` to values that you
 have before the call, as in `state.rows.find((row) => row.flavor === flavor)`.
@@ -84,13 +103,14 @@ call has to read every row, `cf check` and `cf save` list a notice with the rule
 its rows hold a reference, a record or an array, or when the same handler also
 reads the list in another way.
 
-Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
-can start a shared collection with public literals such as
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
+start a shared collection with public literals such as
 `Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
-`rows.remove(row)`. Read any field you still need into a `const` before you
+`rows.remove(row)`. A handler can add to one list in several places, such as the
+two branches of an `if`. Read any field you still need into a `const` before you
 remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
@@ -151,14 +171,25 @@ A loop that does not end uses up the budget of its event. The event is refused
 and changes nothing. In a function whose result a view uses, such a loop refuses
 the query of that view with `Limit`.
 
+A `for` loop can update two variables:
+`for (let i = 0, j = items.length - 1; i < j; i++, j--)`.
+
+An assignment is a statement and not a value. Write `i++` on a line of its own
+instead of inside `items.at(i++)`.
+
+A loop can go through a text by position, as above. `text.length`, `text[i]` and
+`text.charCodeAt(i)` cost the same in a long text as in a short one, and
+`text.indexOf("\n", start)` costs the distance to the next line. `result += part`
+copies `result` each time. For a long result, `push` the parts to an array and
+call `join("")` after the loop. An array holds at most 4,096 elements, and one
+more ends the event. So push large parts and not single characters. Where a text
+can have more lines than that, put several lines into one part.
+
 Labels are not supported. To leave two loops at once, move the inner loops to a
 function and leave them with `return`. In place of `for ... in`, write
 `for (const key of Object.keys(record))`. The keys come in the order of their
 names, as in `JSON.stringify`, and not in the order in which the record was
 written. Declare variables with `const` or `let`, not `var`.
-
-End a function that returns a value with `return`, also after a loop that only
-`return` leaves. Inside a `switch`, set a variable and return it afterwards.
 
 A `break`, `continue` or `return` that depends on a private value makes the
 rest of the loop, its later passes and the statements after the loop depend on
@@ -176,6 +207,14 @@ An event can create one instance, and it must be an event that someone sends:
 from a control on the page, or by calling the verb. When `once` or the response
 to a web request runs the handler, the event is refused with `policy`, and none
 of its changes are saved.
+
+The first instance of a pattern gives the space the tables for all its later
+instances. If you then add, change or remove a field in the created pattern, an
+event that creates an instance is refused with `unavailable`. The same happens
+when its view starts to need another index, for example for the first five rows
+of a list in another order. The server's log names the pattern or the list whose
+fields or indexes changed. Creation works again when you save the earlier
+version. A new list is no problem, because it gets a table of its own.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -224,6 +263,11 @@ export default pattern((state: PatternState<State>) => ({
 }));
 ```
 
+A function that you declare in the handler can create the instance too, and can
+return the reference to it. There too, the new instance needs a constant with a
+declared type, such as `bakery` above. A function outside the handler cannot
+create an instance.
+
 A list that you write out for a collection holds the first rows of the new
 instance. They belong to it, and its own handlers change them. As with `push`,
 you can leave out a column that has a default. The list can also come from a
@@ -254,9 +298,12 @@ A new instance starts with public data only:
   one of its columns has a policy, a scope, a reference, a file or collaborative
   text. Leave the collection out, and add the rows through a verb of the new
   instance in a later event.
-- A web address that a person typed opens as an outside link only from a row that
-  their event added with `push`. An address in an argument or a first row does
-  not open.
+- An input that names the readers of the new instance, as `UserRole<"owner">`
+  uses it, must name at least one person. Otherwise the event is refused with
+  `invalid`.
+- A web address that a person typed opens as an outside link only from a field
+  that their event wrote, or from a row that it added with `push`. An address in
+  an argument or a first row does not open.
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
 
@@ -335,6 +382,115 @@ pass through 16 spaces. An instance beyond that, or one that lies in a space
 the chain already passed through, is unavailable to its reader. For example,
 when two pages in different spaces read each other, each page shows the
 other's own fields, and what the other reads back from it is unavailable.
+
+## Choose with a switch
+
+A `switch` can test the tag of a tagged union, a literal union, a string, a
+number or a boolean. Cases without statements share those of the next case. A
+case with statements ends with `break`, `continue`, `return` or `throw`, unless
+it is the last.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+type Size = "small" | "medium" | "large";
+type State = { grams: Default<number, 0>; last: Default<string, ""> };
+
+function gramsOf(size: Size): number {
+  switch (size) {
+    case "small":
+      return 250;
+    case "medium":
+    case "large":
+      return 500;
+  }
+}
+
+const key = handler<{ key: string }, State>(({ key }, state) => {
+  switch (key) {
+    case "s":
+      state.grams += gramsOf("small");
+      break;
+    case "l":
+      state.grams += gramsOf("large");
+      break;
+    default:
+      return;
+  }
+  state.last = key;
+});
+
+export default pattern((state: PatternState<State>) => ({
+  grams: state.grams,
+  last: state.last,
+  key: key(state),
+}));
+```
+
+The compiler reports a `switch` that leaves out a value of a union or a
+boolean. Add the missing cases or a `default`. A `switch` on a string or a
+number needs no `default`.
+
+A function that declares a result needs a `return` only where its end can be
+reached. It needs none after `while (true)` without a `break`, or after a
+`switch` whose cases all return, if the `switch` has a `default` or names every
+value.
+
+What a case reads decides what runs after it. If a case returns early because of
+a private value, a later write to a field with more readers is refused.
+
+## Show another instance's view
+
+Write the reference itself in JSX to show the instance's own view there. This
+board shows each card that a person added to it:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  type InstanceRef,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type Entry = { card: InstanceRef<{ title: string }> };
+type State = { cards: Default<Entry[], []> };
+
+const add = handler<Entry, State>(({ card }, state) => {
+  state.cards.push({ card });
+});
+
+export const Board = pattern((state: PatternState<State>) => ({
+  add: add(state),
+  [UI]: (
+    <main>
+      {state.cards.map((entry) => <section>{entry.card}</section>)}
+    </main>
+  ),
+}));
+```
+
+The instance can use any pattern that exports the declared fields and a
+`[UI]`. Its controls work as on its own page, except for shared editors and
+`PerSession` fields ([their limits](#choose-the-lifetime-and-the-readers)).
+
+If the instance was removed, the reader has no access to it, or its view fails,
+its place shows "This item is not available." and the rest of the page stays.
+The pattern cannot tell that this happened. An instance is never drawn inside
+itself, so two boards that show each other end in the same text.
+
+An instance of another space, on this server or on another one, shows that text
+too, because only instances of the page's own space are drawn. Its exported
+fields can still be read, as
+[Read another instance's rows](#read-another-instances-rows) describes.
 
 ## Read another instance's query
 
@@ -525,9 +681,11 @@ unreadable text gives a `reason` that does not repeat it. `from`, for example
 `Temporal.PlainDate.from("2026-12-23")`, refuses the event instead, so use it for
 texts that you wrote yourself.
 
-- There is no `Temporal.Now`. A handler gets the time of its event in seconds:
-  `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)`. A view gets the
-  start of the current period: [Show what depends on the time of
+- There is no `Temporal.Now`. A handler gets the time of its event as
+  `context.time`, in seconds since 1970. `Temporal.Instant` and `Date` take
+  milliseconds: `Temporal.Instant.fromEpochMilliseconds(context.time * 1000)` or
+  `new Date(context.time * 1000)`. A view gets the start of the current period,
+  also in seconds: [Show what depends on the time of
   day](#show-what-depends-on-the-time-of-day).
 - `pattern((s, { utcDay }) => ...)` gives a view the present day in UTC, in days
   since 1970. `new Temporal.PlainDate(1970, 1, 1).add({ days: utcDay })` is its
@@ -649,6 +807,66 @@ which only the browser has: clear a draft in another handler. One handler run
 can store about 450,000 bytes of Markdown, which is far more than an ordinary
 page has. LANG-144 lists what is kept.
 
+## Work with local arrays and records
+
+A function and a handler can change an array that they made. An array from the
+state or from an event stays as it is, so copy it first:
+
+```tsx
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  next: Default<string, "">;
+  waiting: Default<string[], []>;
+  totals: Default<string[], []>;
+}
+
+const load = handler<{ lines: string[] }, State>(({ lines }, state) => {
+  const queue = lines.slice();
+  queue.sort();
+  const next = queue.shift();
+  if (next !== undefined) state.next = next;
+  state.waiting = queue;
+
+  const counts = new Map<string, number>();
+  for (const line of lines) {
+    const [name = "none", ...items] = line.split(",");
+    counts.set(name, (counts.get(name) ?? 0) + items.length);
+  }
+  state.totals = [...counts].map(([name, count]) => `${name}: ${count}`);
+});
+
+export default pattern((state: PatternState<State>) => ({
+  next: state.next,
+  waiting: state.waiting,
+  totals: state.totals,
+  load: load(state),
+}));
+```
+
+`list[i]` can be `undefined`, and the compiler asks for a check, as in
+`const row = list[i]; if (row !== undefined) …` or `list[i] ?? other`. An editor
+does not ask for it. `list[i]!` is refused, because nothing checks it.
+
+As in JavaScript, two names can hold the same array, and a change through one
+shows in the other. A function can change an array that its caller made and
+passed. `[...list]` and `list.slice()` make a copy. An assignment to the state
+stores what the array holds at that moment.
+
+`pop` takes one element and leaves the rest where it is. `shift` moves the rest
+by one place, which costs a sixty-fourth of its length: taking all of 4,096
+entries, the most that an array holds, costs about 14% of the fuel of a handler.
+
+A local record is not changed. Write a new one, as in `{ ...record, count: 2 }`,
+and leave a field out with `const { count, ...others } = record`. For the state
+and for a stored row, `Object.assign(row, { title, done: true })` writes several
+fields at once.
+
 ## Take a text apart
 
 `match` gives the first match of a regular expression without the flag `g`, or
@@ -689,9 +907,14 @@ export default pattern((state: PatternState<State>) => ({
 out the group `zone`, so its type is `string | undefined`. Write the number of
 a group as a constant.
 
-A regular expression reads a text of at most 4,096 UTF-16 code units, and a
-longer one ends the event. Split it first, for example by lines with
-`text.split("\n")`.
+A regular expression can search a long text. Its cost grows with the length of
+the text, also for an expression such as `/(a|ab)*c/`, for which other engines
+need a time that grows much faster. A handler can search about 100,000
+characters once, or a shorter text more often. In a longer text the event ends
+with the limit `fuel` and stores nothing: [Read a long text in several
+events](#read-a-long-text-in-several-events). `matchAll`, `match` with the flag
+`g` and `split` give at most 4,096 matches or parts, and a text with more ends
+the event.
 
 `??` keeps `null`. For the array of all matched texts write
 `text.match(/a/g) || []`. After `?.` use `??`, as in
@@ -802,8 +1025,78 @@ send `null` yet.
 |---|---|
 | `PerSpace<T>` | A count shared by the space. This is the default scope. |
 | `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
-| `PerSession<T>` | A draft or selection local to one tab. |
+| `PerSession<T>` | A draft or selection local to one tab. It lasts until the page closes or reloads, also when the connection is lost. After a lost connection, a confidential value or a selected row can start with its default again, and so can what the server computes from a value in an embedded pattern. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
+
+`PerUser` and `PerSession` do not make a value private. A value keeps the
+readers that it has. If a handler copies text that every member of the space may
+read into a `PerUser` draft, another handler can write the draft back for the
+members without a release. Text that only some members may read keeps that limit
+in the draft too. To keep a value from others, declare its readers with
+`Confidential`.
+
+A `PerUser` field that a person has not written yet reads as its default, and
+reading it stores nothing. So people can open a page that they have not used
+before, also after others have stored values. An optional wish for something in
+the home of a person without a home reads as `undefined`.
+
+A field of a list row can have its own scope, as in
+`items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
+handler can give it a value in `push` or assign it later. The value then belongs
+to the person whom the handler runs for, or to their session if the field is
+`PerSession`. A person or a session without a value of its own reads the
+default. The field needs a `Default` for this: without one, an event that gives
+it a value is refused, also if its type allows `undefined`. `cf test` refuses
+every event that adds, changes or removes a row of a list with such a field.
+
+A value that a handler read from `Confidential` data makes the whole new row
+confidential, because the row then shows something about that value. So `push`
+cannot add such a row to a public list. Assign the value in another handler, in
+a later event. A field whose type is `Confidential` hides its own value, but not
+that the row exists.
+
+An optional wish reads as `undefined` only if the home or the space offers
+nothing under that name. A required wish refuses the whole page then. If there
+is an offer of another type, or one that this person may not read, either wish
+is unavailable. An expression that uses it then shows nothing, and the rest of
+the page stays. That also holds for a comparison with `undefined`. To show
+something else, ask `isUnavailable` first, and offer to make a profile only
+where the wish reads as `undefined`. If the page shows a list whose `filter`
+uses the wish, the whole page is refused. Show such a list only where
+`isUnavailable` is false:
+
+```tsx
+// Shown at module scope.
+import {
+  isUnavailable,
+  pattern,
+  type PatternState,
+  UI,
+  type Wish,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  profile?: Wish<{ name: string }, "home", "profile">;
+}
+export const Greeting = pattern((s: PatternState<State>) => ({
+  [UI]: (
+    <p>
+      {isUnavailable(s.profile)
+        ? "Your profile cannot be shown here."
+        : s.profile === undefined
+        ? "You have no profile yet."
+        : `Hello ${s.profile.name}`}
+    </p>
+  ),
+}));
+```
+
+In a handler, an optional wish also reads as `undefined` if the caller may not
+read the offer. For example, an agent that may use only this space cannot read
+the person's home. So `undefined` in a handler does not prove that the person has
+no profile. A handler is refused with a message that names the wish if it uses a
+required wish without a value, or if the offer has another type. A handler that
+does not use the wish runs, even if its state type lists it.
 
 **Submit a guarded draft.** A baker edits a public notice in
 `draft: PerSession<string | undefined>`. If the edit handler checks the
@@ -908,15 +1201,18 @@ export default pattern((s: PatternState<State>) => {
 - A failed request is sent again only when the text changes, when the time in
   `freshness_interval_ms` has passed if you set it, or after the server has
   removed the stored answer. Store `answer.error` in the same way to show it.
+  The error is `Timeout` if the service did not answer in time. It is `Expired`
+  if the server did not send the request in time, for example because many others
+  waited in front of it, or if an update of the pattern replaced the request
+  before its answer was stored.
 - Each call site sends at most 64 requests per second for rows with the same
   readers, or `maxRequests` if you set it. The rest follow in the next
   seconds. Nothing limits the number of requests per day, so importing 5,000
   reviews sends 5,000 requests.
 - Keep such a list to about 100 rows for now. The server goes through the whole
   list again for each answer that it stores. Storing 100 answers took 3 seconds
-  of processor time, 250 took 12, and 1,000 took 105. The other events of the
-  space wait while it stores the answers that have arrived. One more review in
-  a list of 1,000 took 0.4 seconds.
+  of processor time, 250 took 12, and 1,000 took 105. Other events of the space
+  run in between. One more review in a list of 1,000 took 0.4 seconds.
 - Write the instruction in `system` and pass the stored text as `prompt`. The
   rows of a long list share the work of one evaluation ("Send an event for each
   row" below). With 1,000 reviews, a review of up to about 7,800 characters is
@@ -979,6 +1275,42 @@ For example, render pins in one list and map `present(s.pointer)` to a
 separate overlay of coordinates. Test with a second tab while a pointer
 is visible and again after it leaves.
 
+**Browser limitation for shared editors in a shown instance.**
+A page can show another instance whose view has a
+[shared editor](../../specs/compiled-row-runtime/02-pattern-language.md#views),
+`<cf-code-editor $value={note.body} />`. The page shows its text, but a person
+cannot change it there, and the editor says so. The address of an editor does
+not name an instance, so the server could store the change in a field of the
+page. Give the instance a page of its own, and link to it, so that people can
+edit the text there. Other fields, such as a `cf-input`, can be changed in place.
+
+**Browser limitation for tab fields in a shown instance.**
+The `PerSession` fields of an instance do not work where a page shows it from a
+stored reference. If a person types a draft there, the text does not appear, and
+the instance's handlers do not save it. Keep the draft in a `PerUser` field if
+other pages show the instance.
+
+**Browser limitation for wishes in a part.**
+A part that a page applies can declare a
+[wish](../../specs/compiled-row-runtime/02-pattern-language.md#composition)
+itself. The server resolves it and composes the page. A wish does not make the
+server compose a page that has, at any depth, a part with a field of its own.
+Such a field is `PerSession` or `PerUser` or has a default, and the page does
+not bind it. Unless something else on the page needs the server to compose it,
+the browser does. The browser cannot resolve a wish, so each wish that a part of
+this page declares is unavailable: `isUnavailable` returns `true` for it, and
+any other expression that uses it shows nothing. The rest of the page is shown.
+
+Declare the wish on the page and pass its value to the part to avoid this
+limitation.
+
+In a long list, also pass a plain value such as the viewer's name to the part of
+each row. If the part declares the wish itself, the server composes the part of
+every row. The first view is then larger, and the server composes every row
+again after each change to the list, although it sends a browser only the parts
+that changed. For a value that is an instance, such as the viewer's profile, the
+server does this in both cases.
+
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. Put the scope wrapper
 outside `Confidential` and `Default` innermost. For a private note use
@@ -989,9 +1321,10 @@ A label on a field alone can leave the count visible.
 
 For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
-Each listed principal can satisfy that clause. Use `AnyOf` for alternatives
-across several inputs. In a composed instance a committed change to the
-bound `participants: Principal[]` field changes the audience on the next
+Each listed principal can satisfy that clause. Everyone must be able to read who
+is listed, but it does not matter who chose the names. Use `AnyOf` for
+alternatives across several inputs. In a composed instance a committed change to
+the bound `participants: Principal[]` field changes the audience on the next
 snapshot. Restrict who can edit that field. A list inside an unrelated row
 cannot supply this binding. To manage access to a whole room, use a separate
 space and change its membership.
@@ -1017,20 +1350,35 @@ against that principal before writing.
 In `cf test`, ordinary handlers require `writer` even for view-only actions. For
 a `reader` to filter, search, or select an item to inspect, wrap the event in
 `AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
-`PerSpace` writes for `writer` or `owner`.
+`PerSpace` writes for `writer` or `owner`, unless everyone who can read the page
+may make that change, as in a guest book or a poll.
 
-For a reader's button to work in the browser, keep the selection handler
-local to the tab. For example, pass the recipe name from a dinner button
-and store it in a `PerSession` field. Look up the selected recipe in the
-view among the recipes the reader can see. Show no details if the recipe
-is no longer available.
+A reader can press a button in the browser in three cases:
+
+- The handler writes only `PerSession` state and stays local to the tab. For
+  example, pass the recipe name from a dinner button and store it in a
+  `PerSession` field. Look up the selected recipe in the view among the recipes
+  the reader can see. Show no details if the recipe is no longer available.
+- The pattern returns the handler as a verb, and its event type is wrapped in
+  `AdmitsSender<Event>`. The button then admits the people that the verb admits.
+  For example, a reader can sign a guest book or vote in a poll. Bind the same
+  application to the button and to the export: `const vote = add(s)`, then
+  `add: vote` and `onClick={vote}`. The button can also be in a row of a list.
+- The handler can only call verbs of other instances and change fields of the
+  pattern's own `PerSession` state, and does not require the owner. The called
+  instance checks whether the person may send its verb, in its own space. For
+  example, a reader of your page can add to a
+  [board in another space](#call-an-instance-in-another-space) where they are a
+  writer. A handler that writes anything else on some path needs a writer on
+  every path. `cf test` still requires a writer for these handlers.
 
 Reading a shared collection inside the handler can send the bound action
 to the server, even if the handler writes only a selection. The server
-requires at least `writer` for that action. If an exported verb must reject
-unknown recipes, keep its validation and use a separate handler for the
-button. Test the button in a browser as a reader and check that a second
-tab keeps its own selection.
+requires at least `writer` for any other handler that the pattern does not
+return, also if its event type is wrapped in `AdmitsSender<Event>`. If an
+exported verb must reject unknown recipes, keep its validation and use a
+separate handler for the button. Test the button in a browser as a reader and
+check that a second tab keeps its own selection.
 
 To choose which controls to show, get `viewer` from the pattern body's second
 argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
@@ -1180,6 +1528,88 @@ customers and of the baker.
 - **Prefer a personal partition when nobody else reads the rows.** `PerUser`
   needs neither declaration.
 
+## Search text
+
+`searchText` finds the rows whose text holds the words of a query, best match
+first. Suppose a bakery has orders for several shops, and a clerk searches the
+open orders of one shop by customer and note.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type PerSession,
+  searchText,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Order {
+  customer: string;
+  note: string;
+  shop: string;
+  done: boolean;
+}
+
+interface State {
+  orders: Default<Order[], []>;
+  shop: PerSession<Default<string, "Harbor">>;
+  query: PerSession<Default<string, "">>;
+}
+
+const add = handler<Order, State>((order, s) => {
+  s.orders.push(order);
+});
+const setQuery = handler<{ detail: { value: string } }, State>((event, s) => {
+  s.query = event.detail.value;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const open = s.orders.filter((o) => !o.done && o.shop === s.shop)
+    .map((o) => ({ customer: o.customer, text: `${o.customer} ${o.note}` }));
+  const hits = searchText(open, s.query, { fields: (o) => [o.text] });
+  return {
+    add: add(s),
+    [UI]: (
+      <main>
+        <cf-input
+          aria-label="Search orders"
+          value={s.query}
+          oncf-input={setQuery(s)}
+        />
+        <ul>{hits.slice(0, 20).map((hit) => <li>{hit.row.customer}</li>)}</ul>
+      </main>
+    ),
+  };
+});
+```
+
+The server keeps an index of the words for each `searchText` call, so a search
+reads only the rows that hold them. This works for a stored collection and for
+any chain of `filter` and `map` over one, under these conditions:
+
+- **The callbacks read only the row they are given.** They do not follow a
+  reference or read another collection.
+- **Other values are compared with `===`.** In a `filter`, a term such as
+  `o.shop === s.shop` or `o.baker === viewer` compares a value of the row with
+  an input of the pattern or with the viewer. Join such terms with `&&`.
+- **There are at most 32 steps.** Each `map` and each term of a `filter` is a
+  step.
+
+A search is refused when a callback or a searched field reads a value that the
+viewer may not read. A `filter` runs for every row, so this includes rows that
+it leaves out. What follows the `filter` runs only for the rows that it keeps.
+The terms of a `filter` run from left to right, so begin with the one that
+leaves out the rows with such values.
+
+Any other search reads its whole input each time, and is refused when the input
+has more than 4,096 rows. The compiler then gives a notice that names the
+reason. Often a comparison can be stored with the row. For example,
+`o.total > s.limit` cannot use the index, and `o.large === s.large` can when the
+handler writes `large`.
+
 ## Send an event for each row
 
 `once(verb, event)` inside a `map` calls a verb once for each row of a stored
@@ -1228,22 +1658,37 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-The call runs as the creator of the instance, whoever changed the row. Where the
-person who changed it may only send events to the space, the call waits, at the
-latest until the next change of somebody who may write. It reads what the
-creator may read, and its result has the readers of what it read. It is not a
-gesture of the creator, so it cannot call a verb that needs one. To run a call
-as each person instead, write `once<PerUser<Result>>(send, event)`. A person's
-own change or first look then sends that person's event, and the event may read
-fields in `PerUser`.
+The pattern has to return the verb that `once` calls, as `send` above.
 
-A creator who can no longer write to the space, or read the instance, stops
-these calls for everyone. An event that becomes due then is not sent. Its call
-has the `error` `creator-lost-access` and keeps it, because an event that was
-refused is not tried again. Other events are sent once the creator has access. A
-creator who can no longer write to the space also stops the `agent` calls of the
-instance and the calls in the scope of a person, with the error `policy`. To go
-on without the creator, another person makes a new instance.
+Anybody who may change the row can make the call due, also a person who may only
+send events to the space. The call always runs as the creator of the instance.
+It reads what the creator may read, and its result has the readers of what it
+read. It is not a gesture of the creator, so it cannot call a verb that needs
+one.
+
+An `agent` call works for the person whose change made it due, with that
+person's access, and storing its result needs somebody who may write. If the
+person may only send events, the call therefore waits. The next change by
+somebody who may write starts it, and it works for whoever made that change.
+
+Write `once<PerUser<Result>>(send, event)` for a call that each person makes for
+themselves, such as filling in a page that they open for the first time. It is
+sent the first time that the person opens a page that reads the call, or changes
+something themselves, while `event` has a value. It runs as that person, and the
+event may read fields in `PerUser`. Nothing is sent for a person who may only
+read the space. Opening a page sends the calls of the page's own pattern. The
+calls of an instance that is embedded in the page are sent when the person opens
+that instance's own page or changes something in it.
+
+A creator who can no longer write to the space, or read the instance, stops, for
+everyone, the calls that run as the creator. An event that becomes due then is
+not sent. If it is still due at the next change by somebody who may write, its
+call gets the `error` `creator-lost-access`. It keeps the error, because an
+event that was refused is not tried again. Other events are sent once the
+creator has access. A creator who can no longer write to the space also stops
+the `agent` calls of the instance and the calls in the scope of a person, with
+the error `policy`. To go on without the creator, another person makes a new
+instance.
 
 An order can be private to some members, so that the creator may not read it.
 Write the callback so that this does not stop the other rows:
@@ -1272,6 +1717,198 @@ Write the callback so that this does not stop the other rows:
   250. Orders that not every reader of the list may see are done last, with the
   work that the others leave. An order that needs more sends nothing, and the server's log names the call. Pass
   a long stored text unchanged instead of building a new one around it.
+
+## Read a long text in several events
+
+One event has a fixed amount of work, its fuel, and stores nothing if it needs
+more. To read a text that is longer than one event can search, store the text
+and how far it is read. `once` then sends an event for each part:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  text: Default<string, "">;
+  imports: Default<number, 0>;
+  from: Default<number, 0>;
+  links: Default<{ url: string }[], []>;
+}
+
+/**
+ * The least and the most UTF-16 code units of a part. The longest text that a
+ * field can hold has 27 parts of the least size.
+ */
+const LEAST = 40_000;
+const MOST = 50_000;
+
+const load = handler<{ text: string }, State>(({ text }, s) => {
+  s.text = text;
+  s.imports += 1;
+  s.from = 0;
+});
+
+const readPart = handler<{ from: number }, State>(({ from }, s) => {
+  // Everyone who may write can call a verb, so it checks what it is sent.
+  if (from !== s.from) return;
+  let part = s.text.slice(from, from + MOST);
+  if (from + part.length < s.text.length) {
+    // A part must not cut a link, so end it after the last space or line end.
+    const words = part.slice(LEAST).match(/^[\s\S]*\s/);
+    if (words === null) throw new Error("A word is too long for one part");
+    part = part.slice(0, LEAST + words[0].length);
+  }
+  for (const link of part.matchAll(/https?:\/\/\S+/g)) {
+    s.links.push({ url: link[0] });
+  }
+  s.from = from + part.length;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const next = readPart(s);
+  const size = s.text.length;
+  const reading = once(
+    next,
+    s.from < size ? { from: s.from } : undefined,
+    { imports: s.imports, from: s.from },
+  );
+  return {
+    load: load(s),
+    next,
+    [UI]: (
+      <section>
+        <p>
+          {reading.error !== undefined
+            ? `The import stopped: ${reading.error}`
+            : s.from < size
+            ? `Read ${s.from} of ${size} characters`
+            : "Everything is read"}
+        </p>
+        <ul>{s.links.map((link) => <li>{link.url}</li>)}</ul>
+      </section>
+    ),
+  };
+});
+```
+
+- **The key names the import and the part.** The third argument of `once` is the
+  key, and one event is sent for each key. With the position alone, a second
+  text would never be read, because an event for position 0 was sent before.
+- **At most 32 events may follow one another** after one change. The next one is
+  refused, `reading.error` is `budget`, and what the others stored stays. It is
+  not tried again, so the page would say "Read 640000 of 900000 characters" for
+  ever if it did not show the error. Choose the least size of a part so that
+  the longest text needs fewer than 32. A text has at most 1,048,576 UTF-16 code
+  units, the unit that `length` counts: an emoji counts as two or more.
+- **A part ends after a space or a line end.** Otherwise it could cut a link,
+  and half of the link would be stored. Where the last 10,000 characters of a
+  part have neither, the handler throws, and `reading.error` is `handler`.
+- **Each event is stored on its own.** Readers see the parts arrive, and a
+  failure in a later part does not take back an earlier one. A second text that
+  arrives during the reading replaces the first, and the links that were found
+  stay.
+
+An answer from outside starts the count again. So a pattern can read any number
+of pages, each of which names the next one:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  fetchJson,
+  handler,
+  once,
+  pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+
+interface Page {
+  subjects: string[];
+  next?: number;
+}
+
+interface State {
+  imports: Default<number, 0>;
+  page: Default<number, 0>;
+  mails: Default<{ subject: string }[], []>;
+}
+
+const start = handler<void, State>((_, s) => {
+  s.imports += 1;
+  s.page = 1;
+});
+
+const save = handler<{ at: number; page: Page }, State>(({ at, page }, s) => {
+  if (at !== s.page) return;
+  for (const subject of page.subjects) s.mails.push({ subject });
+  s.page = page.next ?? 0;
+});
+
+export default pattern((s: PatternState<State>) => {
+  const next = save(s);
+  const answer = fetchJson<Page>({
+    url: s.page > 0 ? `/mails?import=${s.imports}&page=${s.page}` : undefined,
+  });
+  const saving = once(
+    next,
+    answer.result !== undefined
+      ? { at: s.page, page: answer.result }
+      : undefined,
+    { imports: s.imports, page: s.page },
+  );
+  return {
+    start: start(s),
+    next,
+    page: s.page,
+    count: s.mails.length,
+    problem: answer.error ?? saving.error ?? "",
+  };
+});
+```
+
+Each `once` sends at most 64 events in a second. If more pages arrive, the rest
+goes on by itself in the next seconds. After a page that failed, `answer.error`
+stays until the request is sent again: when it changes, when the time in
+`freshness_interval_ms` has passed if you set it, or after the server has removed
+the stored answer. If a page names itself or an earlier one as the next, the
+import ends there, because `once` sends one event for each key.
+
+## Name requests, searches and pattern references
+
+A pattern can have several requests, such as `once`, `agent` or `fetchJson`. An
+update recognizes each one by the constants, properties, attributes and mapped
+lists around it, and by the operation and the handler that it calls. It
+recognizes a pattern reference in the same way, by the name that you apply, such
+as `room.editor`. The same holds for a call of `searchText`, `nearest` or
+`requireIntegrity`, and for an instance that a handler makes through a
+reference. The name of such an instance also has the field that the handler sets
+or the list that it adds to. Adding, removing or moving one of these leaves the
+others with their stored state. After a new name for one, the save asks whether
+it is still the same one.
+
+An update recognizes a `fetch` in a handler by its method, the function that it
+is in, and its address as you wrote it. After you change one of them, the save
+asks whether it is still the same call. A change elsewhere, such as in the body
+of a function that gives the address or in a field of a record, can change the
+address without that question. A handler that has a second call with the same
+method and address needs a function for it, such as
+`const again = () => { fetch({...}); };`, which you call as `again()`.
+
+Give each request a constant that holds nothing else, such as
+`const summary = agent(...)`. A constant that takes fields out of a request,
+such as `const { result, pending } = agent(...)`, is named by all of its fields,
+so the save also asks after you add one. Two calls with the same name cannot be
+told apart, and the compiler asks for a constant for each. To show a pattern
+reference twice in one view, give the reference two constants, such as
+`const First = s.editor` and `const Second = s.editor`, and write
+`<First/><Second/>`.
 
 ## Review a saved copy
 
@@ -1324,12 +1961,108 @@ notice. If a decision depends on a roster, the pattern can compile
 without a notice and the write can still be refused. Test the signed action,
 an unsigned call and what a reader outside the roster can see after each.
 
+## Call an instance in another space
+
+A view can show a board from another space and call its verbs. Declare the
+board as an `InstanceRef` with the exports and verbs you use, and call a verb
+as in one space:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  handler,
+  type InstanceRef,
+  pattern,
+  type PatternState,
+  UI,
+  type Verb,
+} from "@commonfabric/pattern-language";
+
+type Board = InstanceRef<{ total: number; add: Verb<{ by: number }> }>;
+type State = { board?: Board };
+
+const addTwo = handler<void, State>((_, { board }) => {
+  if (board === undefined) throw new Error("Choose a board first.");
+  board.add({ by: 2 });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const { board } = s;
+  return {
+    [UI]: (
+      <div>
+        <button type="button" onClick={addTwo(s)}>Add two</button>
+        {board !== undefined && (
+          <button type="button" onClick={() => board.add({ by: 1 })}>
+            Add one
+          </button>
+        )}
+      </div>
+    ),
+  };
+});
+```
+
+The person who presses needs their own access to the board. They need only to
+read your view's space if the handler can write nothing there except
+`PerSession` state. The board's space checks the access as for a call made
+there. If it refuses, the person sees the kind of refusal. The text of an error
+thrown by the board stays in its space, so check what you can in your own view.
+
+Data keeps its label when a call takes it to the board. If the handler uses
+data saved beside your view, in the argument or in a condition, that data goes
+to the board with the label of your view's space. A field of the board admits
+it if everybody can read your view's space, or if the field declares
+confidentiality for people who can read it. Any other field refuses it, and the
+person sees `policy`. What the person typed, constants, and the board's own
+exports do not add this label. An export of another board does, because which
+boards your view names is data of its space.
+
+The server receives the value of a press, but not which button sent it. If one
+button passes saved data to `board.add`, the values of every button in the view
+that calls `board.add` get the label. Pass saved data and other values to
+different verbs, or through different handlers of the view.
+
+A handler that calls another space makes that one call and can change
+`PerSession` state, such as clearing a draft. It cannot write anything else
+yet.
+
+[XSPACE-67 to XSPACE-70](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md#writes-across-spaces)
+say how labels cross and which calls the runtime does not support yet, such as
+several calls in one handler and calls to a space on another server.
+
+## Act on a row that was just created
+
+A handler can create a row and select it, as in
+`s.lines.push({ text }); s.selected = s.lines.at(-1);`. A person can then press
+a second button that changes the selected row before the server has answered the
+first press. The server applies the second press to the row that the same `push`
+created on the same way through the handler. If the first press took another way,
+for example because another person changed what the handler checks, the second
+press changes nothing, and the person is asked to check the page and to try
+again. The same happens for a row that the handler created in a loop. Such a row
+can be used as soon as the server has answered.
+
 ## Show a pending action
 
 The browser shows the result of some events before the server answers. For each
 event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
 notice, and the page shows the result only when the answer arrives. The notice
 is for information. It remains when the control shows a pending action.
+
+A pressed control that still waits for the server's answer after 150 ms, and
+whose result the page does not show yet, pulses slowly between 90 and 70 percent
+of its opacity, and the browser marks it `aria-busy`. With the reduced motion
+preference it fades to 70 percent and stays there. A checkbox, a select, a chip,
+a file picker, a submitting field and a row with `onClick` get this sign too. A
+control that a trusted surface confirms gets it after the confirmation. Typing
+does not, and neither does a set of tabs or a map. The control can still be
+used, and the sign ends when the server has accepted or refused every press of
+the control, or when the view is gone. While the connection is lost, the sign of
+a press stays. Only a press on a reviewed control that still waited in the page
+is refused then, with a message, and its sign ends. A control that sets
+`aria-busy` in the view keeps its own value and gets no sign. Neither does a
+control with a pending text, as the rest of this section describes.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
@@ -1356,12 +2089,21 @@ confirmed result separate.
 
 ## Show a destination
 
-- An `a` with `href={row}` or an instance reference asks the host to show
-  that target. An outside link takes a string with scheme `http`, `https`,
-  `mailto` or `tel`. A string containing a Fabric address cannot stand in
-  for a reference. An absent or withheld destination leaves the children
-  visible. Use a constant or an unchanged URL entered by the person. The kernel
-  withholds URLs composed from query values.
+- An `a` with `href={row}` or an instance reference asks the host to show that
+  target. An outside link takes a string with scheme `http`, `https`, `mailto`
+  or `tel`. A string containing a Fabric address cannot stand in for a
+  reference. An absent or withheld destination leaves the children visible. A
+  `mailto` or `tel` address opens for everyone who sees the link. So does a
+  literal in the pattern, unless data that not everyone may read decides that it
+  is drawn, as in a row of a list whose type names its readers. A URL that a
+  person typed opens for each person whom its limits name, except in the
+  arguments and first rows of a [new
+  instance](#create-an-instance-in-a-handler). It counts as typed if a handler
+  stores the text of an input unchanged, before any check, branch or loop, and
+  the pattern does not export that handler. Do not trim it first: the link
+  ignores spaces around the address. Any other URL is composed by code, and its
+  link does not open. That includes a trimmed one, a template, a literal that
+  code chooses, and one that comes from another server.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive
@@ -1447,29 +2189,82 @@ In `cf test`, a control's name comes from its `aria-label`, or else from the
 text inside it and the `aria-label` of each `svg` inside it. The labels of other
 elements inside it and `aria-labelledby` are not read.
 
-## Static vector graphics
+## Vector graphics
 
-Draw simple icons and illustrations with inline `svg`, `g`, `path`, `circle`,
-`rect` and `line` elements. Use a literal `viewBox`, coordinates, sizes and
-paint. A coordinate or a size is a number, as in `cx={6}`, or a text, as in
-`width="50%"`.
-For example, a dot can be drawn with
+Draw icons, illustrations and charts with inline `svg`, `g`, `path`, `circle`,
+`ellipse`, `rect`, `line`, `polyline` and `polygon` elements. For example, a dot
+can be drawn with
 `<svg viewBox="0 0 12 12" width="12" height="12"><circle cx="6" cy="6" r="5" fill="currentColor" /></svg>`.
-Omit `xmlns`. The renderer supplies the namespace. Put a clickable icon inside
-a native button with an accessible name. Keep handlers and changing values
-outside the SVG.
+
+Each attribute takes a literal or a value from the view, and shapes can be
+repeated or shown under a condition:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  pattern,
+  type PatternState,
+  type PerSession,
+  type PerSpace,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface Line {
+  name: string;
+  path: string;
+  color: string;
+}
+
+type State = {
+  width: PerSpace<Default<number, 800>>;
+  chosen: PerSession<Default<string, "">>;
+  lines: PerSpace<Default<Line[], []>>;
+};
+
+export default pattern((s: PatternState<State>) => ({
+  [UI]: (
+    <svg
+      viewBox={`0 0 ${s.width} 620`}
+      role="img"
+      aria-label={`Map of ${s.lines.length} lines`}
+    >
+      {s.lines.map((line) => (
+        <path
+          d={line.path}
+          fill="none"
+          stroke={line.color}
+          strokeWidth={line.name === s.chosen ? 6 : 3}
+        />
+      ))}
+      {s.chosen !== "" && <circle cx={s.width / 2} cy="9" r="9" />}
+    </svg>
+  ),
+}));
+```
+
+- A coordinate or a size is a number, as in `cx={6}`, or a text, as in
+  `width="50%"`. `opacity`, `fill-opacity` and `stroke-opacity` are from 0 to 1.
+- `fill` and `stroke` take a color name or a color such as `#27476b`.
+- The compiler refuses a literal that the attribute does not accept. If a
+  computed value is not accepted, the browser leaves out that one attribute and
+  names it in the console.
+- A drawing holds only shapes. Put text, controls and child patterns beside the
+  `svg`, and handlers on an element around it. Put a clickable icon inside a
+  native button with an accessible name.
+- Omit `xmlns`. The renderer supplies the namespace.
 
 Give a drawing that carries information a name, as in
 `<svg role="img" aria-label="Full moon" viewBox="0 0 12 12">`. Put
-`aria-hidden="true"` on one that repeats the text beside it. Both take literals
-only.
+`aria-hidden="true"` on one that repeats the text beside it. `role` takes a
+literal.
 
 ## Guest frames
 
 Use a guest only for the part of a view that requires a capability the native
 view lacks. For example, keep the grid, tempo and mute controls of a sequencer
-native and let the guest generate the sound and draw the playhead. A static
-illustration alone can use [inline SVG](#static-vector-graphics).
+native and let the guest generate the sound and draw the playhead. A drawing
+alone can use [inline SVG](#vector-graphics).
 
 Declare a sandboxed view with
 `guest<Contract>({ document: "./index.html", script: "./guest.js" })`. Keep
@@ -1583,3 +2378,8 @@ to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a
 successful save updates the lock. See [Spaces and source](../../development/cf.md#spaces-and-source)
 for revision guards and examples.
+
+An entry with `interface:` in its name is what the pattern declares of another
+one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
+that type. Pass `--rename` for these entries, because an existing connection has
+their ID. After `--retire`, the save is refused while an instance is connected.

@@ -2,6 +2,7 @@
 
 import { type Bytes, FrameReader, FrameWriter } from "./binary.ts";
 import { type BlobRef, readBlobRef, writeBlobRef } from "./blob.ts";
+import { limits } from "./limits.ts";
 import type { Positions } from "./messages.ts";
 
 /** Typed return values. Numeric field IDs retain the plan's record layout. */
@@ -68,19 +69,6 @@ const classes = [
 
 /** Static identifier for a rejection or refusal. */
 export type ReasonClass = typeof classes[number];
-
-/** The bounds a `budget` reason can name, in wire order. */
-export const limits = [
-  "event-bytes",
-  "fuel",
-  "commit-pages",
-  "elements",
-  "value-bytes",
-  "rows",
-  "hops",
-  "call-depth",
-  "value-depth",
-] as const;
 
 /** A bound that was reached and its value. */
 export interface Bound {
@@ -189,6 +177,16 @@ function checkLabel(bytes: Bytes) {
       case 3:
       case 4:
         return text();
+      case 5:
+        text();
+        return text();
+      case 6:
+        text();
+        text();
+        text();
+        text();
+        r.bytes(32);
+        return;
       default:
         return invalid();
     }

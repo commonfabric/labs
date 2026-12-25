@@ -7,6 +7,8 @@ use crate::{
     runtime::QueryOrder,
 };
 use commonfabric_core_kernel::Label;
+#[cfg(not(target_arch = "wasm32"))]
+use commonfabric_core_kernel::links::may_follow;
 use commonfabric_core_store::schema::Value as Stored;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -104,6 +106,17 @@ pub struct Mount {
     pub plan: PlanHash,
     pub view: ViewId,
     pub changes: Changes,
+}
+
+/// The slot of a member that the server could not draw (CLIENT-41). `parent`
+/// counts as in [`Mount`]. The reason stays on the server, so a viewer cannot
+/// tell an instance that is missing from one that is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Undrawn {
+    pub parent: u32,
+    pub template: TemplateId,
+    pub row: Id,
+    pub slot: u32,
 }
 
 pub type Edit = commonfabric_core_store::schema::projection::Edit<Field>;
@@ -430,72 +443,17 @@ fn has_nested_return(body: &Block) -> bool {
     false
 }
 
-/// The ambient space boundary at an outside destination (SPACE-21).
-/// A missing or fenced member relation grants no public access.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct LinkAudience {
-    everyone_reads: bool,
-    withheld_by_selector: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl LinkAudience {
-    pub fn new(members: &commonfabric_core_store::members::Members) -> Self {
-        use commonfabric_core_store::members::Subject;
-        Self {
-            withheld_by_selector: false,
-            everyone_reads: members
-                .get(Subject::Everyone)
-                .is_some_and(|m| m.role.can_read()),
-        }
-    }
-
-    /// A mounted destination also reveals the queries that selected its ancestors.
-    pub fn for_mount(self, plan: &ExecutablePlan, path: impl IntoIterator<Item = ViewId>) -> Self {
-        Self {
-            withheld_by_selector: self.withheld_by_selector
-                || path.into_iter().any(|view| !self.permits(plan, view)),
-            ..self
-        }
-    }
-
-    // Local membership reads rely on the space boundary during evaluation.
-    // At public egress the row must also fit that boundary. Check the
-    // producing query so unrelated views keep their own release decisions.
-    fn permits(self, plan: &ExecutablePlan, view: ViewId) -> bool {
-        if self.withheld_by_selector {
-            return false;
-        }
-        if self.everyone_reads {
-            return true;
-        }
-        let query = &plan.queries[&plan.views[&view].query];
-        let mut seen = query.dependencies(plan).functions;
-        let mut pending: Vec<_> = seen.iter().copied().collect();
-        while let Some(id) = pending.pop() {
-            let function = &plan.functions[id.0 as usize];
-            if function.body.reads_viewer_role() || function.body.reads_space_members() {
-                return false;
-            }
-            pending.extend(function.calls.iter().copied().filter(|id| seen.insert(*id)));
-        }
-        true
-    }
-}
-
 /// Replaces link columns with the checked display values before diffing.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn release_links(
     plan: &ExecutablePlan,
-    audience: LinkAudience,
+    viewer: &str,
     image: &mut Image,
     mut address: impl FnMut([u8; 32]) -> Option<String>,
     valid: impl Fn(&str) -> bool,
 ) {
     for (&(view, _), output) in image {
         let mut released = PlanSet::new();
-        let mut permits_outside = None;
         for hole in plan
             .templates
             .values()
@@ -518,18 +476,14 @@ pub fn release_links(
                 }
                 let value = match (&hole.sink, &field.value) {
                     (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
-                    (SinkClass::OutsideLink, Some(Stored::Text(bytes)))
-                        if *permits_outside.get_or_insert_with(|| audience.permits(plan, view))
-                            && commonfabric_core_kernel::links::can_release(
-                                &output.existence,
-                                &row.label,
-                                &field.labels,
-                                constant,
-                            ) =>
-                    {
+                    (SinkClass::OutsideLink, Some(Stored::Text(bytes))) => {
+                        // A browser also ignores spaces around an address.
                         std::str::from_utf8(bytes)
                             .ok()
-                            .filter(|url| valid(url))
+                            .map(str::trim_ascii)
+                            .filter(|url| {
+                                valid(url) && may_follow(url, &field.labels, viewer, constant)
+                            })
                             .map(str::to_owned)
                     }
                     _ => None,
@@ -547,6 +501,31 @@ pub fn release_links(
                         ..withheld()
                     };
                 } else {
+                    *field = withheld();
+                }
+            }
+        }
+    }
+}
+
+/// Withholds each released outside address whose label `admits` refuses. A
+/// session with a limit on its reads still gets the rest of the view.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn withhold_outside_links(
+    plan: &ExecutablePlan,
+    image: &mut Image,
+    admits: impl Fn(&Label) -> bool,
+) {
+    for hole in plan.templates.values().flat_map(|template| {
+        let holes = template.holes.values().map(|hole| (template.view, hole));
+        holes.filter(|(_, hole)| hole.sink == SinkClass::OutsideLink)
+    }) {
+        let (view, hole) = hole;
+        for (_, output) in image.range_mut((view, 0)..=(view, u32::MAX)) {
+            for row in &mut output.rows {
+                if let Some(field) = row.fields.get_mut(&hole.field.0)
+                    && !field.labels.iter().all(&admits)
+                {
                     *field = withheld();
                 }
             }
@@ -597,7 +576,7 @@ fn pack_output(
             }
             // An untrusted component cannot receive protected annotation
             // ranges. Use an empty decoration list as the component default.
-            if matches!(&hole.sink,SinkClass::ComponentProperty{property} if matches!(property.index_key(), b"highlights" | b"profiles"))
+            if matches!(&hole.sink,SinkClass::ComponentProperty{property} if commonfabric_core_verify::emptied_property(property.index_key()))
                 && matches!(plan.types[hole.ty.0 as usize], TypeDef::Array { .. })
             {
                 restricted.insert(hole.field, (template_id, *key));
@@ -1978,6 +1957,16 @@ fn replace(
             None => Ok(()),
         };
     };
+    // A field of a record that the rows share. The compiler makes such a record
+    // for the values that exceed the parameters of a row's function.
+    if let Operation::RecordGet { record, field } = operation
+        && producer(body, *record).is_none()
+        && let Some(&(body, record)) = drafts.shared.get(record)
+        && let Some((_, Operation::RecordNew { fields })) = producer(body, record)
+        && let Some(entry) = fields.iter().find(|entry| entry.field == *field)
+    {
+        return replace(drafts, body, entry.value, datum, labels);
+    }
     match (operation, Rc::make_mut(&mut datum.value)) {
         (Operation::RecordGet { record, field }, Value::Array(items)) if !items.is_empty() => {
             // A conditional region can capture an array of records in a
@@ -2126,22 +2115,34 @@ mod tests {
         let list = Operation::ArrayNew {
             elements: vec![ValueId(0)],
         };
-        let fields = vec![entry(0, 1)];
+        let fields = vec![entry(0, 1), entry(1, 3)];
+        let packed = vec![entry(0, 2)];
         let once = block(
             1,
             vec![
                 (false, assign.clone()),
+                (true, list.clone()),
                 (true, list),
+                (true, Operation::RecordNew { fields: packed }),
                 (true, Operation::RecordNew { fields }),
             ],
-            2,
+            4,
         );
-        // The parameters are the draft, the shared list and the row.
-        let fields = vec![entry(0, 0), entry(1, 1), entry(2, 2)];
+        // The parameters are the draft, a shared list, a record with another
+        // shared list, and the row.
+        let fields = vec![entry(0, 0), entry(1, 1), entry(2, 3), entry(3, 4)];
+        let get = Operation::RecordGet {
+            record: ValueId(2),
+            field: 0,
+        };
         let row = block(
-            3,
-            vec![(false, assign), (true, Operation::RecordNew { fields })],
-            3,
+            4,
+            vec![
+                (false, assign),
+                (true, get),
+                (true, Operation::RecordNew { fields }),
+            ],
+            5,
         );
 
         let mut labels = LabelDictionary::new();
@@ -2149,17 +2150,25 @@ mod tests {
         let text = |value: &str| Datum::new(Value::Text(value.into()), public.clone());
         let output = |draft: &str| {
             let list = Datum::new(Value::Array(vec![text(draft)]), public.clone());
-            let fields = [(0, text(draft)), (1, list), (2, text("row"))];
+            let fields = [
+                (0, text(draft)),
+                (1, list.clone()),
+                (2, text("row")),
+                (3, list),
+            ];
             Datum::new(Value::Record(fields.into_iter().collect()), public.clone())
         };
         let plan = crate::browser_fixture::fixture();
         let drafts = Drafts {
             plan: &plan,
             copies: PlanMap::from([(ValueId(0), text("new"))]),
-            shared: PlanMap::from([(ValueId(1), (&once, ValueId(1)))]),
+            shared: PlanMap::from([
+                (ValueId(1), (&once, ValueId(1))),
+                (ValueId(2), (&once, ValueId(3))),
+            ]),
         };
         let mut datum = output("old");
-        replace(&drafts, &row, ValueId(3), &mut datum, &mut labels).unwrap();
+        replace(&drafts, &row, ValueId(5), &mut datum, &mut labels).unwrap();
         assert_eq!(datum, output("new"));
     }
 

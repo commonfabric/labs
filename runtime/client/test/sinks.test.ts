@@ -4,7 +4,20 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { decodeServerMessage, encodeMessage } from "../src/protocol/mod.ts";
 import { TrustedValue } from "../src/mod.ts";
-import { element, fixture, key, mount, setHole, template } from "./fixtures.ts";
+import {
+  elementAttributes,
+  safeUrl,
+  writeAttribute,
+} from "../src/render/sinks.ts";
+import {
+  element,
+  fixture,
+  key,
+  listNode,
+  mount,
+  setHole,
+  template,
+} from "./fixtures.ts";
 
 describe("sinks", () => {
   describe("the template render surface", () => {
@@ -182,31 +195,19 @@ describe("sinks", () => {
     expect(paragraph.attributes.has("title")).toBe(false);
   });
 
-  it("allows only checked URL schemes and paths and clears rejected updates", () => {
-    const { root, renderer } = fixture();
-    renderer.registerTemplate(
-      key(1),
-      template(
-        element("img", [], [["src", { kind: "Hole", hole: 0 }]]),
-        [{ kind: "Url" }],
-      ),
-    );
-    expect(renderer.apply([mount(1, 1)])).toEqual([]);
-    const [link] = root.elements("img");
-    const allowed = [
-      "http://example.test",
-      "https://example.test",
-      "mailto:a@example.test",
-      "/relative",
-      "./child",
-      "../parent",
-      "#target",
-      "",
-    ];
-    for (const value of allowed) {
-      expect(renderer.apply([setHole(1, 0, value)])).toEqual([]);
-      expect(link.attributes.get("src")).toBe(value);
-    }
+  it("checks the scheme and path of an address", () => {
+    for (
+      const value of [
+        "http://example.test",
+        "https://example.test",
+        "mailto:a@example.test",
+        "/relative",
+        "./child",
+        "../parent",
+        "#target",
+        "",
+      ]
+    ) expect(safeUrl(value), value).toBe(true);
     for (
       const value of [
         "javascript:alert(1)",
@@ -217,25 +218,40 @@ describe("sinks", () => {
         "//example.test",
         "/\\example.test",
         "relative",
-        {},
-        null,
       ]
-    ) {
-      expect(renderer.apply([setHole(1, 0, "/valid"), setHole(1, 0, value)]))
-        .toEqual([
-          {
-            kind: "sink-violation",
-            changeIndex: 1,
-            templateKey: key(1),
-            hole: 0,
-          },
-        ]);
-      expect(link.attributes.has("src")).toBe(false);
-    }
-    expect(renderer.apply([setHole(1, 0, "/valid"), setHole(1, 0, undefined)]))
-      .toEqual([]);
-    expect(link.attributes.has("src")).toBe(false);
+    ) expect(safeUrl(value), value).toBe(false);
   });
+
+  // An address in `src` is requested as soon as the view is drawn, and can
+  // carry row data to its host.
+  for (const tag of ["img", "audio", "video", "cf-avatar", "cf-file"]) {
+    it(`writes no address to src on <${tag}>`, () => {
+      const { root, renderer } = fixture();
+      const src = [["src", { kind: "Hole", hole: 0 }]] as const;
+      renderer.registerTemplate(
+        key(1),
+        template(
+          tag.startsWith("cf-")
+            ? {
+              kind: "Component",
+              component: tag,
+              properties: new Map(src),
+              children: [],
+              events: new Map(),
+            }
+            : element(tag, [], src),
+          [{ kind: "Url" }],
+        ),
+      );
+      renderer.apply([mount(1, 1)]);
+      for (const value of ["https://example.test/?q=note", "/relative"]) {
+        expect(renderer.apply([setHole(1, 0, value)])[0]?.kind).toBe(
+          "sink-violation",
+        );
+      }
+      expect(root.elements(tag)[0].attributes.has("src")).toBe(false);
+    });
+  }
 
   it("rejects executable attributes, URL sink bypasses, and HTML property writes", () => {
     const { root, renderer } = fixture();
@@ -613,7 +629,118 @@ describe("sinks", () => {
     expect(root.childNodes).toEqual([]);
   });
 
-  it("rejects nonstatic, executable and resource-bearing SVG nodes", () => {
+  it("writes the computed values of an SVG and leaves out a refused one", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("svg", [
+          element("circle", [], [
+            ["cx", { kind: "Hole", hole: 0 }],
+            ["fill", { kind: "Hole", hole: 1 }],
+          ]),
+        ]),
+        [{ kind: "Attribute" }, { kind: "Attribute" }],
+      ),
+    );
+    expect(renderer.apply([
+      mount(1, 1),
+      setHole(1, 0, 4),
+      setHole(1, 1, "#27476b"),
+    ])).toEqual([]);
+    const [circle] = root.descendants("circle");
+    expect(circle.getAttribute("cx")).toBe("4");
+    expect(circle.getAttribute("fill")).toBe("#27476b");
+    expect(renderer.apply([setHole(1, 1, "url(#private)")])).toEqual([{
+      kind: "sink-violation",
+      changeIndex: 0,
+      templateKey: key(1),
+      hole: 1,
+      declaration: "fill",
+    }]);
+    expect(root.descendants("circle")).toEqual([circle]);
+    expect(circle.getAttribute("cx")).toBe("4");
+    expect(circle.getAttribute("fill")).toBeNull();
+    expect(renderer.apply([setHole(1, 1, "red")])).toEqual([]);
+    expect(circle.getAttribute("fill")).toBe("red");
+  });
+
+  it("puts the shapes of a region and of a list into the SVG namespace", () => {
+    const { root, renderer } = fixture();
+    const shape = (tag: string) =>
+      template(
+        element(tag, [], [["stroke", { kind: "Hole", hole: 0 }]]),
+        [{ kind: "Attribute" }],
+      );
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("svg", [element("g", [
+          listNode,
+          { kind: "Region", selector: 0, arms: new Map([[1, 3]]) },
+        ])]),
+        [{ kind: "Text" }],
+      ),
+    );
+    renderer.registerTemplate(
+      key(2),
+      template({
+        kind: "Fragment",
+        children: [
+          element("line"),
+          { kind: "Region", selector: 0, arms: new Map([[1, 3]]) },
+        ],
+      }, [{ kind: "Text" }]),
+    );
+    renderer.registerTemplate(key(3), shape("ellipse"));
+    const list = { instance: 1, list: 0 };
+    expect(renderer.apply([
+      mount(1, 1),
+      { kind: "SetRegion", instance: 1, region: 0, arm: 1 },
+      setHole({ instance: 1, region: 0 }, 0, "red"),
+      // This region is filled before its row is inserted into the drawing.
+      mount(2, 2, { kind: "list-item", list }),
+      { kind: "SetRegion", instance: 2, region: 0, arm: 1 },
+      setHole({ instance: 2, region: 0 }, 0, "blue"),
+      { kind: "ListInsert", list, key: "a", item: 2 },
+    ])).toEqual([]);
+    const namespaces = ["line", "ellipse"].flatMap((tag) =>
+      root.descendants(tag).map((node) => node.namespaceURI)
+    );
+    expect(namespaces).toEqual(Array(3).fill("http://www.w3.org/2000/svg"));
+    expect(
+      root.descendants("ellipse").map((node) => node.getAttribute("stroke")),
+    ).toEqual(["blue", "red"]);
+  });
+
+  it("refuses HTML in a region of an SVG, and a shape outside of one", () => {
+    for (
+      const [outer, inner] of [["svg", "p"], ["svg", "cf-card"], [
+        "div",
+        "path",
+      ]]
+    ) {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element(outer, [
+            { kind: "Region", selector: 0, arms: new Map([[1, 2]]) },
+          ]),
+          [{ kind: "Text" }],
+        ),
+      );
+      renderer.registerTemplate(key(2), template(element(inner)));
+      const issues = renderer.apply([
+        mount(1, 1),
+        { kind: "SetRegion", instance: 1, region: 0, arm: 1 },
+      ]);
+      expect(issues.map((issue) => issue.kind)).toEqual(["invalid-template"]);
+      expect(root.descendants(inner)).toEqual([]);
+    }
+  });
+
+  it("rejects executable and resource-bearing SVG nodes", () => {
     for (
       const child of [
         element("foreignObject"),
@@ -623,18 +750,107 @@ describe("sinks", () => {
         ...["onclick", "href", "xlink:href", "fill", "style"].map((name) =>
           element("path", [], [[name, { kind: "Constant", value: 0 }]])
         ),
-        element("path", [], [["d", { kind: "Hole", hole: 0 }]]),
+        ...["href", "style", "onclick", "role", "transform", "class"].map((
+          name,
+        ) => element("path", [], [[name, { kind: "Hole", hole: 0 }]])),
+        ...[1, 2, 3].map((hole) =>
+          element("path", [], [["fill", { kind: "Hole", hole }]])
+        ),
+        { kind: "Text", value: "words" } as const,
+        { kind: "Hole", hole: 4 } as const,
       ]
     ) {
       const { root, renderer } = fixture();
       renderer.registerTemplate(
         key(1),
-        template(element("svg", [child]), [{ kind: "Attribute" }]),
+        template(element("svg", [child]), [
+          { kind: "Attribute" },
+          { kind: "Style" },
+          { kind: "Url" },
+          { kind: "ComponentProperty", property: "fill" },
+          { kind: "Text" },
+        ]),
         new Map([[0, "url(/x)"]]),
       );
       expect(renderer.apply([mount(1, 1)])[0].kind).toBe("invalid-template");
       expect(root.childNodes).toEqual([]);
     }
+  });
+
+  it("shares one attribute list with the plan verifier (T-CLIENT-39)", async () => {
+    const list = await Deno.readTextFile(
+      new URL(
+        "../../core/verify/src/plan/element-attributes.txt",
+        import.meta.url,
+      ),
+    );
+    expect(list.trimEnd().split("\n").map((line) => line.split(" "))).toEqual(
+      [...elementAttributes].map(([tag, names]) => [tag, ...names]),
+    );
+  });
+
+  for (
+    const [tag, name, accepted] of [
+      ["button", "popover", false],
+      ["button", "popoverTarget", false],
+      ["button", "command", false],
+      ["button", "commandfor", false],
+      ["button", "autofocus", false],
+      ["area", "href", false],
+      ["area", "target", false],
+      ["img", "referrerpolicy", false],
+      ["img", "usemap", false],
+      ["video", "poster", false],
+      ["div", "inert", false],
+      ["div", "value", false],
+      ["cf-button", "popover", false],
+      ["cf-button", "commandfor", false],
+      ["cf-button", "lang", false],
+      ["cf-button", "aria-owns", false],
+      ["div", "class", true],
+      ["div", "aria-label", true],
+      ["div", "lang", true],
+      ["input", "dir", true],
+      ["img", "alt", true],
+      ["button", "type", true],
+      ["time", "dateTime", true],
+      ["cf-button", "class", true],
+    ] as const
+  ) {
+    it(`${accepted ? "writes" : "refuses"} \`${name}\` on <${tag}>`, () => {
+      const { root, renderer } = fixture();
+      const attributes = [[name, { kind: "Hole", hole: 0 }]] as const;
+      renderer.registerTemplate(
+        key(1),
+        template(
+          tag.includes("-")
+            ? {
+              kind: "Component",
+              component: tag,
+              properties: new Map(attributes),
+              children: [],
+              events: new Map(),
+            }
+            : element(tag, [], attributes),
+          [{ kind: "Attribute" }],
+        ),
+      );
+      const issues = renderer.apply([mount(1, 1), setHole(1, 0, "x")]);
+      expect(issues.length).toBe(accepted ? 0 : 1);
+      expect([...root.elements(tag)[0].attributes.values()]).toEqual(
+        accepted ? ["x"] : [],
+      );
+    });
+  }
+
+  it("clears an attribute whose presence turns it on when it is false", () => {
+    const input = fixture().document.createElement("input");
+    expect(writeAttribute(input, "readonly", true)).toBe(true);
+    expect(input.attributes.has("readonly")).toBe(true);
+    expect(writeAttribute(input, "readonly", false)).toBe(true);
+    expect(input.attributes.has("readonly")).toBe(false);
+    expect(writeAttribute(input, "aria-hidden", false)).toBe(true);
+    expect(input.getAttribute("aria-hidden")).toBe("false");
   });
 
   it("rejects pattern control over link browsing contexts", () => {

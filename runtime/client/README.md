@@ -472,8 +472,10 @@ buffers changes.
 During IME composition the renderer suppresses editing and submit events,
 including `cf-submit`, `keydown`, `keypress`, `cf-keydown`, and `cf-keypress`.
 It keeps the latest core value write for each composing control's destination
-and applies it on `compositionend`. The optional `onDeferredIssue` callback
-receives sink violations from these deferred writes.
+and applies it on `compositionend`. A value from the server also waits while the
+server has yet to answer an edit of the same text control, because it can be
+older than the text that the control shows. The optional `onDeferredIssue`
+callback receives sink violations from these deferred writes.
 
 `ComponentBindingRegistry` can bind component properties and supply handles and
 scalar payload fields. Its optional `readPayload` receives the detail field name
@@ -501,21 +503,23 @@ names at most a supported property. The Rust JSX compiler accepts literal style
 attributes. For a state-dependent style, use a conditional view with a literal
 on each branch. The renderer also accepts a verified `Style` hole.
 
-Static SVG templates accept only geometry and literal presentation attributes.
-Links opening a new tab force `rel="noopener noreferrer"`. The `cf-markdown`
-display renders headings, emphasis, code, lists, quotes and HTTP(S) links
-through DOM constructors. Raw HTML remains text. The display wrappers
-`cf-theme`, `cf-screen`, `cf-card`, `cf-badge`, `cf-avatar`, `cf-profile-badge`,
-`cf-text` and `cf-heading` provide default styling and slots, and `cf-separator`
-draws a styled divider. `cf-chip` sends `cf-click` and `cf-remove` and
-`cf-list-item` sends `cf-click` without data a compiled handler reads, and a
-list item sends its `expanded` state with `cf-expand`. A compiled `cf-keybind`
-matches shortcuts that bubble to its parent. It ignores text entry even when
-`ignoreEditable` is false, events inside dialogs, and shortcuts while a modal
-dialog is open. `cf-collapsible` sends `open` with `cf-toggle`, and a resizable
-panel group lays out the panels and handles that joined it before it connected.
-The renderer's vocabulary is independent of the elements accepted by the native
-compiler.
+SVG templates accept only shapes, with the geometry, paint and accessibility
+attributes listed in `src/render/svg.ts`. An `Attribute` hole can fill each
+listed attribute except `role`. A refused value removes that attribute, and the
+issue names it in `declaration`. Links opening a new tab force
+`rel="noopener noreferrer"`. The `cf-markdown` display renders headings,
+emphasis, code, lists, quotes and HTTP(S) links through DOM constructors. Raw
+HTML remains text. The display wrappers `cf-theme`, `cf-screen`, `cf-card`,
+`cf-badge`, `cf-avatar`, `cf-profile-badge`, `cf-text` and `cf-heading` provide
+default styling and slots, and `cf-separator` draws a styled divider. `cf-chip`
+sends `cf-click` and `cf-remove` and `cf-list-item` sends `cf-click` without
+data a compiled handler reads, and a list item sends its `expanded` state with
+`cf-expand`. A compiled `cf-keybind` matches shortcuts that bubble to its
+parent. It ignores text entry even when `ignoreEditable` is false, events inside
+dialogs, and shortcuts while a modal dialog is open. `cf-collapsible` sends
+`open` with `cf-toggle`, and a resizable panel group lays out the panels and
+handles that joined it before it connected. The renderer's vocabulary is
+independent of the elements accepted by the native compiler.
 
 A trusted sink checks the policy on a `TrustedValue` before writing its string
 to a text or checked attribute destination. Only the core ABI or boundary

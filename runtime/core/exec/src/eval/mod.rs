@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::runtime::{ExecutionOrigin, Limit, Run, SnapshotReader, Staged, execute};
+use crate::runtime::{ExecutionOrigin, Limit, Run, RunFault, SnapshotReader, Staged, execute};
 use crate::{
     Datum, Refusal, RowKey, Value, VerifiedPlan, World,
     cfc::{self, Session},
@@ -30,6 +30,7 @@ pub use query::postings;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use query::{LookupCache, Slices};
 pub(crate) mod types;
+pub use types::{event as event_fields, with_presence};
 
 pub use query::{OutputRow, QueryOutput};
 
@@ -340,7 +341,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Reads the query of a view, where each expression fails by itself.
-    pub(crate) fn as_view(&self) -> Self {
+    pub fn as_view(&self) -> Self {
         Self {
             isolated: true,
             ..*self
@@ -631,7 +632,9 @@ impl<'a> Evaluator<'a> {
         Ok(run)
     }
 
-    /// Preserves observations of unavailable support without publishing partial writes.
+    /// Runs a handler for a caller that acts on some failures. A run that lacks
+    /// support, or that ended with a `throw` or a refused library call, is
+    /// returned without its writes, if the session may know why it ended.
     pub(crate) fn predict_handler(
         &self,
         handler: HandlerId,
@@ -642,11 +645,14 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Run, Refusal> {
         let (mut run, shared) = self.execute_handler(handler, args, ingress, labels, budget)?;
         if let Err(fault) = &run.result
-            && fault.fault == crate::runtime::RunFault::MissingRow
-            && run.observations.rows.iter().any(|key| {
-                !self.world.rows.contains_key(key)
-                    && !run.observations.allocations.contains_key(&key.id)
-            })
+            && match fault.fault {
+                RunFault::MissingRow => run.observations.rows.iter().any(|key| {
+                    !self.world.rows.contains_key(key)
+                        && !run.observations.allocations.contains_key(&key.id)
+                }),
+                RunFault::FailedAssertion(_) => true,
+                _ => false,
+            }
             && [&fault.label, &run.fuel_label]
                 .iter()
                 .all(|label| labels.can_access_id(self.session.clearance(), label) == Ok(true))
@@ -790,6 +796,8 @@ impl<'a> Evaluator<'a> {
 
     /// Captures a declared session input independently of a failed prediction.
     /// The wire carries no labels, so only public values qualify on this path.
+    /// The integrity of a value may be lost, because the server takes each value
+    /// as the sender's own (CLIENT-53).
     pub(crate) fn public_session_input(
         &self,
         key: &RowKey,
@@ -814,10 +822,7 @@ impl<'a> Evaluator<'a> {
         )
         .ok()?;
         require_available(&value, labels).ok()?;
-        fn public_value(value: &Datum, public: &TimedLabel) -> bool {
-            value.label == *public && value.children().all(|child| public_value(child, public))
-        }
-        (public_value(&value, &public)
+        (cfc::is_public(&value, labels)
             && cfc::readable(&value, self.session.clearance(), labels).ok()?)
         .then_some(value)
     }
@@ -894,12 +899,7 @@ impl<'a> Evaluator<'a> {
             .unwrap_or_else(|| Datum::new(Value::Undefined, labels.public()));
         value.label = cfc::declare(labels, &value.label, declared)?;
         value.label = cfc::observe(labels, &value.label, &binding)?;
-        if let TypeDef::Optional { .. } = self.plan.types[def.ty.0 as usize]
-            && !matches!(*value.value, Value::Some(_) | Value::Undefined)
-        {
-            value = Datum::new(Value::Some(value.clone()), value.label);
-        }
-        Ok(value)
+        Ok(with_presence(self.plan(), def.ty, value))
     }
 
     /// Reads an input that holds a list, for a view that shows its elements.

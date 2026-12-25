@@ -70,8 +70,16 @@ pub struct Active {
 impl Catalog {
     pub fn open(root: &Path, import: bool) -> HostResult<Self> {
         commonfabric_core_store::binding::initialize_sqlite()?;
-        let mut db = Connection::open(root.join("catalog.sqlite"))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        let file = root.join("catalog.sqlite");
+        let mut db = Connection::open(&file)
+            .and_then(|db| {
+                db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+                Ok(db)
+            })
+            .map_err(|error| {
+                let file = file.display();
+                format!("Cannot read {file}: {error}. Nothing was removed.")
+            })?;
         if !db
             .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='active'")?
             .exists([])?
@@ -97,6 +105,7 @@ impl Catalog {
             ",
             )?;
             if import {
+                eprintln!("Building {} from the registrations", file.display());
                 import_directory(root, &tx)?;
             }
             tx.commit()?;
@@ -580,22 +589,73 @@ fn import_directory(root: &Path, tx: &Connection) -> HostResult<()> {
             _ => return Err("Missing imported record".into()),
         }
     }
+    let mut unpublished = vec![];
+    let mut deleted = vec![];
     for id in entries(&root.join("data"))? {
-        if !tx
-            .prepare("SELECT 1 FROM active WHERE space_id=?")?
-            .exists([id])?
-        {
-            if matches!(read_registration(root, id)?, Registration::Unknown) {
-                super::create::remove_unpublished(root, id)?;
-            } else if let Err(error) =
-                super::create::remove_deleted(root, id, |revoked| index_proofs(tx, id, revoked))
-            {
-                crate::auth::log_error("Cannot remove a deleted space", error);
-                tx.execute("INSERT INTO active VALUES(?1,?1,0)", [id])?;
+        match read_registration(root, id)? {
+            Registration::Active { .. } => {}
+            Registration::Unknown if super::create::unfinished(root, id)? => unpublished.push(id),
+            Registration::Unknown => {
+                return Err(unregistered(root)?.ok_or("Missing registration")?.into());
             }
+            _ => deleted.push(id),
+        }
+    }
+    // Every space with content is registered, so the rest can go.
+    for id in unpublished {
+        super::create::abandon_creation(root, id)?;
+    }
+    for id in deleted {
+        let removed =
+            super::create::remove_deleted(root, id, |revoked| index_proofs(tx, id, revoked));
+        if let Err(error) = removed {
+            crate::auth::log_error("Cannot remove a deleted space", error);
+            tx.execute("INSERT INTO active VALUES(?1,?1,0)", [id])?;
         }
     }
     Ok(())
+}
+
+/// Tells an operator which registrations are missing. The server serves a
+/// space only under its registration, so the directory keeps files that have
+/// none and does not open. Gives nothing if no space with content lacks one.
+pub(super) fn unregistered(root: &Path) -> HostResult<Option<String>> {
+    let mut missing = vec![];
+    for id in entries(&root.join("data"))? {
+        if matches!(read_registration(root, id)?, Registration::Unknown)
+            && !super::create::unfinished(root, id)?
+        {
+            missing.push(id);
+        }
+    }
+    Ok((!missing.is_empty()).then(|| missing_registrations(root, &missing)))
+}
+
+/// Tells an operator what to do about `missing`, whose files have no
+/// registration.
+pub(super) fn missing_registrations(root: &Path, missing: &[SpaceId]) -> String {
+    let records = root.join("records");
+    let mut message = format!(
+        "No registration in {} for {} of the spaces in {}",
+        records.display(),
+        missing.len(),
+        root.join("data").display(),
+    );
+    // The two shards find a file and keep its identifier out of the log.
+    for (n, id) in missing.iter().take(5).enumerate() {
+        let path = layout::sharded_path(Path::new("records"), *id);
+        let shard = path.parent().expect("sharded path").display();
+        let separator = if n == 0 { ":" } else { "," };
+        message.push_str(&format!("{separator} {shard}/…"));
+    }
+    if missing.len() > 5 {
+        message.push_str(", …");
+    }
+    message.push_str(
+        ". Nothing was removed. Restore the files of `records` from the backup that \
+         holds `data`, or move the directories of spaces that you do not want out of `data`.",
+    );
+    message
 }
 
 fn entries(tree: &Path) -> HostResult<Vec<SpaceId>> {
@@ -871,6 +931,18 @@ impl Catalog {
         Self::enqueue_intents(&mut db, Some(source))
     }
 
+    /// Whether a later change of the same source also waits to run the rules of
+    /// the same consumer.
+    pub(super) fn superseded(&self, cause: &PendingRule) -> HostResult<bool> {
+        let cut = cause.cut;
+        Ok(self.db().query_row(
+            "SELECT EXISTS(SELECT 1 FROM rule_queue
+             WHERE consumer=? AND source=? AND (generation,position)>(?,?))",
+            params![cause.consumer, cut.source, cut.generation, cut.position],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(super) fn recover_intents(&self) -> HostResult<()> {
         Self::enqueue_intents(&mut self.db(), None)
     }
@@ -930,6 +1002,27 @@ impl Catalog {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Removes those of the rules `older` that an earlier change of the same
+    /// source queued for the same consumer as rule `id`. Returns the removed
+    /// ones.
+    pub(super) fn supersede_rules(&self, id: i64, older: &[i64]) -> HostResult<Vec<i64>> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let mut removed = Vec::new();
+        for &old in older {
+            let changed = tx.execute(
+                "DELETE FROM rule_queue WHERE id=?1 AND id<?2 AND (consumer,source)=
+                 (SELECT consumer,source FROM rule_queue WHERE id=?2)",
+                [old, id],
+            )?;
+            if changed == 1 {
+                removed.push(old);
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub(super) fn triggers_rule(&self, source: SpaceId, consumer: SpaceId) -> HostResult<bool> {

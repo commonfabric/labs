@@ -11,7 +11,10 @@
 ///
 /// `deno task compare-row-plans` asks for a line where a pattern in this
 /// repository shows the change. That their plans stay the same does not show
-/// that every plan does, so when in doubt, add a line.
+/// that every plan does, so when in doubt, add a line. Where a pattern shows a
+/// looser label, other writers, a retired number, a refusal or a plan that only
+/// one compiler makes, the line names these effects at its end, as in
+/// `[integrity relaxed, writers]`.
 const PLAN_CHANGES: &[&str] = &[
     "The compiler has a version.",
     "A tuple has a type of its own beside a record with the same types.",
@@ -26,6 +29,26 @@ const PLAN_CHANGES: &[&str] = &[
     "A handler can hold each form of loop, with `break` and `continue`.",
     "A row repeats nothing for a check that the rows of its list share.",
     "A match has the groups of its regular expression, and a condition takes operands of any type.",
+    "`src` takes only a stored file.",
+    "The lock names requests and applied references by what holds them.",
+    "A handler takes no state field that it does not use.",
+    "A private value is refused for a component property that takes public data only.",
+    "A search over a filtered or mapped collection can read an index.",
+    "An editor can be bound to a private text.",
+    "A request or an event on a page can read a whole list and a wished input.",
+    "A `switch` takes a plain string or number, and any statement can return.",
+    "Each call of a generic function has the types of its own type arguments.",
+    "The lock names searches, required integrity and the instances of a handler.",
+    "A row can use more shared values than a function has parameters.",
+    "A function in a handler can create an instance.",
+    "The lock names the `fetch` calls of a handler.",
+    "A request that only a function with a parameter reads has a query of its own. [refused]",
+    "Local arrays are changed in place, and arrays and records are read by index and with a rest.",
+    "Names in a contract's shape are quoted as JSON.",
+    "Casing follows Unicode 18.",
+    "A name in the lock keeps every character of an identifier.",
+    "A handler can add to one list in several places.",
+    "A plan states the names of the arguments of its verbs and of the verbs it calls.",
 ];
 
 /// The compiler's version. A higher one is a later compiler.
