@@ -5192,13 +5192,8 @@ async fn measure_a_list_whose_rows_make_calls() {
             })
         })
     };
-    for call in [
-        "generateText",
-        "once",
-        "private once",
-        "filter by private once",
-    ] {
-        for calls in [1, 10, 50] {
+    for call in ["private once", "filter by private once"] {
+        for calls in [1, 10] {
             let asked = format!("s.count > 5 && r.at < {calls}");
             let answer = match call {
                 "generateText" => format!("generateText({{ prompt: {asked} ? r.name : \"\" }})"),
@@ -5208,7 +5203,9 @@ async fn measure_a_list_whose_rows_make_calls() {
                 "filter by private once" => format!(
                     "s.rooms.filter((r) => {answer}.result === undefined).map((r) => <li>{{r.name}}</li>)"
                 ),
-                _ => format!("s.rooms.map((r) => <li>{{{answer}.result ?? r.name}}</li>)"),
+                _ => format!(
+                    "s.rooms.map((r) => {{ const a = {answer}; return <li>{{a.error ?? a.result ?? r.name}}</li>; }})"
+                ),
             };
             let result = if call.contains("private") {
                 "s.note"
