@@ -626,7 +626,7 @@ pub(crate) fn handler(
         windows,
         search: None,
         evaluates: reviewed,
-        composes: reviewed || unresolved || true,
+        composes: reviewed || unresolved,
     })
 }
 
