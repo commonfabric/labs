@@ -14,7 +14,7 @@
  *
  * With NEW, a stored device has to open the page without a sign-in. Back in OLD,
  * a page has to show the pattern or the sign-in, and no error. Where it shows
- * the sign-in, the profile signs in there. With NEW again, the page has to open
+ * the sign-in, the profile signs in there, once. With NEW again, the page has to open
  * without a sign-in, with the device that OLD used last.
  *
  * The lines `== BACK` say what OLD shows after the way back. `--wants=back`
@@ -333,6 +333,12 @@ try {
         `${who} has a new device then`,
         again.names !== "" && again.names !== before.names,
         again.names,
+      );
+      const once = await visit(who, context, path);
+      expect(
+        `${who} signs in only once with OLD`,
+        once.view === "pattern" && once.names === again.names,
+        once.view,
       );
       names = again.names;
     }
