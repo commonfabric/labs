@@ -15,6 +15,18 @@ failed=0
 # Runs "CF test" for each of two files.
 both() { "$1" "$2" "$3" && "$1" "$2" "$4"; }
 
+# Succeeds if the check of the commands finds a fault with 57846c0882, which
+# has no evidence of a press.
+earlier() {
+  local before
+  before=$(deno run -A "$here/published.ts" 57846c0882 "$RUNNER_TEMP/without-evidence" | tail -1) || return 1
+  if python3 -I "$here/press/check_commands.py" "$before" "$1" "$2"; then
+    echo "== RESULT: FAULT, no difference to 57846c0882"
+    return 1
+  fi
+  echo "== RESULT: the check fails with 57846c0882, as it has to"
+}
+
 for name in "$@"; do
   out="$RUNNER_TEMP/$name"
   stores="$here/stores/store_check.py"
@@ -35,6 +47,12 @@ for name in "$@"; do
     services) what="Services by name, in stores of either program"
       run=(python3 -I "$here/rows/services.py" "$old" "$cf"
         "$GITHUB_WORKSPACE/patterns/examples/llm/main.tsx") ;;
+    commands) what="Commands with the evidence of a press"
+      run=(python3 -I "$here/press/check_commands.py" "$old" "$cf" "$out") ;;
+    commands-earlier) what="The same with 57846c0882, where it has to fail"
+      run=(earlier "$cf" "$out") ;;
+    older-card) what="A card whose list has a new field after a save"
+      run=(python3 -I "$here/rows/older_card.py" "$old" "$cf") ;;
     spaces) what="The time to open 1,000 spaces"
       run=(python3 -I "$here/rows/spaces.py" "$cf" 1000 --services) ;;
     *) echo "No check has the name $name"; exit 2 ;;

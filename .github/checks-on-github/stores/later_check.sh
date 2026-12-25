@@ -11,10 +11,10 @@ echo "== as it is"; run | tee "$RUNNER_TEMP"/later-1; grep -q "$T ... ok" "$RUNN
 python3 - $F <<'P' || exit 2
 import sys
 p = sys.argv[1]; s = open(p).read()
-a = "\n            && self.core.store().queued_issues(cause.id)?.is_empty())"
+a = "        directory.catalog.superseded(cause)\n"
 assert s.count(a) == 1
-open(p, "w").write(s.replace(a, ")"))
+open(p, "w").write(s.replace(a, "        let _ = (directory, cause);\n        Ok(false)\n"))
 P
-echo "== without the check of the held events"; run | tee "$RUNNER_TEMP"/later-2
+echo "== where an earlier change goes on waiting too"; run | tee "$RUNNER_TEMP"/later-2
 git checkout -- $F
 grep -q "$T ... FAILED" "$RUNNER_TEMP"/later-2 && echo "== RESULT: the test sees the difference" || { echo "== RESULT: FAULT"; exit 1; }

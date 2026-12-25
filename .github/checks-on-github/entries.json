@@ -1,81 +1,21 @@
 [
   {
     "pulls": [
-      11225,
-      11267,
-      11224
-    ],
-    "kinds": [
-      "rust 1/2",
-      "rust 2/2"
-    ],
-    "without": [
-      "exec",
-      "server"
-    ]
-  },
-  {
-    "pulls": [
-      11205,
-      11252
-    ],
-    "previous": [
-      "57846c0882"
-    ]
-  },
-  {
-    "pulls": [
-      11222
-    ],
-    "kinds": [
-      "clippy"
-    ]
-  },
-  {
-    "pulls": [
-      11185,
-      11147,
-      11188,
-      11163
-    ],
-    "previous": [
-      "57846c0882"
-    ]
-  },
-  {
-    "pulls": [
-      11168
-    ],
-    "previous": [
-      "57846c0882"
-    ]
-  },
-  {
-    "pulls": [
-      11276,
-      11277
-    ],
-    "kinds": [
-      "rust 1/2",
-      "rust 2/2",
-      "typescript"
-    ]
-  },
-  {
-    "pulls": [
-      10976
+      11218
     ],
     "kinds": [
       "previous deployment",
       "rust 1/3",
       "rust 2/3",
-      "rust 3/3",
-      "typescript"
+      "rust 3/3"
     ],
     "previous": [
-      "e9e0837d5d"
+      "57846c0882",
+      "89ba795313"
     ],
-    "every": true
+    "extra": [
+      "older-card"
+    ]
   },
   {
     "pulls": [
@@ -87,9 +27,21 @@
   },
   {
     "pulls": [
-      11112,
-      11145,
-      11156
+      11207
+    ],
+    "previous": [
+      "57846c0882",
+      "c0487abfc2"
+    ]
+  },
+  {
+    "pulls": [
+      11149
+    ],
+    "kinds": [
+      "previous deployment",
+      "rust 1/2",
+      "rust 2/2"
     ],
     "previous": [
       "57846c0882"
