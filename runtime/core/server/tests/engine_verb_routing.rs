@@ -3141,3 +3141,179 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
     expected.sort_by_key(|vote| format!("{vote:?}"));
     assert_eq!(votes, expected);
 }
+
+/// Measures pages that show references to rows of a longer list. It is not a
+/// check: it prints times and memory. `MEASURE_REMOVED=0` leaves out the removed
+/// row, which a server without DATA-15 refuses.
+#[tokio::test]
+async fn measure_pages_with_references() {
+    let removed = std::env::var("MEASURE_REMOVED").map_or(true, |v| v != "0");
+    println!(
+        "| rows | reference | viewers | open, median ms | open, slowest ms | MiB per viewer | edit of a target ms | edit of a link ms | other press ms |"
+    );
+    println!("| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for rows in [100, 2_000, 10_000] {
+        for (name, optional, remove) in [
+            ("required, all exist", false, "dropSpare"),
+            ("required, one removed", false, "dropLinked"),
+            ("optional, all exist", true, "dropSpare"),
+        ] {
+            if removed || remove == "dropSpare" {
+                measure_pages(rows, name, optional, remove).await;
+            }
+        }
+    }
+}
+
+async fn measure_pages(rows: u32, name: &str, optional: bool, remove: &str) {
+    let source = r#"
+import { handler, pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Task { title: string; mark: number }
+interface Link { task: Task; note: string; mark: number }
+interface State {
+  tasks: Default<Task[], []>;
+  links: Default<Link[], []>;
+  presses: Default<number, 0>;
+}
+const start = handler<void, State>((_, s) => {
+  for (let n = 0; n < 20; n += 1) s.tasks.push({ title: `t${n}`, mark: 0 });
+  s.tasks.push({ title: "spare", mark: 0 });
+});
+const link = handler<void, State>((_, s) => {
+  for (const task of s.tasks) {
+    if (task.title !== "spare") s.links.push({ task, note: task.title, mark: 0 });
+  }
+});
+const fill = handler<void, State>((_, s) => {
+  s.presses += 1;
+  for (let n = 0; n < 100; n += 1) s.tasks.push({ title: `more ${s.presses} ${n}`, mark: 0 });
+});
+const dropSpare = handler<void, State>((_, s) => {
+  const task = s.tasks.find((task) => task.title === "spare");
+  if (task) s.tasks.remove(task);
+});
+const dropLinked = handler<void, State>((_, s) => {
+  const task = s.tasks.find((task) => task.title === "t5");
+  if (task) s.tasks.remove(task);
+});
+const editTarget = handler<void, State>((_, s) => {
+  const task = s.tasks.find((task) => task.title === "t0");
+  if (task) task.mark += 1;
+});
+const editLink = handler<void, State>((_, s) => {
+  const link = s.links.find((link) => link.note === "t1");
+  if (link) link.mark += 1;
+});
+const other = handler<void, State>((_, s) => { s.presses += 1; });
+export const Topics = pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    {s.links.slice(0, 20).map((link) => <p>{link.note} {link.mark} {link.task.title} {link.task.mark}</p>)}
+    <button onClick={start(s)}>1</button>
+    <button onClick={link(s)}>2</button>
+    <button onClick={fill(s)}>3</button>
+    <button onClick={dropSpare(s)}>4</button>
+    <button onClick={dropLinked(s)}>5</button>
+    <button onClick={editTarget(s)}>6</button>
+    <button onClick={editLink(s)}>7</button>
+    <button onClick={other(s)}>8</button>
+  </div>
+}));
+"#;
+    let source = match optional {
+        true => source
+            .replace("{ task: Task;", "{ task?: Task;")
+            .replace("link.task.title", "link.task?.title")
+            .replace("link.task.mark", "link.task?.mark"),
+        false => source.to_owned(),
+    };
+    let (dir, hash, lock) = seed_pattern(&source);
+    for member in 3..=50 {
+        installed::writer(dir.path(), 7, member);
+    }
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut ana, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let mut events = 0_u32;
+    let mut press = async |tab: &mut socket::Socket, name: &str| {
+        events += 1;
+        let mut id = [0; 32];
+        id[..4].copy_from_slice(&events.to_le_bytes());
+        let mut event = socket::browser_event(tab, 7, hash, &id);
+        event.arguments.clear();
+        event.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+        let outcome = settle(tab, &event).await;
+        assert!(
+            matches!(outcome, Outcome::Committed { .. }),
+            "{name}: {outcome:?}"
+        );
+    };
+    press(&mut ana, "start").await;
+    press(&mut ana, "link").await;
+    for _ in 0..rows / 100 {
+        press(&mut ana, "fill").await;
+    }
+    press(&mut ana, remove).await;
+    drop(ana);
+    let (mut ana, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+
+    let mut viewers = Vec::new();
+    for count in [1, 10, 50] {
+        let before = resident_mib();
+        let added = count - viewers.len();
+        let mut opened = Vec::new();
+        while viewers.len() < count {
+            let began = std::time::Instant::now();
+            let member = 1 + viewers.len() as u8;
+            viewers.push(
+                socket::connect_view(addr, 7, hash, member, false, view)
+                    .await
+                    .0,
+            );
+            opened.push(began.elapsed());
+        }
+        let memory = (resident_mib() - before) / added as f64;
+        let mut edits = Vec::new();
+        for name in ["editTarget", "editLink"] {
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let began = std::time::Instant::now();
+                press(&mut ana, name).await;
+                for viewer in &mut viewers {
+                    let message = socket::receive(viewer).await;
+                    assert!(matches!(message, ServerMessage::Frame(_)), "{message:?}");
+                }
+                times.push(began.elapsed());
+            }
+            edits.push(median(&mut times));
+        }
+        let mut others = Vec::new();
+        for _ in 0..5 {
+            let began = std::time::Instant::now();
+            press(&mut ana, "other").await;
+            others.push(began.elapsed());
+        }
+        let slowest = opened.iter().max().unwrap().as_secs_f64() * 1000.0;
+        println!(
+            "| {rows} | {name} | {count} | {:.1} | {slowest:.1} | {memory:.2} | {:.1} | {:.1} | {:.1} |",
+            median(&mut opened),
+            edits[0],
+            edits[1],
+            median(&mut others),
+        );
+    }
+    drop((ana, viewers));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+fn median(times: &mut [std::time::Duration]) -> f64 {
+    times.sort();
+    times[times.len() / 2].as_secs_f64() * 1000.0
+}
+
+/// The memory of this process, which also runs the server.
+fn resident_mib() -> f64 {
+    let statm = fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let pages = statm.split(' ').nth(1).and_then(|n| n.parse::<f64>().ok());
+    pages.unwrap_or(0.0) * 4096.0 / 1048576.0
+}
