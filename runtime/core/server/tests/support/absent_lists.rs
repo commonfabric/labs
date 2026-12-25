@@ -1,7 +1,7 @@
 //! Lists of an instance that comes and goes.
 
 use super::{
-    instance_bindings::{designate, instance, pattern, save_as, space_for_root, text},
+    instance_bindings::{designate, instance, open_view, pattern, save_as, space_for_root, text},
     part_lookups::{Tab, call, send, times},
     *,
 };

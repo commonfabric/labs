@@ -674,6 +674,14 @@ fn an_instance_that_can_be_absent_supplies_an_optional_input() {
         mutation(&plan, InvalidBinding, |plan| {
             plan.inputs.get_mut(&MEMBER).unwrap().ty = items(plan).ty;
         });
+        // An export whose own type is optional is not made optional twice.
+        if !is_optional {
+            items(&mut plan).ty = absent;
+            verify_plan(&plan).unwrap();
+            mutation(&plan, InvalidBinding, |plan| {
+                plan.inputs.get_mut(&MEMBER).unwrap().ty = list;
+            });
+        }
     }
 }
 

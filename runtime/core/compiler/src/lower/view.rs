@@ -2286,7 +2286,9 @@ impl<'a> Lower<'a, '_> {
                         None if absent => continue,
                         None => return Err(Error::error("", "PLAN-14", "unnamed instance field")),
                     };
-                    let ty = if field.ty.optional || absent {
+                    let declared = &self.plan.types[field.ty.ty.0 as usize];
+                    let declared = matches!(declared, TypeDef::Optional { .. });
+                    let ty = if field.ty.optional || absent && !declared {
                         let ty = TypeDef::Optional { value: field.ty.ty };
                         TypeId(
                             self.plan

@@ -669,9 +669,11 @@ impl Schema<'_> {
                 .ok_or(InvalidBinding)?
                 .ty;
             let input = self.input(id)?;
+            let declared = matches!(self.ty(export.ty)?, TypeDef::Optional { .. });
+            let optional = export.optional || absent && !declared;
             let ty = match self.ty(input.ty)? {
-                TypeDef::Optional { value } if export.optional || absent => *value,
-                _ if export.optional || absent => return Err(InvalidBinding),
+                TypeDef::Optional { value } if optional => *value,
+                _ if optional => return Err(InvalidBinding),
                 _ => input.ty,
             };
             require(

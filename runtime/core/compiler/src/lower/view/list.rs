@@ -2088,9 +2088,10 @@ impl<'a> Lower<'a, '_> {
         // A direct array member already has a named binding. Feed it to
         // the keyed list so its provider occurrences survive reordering.
         if let Some((object, list)) = member_of(e)
-            && let Some(Binding::Field(name)) = self
-                .binding(base, object)
-                .or_else(|| self.binding(base, self.list_initializer(&file, object)))
+            && let Some(Binding::Field(name)) = [object, self.list_initializer(&file, object)]
+                .into_iter()
+                .filter_map(|object| self.binding(base, object))
+                .find(|binding| matches!(binding, Binding::Field(_)))
             && let field = (name.clone(), list.to_owned())
             && let Some(&input) = self
                 .projections
