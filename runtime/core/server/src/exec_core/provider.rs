@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    directory::application::{inputs, passed_on},
+    directory::application::{Program, inputs, passed_on},
     resolve::Passed,
 };
 use commonfabric_core_exec::{
