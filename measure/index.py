@@ -20,17 +20,24 @@ def patient(d, *args):
             if 'timed out' not in str(error) or time.time() - began > 3000: raise
 def said(d):
     lines = [l.strip() for l in open(f'{d.work}/err.log') if l.startswith('TEXT')]
-    return dict(undone=dict(collections.Counter(l for l in lines if 'undone at' in l)), steps=[l for l in lines if 'undone at' not in l])
+    pages = [l.split() for l in open(f'{d.work}/err.log') if l.startswith(('PAGES', 'TEXT build'))]; end = next((i for i, l in enumerate(pages) if l[0] == 'TEXT'), 0)
+    return dict(largest_pages_in_build=max((int(l[1]) for l in pages[:end]), default=0), largest_pages_later=max((int(l[1]) for l in pages[end:] if l[0] == 'PAGES'), default=0), undone=dict(collections.Counter(l for l in lines if 'undone at' in l)), steps=[l for l in lines if 'undone at' not in l])
 select = lambda app, k: ('call', f'{app}/select', json.dumps({'conversation': f'q{k}'}))
-for size in (10000, 40000, 100000):
+for size in (10000, 100000):
     m.fill(f'{P}/cf-old', pattern, 'mailbox', size)
     for run in (1, 2, 3):
-        for label in ('base', 'first', 'second'):
+        for label in ('base', 'second'):
             d, app = deployment(size, f'{P}/cf-{label}'); d.start()
             try:
                 written = lambda: int(next(l for l in open(f'/proc/{d.server.pid}/io') if l.startswith('write_bytes')).split()[1]); start = written()
                 first = patient(d, *select(app, 0)); disk = written() - start; later = [patient(d, *select(app, k)) for k in range(1, 21)]
                 say(what='index built again', rows=size, run=run, build=label, first_save_ms=first, written_mib=disk >> 20, later_median_ms=statistics.median(later), later_max_ms=max(later), **said(d))
+                windows = []; k = 20
+                for window in range(12):
+                    until, times = time.time() + 5, []
+                    while time.time() < until: k += 1; times.append(patient(d, *select(app, k))); time.sleep(.2)
+                    windows.append([statistics.median(times), max(times)])
+                say(what='saves in each of the next 5 seconds, median and longest', rows=size, run=run, build=label, ms=windows, undone=said(d)['undone'])
                 if size == 100000 and run < 3:
                     words = open(f'{d.work}/words').read().split(); rng = random.Random(run); before = said(d)['undone']
                     pick = lambda n: ' '.join(rng.choice(words[:20000]) for _ in range(n)); began = time.time()

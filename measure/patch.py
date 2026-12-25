@@ -20,3 +20,8 @@ sub(R + '/server/src/exec_core/text.rs', "                store.clear_text_site(
         }
         Ok(batch)""")
 sub(R + '/store/src/binding/mod.rs', "            self.wal_budget_rollbacks += 1;\n", "            self.wal_budget_rollbacks += 1;\n            eprintln!(\"TEXT undone at {frames} pages\");\n")
+sub(R + '/store/src/binding/mod.rs', "        if probe::take_wal_frames() >= limits.checkpoint {", """        let written = probe::take_wal_frames();
+        if written > 32 && result.is_ok() {
+            eprintln!("PAGES {written}");
+        }
+        if written >= limits.checkpoint {""")
