@@ -30,12 +30,10 @@ const PRIVATE: (&str, &str) = (
     "Confidential<string,Owner>",
 );
 
-/// The types of a list that everyone may read except for the texts in it, and
-/// of a text for it. A person who may not read a text still sees the page.
-const PRIVATE_TEXTS: (&str, &str) = (
-    "Default<{text:Confidential<string,Owner>}[],[]>",
-    "Confidential<string,Owner>",
-);
+/// The type of a list that everyone may read except for the texts in it, and
+/// the type of the text in an event. An event with a private text could not add
+/// to a list that everyone sees, so only the stored text is private.
+const PRIVATE_TEXTS: (&str, &str) = ("Default<{text:Confidential<string,Owner>}[],[]>", "string");
 
 fn size(size: f64) -> Vec<(&'static str, Argument)> {
     vec![("size", Argument::Number(Number::new(size)))]
