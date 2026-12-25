@@ -96,7 +96,12 @@ class Control {
     }
   }
 
+  get isConnected() {
+    return !!this.parentNode;
+  }
+
   replaceChildren(...children: Control[]) {
+    for (const child of this.children) child.parentNode = undefined;
     this.children = [];
     this.append(...children);
   }
@@ -1794,6 +1799,58 @@ describe("Row shell browser", () => {
       restore();
     }
   });
+
+  for (const end of ["opens", "refuses", "is no longer wanted"]) {
+    it(`takes the notice away when a wait ${end}, and keeps it on a page that is drawn again (CONN-11)`, async () => {
+      const body = new Control();
+      const restore = installGlobals({
+        document: { body, createElement: () => new Control() },
+      });
+      try {
+        const shown: string[] = [];
+        let attempts = 0;
+        const waiting = openWithNotice(
+          {
+            base: new URL("https://server.invalid/"),
+            identity: new SigningKey().did,
+            channels: {
+              inUse: false,
+              open: () => Promise.reject(new Error("Unexpected socket")),
+              refresh() {
+                shown.push(body.children.map((c) => c.textContent).join());
+                // The page is drawn again before the next attempt.
+                body.replaceChildren();
+                return Promise.resolve();
+              },
+              close() {},
+            },
+          },
+          () => {
+            if (++attempts < 3) return Promise.reject(new ServerUnavailable(1));
+            return end === "opens" ? Promise.resolve("opened") : Promise.reject(
+              end === "refuses"
+                ? new Error("authentication")
+                : new ServerUnavailable(1),
+            );
+          },
+          () => end !== "is no longer wanted" || attempts < 3,
+        );
+        if (end === "opens") expect(await waiting).toBe("opened");
+        else {
+          await expect(waiting).rejects.toThrow(
+            end === "refuses" ? "authentication" : "Server unavailable",
+          );
+        }
+        expect(attempts).toBe(3);
+        expect(shown).toEqual(
+          Array(2).fill("The server is busy. Trying again…"),
+        );
+        expect(body.children).toEqual([]);
+      } finally {
+        restore();
+      }
+    });
+  }
 
   it("reads the server's address again only while the page has no session", async () => {
     const body = new Control();

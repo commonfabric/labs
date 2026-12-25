@@ -18,10 +18,9 @@ export async function openWithNotice<T>(
   let notice: HTMLElement | undefined;
   try {
     return await whenAvailable(open, wanted, async (ms) => {
-      if (!notice) {
-        notice = element("output", "The server is busy. Trying again…");
-        document.body.append(notice);
-      }
+      notice ??= element("output", "The server is busy. Trying again…");
+      // The page can have been drawn again since the last attempt.
+      if (!notice.isConnected) document.body.append(notice);
       if (server.channels && !server.channels.inUse) {
         await server.channels.refresh(ms);
       } else await new Promise((resolve) => setTimeout(resolve, ms));
