@@ -44,8 +44,9 @@ jobs:
             | (.kinds // ["previous deployment", "rust 1/2", "rust 2/2", "typescript"]) as $kinds
             | {
               kind: $kinds[],
-              name: (.pulls | map("#\(.)") | join(" ")),
-              first: .pulls[0],
+              name: ((.pulls | map("#\(.)") | join(" ")) + (if .commit then " at \(.commit[0:10])" else "" end)),
+              main: (.main // ""),
+              ref: (.commit // "refs/pull/\(.pulls[0])/head"),
               pulls: (.pulls | join(" ")),
               previous: ((.previous // []) | join(" ")),
               suites: ((.suites // []) | join(" + ")),
@@ -76,7 +77,7 @@ jobs:
       matrix:
         entry: ${{ fromJSON(needs.plan.outputs.jobs) }}
     env:
-      MAIN: ${{ needs.plan.outputs.main }}
+      MAIN: ${{ matrix.entry.main || needs.plan.outputs.main }}
       PULLS: ${{ matrix.entry.pulls }}
       PREVIOUS: ${{ matrix.entry.previous }}
       EXTRA: ${{ matrix.entry.extra }}
@@ -91,7 +92,7 @@ jobs:
       - name: 📥 Check out the pull request
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/pull/${{ matrix.entry.first }}/head
+          ref: ${{ matrix.entry.ref }}
           fetch-depth: 0
           persist-credentials: false
 
