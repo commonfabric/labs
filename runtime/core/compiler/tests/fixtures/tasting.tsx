@@ -1,5 +1,6 @@
 import {
   type CurrentPrincipal,
+  type InstanceRef,
   pattern,
   type PatternState,
   type Principal,
@@ -21,7 +22,7 @@ interface Chooser {
 }
 interface Input {
   taster?: Wish<Mine, "home", "taster">;
-  chooser: Wish<Chooser, "home", "tasterChooser">;
+  chooser: Wish<InstanceRef<Chooser>, "home", "tasterChooser">;
 }
 
 export default pattern((state: PatternState<Input>) => ({
