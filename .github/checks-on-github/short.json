@@ -1,110 +1,48 @@
 [
     {
         "pulls": [
-            11331
+            11208
+        ],
+        "kinds": [
+            "previous deployment",
+            "rust 1/2",
+            "rust 2/2",
+            "clippy"
+        ],
+        "previous": [
+            "ada0fd8007"
+        ]
+    },
+    {
+        "pulls": [
+            11301
         ],
         "kinds": [
             "previous deployment",
             "rust 1/2",
             "rust 2/2",
             "clippy",
-            "suites"
-        ],
-        "previous": [
-            "ada0fd8007"
-        ],
-        "suites": [
-            "CF_CHECK_LOADS=1 exec/tests",
-            "CF_CHECK_LOADS=1 workloads/tests",
-            "CF_CHECK_LOADS=1 cf/tests"
-        ]
-    },
-    {
-        "pulls": [
-            11150
-        ],
-        "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "clippy"
-        ],
-        "previous": [
-            "ada0fd8007"
-        ]
-    },
-    {
-        "pulls": [
-            11341
-        ],
-        "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "clippy"
-        ],
-        "previous": [
-            "ada0fd8007"
-        ]
-    },
-    {
-        "pulls": [
-            "linked-notes-2"
-        ],
-        "commit": "dae22d10ca9cbc5c64d97520296d95ff10c6f903",
-        "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "clippy"
-        ],
-        "previous": [
-            "ada0fd8007"
-        ]
-    },
-    {
-        "pulls": [
-            11156
-        ],
-        "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "clippy"
-        ],
-        "previous": [
-            "ada0fd8007"
-        ]
-    },
-    {
-        "pulls": [
-            11298
-        ],
-        "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "clippy"
-        ],
-        "previous": [
-            "ada0fd8007"
-        ]
-    },
-    {
-        "pulls": [
-            11222
-        ],
-        "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "clippy"
+            "own checks"
         ],
         "previous": [
             "ada0fd8007"
         ],
         "extra": [
             "patterns"
+        ]
+    },
+    {
+        "pulls": [
+            11334
+        ],
+        "kinds": [
+            "previous deployment",
+            "rust 1/2",
+            "rust 2/2",
+            "clippy"
+        ],
+        "previous": [
+            "ada0fd8007"
         ]
     }
 ]
