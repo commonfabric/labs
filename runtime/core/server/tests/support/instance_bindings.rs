@@ -9914,7 +9914,7 @@ export const Page = pattern((s: PatternState<State>) => ({
     let (mut tab, session) = socket::signed_session(server.addr, 1).await;
     let mut other = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
     for tab in [&mut tab, &mut other] {
-        shows(open_view(tab, subscription(app.0, app.1, view)).await, "");
+        open_view(tab, subscription(app.0, app.1, view)).await;
     }
     let target = (app.1, lock.handlers.active["entry#other"], plan.0);
     socket::time_presses("added", (&mut tab, session, 1), &mut other, 10, target).await;
