@@ -5196,6 +5196,48 @@ export default"#;
     }
 }
 
+/// A condition can have readers of its own. The control shows the text to a
+/// person who may read both the text and the condition. For somebody else it is
+/// blank, and the rest of the page stays.
+#[tokio::test]
+async fn a_control_shows_its_private_text_to_a_reader_of_its_condition() {
+    let reader = |signer| socket::key(signer).did().to_string();
+    for scope in ["PerSession", "PerUser"] {
+        for value in [
+            "s.open ? s.draft : undefined",
+            r#"s.open ? s.draft ?? "" : """#,
+        ] {
+            let form = format!("{scope} {value}");
+            let open = format!(
+                r#"open: Confidential<Default<boolean, true>, readonly [AnyOf<readonly [User<"{}">, User<"{}">]>]>;
+  title:"#,
+                reader(1),
+                reader(3),
+            );
+            let source = PRIVATE_DRAFT
+                .replace("SCOPE", scope)
+                .replace("import { type", "import { type AnyOf, type User, type")
+                .replacen("title:", &open, 1)
+                .replace("VALUE", value)
+                .replace("ANSWER", "");
+            let mut app = Harness::install(compile(&source), &[1, 2]).await;
+            for (viewer, text, expected) in [(0, "Milk", "Milk"), (1, "Bread", "")] {
+                app.fire(viewer, edit(text)).await;
+                for again in [false, true] {
+                    if again {
+                        app.reconnect(viewer).await;
+                    }
+                    let page = app.view(viewer);
+                    assert!(!page.refused, "{form}");
+                    assert_eq!(page.one("p").text, "Notes", "{form}");
+                    assert_eq!(page.one("cf-input").value, expected, "{form} {viewer}");
+                }
+            }
+            app.shutdown().await;
+        }
+    }
+}
+
 /// The renderer hands its commands to the control. They hold the text only
 /// while the handler in use edits the field, and nobody else receives it.
 #[tokio::test]
