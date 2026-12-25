@@ -175,19 +175,25 @@ impl<'a> Checker<'a, '_> {
             let Some(path) = self.event_path(value, &names) else {
                 continue;
             };
-            let [name, inner @ ..] = path.as_slice() else {
-                return Err(self.error(
+            let whole = || {
+                self.error(
                     value.span(),
                     "Name each field that the handler takes, such as `{ text: e.value }`, or \
                      bind the handler without an arrow.",
-                ));
+                )
+            };
+            let [name, inner @ ..] = path.as_slice() else {
+                return Err(whole());
             };
             let Some(field) = fields.get(name) else {
                 return Err(self.not_sent(name, sent, value.span()));
             };
             // The host sends one level of names. It reads those in `detail` as
-            // it reads the event's own.
+            // it reads the event's own, and sends `detail` itself only for the
+            // sake of the one value in it.
+            let several = field.ty.fields().is_some_and(|fields| fields.len() > 1);
             let host = match inner {
+                [] if name == "detail" && several => return Err(whole()),
                 [] => name,
                 [inner] if name == "detail" && has_field(&field.ty, inner) => inner,
                 _ => return Err(self.event_unchanged(value.span())),

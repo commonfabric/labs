@@ -6492,6 +6492,10 @@ fn an_event_arrow_says_what_it_cannot_do() {
             "Name each field that the handler takes",
         ),
         (
+            "<cf-code-editor $value={s.body} oncf-selection-change={(e)=>place({round:s.round,x:e.detail})}/>",
+            "Name each field that the handler takes",
+        ),
+        (
             "<cf-message-input oncf-send={(e)=>{send({round:s.round,text:e.message});}}/>",
             "write one handler call",
         ),
