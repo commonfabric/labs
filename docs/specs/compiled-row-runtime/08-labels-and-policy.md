@@ -560,22 +560,27 @@ timing the engine reports, and an audit record.
 - **LABEL-98.** A wish adds nothing to a label and takes nothing from
   one. A value read through a wish carries the label of the export, and
   as a reference it carries the label of where it was found (DATA-12),
-  which is the field of the root instance behind the export. The
-  supplier of a wished reference (LABEL-46, LABEL-48) is the root
-  instance that exports it. A requirement the wisher states on the
-  input, such as that a profile represent the acting principal, is
-  checked against what the value carries (LABEL-92), and a wish supplies
-  none of it. A read of a home is made as the person whose home it is,
-  so nothing of one person's home is read for another. A reference read
-  through a wish and then stored is read by each later reader as that
-  reader, who is given what that reader may read, which may be nothing
-  (DATA-95). A write of such a reference into shared state is checked
-  as any flow is. No wish releases its label, and no gesture does:
-  LABEL-94 covers a pattern reference and nothing else. Where the write
-  commits although the export declares a confidentiality, the act that
-  writes it is itself a release under the declared policies, as sending
-  a message releases its author's profile to the conversation, and that
-  release is checked as the release of any labeled value is.
+  which is the field of the root instance behind the export. Where the
+  root passes the export on from another instance, the value carries the
+  label that a member of a reference to the root carries: that of each
+  reference on the way and that of the export behind them. A reader who
+  may not read one of them is refused, and does not learn whether there
+  is an export behind it. The supplier of a wished reference (LABEL-46,
+  LABEL-48) is the root instance that exports it. A requirement the
+  wisher states on the input, such as that a profile represent the
+  acting principal, is checked against what the value carries
+  (LABEL-92), and a wish supplies none of it. A read of a home is made
+  as the person whose home it is, so nothing of one person's home is
+  read for another. A reference read through a wish and then stored is
+  read by each later reader as that reader, who is given what that
+  reader may read, which may be nothing (DATA-95). A write of such a
+  reference into shared state is checked as any flow is. No wish
+  releases its label, and no gesture does: LABEL-94 covers a pattern
+  reference and nothing else. Where the write commits although the
+  export declares a confidentiality, the act that writes it is itself a
+  release under the declared policies, as sending a message releases its
+  author's profile to the conversation, and that release is checked as
+  the release of any labeled value is.
 - **LABEL-100.** The observation in `described` has the label of the
   instance's existence. Apply READ-6 before assigning the session label
   identifier or sending its dictionary entry. This proposal covers the

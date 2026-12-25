@@ -225,7 +225,10 @@ that `abi` defines.
   state. Where the binding holds anything else, the event is refused.
 - **CORE-109.** The core resolves a wish where it reads the input. It
   finds the source space, that space's root instance, and the export,
-  checks the match (DATA-93), and reads through the reference. For
+  checks the match (DATA-93), and reads through the reference. If the
+  root passes the export on from another instance, the match is checked
+  against the plan that declares the export. A read that comes back to an
+  instance on its own path is refused (XSPACE-59). For
   `home` it takes the home space from the principal the host attached
   to the session (CORE-26, DATA-90). It takes no space identifier for a
   home from an event, a subscription, or a plan, and no entry point

@@ -440,7 +440,9 @@ core reads the wish from a _root instance_.
   instance and on the export, as it depends on any row it reads. A
   person who changes what their home offers, such as which of their
   profiles is current, changes what each of their open views shows, in
-  every space.
+  every space. Where the root passes the export on from another instance,
+  the view also depends on that instance, on each instance on the way to
+  it, and on the references that lead there.
 
 ### State owned by a row
 

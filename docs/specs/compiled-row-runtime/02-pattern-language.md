@@ -1000,7 +1000,9 @@ ends.
   view does not need the wish and is shown. An event whose handler uses
   the wish is refused with a message that names it (VIEW-84), except that
   an optional wish whose offer the caller may not read is `undefined` there
-  (DATA-93).
+  (DATA-93). An offer that the root passes on from another instance, by the
+  name of a member, in a derived value, or by a spread, is read as that
+  member of a reference to the root is.
 - **LANG-115.** The name in a wish is a name that root patterns export.
   It has no meaning to the compiler, the core, or a host (SERVER-6), and
   this specification fixes none. Which names the root pattern of a home
