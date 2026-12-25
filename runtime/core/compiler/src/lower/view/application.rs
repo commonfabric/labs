@@ -660,10 +660,17 @@ impl<'a> Lower<'a, '_> {
                 self.providers.forward(state, &self.state[&source])?;
                 bindings.insert(state, Capture::Input { input: writable });
             }
-            // The child makes a reference of this input. The page stores no row of
-            // the type, so it has nothing to refer to.
+            // The child makes a reference of this input. An object is no stored row,
+            // and a page that stores no row of the type has nothing to refer to. It
+            // can still pass `null` where the input allows that.
+            let value = match arg {
+                ArgumentValue::Expression(e) => Some(e.get_inner_expression()),
+                _ => None,
+            };
+            let object = matches!(value, Some(Expression::ObjectExpression(_)));
+            let null = matches!(value, Some(Expression::NullLiteral(_)));
             if let Ty::Row(key, _) = &field.ty.present()
-                && !self.row_types.contains_key(key)
+                && (object || !null && !self.row_types.contains_key(key))
                 && schema::refers_to_row(field)
             {
                 let at = match arg {

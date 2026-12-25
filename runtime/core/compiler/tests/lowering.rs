@@ -6547,6 +6547,11 @@ export const App=pattern((s:PatternState<State>)=>({
             .replace("VALUE", value),
         )
     };
+    let replaced = |page: &CompileRequest, old: &str, new: &str| {
+        let text = &page.modules["main.tsx"];
+        assert!(text.contains(old), "{old}");
+        request(&text.replace(old, new))
+    };
     let object = "{title:s.title,price:\"x\"}";
     let alias = "type Both={title:string;price:string};";
     let interface = "interface Both {title:string;price:string}";
@@ -6562,6 +6567,20 @@ export const App=pattern((s:PatternState<State>)=>({
     let message = "`Pair` takes a stored row as `both`, because its type is the interface `Both`. \
         To pass an object, declare the type as `type Both = {";
     refused_with(&row, message, "interface");
+    // It is no stored row either where the page stores others of the type.
+    let state = "interface State {";
+    let stored = "interface State {rows:Default<Both[],[]>; ";
+    let other = source(interface, own, "void", "press(s)", object);
+    refused_with(&replaced(&other, state, stored), message, "rows");
+    let without = |value, input| {
+        let page = source(interface, own, "void", "press(s)", value);
+        let page = replaced(&page, "both:Both;", input);
+        replaced(&page, "s.both.", "s.both?.")
+    };
+    linked(&without("null", "both:Both|null;"));
+    let page = without("undefined", "both?:Both;");
+    linked(&replaced(&page, state, stored));
+    refused_with(&page, message, "no value");
 }
 
 #[test]
