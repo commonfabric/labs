@@ -292,7 +292,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    covers all spaces creates one, redeems an invitation and withdraws one;
    nobody, person or agent, deletes an unshared space without evidence. _A
    person notices:_ `cf space delete` asks "Type yes" for an empty space too.
-   +100 −250. Depends on change 1 of plan 1 and change 2 of plan 10.
+   +100 −250. Depends on change 2 of plan 10.
 4. **A browser that belongs to an agent.** `runtime/lib-shell` opens a session
    with a chain that its host supplies, and with the limits of the conversation,
    which it states for every value (plan 3). The browsing provider opens fabric

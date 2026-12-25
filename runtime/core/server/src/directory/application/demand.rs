@@ -5,8 +5,13 @@ use super::{
     BrowserPolicy, Execution, InstancePlan, Live, Peer, Projection, ProviderExpiry, Subscription,
 };
 use crate::{
-    HostResult, auth::did, connectors::Registry, directory::CreationPolicy,
-    lifecycle::chain::SessionLimits, lifecycle::now, protocol::ReasonClass, queue::journal,
+    HostResult,
+    auth::did,
+    connectors::Registry,
+    directory::CreationPolicy,
+    lifecycle::{chain::SessionLimits, now},
+    protocol::{ReasonClass, Unsupported},
+    queue::journal,
 };
 use commonfabric_core_exec::{
     Datum, Reference, Refusal, RowKey, Value, World,
@@ -323,7 +328,7 @@ impl Activation {
         );
         let rule = &self.installed.plan.rules[&self.id];
         if session_binding(&self.installed.plan, &viewer.policy, rule.query) {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::Unsupported(Unsupported::TabValue));
         }
         let whole = *fuel;
         let mut compute = |params: &[Datum], labels: &mut LabelDictionary| {
@@ -453,7 +458,7 @@ impl Activation {
         if fields.len() == 2 && self.installed.plan.reply(self.id).is_some() {
             let interval = self.site.freshness_interval_ms.map_or(0, NonZeroU64::get);
             if !matches!(field(1)?,Value::Int(v) if *v>=0 && *v as u64==interval) {
-                return Err(ReasonClass::Policy);
+                return Err(ReasonClass::Invalid);
             }
             let data = fields.get(&0).ok_or(ReasonClass::Invalid)?;
             if payload.label != labels.public() {
@@ -468,13 +473,15 @@ impl Activation {
         };
         let digest = request_digest(self.binding.sink_id, &[], &bytes);
         let interval = self.site.freshness_interval_ms.map_or(0, NonZeroU64::get);
+        if payload.label != labels.public() || fields.values().any(|v| !labels.is_public(&v.label))
+        {
+            return Err(ReasonClass::Policy);
+        }
         if fields.len() != 3
-            || payload.label != labels.public()
-            || fields.values().any(|v| !labels.is_public(&v.label))
             || !matches!(field(1)?, Value::Bytes(v) if v.0 == digest)
             || !matches!(field(2)?, Value::Int(v) if *v >= 0 && *v as u64 == interval)
         {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::Invalid);
         }
         Ok(bytes)
     }
