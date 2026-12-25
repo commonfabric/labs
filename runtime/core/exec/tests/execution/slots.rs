@@ -1426,6 +1426,26 @@ fn a_painted_template_is_located_below_the_patterns_of_its_own_instance() {
     }
 }
 
+#[test]
+fn a_child_that_is_installed_on_its_own_is_located_in_its_own_instance() {
+    let mut first = nested_delivery(Selection::Forwarded);
+    let child = first.policy.mounts.as_ref().unwrap()[1].plan;
+    first.policy.targets.insert(child, Id::from_bytes([9; 32]));
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let batch = core.tick_composed(0.).unwrap();
+    let shown: Vec<_> = (batch.children.iter())
+        .filter_map(|command| match command {
+            Command::MountSlot { instance, .. } => {
+                let place = core.locate(&InstanceRef::Explicit(*instance)).unwrap();
+                Some((place.plan == child, place.instance[0], place.path.len()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [(false, 4, 1), (true, 9, 0), (true, 9, 0)]);
+}
+
 /// T-CLIENT-40. The text stands in the slot only while no window does.
 #[test]
 fn a_member_without_a_window_shows_a_text_until_it_has_one() {

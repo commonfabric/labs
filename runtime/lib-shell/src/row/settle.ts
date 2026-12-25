@@ -46,9 +46,10 @@ async function settled<T>(
  * event ID, so the event commits at most once. Throws if the server is still
  * too busy to look up what the event needs once the budget is spent.
  *
- * An event is unsettled if the server was busy or could not read an instance
- * on another server in time. A `refused` receipt is final even where its
- * reason is `unavailable`, because the server recorded it under the event ID.
+ * An event is unsettled if the server was busy, could not read an instance on
+ * another server in time, or cannot run the plan of the target. A `refused`
+ * receipt is final even where its reason is `unavailable`, because the server
+ * recorded it under the event ID.
  */
 export function invokeSettled(
   driver: Pick<RowDriver, "invoke">,

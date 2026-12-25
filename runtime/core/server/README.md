@@ -35,12 +35,27 @@ workflow, including `bin/cf dev --agent`, see
 Keep the seed private and stable across restarts. Operators can mount the seed
 as a secret and set `CF_SIGNING_SEED_FILE`. Startup requires it.
 
-At startup the deployment uses its key to publish the bundled Home and Proposals
-patterns with source for everyone. Its publication space has the deployment DID
-and a separate creation allowance. A changed plan starts a new release on the
-same lineage. The signed `/.well-known/cf-server` description names both
-lineages, the publisher and the space in `system_patterns`. The catalog can park
-between requests.
+At startup the deployment uses its key to publish the bundled system patterns
+Home, Proposals and Profile with source for everyone. Its publication space has
+the deployment DID and a separate creation allowance. A changed plan starts a
+new release on the same lineage. The signed `/.well-known/cf-server` description
+names the lineages, the publisher and the space in `system_patterns`. The
+catalog can park between requests.
+
+If a bundled pattern does not compile over the installed lock, or if its save is
+refused, for example because it loosens a label, the server starts anyway. The
+installed version stays installed, and people keep the version that was last
+published. If none was published yet, the server publishes the installed one.
+The log says `<name> was not updated and keeps its installed version` with the
+reason. Until a server starts that can update the pattern, `/health` returns its
+name and the rule that refused it:
+
+```json
+{ "status": "ready", "refused_updates": { "Home": "upgrade" } }
+```
+
+The start fails if a pattern without an installed version cannot be installed,
+if a release cannot be published, or if the storage or its checkpoint fails.
 
 Repeat `--creator-key FILE_OR_DID` for each named creator. The limit is eight
 spaces per named creator unless set with `--creator-limit N`. Use
@@ -381,7 +396,8 @@ first delivery, updates and resume.
 
 1. Fetch the signed description at `/.well-known/cf-server`. Check the
    deployment identity and authority. The liveness endpoint `/health` returns
-   only `{"status":"ready"}`.
+   `{"status":"ready"}`. After a refused update of a system pattern it also has
+   `refused_updates`, which maps the pattern's name to the kind of reason.
 2. Upgrade `/ws` with the `cf-row-v1` WebSocket subprotocol. Read the binary
    CRAB `challenge` and sign the module 17 opening statement for that nonce,
    deployment and authority.

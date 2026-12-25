@@ -1,34 +1,19 @@
-/** Shows above a view what became of the actions of the person. */
-export function notices(root: HTMLElement) {
-  const create = (name: string) => {
-    const element = root.ownerDocument.createElement(name);
-    element.setAttribute("role", "alert");
-    return element;
-  };
-  const refusal = create("p");
-  const unsaved: HTMLElement[] = [];
+/**
+ * Shows above a view the text that was not saved. It stays until the view
+ * closes, so that the person can copy it.
+ */
+export function unsavedNotices(root: HTMLElement) {
+  const alerts: HTMLElement[] = [];
   return {
-    /** Says why the last action was refused, until `settled` or the next one. */
-    refused(message: string) {
-      refusal.textContent = message;
-      root.prepend(refusal);
-    },
-    /** Takes the refusal away, because a later action was accepted. */
-    settled() {
-      refusal.remove();
-    },
-    /**
-     * Shows text that was not saved. It stays until the view closes, so that
-     * the person can copy it.
-     */
-    unsaved(notice: HTMLElement) {
-      const alert = create("div");
+    show(notice: HTMLElement) {
+      const alert = root.ownerDocument.createElement("div");
+      alert.setAttribute("role", "alert");
       alert.append(notice);
-      unsaved.push(alert);
+      alerts.push(alert);
       root.prepend(alert);
     },
     close() {
-      for (const element of [refusal, ...unsaved]) element.remove();
+      for (const alert of alerts) alert.remove();
     },
   };
 }
@@ -40,20 +25,25 @@ interface Report {
   hidden: boolean;
 }
 
-const reports: Report[] = [];
+let reports: Report[] = [];
 
 /** The person who mounted a view last. */
 let viewer: string | undefined;
 
-/** Shows the reports of `principal` at the end of the page, and no others. */
+/**
+ * Shows the reports of `principal` at the end of the page, and no others. A
+ * report that the application has taken off the page is forgotten.
+ */
 export function showReportsOf(
   principal: string,
   page: Pick<HTMLElement, "append"> = document.body,
 ) {
   viewer = principal;
+  reports = reports.filter(({ hidden, element }) =>
+    hidden || element.isConnected
+  );
   for (const report of reports) {
     const hidden = report.owner !== principal;
-    // The application can have removed a report that it has shown.
     if (hidden === report.hidden) continue;
     report.hidden = hidden;
     if (hidden) report.element.remove();

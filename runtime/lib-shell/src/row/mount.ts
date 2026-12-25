@@ -47,13 +47,14 @@ import {
 } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
 import { untilSaved } from "./leaving.ts";
-import { addReport, notices, showReportsOf } from "./notices.ts";
+import { addReport, showReportsOf, unsavedNotices } from "./notices.ts";
 import {
   type Deployment,
   type Recovered,
   RowSession,
   type VerifiedBuild,
 } from "./reload.ts";
+import { RefusalNotice } from "./refusal.ts";
 import { describeSettled, resolveSettled } from "./settle.ts";
 import { unsavedTexts } from "./unsaved-texts.ts";
 
@@ -219,8 +220,9 @@ export async function mountPattern(
         read: (location, signal) => files().read(location, signal),
       };
     };
-    const shown = notices(root);
-    const refused = (reason: Reason) => shown.refused(refusalMessage(reason));
+    const notice = new RefusalNotice(root, document.createElement("p"));
+    const refused = (reason: Reason) => notice.show(refusalMessage(reason));
+    const unsaved = unsavedNotices(root);
     const guests = guestSession(
       server.base,
       sub.space,
@@ -343,10 +345,12 @@ export async function mountPattern(
         issued.delete(id);
         session.drop(id);
       },
+      onInvocation: notice.made.bind(notice),
       onOutcome(outcome) {
         if (closed) return;
         view.acknowledge(outcome.clientEventId, outcome.kind);
         if (outcome.kind !== "busy") issued.delete(outcome.clientEventId);
+        notice.settle(outcome);
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
         );
@@ -354,13 +358,12 @@ export async function mountPattern(
         if (outcome.kind === "refused" || outcome.kind === "rejected") {
           refused(outcome.reason);
         } else if (outcome.kind === "committed") {
-          shown.settled();
           callbacks.onCommit?.();
         }
       },
       onUnsavedText(notice) {
         if (closed) return;
-        if (!left) return shown.unsaved(notice);
+        if (!left) return unsaved.show(notice);
         const { onUnsavedText } = callbacks;
         if (onUnsavedText) return onUnsavedText(notice);
         addReport(notice, device.principal);
@@ -420,7 +423,8 @@ export async function mountPattern(
           // A report on the page moves to the place for views that were left.
           left = true;
           const saved = drawing.leave();
-          shown.close();
+          notice.remove();
+          unsaved.close();
           provider.remove();
           departure = saved ? untilSaved(saved) : Promise.resolve();
         }
@@ -436,7 +440,8 @@ export async function mountPattern(
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
-        shown.close();
+        notice.remove();
+        unsaved.close();
         provider.remove();
         return ending;
       },
@@ -881,7 +886,7 @@ export async function mountAddress(
             }
             return;
           }
-          if (done || ending) {
+          if (done || ending || closing) {
             await active.close();
             return;
           }

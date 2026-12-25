@@ -32,8 +32,8 @@ pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
 pub use image::{
-    ConfirmedRow, RowEdit, decode_field, encode_field, materialize, session_key, storage_columns,
-    update_rows, valid_input,
+    ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
+    storage_columns, update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
 
@@ -1383,16 +1383,28 @@ impl BrowserCore {
         })
     }
 
+    /// The instance that gets the events of a painted template, and the nested
+    /// patterns of that instance around it. A child that is installed on its own
+    /// keeps its state in its own instance, and not in the one that shows it.
+    fn receiver<'a>(&'a self, place: &slots::Occurrence<'a>) -> (&'a [u8], &'a [Step]) {
+        let targets = &self.snapshots[&place.subscription].policy.targets;
+        match targets.get(&place.plan) {
+            Some(target) if !matches!(place.owner, slots::Owner::Page) => (target.as_bytes(), &[]),
+            _ => (place.instance, place.path),
+        }
+    }
+
     /// The address of a template that the page shows now, as a press on it
     /// would use it.
     pub fn locate(&self, painted: &InstanceRef) -> Option<Location<'_>> {
         let place = self.occurrence(painted, self.baselines)?;
         let (plan, template) = (place.plan, place.template);
+        let (instance, path) = self.receiver(&place);
         Some(Location {
             subscription: place.subscription,
             space: &self.snapshots[&place.subscription].request.space,
-            instance: place.instance,
-            path: place.path,
+            instance,
+            path,
             plan,
             view: self.plans.get(&plan)?.verified().templates[&template].view,
             template,
