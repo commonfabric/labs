@@ -1620,9 +1620,9 @@ async fn a_call_keeps_the_boards_label_if_a_row_of_the_view_has_it() {
         .replace(
             "saved:Default<number,5>};",
             r#"saved:Default<number,5>;note:PerSession<Default<string,"">>;
-                log:Default<{n:Confidential<number,readonly [
+                log:Confidential<Default<{n:number}[],[]>,readonly [
                     {type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}
-                ]>}[],[]>};"#,
+                ]>};"#,
         )
         .replace(
             "const reset =",
@@ -1632,8 +1632,8 @@ async fn a_call_keeps_the_boards_label_if_a_row_of_the_view_has_it() {
             });
             const addSumAndNote = handler<void,State>((_,s)=>{
                 if (s.board===undefined) throw new Error("Not connected.");
-                s.board.add({by:s.board.n+s.saved});
                 s.note="Sent";
+                s.board.add({by:s.board.n+s.saved});
             });
             const logShown = handler<void,State>((_,s)=>{
                 if (s.board===undefined) throw new Error("Not connected.");
