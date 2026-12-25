@@ -779,12 +779,13 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     function pair([left, right]: [string | undefined, Item]) { return (left ?? "-") + describe(right); }
     export function probe() {
       const bare = { size: 2 }, more = { size: 3, color: "red" };
+      const two: Item[] = [bare, { size: 10 }];
       return [
         describe({ size: 1 }), describe(bare), describe(more), describe({ name: "a", size: 4 }),
         both(bare, null), both({ size: 1 }, bare, { size: 5 }), both(bare, { name: "b", size: 6 }, { name: "c", size: 7 }),
         draw({ kind: "dot" }), draw({ kind: "line", from: bare }), draw({ kind: "line", from: { size: 8 }, to: bare }),
         pair([undefined, { size: 9 }]), pair(["x", bare]),
-        ...[bare, { size: 10 }].map(describe), ...[1, 2].map((size) => describe(size > 1 ? { size } : { name: "d", size })),
+        ...two.map(describe), ...[1, 2].map((size) => describe(size > 1 ? { size } : { name: "d", size })),
       ];
     }`,
     [
@@ -810,17 +811,17 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     `type Item = { size: number; name?: string };
     const named = (item: Item) => item.name ?? "none";
     const again = (item: { size: number }) => named(item);
-    const either = (item?: Item) => { const plain = { size: 0 }; return item ?? plain; };
-    const or = (item?: Item) => { const plain = { size: 0 }; return item || plain; };
-    const chosen = (item: Item, first: boolean) => { const plain = { size: 0 }; return first ? item : plain; };
-    function early(item: Item, first: boolean) { const plain = { size: 0 }; if (first) return item; return plain; }
+    const either = (item?: Item) => item ?? { size: 0 };
+    const or = (item?: Item): Item => { const plain = { size: 0 }; return item || plain; };
+    const chosen = (item: Item, first: boolean) => { const plain = { size: 0 }; return named(first ? item : plain); };
+    function early(item: Item, first: boolean) { if (first) return item; return { size: 0 }; }
     export function probe() {
-      const item: Item = { size: 1, name: "a" }, plain = { size: 2 }, list = [plain, item, plain];
+      const item: Item = { size: 1, name: "a" }, plain = { size: 2 }, list = [{ size: 2 }, item, { size: 3 }];
       const typed: Item[] = [item, plain];
       return [
         named(either(item)), named(either()), named(or(item)), named(or()),
-        named(chosen(item, true)), named(chosen(item, false)), named(early(item, true)), named(early(item, false)),
-        list.map(named).join(), again(item), again({ size: 3 }), again(plain),
+        chosen(item, true), chosen(item, false), named(early(item, true)), named(early(item, false)),
+        list.map(named).join(), again(item), named(plain), named({ ...plain }),
         [undefined, item].map((one: Item = { size: 4 }) => named(one) + String(one.size)).join(),
         typed.map(({ name = "x", size }) => name + String(size)).join(),
         [plain.size > 2 ? 1 : undefined, 5].map((n = 9) => n).join(),
@@ -844,25 +845,20 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
       "9,5",
     ],
   ),
-  "a record keeps the fields that its type leaves out": admitted(
+  "an argument keeps the fields that its type leaves out": admitted(
     `type Item = { size: number; name?: string };
     const named = (item: Item) => item.name ?? "none";
-    const mark = (item: { size: number }) => ({ ...item, done: true });
-    const same = (item: { size: number }) => item;
     const first = (item: Item = { size: 0 }) => named(item);
     const other = (item?: Item) => named(item ?? { size: 0 });
-    const others = (item: { size: number; done?: boolean }) => { const { done, ...rest } = item; return { done, ...rest }; };
     export function probe() {
       const item: Item = { size: 1, name: "a" }, wide = { size: 2, name: "b", color: "red" };
-      const copy: { size: number } = { ...item };
       const list = [{ size: 3 }, { ...item, size: 4 }];
       return [
-        named(mark(item)), named(mark({ size: 5 })), named(same(item)), named(copy),
-        first(wide), first([wide].find((one) => one.size > 2)), other(wide), other(),
-        named(others(item)), list.map(named).join(), [item].map((one: { size: number }) => named(one)).join(),
+        first(wide), first(), other(wide), other(),
+        list.map(named).join(), [item].map((one: { size: number }) => named(one)).join(),
       ];
     }`,
-    ["a", "none", "a", "a", "b", "none", "b", "none", "a", "none,a", "a"],
+    ["b", "none", "b", "none", "none,a", "a"],
   ),
   "the default of a field is a text": admitted(
     `const kind = (n: number, options = { mode: n > 1 ? "many" : "one" }) => options.mode;

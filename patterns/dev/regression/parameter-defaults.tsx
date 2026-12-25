@@ -3,7 +3,10 @@
 /** @jsxImportSource @commonfabric/pattern-language */
 /** @jsxImportSourceTypes @commonfabric/pattern-language */
 
-/** Default values in the parameters of handlers, helpers and row callbacks. */
+/**
+ * Default values in the parameters of handlers, helpers and row callbacks, and
+ * records that leave out an optional field.
+ */
 
 import {
   type Default,
@@ -58,6 +61,35 @@ const issue = handler<void, State>((_, s) => {
   s.tickets = `${own.join(" ")} ${ticket(s, 0)}`;
 });
 
+function fields({ title, size }: Item): string {
+  return `${title} ${size === undefined ? "none" : size}`;
+}
+
+function early(item: Item, now: boolean) {
+  if (now) return { title: "early" };
+  return item;
+}
+
+/** Reads both fields of records that are written without a size. */
+function completed(): string[] {
+  const full: Item = { title: "full", size: 4 };
+  const bare = { title: "bare" };
+  const list = [{ title: "listed" }, full];
+  const absent = list.find(({ title }) => title === "absent");
+  const many = list.length > 1;
+  return [
+    fields(bare),
+    fields(many ? { title: "chosen" } : full),
+    fields(many ? full : { title: "chosen" }),
+    fields(many ? bare : full),
+    fields(absent ?? { title: "other" }),
+    fields(absent ?? bare),
+    list.map(fields).join(", "),
+    fields(early(full, many)),
+    fields(early(full, !many)),
+  ];
+}
+
 /** A size that is left out counts as ten everywhere. */
 export default pattern((s: PatternState<State>) => ({
   [TITLE]: "Sizes",
@@ -67,6 +99,7 @@ export default pattern((s: PatternState<State>) => ({
   shown: s.items.filter(({ size = 10 }) => size === 10).length,
   tens: s.tens,
   tickets: s.tickets,
+  completed: completed(),
   add: add(s),
   count: count(s),
   issue: issue(s),

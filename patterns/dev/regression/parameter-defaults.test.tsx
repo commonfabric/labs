@@ -22,3 +22,22 @@ export const absent = test("a default stands for what is absent", (t) => {
     ada.sees(app.tickets, "#2/2 #3/3 #4/4 #0"),
   ];
 });
+
+/** A record keeps each field that it has, and lacks only the others. */
+export const completed = test("a record leaves out an optional field", (t) => {
+  const ada = t.owner("Ada");
+  const app = ParameterDefaults({});
+  return [
+    ada.sees(app.completed, [
+      "bare none",
+      "chosen none",
+      "full 4",
+      "bare none",
+      "other none",
+      "bare none",
+      "listed none, full 4",
+      "early none",
+      "full 4",
+    ]),
+  ];
+});
