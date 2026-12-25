@@ -1,7 +1,4 @@
-import {
-  deviceKeys,
-  savedDevice,
-} from "../../lib-shell/test/device.fixture.ts";
+import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
 
@@ -17,7 +14,6 @@ import {
   RowUnavailable,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
-import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
   coseToBeSigned,
@@ -270,7 +266,7 @@ async function endedPage(
     BigInt(Date.now() + 30 * 86_400_000),
     () => Promise.resolve(),
   );
-  const stored = await binaryRecords(storage).readAll(deviceKeys);
+  const device = await savedDevice(storage);
   const url = "https://shell.invalid/" + new SigningKey().did;
   const page = browser(url);
   const description = {
@@ -327,7 +323,7 @@ async function endedPage(
           page.body.children.find((c) => c.className === "row-interruption") ||
         null,
     },
-    indexedDB: recordStore(new Map(deviceKeys.map((k, i) => [k, stored[i]]))),
+    indexedDB: recordStore(new Map([["cf.row.device.v1", device]])),
     localStorage: storage,
     fetch: () => {
       discoveries++;
