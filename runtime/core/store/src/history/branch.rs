@@ -17,7 +17,10 @@ use crate::{
     labels::{self, ConsumedClaim, LabelStore, PolicyKey, PolicySet},
     log::{self, EventOutcome, LoggedEvent, PriorRowChange, RebuiltState, RefusalReason},
     members::Role,
-    schema::{RelationKey, outcome::ReasonClass},
+    schema::{
+        RelationKey,
+        outcome::{ReasonClass, Unsupported},
+    },
     sequencer::{EventOverlay, QueuedEvent, RowId},
     space::Provenance,
 };
@@ -579,14 +582,15 @@ impl Branch {
         self.append(store, |_| Ok(Entry::Policy(bytes)))
     }
 
-    /// Records one trusted executor decision. Authority changes require a
-    /// separate live turn. Only accepted rows and unsent effects survive.
+    /// Records one trusted executor decision and returns the outcome for the
+    /// sender. Authority changes require a separate live turn. Only accepted
+    /// rows and unsent effects survive.
     pub fn record(
         &mut self,
         store: &mut Store,
         event: QueuedEvent,
         overlay: EventOverlay,
-    ) -> Result<()> {
+    ) -> Result<EventOutcome> {
         self.record_with_signer(store, event, overlay, None, None)
     }
 
@@ -598,7 +602,7 @@ impl Branch {
         mut overlay: EventOverlay,
         signed: Option<crate::signers::SignedBy>,
         provenance: Option<Provenance>,
-    ) -> Result<()> {
+    ) -> Result<EventOutcome> {
         let actor = PrincipalId(event.principal);
         authorize(store, actor, Role::Writer)?;
         let mut policy = self.policy(store, actor)?;
@@ -634,10 +638,15 @@ impl Branch {
             let rows = writes
                 .iter()
                 .filter_map(|(&(relation, _), row)| Some((relation, row.as_ref()?)));
-            if !policy.failures.is_empty() || store.read(|s| s.holds_foreign_file(rows, []))? {
-                overlay
-                    .commit_decision
-                    .refuse(RefusalReason::class(ReasonClass::Policy));
+            let refusal = if !policy.failures.is_empty() {
+                Some(ReasonClass::Policy)
+            } else if store.read(|s| s.holds_foreign_file(rows, []))? {
+                Some(ReasonClass::Unsupported(Unsupported::File))
+            } else {
+                None
+            };
+            if let Some(class) = refusal {
+                overlay.commit_decision.refuse(RefusalReason::class(class));
                 writes.clear();
                 overlay.outbox.clear();
             }
@@ -656,6 +665,8 @@ impl Branch {
                     }),
             );
         }
+        let decision = overlay.commit_decision;
+        let recorded = decision.recorded().unwrap_or_else(|| decision.clone());
         self.append(store, |writer| {
             // A complete prior image against absence is a self-contained overlay
             // entry. Capture retains its blobs under the branch log's ownership.
@@ -663,7 +674,7 @@ impl Branch {
                 .into_iter()
                 .map(|((relation, id), row)| log::capture(writer, relation, id, row, None))
                 .collect::<binding::Result<_>>()?;
-            let mut event = event.into_logged(overlay.commit_decision);
+            let mut event = event.into_logged(recorded);
             if let Some(proof) = signed {
                 event.signer_id = Some(crate::signers::intern(writer, &proof.key)?);
                 event.signature = Some(proof.signature);
@@ -678,7 +689,8 @@ impl Branch {
                 changes,
                 effects,
             })
-        })
+        })?;
+        Ok(decision)
     }
 }
 
@@ -778,7 +790,7 @@ pub fn merge_branch(
         let outcome = if role(store, PrincipalId(event.principal))?.is_some_and(Role::can_write) {
             execute(store, event)?
         } else {
-            EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+            EventOutcome::Refused(RefusalReason::class(ReasonClass::Role(Role::Writer)))
         };
         report.outcomes.push((event.ingress, outcome));
     }
@@ -841,7 +853,8 @@ impl binding::Writer<'_> {
         outcome: &EventOutcome,
     ) -> binding::Result<()> {
         self.record_space_change(|| {
-            crate::space::replay::Mutation::Merge(id, step, outcome.clone())
+            let recorded = outcome.recorded().unwrap_or_else(|| outcome.clone());
+            crate::space::replay::Mutation::Merge(id, step, recorded)
         });
         self.write_op(|db| {
             if db.execute(

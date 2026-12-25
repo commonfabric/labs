@@ -50,6 +50,7 @@ mod effects;
 mod facts;
 mod flows;
 mod imports;
+pub(crate) use imports::StoredTypes;
 mod member_query;
 pub use member_query::{MemberColumn, MemberQuery, MemberResult, Translation};
 mod lookup;

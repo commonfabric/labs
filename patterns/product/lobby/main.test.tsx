@@ -30,7 +30,7 @@ export const arrivals =
         isAdmin: true,
       }]),
       r.lacks(button("Join lobby", l)),
-      r.sends(l.join, { name: "Reader" }).refused("policy"),
+      r.sends(l.join, { name: "Reader" }).refused("role"),
       b.presses(button("Leave lobby", l)),
       a.sees(l.joined, true),
       b.sees(l.joined, false),
@@ -73,7 +73,7 @@ export const policy =
       b.sends(l.setEveryoneIsAdmin, { everyoneIsAdmin: true }).refused(
         "handler",
       ),
-      b.sends(l.reopen, undefined).refused("policy"),
+      b.sends(l.reopen, undefined).refused("role"),
       a.sends(l.reopen, undefined).refused("policy"),
       a.sends(
         l.toggleParticipantAdmin,
