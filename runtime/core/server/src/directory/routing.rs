@@ -12727,10 +12727,10 @@ import {{handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default
 type Mine = readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}];
 type Private = Confidential<Default<Text,"">,Mine>;
 interface Item {{ name: Confidential<string,Mine> }}
-interface PageState {{ a: {text}; items: Default<Item[],[]> }}
+interface PageState {{ title: Default<string,"Page">; a: {text}; items: Default<Item[],[]> }}
 const fill = handler<{{value:string}},PageState>(({{value}},s)=>{{{fill}}});
 export const Page = pattern((s: PatternState<PageState>) => ({{
-    fill: fill(s),
+    fill: fill(s), title: s.title,
     [UI]: <div><cf-code-editor $value={{s.a}}/>{{s.items.map(item => <p>{{item.name}}</p>)}}</div>
 }}));
 "#
