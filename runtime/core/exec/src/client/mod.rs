@@ -481,6 +481,8 @@ pub struct BrowserCore {
     /// The bound that refused the last delivery or paint, where the viewer
     /// may learn it.
     limit: Option<(&'static str, u64)>,
+    /// Whether the last delivery held a plan that this core does not admit.
+    unreadable: bool,
 }
 
 impl BrowserCore {
@@ -493,14 +495,22 @@ impl BrowserCore {
         self.limit.take()
     }
 
+    /// Whether the last call failed because this core does not admit a plan that
+    /// the server sent. A newer core may know what the plan contains.
+    pub fn take_unreadable_plan(&mut self) -> bool {
+        std::mem::take(&mut self.unreadable)
+    }
+
     fn install_plans(
         &mut self,
         plans: &mut PlanMap<PlanHash, Rc<InstalledPlan>>,
         incoming: Vec<PlanBytes>,
     ) -> Result<(), Refusal> {
         let result = install_plans(plans, incoming);
-        if result == Err(Refusal::Limit) {
-            self.limit = Some(("plans", MAX_PLANS as u64));
+        match result {
+            Err(Refusal::Limit) => self.limit = Some(("plans", MAX_PLANS as u64)),
+            Err(_) => self.unreadable = true,
+            Ok(()) => {}
         }
         result
     }
@@ -3050,7 +3060,8 @@ impl BrowserCore {
                         }
                         result.include_fields(fields.values().flatten());
                     }
-                    views::Edit::Remove(_) | views::Edit::Place { .. } => {}
+                    views::Edit::Reason(_) | views::Edit::Remove(_) | views::Edit::Place { .. } => {
+                    }
                 }
             }
         }

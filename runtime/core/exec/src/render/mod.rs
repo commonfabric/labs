@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 
-use crate::{Datum, Refusal, Value, eval::OutputRow};
+use crate::{Datum, Refusal, Value, availability::Outcome, eval::OutputRow};
 
 /// A mounted instance or the implicit instance of an active region.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -82,6 +82,11 @@ pub enum Change {
         from: Id,
         to: Id,
     },
+    /// Shows why the list has no items, or that it has items again.
+    ListReason {
+        list: ListRef,
+        reason: Option<UnavailableReason>,
+    },
     Refused {
         event: Option<Vec<u8>>,
     },
@@ -123,6 +128,8 @@ pub(crate) struct Node {
     leaf_cost: usize,
     regions: Vec<(Option<u32>, Option<Node>)>,
     lists: Vec<Vec<(Id, Node)>>,
+    /// For each of `lists`, why it could not be computed.
+    reasons: Vec<Option<UnavailableReason>>,
     slots: Vec<Slot>,
 }
 
@@ -254,7 +261,8 @@ impl Scene {
     }
 }
 
-type ReadView<'a> = dyn FnMut(ViewId, Option<&Window>) -> Result<Vec<OutputRow>, Refusal> + 'a;
+type ReadView<'a> =
+    dyn FnMut(ViewId, Option<&Window>) -> Result<Outcome<Vec<OutputRow>>, Refusal> + 'a;
 type ShowHole<'a> =
     dyn FnMut(TemplateId, HoleId, Target, &Datum) -> Result<Option<Datum>, Refusal> + 'a;
 
@@ -374,6 +382,7 @@ impl Builder<'_, '_, '_> {
             leaf_cost: leaf.map_or(0, |m| m.leaf_cost),
             regions: Vec::new(),
             lists: Vec::new(),
+            reasons: Vec::new(),
             slots: Vec::new(),
         };
         let targets = &self.targets[&id];
@@ -470,7 +479,10 @@ impl Builder<'_, '_, '_> {
             TemplateNode::List {
                 view, window, item, ..
             } => {
-                let rows = (self.read)(*view, Some(window))?;
+                let (rows, reason) = match (self.read)(*view, Some(window))? {
+                    Ok(rows) => (rows, None),
+                    Err(failure) => (Vec::new(), Some((&failure.reason).into())),
+                };
                 let mut list = Vec::with_capacity(rows.len());
                 let mut seen = crate::Positions::default();
                 let old = previous.and_then(|m| m.lists.get(node.lists.len()));
@@ -492,6 +504,7 @@ impl Builder<'_, '_, '_> {
                     list.push((row.id, self.node(*item, Some(row), depth + 1, prior)?));
                 }
                 node.lists.push(list);
+                node.reasons.push(reason);
             }
             TemplateNode::Application { sub_plan, bindings } => {
                 let key = (node.template, node.slots.len());
@@ -767,7 +780,7 @@ mod tests {
                 fixture::VIEW,
                 &[],
                 previous,
-                &mut |_, _| Ok(rows.clone()),
+                &mut |_, _| Ok(Ok(rows.clone())),
                 &mut |_, _, _, v| Ok(allowed.then(|| v.clone())),
             )
             .unwrap();

@@ -97,6 +97,20 @@ impl Frame {
     }
 }
 
+/// The object and the field that `e` reads, as in `s.mine.items` or
+/// `s.mine?.items`.
+fn member_of<'e, 'a>(e: &'e Expression<'a>) -> Option<(&'e Expression<'a>, &'e str)> {
+    let member = match e.get_inner_expression() {
+        Expression::StaticMemberExpression(member) => member,
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::StaticMemberExpression(member) => member,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((&member.object, &member.property.name))
+}
+
 impl<'a> Lower<'a, '_> {
     pub(in crate::lower) fn presence_query(
         &mut self,
@@ -1880,6 +1894,80 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
+    /// What to write instead of listing `e` in this place, if `e` is a list of an
+    /// instance, or gives an empty list where that is absent. `None` for an
+    /// instance that a call gives, such as a part, because a page cannot pass
+    /// that to a pattern.
+    fn list_of_instance(&self, file: &str, e: &'a Expression<'a>) -> Option<String> {
+        let empty = |e: &Expression| matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
+        let mut test = None;
+        let list = match e.get_inner_expression() {
+            Expression::LogicalExpression(either)
+                if either.operator.as_str() != "&&" && empty(&either.right) =>
+            {
+                either.left.get_inner_expression()
+            }
+            Expression::ConditionalExpression(c) if empty(&c.alternate) => {
+                test = Some(&c.test);
+                c.consequent.get_inner_expression()
+            }
+            Expression::ConditionalExpression(c) if empty(&c.consequent) => {
+                test = Some(&c.test);
+                c.alternate.get_inner_expression()
+            }
+            e => e,
+        };
+        let (object, list) = member_of(list)?;
+        let instance = object.get_inner_expression().span();
+        let checked = self.graph.checked(file, instance).ok()?.present();
+        let Ty::Instance(_) = &checked else {
+            return None;
+        };
+        let named = std::iter::successors(Some(object), |e| Some(member_of(e)?.0)).last()?;
+        if !matches!(named.get_inner_expression(), Expression::Identifier(_))
+            || matches!(
+                self.list_initializer(file, object),
+                Expression::CallExpression(_)
+            )
+        {
+            return None;
+        }
+        let text = |span: Span| {
+            let source = self.graph.sources[file].program.source_text;
+            source.get(span.start as usize..span.end as usize)
+        };
+        let instance = text(instance)?;
+        // The advice repeats a test for an absent instance and no other one.
+        if let Some(test) = test {
+            let named = |e: &Expression| text(e.get_inner_expression().span()) == Some(instance);
+            let absent = |e: &Expression| match e.get_inner_expression() {
+                Expression::NullLiteral(_) => true,
+                Expression::Identifier(id) => id.name == "undefined",
+                _ => false,
+            };
+            let presence = match test.get_inner_expression() {
+                Expression::BinaryExpression(b) => {
+                    named(&b.left) && absent(&b.right) || absent(&b.left) && named(&b.right)
+                }
+                _ => named(test),
+            };
+            if !presence {
+                return None;
+            }
+        }
+        let guard = match checked.fields()?.get(list)?.ty {
+            Ty::Optional(_) | Ty::Nullable(_) => format!("topic.{list} && "),
+            _ => String::new(),
+        };
+        Some(format!(
+            "A page cannot list `{list}` of the instance `{instance}` in this place. Put the list \
+             into a pattern that takes the instance as its argument, as in \
+             `<Items topic={{{instance}}} />` with `const Items = pattern(({{ topic }}: \
+             PatternState<{{ topic: Topic }}>) => ({{ [UI]: <ul>{{{guard}topic.{list}.map(…)}}</ul> \
+             }}))`. If the instance can be absent, write `{instance} && ` before `<Items`"
+        ))
+    }
+
     // Keep the query site through aliases. A constant can be declared far
     // from the map that needs row identity.
     fn list_source(
@@ -2048,6 +2136,9 @@ impl<'a> Lower<'a, '_> {
             return self.union(pipe, &file, sources, e.span());
         }
         let Expression::CallExpression(c) = e.get_inner_expression() else {
+            if let Some(message) = self.list_of_instance(&file, e) {
+                return Err(self.plan_error(&file, e.span(), message));
+            }
             return Err(self.plan_error(&file, site, "expected a list pipeline"));
         };
         let args = c
@@ -2547,15 +2638,21 @@ impl<'a> Lower<'a, '_> {
         if let Expression::ConditionalExpression(branch) = source.get_inner_expression() {
             let ids = [0, 1]
                 .map(|i| TemplateId(self.lock.templates.active[&format!("{path}/{i}/region")]));
-            return self.branch_template(f, p, &branch.test, ids, |this, inner, arm, i| {
-                this.list_arm(
-                    inner,
-                    arm,
-                    c,
-                    [&branch.alternate, &branch.consequent][i],
-                    &format!("{path}/{i}"),
-                )
-            });
+            return self.branch_template(
+                f,
+                p,
+                (&branch.test, false),
+                ids,
+                |this, inner, arm, i, _| {
+                    this.list_arm(
+                        inner,
+                        arm,
+                        c,
+                        [&branch.alternate, &branch.consequent][i],
+                        &format!("{path}/{i}"),
+                    )
+                },
+            );
         }
         let view = ViewId(self.lock.views.active[path]);
         let template = TemplateId(self.lock.templates.active[path]);

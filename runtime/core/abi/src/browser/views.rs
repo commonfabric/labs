@@ -39,6 +39,10 @@ pub(crate) fn write(
                     out.byte(3)?;
                     label(out, v)?;
                 }
+                Edit::Reason(reason) => {
+                    out.byte(5)?;
+                    super::optional_reason(out, *reason)?;
+                }
                 Edit::Remove(id) => {
                     out.byte(0)?;
                     out.bytes(id.as_bytes())?;
@@ -386,6 +390,20 @@ fn a_field_carries_a_reason_and_one_label_instead_of_a_value() {
             write(&mut out, &changes(labels), &Label::clone).unwrap();
             assert!(read(&mut Reader::payload(&out.finish())).is_err());
         }
+    }
+}
+
+#[test]
+fn a_list_gets_a_reason_and_loses_it_again() {
+    for reason in [
+        None,
+        Some(UnavailableReason::Pending),
+        Some(UnavailableReason::Error),
+    ] {
+        let sent = Changes::from([((ViewId(1), 0), vec![Edit::Reason(reason)])]);
+        let mut out = Writer::payload();
+        write(&mut out, &sent, &Label::clone).unwrap();
+        assert_eq!(read(&mut Reader::payload(&out.finish())).unwrap(), sent);
     }
 }
 

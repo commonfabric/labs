@@ -41,7 +41,7 @@ fn refused_style(
 ) -> Option<String> {
     let rows = |view: ViewId, slot| {
         let output = delivered.get(&(plan.views[&view].query, slot));
-        output.into_iter().flat_map(|output| &output.rows)
+        output.into_iter().flatten().flat_map(|output| &output.rows)
     };
     let root = plan.views[&view].template?;
     let mut shown: Vec<_> = rows(view, 0).map(|row| (row, root)).collect();
@@ -848,6 +848,7 @@ impl Runner<'_> {
         let query = self.instances[index].plan.verified().views[&view].query;
         projection
             .remove(&(query, 0))
+            .and_then(|delivered| delivered.ok())
             .map(|output| (output, snapshot))
             .ok_or_else(|| "missing delivered view".into())
     }
@@ -950,7 +951,7 @@ impl Runner<'_> {
             existence: self.labels.public(),
         };
         let mut image = views::Image::new();
-        let mut counters = Default::default();
+        let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
         let mut read = |id: ViewId, window: Option<&Window>| {
             let slot = window
                 .map(|w| views::window_id(&plan, w))
@@ -975,19 +976,32 @@ impl Runner<'_> {
                 }
             }
             evaluator.query_bindings = Some(&inputs);
-            let mut output =
-                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters)?;
-            if let Some(window) = window {
-                output = evaluator.template_window(
-                    query,
-                    window,
-                    &args,
-                    &output,
-                    &mut self.labels,
-                    FUEL,
-                    &mut counters,
-                )?;
-            }
+            let output =
+                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters);
+            let mut output = if let Some(window) = window {
+                let output = output.and_then(|rows| {
+                    evaluator.template_window(
+                        query,
+                        window,
+                        &args,
+                        &rows,
+                        &mut self.labels,
+                        FUEL,
+                        &mut counters,
+                    )
+                });
+                let readers = [snap.session.clearance(), &snap.display];
+                match counters.listed(output, readers, &mut self.labels)? {
+                    Ok(output) => output,
+                    Err(failure) => {
+                        let failed = views::Output::failed(&failure, &self.labels)?;
+                        image.insert((id, slot), failed);
+                        return Ok(Err(failure));
+                    }
+                }
+            } else {
+                output?
+            };
             for row in &mut output.rows {
                 value::normalize_fields(
                     &plan,
@@ -998,7 +1012,7 @@ impl Runner<'_> {
             }
             let packed = views::pack(&evaluator, &snap.display, id, &output, &mut self.labels)?;
             image.insert((id, slot), packed);
-            Ok(output.rows)
+            Ok(Ok(output.rows))
         };
         if plan.views[&view].template.is_some() {
             let request = client::BrowserSubscription {
@@ -1028,7 +1042,9 @@ impl Runner<'_> {
                 });
             }
         } else {
-            read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
+            read(view, None)
+                .map(drop)
+                .map_err(|e| format!("query refused: {e:?}"))?;
         }
         views::restore(&plan, &image, &mut self.labels).map_err(debug)
     }

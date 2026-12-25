@@ -107,6 +107,7 @@ impl Requirements {
                     | "live-edits"
                     | "restore-gap"
                     | "mount-reuse"
+                    | "list-reason"
                     | RELEASE_SESSION
                     | TAB_LIST_CHANGES
             )
@@ -491,6 +492,7 @@ impl Deployment {
         let live_edits = supports("live-edits");
         let restore_gap = supports("restore-gap");
         let mount_reuse = supports("mount-reuse");
+        let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
         let tab_list_changes = supports(TAB_LIST_CHANGES);
         let mut requirements = Requirements {
@@ -590,6 +592,7 @@ impl Deployment {
             live_edits,
             restore_gap,
             mount_reuse,
+            list_reason,
             tab_list_changes,
             release_session,
             interaction,
@@ -784,6 +787,7 @@ impl Deployment {
             live_edits: false,
             restore_gap: false,
             mount_reuse: false,
+            list_reason: false,
             tab_list_changes: false,
             release_session: false,
             interaction,
@@ -812,6 +816,8 @@ pub(crate) struct Lease {
     pub live_edits: bool,
     pub restore_gap: bool,
     pub mount_reuse: bool,
+    /// The page can show why a list has no rows.
+    pub list_reason: bool,
     pub tab_list_changes: bool,
     pub release_session: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
