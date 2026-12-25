@@ -17,12 +17,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [new lists, pages, engine]
+        check: [unit tests, places, clippy]
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 67bbc7dd4d65509fe2a13dec1e70d66a0a779182
+          ref: dedc7bb981027106ea288b56940f536fab584f31
           fetch-depth: 0
           persist-credentials: false
       - name: ♻️ Restore the runtime's Rust dependencies
