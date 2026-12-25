@@ -557,7 +557,10 @@ export class DeviceIdentity {
     );
   }
 
-  /** Issues a signed open and checks the reply against its client nonce. */
+  /**
+   * Issues a signed open and checks the reply against its client nonce.
+   * `started` is when the challenge arrived, on the page's clock.
+   */
   async open(
     server: URL,
     identity: string,
@@ -565,6 +568,7 @@ export class DeviceIdentity {
     core?: CoreSupport,
     understands: readonly Feature[] = ["base"],
     homeRoot?: string,
+    started = performance.now(),
   ) {
     if (identity !== challenge.identity || !parseDid(identity)) {
       throw new Error("Unexpected deployment");
@@ -572,7 +576,6 @@ export class DeviceIdentity {
     if (identity !== this.#server) {
       throw new Error("The device delegation is for another server");
     }
-    const started = performance.now();
     const serverTime = challenge.time;
     const clientNonce = crypto.getRandomValues(new Uint8Array(16));
     const expectedPrincipal = this.principal;

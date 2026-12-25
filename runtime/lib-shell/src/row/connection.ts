@@ -17,6 +17,7 @@ import {
 
 import { browserSupport } from "../../../client/src/boot/manifest.ts";
 import { EngineSession } from "../../../client/src/driver/engine.ts";
+import { arrivedAt } from "../../../client/src/host/session-sockets.ts";
 import { directorySocket } from "../../../client/src/host/transport.ts";
 import {
   encodeDelegation,
@@ -96,7 +97,7 @@ export async function connectDevice(
         challenged = true;
         if (!message.offers.includes("first-view")) firstView = undefined;
         serverTime = message.time;
-        started = performance.now();
+        started = arrivedAt(socket);
         device.open(
           base,
           identity,
@@ -104,6 +105,7 @@ export async function connectDevice(
           browserSupport,
           firstView ? ["base", "presence", "first-view"] : ["base", "presence"],
           homeRoot,
+          started,
         ).then((made) => {
           if (socket.readyState !== WebSocket.OPEN) return;
           proof = made;
