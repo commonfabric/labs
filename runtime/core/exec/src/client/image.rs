@@ -1260,10 +1260,17 @@ pub fn optional_targets(
     relation: RelationId,
 ) -> std::collections::BTreeSet<RelationId> {
     let fields = plan.relations[&relation].fields.values();
-    let types = fields.flat_map(|field| optional_references(plan, &field.ty));
-    types
-        .flat_map(|row_type| homes(plan, row_type).map(|(id, _)| id))
-        .collect()
+    let targets = fields.flat_map(|field| optional_field_targets(plan, &field.ty));
+    targets.collect()
+}
+
+/// The same for an optional reference in one field.
+pub fn optional_field_targets(
+    plan: &ExecutablePlan,
+    field: &FieldType,
+) -> impl Iterator<Item = RelationId> {
+    let types = optional_references(plan, field).into_iter();
+    types.flat_map(|row_type| homes(plan, row_type).map(|(id, _)| id))
 }
 
 /// Whether the members of a role may know of a row of the relation.

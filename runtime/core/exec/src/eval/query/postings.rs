@@ -393,7 +393,7 @@ impl Read<'_, '_> {
                 },
             }));
         }
-        if functions.is_some_and(|f| f.selects_absent(&parts)) {
+        if functions.is_some_and(|f| f.selects_absent(&parts, self.evaluator.world)) {
             return match page {
                 Some(_) => Ok(None),
                 None => scan(self),

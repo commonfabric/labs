@@ -280,12 +280,16 @@ impl Read<'_> {
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
         let pos = self.root.positions();
         let last = |batches: &BTreeMap<_, u64>, r| batches.get(&key(plan, r)).copied();
+        // An optional reference depends on whether its row is there, and not on
+        // the fields of that row.
+        let reshaped = |targets: Option<&BTreeSet<RelationId>>| {
+            let targets = targets.into_iter().flatten();
+            let batches = targets.filter_map(|&r| last(self.reshaped, r));
+            batches.max().unwrap_or(0)
+        };
         let revision = |r| {
-            let named = demand.optional_targets.get(&r).into_iter().flatten();
-            // An optional reference depends on whether its row is there, and
-            // not on the fields of that row.
-            let named = named.filter_map(|&r| last(self.reshaped, r));
-            named.chain(last(self.revisions, r)).max().unwrap_or(0)
+            let own = last(self.revisions, r).unwrap_or(0);
+            own.max(reshaped(demand.optional_targets.get(&r)))
         };
         let inputs = demand::dependencies(plan, plan.views[&view].inputs.iter().cloned())
             .iter()
@@ -303,10 +307,11 @@ impl Read<'_> {
                     ViewInput::GrantPosition => self.policy.position.grants,
                     ViewInput::Binding { input } => {
                         self.policy.inputs.get(input).map_or(pos.batch, |field| {
-                            demand
+                            let own = demand
                                 .controls
                                 .get(field)
-                                .map_or_else(|| revision(field.relation), |v| v.0)
+                                .map_or_else(|| revision(field.relation), |v| v.0);
+                            own.max(reshaped(demand.optional_values.get(field)))
                         })
                     }
                     ViewInput::ThroughField { field, target } => {

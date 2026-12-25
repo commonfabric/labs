@@ -13,6 +13,8 @@ pub(super) struct Demand {
     /// The relations whose rows an optional reference in a row of another one
     /// can name. Removing such a row changes what the reference reads.
     pub optional_targets: BTreeMap<RelationId, BTreeSet<RelationId>>,
+    /// The same for the optional references in single values that a view reads.
+    pub optional_values: BTreeMap<FieldUse, BTreeSet<RelationId>>,
     pub mounted: BTreeSet<ViewId>,
     // Only a selected arm in the renderer's checked walk needs these collections.
     pub deferred: BTreeMap<ViewId, BTreeSet<RelationId>>,
@@ -656,7 +658,23 @@ impl Demand {
         })
         .collect();
         slots.retain(|(id, _)| remote.contains(id));
-        let read = remote.iter().flat_map(|id| plan.views[id].inputs.clone());
+        let read = remote
+            .iter()
+            .flat_map(|id| plan.views[id].inputs.iter().cloned());
+        let values = dependencies(plan, read.clone())
+            .into_iter()
+            .filter_map(|input| match input {
+                ViewInput::Binding { input } => policy.inputs.get(&input).cloned(),
+                _ => None,
+            });
+        let optional_values = values
+            .map(|field| {
+                let ty = &plan.relations[&field.relation].fields[&field.field].ty;
+                let targets = client::optional_field_targets(plan, ty).collect();
+                (field, targets)
+            })
+            .filter(|(_, targets): &(_, BTreeSet<_>)| !targets.is_empty())
+            .collect();
         let optional_targets = collections(plan, read)
             .into_iter()
             .map(|relation| (relation, client::optional_targets(plan, relation)))
@@ -676,6 +694,7 @@ impl Demand {
             deferred: BTreeMap::new(),
             targets,
             optional_targets,
+            optional_values,
             projected_editors,
             display_views,
             session_inputs: policy
