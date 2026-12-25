@@ -134,6 +134,50 @@ fn an_event_has_the_labels_of_the_values_in_its_key() {
     }
 }
 
+/// The answer tells that an event with this key was sent. It has the labels of
+/// the key before and after the event, also if the stored answer is public.
+#[test]
+fn the_answer_of_once_has_the_labels_of_the_values_in_its_key() {
+    for key in ["t.text", "{ rank: t.rank, text: t.text }"] {
+        let list = format!(
+            r#"{{ send, list: s.tasks.map((t) => ({{ v: once(send, {{ note: "x" }}, {key}).pending }})) }}"#
+        );
+        let mut tasks = with_secret(&list, "a");
+        let public = tasks.labels.public();
+        let sent = send(&mut tasks).unwrap();
+        for pending in [true, false] {
+            let rows = tasks.view().unwrap().rows;
+            assert_eq!(rows.len(), 4, "{key}");
+            for (at, row) in rows.iter().enumerate() {
+                let label = row.record.joined_label(&mut tasks.labels).unwrap();
+                assert_eq!(label != public, at == 1, "{key}");
+                let answer = row.fields().unwrap().values().next().unwrap();
+                assert!(
+                    matches!(*answer.value, Value::Bool(b) if b == pending),
+                    "{key}"
+                );
+            }
+            let mut rules = tasks.plan.rules.iter();
+            let sends = |rule: &RuleDef| !matches!(rule.trigger, RuleTrigger::Demand { .. });
+            let rule = *rules.find(|(_, rule)| sends(rule)).unwrap().0;
+            let answer =
+                Value::Record([(1, Datum::new(Value::Bool(false), public.clone()))].into());
+            for event in &sent.events {
+                let key = RowKey {
+                    relation: RelationId(rule.0),
+                    id: event.marker,
+                };
+                let row = Row {
+                    existence: public.clone(),
+                    fields: [(FieldId(11), Datum::new(answer.clone(), public.clone()))].into(),
+                };
+                tasks.world.partitions.insert(key.clone(), vec![1]);
+                tasks.world.rows.insert(key, row);
+            }
+        }
+    }
+}
+
 /// The same holds for the run of an agent, which also starts with a new key.
 #[test]
 fn a_run_of_an_agent_has_the_labels_of_the_values_in_its_key() {
