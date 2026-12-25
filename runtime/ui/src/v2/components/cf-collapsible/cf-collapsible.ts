@@ -40,7 +40,9 @@ export class CFCollapsible extends BaseElement {
   private _triggerSlot: HTMLSlotElement | null = null;
   private _triggerWrapperEl: HTMLElement | null = null;
   /** The triggers that take the focus only because this element lets them. */
-  readonly #tabStops = new WeakSet<EventTarget>();
+  readonly #tabStops = new Set<HTMLElement>();
+  /** Reports a control that appears in a trigger or goes away. */
+  readonly #changes = new MutationObserver(() => this.#findTabStops());
 
   constructor() {
     super();
@@ -71,12 +73,14 @@ export class CFCollapsible extends BaseElement {
     // Set up event delegation for trigger clicks
     this.addEventListener("click", this.handleClick);
     this.addEventListener("keydown", this.#handleKeydown);
+    if (this.hasUpdated) this.setupTriggerHandlers();
   }
 
   override disconnectedCallback() {
     super.disconnectedCallback();
     this.removeEventListener("click", this.handleClick);
     this.removeEventListener("keydown", this.#handleKeydown);
+    this.#changes.disconnect();
   }
 
   override firstUpdated() {
@@ -122,21 +126,50 @@ export class CFCollapsible extends BaseElement {
     for (const element of this.#triggerElements()) {
       element.setAttribute("role", "button");
       element.setAttribute("aria-controls", "collapsible-content");
-      this.#addTabStop(element);
     }
-    this.updateTriggerAttributes();
+    this.#findTabStops();
   }
 
-  /** Lets a trigger without a control of its own take the focus. */
-  async #addTabStop(trigger: HTMLElement): Promise<void> {
-    // A component shows what is inside it only after its first render.
-    if ("updateComplete" in trigger) await trigger.updateComplete;
-    if (
-      trigger.matches(focusable) || trigger.querySelector(focusable) ||
-      trigger.shadowRoot?.querySelector(focusable)
-    ) return;
-    this.#tabStops.add(trigger);
-    trigger.tabIndex = this.disabled ? -1 : 0;
+  /**
+   * Lets each trigger without a control of its own take the focus, and takes
+   * that back once a control appears in it or it leaves the slot.
+   */
+  #findTabStops = (): void => {
+    this.#changes.disconnect();
+    const triggers = this.#triggerElements();
+    for (const trigger of triggers) {
+      const own = !this.#tabStops.has(trigger) && trigger.matches(focusable);
+      if (this.#hasControl(trigger) || own) this.#removeTabStop(trigger);
+      else this.#tabStops.add(trigger);
+    }
+    for (const trigger of this.#tabStops) {
+      if (!triggers.includes(trigger)) {
+        this.#removeTabStop(trigger);
+        for (const name of ["role", "aria-expanded", "aria-controls"]) {
+          trigger.removeAttribute(name);
+        }
+      }
+    }
+    this.updateTriggerAttributes();
+  };
+
+  #removeTabStop(trigger: HTMLElement): void {
+    if (this.#tabStops.delete(trigger)) trigger.removeAttribute("tabindex");
+  }
+
+  /** Looks for a control below `root`, also in components, and watches it. */
+  #hasControl(root: Element | ShadowRoot): boolean {
+    this.#changes.observe(root, { childList: true, subtree: true });
+    let found = false;
+    const shadow = "shadowRoot" in root ? root.shadowRoot : null;
+    if (shadow) found = this.#hasControl(shadow);
+    for (const element of root.querySelectorAll("*")) {
+      if (element.matches(focusable)) found = true;
+      if (element.shadowRoot && this.#hasControl(element.shadowRoot)) {
+        found = true;
+      }
+    }
+    return found;
   }
 
   private updateTriggerAttributes(): void {
@@ -171,10 +204,12 @@ export class CFCollapsible extends BaseElement {
   };
 
   #handleKeydown = (event: KeyboardEvent): void => {
-    const { target } = event;
+    // A key in a component inside the trigger has that component as `target`.
+    const [target] = event.composedPath();
     if (
-      event.defaultPrevented || this.disabled || !target ||
-      !this.#tabStops.has(target) || !["Enter", " "].includes(event.key)
+      event.defaultPrevented || this.disabled ||
+      !(target instanceof HTMLElement) || !this.#tabStops.has(target) ||
+      !["Enter", " "].includes(event.key)
     ) return;
     event.preventDefault();
     // A held key presses once.

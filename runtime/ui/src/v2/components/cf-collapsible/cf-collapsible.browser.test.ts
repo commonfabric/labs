@@ -3,6 +3,9 @@ import { expect } from "@std/expect";
 import { test } from "@commonfabric/test-support/test";
 
 import "../cf-button/index.ts";
+import "../cf-chip/index.ts";
+import "../cf-hstack/index.ts";
+import "../cf-list-item/index.ts";
 import "../cf-text/index.ts";
 import type { CFCollapsible } from "./cf-collapsible.ts";
 import "./index.ts";
@@ -118,4 +121,89 @@ test("cf-collapsible shows content that grows while it is open", async () => {
   element.open = false;
   await element.updateComplete;
   expect(height()).toBe(0);
+});
+
+/** Every element that Tab reaches at or below `root`, also in components. */
+function stops(root: Element | ShadowRoot): Element[] {
+  const inside = [...root.querySelectorAll<HTMLElement>("*")];
+  const all = root instanceof HTMLElement ? [root, ...inside] : inside;
+  return all.flatMap((element) => [
+    ...element.tabIndex >= 0 && !element.matches(":disabled") &&
+        !element.shadowRoot?.delegatesFocus
+      ? [element]
+      : [],
+    ...element.shadowRoot ? stops(element.shadowRoot) : [],
+  ]);
+}
+
+/** Lets components and the observer of the collapsible catch up. */
+const settle = async () => {
+  for (let turn = 0; turn < 3; turn++) {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+};
+
+test("cf-collapsible keeps one Tab stop when a component in the trigger is a control", async () => {
+  for (
+    const trigger of [
+      '<cf-chip slot="trigger" label="a" interactive></cf-chip>',
+      '<cf-list-item slot="trigger" label="a"></cf-list-item>',
+      '<div slot="trigger"><cf-chip label="a" interactive></cf-chip></div>',
+      '<cf-hstack slot="trigger"><cf-text>a</cf-text><cf-chip label="b" removable></cf-chip></cf-hstack>',
+    ]
+  ) {
+    const shown = await show(trigger);
+    await settle();
+    expect([trigger, stops(shown.trigger).length]).toEqual([trigger, 1]);
+  }
+});
+
+test("cf-collapsible gives up its Tab stop while the trigger has a control", async () => {
+  const { trigger, toggles } = await show(
+    '<cf-chip slot="trigger" label="a"></cf-chip>',
+  );
+  await settle();
+  expect(stops(trigger)).toEqual([trigger]);
+
+  const chip = trigger as HTMLElement & { removable: boolean };
+  chip.removable = true;
+  await settle();
+  const remove = trigger.shadowRoot!.querySelector("button")!;
+  expect(stops(trigger)).toEqual([remove]);
+  const key = new KeyboardEvent("keydown", {
+    key: "Enter",
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+  });
+  remove.dispatchEvent(key);
+  expect(key.defaultPrevented).toBe(false);
+  expect(toggles).toEqual([]);
+
+  chip.removable = false;
+  await settle();
+  expect(stops(trigger)).toEqual([trigger]);
+});
+
+test("cf-collapsible takes its Tab stop back from an element that leaves the slot", async () => {
+  const { trigger } = await show('<cf-text slot="trigger">More</cf-text>');
+  await settle();
+  trigger.removeAttribute("slot");
+  await settle();
+  expect(stops(trigger)).toEqual([]);
+  expect(trigger.hasAttribute("role")).toBe(false);
+});
+
+test("cf-collapsible lets nothing in its closed content take the focus", async () => {
+  const { element } = await show('<cf-text slot="trigger">More</cf-text>');
+  const button = document.createElement("button");
+  element.append(button);
+  button.focus();
+  expect(document.activeElement).not.toBe(button);
+
+  element.open = true;
+  await element.updateComplete;
+  await settle();
+  button.focus();
+  expect(document.activeElement).toBe(button);
 });
