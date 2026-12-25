@@ -1,4 +1,5 @@
-//! Finds the first row of a group that always has one (LANG-128).
+//! Finds the reads of the first row of a group that has one (LANG-128). Only the
+//! group of `NaN` may have none.
 
 use super::*;
 use crate::resolve::Body;
