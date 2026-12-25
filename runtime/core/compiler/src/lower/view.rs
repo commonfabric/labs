@@ -1637,8 +1637,9 @@ impl<'a> Lower<'a, '_> {
         }
         let advice = if personal && *ty == TypeDef::String {
             format!(
-                "Give the control one edit handler that writes its text to `{name}` and does \
-                 nothing else, and derive other values in the view"
+                "Give the control one edit handler that writes its text to `{name}` and to \
+                 nothing else, except private fields of the same scope, and derive other \
+                 values in the view"
             )
         } else {
             format!(

@@ -141,6 +141,104 @@ fn a_control_that_may_not_show_its_field_gets_the_same_empty_text() {
     }
 }
 
+/// A handler can write two private fields through references of its page. The
+/// control shows its text only if both lead to the row of that text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_handler_that_writes_in_another_row_leaves_its_control_blank() {
+    use commonfabric_core_exec::client::views;
+    use commonfabric_core_store::schema::Value as Stored;
+    let compiled = compile_pattern(
+        r#"
+import { type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState, type PerUser, UI } from "@commonfabric/pattern-language";
+type Mine = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+interface State {
+  draft: PerUser<Confidential<Default<string, "">, Mine>>;
+  last: PerUser<Confidential<Default<string, "">, Mine>>;
+}
+const edit = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  s.last = s.draft;
+  s.draft = detail.value;
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <cf-input value={s.draft} oncf-input={edit(s)} />,
+}));"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let verified = verify_plan(&plan).unwrap();
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("owner".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    let viewer = session(&labels, "owner", 1);
+    let mut slots = Vec::new();
+    for (&input, def) in &plan.inputs {
+        if let TypeDef::Reference {
+            kind: RefKind::Writable { row_type, field },
+        } = plan.types[def.ty.0 as usize]
+        {
+            slots.push((input, row_type, field));
+        }
+    }
+    let (view, column) = plan
+        .templates
+        .values()
+        .find_map(|template| {
+            let mut holes = template.holes.values();
+            let hole = holes.find(|h| matches!(h.sink, SinkClass::ComponentProperty { .. }))?;
+            Some((template.view, hole.field))
+        })
+        .unwrap();
+    let mut packed = |other_row: bool, known: bool| {
+        let mut data = world(&labels);
+        for &(input, row_type, field) in &slots {
+            let (&relation, definition) = plan
+                .relations
+                .iter()
+                .find(|(_, relation)| relation.row_type == row_type)
+                .unwrap();
+            // The name of a field is in the lock only.
+            let last = compiled.updated_lock.fields[&relation.0].active["last"] == field.0;
+            if last && !known {
+                continue;
+            }
+            let order = if last && other_row { 2 } else { 1 };
+            let texts = definition.fields.keys();
+            let texts = texts.map(|&field| (field, Value::Text("Milk".into())));
+            let key = insert_ordered(&mut data, relation, &identity, &labels, order, texts);
+            data.partitions.insert(key.clone(), vec![1]);
+            data.inputs.insert(input, (key, field));
+        }
+        for (&relation, definition) in &plan.relations {
+            data.existence.insert(relation, labels.public());
+            for &field in definition.fields.keys() {
+                data.field_labels.insert((relation, field), private.clone());
+                let policy = WritePolicy {
+                    ceiling: private.clone(),
+                    integrity: None,
+                };
+                data.destinations
+                    .insert(Destination::Field(relation, field), policy);
+            }
+        }
+        let (bindings, authority) = Default::default();
+        let eval = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        let query = plan.views[&view].query;
+        let output = eval.query(query, &[], &mut labels, 65536, &mut Default::default());
+        let clearance = viewer.clearance();
+        let window = views::pack_window(&eval, clearance, view, &output.unwrap(), &mut labels);
+        window.unwrap().rows[0].fields[&column.0].value.clone()
+    };
+    let text = |text: &str| Some(Stored::Text(text.as_bytes().to_vec()));
+    assert_eq!(packed(false, true), text("Milk"));
+    assert_eq!(packed(true, true), text(""));
+    assert_eq!(packed(false, false), text(""));
+}
+
 fn display_plan(tag: &str, name: &str, sink: SinkClass) -> (ExecutablePlan, RelationId) {
     let (mut plan, relation, _) = text_control(Scope::PerSpace, "cf-input", false);
     let template = plan.templates.get_mut(&TemplateId(0)).unwrap();

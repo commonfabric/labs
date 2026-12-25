@@ -246,12 +246,11 @@ fn a_private_text_is_shown_only_by_the_control_that_edits_it() {
             r#"
 import {{handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerSession,type PerUser}} from '@commonfabric/pattern-language';
 type Private<T>=Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}]>;
-interface State {{ {fields}; title: PerSession<Default<string, "">>; all: PerSession<Default<boolean, false>> }}
+interface State {{ {fields}; title: PerSession<Default<string, "">>; all: PerSession<Default<boolean, false>>; last: PerSession<Private<Default<string, "">>>; kept: PerUser<Private<Default<string, "">>> }}
 type Typed={{ detail: {{ value: string }} }};
 const set=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; }});
 const both=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; s.all = false; }});
-const pair=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; s.last = event.detail.value; }});
-const wider=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; s.team = event.detail.value; }});
+const tab=handler<Typed, State>((event, s) => {{ s.last = s.query; s.query = event.detail.value; }}); const own=handler<Typed, State>((event, s) => {{ s.kept = s.query; s.query = event.detail.value; }});
 const reset=handler<void, State>((_, s) => {{ s.query = ""; s.all = false; }});
 const name=handler<Typed, State>((event, s) => {{ s.title = event.detail.value; s.all = false; }});
 export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <div>
@@ -272,7 +271,7 @@ export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <di
     let blank = |fields: &str, view: &str, advice: &str| {
         for tag in ["cf-input", "cf-textarea"] {
             let error = refused(&source(fields, "", &view.replace("TAG", tag)), "CLIENT-62");
-            assert_eq!(error.line, 11, "{view}: {error:?}");
+            assert_eq!(error.line, 12, "{view}: {error:?}");
             assert!(error.message.contains(advice), "{view}: {error:?}");
         }
     };
@@ -310,6 +309,14 @@ export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <di
         ] {
             blank(&fields, view, one);
         }
+        // A second field with the same readers and the same scope.
+        let (same, other) = match scope {
+            "PerSession" => ("tab", "own"),
+            _ => ("own", "tab"),
+        };
+        let view = |handler| format!("<TAG value={{s.query}} oncf-input={{{handler}(s)}} />");
+        shown(&fields, "", &view(same));
+        blank(&fields, &view(other), one);
     }
     let control = "<TAG value={s.query} oncf-input={set(s)} />";
     let shared = "query: Private<Default<string, \"\">>";
@@ -320,7 +327,7 @@ export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <di
     let view =
         "{s.all ? <cf-input value={s.query} /> : null}<b />\n<cf-textarea value={s.query} />";
     let error = refused(&source(&private("PerUser"), "", view), "CLIENT-62");
-    assert_eq!(error.line, 11, "{error:?}");
+    assert_eq!(error.line, 12, "{error:?}");
 }
 
 #[test]

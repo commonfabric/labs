@@ -1130,8 +1130,11 @@ Passing an argument grants no permission to disclose confidential text.
 
 **Keep a private field in its editor.** A `cf-input` or `cf-textarea` shows a
 `Private` value only if it is a `PerUser` or `PerSession` text field, and the
-control's one edit handler writes that field and nothing else. The compiler
-refuses a control that would stay blank. Derive the other values in the view.
+control's one edit handler writes that field. The handler may also write other
+fields of the same scope that have the same `Private` type or a stricter one. It
+may not write any other field, change a list, call a verb or have an effect. The
+compiler refuses a control that would stay blank. Derive the other values in the
+view.
 For example, a search box writes `s.query`, and the view passes `s.query` to
 `searchText`.
 
