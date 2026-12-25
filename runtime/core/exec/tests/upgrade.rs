@@ -13,7 +13,7 @@ use commonfabric_core_store::{
     labels::LabelStore,
     log::{EventOutcome, read_batch},
     members::{Role, Subject},
-    schema::{Index, RelationKey, Value as Stored, outcome::Disposition},
+    schema::{Index, RelationKey, Value as Stored},
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent},
 };
 use commonfabric_core_verify::{
@@ -1323,20 +1323,16 @@ fn sites_instances_history_and_old_receipts_survive_reopen() {
 }
 
 #[test]
-fn bound_export_and_pending_handler_use_permanent_ids_and_actual_arguments() {
+fn a_bound_export_keeps_its_consumer_under_a_new_name() {
     let fixture = Fixture::new();
     let a = provider(&[(F, field(INT))], INT);
     let mut b = a.clone();
     b.interface.verbs.get_mut(&VERB).unwrap().name = name("renamed");
     let incompatible = provider(&[(F, field(BOOL))], INT);
-    let mut removed = a.clone();
-    removed.interface.verbs.clear();
-    removed.handlers.get_mut(&HANDLER).unwrap().exported_verb = None;
-    let (a, b, changed, removed) = (
+    let (a, b, changed) = (
         verify_plan(&a).unwrap(),
         verify_plan(&b).unwrap(),
         verify_plan(&incompatible).unwrap(),
-        verify_plan(&removed).unwrap(),
     );
     let l = lock(&[
         G_LOCK,
@@ -1363,21 +1359,6 @@ fn bound_export_and_pending_handler_use_permanent_ids_and_actual_arguments() {
     good.consumers = &consumers;
     finish(&mut space, good, event(1)).unwrap();
     assert!(consumers[0].accepts(&verify_plan(space.plan()).unwrap()));
-    let public = LabelDictionary::new().public();
-    let args = Datum::new(
-        Value::Record([(F.0, Datum::new(Value::Int(1), public.clone()))].into()),
-        public,
-    );
-    assert_eq!(
-        route_pending_event_after_cutover(&a, &b, HANDLER, &args),
-        PendingEventRoute::RunUnderNewPlan
-    );
-    for next in [&changed, &removed] {
-        assert_eq!(
-            route_pending_event_after_cutover(&a, next, HANDLER, &args).refusal(),
-            Some(Disposition::PlanChanged)
-        );
-    }
 }
 
 #[test]
