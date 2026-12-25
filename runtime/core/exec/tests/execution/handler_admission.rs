@@ -335,12 +335,20 @@ fn a_replaced_value_does_not_limit_the_other_writes() {
     }
 }
 
+/// Only the replacing itself is free. Whatever reads the private value, also
+/// to compute the next one, still limits both writes.
 #[test]
-fn a_private_condition_limits_every_write_that_it_decides() {
-    let body = "if (s.gate) { if (s.secret > 0) { s.visible = 1; s.secret = 2; } }";
-    let handler = Handler::guarded(body);
-    handler.check(OPEN_ONE, false, PublicWrites(2));
-    handler.check(OPEN_ONE, true, WriteRefused);
+fn a_read_of_the_replaced_value_limits_the_other_writes() {
+    for read in [
+        "if (s.secret > 0) { s.visible = 1; s.secret = 2; }",
+        "s.visible = 1; s.secret += 1;",
+        "s.secret += 1; s.visible = 1;",
+        "s.visible = 1; s.secret = s.secret + 1;",
+    ] {
+        let handler = Handler::guarded(&format!("if (s.gate) {{ {read} }}"));
+        handler.check(OPEN_ONE, false, PublicWrites(2));
+        handler.check(OPEN_ONE, true, WriteRefused);
+    }
 }
 
 #[test]

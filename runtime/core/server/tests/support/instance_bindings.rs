@@ -1414,17 +1414,30 @@ async fn a_handler_changes_a_public_and_a_private_field_of_an_existing_row() {
     let source = r#"
 import {pattern,handler,type PatternState,type Confidential,type Default,type Principal,type UserRole,UI} from "@commonfabric/pattern-language";
 type Private<T> = Confidential<T, readonly [UserRole<"owner">]>;
-type State = {owner:Principal;draft:Private<Default<string,"draft price">>;items:Default<{title:string;price:Private<string>}[],[]>};
+type State = {owner:Principal;draft:Private<Default<string,"draft price">>;tags:Private<Default<string[],[]>>;items:Default<{title:string;price:Private<string>}[],[]>};
 const add = handler<void,State>((_,s)=>{s.items.push({title:"first title",price:"first price"});});
-const keep = handler<void,State>((_,s)=>{for(const item of s.items) item.price=s.draft;});
+const keep = handler<void,State>((_,s)=>{
+    s.tags=[s.draft];
+    for(const item of s.items) item.price=s.draft;
+});
 const save = handler<void,State>((_,s)=>{
     for(const item of s.items) { item.title="second title"; item.price="second price"; }
 });
 const reversed = handler<void,State>((_,s)=>{
     for(const item of s.items) { item.price="third price"; item.title="third title"; }
 });
+const compared = handler<void,State>((_,s)=>{
+    for(const item of s.items) if(item.price!=="nothing") item.title="compared title";
+});
+const extended = handler<void,State>((_,s)=>{
+    for(const item of s.items) { item.title="extended title"; item.price+=" and more"; }
+});
+const tagged = handler<void,State>((_,s)=>{
+    s.tags=[...s.tags,"more"];
+    for(const item of s.items) item.title="tagged title";
+});
 export const Page = pattern((s:PatternState<State>)=>({
-    add:add(s), keep:keep(s), save:save(s), reversed:reversed(s), prices:s.items.map(item=>({price:item.price})),
+    add:add(s), keep:keep(s), save:save(s), reversed:reversed(s), compared:compared(s), extended:extended(s), tagged:tagged(s), prices:s.items.map(item=>({price:item.price})),
     [UI]: <div>{s.items.map(item=><p>{item.title}</p>)}</div>
 }));
 "#;
@@ -1449,6 +1462,15 @@ export const Page = pattern((s:PatternState<State>)=>({
         let reply = exchange(&mut reader, subscription(app.0, app.1, prices)).await;
         assert!(!holds(&reply, &price), "{verb}");
         invoke_unit(&mut owner, app, "keep", nonce + 1).await;
+    }
+    // The old price is private here, and these handlers read it.
+    for (verb, nonce) in [("compared", 11), ("extended", 12), ("tagged", 13)] {
+        let event = unit_event(&mut owner, app, verb, nonce).await;
+        let reply = invoke(&mut owner, event).await;
+        let class = refused(&reply.replies[0].kind);
+        assert_eq!(class, Some(ReasonClass::Policy), "{verb}");
+        let shown = rows(&mut reader, app, titles, None).await;
+        assert!(holds(&shown, "third title"), "{verb}");
     }
     server.stop().await;
 }
