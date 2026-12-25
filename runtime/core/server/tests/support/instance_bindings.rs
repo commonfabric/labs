@@ -12,7 +12,6 @@ use commonfabric_core_ir::{
     plan::{HandlerId, LineageId, RelationId},
 };
 use commonfabric_core_kernel::{Atom, Label};
-use commonfabric_core_protocol::administration::LockEdit;
 use commonfabric_core_store::{binding::Store, labels::LabelStore, schema};
 
 const LIST: &str = r#"
@@ -1162,7 +1161,8 @@ async fn a_call_fails_until_both_patterns_use_the_same_argument_names() {
     let hidden = connected.press(13).await;
     assert_eq!(refused(&hidden), Some(ReasonClass::NotFound), "{hidden:?}");
 
-    // The caller's new contract with the board needs no decision in the lock.
+    // The caller's contract of the board has another name in the lock now. It keeps
+    // its number, which the connection has, without a decision of the author.
     let page = connected.page.clone();
     let caller = transferring(["sender", "receiver"]);
     let notices = connected.save(&page, &caller, 9).await;
@@ -6518,13 +6518,6 @@ async fn save_next(
     save_message(owner, save, options).await
 }
 
-/// The name of the only contract that a page declares, which changes with the contract.
-fn contract_name(lock: &PlanLock) -> String {
-    let mut names = lock.exports.active.keys();
-    let name = names.find(|name| name.starts_with("interface:"));
-    name.unwrap().clone()
-}
-
 async fn call_connect(server: &Server, dir: &Path, space: Space, app: Space, card: Space) {
     let reply = connect_reply(server, dir, space, app, card).await.unwrap();
     assert_eq!(reply["status"], "committed", "{reply}");
@@ -10027,16 +10020,6 @@ export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=
     let mut other = server.connect(2).await;
     let bound = [("card", Value::Ref(wrapper.1))];
     instance(&mut other, near, &lock, 7, &bound).await;
-    // Another pattern with the changed contract tells how the lock names it.
-    let mut changes = vec![];
-    for (n, contract, fits) in [
-        (8, "{title:string;later:string}", false),
-        (9, "{title:string;renamed:string}", true),
-    ] {
-        let changed = page(contract, "two");
-        let named = pattern(&mut owner, near, &changed, n).await;
-        changes.push((contract, changed, contract_name(&named), fits));
-    }
     drop((owner, other));
     server.stop().await;
 
@@ -10055,17 +10038,13 @@ export const Page = pattern(({card}:PatternState<{card:InstanceRef<CONTRACT>}>)=
         matches!(&reply, ServerMessage::Refusal(refusal) if refusal.reason == Refusal::Unavailable),
         "{reply:?}"
     );
-    for (n, (contract, changed, name, fits)) in (11..).zip(changes) {
-        // The stored binding knows the contract by its number, which a rename keeps.
-        let rename = LockEdit {
-            section: "exports".into(),
-            name: contract_name(&lock),
-            rename_to: Some(name),
-        };
-        let options = Options {
-            edits: vec![rename],
-            ..options(n, Condition::ExpectedRevision(1))
-        };
+    for (n, contract, fits) in [
+        (11, "{title:string;later:string}", false),
+        (12, "{title:string;renamed:string}", true),
+    ] {
+        // The stored binding knows the contract by its number, which the save keeps.
+        let options = options(n, Condition::ExpectedRevision(1));
+        let changed = page(contract, "two");
         let (saved, _) = save_next(&mut owner, near, &changed, &lock, options).await;
         match saved {
             SaveResult::Accepted { .. } if fits => {}
