@@ -1,7 +1,7 @@
 //! The positions of rows that are added to a list which also changes.
 
 use super::*;
-use commonfabric_core_store::binding::Store;
+use commonfabric_core_store::{binding::Store, schema::Value as Stored};
 
 const LIST: &str = r#"
 import {pattern,handler,type PatternState,type Default,type Principal} from '@commonfabric/pattern-language';
@@ -31,35 +31,40 @@ export const List = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// The titles of the list's rows, in the order in which a reader gets them.
-async fn titles(s: &mut Socket, app: &Inbox) -> Vec<String> {
-    let bytes = rows(s, app.app, app.export("items"), None).await;
-    // Texts are in UTF-16.
+/// The titles in a message, without the other bytes. Texts are in UTF-16.
+fn titles(bytes: &[u8]) -> Vec<String> {
     let texts: String = bytes
-        .into_iter()
-        .filter(|&b| b != 0)
-        .map(char::from)
+        .iter()
+        .filter(|&&b| b != 0)
+        .map(|&b| char::from(b))
         .collect();
-    let numbers = texts.split("item ").skip(1).map(|text| {
+    let titles = texts.split("item ").skip(1).map(|text| {
         let end = text
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(text.len());
         format!("item {}", &text[..end])
     });
-    numbers.collect()
+    titles.collect()
 }
 
-/// The positions of the list's rows, in order.
-fn positions(dir: &Path, space: [u8; 32]) -> Vec<u64> {
+/// The stored positions and titles of the list's rows, in order.
+fn stored(dir: &Path, space: [u8; 32]) -> Vec<(u64, String)> {
     let path = sharded_path(&dir.join("spaces/data"), space).join("space.sqlite");
     let store = Store::open(path).unwrap();
-    let mut found: Vec<u64> = store
+    let mut found = store
         .read(|s| {
             let mut found = vec![];
             for relation in s.relations() {
                 for row in s.scan_relation(relation)? {
-                    let bytes = row.occurrence.as_deref();
-                    found.extend(bytes.map(|b| u64::from_be_bytes(b.try_into().unwrap())));
+                    let Some(position) = row.occurrence else {
+                        continue;
+                    };
+                    let position = u64::from_be_bytes(position.try_into().unwrap());
+                    let texts = row.fields.values().filter_map(|value| match value {
+                        Stored::Text(text) => titles(text).pop(),
+                        _ => None,
+                    });
+                    found.extend(texts.map(|title| (position, title)));
                 }
             }
             Ok(found)
@@ -139,13 +144,18 @@ async fn an_added_row_comes_last_after_changes_removals_and_restarts() {
         assert_eq!((result(&one), result(&two)), (&Value::Unit, &Value::Unit));
         expected.extend([item(), item()]);
 
-        assert_eq!(titles(&mut owner, &app).await, expected);
+        // A read gives the first 20 rows.
+        let first = &expected[..expected.len().min(20)];
+        let shown = rows(&mut owner, app.app, app.export("items"), None).await;
+        assert_eq!(titles(&shown), first);
         drop(server);
-        let stored = positions(dir.path(), target.0);
-        assert_eq!(stored.len(), expected.len());
-        assert!(stored.is_sorted_by(|a, b| a < b), "{stored:?}");
+        let stored = stored(dir.path(), target.0);
+        assert!(stored.is_sorted_by(|a, b| a.0 < b.0), "{stored:?}");
+        let stored: Vec<_> = stored.into_iter().map(|(_, title)| title).collect();
+        assert_eq!(stored, expected);
         server = Binary::launch(dir.path(), serde_json::json!({}));
         owner = server.socket(1).await;
-        assert_eq!(titles(&mut owner, &app).await, expected);
+        let shown = rows(&mut owner, app.app, app.export("items"), None).await;
+        assert_eq!(titles(&shown), first);
     }
 }
