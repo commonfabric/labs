@@ -37,6 +37,8 @@ for name in "$@"; do
       run=(python3 -I "$stores" reasons "$old" "$cf" "$out") ;;
     homes) what="A home that cannot be opened"
       run=(python3 -I "$stores" homes "$old" "$cf" "$out") ;;
+    labels) what="A stricter label in a store that either program goes on with"
+      run=(python3 -I "$stores" labels "$old" "$cf" "$out") ;;
     scans) what="1,000 changes while the home cannot be opened"
       run=(python3 -I "$stores" scans "$cf" "$cf" "$out" 1000) ;;
     removed) what="A list with a reference to a removed row"

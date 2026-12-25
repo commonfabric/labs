@@ -93,15 +93,7 @@
   },
   {
     "pulls": [
-      11281
-    ],
-    "previous": [
-      "68eb0c560b"
-    ]
-  },
-  {
-    "pulls": [
-      11166
+      11226
     ],
     "kinds": [
       "previous deployment",
@@ -109,7 +101,11 @@
       "rust 2/2"
     ],
     "previous": [
+      "57846c0882",
       "68eb0c560b"
+    ],
+    "extra": [
+      "labels"
     ]
   },
   {

@@ -3,6 +3,7 @@
     python3 store_check.py homes   OLD NEW DIR            #11186
     python3 store_check.py reasons OLD NEW DIR            #11208
     python3 store_check.py scans   NEW NEW DIR [WRITES]   #11186, a measurement
+    python3 store_check.py labels  OLD NEW DIR            #11226
 
 OLD is the `cf` of an earlier release and NEW the `cf` of the pull request. DIR
 is created. The script makes new keys, and its servers listen on 127.0.0.1. It
@@ -14,6 +15,9 @@ homes    OLD makes a home and a shared space with a rule that reads the home.
          waits, also over a restart. Then OLD takes over the folder with the
          waiting rule, and after it NEW again.
 reasons  NEW writes refusals into a space of OLD. OLD then opens that space.
+labels   OLD stores rows without a label. NEW saves a version whose label is
+         stricter, and another that adds a private field. OLD and then NEW go on.
+         A reader of the space never gets the private values.
 scans    Changes a space many times while the home cannot be opened, and
          measures what waits and how long the server needs afterwards.
 """
@@ -153,7 +157,8 @@ def place(program, text, name):
 def texts(program, address):
     reply, code = cf(program, "read", address, "--count", 1000)
     if code: return None, reply
-    return [v for e in reply.get("edits", []) for v in (e.get("fields") or {}).values() if isinstance(v, str)], reply
+    return [t for e in reply.get("edits", []) for v in (e.get("fields") or {}).values()
+            if isinstance(v, str) for t in v.split(",")], reply
 
 def shows(program, address, wanted, seconds=90):
     until = time.time() + seconds
@@ -314,13 +319,89 @@ def measure():
         say(f"        {scans(file)[0]} scans are left {time.time() - begun:.1f} s after the repair, which used {cpu() - before:.1f} s of processor time")
         shows(new, kept, f"n{writes - 1} for Ada"); stop()
 
+SHELF = '''import {handler, pattern, type Confidential, type Default, type PatternState,
+    type Verb} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"OWNER"}];
+type Words<T> = T;
+interface Item {rank:number; text:Words<string>}
+type State = {title:Words<Default<string,"empty">>; items:Default<Item[],[]>};
+type Output = {write:Verb<{text:string}>; about:string; title:Words<string>; kept:Words<string>};
+const write = handler<{text:string},State>(({text},s)=>{s.title=text; s.items.push({rank:1, text});});
+export default pattern<State,Output>((s:PatternState<State>)=>({write:write(s), about:"a shelf", title:s.title, kept:s.items.map(i=>i.text).join()}));
+'''
+def replaced(text, *changes):
+    for a, b in changes:
+        assert text.count(a) == 1, a
+        text = text.replace(a, b)
+    return text
+STRICTER = replaced(SHELF, ("Words<T> = T;", "Words<T> = Confidential<T,Owner>;"))
+NOTED = replaced(SHELF, ("text:Words<string>}", 'text:Words<string>; note:Confidential<Default<string,"unread">,Owner>}'),
+                 ("{rank:1, text}", '{rank:1, text, note:"noted"}'),
+                 ("kept:Words<string>}", "kept:Words<string>; notes:Confidential<string,Owner>}"),
+                 ("kept:s.items", "notes:s.items.map(i=>i.note).join(), kept:s.items"))
+
+def labels():
+    cf(old, "keygen", base / "reader.key")
+    owner, reader = identity("owner"), identity("reader")
+    # name: (the version that NEW saves, its private texts, the views that show them)
+    cases = {"stricter": (STRICTER, ["one"], ["title", "kept"]), "noted": (NOTED, ["unread"], ["notes"])}
+    shelves = {}
+
+    def seen(program, address, key):
+        reply, code = cf(program, "read", address, "--count", 1000, key=key)
+        return [] if code else [t for e in reply.get("edits", []) for v in (e.get("fields") or {}).values()
+                                if isinstance(v, str) for t in v.split(",")]
+
+    def look(program, name):
+        _, instance, private, views = shelves[name]
+        shows(program, f"{instance}/{views[-1]}", private[-1])
+        for view in views:
+            found = seen(program, f"{instance}/{view}", "reader")
+            expect(f"{name}: the reader gets nothing private from {view}", not set(private) & set(found), found)
+        found = seen(program, f"{instance}/about", "reader")
+        expect(f"{name}: the reader reads what is public", "a shelf" in found, found)
+        if name == "noted": expect("noted: the reader sees the row", "one" in seen(program, f"{instance}/kept", "reader"))
+
+    def save(program, name, text):
+        path = base / "src" / name / "main.tsx"; path.write_text(text.replace("OWNER", owner))
+        reply, code = cf(program, "save", shelves[name][0], path, "--update-lock", "--lock", base / f"{name}.lock")
+        return expect(f"{name}: the save is accepted", not code, reply)
+
+    start(old, "OLD stores rows without a label")
+    for name, (_, private, views) in cases.items():
+        space, instance, _ = place(old, SHELF.replace("OWNER", owner), name)
+        fault, code = grant(space, reader, "reader")
+        expect(f"{name}: the reader gets the role", not code, fault)
+        write(old, instance, "one"); shows(old, instance + "/kept", "one")
+        expect(f"{name}: the reader sees the row", "one" in seen(old, instance + "/kept", "reader"))
+        shelves[name] = space, instance, [*private], views
+    stop()
+
+    start(new, "NEW saves the private versions")
+    for name, (text, _, _) in cases.items():
+        if save(new, name, text): look(new, name)
+    stop()
+
+    for program, who in ((old, "OLD"), (new, "NEW")):
+        start(program, f"{who} goes on")
+        for name, (text, _, _) in cases.items():
+            look(program, name)
+            added = f"{who} {name}"
+            write(program, shelves[name][1], added)
+            shelves[name][2].append(added if name == "stricter" else "noted")
+            look(program, name)
+            mark = 'export default pattern<State,Output&{mark:string}>'
+            again = replaced(text, ("export default pattern<State,Output>", mark), ("title:s.title,", f'title:s.title, mark:"{who}",'))
+            if save(program, name, again): look(program, name)
+        stop()
+
 homes_file = []
 for program in dict.fromkeys((old, new)):
     say(program, subprocess.run([program, "--version"], capture_output=True, text=True).stdout.strip())
 cf(old, "keygen", base / "owner.key")
 reply, code = cf(old, "init", site, "--creator-key", base / "owner.key", "--listen", f"127.0.0.1:{port}")
 if code: raise SystemExit(f"init: {reply}")
-try: {"homes": homes, "reasons": reasons, "scans": measure}[mode]()
+try: {"homes": homes, "reasons": reasons, "scans": measure, "labels": labels}[mode]()
 finally:
     if server and server.poll() is None: server.kill()
 say("== RESULT:", "no fault" if not faults else f"{len(faults)} faults")
