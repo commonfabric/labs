@@ -1,8 +1,8 @@
 //! Computes equal calls of a function once in each paint.
 //!
 //! A row of a page often calls a function that other rows have called with the
-//! same arguments. The result of the first call then stands in for the others,
-//! if computing it again would leave the machine in the same state: the value
+//! same arguments. The later calls then use the result of the first one, if
+//! computing them would leave the machine in the same state: the value
 //! and its labels, the control label, the label and the amount of the work, and
 //! the allocation. Where that is not certain, the call is computed.
 //!
@@ -44,7 +44,7 @@ pub struct RepeatedCalls {
     totals: Rc<Totals>,
 }
 
-/// How often the functions ran whose calls can be used again.
+/// How often the functions ran that have calls to use again.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CallCounts {
     /// Calls that were computed and compared with later ones.
@@ -96,7 +96,7 @@ impl Calls {
         }
     }
 
-    /// Finds an equal call by what a hash of its arguments says.
+    /// Finds an equal call among those whose arguments have the same hash.
     fn find(&self, id: FunctionId, hash: u64, start: &Start, args: &[Slot]) -> Option<Rc<Kept>> {
         let functions = self.functions.borrow();
         let found = functions.get(&id.0)?.kept.get(&hash)?.iter();
@@ -113,7 +113,7 @@ impl Calls {
             other.start == kept.start && other.args.iter().zip(&kept.args).all(|(a, b)| same(a, b))
         };
         match entries.iter().position(equal) {
-            // A result of a deeper call also stands in for the other one.
+            // The result of a deeper call can be used at both depths.
             Some(at) if entries[at].calls < kept.calls => entries[at] = Rc::new(kept),
             None if entries.len() < MAX_LABELS => entries.push(Rc::new(kept)),
             _ => return,

@@ -331,7 +331,7 @@ fn a_failed_call_fails_again() {
 
 /// The call depth decides whether a call of a call still runs.
 #[test]
-fn a_result_stands_in_only_for_calls_that_are_not_deeper() {
+fn a_result_is_used_only_for_calls_that_are_not_deeper() {
     let mut functions =
         String::from("const f0 = (text: string): number => words(text, 20).length;\n");
     for depth in 1..5 {
