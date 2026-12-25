@@ -240,7 +240,7 @@ wait.
 First message of a page, measured with the server of 89ba795313. The bytes are
 those of the finished views and the page's own fields.
 
-| Page | Finished views, measured | With gzip, measured | Rows instead, calculated |
+| Page | Finished views, measured | The same with gzip, measured | Rows instead, calculated without gzip |
 | --- | ---: | ---: | ---: |
 | Check list, 50 items | 45,555 | 4,363 | About 6,700 |
 | Check list, 1,000 items | The page does not open | | About 137,000 |
@@ -248,8 +248,10 @@ those of the finished views and the page's own fields.
 | Topics, 1,000 topics, 50 shown | 13,736 | 2,997 | Step 5 |
 
 The last column is calculated from the encoding of a row with title, done and
-quantity, and not compressed. That check list opens with 200 items and not with
-300, because of the search that step 1 describes.
+quantity. Compare it with the first figure, 45,555, and not with the one for
+gzip. How small the rows get with gzip is not measured yet. That check list
+opens with 200 items and not with 300, because of the search that step 1
+describes.
 
 | Step | Browser module, estimated |
 | --- | --- |
