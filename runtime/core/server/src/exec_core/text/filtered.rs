@@ -4,7 +4,7 @@
 use super::*;
 use crate::exec_core::{empty, key};
 use commonfabric_core_compiler::{
-    CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
+    CompileRequest, CompileResponse, CompiledPlan, LockMode, PlanLock, compile_in_process,
 };
 use commonfabric_core_exec::{
     Datum, Value,
@@ -119,13 +119,18 @@ const SEARCHES: [[&str; 4]; 11] = [
 /// The searches of which a function can fail.
 const FAILING: [&str; 4] = ["named", "graded", "later", "optional"];
 
-fn compile(source: String) -> CompiledPlan {
+/// Compiles `source`, as the next version of the pattern with this lock if there is one.
+fn compile(source: String, lock: Option<PlanLock>) -> CompiledPlan {
+    let lock_mode = match lock {
+        Some(_) => LockMode::Update,
+        None => LockMode::Init,
+    };
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source)].into(),
-        lock: None,
+        lock,
         edits: Default::default(),
-        lock_mode: LockMode::Init,
+        lock_mode,
         limits: Default::default(),
     });
     let CompileResponse::Analyzed {
@@ -147,7 +152,7 @@ fn compiled() -> (ExecutablePlan, BTreeMap<String, u32>, Vec<[QueryId; 2]>) {
             {name}Again:searchText({rows}.slice(0),s.query,{options}){then}"
         )
     });
-    let compiled = compile(PATTERN.replace("SEARCHES", &searches.join(",")));
+    let compiled = compile(PATTERN.replace("SEARCHES", &searches.join(",")), None);
     let (plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let lock = compiled.updated_lock;
     let mut fields = lock.fields.into_values();
@@ -605,7 +610,7 @@ export default pattern((_s:PatternState<{{}}>)=>({{[UI]:<div><A{} text="a"/></di
             .collect::<String>(),
         LEVELS - 1,
     );
-    let compiled = compile(source);
+    let compiled = compile(source, None);
     let root = PlanHash(compiled.plan_hash);
     let links = compiled.links.iter();
     let links = links.map(|link| (PlanHash(link.plan_hash), &link.plan_bytes));
@@ -622,4 +627,37 @@ export default pattern((_s:PatternState<{{}}>)=>({{[UI]:<div><A{} text="a"/></di
     // The entry, one part of the first level, and two of each other level.
     assert_eq!(loaded.len(), 2 * LEVELS);
     assert_eq!(BTreeSet::from_iter(loaded).len(), 2 * LEVELS);
+}
+
+/// The next version of a pattern mounts another plan for its part.
+#[test]
+fn a_new_version_of_a_plan_has_its_new_part_checked() {
+    let version = |text: &str, lock: Option<PlanLock>| {
+        let source = r#"import {pattern,UI,type PatternState} from '@commonfabric/pattern-language';
+const Part = pattern((s:PatternState<{text:string}>)=>({[UI]:<p>TEXT {s.text}</p>}));
+export default pattern((_s:PatternState<{}>)=>({[UI]:<div><Part text="a"/></div>}));"#;
+        compile(source.replace("TEXT", text), lock)
+    };
+    let first = version("First", None);
+    let second = version("Second", Some(first.updated_lock.clone()));
+    let [old, new] = [&first, &second].map(|version| PlanHash(version.plan_hash));
+    assert_ne!(old, new);
+    let mut store = Store::open_in_memory().unwrap();
+    let install = |store: &mut Store, bytes: &[u8]| {
+        store
+            .install_plan(&decode_executable(bytes).unwrap())
+            .unwrap();
+    };
+    let mut held = Checked::default();
+    install(&mut store, &first.links[0].plan_bytes);
+    install(&mut store, &first.plan_bytes);
+    let checked = held.plan(&mut store, old).unwrap();
+    assert_eq!(checked.verified().hash(), old);
+
+    // The part of the first version does not stand in for the missing one.
+    install(&mut store, &second.plan_bytes);
+    assert!(held.plan(&mut store, new).is_err());
+    install(&mut store, &second.links[0].plan_bytes);
+    let checked = held.plan(&mut store, new).unwrap();
+    assert_eq!(checked.verified().hash(), new);
 }
