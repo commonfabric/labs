@@ -163,6 +163,7 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                     let mut row = prior.clone();
                     later.supply(&mut row);
                     policy.prepare(
+                        store,
                         relation,
                         &mut row,
                         current,
@@ -177,7 +178,7 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                     if row.issuer.is_some_and(|issuer| issuer != input.actor.0) {
                         authorize(store, input.actor, Role::Owner)?;
                     }
-                    policy.delete(relation, row, &author(input))?;
+                    policy.delete(store, relation, row, &author(input))?;
                     overlay.deletes.push(key);
                 }
                 continue;
@@ -218,6 +219,7 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                 restore(&mut row.reference_labels, &before.reference_labels, field);
             }
             policy.prepare(
+                store,
                 relation,
                 &mut row,
                 current,

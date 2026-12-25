@@ -2182,6 +2182,50 @@ fn a_row_of_another_reader_exists_no_more_than_a_removed_one() {
     assert_eq!(*run.result.unwrap().value, Value::Bool(true));
 }
 
+/// A program can ask whether a reference still leads to its row. A removed row
+/// is an error, and so is a row that only somebody else may know of. No event
+/// removed a row that nobody knows, so that is a fault.
+#[test]
+fn a_probe_tells_a_removed_row_from_an_unknown_one() {
+    let mut fixture = Fixture::new();
+    let mut removed = fixture.world.clone();
+    removed.rows.remove(&fixture.row);
+    let unknown = removed.clone();
+    let public = fixture.public.clone();
+    removed.tombstones.insert(fixture.row.clone(), public);
+    let present = fixture.world.clone();
+    let mut hidden = fixture.world.clone();
+    hidden.rows.get_mut(&fixture.row).unwrap().existence = fixture.secret.clone();
+    for (reason, expected) in [
+        (None, true),
+        (Some(UnavailableReason::Error), true),
+        (Some(UnavailableReason::Pending), false),
+    ] {
+        let mut plan = plan();
+        let mut body = Body::new(&[OTHER]);
+        let probe = Operation::RowProbe {
+            relation: RELATION,
+            row: v(0),
+            field: FIELD,
+            reason,
+        };
+        let gone = body.add(probe, Some(BOOL));
+        let gone = handler(&mut plan, body.finish(ret(gone.0)), &[]);
+        for (world, answer) in [(&present, false), (&removed, expected)] {
+            let link = fixture.link();
+            let run = fixture.run_in(&plan, gone, vec![link], 96, world, false);
+            assert_eq!(*run.result.unwrap().value, Value::Bool(answer));
+        }
+        let link = fixture.link();
+        let owner = std::mem::replace(&mut fixture.reader, fixture.viewer.clone());
+        let run = fixture.run_in(&plan, gone, vec![link.clone()], 96, &hidden, false);
+        assert_eq!(*run.result.unwrap().value, Value::Bool(expected));
+        fixture.reader = owner;
+        let run = fixture.run_in(&plan, gone, vec![link], 96, &unknown, false);
+        assert_eq!(run.result.unwrap_err().fault, RunFault::MissingRow);
+    }
+}
+
 #[test]
 fn collection_append_and_insert_keep_nested_null() {
     for insert in [false, true] {

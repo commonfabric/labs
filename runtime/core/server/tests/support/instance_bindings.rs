@@ -1503,16 +1503,35 @@ export const Page = pattern((s:PatternState<State>)=>({
         let policy = Some(ReasonClass::Policy);
         assert_eq!(refused(&reply.replies[0].kind), policy, "{name}");
     }
+    server.stop().await;
+}
 
-    // Nobody has a value of their own on a branch.
-    let branch = fork_now(&mut owner, target, 30).await;
-    // On a branch, a browser sends events only from a page that it shows.
-    let url = format!("ws://{}/ws", server.addr);
-    let (mut client, _) = socket::open_kind(url, 1, ClientKind::Row).await;
-    for (name, nonce, reason) in [("plain", 31, None), ("add", 32, Some(ReasonClass::Policy))] {
-        let call = unit_event(&mut client, app, name, nonce).await;
+/// Nobody has a value of their own on a branch, so a new row there can only leave
+/// an optional field out.
+#[tokio::test]
+async fn a_new_row_on_a_branch_can_leave_out_an_optional_scoped_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,UI} from "@commonfabric/pattern-language";
+type Item = {title:string;note?:PerUser<string>;draft?:PerSession<string>};
+type State = {items:Default<Item[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"item",note:"given",draft:"typed"});});
+const plain = handler<void,State>((_,s)=>{s.items.push({title:"plain",note:undefined});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), plain:plain(s), items:s.items,
+    [UI]: <div>{s.items.map(item=><p>{item.title}{item.note??"nothing"}</p>)}</div>
+}));
+"#;
+    let page = pattern(&mut owner, target, source, 1).await;
+    let app = instance(&mut owner, target, &page, 2, &[]).await;
+    invoke_unit(&mut owner, app, "add", 3).await;
+    let branch = fork_now(&mut owner, target, 4).await;
+    for (name, nonce, reason) in [("plain", 5, None), ("add", 6, Some(ReasonClass::Policy))] {
+        let call = unit_event(&mut owner, app, name, nonce).await;
         let call = ClientMessage::Event(call).encode_scoped(Some(branch));
-        let reply = exchange(&mut client, call.unwrap()).await;
+        let reply = exchange(&mut owner, call.unwrap()).await;
         let frame = FrameMessage::decode_batch(&reply).unwrap().0;
         assert_eq!(refused(&frame.replies[0].kind), reason, "{name}");
     }
@@ -1575,7 +1594,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 async fn an_installed_plan_with_no_default_for_a_required_scoped_field_still_runs() {
     let parts = [
         "{s.items.map(item=><p>{item.title}{item.tag}</p>)}",
-        "{s.items.map(item=><Line item={item}/>)}",
+        "{s.items.map(item=><Line title={item.title} tag={item.tag}/>)}",
     ];
     for part in parts {
         installed_without_a_default(part).await;
@@ -1596,7 +1615,7 @@ type State = {items:Default<Item[],[]>};
 const add = handler<void,State>((_,s)=>{s.items.push({title:"first",tag:"given"});});
 const mark = handler<void,State>((_,s)=>{for(const item of s.items) item.tag="changed";});
 const rename = handler<void,State>((_,s)=>{for(const item of s.items) item.title="second";});
-const Line = pattern((s:PatternState<{item:Item}>)=>({[UI]:<p>{s.item.title}{s.item.tag}</p>}));
+const Line = pattern((s:PatternState<{title:string;tag:string}>)=>({[UI]:<p>{s.title}{s.tag}</p>}));
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s), mark:mark(s), rename:rename(s), items:s.items,
     [UI]: <div>PART</div>

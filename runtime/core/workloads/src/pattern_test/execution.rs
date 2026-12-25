@@ -6,7 +6,7 @@ use commonfabric_core_exec::{
     cfc::{self, Session, resolve_readers},
     client::views,
     demand::Consumer,
-    eval::{EventOrigin, OutputRow, QueryBindings},
+    eval::{self, EventOrigin, OutputRow, QueryBindings},
     firing::Outcome,
     runtime::{
         Change, Destination, WritePolicy, apply_rows,
@@ -1485,7 +1485,7 @@ impl Runner<'_> {
         actor: usize,
         index: usize,
         handler: HandlerId,
-        arg: Datum,
+        mut arg: Datum,
         cause: Cause<'_>,
     ) -> Result<Disposition> {
         let (review, firing) = match cause {
@@ -1513,6 +1513,8 @@ impl Runner<'_> {
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();
+        let row = plan.handlers[&handler].argument_row_type;
+        eval::event_fields(&plan, row, &mut arg, &mut self.labels).map_err(debug)?;
         // The creator signs nothing that a rule sends for them (VIEW-90).
         if firing.is_some_and(|firing| !firing.personal(&plan)) {
             snap.session.clear_session_key();
@@ -1940,8 +1942,8 @@ impl Runner<'_> {
             }
             None => None,
         };
-        // An event keeps the optional references that it does not write, also
-        // where the row is gone and the event read them as absent (DATA-15).
+        // The stored rows, because an event keeps each field that it does not
+        // write, also one that it could not read (DATA-15).
         let written: std::collections::BTreeSet<_> = changes
             .iter()
             .filter_map(|entry| match &entry.change {
@@ -1949,14 +1951,17 @@ impl Runner<'_> {
                 _ => None,
             })
             .collect();
-        let mut kept = Map::new();
+        let created: std::collections::BTreeSet<_> = changes
+            .iter()
+            .filter_map(|entry| match &entry.change {
+                Change::Create(key, _) => Some(key),
+                _ => None,
+            })
+            .collect();
+        let mut prior = Map::new();
         for key in &touched {
             let def = &plan.relations[&key.relation];
-            let fields = def.fields.iter().filter(|(id, field)| {
-                client::has_optional_reference(&plan, &field.ty) && !written.contains(&(key, **id))
-            });
-            let fields: Vec<_> = fields.map(|(&id, _)| id).collect();
-            if def.scope == Scope::PerSession || fields.is_empty() {
+            if def.scope == Scope::PerSession {
                 continue;
             }
             let rel = RelationKey {
@@ -1964,18 +1969,10 @@ impl Runner<'_> {
                 relation: key.relation,
             };
             let stored = self.store.read(|s| s.get(rel, key.id.as_bytes()));
-            let Some(stored) = stored.map_err(debug)? else {
-                continue;
-            };
-            let values: Map<_, _> = fields
-                .into_iter()
-                .filter_map(|id| {
-                    let label = stored.field_labels.get(&id.0).copied();
-                    let label = label.unwrap_or(stored.labels.derived);
-                    Some((id, (stored.fields.get(&id.0)?.clone(), label)))
-                })
-                .collect();
-            kept.insert(key.clone(), values);
+            if let Some(mut stored) = stored.map_err(debug)? {
+                stored.rewrite(def, created.contains(key));
+                prior.insert(key.clone(), stored);
+            }
         }
         let mut class = |v: &TimedLabel| -> Result<u32> {
             let label = self.labels.resolve(v).map_err(debug)?;
@@ -2029,11 +2026,18 @@ impl Runner<'_> {
             };
             let order = snap.world.row_order.get(&key).cloned();
             if def.scope != Scope::PerSession {
-                let kept = kept.remove(&key).unwrap_or_default();
+                let prior = prior.remove(&key);
+                let keeps = |field: FieldId| {
+                    prior.as_ref().filter(|stored: &&binding::Row| {
+                        !written.contains(&(&key, field)) && stored.has_stored(field.0)
+                    })
+                };
                 let mut fields = Map::new();
                 for (&k, v) in &row.fields {
-                    if let Some((value, _)) = kept.get(&k) {
-                        fields.insert(k.0, value.clone());
+                    if let Some(stored) = keeps(k) {
+                        if let Some(value) = stored.fields.get(&k.0) {
+                            fields.insert(k.0, value.clone());
+                        }
                         continue;
                     }
                     let v = initial_text.get(&(key.clone(), k)).unwrap_or(v);
@@ -2047,11 +2051,13 @@ impl Runner<'_> {
                 }
                 let mut field_labels = Map::new();
                 for (&k, v) in &row.fields {
-                    let label = match kept.get(&k) {
-                        Some((_, label)) => *label,
-                        None => class(&v.label)?,
-                    };
-                    field_labels.insert(k.0, label);
+                    if let Some(stored) = keeps(k) {
+                        if let Some(&label) = stored.field_labels.get(&k.0) {
+                            field_labels.insert(k.0, label);
+                        }
+                        continue;
+                    }
+                    field_labels.insert(k.0, class(&v.label)?);
                 }
                 let labels = binding::RowLabels {
                     declared: public,
@@ -3412,6 +3418,76 @@ export const add = test("append", t => {
             .confidentiality()
             .is_empty()
     );
+}
+
+#[test]
+fn an_event_keeps_the_reference_to_a_removed_row_that_it_does_not_write() {
+    let plan = compile_scenario(
+        r#"import { Default, handler, pattern, PatternState } from "@commonfabric/pattern-language";
+interface Task { title: string }
+interface Link { note: string; also?: Task }
+type State = { tasks: Default<Task[], []>; links: Default<Link[], []> };
+const add = handler<void, State>((_, s) => { s.tasks.push({ title: "A" }); });
+const link = handler<{ task: Task }, State>(({ task }, s) => { s.links.push({ note: "old", also: task }); });
+const remove = handler<{ task: Task }, State>(({ task }, s) => { s.tasks.remove(task); });
+const rename = handler<void, State>((_, s) => { for (const l of s.links) l.note = "new"; });
+const clear = handler<void, State>((_, s) => { for (const l of s.links) l.also = undefined; });
+export default pattern((s: PatternState<State>) => ({
+  tasks: s.tasks, notes: s.links.map((l) => l.note),
+  add: add(s), link: link(s), remove: remove(s), rename: rename(s), clear: clear(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const keep = test("a removed task", t => {
+  const ada = t.owner("Ada");
+  const app = List({});
+  return [
+    ada.sends(app.add, undefined),
+    ada.sends(app.link, ({ read }) => ({ task: read(app.tasks)[0] })),
+    ada.sends(app.remove, ({ read }) => ({ task: read(app.tasks)[0] })),
+    ada.sends(app.rename, undefined),
+    ada.sees(app.notes, ["new"]),
+    ada.sends(app.clear, undefined),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let source = runner.instances[0].source;
+    let (relation, columns) = source
+        .names
+        .iter()
+        .find_map(|(scope, names)| match scope {
+            ScopeName::Field(id) if names.contains_key("also") => Some((RelationId(*id), names)),
+            _ => None,
+        })
+        .unwrap();
+    let key = RelationKey {
+        lineage: runner.instances[0].plan.verified().header.lineage,
+        relation,
+    };
+    let also = columns["also"];
+    let stored = |runner: &Runner<'_>| {
+        let rows = runner.store.read(|s| s.scan_relation(key)).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let label = row.field_labels.get(&also).copied();
+        (row.fields.get(&also).cloned(), label)
+    };
+    let (clear, steps) = test.steps.split_last().unwrap();
+    let mut linked = None;
+    for (i, step) in steps.iter().enumerate() {
+        runner.step(&step.action).unwrap();
+        if i == 1 {
+            linked = Some(stored(&runner));
+        }
+    }
+    let linked = linked.unwrap();
+    assert!(matches!(linked.0, Some(Stored::Ref(_))), "{linked:?}");
+    assert_eq!(stored(&runner), linked);
+    // An event that writes the field replaces the reference.
+    runner.step(&clear.action).unwrap();
+    assert_eq!(stored(&runner).0, None);
 }
 
 #[test]

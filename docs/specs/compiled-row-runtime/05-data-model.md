@@ -188,8 +188,8 @@ A _reference_ is a value that names something. There are seven kinds:
   the list reads through the field. A handler that reads through it is
   refused (LANG-44). Everything that does not read through the reference
   keeps its value, and the reference can be replaced and the row that holds
-  it removed. An event that writes other fields of that row keeps the stored
-  reference, also where it reads as absent.
+  it removed. An event keeps the stored value and label of each field that it
+  does not write, whether or not it could read the field.
 
   A browser does not know which rows are gone. A handler whose result is
   final there (CLIENT-52) still finds the reference in a `PerSession`
