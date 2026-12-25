@@ -837,7 +837,11 @@ impl super::Worlds {
             } else {
                 std::mem::take(&mut rows)
             };
-            let missing = client::MissingTarget::Gone(&|r| complete.contains(&r));
+            let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+            let missing = client::MissingTarget::Gone {
+                loaded: &|r| complete.contains(&r),
+                reader: caller.clearance(),
+            };
             client::materialize_with(&policy, plan, input, &mut labels, &classes, missing).ok()?
         };
         crate::directory::application::inputs::attach(plan, &policy, &mut world)?;

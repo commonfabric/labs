@@ -153,6 +153,11 @@ pub(super) struct Projection {
     references: BTreeMap<[u8; 32], RelationId>,
     /// The decoded rows of a load whose references `settle` still checks.
     unsettled: Vec<RowKey>,
+    /// Whether a decoded row refers to another one.
+    refers: bool,
+    /// Whether a deadline decides if the reader may know of a row that another
+    /// one refers to.
+    timed: bool,
     // A session edit can retain its whole class set even when other
     // collections carry unrelated private labels.
     local_classes: BTreeMap<[u8; 32], BTreeSet<u32>>,
@@ -583,7 +588,8 @@ impl ProjectionScan<'_> {
         if self.pending != 0 || self.remaining != 0 {
             return Err("Incomplete relation".into());
         }
-        self.projection.settle(self.plan, self.query.policy)?;
+        self.projection
+            .settle(self.plan, self.query.policy, self.query.actor.principal)?;
         Ok(self.projection)
     }
 }
@@ -802,7 +808,7 @@ impl Projected<'_> {
             return Err(error);
         }
         result?;
-        projection.settle(plan, policy)?;
+        projection.settle(plan, policy, query.actor.principal)?;
         if projection.world.rows.len() > PageRows::LIMIT {
             projection.pages = PageRows::default();
         }
@@ -1046,7 +1052,8 @@ impl Worlds {
                 p.grants > policy.position.grants
                     || (p != policy.position && policy.position != labels.position())
             })
-            || entry.expiry.is_some_and(|t| t < policy.time as i64);
+            || entry.expiry.is_some_and(|t| t < policy.time as i64)
+            || (entry.timed && entry.time != policy.time);
         if rebuild {
             entry.dirty.clear();
             entry.dirty.extend(
@@ -1065,7 +1072,7 @@ impl Worlds {
                 id: Id::from_bytes(id),
             };
             let was_visible = entry.references.remove(&id).is_some();
-            entry.world.rows.remove(&row_key);
+            let prior = entry.world.rows.remove(&row_key);
             entry.world.row_order.remove(&row_key);
             entry.world.partitions.remove(&row_key);
             let current = if self.touched.contains(&(k, id)) {
@@ -1079,13 +1086,22 @@ impl Worlds {
             };
             let current = current.filter(|row| reader.visible(plan, k.relation, row));
             // Rows that refer to a missing row have to be decoded again when it
-            // comes back.
-            if current.is_some() && !entry.world.tombstones.is_empty() {
-                let mut home = row_key.clone();
-                rebuild |= plan.relations.keys().any(|&relation| {
-                    home.relation = relation;
-                    entry.world.tombstones.contains_key(&home)
-                });
+            // comes back, or when it gets other readers.
+            if let Some(row) = &current {
+                if let Some(prior) = prior {
+                    let class = row.labels.existence;
+                    let same = match entry.classes.get(&class) {
+                        Some(label) if class != 0 => prior.existence == *label,
+                        _ => class == 0 && prior.existence == entry.dictionary.public(),
+                    };
+                    rebuild |= entry.refers && !same;
+                } else if !entry.world.tombstones.is_empty() {
+                    let mut home = row_key.clone();
+                    rebuild |= plan.relations.keys().any(|&relation| {
+                        home.relation = relation;
+                        entry.world.tombstones.contains_key(&home)
+                    });
+                }
             }
             // Other rows can still refer to a disappearing target. A replaced
             // row can also be the last user of a class checked by check_local.
@@ -1162,7 +1178,7 @@ impl Worlds {
             viewer.restore(plan, Some(verified.hash()), policy.instance, &mut changed)?;
             entry.register(&changed)?;
             entry.update(plan, policy, labels, changed, true)?;
-            entry.settle(plan, policy)?;
+            entry.settle(plan, policy, reader.principal)?;
             if let Some(directory) = directory {
                 directory.apply_references(plan, &mut entry.world, &mut entry.dictionary)?;
                 crate::directory::application::inputs::attach(plan, policy, &mut entry.world)
@@ -1340,7 +1356,7 @@ impl Projection {
         if !changed.is_empty() {
             self.update(plan, policy, labels, changed, true)?;
         }
-        self.settle(plan, policy)?;
+        self.settle(plan, policy, viewer.reader.principal)?;
         if viewer.session().is_some() && !plan.interface.field_scopes.is_empty() {
             // The VM requires evidence of an authenticated override lookup
             // even when a collection is empty or every value is the default.
@@ -1394,7 +1410,7 @@ impl Projection {
                 held: &self.references,
                 missing: client::MissingTarget::Unknown,
             };
-            self.unsettled.extend(checked(client::decode_rows(
+            let unsettled = checked(client::decode_rows(
                 &mut self.world,
                 policy,
                 plan,
@@ -1402,7 +1418,9 @@ impl Projection {
                 &self.classes,
                 &self.dictionary.public(),
                 targets,
-            ))?);
+            ))?;
+            self.refers |= !unsettled.is_empty();
+            self.unsettled.extend(unsettled);
         }
         Ok(())
     }
@@ -1410,21 +1428,36 @@ impl Projection {
     /// Ends a load. A reader who may not know of a row gets the same whether it
     /// exists or not, and only the row itself says who may know of it. So the
     /// references wait until every row of the load is decoded (DATA-15).
-    fn settle(&mut self, plan: &ExecutablePlan, policy: &BrowserPolicy) -> HostResult<()> {
+    fn settle(
+        &mut self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        reader: PrincipalId,
+    ) -> HostResult<()> {
+        if self.unsettled.is_empty() {
+            return Ok(());
+        }
+        let reader = BrowserSession {
+            principal: did(&reader.0),
+            id: vec![],
+        };
+        let (reader, _) = checked(policy.session(&reader, 0, &self.dictionary))?;
         let targets = client::Targets {
             held: &self.references,
-            missing: client::MissingTarget::Gone(&|r| {
-                self.loaded.contains(&r) || self.activated.contains(&r)
-            }),
+            missing: client::MissingTarget::Gone {
+                loaded: &|r| self.loaded.contains(&r) || self.activated.contains(&r),
+                reader: reader.clearance(),
+            },
         };
-        checked(client::settle_rows(
+        self.timed |= checked(client::settle_rows(
             &mut self.world,
             policy,
             plan,
             std::mem::take(&mut self.unsettled),
             &mut self.dictionary,
             targets,
-        ))
+        ))?;
+        Ok(())
     }
 }
 
@@ -1485,6 +1518,10 @@ export const Links = pattern((s: PatternState<State>) => ({
             position: labels.position(),
             // The only policy that depends on the reader.
             bindings: plan.policies.iter().map(|(&id, _)| (id, bob)).collect(),
+            access: commonfabric_core_exec::cfc::Access {
+                facts: vec![Atom::User("bob".into())],
+                ..Default::default()
+            },
             ..Default::default()
         };
         let row = |relation, id: u8, field: u32, value, class| {
@@ -1522,7 +1559,7 @@ export const Links = pattern((s: PatternState<State>) => ({
             for rows in rows {
                 load.update(&plan, &policy, &labels, rows, true)?;
             }
-            load.settle(&plan, &policy)?;
+            load.settle(&plan, &policy, PrincipalId([2; 32]))?;
             let key = RowKey {
                 relation: links,
                 id: Id::from_bytes([1; 32]),
@@ -2031,8 +2068,10 @@ export const Links = pattern((s: PatternState<State>) => ({
         Ok(())
     }
 
+    /// One row refers to another, which is removed, comes back, and gets other
+    /// readers. A kept projection tells the same as a new one.
     #[test]
-    fn a_removed_row_is_gone_for_a_kept_projection_and_for_a_new_one() -> HostResult<()> {
+    fn a_missing_row_is_gone_for_a_kept_projection_and_for_a_new_one() -> HostResult<()> {
         let mut source = fixture::fixture();
         let links = RelationId(1);
         let mut relation = source.relations[&fixture::REL].clone();
@@ -2044,38 +2083,63 @@ export const Links = pattern((s: PatternState<State>) => ({
         });
         source.relations.insert(links, relation);
         let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
-        let labels = LabelStore::default();
-        let policy = BrowserPolicy {
-            position: labels.position(),
-            ..Default::default()
-        };
-        let removed = RowKey {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let [others, until] = [Atom::User("others".into()), Atom::Expires(10)].map(|atom| {
+            let label = Label {
+                confidentiality: vec![vec![atom]],
+                ..Default::default()
+            };
+            labels.write(&mut store, |tx| tx.intern_class(label))
+        });
+        let (others, until) = (others?, until?);
+        let target = RowKey {
             relation: fixture::REL,
             id: Id::from_bytes(fixture::confirmed(1, 1).row.id),
         };
         let mut cache = Worlds::default();
-        for batch in [1, 2] {
+        // The class of the target's readers, whether the batch wrote the target,
+        // the time, and whether the reader finds the target.
+        let steps = [
+            (Some(0), true, 5, true),
+            (None, true, 5, false),
+            (Some(0), true, 5, true),
+            (Some(others), true, 5, false),
+            // An edit of the target changes nothing for this reader.
+            (Some(others), true, 5, false),
+            (Some(until), true, 5, true),
+            (Some(until), false, 20, false),
+        ];
+        for (batch, (class, written, time, found)) in (1..).zip(steps) {
+            let policy = BrowserPolicy {
+                position: labels.position(),
+                time,
+                ..Default::default()
+            };
             let head = image::Positions {
                 batch,
                 ..Default::default()
             };
             let mut image = MemoryImage::new(head.clone());
-            let target = fixture::confirmed(1, 1).row;
+            let row = class.map(|class| {
+                let mut row = fixture::confirmed(1, 1).row;
+                row.version = batch as i64;
+                row.labels.existence = class;
+                row
+            });
             let link = image::Row {
                 id: [2; 32],
-                fields: [(fixture::KEY.0, Stored::Ref(target.id))].into(),
+                fields: [(fixture::KEY.0, Stored::Ref(*target.id.as_bytes()))].into(),
                 ..Default::default()
             };
-            if batch == 2 {
-                let mut event = EventOverlay::new(EventOutcome::Accepted(vec![]));
-                event.deletes.push((key(&source, fixture::REL), target.id));
-                cache.observe(&event);
-                cache.advance(0, batch);
+            if written {
+                let target = (key(&source, fixture::REL), *target.id.as_bytes());
+                cache.mark_changed([target].into_iter());
             }
-            for (r, row) in [
-                (fixture::REL, (batch == 1).then_some(target)),
-                (links, Some(link)),
-            ] {
+            cache.advance(0, batch);
+            let rows = 1 + usize::from(row.is_some());
+            for (r, row) in [(fixture::REL, row), (links, Some(link))] {
                 let columns = client::storage_columns(&source, r).unwrap();
                 let data = image
                     .accounting()
@@ -2083,23 +2147,20 @@ export const Links = pattern((s: PatternState<State>) => ({
                 image.install_relation(data, &head, &[])?;
             }
             let read = |worlds: &mut Worlds| {
+                let root = image.sequenced();
                 worlds
-                    .project(
-                        &plan,
-                        PrincipalId([9; 32]),
-                        &policy,
-                        &labels,
-                        image.sequenced(),
-                        None,
-                    )
+                    .project(&plan, PrincipalId([9; 32]), &policy, &labels, root, None)
                     .map(|p| {
                         let world = &p.world;
-                        (world.rows.len(), world.tombstones.contains_key(&removed))
+                        (world.rows.len(), !world.tombstones.contains_key(&target))
                     })
             };
-            let expected = if batch == 1 { (2, false) } else { (1, true) };
-            assert_eq!(read(&mut Worlds::default())?, expected);
-            assert_eq!(read(&mut cache)?, expected);
+            assert_eq!(
+                read(&mut Worlds::default())?,
+                (rows, found),
+                "batch {batch}"
+            );
+            assert_eq!(read(&mut cache)?, (rows, found), "batch {batch}");
         }
         Ok(())
     }

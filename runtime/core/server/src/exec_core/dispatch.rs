@@ -1052,6 +1052,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             policy: &policy,
             identity: host.identity.as_ref().unwrap(),
             revisions: &host.revisions,
+            reshaped: &host.reshaped,
             store: &store,
         };
         let mut dictionary = LabelDictionary::default();

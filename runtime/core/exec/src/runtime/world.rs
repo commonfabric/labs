@@ -846,6 +846,13 @@ impl World {
         Ok(Some(label))
     }
 
+    /// The row that a reference leads to. A row that this reader may not know of
+    /// reads as one that is gone, also if the world has it (DATA-15).
+    pub(crate) fn target(&self, key: &RowKey) -> Option<&Row> {
+        let row = self.rows.get(key)?;
+        (!self.tombstones.contains_key(key)).then_some(row)
+    }
+
     /// Whether the host left out a row of this collection.
     pub(crate) fn withholds_any(&self, relation: RelationId) -> bool {
         self.omitted

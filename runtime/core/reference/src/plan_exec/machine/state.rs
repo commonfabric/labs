@@ -76,32 +76,34 @@ impl Machine<'_, '_, '_> {
         let relation = self.relation_existence(key.relation)?;
         let label = self.labels.join_ids(&relation, &link.label)?;
         self.use_read_label(&label)?;
-        let row = self.row(key).cloned();
-        let last_existence = row
-            .as_ref()
-            .map(|row| &row.existence)
-            .or_else(|| {
-                self.changes
-                    .iter()
-                    .rev()
-                    .find_map(|entry| match &entry.change {
-                        Change::Remove(row) if row == key => Some(&entry.label),
-                        _ => None,
-                    })
-            })
-            .or_else(|| self.environment.world.tombstones.get(key));
-        if let Some(actual) = last_existence {
-            // A row that this reader may not know of reads as one that is gone.
-            if !self
-                .labels
-                .can_access_id(self.environment.clearance, actual)?
-            {
-                return Ok(None);
-            }
-            let label = self.labels.join_ids(&label, actual)?;
-            self.use_read_label(&label)?;
+        if !self.observe_row(key, &label)? {
+            return Ok(None);
         }
-        Ok(row)
+        Ok(self.row(key).cloned())
+    }
+
+    /// Adds the label of the row, or of its removal, to the `label` of the read.
+    /// A row that this reader may not know of reads as one that is gone, so the
+    /// answer is false.
+    fn observe_row(&mut self, key: &RowKey, label: &TimedLabel) -> Step<bool> {
+        let removals = self.changes.iter().rev();
+        let mut removals = removals.filter_map(|entry| match &entry.change {
+            Change::Remove(row) if row == key => Some(&entry.label),
+            _ => None,
+        });
+        let row = self.row(key).map(|row| &row.existence);
+        let actual = row.or_else(|| removals.next());
+        let actual = actual.or_else(|| self.environment.world.tombstones.get(key));
+        let Some(actual) = actual.cloned() else {
+            return Ok(true);
+        };
+        let clearance = self.environment.clearance;
+        if !self.labels.can_access_id(clearance, &actual)? {
+            return Ok(false);
+        }
+        let label = self.labels.join_ids(label, &actual)?;
+        self.use_read_label(&label)?;
+        Ok(true)
     }
 
     /// Whether an earlier event or this one removed the row that a read did not
@@ -124,12 +126,7 @@ impl Machine<'_, '_, '_> {
         // no common witness guaranteed for every present and absent answer.
         let label = self.labels.join_ids(&label, &self.labels.public())?;
         self.use_read_label(&label)?;
-        let Some(existence) = self.row(key).map(|row| row.existence.clone()) else {
-            return Ok(false);
-        };
-        // A row that this reader may not know of reads as one that is gone.
-        let clearance = self.environment.clearance;
-        Ok(self.labels.can_access_id(clearance, &existence)?)
+        Ok(self.observe_row(key, &label)? && self.row(key).is_some())
     }
 
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {

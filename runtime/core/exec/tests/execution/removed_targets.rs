@@ -6,17 +6,25 @@ use commonfabric_core_store::{image, schema};
 
 const ALICE: &str =
     r#"readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "alice" }]"#;
+const EVERYBODY: &str = "";
 const OWN: &str =
     r#"readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]"#;
 
-/// One link, whose references name a task of Alice's.
+/// One link, whose references name a task.
 struct Links {
     plan: ExecutablePlan,
     lock: commonfabric_core_compiler::PlanLock,
     labels: LabelDictionary,
-    /// What only Alice may read, and what only Bob may.
-    private: [TimedLabel; 2],
+    /// What only Alice may read, what only Bob may, and what a team may.
+    private: [TimedLabel; 3],
+    /// The list that has the task, and who may know of the task.
+    task: (&'static str, u32),
 }
+
+/// The class of what only Alice may read, and of what Bob may read because he
+/// is in the team.
+const ALICES: u32 = 1;
+const TEAMS: u32 = 3;
 
 /// Who may read the reference.
 #[derive(Clone, Copy, PartialEq)]
@@ -26,23 +34,50 @@ enum Reference {
     Bobs,
 }
 
+/// How a host reads the image.
+#[derive(Clone, Copy)]
+enum Loaded {
+    /// It loaded every list.
+    All,
+    /// It knows that it did not load every list.
+    Some,
+    /// It cannot tell.
+    Unknown,
+    /// It has to have every row.
+    Exact,
+}
+
 impl Links {
     /// Compiles the pattern for tasks that `readers` may read.
     fn new(readers: &str) -> Self {
+        Self::with_lists(readers, readers)
+    }
+
+    /// Compiles the pattern for two lists of tasks, each with its readers.
+    fn with_lists(readers: &str, others: &str) -> Self {
+        let [tasks, others] = [readers, others].map(|readers| match readers {
+            EVERYBODY => "Default<Task[], []>".to_owned(),
+            readers => format!("Confidential<Default<Task[], []>, {readers}>"),
+        });
         let compiled = compile_pattern(&format!(
             r#"import {{type Confidential, type CurrentPrincipal, type Default, isUnavailable, pattern, type PatternState}} from "@commonfabric/pattern-language";
 interface Task {{ title: string }}
 interface Link {{ note: string; task: Task; also?: Task }}
-interface State {{ tasks: Confidential<Default<Task[], []>, {readers}>; links: Link[] }}
+interface State {{
+  tasks: {tasks};
+  links: Link[];
+  others: {others};
+}}
 export const Links = pattern((s: PatternState<State>) => ({{
   notes: s.links.map((l) => ({{ text: l.note }})),
   also: s.links.map((l) => ({{ text: l.note, title: l.also?.title ?? "none" }})),
   titles: s.links.map((l) => ({{ text: l.note, title: l.task.title }})),
   tested: s.links.map((l) => ({{ text: l.note, unread: isUnavailable(l.task.title) }})),
+  found: s.links.map((l) => ({{ text: l.note, title: s.tasks.find((t) => t === l.task)?.title ?? "none" }})),
 }}));"#
         ));
         let mut labels = LabelDictionary::new();
-        let private = ["alice", "bob"].map(|name| {
+        let private = ["alice", "bob", "team"].map(|name| {
             labels
                 .intern(Label {
                     confidentiality: vec![vec![Atom::User(name.into())]],
@@ -55,7 +90,23 @@ export const Links = pattern((s: PatternState<State>) => ({{
             lock: compiled.updated_lock,
             labels,
             private,
+            task: ("tasks", ALICES),
         }
+    }
+
+    fn reader(&self, name: &str) -> Session {
+        let mut facts = vec![Atom::User(name.into())];
+        if name == "bob" {
+            facts.push(Atom::User("team".into()));
+        }
+        Session::authenticated(
+            name.into(),
+            self.labels.public(),
+            Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default()),
+            vec![1],
+            Vec::new(),
+            0,
+        )
     }
 
     fn relation(&self, name: &str) -> RelationId {
@@ -73,9 +124,10 @@ export const Links = pattern((s: PatternState<State>) => ({{
         reader: &str,
         present: bool,
         reference: Reference,
-        missing: MissingTarget,
+        loaded: Loaded,
     ) -> Result<World, Refusal> {
-        let (tasks, links) = (self.relation("tasks"), self.relation("links"));
+        let (list, readers) = self.task;
+        let (tasks, links) = (self.relation(list), self.relation("links"));
         let class = match reference {
             Reference::Public => 0,
             Reference::Private => 1,
@@ -108,8 +160,8 @@ export const Links = pattern((s: PatternState<State>) => ({{
         if present {
             let title = self.field(tasks, "title");
             let mut task = row(1, vec![(title, schema::Value::Text(b"Alice's".to_vec()))]);
-            task.labels.existence = 1;
-            task.field_labels = [(title, 1)].into();
+            task.labels.existence = readers;
+            task.field_labels = [(title, readers)].into();
             rows.push(ConfirmedRow {
                 relation: tasks,
                 row: task,
@@ -128,8 +180,17 @@ export const Links = pattern((s: PatternState<State>) => ({{
             bindings: dynamic.map(|(&id, _)| (id, bound)).collect(),
             ..Default::default()
         };
-        let [alice, bob] = self.private.clone();
-        let classes = [(1, alice), (2, bob)].into();
+        let classes = (1..).zip(self.private.clone()).collect();
+        let reader = self.reader(reader);
+        let whole = matches!(loaded, Loaded::All);
+        let missing = match loaded {
+            Loaded::All | Loaded::Some => MissingTarget::Gone {
+                loaded: &|_| whole,
+                reader: reader.clearance(),
+            },
+            Loaded::Unknown => MissingTarget::Unknown,
+            Loaded::Exact => MissingTarget::Refused,
+        };
         materialize_with(
             &policy,
             &self.plan,
@@ -145,7 +206,7 @@ export const Links = pattern((s: PatternState<State>) => ({{
         let verified = verify_plan(&self.plan).unwrap();
         let view = ViewId(self.lock.views.active[&format!("entry#Links.{name}")]);
         let query = self.plan.views[&view].query;
-        let session = session(&self.labels, reader, 1);
+        let session = self.reader(reader);
         let identity = SpaceIdentity::new(&[8; 32]);
         let (bindings, authority) = Default::default();
         let evaluator =
@@ -183,14 +244,11 @@ fn failed() -> Value {
     Value::Reason(UnavailableReason::Error)
 }
 
-/// The host loaded every list, and the row is in none of them.
-const GONE: MissingTarget = MissingTarget::Gone(&|_| true);
-
 #[test]
 fn whoever_may_read_a_reference_learns_that_its_row_is_gone() {
     for readers in [ALICE, OWN] {
         let mut links = Links::new(readers);
-        let world = links.world("alice", false, Reference::Private, GONE);
+        let world = links.world("alice", false, Reference::Private, Loaded::All);
         let world = world.unwrap();
         let mut row = |name| links.row(name, "alice", &world).unwrap();
         assert_eq!(row("notes"), [text("note")]);
@@ -206,15 +264,16 @@ fn whoever_may_read_a_reference_learns_that_its_row_is_gone() {
 fn a_reader_who_may_not_see_the_row_does_not_learn_that_it_is_gone() {
     for readers in [ALICE, OWN] {
         let mut links = Links::new(readers);
-        for name in ["notes", "also", "titles", "tested"] {
+        for name in ["notes", "also", "titles", "tested", "found"] {
             let [before, after] = [true, false].map(|present| {
-                let world = links.world("bob", present, Reference::Public, GONE);
+                let world = links.world("bob", present, Reference::Public, Loaded::All);
                 links.row(name, "bob", &world.unwrap())
             });
             assert_eq!(before, after, "{name}");
             let expected = match name {
                 "notes" => vec![text("note")],
                 "tested" => vec![text("note"), Value::Bool(true)],
+                "found" => vec![text("note"), text("none")],
                 _ => vec![text("note"), failed()],
             };
             // Bob may not know what is in a list that is only for Alice. That
@@ -230,22 +289,67 @@ fn a_reader_who_may_not_see_the_row_does_not_learn_that_it_is_gone() {
 #[test]
 fn a_reference_to_another_persons_row_reads_as_absent_before_and_after() {
     let mut links = Links::new(OWN);
-    for name in ["notes", "also", "titles", "tested"] {
+    for name in ["notes", "also", "titles", "tested", "found"] {
         let [before, after] = [true, false].map(|present| {
-            let world = links.world("bob", present, Reference::Bobs, GONE);
+            let world = links.world("bob", present, Reference::Bobs, Loaded::All);
             links.row(name, "bob", &world.unwrap()).unwrap()
         });
         assert_eq!(before, after, "{name}");
-        if name == "also" {
+        if ["also", "found"].contains(&name) {
             assert_eq!(after, [text("note"), text("none")]);
         }
     }
     // The same for a reference that Alice may read, which names Alice's row.
     let world = links
-        .world("alice", true, Reference::Private, GONE)
+        .world("alice", true, Reference::Private, Loaded::All)
         .unwrap();
     let also = links.row("also", "alice", &world).unwrap();
     assert_eq!(also, [text("note"), text("Alice's")]);
+}
+
+/// The task is not one of Bob's, but Bob may read it because of evidence. The
+/// reference carries no such evidence.
+#[test]
+fn a_reader_finds_a_row_that_evidence_releases() {
+    let mut links = Links::new(OWN);
+    links.task = ("tasks", TEAMS);
+    for reference in [Reference::Public, Reference::Bobs] {
+        let world = links.world("bob", true, reference, Loaded::All).unwrap();
+        for name in ["also", "titles", "found"] {
+            let row = links.row(name, "bob", &world).unwrap();
+            assert_eq!(row, [text("note"), text("Alice's")], "{name}");
+        }
+        let tested = links.row("tested", "bob", &world).unwrap();
+        assert_eq!(tested, [text("note"), Value::Bool(false)]);
+    }
+    let world = links.world("bob", false, Reference::Bobs, Loaded::All);
+    let also = links.row("also", "bob", &world.unwrap()).unwrap();
+    assert_eq!(also, [text("note"), text("none")]);
+}
+
+/// Two lists have rows of one type. A reader gets the same, under the same
+/// label, before and after a row of either list is gone that the reader may not
+/// know of.
+#[test]
+fn the_list_of_a_row_that_a_reader_may_not_know_of_stays_unknown() {
+    for (readers, others) in [(OWN, EVERYBODY), (EVERYBODY, OWN), (OWN, ALICE)] {
+        let mut links = Links::with_lists(readers, others);
+        for list in ["tasks", "others"] {
+            links.task = (list, ALICES);
+            for reference in [Reference::Public, Reference::Bobs] {
+                for name in ["notes", "also", "titles", "tested", "found"] {
+                    let [before, after] = [true, false].map(|present| {
+                        let world = links.world("bob", present, reference, Loaded::All);
+                        let list = links.list(name, "bob", &world.unwrap());
+                        let list = list.ok()?;
+                        let rows = list.rows.iter().map(|row| (row.id, row.record.clone()));
+                        Some((list.existence, rows.collect::<Vec<_>>()))
+                    });
+                    assert_eq!(before, after, "{name} of a task in {list}");
+                }
+            }
+        }
+    }
 }
 
 /// Alice may read the tasks. The reference says less than that, so a value that
@@ -254,7 +358,7 @@ fn a_reference_to_another_persons_row_reads_as_absent_before_and_after() {
 fn a_public_reference_to_a_private_row_stays() {
     for readers in [ALICE, OWN] {
         let mut links = Links::new(readers);
-        let world = links.world("alice", false, Reference::Public, GONE);
+        let world = links.world("alice", false, Reference::Public, Loaded::All);
         let world = world.unwrap();
         let mut row = |name| links.row(name, "alice", &world).unwrap();
         assert_eq!(row("notes"), [text("note")]);
@@ -270,7 +374,7 @@ fn a_public_reference_to_a_private_row_stays() {
         let [note, gone] = &fields(&row[0].value)[..] else {
             panic!("{row:?}");
         };
-        let bob = session(&links.labels, "bob", 1);
+        let bob = links.reader("bob");
         let mut reads = |value: &Datum| {
             let labels = &mut links.labels;
             labels.can_access_id(bob.clearance(), &value.label).unwrap()
@@ -285,7 +389,9 @@ fn a_public_reference_to_a_private_row_stays() {
 #[test]
 fn a_tab_does_not_learn_that_a_row_was_withheld() {
     let mut links = Links::new(OWN);
-    let mut world = links.world("bob", false, Reference::Bobs, GONE).unwrap();
+    let mut world = links
+        .world("bob", false, Reference::Bobs, Loaded::All)
+        .unwrap();
     let task = RowKey {
         relation: links.relation("tasks"),
         id: commonfabric_core_ir::identity::Id::from_bytes([1; 32]),
@@ -293,7 +399,7 @@ fn a_tab_does_not_learn_that_a_row_was_withheld() {
     let relation = links.relation("links");
     let also = FieldId(links.field(relation, "also"));
     let ty = &links.plan.relations[&relation].fields[&also].ty;
-    let reader = session(&links.labels, "bob", 1);
+    let reader = links.reader("bob");
     let [gone, withheld] = [false, true].map(|withheld| {
         if withheld {
             world.omitted.insert(task.clone(), ());
@@ -333,7 +439,7 @@ fn an_absent_value_does_not_claim_the_author_of_its_reference() {
     };
     links.private[0] = links.labels.intern(authored).unwrap();
     let [present, absent] = [true, false].map(|present| {
-        let world = links.world("alice", present, Reference::Private, GONE);
+        let world = links.world("alice", present, Reference::Private, Loaded::All);
         let world = world.unwrap();
         let relation = links.relation("links");
         let also = FieldId(links.field(relation, "also"));
@@ -350,12 +456,11 @@ fn an_absent_value_does_not_claim_the_author_of_its_reference() {
 #[test]
 fn an_image_without_the_list_of_the_row_has_to_be_loaded_again() {
     let mut links = Links::new(ALICE);
-    let unloaded = |_: RelationId| false;
-    for missing in [MissingTarget::Refused, MissingTarget::Gone(&unloaded)] {
-        let world = links.world("alice", false, Reference::Private, missing);
+    for loaded in [Loaded::Exact, Loaded::Some] {
+        let world = links.world("alice", false, Reference::Private, loaded);
         assert!(matches!(world, Err(Refusal::Refused)));
     }
-    let world = links.world("alice", false, Reference::Private, MissingTarget::Unknown);
+    let world = links.world("alice", false, Reference::Private, Loaded::Unknown);
     let world = world.unwrap();
     assert_eq!(links.row("notes", "alice", &world).unwrap(), [text("note")]);
 }
