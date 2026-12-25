@@ -3,12 +3,17 @@
         "pulls": [
             "11204"
         ],
+        "commit": "ba2acf5f67ca509d8503cc205b01d330889eb467",
+        "kinds": [
+            "own checks"
+        ],
         "previous": [
             "42d6fba577"
         ],
-        "kinds": [
-            "rust 1/2"
-        ],
-        "commit": "ba2acf5f67ca509d8503cc205b01d330889eb467"
+        "extra": [
+            "removed",
+            "removed-search",
+            "open-tab"
+        ]
     }
 ]
