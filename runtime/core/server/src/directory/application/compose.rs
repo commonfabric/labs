@@ -2193,8 +2193,11 @@ impl Live {
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
     ) -> UnavailableReason {
-        let (Some(target), Some(directory)) = (external, self.application.directory.upgrade())
-        else {
+        // An instance of this space needs nothing of the directory.
+        let Some(target) = external else {
+            return UnavailableReason::Refused;
+        };
+        let Some(directory) = self.application.directory.upgrade() else {
             return UnavailableReason::Refused;
         };
         let busy = self.application.busy_sources.borrow();

@@ -53,7 +53,7 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{Copied, Refused, Store},
     instances::{Binding, Source},
     labels::LabelStore,
     schema::RelationKey,
@@ -80,6 +80,41 @@ pub(super) type RuleRun = (
     commonfabric_core_store::events::PrincipalId,
     bool,
 );
+
+/// The way from a space to its directory and so to all other spaces. A copy of
+/// the space has none: it notes that its read asked, because the read can have
+/// taken the refusal for something that is not there.
+#[derive(Clone, Default)]
+pub(in crate::directory) struct Reach {
+    shared: std::sync::Weak<super::create::Shared>,
+    copied: Option<Copied>,
+}
+
+impl Reach {
+    pub fn new(shared: std::sync::Weak<super::create::Shared>) -> Self {
+        Self {
+            shared,
+            copied: None,
+        }
+    }
+
+    pub fn upgrade(&self) -> Option<Arc<super::create::Shared>> {
+        if let Some(copied) = &self.copied {
+            copied.refuse(Refused::Missing("another space"));
+            return None;
+        }
+        self.shared.upgrade()
+    }
+
+    pub fn downgrade(&self) -> std::sync::Weak<super::create::Shared> {
+        self.shared.clone()
+    }
+
+    /// Whether a server runs the space. A copy answers like the space.
+    fn is_served(&self) -> bool {
+        self.shared.strong_count() > 0
+    }
+}
 
 pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
@@ -128,7 +163,7 @@ pub(super) struct Worker {
     pub(super) plans: SpacePlans,
     mounts: RefCell<bindings::Mounts>,
     pub home: bool,
-    pub directory: std::sync::Weak<super::create::Shared>,
+    pub directory: Reach,
     pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
     pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
     pub foreign: RefCell<compose::ForeignReads>,
@@ -467,6 +502,77 @@ impl Worker {
             admission: None,
             sequencing: Sequencing::default(),
             public,
+        })
+    }
+
+    /// What a read on a copy of the space needs of this worker. `store` is the
+    /// copy, and `core` its engine. All that a read finds or loads stays in the
+    /// result. It shares the verified plans, which no position changes, and the
+    /// values of the session's open pages.
+    pub(super) fn reading_copy(
+        &self,
+        core: ExecSpaceCore,
+        store: &Store,
+        copied: &Copied,
+    ) -> HostResult<Self> {
+        Ok(Self {
+            journal: None,
+            next_sweep: None,
+            space_id: self.space_id,
+            pages: RefCell::new(core.pages()),
+            receipts: Receipts::detached(store, &core)?,
+            space: RefCell::new(Some(core)),
+            response_writer: None,
+            response_turns: Default::default(),
+            supplied: self.supplied.clone(),
+            reviewed: self.reviewed.clone(),
+            writer: Default::default(),
+            issue_deadlines: Default::default(),
+            creators: Default::default(),
+            failed_triggers: Default::default(),
+            unmatched: Default::default(),
+            unreadable: self.unreadable.clone(),
+            settled_rules: Default::default(),
+            rule_sources: None,
+            #[cfg(test)]
+            issue_time: self.issue_time,
+            #[cfg(test)]
+            after_rule_read: None,
+            #[cfg(test)]
+            leaves_rules: self.leaves_rules,
+            changed: None,
+            plans: self.plans.reading_copy(),
+            mounts: RefCell::new(self.mounts.borrow().clone()),
+            home: self.home,
+            directory: Reach {
+                shared: self.directory.downgrade(),
+                copied: Some(copied.clone()),
+            },
+            sources: Default::default(),
+            observed: Default::default(),
+            foreign: Default::default(),
+            leases: Default::default(),
+            catalog_edges: Default::default(),
+            watching: Default::default(),
+            remote_dependencies: Default::default(),
+            busy_sources: Default::default(),
+            blocked: Default::default(),
+            held: Default::default(),
+            remote: Default::default(),
+            cuts: Default::default(),
+            height: Default::default(),
+            homes: self.homes.reading_copy(copied.clone()),
+            identity: self.identity.clone(),
+            admission: None,
+            sequencing: Sequencing::default(),
+            public: self.public,
+            effects: self.effects.clone(),
+            pending: false,
+            calls: Default::default(),
+            refresh_demand: Default::default(),
+            held_demand: Default::default(),
+            composition: self.composition,
+            record_delegate_authors: self.record_delegate_authors,
         })
     }
 }
@@ -1966,7 +2072,7 @@ impl Execution<'_> {
         let direct = matches!(self.capture, Some(Capture::Window))
             && installed.branch.is_none()
             && historical.is_none()
-            && self.application.directory.strong_count() > 0
+            && self.application.directory.is_served()
             && delegated.is_none()
             && references.is_empty()
             && patterns.is_empty()

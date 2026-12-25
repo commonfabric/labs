@@ -112,6 +112,18 @@ impl Members {
         }))
     }
 
+    /// The entries as they are now. Later changes do not reach the result.
+    pub(crate) fn frozen(&self) -> Result<Self> {
+        let state = self.0.read().expect("member relation");
+        if state.fenced {
+            return Err(Error::Format("Member relation unavailable"));
+        }
+        Ok(Self(Arc::new(RwLock::new(Relation {
+            entries: state.entries.clone(),
+            fenced: false,
+        }))))
+    }
+
     pub(crate) fn close(&self) {
         self.0.write().expect("member relation").fenced = true;
     }

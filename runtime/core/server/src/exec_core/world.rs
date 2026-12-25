@@ -209,6 +209,11 @@ pub(super) struct Hydration<'a, 'plan> {
     pub demand: &'a mut Demand,
 }
 
+/// How many threads load the rows of a plan's relations at most.
+pub(crate) fn loaders() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+}
+
 pub(super) fn promote_with(
     dependencies: &engine::Dependencies,
     image: &mut MemoryImage,
@@ -247,7 +252,7 @@ pub(super) fn promote_with(
         false
     };
     let width = if parallel {
-        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+        store.readers_for(loaders()).max(1)
     } else {
         1
     };

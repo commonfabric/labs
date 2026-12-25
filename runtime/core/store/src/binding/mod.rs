@@ -6,6 +6,8 @@ mod checkpoint;
 mod columns;
 pub(crate) use columns::LaterColumns;
 mod connection;
+mod copied;
+pub use copied::{Copied, Refused};
 pub(crate) mod files;
 mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
@@ -74,6 +76,7 @@ use crate::sequencer::SpacePositions;
 
 use self::{
     checkpoint::{BACKPRESSURE_PAGES, CHECKPOINT_PAGES, Checkpointer},
+    copied::Lent,
     read_gate::ReadGate,
 };
 
@@ -616,6 +619,9 @@ pub struct Store {
     pub(crate) retry_limits: crate::events::RetryLimits,
     lock: Option<lock::SpaceLock>,
     projection: bool,
+    /// Set if this is a copy. It is the last field, so that the copy counts as
+    /// a read until `db` has closed.
+    copied: Option<Copied>,
 }
 
 /// Numbers the openings of a store and the transactions that change rows
@@ -733,6 +739,7 @@ impl Store {
             reference_publisher: None,
             lock: None,
             projection: false,
+            copied: None,
         };
         store.take_work();
         Ok(store)
@@ -849,6 +856,7 @@ impl Store {
             reference_publisher: None,
             lock: Some(lock),
             projection: false,
+            copied: None,
         };
         if store.checkpointer.is_some() {
             store.ensure_projection_indexes()?;
@@ -985,6 +993,9 @@ impl Store {
     }
 
     fn ensure_writable_connection(&mut self) -> Result<()> {
+        if let Some(copied) = &self.copied {
+            return copied.refuse_write("a transaction");
+        }
         if self.lock.is_some() && self.checkpointer.is_none() {
             synced::prepare(&self.path)?;
             // SQLite shares the WAL index by inode. Release the lease before
@@ -1612,6 +1623,11 @@ impl Store {
         &self,
         query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
     ) -> Result<(T, Work)> {
+        if let Some(copied) = &self.copied {
+            // One connection serves nested reads too, since all of them have
+            // the position of the copy.
+            return copied.read_counted(self, query);
+        }
         let mut reader = match self.idle_reader.take() {
             Some(reader) => reader,
             None => self.reader()?,
@@ -1632,6 +1648,9 @@ impl Store {
 
     /// Opens a separate read-only connection to the same space.
     pub fn reader(&self) -> Result<Reader> {
+        if let Some(reader) = self.copied_reader() {
+            return reader;
+        }
         let mut reader = Reader::open(
             &self.path,
             self.readers.clone(),
@@ -1644,6 +1663,9 @@ impl Store {
     /// Opens a read-only connection for a bulk load at a durable position.
     pub fn relation_reader(&self) -> Result<Reader> {
         let reader = self.reader()?;
+        if self.copied.is_some() {
+            return Ok(reader);
+        }
         reader.db.run(|db| {
             db.pragma_update(None, "mmap_size", 256 * 1024 * 1024)?;
             Ok(())
@@ -2026,6 +2048,7 @@ impl Store {
                 reference_publisher: None,
                 lock: None,
                 projection: true,
+                copied: None,
             },
         })
     }
@@ -2406,7 +2429,7 @@ pub struct Reader {
     reader_id: u64,
     pinned: Option<(u64, u64)>,
     commits_can_end: bool,
-    db: Database,
+    db: Lent,
     catalog: Option<(i64, Catalog)>,
     gate: Arc<ReadGate>,
 }
@@ -2428,13 +2451,27 @@ impl Reader {
         };
         db.let_reads_end();
         Ok(Self {
-            db,
+            db: Lent::own(db),
             catalog: None,
             reader_id: gate.combined.reader(),
             pinned: None,
             commits_can_end: false,
             gate,
         })
+    }
+
+    /// A reader whose connection already has the snapshot that it reads. Its gate
+    /// is its own, because the copy that it belongs to counts as one read.
+    fn at(db: Lent, time: u64) -> Self {
+        let gate = Arc::<ReadGate>::default();
+        Self {
+            db,
+            catalog: None,
+            reader_id: gate.combined.reader(),
+            pinned: Some((time, gate.combined.epoch())),
+            commits_can_end: false,
+            gate,
+        }
     }
 
     /// Whether a commit ends a read of this connection that keeps the log from

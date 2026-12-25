@@ -57,6 +57,11 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) single_response: bool,
+    /// Gives a view no time in the turn, so that each one that is read once is
+    /// evaluated outside it.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) reads_outside: bool,
     #[serde(skip)]
     pub composition: CompositionPolicy,
     #[serde(skip)]
@@ -179,6 +184,16 @@ impl CreationPolicy {
         crate::connectors::RESPONSE_SHARE
     }
 
+    /// The time that a view which is read once can hold the turn of its space
+    /// before it goes on outside it.
+    pub(super) fn view_share(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if self.reads_outside {
+            return std::time::Duration::ZERO;
+        }
+        crate::connectors::RESPONSE_SHARE
+    }
+
     pub(super) fn configure(&self, core: &mut SpaceInstance) {
         core.set_ingress_journal(record_bound);
         core.set_invitation_settings(space_instance::InvitationSettings {
@@ -212,6 +227,27 @@ impl Live {
             position: 1,
             subscribers: BTreeMap::new(),
         }
+    }
+
+    /// The space as it is now, for a read that goes on when the turn has ended.
+    /// The caller holds the turn. `readers` is how many connections the read can
+    /// use besides the store's own.
+    pub(super) fn reading_copy(
+        &self,
+        policy: &CreationPolicy,
+        time: u64,
+        readers: usize,
+    ) -> HostResult<(Self, commonfabric_core_store::binding::Copied)> {
+        let (store, copied) = self.core.store().reading_copy(time, readers)?;
+        let mut engine = super::application::Worker::engine(policy)?;
+        self.with_space_engine(|current| engine.open_copy(current, &store, self.core.space_id()))?;
+        let application = self.application.reading_copy(engine, &store, &copied)?;
+        let reader = store.reader()?;
+        let core = self.core.reading_copy(store);
+        let mut copy = Self::new(core, application, reader, self.instance, self.generation);
+        copy.journal_gap_gen = self.journal_gap_gen;
+        copy.position = self.position;
+        Ok((copy, copied))
     }
 
     fn park(self) -> HostResult<bool> {
@@ -359,6 +395,8 @@ impl SpaceSlot {
             && !live.application.pending
             && !live.application.awaited()
             && live.active_subscriptions() == 0
+            // A read outside the turn goes on, and its answer comes back here.
+            && !live.core.store().is_read()
         {
             if !live.consumers.is_empty() {
                 catalog.replace_follows(id, &super::follow::index(live)?)?;
@@ -960,6 +998,8 @@ pub(crate) struct Shared {
     pub(super) tasks: tokio_util::task::TaskTracker,
     pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
+    /// Limits the copies of spaces that slow reads use.
+    pub(super) places: Arc<super::outside::Places>,
     /// Limits the threads that help requests to open spaces.
     pub(super) openers: tokio::sync::Semaphore,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
@@ -1330,6 +1370,7 @@ impl Directory {
             tasks: tokio_util::task::TaskTracker::new(),
             worlds,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
+            places: super::outside::Places::new(workers),
             openers: tokio::sync::Semaphore::new(workers),
             worker_timers: Default::default(),
             calling: Default::default(),
@@ -2565,7 +2606,7 @@ impl Shared {
 
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
         self.clear_departed(id);
-        live.application.directory = self.weak.clone();
+        live.application.directory = super::application::Reach::new(self.weak.clone());
         live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;

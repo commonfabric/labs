@@ -86,6 +86,7 @@ pub(crate) use text::tests::{assert_matches_scan, search_plan};
 mod world;
 use commonfabric_core_exec::client::views;
 pub use world::Worlds;
+pub(crate) use world::loaders;
 
 use crate::{
     HostResult,

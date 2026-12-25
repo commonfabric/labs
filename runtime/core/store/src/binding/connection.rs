@@ -198,6 +198,11 @@ impl Database {
         super::unwanted::watch(&self.db);
     }
 
+    /// Whether the statement that is being prepared belongs to a [`ReadOnlyDb`].
+    pub(super) fn authorizing_read(&self) -> Arc<AtomicBool> {
+        self.authorizing_read.clone()
+    }
+
     pub(super) fn configure(&self) -> Result<()> {
         self.run(|db| {
             db.pragma_update(None, "foreign_keys", true)?;

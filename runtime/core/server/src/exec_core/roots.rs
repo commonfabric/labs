@@ -27,12 +27,24 @@ pub(crate) struct Homes {
     /// The wishes for another type than the one on offer. The log names each
     /// once, because a page finds the same one at every refresh.
     pub(crate) misfits: Arc<Mutex<BTreeSet<wish::Misfit>>>,
+    /// Set for a read on a copy of its space, which has no homes.
+    copied: Option<commonfabric_core_store::binding::Copied>,
 }
 
 /// How many misfits the server remembers. Past it, the log can repeat one.
 const MISFITS: usize = 1024;
 
 impl Homes {
+    /// For a read on a copy of a space. It offers no home, and the copy notes
+    /// when a plan looks for one.
+    pub(crate) fn reading_copy(&self, copied: commonfabric_core_store::binding::Copied) -> Self {
+        Self {
+            misfits: self.misfits.clone(),
+            copied: Some(copied),
+            ..Default::default()
+        }
+    }
+
     fn report_misfits(&self, world: &mut World) {
         let known = self.misfits.clone();
         world.wishes.misfit = Some(std::rc::Rc::new(move |found| {
@@ -192,6 +204,16 @@ impl Homes {
         world: &mut World,
     ) -> WishInputs {
         self.report_misfits(world);
+        if let Some(copied) = &self.copied
+            && plan
+                .inputs
+                .values()
+                .filter_map(|input| input.wish.as_ref())
+                .chain(parts.iter().map(|lookup| &lookup.wish))
+                .any(|wish| wish.source == WishSource::Home)
+        {
+            copied.refuse(commonfabric_core_store::binding::Refused::Missing("a home"));
+        }
         let address = address(actor);
         // Only a directory lookup can establish that this principal has no
         // home yet. A missing snapshot or a refused export stays unavailable.

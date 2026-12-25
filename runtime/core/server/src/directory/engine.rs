@@ -1442,7 +1442,7 @@ impl Live {
                     reads: engine.link_reads.clone(),
                     peer: Arc::downgrade(peer),
                     space: id,
-                    directory: self.application.directory.clone(),
+                    directory: self.application.directory.downgrade(),
                 }),
             );
             slot.insert(Client {

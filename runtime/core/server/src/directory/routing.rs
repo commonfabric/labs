@@ -28,6 +28,7 @@ use super::{
     catalog::{PendingRule, RuleCut},
     create::{Live, Shared, SpaceSlot, Turn},
     left::Left,
+    outside::{self, Found, Outside, Step},
     views::{self, Demand, target_of},
 };
 use crate::{
@@ -861,7 +862,7 @@ impl Drop for Subscriber {
     }
 }
 
-fn frame() -> FrameMessage {
+pub(super) fn frame() -> FrameMessage {
     FrameMessage {
         seq: 1,
         dictionaries: Dictionaries {
@@ -2811,13 +2812,14 @@ impl Shared {
             );
             return Err(error);
         }
-        let admission = if admission.deferred {
+        let mut admission = if admission.deferred {
             let Some(admitted) = self.admit(peer, &mut request, false) else {
                 return Ok(());
             };
             Admission {
                 aside: admission.aside,
                 left: admission.left,
+                outside: admission.outside,
                 ..admitted
             }
         } else {
@@ -2865,6 +2867,8 @@ impl Shared {
                     || super::engine::any_provider(live, peer, instance, plan, reads_home)
             }) == Some(true)
         {
+            // A copy of the space has no homes.
+            admission.outside = None;
             for source in [Some(peer.session.principal), peer.verified.read_home()]
                 .into_iter()
                 .flatten()
@@ -4566,7 +4570,7 @@ impl Shared {
         mut request: Request,
         extensions: Options,
         compiled: super::source::Compilations,
-        admission: Admission,
+        mut admission: Admission,
         write: &mut bool,
     ) -> HostResult<()> {
         let presented = admission.presented;
@@ -5136,22 +5140,42 @@ impl Shared {
                         }
                     }
                 };
-                let mut dictionaries = frame().dictionaries;
                 let left = admission.left.as_ref();
-                let evaluated = Left::during(left.filter(|_| available), || {
-                    let mut demand = available
-                        .then(|| Demand::new(live, peer, m, options, branch, presented))??;
-                    let rows = demand.release(live, peer, m.sub_id, &mut dictionaries, false);
-                    Some((demand, rows))
-                });
-                if left.is_some_and(Left::is_set) {
-                    // A statement that ended early can leave a gap in what the
-                    // read has gathered, so that all of it is dropped.
-                    drop(evaluated);
-                    live.application.forget_reads();
-                    return Ok(());
-                }
-                if let Some((mut demand, rows)) = evaluated {
+                let once =
+                    available && options.once && branch.is_none() && m.instance != live.instance;
+                let evaluate = || Found::evaluate(live, peer, m, options, branch, presented);
+                let step = if !available {
+                    None
+                } else if let Some(outside) = admission.outside.take().filter(|_| once) {
+                    Some(outside.step(live, &self.policy, peer, (m, options), left))
+                } else {
+                    Some(Outside::to_the_end(left, evaluate))
+                };
+                let found = match step {
+                    None => None,
+                    Some(Step::Answer(found)) => {
+                        if once && crate::exec_core::cursor::check_loads() {
+                            outside::check_copy(live, &self.policy, peer, m, options, &found);
+                        }
+                        let Found {
+                            demand,
+                            dictionaries,
+                        } = *found;
+                        demand.map(|(demand, rows)| (demand, rows, dictionaries))
+                    }
+                    Some(Step::Outside) => return Ok(()),
+                    Some(Step::Left) => {
+                        // A statement that ended early can leave a gap in what the
+                        // read has gathered, so that all of it is dropped.
+                        live.application.forget_reads();
+                        return Ok(());
+                    }
+                    Some(Step::Busy) => {
+                        peer.busy(&request);
+                        return Ok(());
+                    }
+                };
+                if let Some((mut demand, rows, dictionaries)) = found {
                     let Some(rows) = rows else {
                         if live.application.busy_sources.borrow().is_empty() {
                             peer.refuse_bound(&request, demand.limit());
@@ -6687,6 +6711,20 @@ pub(crate) struct Admission {
     /// Set while a view is read if its session stops waiting. Only a request
     /// that opens a view or moves its window has one, never a save or a rule.
     pub(crate) left: Option<Left>,
+    /// Lets a slow view that is read once leave the turn. Without it the view is
+    /// evaluated in the turn.
+    pub(crate) outside: Option<Outside>,
+}
+
+impl Admission {
+    /// For a request that was admitted and comes back to the turn.
+    pub(super) fn resumed(left: Option<Left>, outside: Outside) -> Self {
+        Self {
+            left,
+            outside: Some(outside),
+            ..Default::default()
+        }
+    }
 }
 
 impl Shared {

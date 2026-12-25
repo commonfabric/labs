@@ -887,7 +887,7 @@ impl Viewer<'_> {
             .find(|&class| !self.allows(class)))
     }
 
-    fn allows(&self, id: u32) -> bool {
+    pub(crate) fn allows(&self, id: u32) -> bool {
         let shape = resolved_class(self.store, id);
         admits_class(id, shape, |label| {
             let Some(shape) = shape else { return false };

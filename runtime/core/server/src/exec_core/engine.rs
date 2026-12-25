@@ -646,6 +646,18 @@ impl ExecSpaceCore {
         Ok(())
     }
 
+    /// Opens this new engine on `store`, a copy of the store of `current`, with
+    /// the relations that `current` has loaded. What a read loads stays here.
+    pub(crate) fn open_copy(
+        &mut self,
+        current: &Self,
+        store: &Store,
+        space: [u8; 32],
+    ) -> HostResult<()> {
+        self.bindings.directory_image = current.image.as_ref().map(MemoryImage::reading_copy);
+        self.open_directory(store, space)
+    }
+
     /// Adds configured plans to the directory engine. The publication slot
     /// stays attached to the space across the queue handoff.
     pub(crate) fn configure_directory(
