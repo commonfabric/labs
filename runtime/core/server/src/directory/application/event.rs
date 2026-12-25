@@ -50,8 +50,8 @@ use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
-pub(in crate::directory) use issues::RuleRetry;
 pub(super) use issues::{RuleKey, Settled};
+pub(in crate::directory) use issues::{RuleRetry, pause};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {

@@ -30,6 +30,7 @@ use std::{
 mod round;
 mod settled;
 use round::Round;
+pub(in crate::directory) use round::pause;
 pub(in crate::directory::application) use settled::{RuleKey, Settled};
 
 /// The identity, row, argument and label of each event, and the rows that failed,

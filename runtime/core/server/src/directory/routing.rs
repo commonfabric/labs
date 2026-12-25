@@ -3547,7 +3547,8 @@ impl Shared {
                 let due = at.saturating_sub(crate::lifecycle::now());
                 // The wave had every participant reserved. They are free now for
                 // as long, before the next round of events (VIEW-112).
-                let delay = std::time::Duration::from_millis(due).max(round);
+                let delay =
+                    std::time::Duration::from_millis(due).max(super::application::pause(round));
                 println!(
                     "TRACE wave queued {queued:?} took {round:?} due {due} ms, next in {delay:?}"
                 );

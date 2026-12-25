@@ -4,16 +4,13 @@ use super::*;
 use crate::directory::application::Worker;
 use std::time::Duration;
 
-/// How long a round for which nobody waits sends events at least.
-const LEAST: Duration = Duration::from_millis(50);
+/// How long a round for which nobody waits holds the space, in all.
+const HOLD: Duration = Duration::from_millis(400);
 
-/// How much longer than everything else that it does such a round sends events.
-/// It evaluates each trigger query at least twice, so a shorter one would mostly
-/// run queries.
-const SHARE: u32 = 4;
-
-/// How long such a round sends events at most.
-const MOST: Duration = Duration::from_millis(500);
+/// How long the spaces of a round are free after it.
+pub(in crate::directory) fn pause(round: Duration) -> Duration {
+    round / 4
+}
 
 /// One turn of a space in which its rules send events.
 pub(super) struct Round {
@@ -69,11 +66,10 @@ impl Round {
         if self.served.is_empty() {
             return false;
         }
-        let limit = self.limit.unwrap_or_else(|| {
-            let other = self.began.elapsed().saturating_sub(self.sending);
-            (other * SHARE).clamp(LEAST, MOST)
-        });
-        self.sending >= limit
+        match self.limit {
+            Some(limit) => self.sending >= limit,
+            None => self.began.elapsed() >= HOLD,
+        }
     }
 
     /// Whether `rule` leaves its other events to the next round. Every rule can
@@ -85,6 +81,6 @@ impl Round {
     /// The earliest time of the next round. The space is free until then for as
     /// long as this round has held it.
     pub(super) fn next(&self) -> u64 {
-        now() + self.began.elapsed().as_millis() as u64
+        now() + pause(self.began.elapsed()).as_millis() as u64
     }
 }
