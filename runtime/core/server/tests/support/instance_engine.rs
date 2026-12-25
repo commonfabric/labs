@@ -185,10 +185,10 @@ async fn the_browser_core_draws_a_partly_hidden_page_as_the_directory_does() -> 
 
 /// The directory does not give the space of an instance to the policies that
 /// its pattern exports (change 2 in
-/// `docs/plans/runtime-layers/02-space-label-and-writes.md`). So the page opens
-/// without its title also for the owner.
+/// `docs/plans/runtime-layers/02-space-label-and-writes.md`). So it refuses the
+/// page also to the owner, and sends no drawing.
 #[tokio::test]
-async fn the_directory_withholds_a_title_with_a_module_policy() -> HostResult<()> {
+async fn the_directory_refuses_a_page_with_a_module_policy() -> HostResult<()> {
     exercise_on(RELEASED, false, Route::Directory).await
 }
 
@@ -422,14 +422,15 @@ async fn exercise_on(source: &str, follow: bool, route: Route) -> HostResult<()>
         }
         Ok((tab, reply))
     };
-    let withheld = |i| match source {
-        PRIVATE => i == 1,
-        RELEASED => route == Route::Directory,
-        _ => false,
-    };
+    let refused = source == RELEASED && route == Route::Directory;
     let mut sockets = vec![];
     for (i, &instance) in instances.iter().enumerate() {
         let (tab, reply) = subscribe(instance, 1).await?;
+        if refused {
+            assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
+            sockets.push(tab);
+            continue;
+        }
         let ServerMessage::First(first) = reply else {
             panic!("{reply:?}")
         };
@@ -437,7 +438,7 @@ async fn exercise_on(source: &str, follow: bool, route: Route) -> HostResult<()>
             assert!(contains(&first.rows, "administrator"));
         }
         // A page opens without the title that its viewer may not read.
-        let withheld = withheld(i);
+        let withheld = source == PRIVATE && i == 1;
         let own = contains(&first.rows, ["first-title", "second-title"][i]);
         assert_eq!(own, !withheld);
         assert!(!contains(&first.rows, ["second-title", "first-title"][i]));
@@ -446,7 +447,11 @@ async fn exercise_on(source: &str, follow: bool, route: Route) -> HostResult<()>
             assert!(first_drawing::redacts(&first.rows, key(1).did().as_str()));
         }
         if source == PRIVATE {
-            assert!(first_drawing::withholds_an_address(&first.rows));
+            // The viewer may read neither link.
+            assert_eq!(
+                first_drawing::withheld(&first.rows),
+                1 + usize::from(withheld)
+            );
         }
         sockets.push(tab);
     }
@@ -458,7 +463,7 @@ async fn exercise_on(source: &str, follow: bool, route: Route) -> HostResult<()>
             assert_eq!(demands, 0);
             assert_eq!(live.engine.as_ref().unwrap().active(), 2);
         } else {
-            assert_eq!(demands, 2);
+            assert_eq!(demands, if refused { 0 } else { 2 });
         }
         let store = live.core.store();
         let row = store
