@@ -123,6 +123,10 @@ named features.
   `welcome`, and gives the opening reads of CONN-9 a change list only in a
   session that listed it. A client asks for a change list in its own
   `subscribe` only after that confirmation.
+  With `list-reason`, a page can receive why a list has no rows (VIEW-79). A
+  page that does not list it receives the refusal of the whole view instead,
+  because a list without rows would look empty. A server that opens a view of
+  another server for a page does not list it either.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
