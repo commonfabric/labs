@@ -4913,9 +4913,12 @@ async fn a_tab_value_that_a_handler_may_not_need_stops_no_event() {
     let picked = app.submit(1, click("Pick"));
     let written = app.submit(1, click("Write"));
     let sent = &written.event.as_ref().unwrap().session_values;
-    let carries = |text: &[u8]| sent.windows(text.len()).any(|part| part == text);
-    assert!(carries(b"picked"));
-    assert!(!carries(b"unsent") && !carries(b"long long"));
+    let carries = |text: &str| {
+        let text: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        sent.windows(text.len()).any(|part| part == text)
+    };
+    assert!(carries("picked"));
+    assert!(!carries("unsent") && !carries("long long"));
     app.fire(0, click("Close")).await;
     let picked = app.settle(picked).await.outcome;
     assert!(
