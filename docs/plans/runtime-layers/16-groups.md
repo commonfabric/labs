@@ -90,7 +90,7 @@ Paths are in `runtime/core/`.
 | What | Where | State |
 | --- | --- | --- |
 | An entry names a person or `everyone`, and gives one role. The role of a person is the greater of the two, and `everyone` never gives `owner` | `store/src/members.rs`, `exec/src/roles.rs` (SPACE-9 to 11) | Built |
-| Each change of a member list is recorded, and no undo or recovery reverts it. A change needs a press on a surface of the shell, a terminal or a native app | SPACE-9, 18 to 20 | Built. Plan 10 lets patterns draw the control |
+| Each change of a member list is recorded, and no undo or recovery reverts it. `grant`, `revoke` and `delete` need a press on a surface of the shell, a terminal or a native app. Accepting an invitation and leaving need no evidence, but an agent is refused | SPACE-9, 18 to 20 | Built. Plan 10 lets patterns draw the controls, and lets agents accept and leave |
 | Somebody without a role gets the answer of a missing space, in equal bytes, whatever a label says. This also holds for a value or a file of the space on a page elsewhere | `Peer::access` and `read_access` in `server/src/directory/routing.rs`, `may_read` in `directory/files.rs` | Built. Decision 4 keeps it |
 | A publication for everyone, that is, the releases of a pattern, is read without a role | `publication` in `directory/routing.rs`, view 16 in `directory/views.rs` (module 25) | Built, and stays |
 | Somebody with the role `sender` gets the outcome of their own event. They can read a single row that names them if they have its address, and cannot subscribe to an instance | `sender_may_read_row` in `exec/src/space_instance/sender.rs`, `can_read` in `directory/application/subscription.rs` | Built. No code gives anybody this role in a Home |
@@ -133,15 +133,21 @@ enum Group {
 }
 enum Subject { Principal(PrincipalId), Everyone, Group(Group) }
 
+/// How a person is in a group.
+enum Way {
+    /// Only because everyone is in it.
+    Everyone,
+    /// The person has released that they are in it (see "Joining").
+    Joined,
+    /// The person has not joined this group.
+    NotJoined(Group),
+}
 enum Answer {
-    In {
-        role: Option<Role>,      // none for a list, which gives no role
-        only_as_everyone: bool,
-        joined: bool,            // see "Joining"
-        confirmed: Time,
-    },
+    /// Every way that exists, each with its oldest confirmation.
+    In(Vec<(Way, Time)>),
     NotIn,
-    Unknown(MlDsa65Did),         // the server that has to be asked
+    /// The server that has to be asked.
+    Unknown(MlDsa65Did),
 }
 fn lookup(person: PrincipalId, group: &Group) -> Answer;
 fn everyone(group: &Group) -> Answer;
@@ -168,9 +174,11 @@ repeats until nothing changes. Roles only grow, so it ends. A circle alone adds
 nobody, and two ways that lead to the same group both count. Between servers,
 see [Other servers](#other-servers).
 
-One function computes the role (SPACE-15), and it also returns through which
-group and whether the person has joined. Today more places compute it from the
-entries, and change 3 lists them.
+One function computes the role (SPACE-15). It returns each way into the space
+with the role that this way gives, and does not combine them: somebody can be a
+reader through a group that they have joined, and a writer through one that they
+have not. Today more places compute the role from the entries, and change 3
+lists them.
 
 ### Opening a space to a group
 
@@ -250,7 +258,7 @@ that decided the write, and the readers of Walks have to be allowed to know it
 | Ana withdraws the grant | Ana reads only. What Ana wrote stays |
 | Ana leaves Self-help | The grant ends too. If Ana comes back, Ana is asked again |
 | Family becomes not transitive | The transitive grants stop counting, and each space asks once |
-| Ana got into Walks in two ways, and has joined one | The write goes through, with the role of the way that Ana has joined |
+| Ana reads Walks through a group that Ana has joined, and could write through one that Ana has not joined | A verb for readers goes through. A verb that asks for `writer` is refused, if others can see what it writes, until Ana joins through the second group too |
 
 No grant is needed for a person's own entry, because every reader of a space
 sees its entries, nor for somebody who gets in as part of `everyone`.
@@ -347,7 +355,7 @@ Tests run with the place as a parameter where that is possible (`places`, plan
 | 2. Servers read group entries | nothing | +280, −60 | A store with a group entry opens, is backed up and restored, and the entry gives nobody a role. A pattern that was compiled before does not get the entry from `members()` | nothing |
 | 3. One lookup, on one server | Change 3a of plan 2 | +550, −150 | `exec/tests/`: three groups in a row; a circle of three; two ways to one group with different roles; readers of Family write in Cabin, and writers of Cabin own Family; `everyone` in the middle; a list with 10,000 people read by key. The same question from a label and from a member list | nothing |
 | 4. Opening a space to the members of another | 2 on every server, 3, change 4 of plan 2, changes 2 and 3 of plan 10 | +850, −60 | `live_multi_space.rs`: Ben joins Family and opens Cabin, Carl leaves and Carl's open page closes. Mallory cannot open a space to a group that they cannot see. A stranger gets equal bytes with and without a group entry. A press for `everyone` is refused if a space was opened after the control was drawn, also one that is open to Cabin. Family is recovered to a state from before, and Cabin stays open | "Ben joined Family" is all that Ana has to do |
-| 5. Joining | 4, change 5 of plan 2, change 2 of plan 3 | +700, −50 | Ana reads Walks and Dan's page does not change. Ana's write is refused, also from a guest frame and through a verb for readers, and is stored after "Join". A button that says something else is no evidence. Ben accepted Family's invitation with a press and writes in Cabin at once. Finn, whom Eve added, is asked once for all spaces of Family. Ana leaves, comes back, and is asked again. In one space: a verb for a private list | They can write through a group, and decide who learns of it |
+| 5. Joining | 4, change 5 of plan 2, change 2 of plan 3 | +700, −50 | Ana reads Walks and Dan's page does not change. Ana's write is refused, also from a guest frame and through a verb for readers, and is stored after "Join". A button that says something else is no evidence. Ben accepted Family's invitation with a press and writes in Cabin at once. Finn, whom Eve added, is asked once for all spaces of Family. Ana leaves, comes back, and is asked again. Ana has joined as a reader, and a verb for writers is refused although a second group would give the role. In one space: a verb for a private list | They can write through a group, and decide who learns of it |
 | 6. Groups that own | 5 | +400, −90 | An owner through Family saves a pattern, invites and follows. Removed from Family, they cannot, and their open invitation admits nobody. The last named owner cannot leave while Family owns. `delete` is refused while a group owns | A family runs a space together |
 | 7. Lists in a pattern as groups | 5, and the labs change for specs#174 | +500, −40 | A stored list and a calculated one. The list with salaries. A rule adds a baker, and the baker opens the space. Restoring an older state brings a baker back. An update calculates the list from salaries, and the entry admits nobody. A list that would depend on who looks cannot be a group | "Open to the bakers" |
 | 8. What decided a write, between two open spaces | 4, change 5 of plan 2 | +300, −20 | The rule from Orders into Cabin in its two cases, and refused otherwise. Somebody joins Family who cannot read Orders, and the next copy is refused with that reason | A rule between two family spaces works, or says what is missing |
@@ -389,12 +397,14 @@ Tests run with the place as a parameter where that is possible (`places`, plan
    something others can see is refused with "not supported yet". If change 5 of
    plan 2 has landed, change 8 lands together with this one. Until then nothing
    would say whether a rule may write into a space with a group entry.
-5. **Joining.** If the role of the event came through a group that the person
-   has not joined, the label of that fact counts as a condition around the whole
-   handler. Change 5 of plan 2 then refuses what it has to, and there is no
-   second check. No undo reverts a grant. The setting `joining: "transitive"`
-   belongs to the group's space, and an owner changes it with evidence, because
-   it changes what later members release.
+5. **Joining.** An event uses a way that the person has joined, if that way
+   gives the role that the verb asks for. If only another way gives it, the
+   label of the fact "this person is in this group" counts as a condition around
+   the whole handler. Change 5 of plan 2 then refuses what it has to, and there
+   is no second check. A role that a view or a handler reads, such as `me`, has
+   the label of the way that gives it. No undo reverts a grant. The setting
+   `joining: "transitive"` belongs to the group's space, and an owner changes it
+   with evidence, because it changes what later members release.
 6. **Owning.** `owner_loss` stays for entries. `redeem` also asks for the role
    of the issuer. `other_owner` becomes two functions, and `change_member` in
    the store counts named owners only.

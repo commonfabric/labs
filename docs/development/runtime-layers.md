@@ -143,10 +143,11 @@ servers. If a format has no place for the label, add the place.
   does so on every branch alike, because it knows this from the plan. A label
   added to the place would not help: that the label changed shows that the write
   happened (CFC §14.3.5). The same holds for a value whose size or cost could
-  make the event fail, and for the fact that admitted the person who writes, for
-  example that they are on a private list. The author either declares a release
-  of the decision (statement 5), or stores the result in a field whose readers
-  may know it. The person can release such a fact about themselves.
+  make the event fail, and for the reason why the person may write there, for
+  example because they are on a private list. The author either declares a
+  release of the decision (statement 5), or stores the result in a field whose
+  readers may know it. Somebody who is on such a list can release that they are
+  on it.
 - *Only the runtime attaches a label or evidence.* JSON that a pattern wrote is
   data, even if it describes a label. The session of a person states the limits
   of an event argument, as they were delivered to it. The server decides who
@@ -313,11 +314,13 @@ place, and is the same for every pattern, component and agent. Later the person
 decides it for each kind of act. Do not add a rule for one act anywhere else.
 
 Opening a space to a group gives access, so it needs evidence. A later change of
-the group's list needs only what the list declares.
+the group's list needs only what the list declares. Somebody who got into a
+space through a group can release that they are in the group, so that they can
+write there. That is a release, and it needs evidence like any other.
 
 Every other act needs none, because whoever may call it may do it. This includes
-joining and leaving a space, withdrawing an invitation, installing a pattern and
-following its updates.
+accepting an invitation to a space, leaving a space, withdrawing an invitation,
+installing a pattern and following its updates.
 
 ### The system
 
