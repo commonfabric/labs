@@ -233,6 +233,9 @@ or the list whose fields or indexes changed. Creation works again when you save
 the earlier version. A new list is no problem, because it gets a table of its
 own.
 
+If you remove the created pattern from the source, its instances stay too. The
+pages that refer to them still show them.
+
 ```tsx
 // Shown as a compiled pattern.
 import {
@@ -2437,7 +2440,7 @@ cf read "$app/count"
 Keep `root.lock` with the entry. The save also writes `root.lock.revisions`,
 which lets the next save from this directory refuse to overwrite someone
 else's. Leave that file out of version control. An upgrade changes every instance of that
-lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
+lineage in the space, except the instances that a handler created. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a
