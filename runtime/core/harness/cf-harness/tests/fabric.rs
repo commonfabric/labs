@@ -449,6 +449,34 @@ fn t_tool_4_a_changing_list_is_read_in_pages_with_each_row_once() {
     assert_eq!(shown, expected);
     let more: Vec<_> = pages.iter().map(|page| page["more"].is_string()).collect();
     assert_eq!(more, [true, true, true, true, true, false]);
+
+    let path = world.export_directory("export");
+    let files = c.export(&id, &path);
+    let report: Value = serde_json::from_slice(&files["reports.jsonl"]).unwrap();
+    let sources = report["sources"]["listed"].as_array().unwrap();
+    let address = format!("{}/openOrders", b.app);
+    assert!(sources.iter().all(|source| {
+        source["kind"] == "query"
+            && source["address"] == json!(address)
+            && source["position"].is_u64()
+            && source["label"].is_object()
+            && source["whole"] == false
+    }));
+    let pages: Vec<_> = sources
+        .iter()
+        .map(|source| json!([source["before"], source["rows"], source["more"]]))
+        .collect();
+    assert_eq!(
+        json!(pages),
+        json!([
+            [0, 100, true],
+            [100, 100, true],
+            [200, 100, true],
+            [300, 100, true],
+            [400, 100, true],
+            [500, 1, false]
+        ])
+    );
 }
 
 #[test]
