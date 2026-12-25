@@ -859,6 +859,7 @@ fn file_backed_backfill_stays_within_the_wal_budget() {
 fn rows_get_their_numbers_in_steps_and_keep_them() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = store(&dir.path().join("space"));
+    create(&mut store, FIRST);
     let id = |n: u8| -> [u8; 32] { std::array::from_fn(|at| if at == 31 { n } else { 0 }) };
     store
         .write(|w| {
