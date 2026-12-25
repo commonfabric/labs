@@ -1,7 +1,7 @@
 //! What a page with a text editor shows for an instance that a handler sets.
 
 use super::{
-    instance_bindings::{instance, pattern},
+    instance_bindings::{address, instance, pattern, protect},
     part_lookups::{Tab, call, paints},
     *,
 };
@@ -32,6 +32,13 @@ export default Page;
 
 /// What stands in the place of an instance that the page cannot draw.
 const UNDRAWN: &str = "This item is not available.";
+
+/// What a page shows in the place of its card.
+fn card(first: &[u8]) -> Vec<&'static str> {
+    let mut shown = vec!["Ann", "Ben", "Cleo", "no card", UNDRAWN];
+    shown.retain(|text| paints(first, text));
+    shown
+}
 
 /// A page with a text editor and two cards that it can show.
 struct Desk {
@@ -87,9 +94,7 @@ impl Desk {
     /// Checks what a tab that opens now shows in the place of the card.
     async fn opens_with(&self, step: &str, expected: &str) {
         let (_, first) = self.tab(step).await;
-        let mut shown = vec!["Ann", "Ben", "no card", UNDRAWN];
-        shown.retain(|text| paints(&first, text));
-        assert_eq!(shown, [expected], "{step}");
+        assert_eq!(card(&first), [expected], "{step}");
     }
 }
 
@@ -126,4 +131,81 @@ async fn an_open_page_with_a_text_editor_shows_the_instance_that_a_handler_sets(
             .await;
     }
     desk.server.stop().await;
+}
+
+// One card has an existence that only the first person may know of, and the other
+// one is in another space. Neither ends the page, and the text editor does not
+// change what it shows.
+#[tokio::test]
+async fn a_text_editor_does_not_change_which_instances_a_page_draws() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let near = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let far = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    commit(
+        &mut owner,
+        near,
+        1,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let title = |title: &str| [("title", Value::text(&title.into()))];
+    let source = pattern(&mut owner, near, CARD, 2).await;
+    let ann = instance(&mut owner, near, &source, 3, &title("Ann")).await;
+    let source = pattern(&mut owner, far, CARD, 4).await;
+    let cleo = instance(&mut owner, far, &source, 5, &title("Cleo")).await;
+    let Value::Text(found) = address(&server, cleo) else {
+        panic!("an address is a text")
+    };
+    let found = lookup_address(&mut owner, String::from_utf8(found).unwrap()).await;
+    assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
+
+    let plain = PAGE.replace("<cf-code-editor $value={s.body}/>", "");
+    assert_ne!(plain, PAGE);
+    let mut pages = vec![];
+    for (n, source) in [(10, PAGE), (20, &plain)] {
+        let lock = pattern(&mut owner, near, source, n).await;
+        let mut apps = vec![];
+        for (n, card) in [
+            (n + 1, Argument::Handle(ann.1)),
+            (
+                n + 3,
+                Argument::ExternalInstance {
+                    space: cleo.0,
+                    instance: cleo.1,
+                },
+            ),
+        ] {
+            let app = instance(&mut owner, near, &lock, n, &[]).await;
+            let arguments = vec![("card", card), ("step", Argument::Text("set".into()))];
+            call(&mut owner, app, "take", n + 1, arguments).await;
+            apps.push(app);
+        }
+        pages.push((lock, apps));
+    }
+    drop(owner);
+    server.stop().await;
+    protect(dir.path(), ann);
+
+    let server = Server::start(dir.path(), 99).await;
+    for viewer in [1, 2] {
+        let mut shown = vec![];
+        for (lock, apps) in &pages {
+            let mut cards = vec![];
+            for app in apps {
+                let url = format!("ws://{}/ws", server.addr);
+                let socket = socket::authenticate_url(url, viewer).await;
+                let (_, first) = Tab::show(socket, "set", *app, lock).await;
+                assert!(paints(&first, "set"), "viewer {viewer}");
+                cards.push(card(&first));
+            }
+            shown.push(cards);
+        }
+        assert_eq!(shown[0], shown[1], "viewer {viewer}");
+        assert_eq!(shown[0][1], [UNDRAWN], "viewer {viewer}");
+        assert!(viewer == 1 || shown[0][0] == [UNDRAWN], "{shown:?}");
+    }
+    server.stop().await;
 }
