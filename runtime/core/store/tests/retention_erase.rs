@@ -694,6 +694,7 @@ fn t_store_15_a_steady_stream_of_large_replacements_keeps_the_file_bounded() {
     let path = dir.path().join("steady.sqlite");
     let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan()).unwrap();
+    store.name_index(NOTES, Index::Declared(3)).unwrap();
     let mut state = SequencerState::open(&mut store, BatchLimits::default()).unwrap();
     let mut note = Note::new(1, "steady", b"changing-payload", &[1., 2.]);
     for batch in 1..=32 {

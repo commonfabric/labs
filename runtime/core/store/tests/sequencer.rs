@@ -2635,7 +2635,11 @@ fn a_write_has_one_change_entry_until_a_reader_names_another_index() {
     assert_eq!(submit(&mut store, 4, put(row(3, 0, 4))), 2);
     assert_eq!(changes(&store, 2).unwrap(), 2);
 
-    // Another definition gives other keys, which nobody has named.
+    // Another definition gives other keys, which nobody has named. The rows go
+    // first, because their label class has no shape in this store.
+    let mut empty = accepted();
+    empty.deletes = (1..=3).map(|n| (RELATION, id(n))).collect();
+    submit(&mut store, 5, empty);
     let mut later = plan();
     let relation = later.relations.get_mut(&RELATION.relation).unwrap();
     let ordered = relation.indexes.get_mut(&SearchIndexId(17));
@@ -2648,7 +2652,7 @@ fn a_write_has_one_change_entry_until_a_reader_names_another_index() {
     };
     store.install_plan(&later).unwrap();
     assert!(matches!(
-        changes(&store, 4),
+        changes(&store, 5),
         Err(Error::BelowChangeFloor {
             floor: u64::MAX,
             ..
