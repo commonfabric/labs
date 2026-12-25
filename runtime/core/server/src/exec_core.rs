@@ -1274,6 +1274,7 @@ impl BrowserBindings {
         self.bind_local_roles(
             plan,
             self.roots.access(actor),
+            &policy,
             &browser(&self.connections, actor),
             projection,
             labels,

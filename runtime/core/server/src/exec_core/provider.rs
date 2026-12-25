@@ -730,6 +730,7 @@ impl BrowserBindings {
         &self,
         plan: &ExecutablePlan,
         access: Option<composition::SpaceAccess>,
+        policy: &BrowserPolicy,
         reader: &BrowserSession,
         projection: &mut world::Projection,
         classes: &LabelStore,
@@ -1000,9 +1001,6 @@ impl BrowserBindings {
             // may not read. The page is as if the reference were empty.
             if !parent.dictionary.can_access_id(caller.clearance(), &mark)? {
                 continue;
-            }
-            if depth >= 12 {
-                return Err("Instance reference depth exceeded".into());
             }
             // The readers of the instance's space or the label of its existence,
             // once they are known.

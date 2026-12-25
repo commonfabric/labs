@@ -491,6 +491,7 @@ impl Read<'_> {
         self.host.bind_local_roles(
             plan,
             self.roots.access(self.actor),
+            self.policy,
             self.session,
             projection,
             self.labels,
