@@ -2,9 +2,9 @@
 
 import {
   type EditorAddress,
-  type EditorDelivery,
   type EditorEnd,
   type EditorRequest,
+  type EditorUpdate,
   maxEditors,
   type Peer,
   type Replacement,
@@ -327,19 +327,12 @@ export class CollaborativeEditor {
 
   /** Receives a complete caret room from the negotiated relay. */
   carets(peers: readonly Peer[]) {
-    const address = this.#address;
-    if (!address) return;
-    this.presence({
-      kind: "presence",
-      seq: 0n,
-      ...address,
-      admitted: true,
-      peers,
-    });
+    if (!this.#address) return;
+    this.presence({ kind: "presence", admitted: true, peers });
   }
 
   /** Applies membership changes immediately, including during composition. */
-  presence(message: Extract<EditorDelivery, { kind: "presence" }>) {
+  presence(message: Extract<EditorUpdate, { kind: "presence" }>) {
     if (this.#closed) return;
     if (!message.admitted) return this.disconnect();
     this.#admitted = true;
@@ -359,7 +352,7 @@ export class CollaborativeEditor {
 
   /** Processes the ordered host stream separately from ordinary render batches. */
   async receive(
-    message: Extract<EditorDelivery, { kind: "snapshot" | "edit" }>,
+    message: Extract<EditorUpdate, { kind: "snapshot" | "edit" }>,
   ) {
     if (this.#closed) return;
     if (this.#composition) await this.#composition.promise;

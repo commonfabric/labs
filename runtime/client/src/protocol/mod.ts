@@ -157,11 +157,13 @@ export {
 export {
   decodeTextEdit,
   type EditorAddress,
+  type EditorDeliveries,
   type EditorDelivery,
   type EditorEnd,
   type EditorOccurrence,
   editorOccurrence,
   type EditorRequest,
+  type EditorUpdate,
   encodeTextEdit,
   maxEditors,
   maxPath,

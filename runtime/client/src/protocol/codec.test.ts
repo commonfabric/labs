@@ -58,19 +58,39 @@ function frames(...files: string[]): Bytes[] {
 }
 
 /**
- * Messages about an editor, first as they are and then with `at`, and the
- * reasons for closing one that only a message with `at` gives.
+ * Messages about an editor, first as they are and then with `at`. The five
+ * requests are before the updates. Then come the reasons for closing an editor
+ * that only one with `at` gets, and one message with all updates.
  */
 function editorFrames() {
   const all = frames("protocol/tests/collaborative.hex").slice(0, -2);
+  const together = all.pop()!;
   const reasons = all.splice(-4);
   const half = all.length / 2;
   const pairs = all.slice(0, half).map((plain, i) => ({
     plain,
     placed: all[half + i]!,
   }));
-  return { pairs, reasons };
+  return {
+    requests: pairs.slice(0, 5),
+    updates: pairs.slice(5),
+    reasons,
+    together,
+  };
 }
+
+/** The updates of a message for editors with `at`. */
+function editorUpdates(frame: Bytes) {
+  const message = decodeServerMessage(frame);
+  if (message.kind !== "editors") throw new Error(message.kind);
+  expect(encodeMessage(message)).toEqual(frame);
+  const routed = { ...message, session: 7 };
+  expect(decodeMessage(encodeMessage(routed))).toEqual(routed);
+  return message.updates;
+}
+
+/** The editor of the shared vectors. */
+const editor = { subId: 3, view: 2, hole: 1 };
 
 /** What the editor of template 5 belongs to, mounted sixth in its tab. */
 const at = {
@@ -85,8 +105,12 @@ const at = {
 
 /** Reads complete CRAB frames shared by every session codec check. */
 function vectors(): Bytes[] {
+  const { requests, updates, together } = editorFrames();
   return frames("server/tests/protocol-vectors.hex", "abi/tests/source.hex")
-    .concat(editorFrames().pairs.map((frame) => frame.plain));
+    .concat(
+      [...requests, ...updates].map((frame) => frame.plain),
+      together,
+    );
 }
 
 /** Replaces the empty field list and accounts for it in the body length. */
@@ -499,27 +523,33 @@ describe("codec", () => {
     expect(() => encodeTextEdit({ ...edit, changes: [] })).toThrow();
   });
 
-  it("says why an editor is closed only where the client asks for it", () => {
-    const messages = editorFrames().reasons.map((frame) => {
-      const message = decodeMessage(frame);
-      if (message.kind !== "editorClosed") throw new Error(message.kind);
-      expect(encodeMessage(message)).toEqual(frame);
-      const { at: _, ...plain } = message;
+  it("says why an editor is closed only if its address has `at`", () => {
+    const frames = editorFrames().reasons;
+    const reasons = frames.map((frame) => {
+      const update = editorUpdates(frame)[0]!.update;
+      if (update.kind !== "editorClosed") throw new Error(update.kind);
+      const plain = { ...editor, seq: 1n, ...update };
       expect(decodeMessage(encodeMessage(plain)))
         .toEqual({ ...plain, reason: "withheld" });
-      return message;
+      return update.reason;
     });
-    expect(messages.map((message) => message.reason))
+    expect(reasons)
       .toEqual(["limit", "changed", "unsupported", "unavailable"]);
-    // The reason follows the header, the sequence, the address and the kind.
-    const later = editorFrames().reasons[0]!;
-    later[10 + 8 + 12 + 1] = 99;
-    expect(decodeMessage(later))
-      .toEqual({ ...messages[0], reason: "unknown" });
+    // The reason follows the header, the sequence, the length and two kinds.
+    const later = frames[0]!;
+    later[10 + 8 + 4 + 2] = 99;
+    expect(decodeMessage(later)).toEqual({
+      kind: "editors",
+      seq: 1n,
+      updates: [{
+        update: { kind: "editorClosed", reason: "unknown" },
+        editors: [{ ...editor, at }],
+      }],
+    });
   });
 
-  it("names the instance and the template of an editor in its messages", () => {
-    for (const { plain, placed } of editorFrames().pairs) {
+  it("names the instance and the template of an editor in a request", () => {
+    for (const { plain, placed } of editorFrames().requests) {
       const message = decodeMessage(placed);
       expect(message).toEqual({ ...decodeMessage(plain), at });
       if (message.kind === "unknown") throw new Error("Missing decoder");
@@ -536,6 +566,29 @@ describe("codec", () => {
         )
       ).toThrow();
     }
+  });
+
+  it("reads the updates of many editors from one message", () => {
+    const { updates, reasons, together } = editorFrames();
+    const each = updates.map(({ plain, placed }) => {
+      const [group, ...others] = editorUpdates(placed);
+      expect(others).toEqual([]);
+      expect(group!.editors).toEqual([{ ...editor, at }]);
+      expect(decodeMessage(plain))
+        .toEqual({ ...editor, seq: 1n, ...group!.update });
+      return group!.update;
+    });
+    for (const frame of reasons) each.push(editorUpdates(frame)[0]!.update);
+    const editors = [6, 7].map((mount) => ({
+      ...editor,
+      at: { ...at, mount },
+    }));
+    expect(editorUpdates(together))
+      .toEqual(each.map((update) => ({ update, editors })));
+
+    // The kind of the first update follows the sequence and the length.
+    together[10 + 8 + 4] = 35;
+    expect(() => decodeMessage(together)).toThrow("Invalid editor delivery");
   });
 
   it("names the instance and the template of an editor in an edit", () => {
@@ -578,7 +631,7 @@ describe("codec", () => {
   });
 
   it("rejects sibling records after admission is lost", () => {
-    const bytes = editorFrames().pairs[8]!.plain;
+    const bytes = editorFrames().updates[3]!.plain;
     bytes[30] = 0;
     expect(() => decodeServerMessage(bytes)).toThrow("Unadmitted presence");
   });
@@ -604,6 +657,7 @@ describe("codec", () => {
         editorClosed: 34,
         editor: 35,
         presence: 36,
+        editors: 45,
       } satisfies Record<RowMessage["kind"], number>;
       const seen = new Set<string>();
       for (const frame of vectors()) {
