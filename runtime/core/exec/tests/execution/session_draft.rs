@@ -612,6 +612,147 @@ fn an_event_states_the_rows_of_the_list_that_its_handler_reads() {
     }
 }
 
+/// A server's run counts only if the event stated every list and field of the
+/// tab that it read, and if it stores no reference to a row of the tab.
+#[test]
+fn a_run_with_stated_rows_reads_only_what_the_event_stated() {
+    use commonfabric_core_exec::{
+        Reference,
+        client::tab_lists::{TabRow, TabValues, knew_reads, leaves_row, may_name},
+        runtime::{Change, Destination, InstructionSite, Observations, Run, Staged},
+    };
+
+    let source = r#"
+    import { handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+    interface Line { text: string }
+    type List = { lines: PerSession<Line[]>; kept: Line[] };
+    const save = handler<void, List>((_, s) => {
+        for (const line of s.lines) s.kept.push({ text: line.text });
+    });
+    export const ListView = pattern((s: PatternState<List>) => ({ [UI]: <div>
+        {s.lines.map((line) => <p>{line.text}</p>)}{s.kept.map((line) => <p>{line.text}</p>)}
+        <button onClick={save(s)}>Save</button>
+    </div> }));
+    "#;
+    let (first, compiled) = draft(source, |_| {});
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let list = |of_tab: bool| {
+        let lines = plan.relations.iter().filter(|(id, def)| {
+            (def.scope == Scope::PerSession) == of_tab
+                && !def.presence()
+                && !(first.policy.inputs.values()).any(|own| own.relation == **id)
+                && def.fields.len() == 1
+        });
+        let mut lines = lines.map(|(id, def)| (*id, *def.fields.keys().next().unwrap()));
+        lines.next().unwrap()
+    };
+    let ((relation, field), (kept, kept_field)) = (list(true), list(false));
+
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let datum = |value| Datum::new(value, public.clone());
+    let row = |relation, id| RowKey {
+        relation,
+        id: Id::from_bytes([id; 32]),
+    };
+    let reference = |key: RowKey| datum(Value::Reference(Reference::Row(key)));
+    let text = datum(Value::Text("Milk".into()));
+    let stated = |value: &Datum| TabValues {
+        lists: [(
+            relation,
+            vec![TabRow {
+                id: row(relation, 1).id,
+                fields: [(field, value.clone())].into(),
+            }],
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let run = |observations, change: Option<Change>| Run {
+        branch_label: public.clone(),
+        result: Ok(datum(Value::Undefined)),
+        changes: Vec::from_iter(change.map(|change| Staged {
+            bound_verbs: Default::default(),
+            text: None,
+            change,
+            destination: Destination::Field(kept, kept_field),
+            site: InstructionSite {
+                function: FunctionId(0),
+                block_path: vec![],
+                instruction: 0,
+            },
+            label: public.clone(),
+        })),
+        observations,
+        fuel_used: 0,
+        fuel_label: public.clone(),
+        bound: None,
+    };
+
+    let values = stated(&text);
+    let reads = |fields: &[RowKey], scans: &[RelationId]| Observations {
+        fields: (fields.iter())
+            .map(|key| {
+                let read = if key.relation == kept {
+                    kept_field
+                } else {
+                    field
+                };
+                ((key.clone(), read), text.clone())
+            })
+            .collect(),
+        scans: scans.iter().copied().collect(),
+        ..Default::default()
+    };
+    for (what, observed, known) in [
+        (
+            "the stated list",
+            reads(&[row(relation, 1)], &[relation]),
+            true,
+        ),
+        (
+            "a row that is not stated",
+            reads(&[row(relation, 2)], &[]),
+            false,
+        ),
+        ("rows of the space", reads(&[row(kept, 2)], &[kept]), true),
+    ] {
+        let run = run(observed, None);
+        assert_eq!(knew_reads(&plan, &run, &values), known, "{what}");
+        let without = knew_reads(&plan, &run, &TabValues::default());
+        assert_eq!(without, what == "rows of the space", "{what}");
+    }
+
+    let stored = |value| Change::Set(row(kept, 3), kept_field, value);
+    for (what, change, leaves) in [
+        ("a text", stored(text.clone()), false),
+        ("a row of the space", stored(reference(row(kept, 2))), false),
+        (
+            "a row of the tab",
+            stored(reference(row(relation, 1))),
+            true,
+        ),
+        (
+            "a row of the tab, in the tab",
+            Change::Set(row(relation, 2), field, reference(row(relation, 1))),
+            false,
+        ),
+    ] {
+        let run = run(Observations::default(), Some(change));
+        assert_eq!(leaves_row(&plan, &run), leaves, "{what}");
+    }
+
+    // The world has none of these rows, so the person may name none.
+    let verified = verify_plan(&plan).unwrap();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let (world, inputs, authority) = Default::default();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &inputs, &authority);
+    assert!(may_name(&evaluator, &values.lists, &mut labels));
+    let values = stated(&reference(row(kept, 2)));
+    assert!(!may_name(&evaluator, &values.lists, &mut labels));
+}
+
 /// CLIENT-54: the page lacks the stored text that the button reads, so the value
 /// of the draft comes with the outcome. Text that the person typed after the
 /// press stays, whether they typed it before that outcome, or before the rows
