@@ -5024,3 +5024,35 @@ export default pattern((s: PatternState<State>) => ({
     assert_eq!(texts(app.view(1), "p"), shown);
     app.shutdown().await;
 }
+
+/// A person can open a page with a text field that only they may read. The
+/// second page of each pair is served by the directory, as an instance is that
+/// is not the space's main page.
+#[tokio::test]
+async fn a_page_with_an_optional_private_text_opens() {
+    let source = r#"
+import { type Confidential, type CurrentPrincipal, type Default, generateText, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+type Mine = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+interface State {
+  draft: PerSession<Confidential<string, Mine> | undefined>;
+  saved: Default<string, "">;
+}
+const edit = handler<{ detail: { value: string } }, Pick<State, "draft">>(({ detail }, s) => {
+  s.draft = detail.value;
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <cf-input value={s.draft} oncf-input={edit(s)} />
+  <p>{s.saved}</p>ANSWER
+</main> }));"#;
+    let answer = r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#;
+    for (server, answer) in [("engine", ""), ("directory", answer)] {
+        println!("Page of the {server}");
+        let plan = compile(&source.replace("ANSWER", answer));
+        let mut app = Harness::install(plan, &[1]).await;
+        assert_eq!(app.view(0).all("p").count(), 1);
+        let typed = on("cf-input", "cf-input", json!({ "value": "secret" }));
+        app.fire(0, typed).await;
+        assert!(!app.view(0).refused);
+        app.shutdown().await;
+    }
+}
