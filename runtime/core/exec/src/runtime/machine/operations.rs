@@ -95,7 +95,7 @@ impl Machine<'_, '_, '_> {
     // Projection keeps the selected component's label. A row reference
     // additionally observes authenticated membership and the field policy.
     fn project(&mut self, frame: &Frame<'_>, id: ValueId, field: FieldId) -> Step<Option<Slot>> {
-        let source = self.arg(frame, id)?;
+        let source = self.arg_ref(frame, id)?;
         // Only a display-only leaf can be absent.
         // Resolve row existence normally, even when its field is unreadable.
         #[cfg(not(target_arch = "wasm32"))]
@@ -312,11 +312,10 @@ impl Machine<'_, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn unary(&mut self, frame: &Frame<'_>, op: &Operation, id: ValueId) -> Step<Option<Slot>> {
         use Operation::*;
-        let value = self.datum(frame.slot(id)?)?;
         let value = if matches!(op, ReasonIs { .. }) {
-            value
+            self.datum_ref(frame.slot(id)?)?
         } else {
-            self.available(value)?
+            self.arg_ref(frame, id)?
         };
         if matches!(
             op,
@@ -436,7 +435,7 @@ impl Machine<'_, '_, '_> {
         right: ValueId,
     ) -> Step<Value> {
         use Operation::*;
-        let (left, right) = self.pair(frame, left, right)?;
+        let (left, right) = (self.arg_ref(frame, left)?, self.arg_ref(frame, right)?);
         if matches!(op, BlobEq { .. }) {
             let (Value::Blob(_), Value::Blob(_)) = (&*left.value, &*right.value) else {
                 return Err(Failure::invalid_value());
@@ -1399,7 +1398,7 @@ impl Machine<'_, '_, '_> {
                 Value::Record(fields)
             }
             Copy { value } => {
-                let datum = self.branch_arg(frame, *value)?;
+                let datum = self.branch_arg(frame, *value)?.into_owned();
                 if let Value::Object(fields) = &*datum.value {
                     self.charge(fields.len() as u64)?;
                 }

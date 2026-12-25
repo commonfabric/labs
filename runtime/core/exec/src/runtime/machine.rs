@@ -1,7 +1,7 @@
 //! Structured execution, fuel charging, and monotonic run labels.
 
 use crate::try_map;
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
 
 use commonfabric_core_ir::{identity::content_hash, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
@@ -733,10 +733,30 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(datum)
     }
 
+    /// Like `datum()`, except that it borrows a value that cannot change.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn datum_ref<'f>(&mut self, slot: &'f Slot) -> Step<Cow<'f, Datum>> {
+        if slot.mutable.is_some() {
+            return self.datum(slot).map(Cow::Owned);
+        }
+        self.operand(&slot.datum.label)?;
+        Ok(Cow::Borrowed(&slot.datum))
+    }
+
+    /// Reads an operand. Stops a computation of a view whose input failed
+    /// (VIEW-80).
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn arg_ref<'f>(&mut self, frame: &'f Frame<'_>, id: ValueId) -> Step<Cow<'f, Datum>> {
+        let value = self.datum_ref(frame.slot(id)?)?;
+        if self.isolated && value.failed() {
+            return Err(Failure::unavailable());
+        }
+        Ok(value)
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
-        let value = self.datum(frame.slot(id)?)?;
-        self.available(value)
+        self.arg_ref(frame, id).map(Cow::into_owned)
     }
 
     /// Stops a computation of a view whose input failed (VIEW-80).
@@ -769,8 +789,8 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// Includes a potentially faulting operand in the control label.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn branch_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
-        let value = self.arg(frame, id)?;
+    fn branch_arg<'f>(&mut self, frame: &'f Frame<'_>, id: ValueId) -> Step<Cow<'f, Datum>> {
+        let value = self.arg_ref(frame, id)?;
         self.branch_on()?;
         Ok(value)
     }
@@ -801,7 +821,9 @@ impl<'p> Machine<'p, '_, '_> {
                 Self::join(self.labels, &slot.datum.label, &cell.borrow().datum.label)?;
         }
         self.operand(&slot.datum.label)?;
-        slot.datum = self.with_branch(slot.datum)?;
+        if let Some(branch) = &self.branch {
+            slot.datum.label = self.labels.observe(&slot.datum.label, branch)?;
+        }
         Ok(slot)
     }
 
@@ -963,7 +985,7 @@ impl<'p> Machine<'p, '_, '_> {
         let mut slot = Slot::of(value.clone());
         // What the value's own label says did not lead to the choice.
         let observation = self.operation_label()?;
-        let label = self.datum(&slot)?.label;
+        let label = self.datum_ref(&slot)?.label.clone();
         slot.datum.label = self.labels.observe(&label, &observation)?;
         Ok(Some(slot))
     }

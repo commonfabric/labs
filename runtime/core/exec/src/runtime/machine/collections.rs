@@ -14,7 +14,7 @@ use crate::{
     eval::library,
     runtime::numeric::{as_number, index, number},
 };
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 impl Machine<'_, '_, '_> {
     pub(super) fn observe_scan(&mut self, slot: &Slot, local: &LocalCollection) -> Step<()> {
@@ -95,10 +95,9 @@ impl Machine<'_, '_, '_> {
         frame: &'a Frame<'_>,
         id: ValueId,
         scan: bool,
-    ) -> Step<(&'a Slot, Datum)> {
+    ) -> Step<(&'a Slot, Cow<'a, Datum>)> {
         let slot = frame.slot(id)?;
-        let datum = self.datum(slot)?;
-        let datum = self.available(datum)?;
+        let datum = self.arg_ref(frame, id)?;
         self.branch_on()?;
         let len = match &*datum.value {
             Value::Array(values) | Value::Set(values) => values.len(),
