@@ -470,6 +470,7 @@ fn role(label: &Label, subject: &str) -> PromptRole {
             audience != subject
         }
         IntegrityAtom::ExternalIngest(_) => true,
+        IntegrityAtom::PromptSlotBound(capture) => capture.subject != subject,
         _ => false,
     });
     if another {
@@ -1852,6 +1853,15 @@ mod stock_tests {
             policy_id: "harness".into(),
             enforcer: None,
         };
+        let pressed = |person: &str| {
+            IntegrityAtom::PromptSlotBound(Box::new(commonfabric_core_kernel::CommandCapture {
+                kernel_name: "bakery.test".into(),
+                subject: person.into(),
+                surface: "bakery".into(),
+                event_id: "press".into(),
+                value_digest: Digest::of(b"Order rye").to_bytes(),
+            }))
+        };
         for (integrity, expected) in [
             (vec![], PromptRole::Context),
             (vec![certified], PromptRole::Context),
@@ -1863,6 +1873,8 @@ mod stock_tests {
             (vec![on_behalf_of("did:ben")], PromptRole::Quote),
             (vec![by("did:ada"), uploaded], PromptRole::Quote),
             (vec![fetched], PromptRole::Quote),
+            (vec![pressed("did:ada")], PromptRole::Context),
+            (vec![pressed("did:ben")], PromptRole::Quote),
         ] {
             let label = Label(commonfabric_core_kernel::Label {
                 integrity,
