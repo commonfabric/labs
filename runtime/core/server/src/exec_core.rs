@@ -263,6 +263,11 @@ pub struct BrowserBindings {
     session_change: Option<(SessionId, Option<[u8; 32]>)>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
+    /// The rows that the values of the tab name which each event carries.
+    session_named: BTreeMap<
+        commonfabric_core_store::events::IngressId,
+        BTreeMap<FieldUse, BTreeSet<[u8; 32]>>,
+    >,
     session_results: BTreeMap<commonfabric_core_store::events::IngressId, client::SessionResult>,
     /// Invocation sites whose outcomes have delivery requirements.
     guarded_outcomes: BTreeSet<[u8; 32]>,
@@ -507,6 +512,7 @@ impl BrowserBindings {
             sessions: Default::default(),
             session_change: None,
             session_edits: Default::default(),
+            session_named: Default::default(),
             session_results: Default::default(),
             guarded_outcomes: Default::default(),
             reviewed: Default::default(),
@@ -1385,6 +1391,10 @@ impl BrowserBindings {
             {
                 return decline(ReasonClass::Invalid);
             }
+        }
+        let named = demand::named_rows(plan, &values);
+        if !named.is_empty() {
+            self.session_named.insert(request.ingress(), named);
         }
         let (loaded, activated) = (&projection.loaded, &projection.activated);
         let gone = checked(client::settle_session_inputs(
@@ -3435,6 +3445,7 @@ impl BrowserBindings {
             id
         });
         let mut session_edits = std::mem::take(&mut self.session_edits);
+        let mut session_named = std::mem::take(&mut self.session_named);
         let mut session_results = std::mem::take(&mut self.session_results);
         let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
         let mut submitted = events.iter();
@@ -3475,13 +3486,18 @@ impl BrowserBindings {
                             confirmed: row.id,
                         })
                         .collect();
-                    if let Some(edits) = session_edits.remove(&ingress) {
-                        for demand in peer
-                            .demand
-                            .values_mut()
-                            .filter(|d| d.subscription.instance == request.target.instance)
-                        {
-                            demand.commit_controls(report.durable.batch, &edits, None);
+                    let edits = session_edits.remove(&ingress);
+                    let named = session_named.remove(&ingress);
+                    for demand in peer
+                        .demand
+                        .values_mut()
+                        .filter(|d| d.subscription.instance == request.target.instance)
+                    {
+                        if let Some(edits) = &edits {
+                            demand.commit_controls(report.durable.batch, edits, None);
+                        }
+                        if let Some(named) = &named {
+                            demand.carried.extend(named.clone());
                         }
                     }
                     let plan = self.assets.entries[&version].installed.verified();

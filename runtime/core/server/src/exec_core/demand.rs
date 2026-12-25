@@ -1,6 +1,7 @@
 //! Determines which stored relations a mounted view and its gestures use.
 
 use super::*;
+use commonfabric_core_exec::{Datum, Reference};
 
 pub(super) struct Demand {
     pub subscription: BrowserSubscription,
@@ -38,6 +39,9 @@ pub(super) struct Demand {
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     /// The rows that the tab's values named when `removed` last ran.
     pub chosen: BTreeSet<[u8; 32]>,
+    /// The rows that the values of the tab named which its last events carried.
+    /// The tab can copy a reference without an event (CLIENT-52).
+    pub carried: BTreeMap<FieldUse, BTreeSet<[u8; 32]>>,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     pub viewer_role: Option<Role>,
@@ -724,6 +728,7 @@ impl Demand {
             withdrawn: None,
             controls: Default::default(),
             chosen: Default::default(),
+            carried: Default::default(),
             waiting: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
@@ -906,7 +911,8 @@ impl Demand {
         let controls = self.controls.iter();
         let optional = controls.filter(|(field, _)| can_be_absent(plan, field));
         let named = optional.flat_map(|(_, (_, value))| value.references.keys());
-        named.copied().collect()
+        let carried = self.carried.values().flatten();
+        named.chain(carried).copied().collect()
     }
 
     /// The rows that optional references in `rows` and in the values of the
@@ -951,6 +957,32 @@ impl Demand {
 }
 
 /// Whether an optional reference to a row can be in the field.
+/// The rows that optional references in the values of a tab name.
+pub(super) fn named_rows(
+    plan: &ExecutablePlan,
+    values: &client::SessionFields,
+) -> BTreeMap<FieldUse, BTreeSet<[u8; 32]>> {
+    fn collect(value: &Datum, ids: &mut BTreeSet<[u8; 32]>) {
+        if let Value::Reference(Reference::Row(row)) = &*value.value {
+            ids.insert(*row.id.as_bytes());
+        }
+        value.children().for_each(|child| collect(child, ids));
+    }
+    let mut named = BTreeMap::new();
+    for ((row, field), value) in values {
+        let field = FieldUse {
+            relation: row.relation,
+            field: *field,
+        };
+        if can_be_absent(plan, &field) {
+            let mut ids = BTreeSet::new();
+            collect(value, &mut ids);
+            named.insert(field, ids);
+        }
+    }
+    named
+}
+
 fn can_be_absent(plan: &ExecutablePlan, field: &FieldUse) -> bool {
     let ty = &plan.relations[&field.relation].fields[&field.field].ty;
     client::optional_field_targets(plan, ty).next().is_some()
