@@ -113,8 +113,12 @@ such rows. It sends rows if all of this holds:
 - The view reads no other space, wish or search.
 
 If a later change breaks one of these conditions, the server sends finished views
-from then on. Whether that tells a person that a row is withheld is an open
-ruling of REPLICA-10, and this step waits for it.
+from then on. Whether that may happen without a further rule is an open ruling of
+REPLICA-10. For example, Ada and Ben share a list, and Ben's ticks show at once.
+Ada adds an item that Ben may not read. Ben's page does not show it, but from
+then on each tick waits for the server. Ben can notice the difference and
+conclude that the list holds something withheld. This step waits for the ruling
+and adds no refusal for the case.
 
 ### 2. Choices, ticks, new rows and removed rows
 
@@ -211,17 +215,17 @@ field that the row lacks. A row that fails is left out without a message
 First message of a page today, measured with the server of 89ba795313. The bytes
 are those of the finished views and the page's own fields.
 
-| Page | Finished views | With gzip | Rows instead |
+| Page | Finished views, measured | With gzip, measured | Rows instead, calculated |
 | --- | ---: | ---: | ---: |
 | Check list, 50 items | 45,555 | 4,363 | About 6,700 |
 | Check list, 1,000 items | The page does not open | | About 137,000 |
 | Topics, 50 topics | 13,616 | 2,998 | Step 6 |
 | Topics, 1,000 topics, 50 shown | 13,736 | 2,997 | Step 6 |
 
-The last column is calculated from the encoding of a row with title, done and
-quantity, and not compressed. The check list opens with 200 items and is refused
-with 300, because the server's evaluation reaches a bound. That needs a repair of
-its own.
+The two middle columns are measured. The last column is calculated from the
+encoding of a row with title, done and quantity, and not compressed. The check
+list opens with 200 items and is refused with 300, because the server's
+evaluation reaches a bound. That needs a repair of its own.
 
 | Step | Browser module |
 | --- | --- |
