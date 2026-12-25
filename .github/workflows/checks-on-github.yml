@@ -7,6 +7,7 @@ name: Checks on GitHub
 on:
   push:
     branches: [claude/checks-on-github]
+    paths: [.github/checks-on-github/entries.json]
 
 # A push with a longer list waits for the run before it.
 concurrency:
