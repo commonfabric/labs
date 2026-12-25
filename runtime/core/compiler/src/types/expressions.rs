@@ -1,5 +1,23 @@
 //! Contextual expression types and path-sensitive facts about narrowed reads.
 use super::*;
+/// A page can show another kind of value for each side of `??` and `||`, but not
+/// for the sides of a condition before them.
+const WHOLE_CONDITION: &str = "Put the whole condition before `?`, as in \
+                               `{open && card ? card : <p>No card</p>}`";
+
+/// `(a ?? b) ?? c` gives what `a ?? (b ?? c)` gives.
+const REST: &str = "Put what stands after the first `??` or `||` in parentheses, as in \
+                    `{card ?? (other ?? <p>No card</p>)}`";
+
+const LIST_FIRST: &str = "A list is there also when it has no rows, so a page never shows what \
+                          stands after `||` or `??`. Ask for the length, as in \
+                          `{rows.length > 0 ? rows.map((row) => <li>{row.name}</li>) : \
+                          <p>None</p>}`";
+
+const KEEPS_NULL: &str = "`??` replaces a value that is absent and keeps `null`, for which a page \
+                          shows nothing. Write `||` to replace both, or ask for `null`, as in \
+                          `{card === null ? <p>No card</p> : card}`";
+
 /// What a test found at the end of an optional chain.
 enum Found {
     /// Exactly `null`.
@@ -1381,7 +1399,7 @@ impl<'a> Checker<'a, '_> {
                             self.facts
                                 .expressions
                                 .get(&(self.file.clone(), span.start, span.end)),
-                            Some(T::View)
+                            Some(ty) if ty.placed()
                         )
                         || self
                             .facts
@@ -1389,6 +1407,9 @@ impl<'a> Checker<'a, '_> {
                             .contains_key(&(self.file.clone(), span.start))
                 };
                 renderable(&branch.consequent) && renderable(&branch.alternate)
+            }
+            Expression::LogicalExpression(l) if l.operator.as_str() != "&&" => {
+                ty == T::View || ty.nullable_view()
             }
             Expression::ConditionalExpression(_) | Expression::LogicalExpression(_) => {
                 ty == T::View
@@ -1407,6 +1428,24 @@ impl<'a> Checker<'a, '_> {
         use Expression::*;
         let s = e.span();
         let c = self;
+        let child = c.place.take() == Some(s)
+            || !c.placed_results.is_empty()
+                && c.placed_results.contains(&(c.file.clone(), s.start, s.end));
+        let left_of = c.left_side.take().filter(|(left, _)| *left == s);
+        let left_of = left_of.map(|(_, operator)| operator);
+        // Each row shows what the callback of such a `map` returns.
+        if child
+            && let CallExpression(call) = e
+            && let Some(m) = call.callee.as_member_expression()
+            && m.static_property_name() == Some("map")
+            && let Some(ArrowFunctionExpression(row)) =
+                call.arguments.first().and_then(|a| a.as_expression())
+            && let Some(result) = crate::resolve::Body::arrow(row).returned()
+        {
+            let span = result.span();
+            c.placed_results
+                .insert((c.file.clone(), span.start, span.end));
+        }
         if let Identifier(id) = e
             && c.symbol(id)
                 .is_some_and(|key| c.session_bindings.contains(&key))
@@ -1461,7 +1500,11 @@ impl<'a> Checker<'a, '_> {
             }
             ArrayExpression(a) => c.array(a, expected)?,
             ObjectExpression(o) => c.object(o, expected)?,
-            ParenthesizedExpression(p) => c.expr(&p.expression, expected)?,
+            ParenthesizedExpression(p) => {
+                c.place = child.then(|| p.expression.span());
+                c.left_side = left_of.map(|operator| (p.expression.span(), operator));
+                c.expr(&p.expression, expected)?
+            }
             StaticMemberExpression(_) | ComputedMemberExpression(_) | PrivateFieldExpression(_) => {
                 c.read(e.to_member_expression(), false)?
             }
@@ -1538,6 +1581,11 @@ impl<'a> Checker<'a, '_> {
             LogicalExpression(l) => {
                 let reads = c.session_reads;
                 let op = l.operator.as_str();
+                if child {
+                    c.left_side = Some((l.left.span(), op));
+                } else if left_of == Some("&&") {
+                    c.left_side = Some((l.left.span(), "&&"));
+                }
                 let a = c.expr(&l.left, None)?;
                 if op != "??" {
                     c.testable(&l.left, &a)?
@@ -1549,25 +1597,69 @@ impl<'a> Checker<'a, '_> {
                     c.narrow(&l.left, op == "&&")?
                 }
                 // An empty list has the type of the list that it stands for.
-                let empty = matches!(l.right.get_inner_expression(),
-                    ArrayExpression(list) if list.elements.is_empty());
+                let empty = jsx::empty_list(&l.right);
                 let list = matches!(a.present(), T::Array(..)).then(|| a.present());
                 let expected = match (expected, &list) {
                     (None, Some(list)) if empty && op != "&&" => Some(list),
                     _ => expected,
                 };
+                if op != "&&" && a.present() == T::View {
+                    return Err(c.error(s, WHOLE_CONDITION));
+                }
+                c.place = child.then(|| l.right.span());
                 let b = c.expr(&l.right, expected)?;
                 c.session_guard = guard;
                 meet(&mut c.flow.facts, &saved);
+                // Only the truth of the left side is known, not its value.
+                let left = l.left.get_inner_expression().span();
+                let reduced = op == "&&"
+                    && c.facts
+                        .conditions
+                        .contains(&(c.file.clone(), left.start, left.end));
+                if let Some(operator) = left_of
+                    && (operator != "&&" || op != "??")
+                    && !(op == "&&" && a.present().always_true())
+                    && !matches!(b, T::Null | T::Undefined)
+                    && (reduced || c.differ(&a, &b)?)
+                {
+                    if operator != "&&" {
+                        let same = op == operator || (op, operator) == ("||", "??");
+                        return Err(c.error(s, if same { REST } else { WHOLE_CONDITION }));
+                    }
+                    // Only the truth of this side of a `&&` counts, so its own
+                    // sides need no common type.
+                    c.testable(&l.right, &b)?;
+                    c.facts
+                        .conditions
+                        .insert((c.file.clone(), l.span.start, l.span.end));
+                    return Ok(T::Bool);
+                }
+                if child && op != "&&" && a.placed_list() {
+                    return Err(c.error(s, LIST_FIRST));
+                }
+                if child
+                    && op == "??"
+                    && a.admits_null()
+                    && !matches!(b, T::Null | T::Undefined)
+                    && c.differ(&a, &b)?
+                {
+                    return Err(c.error(s, KEEPS_NULL));
+                }
                 if op == "??" {
                     match a {
                         T::Undefined => b,
-                        T::Optional(value) => c.join((*value).clone(), b, s)?,
+                        T::Optional(value) => {
+                            let sides = [(&l.left, (*value).clone()), (&l.right, b)];
+                            c.fallback(child, sides, s)?
+                        }
                         // The fallback is never used.
                         value => value,
                     }
                 } else if op == "&&" && (b == T::View || matches!(&b,T::Array(t,_) if **t==T::View))
                 {
+                    T::View
+                } else if op == "&&" && child && (b.placed_list() || b.nullable_view()) {
+                    c.showable(&l.right, &b)?;
                     T::View
                 } else if op == "&&" && a.present().always_true() {
                     let mut parts = vec![b];
@@ -1586,10 +1678,19 @@ impl<'a> Checker<'a, '_> {
                     match a.present() {
                         // The left side is never truthy.
                         T::Undefined | T::Null => b,
-                        value => c.join(value, b, s)?,
+                        value => c.fallback(child, [(&l.left, value), (&l.right, b)], s)?,
                     }
                 } else {
-                    c.join(a.wide(), b.wide(), s)?
+                    let joined = c.join(a.wide(), b.wide(), s);
+                    if child && (joined.is_err() || reduced || c.differ(&a, &b)?) {
+                        // A page shows nothing for a condition that is not met.
+                        c.showable(&l.right, &b)?;
+                        T::View
+                    } else if joined.is_err() && b.shows_instance() {
+                        T::View
+                    } else {
+                        joined?
+                    }
                 }
             }
             ConditionalExpression(x) => {
@@ -1599,11 +1700,12 @@ impl<'a> Checker<'a, '_> {
                 c.session_guard |= reads != c.session_reads;
                 let saved = c.flow.facts.clone();
                 c.narrow(&x.test, true)?;
-                let empty = |e: &Expression| matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
+                let empty = jsx::empty_list;
                 let deferred = expected.is_none() && empty(&x.consequent);
                 let a = if deferred {
                     None
                 } else {
+                    c.place = child.then(|| x.consequent.span());
                     Some(c.expr(&x.consequent, expected)?)
                 };
                 let yes = std::mem::replace(&mut c.flow.facts, saved);
@@ -1612,6 +1714,7 @@ impl<'a> Checker<'a, '_> {
                     a.as_ref()
                         .filter(|t| empty(&x.alternate) && matches!(t, T::Array(..)))
                 });
+                c.place = child.then(|| x.alternate.span());
                 let b = c.expr(&x.alternate, context)?;
                 meet(&mut c.flow.facts, &yes);
                 let a = match a {
@@ -1628,16 +1731,7 @@ impl<'a> Checker<'a, '_> {
                 {
                     return Ok(a);
                 }
-                // Two records can differ in a field that the declared type
-                // allows both to have, such as one that can be `null`.
-                match (c.join(a.clone(), b.clone(), s), expected) {
-                    (Err(_), Some(declared))
-                        if c.assignable(&a, declared)? && c.assignable(&b, declared)? =>
-                    {
-                        declared.clone()
-                    }
-                    (joined, _) => joined?,
-                }
+                c.choice(child, [(&x.consequent, a), (&x.alternate, b)], expected, s)?
             }
             AssignmentExpression(a) => {
                 let left = a
