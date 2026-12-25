@@ -531,6 +531,18 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.apply([setHole(1, 0, "Send 25 euros")]);
     await page.locator(share).press("Enter");
     await press.expect({ pressed: ["Send 25 euros to Ana"] });
+    // Somebody else puts back a text that the person has replaced since.
+    for (const text of ["Send 30 euros", "Send 40 euros"]) {
+      await press.wait(SETTLED);
+      await page.locator("main > input").fill(text);
+      await press.apply([setHole(1, 0, text)]);
+      await page.locator(share).press("Enter");
+      await press.expect({ pressed: [text + " to Ana"] });
+    }
+    await press.apply([setHole(1, 0, "Send 30 euros")]);
+    await press.wait(100);
+    await press.click(share);
+    await press.expect(changed);
   },
 
   async "fields whose text the button confirms"(press, page) {
@@ -568,6 +580,33 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await page.locator("form > input").fill("60 euros");
     await pay.press("Enter");
     await press.expect({ pressed: ["60 euros Ben"] });
+    // The field goes back to a text that the person has replaced since.
+    for (const text of ["20 euros", "90 euros"]) {
+      await press.wait(SETTLED);
+      await page.locator("form > input").fill(text);
+      await pay.press("Enter");
+      await press.expect({ pressed: [text + " Ben"] });
+    }
+    await page.locator("form > input").focus();
+    await page.evaluate(() => document.pressApi.showCurrent());
+    expect(await page.locator("form > input").inputValue()).toBe("20 euros");
+    await press.wait(100);
+    await press.click("form > button");
+    await press.expect(changed);
+    // The click took the focus from the field, but nobody typed that text.
+    await pay.press("Enter");
+    await press.expect(changed);
+    // The page keeps a text that is being composed, and changes the other
+    // field that shows the amount.
+    await press.wait(SETTLED);
+    await page.locator("form > input").fill("30 euros");
+    await page.locator("form > input").dispatchEvent("compositionstart");
+    await press.wait(100);
+    await press.apply([setHole(9, 0, "5 euros")]);
+    expect(await page.locator("form > input").inputValue()).toBe("30 euros");
+    expect(await page.locator("label > input").inputValue()).toBe("5 euros");
+    await press.click("form > button");
+    await press.expect(changed);
   },
 
   async "a fade that has not ended"(press, page) {

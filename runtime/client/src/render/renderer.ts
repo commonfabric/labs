@@ -1307,8 +1307,15 @@ export class Renderer {
       : undefined;
     if (this.#presses && mounted.describe.length) {
       const text = String(next ?? "").trim();
-      if (this.#presses.isTyped(text)) mounted.changedAt.delete(hole);
-      else if (text !== String(mounted.shown.get(hole) ?? "").trim()) {
+      const before = String(mounted.shown.get(hole) ?? "").trim();
+      // An older text of the person can also replace a newer one, or come back
+      // after a text of somebody else. Then they do not expect it.
+      const known = Math.max(
+        mounted.changedAt.get(hole) ?? -Infinity,
+        text === before ? -Infinity : this.#presses.typedAt(before),
+      );
+      if (this.#presses.typedAt(text) > known) mounted.changedAt.delete(hole);
+      else if (text !== before) {
         // A value that disappears is a change too.
         mounted.changedAt.set(hole, performance.now());
       }
@@ -1348,14 +1355,22 @@ export class Renderer {
    * than by what the person typed just now.
    */
   #changedAt(mounted: Mounted, hole: HoleId, pressed: DomNode): number {
-    const [edited] = this.#entries(mounted, [hole], pressed);
-    if (edited && this.#presses?.isTyped(String(this.#text(edited)).trim())) {
-      return -Infinity;
-    }
-    return mounted.holes.get(hole)!.reduce(
+    const writers = mounted.holes.get(hole)!;
+    const changedAt = mounted.changedAt.get(hole) ?? -Infinity;
+    const replacedAt = writers.reduce(
       (last, { replacedAt = -Infinity }) => Math.max(last, replacedAt),
-      mounted.changedAt.get(hole) ?? -Infinity,
+      -Infinity,
     );
+    // A field can keep the newer text of the person when the value changes.
+    // Any other place shows the change.
+    const [edited] = this.#entries(mounted, [hole], pressed);
+    const shownAt = writers.every(({ editingValue }) => editingValue)
+      ? replacedAt
+      : Math.max(replacedAt, changedAt);
+    const text = edited && String(this.#text(edited)).trim();
+    return text && this.#presses!.typedAt(text) > shownAt
+      ? -Infinity
+      : Math.max(replacedAt, changedAt);
   }
 
   /** Returns the text that a control shows, which a person can have entered. */

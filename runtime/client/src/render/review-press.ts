@@ -131,6 +131,9 @@ export class ReviewPresses {
 
   readonly #ended = new WeakMap<EventTarget, number>();
   #typed: { text: string; time: number }[] = [];
+
+  /** The text that a person entered last into each field. */
+  readonly #entered = new WeakMap<EventTarget, string>();
   #past: Past[] = [];
   #movedAt = -Infinity;
   #pressed?: { time: number; at?: { x: number; y: number } };
@@ -179,10 +182,15 @@ export class ReviewPresses {
     };
   }
 
-  /** Whether a person typed this text just now, so that they know it already. */
-  isTyped(value: string) {
-    const since = performance.now() - TYPED_KNOWN;
-    return this.#typed.some(({ text, time }) => text === value && time > since);
+  /**
+   * Returns when a person typed this text, if that was just now, so that they
+   * know it already. Otherwise returns `-Infinity`.
+   */
+  typedAt(value: string): number {
+    const typed = this.#typed.find(({ text }) => text === value);
+    return typed && performance.now() - typed.time < TYPED_KNOWN
+      ? typed.time
+      : -Infinity;
   }
 
   /** Keeps where the controls are, before the page changes. */
@@ -274,8 +282,9 @@ export class ReviewPresses {
         field instanceof HTMLSelectElement) || field.type === "password"
     ) return;
     const text = field.value.trim();
-    const isKnown = this.#typed.some((typed) => typed.text === text);
-    if (!text || (event.type === "focusout" && !isKnown)) return;
+    if (event.type === "input") this.#entered.set(field, text);
+    // The page can have written another text into the field since.
+    if (!text || this.#entered.get(field) !== text) return;
     this.#typed = [
       ...this.#typed.filter((typed) => typed.text !== text),
       { text, time: performance.now() },

@@ -152,6 +152,7 @@ renderer.registerTemplate(
 );
 
 // The button confirms what a person enters into a field and a list of choices.
+// The amount also stands in a second field.
 renderer.registerTemplate(
   key(5),
   template(
@@ -164,6 +165,9 @@ renderer.registerTemplate(
         ),
         [["value", { kind: "Hole", hole: 1 }]],
       ),
+      element("label", [
+        element("input", [], [["value", { kind: "Hole", hole: 0 }]]),
+      ]),
       element("button", [{ kind: "Text", value: "Pay" }], [
         ...surface,
         ["type", { kind: "Constant", value: 5 }],
