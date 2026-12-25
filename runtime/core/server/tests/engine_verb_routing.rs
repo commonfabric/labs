@@ -3031,7 +3031,7 @@ const forget ="#,
     let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
     let mut page = shelves.page(addr, 1).await;
     let mut press = shelves.press(&page, "entry#acts", 1);
-    let act = Value::Reference(Reference::Handle(Id::from_bytes([9; 32])));
+    let act = Value::Reference(Reference::Handle(Id::from_bytes(shelves.shelf)));
     shelves.with_session(&mut press, 1, "act", act);
     let outcome = settle(&mut page, &press).await;
     drop(page);
