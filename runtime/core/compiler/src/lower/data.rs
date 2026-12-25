@@ -922,7 +922,9 @@ impl<'a> Lower<'a, '_> {
                 }
                 if name == "length" {
                     match lower.plan.types[row.ty.0 as usize] {
-                        TypeDef::Array { .. } => return Ok(lower.array_length(frame, row)),
+                        TypeDef::Array { .. } | TypeDef::Bytes => {
+                            return Ok(lower.array_length(frame, row));
+                        }
                         TypeDef::String | TypeDef::Enum { .. } => {
                             let text = lower.widen_enum(frame, row)?;
                             let length = Op::StringLength;
