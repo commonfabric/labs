@@ -34,17 +34,21 @@ export const Page = pattern((s:PatternState<State>)=>({send:send(s),items:s.item
 
 /// The numbers of the fields and relations of a plan have a meaning only in its
 /// own program. The page's `hidden` can have the number of the part's `text`.
+///
+/// The page of the first case gives its parts no item. It shows that the part
+/// arrives and is drawn.
 #[tokio::test]
 async fn a_part_of_another_program_shows_no_other_field_of_the_page() {
-    for (n, fields) in ["text:string;hidden:string", "hidden:string;text:string"]
-        .into_iter()
-        .enumerate()
-    {
+    let nothing = PAGE.replace(" item={s.items.at(0)}", "");
+    let same = "text:string;hidden:string";
+    let swapped = "hidden:string;text:string";
+    let cases = [(nothing.as_str(), same), (PAGE, same), (PAGE, swapped)];
+    for (n, (source, fields)) in cases.into_iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
         let server = Server::start(dir.path(), 60 + n as u8).await;
         let (mut owner, space) = setup(&server).await;
-        let page = pattern(&mut owner, space, PAGE, 20).await;
+        let page = pattern(&mut owner, space, source, 20).await;
         let sender = pattern(&mut owner, space, &SENDER.replace("FIELDS", fields), 21).await;
         let app = instance(&mut owner, space, &page, 22, &[]).await;
         let bound = [("page", Value::Ref(app.1))];
@@ -56,5 +60,8 @@ async fn a_part_of_another_program_shows_no_other_field_of_the_page() {
         eprintln!("{fields}: {shown:?}");
         assert_eq!(shown[0], 1, "{fields}");
         assert_eq!(shown[3], 0, "{fields}: {shown:?}");
+        if n == 0 {
+            assert_eq!([shown[1], shown[4]], [1, 1], "{shown:?}");
+        }
     }
 }
