@@ -502,7 +502,12 @@ export class DeviceIdentity {
       ...(core
         ? { clientKind: "engine" as const, core }
         : { clientKind: "row" as const }),
-      ...interactionFeatures([...understands, "release-session"]),
+      ...interactionFeatures([
+        ...understands,
+        "release-session",
+        // The engine reads a policy that names removed rows.
+        ...(core ? ["removed-rows" as const] : []),
+      ]),
       clientNonce: clientNonce.slice(),
       signingKey: this.#key.publicKey,
       signature: proof,

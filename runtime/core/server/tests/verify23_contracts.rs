@@ -953,7 +953,8 @@ export const List=pattern((s:PatternState<State>)=>({
 "#;
 
 /// SEARCH-39. The undo of a removal brings the referred row back and writes no
-/// row that refers to it. A page that stays open follows both changes.
+/// row that refers to it. It also ends the sessions of the open pages, which
+/// browsers then open again.
 #[tokio::test]
 async fn t_search_5_a_search_follows_a_referred_row_that_an_undo_brings_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -967,12 +968,15 @@ async fn t_search_5_a_search_follows_a_referred_row_that_an_undo_brings_back() {
         let undo = event(space, n + 1, SpaceVerbId::Undo, one(&[n; 32]), None);
         for (change, count) in [(call(app, &desc, n, "remove"), 0), (undo, 1)] {
             receipt(&invoke(&mut owner, change).await);
-            eprintln!("STEP {n} {count}");
-            let ServerMessage::Frame(frame) = next(&mut page).await else {
-                panic!("the page got no change")
-            };
-            let shown = frame.deltas.iter().any(|delta| shows_result(&delta.delta));
-            assert_eq!(shown, count > 0, "{n}");
+            if count == 0 {
+                let ServerMessage::Frame(frame) = next(&mut page).await else {
+                    panic!("the page got no change")
+                };
+                let shown = frame.deltas.iter().any(|delta| shows_result(&delta.delta));
+                assert!(!shown, "{n}");
+            } else {
+                page = search_view(&server, app, &desc).await.0;
+            }
             check_hits(&server, &mut owner, app, &desc, count).await;
             let scanned = read(&mut owner, app, export(&desc, "scanned")).await;
             let ServerMessage::First(scanned) = scanned else {

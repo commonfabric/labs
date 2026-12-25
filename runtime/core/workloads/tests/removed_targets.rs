@@ -193,7 +193,9 @@ fn an_author_keeps_their_list_after_they_removed_their_own_row() {
             "links: LINKS",
             "links: AllowListingSkip<Confidential<Default<Link[], []>, Own>>",
         )
-        .replace("ALL.map", "listWithSkip(s.links).map");
+        .replace("ALL.map", "listWithSkip(s.links).map")
+        // What a press sends limits nobody. The title makes the link private.
+        .replace("s.links.push(", "if (task.title !== \"\") s.links.push(");
     let links = r#"control("note", "Link").all.textContent"#;
     passes(
         &own,
@@ -219,9 +221,9 @@ fn an_author_keeps_their_list_after_they_removed_their_own_row() {
     );
 }
 
-/// Whoever reads the link may then know of the row, also after its removal.
+/// Others see the link and nothing of the row, also not that it is removed.
 #[test]
-fn a_shared_link_cannot_refer_to_a_private_row() {
+fn a_shared_link_to_a_private_row_shows_others_nothing_of_the_row() {
     let shared = OWN
         .replace("links: LINKS", "links: Default<Link[], []>")
         .replace("ALL.map", "s.links.map");
@@ -229,8 +231,12 @@ fn a_shared_link_cannot_refer_to_a_private_row() {
         &shared,
         r#"
   ada.sends(page.add, { title: "A" }),
-  ada.presses(button("Link A", page)).refused("policy"),
-  ada.sees(control("note", "Link").all.textContent, []),"#,
+  ada.presses(button("Link A", page)),
+  ada.sees(control("note", "Link").all.textContent, ["A:AUnlink"]),
+  lin.sees(control("note", "Link").all.textContent, ["gone:Unlink"]),
+  ada.presses(button("Remove A", page)),
+  ada.sees(control("note", "Link").all.textContent, ["gone:noneUnlink"]),
+  lin.sees(control("note", "Link").all.textContent, ["gone:Unlink"]),"#,
     );
 }
 
