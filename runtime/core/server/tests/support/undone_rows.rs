@@ -64,24 +64,33 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
 
 /// `look` stores what a press sees: the rows of the space, the person's own number and the
-/// members. Only the creator of the instance may write `kept`.
+/// members.
 const LOOK: &str = r#"
 import {pattern,handler,members,UI,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
-import {type Cfc,type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Seen = {items:number; mine:number; people:number};
 type State = {
-    items:Default<{title:string}[],[]>; mine:PerUser<Default<number,0>>; seen:Default<Seen[],[]>;
-    kept:Cfc<Default<string,"">,{ownerPrincipal:CurrentPrincipal}>
+    items:Default<{title:string}[],[]>; mine:PerUser<Default<number,0>>; seen:Default<Seen[],[]>
 };
 const add = handler<void,State>((_,s)=>{s.items.push({title:"noted"});});
 const mark = handler<void,State>((_,s)=>{s.mine = s.mine + 1;});
 const look = handler<void,State>((_,s)=>{
     s.seen.push({items:s.items.length, mine:s.mine, people:members().length});
 });
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), mark:mark(s), look:look(s), count:s.items.length, mine:s.mine,
+    items:s.seen.map(r=>r.items), marks:s.seen.map(r=>r.mine), people:s.seen.map(r=>r.people),
+    [UI]:<p>{s.items.length}</p>
+}));
+"#;
+
+/// Only the creator of the instance may write `kept`.
+const KEEP: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type Cfc,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>; kept:Cfc<Default<string,"">,{ownerPrincipal:CurrentPrincipal}>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"noted"});});
 const keep = handler<void,State>((_,s)=>{s.kept = "for the creator";});
 export const Page = pattern((s:PatternState<State>)=>({
-    add:add(s), mark:mark(s), look:look(s), count:s.items.length, mine:s.mine, kept:s.kept,
-    items:s.seen.map(r=>r.items), marks:s.seen.map(r=>r.mine), people:s.seen.map(r=>r.people),
+    add:add(s), count:s.items.length, kept:s.kept,
     [UI]:<p>{s.items.length}<button onClick={keep(s)}>Keep</button></p>
 }));
 "#;
@@ -229,8 +238,8 @@ async fn a_merge_reads_what_the_press_on_a_root_page_read() {
 /// A field for the creator alone is written by a press in the page, not by an export.
 #[tokio::test]
 async fn a_merge_knows_the_creator_of_an_instance() {
-    let (mut desk, root) = Desk::rooted(LOOK).await;
-    let app = desk.install(LOOK).await;
+    let (mut desk, root) = Desk::rooted(KEEP).await;
+    let app = desk.install(KEEP).await;
     for app in [&root, &app] {
         let branch = desk.branch().await;
         let url = format!("ws://{}/ws", desk.server.addr);
