@@ -30,9 +30,10 @@ that reads every row, and is not part of the count. Append a plan's debug frame
 to its executable to decode it with `decode_plan`.
 
 A change after which the compiler can give another plan for the same source or
-refuse it, or the verifier can refuse an installed plan, adds a line to the list
-in `src/version.rs`. The length of that list is the compiler's version, which
-each plan's source record names.
+refuse it, or the verifier can refuse an installed plan, adds a file to
+[`plan-changes/`](plan-changes/README.md). The number of these files, plus the
+changes listed in `src/version.rs`, is the compiler's version, which each plan's
+source record names.
 
 Before parsing, the compiler checks each source module for excessive nesting,
 long operator chains and a total of more than 2,048 syntax markers such as
@@ -322,8 +323,8 @@ Tests read the actor's delivered projection, including active branches and list
 windows. They cannot observe styles from a stylesheet or browser layout. For
 `cf-message-input`, fill the field and then press it. The compiled `cf-send`
 binding receives that session's draft as `message`. A successful send consumes
-the draft. The binding can forward the event with
-`oncf-send={(event) => submit(event.detail)}`.
+the draft. An arrow can add a value of the view with
+`oncf-send={(e) => submit({ round: state.round, message: e.message })}`.
 
 An interactive `cf-chip` and every `cf-list-item` are buttons named by their
 label, or by their default-slot text where they have some. A removable chip adds

@@ -127,6 +127,12 @@ source with the plan.
   Where the compile gives the plan the space already runs, as it does
   when only a comment changed (PLAN-57), the event replaces the bundle and
   the source record and changes no plan, no instance, and no row.
+  A new source can lack a pattern of which handlers created instances, for
+  example because an author removed it. No version can replace theirs, so these
+  instances keep their plan and their rows and go on running. The names of a
+  plan are those in the lock of the last save or release that contained it. If
+  a later source has a pattern of that name again, it gets new identifiers
+  (LIFE-2) and the old instances stay on their plan.
 - **LIFE-57.** A bundle whose lock names no lineage starts one, and the
   lock the save returns names it. A copy of a pattern is its bundle with
   the lineage removed from the lock, saved again. The copy shares no
@@ -385,7 +391,9 @@ that space's queue.
   relations and fields by identifier, verbs and exported views against the
   promises of
   [Designing verbs so they can change](../../history/plans/verb-evolution.md), and
-  sites by the lock. The comparison's result is the list of changes in
+  sites by the lock. A stored reference to a row still fits if it names rows
+  of the same relation. A change in the fields of those rows is judged where
+  their relation is compared. The comparison's result is the list of changes in
   the table above. A stored plan whose prediction is no longer admissible
   can supply declarations for this comparison only. Its bytes must decode,
   match the stored hash and pass the schema and flow checks. It cannot serve
@@ -442,7 +450,7 @@ that space's queue.
   it changes keeps the value and the label of such a field. A row that it adds
   has the default, with the confidentiality that the installed plan declares
   for the field. An event that would add a row without a value for a required
-  field is refused with `unavailable`. A field that the save removed has the
+  field is refused with `unsupported`. A field that the save removed has the
   default of the earlier plan in every row, unless the label of that default
   depends on the reader. What the instance writes there is dropped, and the
   server's log names the field. A removed field without such a default is
@@ -763,7 +771,7 @@ and a case that shows it:
   | `p.sends(verb, event)` | A send that commits. `.returns(expected)` states its result, and `.refused(reason)` states a refusal in its place |
   | `p.sees(export, expected)` | An expectation over a view or a query, with `.given(parameters)` for a query |
   | `p.fills(control, value)`, `p.presses(control)` | An activation: the first sets a field as typing does, and the second activates a control |
-  | `p.lacks(control)` | That the principal is shown no such control |
+  | `p.lacks(control)` | That the principal is shown no such control. The test draws the view of one instance without the patterns that the view applies. If one of these can show a control with this role and a fixed name, the expectation fails and names the pattern. It passes if such a pattern computes the name, or if the view selects the pattern from a value |
   | `wait(duration)` | A wait |
   | `mock(sink, reply)` | The reply to one later request to the named sink: `{ ok }` holds the response as the sink's connector delivers it, and `{ error }` holds the reason of a failure. Replies to one sink are given in the order the test states them. The sink of `agent` is `harness`, and its response is the result as JSON |
   | `p.leaves()` | A leave. A later step of the principal opens a new session |
@@ -1064,6 +1072,9 @@ an outcome, a retry key, and a place in the batch log
   After each save that adds or removes a field or an index, an instance that
   still runs the earlier plan shows its rows, follows their changes in an open
   view, and its handlers find, change and add some (LIFE-15).
+  After a save and after a release that lack the pattern of a handler's
+  instance, the pages that refer to that instance show it, its handlers and
+  rules run, and both still hold after a restart (LIFE-56).
 - **T-LIFE-11. Tools.** A tool's session reads only what its principal may
   read. A write by a tool has an ingress identifier and an outcome. The
   inspector's output for a space equals what the server reads for an
@@ -1290,8 +1301,6 @@ Every row is also in
 
 - **The list of rewritten patterns** is the owner's to choose for each
   deployment.
-- **The retention of the batch log** sets how far undo and recovery reach,
-  and is a product decision.
 - **State of a removed site.** LIFE-11 keeps it for the retention period.
   Whether a later plan may claim it is not decided.
 - **The file-system mount's layout.** [Surfaces](24-surfaces.md#the-file-system-mount)

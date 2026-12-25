@@ -741,7 +741,7 @@ ada.sends(main.open,{{text:"Late"}}){steps}"#
     ] {
         let report = run(
             looped,
-            r#".refused("policy"),ada.sees(main.lines,[]),ada.sees(main.shared,0)"#,
+            r#".refused("unsupported"),ada.sees(main.lines,[]),ada.sees(main.shared,0)"#,
         );
         assert!(report.contains("PASS"), "{looped}: {report}");
     }
@@ -811,7 +811,7 @@ ada.sees(main.lines,["Rye 1: Good 3 -","Oat 1: Fair 3 -"])"#,
     // One event can create only one instance.
     run(
         format!(r#"{push}add("Rye");add("Oat");"#),
-        r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
+        r#"ada.sends(main.open,{text:"Good"}).refused("unsupported"),ada.sees(main.lines,[])"#,
     );
 }
 
@@ -1387,6 +1387,54 @@ export const selection=test("passes a nested handle to a verb",t=>{
         ada.sees(board.chosen,"two")];
 });"#;
     let report = list_test(main, test);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn an_event_arrow_sends_what_the_person_entered_with_the_shown_value() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+interface Item { title: string }
+type State = { round: Default<number, 47>; items: Default<Item[], []> };
+const add = handler<{ round: number; text: string }, State>((e, s) => {
+  s.items.push({ title: `${e.round} ${e.text}` });
+});
+const rename = handler<{ item: Item; title: string }, State>((e, s) => {
+  const row = s.items.find((r) => r === e.item);
+  if (row !== undefined) row.title = e.title;
+});
+const next = handler<void, State>((_, s) => { s.round = s.round + 1; });
+export default pattern((s: PatternState<State>) => {
+  const send = add(s);
+  const name = rename(s);
+  return {
+    items: s.items.map((item) => ({ title: item.title })),
+    [UI]: <main>
+      <button onClick={next(s)}>Next</button>
+      <cf-message-input aria-label="Note" buttonText="Pin"
+        oncf-send={(e) => send({ round: s.round, text: e.message })} />
+      <ul>{s.items.map((item) => <li>
+        <input aria-label={`Name ${item.title}`} onChange={(e) => name({ item, title: e.value })} />
+      </li>)}</ul>
+    </main>,
+  };
+});"#;
+    let tests = r#"import {button, control, test} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const joined = test("joined", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.fills(control("textbox", "Note"), "fig"),
+    ada.presses(control("textbox", "Note")),
+    ada.presses(button("Next")),
+    ada.fills(control("textbox", "Note"), "pear"),
+    ada.presses(control("textbox", "Note")),
+    ada.sees(page.items, [{ title: "47 fig" }, { title: "48 pear" }]),
+    ada.fills(control("textbox", "Name 48 pear"), "plum"),
+    ada.sees(page.items, [{ title: "47 fig" }, { title: "plum" }]),
+  ];
+});"#;
+    let report = list_test(main, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
@@ -2970,7 +3018,7 @@ export const rules = test("rules", t => {
   return [
     ada.sends(app.makeCard, { title: "One" }),
     ada.sends(app.add, { name: "Two" }),
-    ada.sees(app.sent, [{ error: "policy" }]),
+    ada.sees(app.sent, [{ error: "unsupported" }]),
     ada.sees(app.titles, ["One"]),
   ];
 });"#;
@@ -3186,7 +3234,12 @@ export const items = test("items", t => {
 fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     let body =
         r#"return { addItem, runs: s.items.map(item => agent<string>({ prompt: item.name })) };"#;
-    for reply in [r#"{ error: "Timeout" }"#, r#"{ ok: "not JSON" }"#] {
+    for (reply, error) in [
+        (r#"{ error: "Timeout" }"#, "Agent request failed"),
+        (r#"{ ok: "" }"#, "Agent request failed"),
+        (r#"{ ok: "7" }"#, "Agent request failed"),
+        (r#"{ ok: "No agent ran." }"#, "No agent ran."),
+    ] {
         let report = rule_test(
             "",
             body,
@@ -3197,7 +3250,7 @@ fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     mock("harness", {reply}),
     ada.sees(app.runs, [{{ pending: true, error: undefined }}]),
     wait(1),
-    ada.sees(app.runs, [{{ pending: false, error: "Agent request failed" }}])"#
+    ada.sees(app.runs, [{{ pending: false, error: "{error}" }}])"#
             ),
         );
         assert_eq!(report.kind, ResultKind::Passed, "{report}");

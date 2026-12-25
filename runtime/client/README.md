@@ -430,7 +430,8 @@ from the authenticated session. It records the class on the submitted argument
 row and on captured session inputs for replay. The protocol carries values, so
 the supplier identifies who submitted the bytes. It proves neither a human
 gesture nor the origin of each byte. A reviewed action requires independent
-evidence and the server reconstructs its template captures
+evidence and the server reconstructs its template captures, which have to equal
+the values that the page sent
 ([LANG-32–34](../../docs/specs/compiled-row-runtime/02-pattern-language.md),
 [CLIENT-53, CLIENT-67](../../docs/specs/compiled-row-runtime/09-client-and-rendering.md),
 [LABEL-24, LABEL-25, LABEL-75](../../docs/specs/compiled-row-runtime/08-labels-and-policy.md)).

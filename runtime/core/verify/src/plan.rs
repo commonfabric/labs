@@ -50,6 +50,7 @@ mod effects;
 mod facts;
 mod flows;
 mod imports;
+pub(crate) use imports::StoredTypes;
 mod member_query;
 pub use member_query::{MemberColumn, MemberQuery, MemberResult, Translation};
 mod lookup;
@@ -59,6 +60,7 @@ pub use lookup::{Equality, Lookup, ReferenceLookup, member_lookup, reference_loo
 pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
 mod schema;
 mod sections;
+pub(crate) use sections::is_svg_number;
 pub use sections::{
     computed_drawing_attribute, drawing_attribute, drawing_element, safe_preview_url,
     safe_property, safe_url, url_parameter,
@@ -197,6 +199,8 @@ rejections! {
     InvalidLabelParameter(ParameterId),
     InvalidBinding,
     InvalidEventBinding,
+    // The template and the node of the reviewed control.
+    UndisclosedArgument(TemplateId, u32),
     DuplicateReviewedTemplate,
     InvalidBoundHandler(HandlerId),
     EventLookups,
@@ -619,6 +623,12 @@ impl InstalledPlan {
         }
         let checks = Checks::Owned(check_plan(&plan, hash, imports)?);
         Ok(Self { plan, hash, checks })
+    }
+
+    /// Whether this host endorsed an operation of the plan. Another host that
+    /// installs the same plan may not.
+    pub fn endorses_operations(&self) -> bool {
+        !self.checks.get().endorsed.is_empty()
     }
 
     /// Applies trusted host measurements for this exact executable. Each measurement

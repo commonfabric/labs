@@ -1,7 +1,7 @@
 {
   "counter": {
     "load": {
-      "bytes": 67223,
+      "bytes": 68549,
       "rows": 262,
       "syncs": 0,
       "transactions": 0
@@ -25,7 +25,7 @@
   },
   "habit-tracker": {
     "load": {
-      "bytes": 92397,
+      "bytes": 106800,
       "rows": 266,
       "syncs": 0,
       "transactions": 0
@@ -33,7 +33,7 @@
     "presses": {
       "Toggle Read": {
         "local": false,
-        "bytes": 6163.5,
+        "bytes": 6199.5,
         "rows": 23,
         "syncs": 1,
         "transactions": 1
@@ -42,7 +42,7 @@
   },
   "topics": {
     "load": {
-      "bytes": 131399,
+      "bytes": 136952,
       "rows": 273,
       "syncs": 0,
       "transactions": 0
@@ -80,7 +80,7 @@
   },
   "lunch-poll": {
     "load": {
-      "bytes": 132133,
+      "bytes": 146524,
       "rows": 278,
       "syncs": 0,
       "transactions": 0
@@ -118,7 +118,7 @@
   },
   "shared-note": {
     "load": {
-      "bytes": 142985,
+      "bytes": 157432,
       "rows": 331,
       "syncs": 0,
       "transactions": 0
@@ -156,7 +156,7 @@
   },
   "budget-tracker": {
     "load": {
-      "bytes": 128615,
+      "bytes": 158452,
       "rows": 356,
       "syncs": 0,
       "transactions": 0
@@ -180,7 +180,7 @@
   },
   "project-list": {
     "load": {
-      "bytes": 114980,
+      "bytes": 144441,
       "rows": 262,
       "syncs": 0,
       "transactions": 0
@@ -204,7 +204,7 @@
   },
   "battleship": {
     "load": {
-      "bytes": 192814,
+      "bytes": 288990,
       "rows": 262,
       "syncs": 0,
       "transactions": 0
@@ -235,8 +235,8 @@
   },
   "many-spaces": {
     "load": {
-      "bytes": 83751,
-      "rows": 319,
+      "bytes": 93822,
+      "rows": 301,
       "syncs": 0,
       "transactions": 0
     },
@@ -244,28 +244,66 @@
       "Star Counter 3": {
         "local": false,
         "bytes": 5915,
-        "rows": 147,
+        "rows": 111,
         "syncs": 1,
         "transactions": 1
       },
       "Unstar Counter 3": {
         "local": false,
         "bytes": 5911,
-        "rows": 147,
+        "rows": 111,
         "syncs": 1,
         "transactions": 1
       },
       "Increment Counter 3": {
         "local": false,
         "bytes": 6007,
-        "rows": 80,
+        "rows": 62,
         "syncs": 1,
         "transactions": 1
       },
       "Decrement Counter 3": {
         "local": false,
         "bytes": 6007,
-        "rows": 80,
+        "rows": 62,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
+  },
+  "long-list": {
+    "load": {
+      "bytes": 79749,
+      "rows": 327,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Mark 1.3": {
+        "local": false,
+        "bytes": 5861,
+        "rows": 44,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Count for me": {
+        "local": false,
+        "bytes": 5796,
+        "rows": 22,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Mark 1.3, 10 visitors": {
+        "local": false,
+        "bytes": 5861,
+        "rows": 274,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Count for me, 10 visitors": {
+        "local": false,
+        "bytes": 5796,
+        "rows": 42,
         "syncs": 1,
         "transactions": 1
       }
