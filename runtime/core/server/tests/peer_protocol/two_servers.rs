@@ -130,6 +130,40 @@ export const Profile = pattern((s: PatternState<{name: Default<string,"Ada">}>)=
 }));
 "#;
 
+/// The root of a home that offers the first profile added to it.
+const OFFERING: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type State = {profiles: Default<Entry[], []>};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), note: "home", card: s.profiles.at(0)?.profile
+}));
+"#;
+
+/// A page that looks up the profile that the reader's home offers. One handler
+/// reads it, and the other does not.
+const LOOKING: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default, type Confidential,
+    type Verb, type Wish} from "@commonfabric/pattern-language";
+type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+type State = {
+    note: Confidential<Default<string, "none">, Owner>;
+    card?: Wish<InstanceRef<{name: string}>, "home", "card">;
+};
+const write = handler<{text: string},State>(({text},s)=>{s.note=text;});
+const copy = handler<{text: string},State>(({text},s)=>{
+    s.note = text+(s.card===undefined ? "nothing" : s.card.name);
+});
+type Shown = {
+    write: Verb<{text: string}>; copy: Verb<{text: string}>; note: Confidential<string, Owner>;
+};
+export const Page = pattern((s: PatternState<State>): Shown=>({
+    write: write(s), copy: copy(s), note: s.note
+}));
+"#;
+
 /// A page that shows each name twice, with a test for its reason and without.
 const TWICE: &str = r#"
 import {pattern, handler, isSyncing, isUnavailable, UI, type PatternState, type InstanceRef,
@@ -291,7 +325,51 @@ async fn plan_of(host: &Host, installed: &Installed) -> (ExecutablePlan, PlanHas
     (decode_executable(&bytes).unwrap(), hash)
 }
 
+/// The public key of an instance's space, which the client that created it keeps.
+fn key_of(host: &Host, installed: &Installed) -> Vec<u8> {
+    let kept = format!("journal-{OWNER}/{}.space", hex::encode(installed.space()));
+    std::fs::read(host.dir.path().join(kept)).unwrap()
+}
+
 impl Pair {
+    /// Opens later sessions on `home`, and returns the instance they were opened on.
+    async fn turn_to(&mut self, home: Installed) -> Installed {
+        self.plan = plan_of(&self.consumer, &home).await;
+        self.space_key = key_of(&self.consumer, &home);
+        std::mem::replace(&mut self.home, home)
+    }
+
+    /// Starts with a page that looks up the profile, which `holder` has.
+    async fn looking(holder: &str) -> Self {
+        let mut pair = Self::start_with(holder, LOOKING, PROFILE).await;
+        let mut owner = pair.consumer.client(OWNER).await;
+        let root = pair.install_root(&mut owner, 60, OFFERING, true).await;
+        let page = pair.turn_to(root).await;
+        if holder == "consumer" {
+            pair.add_in_place().await;
+        } else {
+            let mut session = pair.session(OWNER).await;
+            pair.add(&mut session, 1).await;
+        }
+        pair.turn_to(page).await;
+        pair
+    }
+
+    /// Presses the button of [`LOOKING`] that does not read the profile, which works,
+    /// and then the one that reads it, which can be pressed again later.
+    async fn press_without_the_profile(&self, session: &mut Session, n: u8) {
+        let written = Argument::Text(format!("written {n}").as_str().into());
+        self.call(session, "write", written, n).await;
+        session.committed().await;
+        self.call(session, "copy", Argument::Text("copied ".into()), n + 1)
+            .await;
+        match session.outcome().await {
+            Outcome::Busy { .. } => (),
+            Outcome::Rejected { reason } if reason.class() == ReasonClass::Unavailable => (),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// Starts with the profile on the source.
     async fn start() -> Self {
         Self::start_with("source", HOME, PROFILE).await
@@ -323,9 +401,7 @@ impl Pair {
         let mut local = consumer.client(OWNER).await;
         let home = consumer.install(&mut local, 10, home).await;
         grant(&mut local, &home, READER, 13).await;
-        // The client that created the space keeps its key.
-        let kept = format!("journal-{OWNER}/{}.space", hex::encode(home.space()));
-        let space_key = std::fs::read(consumer.dir.path().join(kept)).unwrap();
+        let space_key = key_of(&consumer, &home);
         let plan = plan_of(&consumer, &home).await;
         Self {
             cluster,
@@ -992,6 +1068,40 @@ async fn a_view_keeps_what_it_wished_from_a_home_that_is_away() {
     .await;
     assert_eq!(session.shows("Grace").await, NOTHING);
     drop(owner);
+    pair.stop().await;
+}
+
+/// LANG-114. A press does not wait for a profile that a lookup found on another
+/// server, unless its handler reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_works_without_the_profile_that_another_server_holds() {
+    let pair = Pair::looking("source").await;
+    let (mut session, mut view) = (pair.session(OWNER).await, pair.session(OWNER).await);
+    pair.follow_view(&mut view, "note").await;
+    view.shows("none").await;
+    // The server does not answer, and then it is known to be away.
+    pair.cluster.hold(true);
+    pair.press_without_the_profile(&mut session, 2).await;
+    pair.cluster.route(pair.profile.space(), Route::Down);
+    pair.press_without_the_profile(&mut session, 4).await;
+    pair.press_without_the_profile(&mut session, 6).await;
+    assert_eq!(view.shows("written 6").await, ["written 2", "written 4"]);
+    pair.stop().await;
+}
+
+/// LANG-114. The same for a profile in a space of this server that is closed for now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_button_works_without_the_profile_of_a_space_that_is_away() {
+    let pair = Pair::looking("consumer").await;
+    let (mut session, mut view) = (pair.session(OWNER).await, pair.session(OWNER).await);
+    pair.follow_view(&mut view, "note").await;
+    view.shows("none").await;
+    let name = pair.profile.name();
+    pair.consumer.gate.seal(name);
+    pair.consumer.spaces.evict_space(name).await.unwrap();
+    pair.press_without_the_profile(&mut session, 2).await;
+    pair.press_without_the_profile(&mut session, 4).await;
+    assert_eq!(view.shows("written 4").await, ["written 2"]);
     pair.stop().await;
 }
 
