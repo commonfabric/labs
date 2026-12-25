@@ -127,6 +127,10 @@ fn run(body: &str, earlier: Label) -> Option<Stored> {
                     .insert(InputId(*id), (row.clone(), FieldId(field)));
             }
         }
+        if plan.relations[&relation].scope != Scope::PerSpace {
+            // The row of the person whom `session` below names.
+            world.partitions.insert(row.clone(), vec![0]);
+        }
         if !fields.is_empty() {
             let existence = public.clone();
             world.rows.insert(row, Row { existence, fields });

@@ -1,6 +1,7 @@
 //! What a person stores in a place whose readers name `CurrentPrincipal`
 //! belongs to that person, also when their agent stores it.
 
+use super::cross_space_verbs::holds;
 use super::instance_bindings::{bind_input, instance, pattern, text};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
@@ -100,10 +101,7 @@ async fn found<const N: usize>(
         ServerMessage::First(_) | ServerMessage::Refusal(_) => {}
         reply => panic!("{who} {export}: {reply:?}"),
     }
-    words.map(|word| {
-        let word = word.as_bytes();
-        reply.windows(word.len()).any(|bytes| bytes == word)
-    })
+    words.map(|word| holds(&reply, word))
 }
 
 #[tokio::test]
