@@ -262,6 +262,116 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.expect(sent);
   },
 
+  async "a value that is squeezed, mirrored or upside down"(press, page) {
+    await press.wait(SETTLED);
+    for (
+      const transform of [
+        "scale(0.3)",
+        "scaleX(0.2)",
+        "rotate(90deg) scaleX(0.2)",
+        "scaleX(-1)",
+        "scaleY(-1)",
+        "rotate(180deg)",
+      ]
+    ) {
+      await press.style("p", `width:120px;transform:${transform}`);
+      await page.locator(share).press("Enter");
+      await press.expect(covered);
+    }
+  },
+
+  async "a field whose text nobody can read"(press, page) {
+    await press.apply([
+      mount(9, 5),
+      setHole(9, 0, "20 euros"),
+      setHole(9, 1, "Ben"),
+    ]);
+    await press.style("form > label", "display:none");
+    await press.wait(SETTLED);
+    const pay = page.locator("form > button");
+    for (
+      const style of [
+        "color:transparent",
+        "font-size:3px;height:20px",
+        "transform:scaleX(-1)",
+        "transform:scaleX(0.2)",
+      ]
+    ) {
+      await press.style("form > input", style);
+      await pay.press("Enter");
+      await press.expect(covered);
+    }
+    await press.style("form > input", "transform:rotate(-3deg)");
+    await pay.press("Enter");
+    await press.expect({ pressed: ["20 euros Ben"] });
+  },
+
+  async "a page that is scaled or turned"(press, page) {
+    for (
+      const transform of [
+        "scale(0.8)",
+        "scale(2)",
+        "rotate(-3deg)",
+        "rotate(45deg)",
+        "rotate(-90deg)",
+        "translate(20px, 10px) rotate(8deg) scale(1.5)",
+      ]
+    ) {
+      // The section cuts off nothing, because its texts fit into it.
+      await press.style(
+        "section",
+        `width:180px;margin:150px;overflow:hidden;transform:${transform}`,
+      );
+      await press.wait(SETTLED);
+      await press.click(share);
+      await press.expect(sent);
+      await press.cover("p", "pointer-events:none;background:#fff");
+      await press.click(share);
+      await press.expect(covered);
+      await page.locator("#cover").evaluate((cover) => cover.remove());
+    }
+  },
+
+  async "a turned border and a scaled shadow over a value"(press, page) {
+    await press.wait(SETTLED);
+    const turned = "pointer-events:none;width:0;height:0;transform:";
+    for (
+      const [style, result] of [
+        ["rotate(45deg);border:60px solid #fff", covered],
+        ["scale(40);box-shadow:0 0 0 10px #fff", covered],
+        ["scale(0.01);box-shadow:0 0 0 400px #fff", sent],
+        ["rotate(45deg);border:60px solid transparent", sent],
+      ] as const
+    ) {
+      await press.cover("p", turned + style);
+      await press.click(share);
+      await press.expect(result);
+      await page.locator("#cover").evaluate((cover) => cover.remove());
+    }
+  },
+
+  async "a scaled list that cuts off or scrolls a value"(press, page) {
+    await press.wait(SETTLED);
+    const list = "width:300px;height:100px;overflow:hidden;" +
+      "transform-origin:0 0;transform:scale(0.5);font-size:30px";
+    await press.style("p", "margin-top:90px");
+    await press.style("section", "padding:0;" + list);
+    await press.focus(share);
+    await page.keyboard.press("Enter");
+    await press.expect(covered);
+    // A scaled list is the containing block of what it places.
+    await press.style("section", "");
+    await press.style("p", list.replace("hidden", "auto"));
+    await page.locator("p").evaluate((list) => {
+      const placed = document.createElement("span");
+      placed.style.cssText = "position:absolute;top:150px;left:0";
+      placed.append(...list.childNodes);
+      list.append(placed);
+    });
+    await page.locator(share).press("Enter");
+    await press.expect(sent);
+  },
+
   async "a pale control that waits for the server"(press, page) {
     await press.style(share, "opacity:0.5");
     await press.wait(SETTLED);

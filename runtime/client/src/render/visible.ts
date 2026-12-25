@@ -37,6 +37,7 @@ const REPLACED =
 
 type Tree = Document | ShadowRoot;
 
+/** A box in the plane of its element, or in the window for `FLAT`. */
 interface Box {
   readonly left: number;
   readonly top: number;
@@ -47,6 +48,9 @@ interface Box {
 /** One drawn node, with the element whose style applies to it. */
 interface Drawn {
   readonly at: Element;
+
+  /** The plane of `at`, in which the boxes are. */
+  readonly plane: Plane;
   readonly boxes: readonly Box[];
 
   /** Whether the boxes are lines of text in `at`, and not `at` itself. */
@@ -56,7 +60,118 @@ interface Drawn {
   readonly within?: Element;
 }
 
-function contains(box: Box, x: number, y: number) {
+type Point = readonly [x: number, y: number];
+
+/**
+ * How `transform` turns and scales an element together with everything around
+ * it. In the plane of an element its box is upright and has the size of its
+ * layout. The place of a plane does not matter, so it has the window's origin.
+ */
+interface Plane {
+  readonly a: number;
+  readonly b: number;
+  readonly c: number;
+  readonly d: number;
+}
+
+const FLAT: Plane = { a: 1, b: 0, c: 0, d: 1 };
+
+function planeOf(element: Element): Plane {
+  let plane = FLAT;
+  for (const at of [element, ...drawnAncestors(element)]) {
+    const { transform, display } = getComputedStyle(at);
+    // A transform has no effect on an inline box.
+    if (transform === "none" || (display === "inline" && !isDrawing(at))) {
+      continue;
+    }
+    const { a, b, c, d } = new DOMMatrix(transform);
+    plane = {
+      a: a * plane.a + c * plane.b,
+      b: b * plane.a + d * plane.b,
+      c: a * plane.c + c * plane.d,
+      d: b * plane.c + d * plane.d,
+    };
+  }
+  return plane;
+}
+
+/** Whether an element is a part of a drawing, so that it has no layout. */
+function isDrawing(element: Element) {
+  return element instanceof SVGElement;
+}
+
+function toWindow({ a, b, c, d }: Plane, [x, y]: Point): Point {
+  return [a * x + c * y, b * x + d * y];
+}
+
+function fromWindow(plane: Plane, [x, y]: Point): Point {
+  if (plane === FLAT) return [x, y];
+  const { a, b, c, d } = plane;
+  const area = a * d - b * c;
+  return [(d * x - c * y) / area, (a * y - b * x) / area];
+}
+
+/** The least factor by which a plane scales a length in any direction. */
+function leastScale({ a, b, c, d }: Plane) {
+  const area = Math.abs(a * d - b * c);
+  const most = (Math.hypot(a + d, b - c) + Math.hypot(a - d, b + c)) / 2;
+  return most ? area / most : 0;
+}
+
+/** Whether a text in the plane is neither mirrored nor upside down. */
+function isReadable({ a, b, c, d }: Plane) {
+  return a * d - b * c > 0 && a >= -0.01 * Math.hypot(a, b);
+}
+
+/** The corners of a box in the window. */
+function corners(box: Box, plane: Plane): Point[] {
+  const { left, top, right, bottom } = box;
+  return ([[left, top], [right, top], [right, bottom], [left, bottom]] as const)
+    .map((corner) => toWindow(plane, corner));
+}
+
+/** The least box of a plane that contains the points of the window. */
+function around(points: readonly Point[], plane = FLAT): Box {
+  let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const point of points) {
+    const [x, y] = fromWindow(plane, point);
+    left = Math.min(left, x);
+    top = Math.min(top, y);
+    right = Math.max(right, x);
+    bottom = Math.max(bottom, y);
+  }
+  return { left, top, right, bottom };
+}
+
+/** The box with this size whose middle is that of a box of the window. */
+function centered(box: Box, plane: Plane, width: number, height: number): Box {
+  const [x, y] = fromWindow(plane, [
+    (box.left + box.right) / 2,
+    (box.top + box.bottom) / 2,
+  ]);
+  return {
+    left: x - width / 2,
+    top: y - height / 2,
+    right: x + width / 2,
+    bottom: y + height / 2,
+  };
+}
+
+/** The box of an element in its plane. */
+function boxOf(element: Element, plane: Plane): Box {
+  const box = element.getBoundingClientRect();
+  if (plane === FLAT) return box;
+  if (element instanceof HTMLElement) {
+    return centered(box, plane, element.offsetWidth, element.offsetHeight);
+  }
+  const { left, top, right, bottom } = box;
+  return around(
+    [[left, top], [right, top], [right, bottom], [left, bottom]],
+    plane,
+  );
+}
+
+function contains(box: Box, [x, y]: Point): boolean {
   return x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
 }
 
@@ -69,8 +184,8 @@ function intersect(a: Box, b: Box): Box {
   };
 }
 
-function isEmpty({ left, top, right, bottom }: Box) {
-  return right - left < SLACK || bottom - top < SLACK;
+function isEmpty({ left, top, right, bottom }: Box, scale = 1) {
+  return (right - left) * scale < SLACK || (bottom - top) * scale < SLACK;
 }
 
 /** Whether `inner` lies in `outer`, up to the tolerance. */
@@ -152,10 +267,28 @@ function opacity(element: Element) {
   );
 }
 
-function textBoxes(node: Text): Box[] {
+/** The lines of a text in the plane of its element. */
+function textBoxes(node: Text, plane: Plane): Box[] {
   const range = node.ownerDocument.createRange();
   range.selectNodeContents(node);
-  return [...range.getClientRects()].filter((box) => box.width && box.height);
+  const lines = [...range.getClientRects()]
+    .filter((box) => box.width && box.height);
+  if (plane === FLAT || !lines.length) return lines;
+  // The caret has no width, so that its box in the window shows its height.
+  const start = node.data.search(/\S/);
+  range.setStart(node, start);
+  range.collapse(true);
+  const caret = range.getBoundingClientRect();
+  const [a, b, c, d] = [plane.a, plane.b, plane.c, plane.d].map(Math.abs);
+  const height = Math.hypot(caret.width, caret.height) / Math.hypot(c, d);
+  return lines.map((line) =>
+    centered(
+      line,
+      plane,
+      a > b ? (line.width - c * height) / a : (line.height - d * height) / b,
+      height,
+    )
+  );
 }
 
 /** The text in an element as the browser draws it, shadow trees included. */
@@ -178,8 +311,8 @@ function* texts(node: Node): Generator<Text> {
 }
 
 /** The box in which an element shows its content, without its border. */
-function contentBox(element: Element): Box {
-  const { left, top } = element.getBoundingClientRect();
+function contentBox(element: Element, plane: Plane): Box {
+  const { left, top } = boxOf(element, plane);
   return {
     left: left + element.clientLeft,
     top: top + element.clientTop,
@@ -189,11 +322,15 @@ function contentBox(element: Element): Box {
 }
 
 /** The part of a text that remains after its control has cut it off. */
-function cutBy(control: Element, node: Text, box: Box): Box {
+function cutBy(control: Element, node: Text, box: Box, plane: Plane): Box {
   for (const at of drawnAncestors(node)) {
     const { display, overflowX, overflowY } = getComputedStyle(at);
-    if (display !== "contents" && display !== "inline") {
-      const inner = contentBox(at);
+    if (
+      display !== "contents" && display !== "inline" &&
+      (overflowX !== "visible" || overflowY !== "visible")
+    ) {
+      const own = planeOf(at);
+      const inner = around(corners(contentBox(at, own), own), plane);
       if (overflowX !== "visible") {
         box = intersect(box, { ...inner, top: -Infinity, bottom: Infinity });
       }
@@ -210,40 +347,45 @@ function cutBy(control: Element, node: Text, box: Box): Box {
  * How much of a box can be seen without regard to what lies over it: all of
  * it, only what a person can scroll to, or not all of it.
  */
-function reach({ at, text }: Drawn, box: Box): "seen" | Unseen {
+function reach({ at, plane, text }: Drawn, box: Box): "seen" | Unseen {
   let away = false;
-  let rest = box;
-  // An absolutely positioned element leaves the ancestors that are not
-  // positioned themselves, and they do not cut it off.
+  let rest = corners(box, plane);
+  // An absolutely positioned element leaves the ancestors that are neither
+  // positioned nor transformed, and they do not cut it off.
   let position = getComputedStyle(at).position;
   for (const outer of [at, ...drawnAncestors(at)]) {
     const style = getComputedStyle(outer);
     if (style.display === "contents" || style.display === "inline") continue;
     if (outer !== at) {
-      if (position === "absolute" && style.position === "static") continue;
+      if (
+        position === "absolute" && style.position === "static" &&
+        style.transform === "none"
+      ) continue;
       position = style.position;
     } else if (!text) continue;
     if (outer === document.documentElement || outer === document.body) continue;
     if (style.overflowX === "visible" && style.overflowY === "visible") {
       continue;
     }
-    const inner = contentBox(outer);
-    if (!isInside(rest, inner)) {
+    const own = planeOf(outer);
+    const inner = contentBox(outer, own);
+    if (!isInside(around(rest, own), inner)) {
       const scrolls = [style.overflowX, style.overflowY].some((value) =>
         value === "auto" || value === "scroll"
       );
       if (!scrolls) return "covered";
       away = true;
       // Whatever is around the scrolled element can show all of its box.
-      rest = inner;
+      rest = corners(inner, own);
     }
   }
+  const { right, bottom } = around(rest);
   const { scrollX, scrollY, innerWidth, innerHeight } = globalThis;
-  if (rest.right + scrollX < SLACK || rest.bottom + scrollY < SLACK) {
+  if (right + scrollX < SLACK || bottom + scrollY < SLACK) {
     return "covered";
   }
   const view = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
-  return away || !isInside(rest, view) ? "away" : "seen";
+  return away || !isInside(around(rest), view) ? "away" : "seen";
 }
 
 /** The elements of one tree at a point, from the front. */
@@ -259,6 +401,8 @@ interface Veil {
   /** Whether it is painted after content of the same level. */
   readonly last: boolean;
 
+  /** The plane of the host, in which the box is. */
+  readonly plane: Plane;
   readonly box: Box;
   readonly opacity: number;
   readonly color: string;
@@ -267,7 +411,8 @@ interface Veil {
 
 function veils(element: Element): Veil[] {
   if (getComputedStyle(element).position === "static") return [];
-  const inner = contentBox(element);
+  const plane = planeOf(element);
+  const inner = contentBox(element, plane);
   return ["::before", "::after"].flatMap((name) => {
     const style = getComputedStyle(element, name);
     if (
@@ -282,6 +427,7 @@ function veils(element: Element): Veil[] {
       host: element,
       level: Number(style.zIndex),
       last: name === "::after",
+      plane,
       box: { left, top, right, bottom },
       opacity: opacity(element) * Number(style.opacity),
       color: style.backgroundColor,
@@ -293,10 +439,11 @@ function veils(element: Element): Veil[] {
 /** How much of what lies behind the veils shows at a point, from 0 to 1. */
 function throughVeils(over: readonly Veil[], x: number, y: number) {
   let clear = 1;
-  for (const { box, opacity, color, image } of over) {
-    if (!contains(box, x, y)) continue;
+  for (const { plane, box, opacity, color, image } of over) {
+    const [across, down] = fromWindow(plane, [x, y]);
+    if (!contains(box, [across, down])) continue;
     clear *= 1 - opacity * colorOpacity(color);
-    clear *= 1 - opacity * imageOpacity(image, box, x, y);
+    clear *= 1 - opacity * imageOpacity(image, box, across, down);
   }
   return clear;
 }
@@ -317,19 +464,21 @@ function transparency(
   if (element.matches(REPLACED)) return 1 - own;
   const style = getComputedStyle(element);
   let clear = 1 - own * colorOpacity(style.backgroundColor);
-  const box = element.getBoundingClientRect();
-  clear *= 1 - own * imageOpacity(style.backgroundImage, box, x, y);
+  const plane = planeOf(element);
+  const box = boxOf(element, plane);
+  const [across, down] = fromWindow(plane, [x, y]);
+  clear *= 1 - own * imageOpacity(style.backgroundImage, box, across, down);
   // Only the style sheet of a component adds content.
   if (element.getRootNode() instanceof ShadowRoot) {
     clear *= throughVeils(veils(element), x, y);
   }
-  if (!contains(contentBox(element), x, y)) {
+  if (!contains(contentBox(element, plane), [across, down])) {
     const { left, right, top, bottom } = box;
     const near = [
-      [x - left, style.borderLeftWidth, style.borderLeftColor],
-      [right - x, style.borderRightWidth, style.borderRightColor],
-      [y - top, style.borderTopWidth, style.borderTopColor],
-      [bottom - y, style.borderBottomWidth, style.borderBottomColor],
+      [across - left, style.borderLeftWidth, style.borderLeftColor],
+      [right - across, style.borderRightWidth, style.borderRightColor],
+      [down - top, style.borderTopWidth, style.borderTopColor],
+      [bottom - down, style.borderBottomWidth, style.borderBottomColor],
     ] as const;
     for (const [distance, width, color] of near) {
       if (distance >= 0 && distance < parseFloat(width)) {
@@ -340,7 +489,7 @@ function transparency(
   for (const child of element.childNodes) {
     if (
       child instanceof Text && child.data.trim() &&
-      textBoxes(child).some((box) => contains(box, x, y))
+      textBoxes(child, plane).some((box) => contains(box, [across, down]))
     ) clear *= 1 - own * colorOpacity(style.color);
   }
   if (element.shadowRoot) {
@@ -368,6 +517,12 @@ function partsInFront(
 /** A shadow is not in the lists of `elementsFromPoint`, but can cover text. */
 interface Shadow {
   readonly element: Element;
+
+  /** The plane of the element, in which the boxes are. */
+  readonly plane: Plane;
+
+  /** The box of the element, which it cuts out of the shadow. */
+  readonly inside: Box;
   readonly box: Box;
   readonly blur: number;
   readonly opacity: number;
@@ -382,7 +537,10 @@ function fadedIn(distance: number, blur: number) {
 }
 
 /** The opacity of a shadow at a point. */
-function shadowAt({ box, blur, opacity }: Shadow, x: number, y: number) {
+function shadowAt(shadow: Shadow, point: Point) {
+  const { plane, inside, box, blur, opacity } = shadow;
+  const [x, y] = fromWindow(plane, point);
+  if (contains(inside, [x, y])) return 0;
   return opacity *
     (fadedIn(x - box.left, blur) - fadedIn(x - box.right, blur)) *
     (fadedIn(y - box.top, blur) - fadedIn(y - box.bottom, blur));
@@ -397,7 +555,9 @@ function shadows(tree: Tree): Shadow[] {
     (element) => {
       const style = getComputedStyle(element);
       if (Number(style.zIndex) < 0) return [];
-      const { left, top, right, bottom } = element.getBoundingClientRect();
+      const plane = planeOf(element);
+      const inside = boxOf(element, plane);
+      const { left, top, right, bottom } = inside;
       return style.boxShadow.split(/,(?![^(]*\))/).flatMap((shadow) => {
         if (shadow === "none" || shadow.includes("inset")) return [];
         const color = /^\s*([a-z]+\([^)]*\))/.exec(shadow)?.[1] ?? "";
@@ -405,6 +565,8 @@ function shadows(tree: Tree): Shadow[] {
         const [x = 0, y = 0, blur = 0, spread = 0] = lengths.map(parseFloat);
         return [{
           element,
+          plane,
+          inside,
           blur,
           opacity: opacity(element) * colorOpacity(color),
           box: {
@@ -503,15 +665,9 @@ function isLaidOver({ host, level, last }: Veil, { at, text }: Drawn) {
   return !other || level > other.level || (level === other.level && last);
 }
 
-/** Whether a shadow of another element is drawn over the target at a point. */
-function castOver(
-  { element }: Shadow,
-  drawn: Drawn,
-  x: number,
-  y: number,
-) {
-  return !contains(element.getBoundingClientRect(), x, y) &&
-    !holds(element, drawn.at) && isPaintedAfter(element, drawn);
+/** Whether a shadow of another element is drawn over the target. */
+function castOver({ element }: Shadow, drawn: Drawn) {
+  return !holds(element, drawn.at) && isPaintedAfter(element, drawn);
 }
 
 /** Whether enough of a node shows at a point. */
@@ -549,14 +705,14 @@ function showsAt(
   }
   for (const shadow of cast) {
     if (within && holds(within, shadow.element)) continue;
-    const strength = shadowAt(shadow, x, y);
-    if (strength > 0.01 && castOver(shadow, drawn, x, y)) clear *= 1 - strength;
+    const strength = shadowAt(shadow, [x, y]);
+    if (strength > 0.01 && castOver(shadow, drawn)) clear *= 1 - strength;
   }
   return clear >= LEGIBLE;
 }
 
 /** The points of a grid over the boxes, in proportion to their size. */
-function* grid(boxes: readonly Box[], limit: number) {
+function* grid({ plane, boxes }: Drawn, limit: number) {
   const width = boxes.reduce((sum, box) => sum + box.right - box.left, 0);
   // Two letters fit between points of a line, unless the text is very long.
   const step = Math.max(12, 2 * width / limit);
@@ -564,23 +720,28 @@ function* grid(boxes: readonly Box[], limit: number) {
     const columns = Math.max(2, Math.ceil((right - left) / step));
     for (const y of [0.3, 0.7]) {
       for (let column = 0; column < columns; column++) {
-        yield [
+        yield toWindow(plane, [
           left + (right - left) * (column + 0.5) / columns,
           top + (bottom - top) * y,
-        ] as const;
+        ]);
       }
     }
   }
 }
 
+function drawElement(at: Element): Drawn {
+  const plane = planeOf(at);
+  return { at, plane, boxes: [boxOf(at, plane)], text: false };
+}
+
 function drawValue(node: Node): Drawn | undefined {
   if (!(node instanceof Text)) {
-    return node instanceof Element
-      ? { at: node, boxes: [node.getBoundingClientRect()], text: false }
-      : undefined;
+    return node instanceof Element ? drawElement(node) : undefined;
   }
   const at = drawnParent(node);
-  return at ? { at, boxes: textBoxes(node), text: true } : undefined;
+  if (!at) return;
+  const plane = planeOf(at);
+  return { at, plane, boxes: textBoxes(node, plane), text: true };
 }
 
 /** Whether a node shows a value that is empty, so that nothing is hidden. */
@@ -589,23 +750,25 @@ function isBlank(node: Node) {
 }
 
 /** Whether the style of a node lets a person read it. */
-function isLegible({ at, boxes, text }: Drawn) {
+function isLegible({ at, plane, boxes, text }: Drawn) {
   const style = getComputedStyle(at);
+  const scale = leastScale(plane);
+  // The text of a field is not a node of the page, so its style tells.
+  const isField = at.matches("input, textarea, select");
+  const letters = isField ? parseFloat(style.fontSize) : Infinity;
   return boxes.length > 0 && style.visibility === "visible" &&
+    (!(text || isField) || isReadable(plane)) &&
+    letters * scale >= LEAST_HEIGHT &&
     boxes.every((box) =>
-      !isEmpty(box) && (!text || box.bottom - box.top >= LEAST_HEIGHT)
+      !isEmpty(box, scale) &&
+      (!text || (box.bottom - box.top) * scale >= LEAST_HEIGHT)
     ) &&
-    opacity(at) * (text ? colorOpacity(style.color) : 1) >= LEGIBLE;
+    opacity(at) * (text || isField ? colorOpacity(style.color) : 1) >= LEGIBLE;
 }
 
 /** The texts of the control, or the control itself if it shows an icon. */
 function drawControl({ control, pressed }: Confirmed): Drawn[] | undefined {
-  const whole = {
-    at: pressed,
-    boxes: [pressed.getBoundingClientRect()],
-    text: false,
-    within: control,
-  };
+  const whole = { ...drawElement(pressed), within: control };
   if (!isLegible(whole)) return;
   const drawn: Drawn[] = [];
   for (const text of texts(pressed)) {
@@ -613,25 +776,25 @@ function drawControl({ control, pressed }: Confirmed): Drawn[] | undefined {
     if (!at) continue;
     // What the control itself hides or makes small is the pattern's choice of
     // words. Nobody else can hide a part of the control in this way.
-    const boxes = textBoxes(text).map((box) => cutBy(control, text, box))
+    const plane = planeOf(at);
+    const boxes = textBoxes(text, plane)
+      .map((box) => cutBy(control, text, box, plane))
       .filter((box) => !isEmpty(box));
-    const part = { at, boxes, text: true, within: control };
+    const part = { at, plane, boxes, text: true, within: control };
     if (isLegible(part)) drawn.push(part);
   }
   return drawn.length ? drawn : [whole];
 }
 
 /** The part of the boxes in the window, if they do not fit into it. */
-function fitting(boxes: readonly Box[]): readonly Box[] {
+function fitting({ plane, boxes }: Drawn): readonly Box[] {
   const height = globalThis.innerHeight;
-  let top = Infinity;
-  let bottom = -Infinity;
-  for (const box of boxes) {
-    top = Math.min(top, box.top);
-    bottom = Math.max(bottom, box.bottom);
-  }
+  const { top, bottom } = around(boxes.flatMap((box) => corners(box, plane)));
   if (bottom - top <= height) return boxes;
-  return boxes.filter((box) => box.top >= 0 && box.bottom <= height);
+  return boxes.filter((box) => {
+    const { top, bottom } = around(corners(box, plane));
+    return top >= 0 && bottom <= height;
+  });
 }
 
 /**
@@ -676,7 +839,7 @@ function findInView(part: Drawn): Found {
     outer.getRootNode() instanceof ShadowRoot &&
     !(part.within && holds(part.within, outer))
   ).flatMap(veils).filter((veil) => isLaidOver(veil, part));
-  const boxes = fitting(part.boxes);
+  const boxes = fitting(part);
   let result: Found["result"] = boxes.length ? "seen" : "away";
   for (const box of boxes) {
     const at = reach(part, box);
@@ -729,7 +892,7 @@ export function unseen(confirmed: Confirmed): Unseen | undefined {
     const limit = Math.max(8, POINTS / required.length);
     const isClear = ({ part, result, over }: Found) => {
       if (result !== "seen") return false;
-      for (const [x, y] of grid(part.boxes, limit)) {
+      for (const [x, y] of grid(part, limit)) {
         if (!showsAt(part, x, y, cast, over)) return false;
       }
       return true;

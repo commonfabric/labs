@@ -1189,7 +1189,8 @@ collaboration were compared against the real-time targets:
   without either, as a screen reader sends it. The drawn text of the pressed
   control and each disclosed value has to be legible (at least 8 pixels high,
   and at least 40% of its color not lost to transparency or to what lies over
-  it), and not cut off. The pulse of a control that waits for the server does
+  it), neither mirrored nor upside down, and not cut off. All of this is judged
+  as `transform` draws it, so a turned or scaled page is no obstacle. The pulse of a control that waits for the server does
   not count as a loss of color. The control has to be in the window. If it is
   only scrolled away, the page scrolls to it and asks for another press. A
   disclosed value outside of the control may be scrolled away. Neither the
