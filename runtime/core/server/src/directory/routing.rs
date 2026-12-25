@@ -18762,12 +18762,12 @@ export const Page=pattern((s:PatternState<State>)=>({
         let mut tables = fields.filter(|table| table.active.contains_key("text"));
         assert!(tables.next().unwrap().active.contains_key("color"));
         assert!(tables.next().is_none());
+        let version = |live: &Live, id| live.core.store().read(|s| s.instance(id));
+        let earlier = version(live, card)?.unwrap().plan;
         live.save_system(peer.session, owner.plan.header.lineage, request, compiled)?;
-        let store = live.core.store();
-        let head = |id| store.read(|s| s.instance(id));
         let page = commonfabric_core_ir::identity::Id::from_bytes(owner.instance);
-        assert_eq!(head(page)?.unwrap().plan.0, later);
-        assert_eq!(head(card)?.unwrap().plan.0, owner.hash);
+        assert_eq!(version(live, page)?.unwrap().plan.0, later);
+        assert_eq!(version(live, card)?.unwrap().plan, earlier);
         drop(turn);
         directory.park_idle(std::time::Duration::ZERO)?;
         owner.open_to_all(dir.path())?;
