@@ -1097,14 +1097,13 @@ pub(crate) fn first_segment(m: &ComputedMemberExpression) -> bool {
 /// `s.mine?.items`.
 pub(crate) fn member_of<'e, 'a>(e: &'e Expression<'a>) -> Option<(&'e Expression<'a>, &'e str)> {
     let member = match e.get_inner_expression() {
-        Expression::StaticMemberExpression(member) => member,
-        Expression::ChainExpression(chain) => match &chain.expression {
-            ChainElement::StaticMemberExpression(member) => member,
-            _ => return None,
-        },
-        _ => return None,
+        Expression::ChainExpression(chain) => chain.expression.as_member_expression(),
+        e => e.as_member_expression(),
     };
-    Some((&member.object, &member.property.name))
+    match member? {
+        MemberExpression::StaticMemberExpression(m) => Some((&m.object, &m.property.name)),
+        _ => None,
+    }
 }
 
 /// The call that an expression is, also at the end of an optional chain.

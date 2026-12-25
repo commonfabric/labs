@@ -785,10 +785,8 @@ impl<'a> Lower<'a, '_> {
         };
         let (file, symbol) = self.graph.symbol(&f.file, id)?;
         let from = self.graph.sources[file.as_str()].taken.get(&symbol)?;
-        let Some(Binding::State) = self.binding(f, from.value) else {
-            return None;
-        };
-        let path = path_in(from.pattern, symbol)?;
+        let whole = matches!(self.binding(f, from.value), Some(Binding::State));
+        let path = whole.then(|| path_in(from.pattern, symbol))??;
         Some(path.strip_prefix('.')?.to_owned())
     }
 

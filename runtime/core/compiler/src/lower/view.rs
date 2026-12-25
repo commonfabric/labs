@@ -2283,13 +2283,12 @@ impl<'a> Lower<'a, '_> {
                     let label = String::from_utf16(&field.name.current.to_utf16())
                         .map_err(|_| Error::error("", "PLAN-14", "invalid output name"))?;
                     let path = format!("member:{root}.{name}.{label}");
-                    let input = match self.lock.exports.active.get(&path) {
-                        Some(&id) => InputId(id),
-                        // Only a list that the page shows has a name where the
-                        // instance can be absent.
-                        None if absent => continue,
-                        None => return Err(Error::error("", "PLAN-14", "unnamed instance field")),
-                    };
+                    // Only a list that the page shows has a name where the
+                    // instance can be absent.
+                    if absent && !self.lock.exports.active.contains_key(&path) {
+                        continue;
+                    }
+                    let input = InputId(self.lock.exports.active[&path]);
                     let declared = &self.plan.types[field.ty.ty.0 as usize];
                     let declared = matches!(declared, TypeDef::Optional { .. });
                     let ty = if field.ty.optional || absent && !declared {
