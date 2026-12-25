@@ -136,6 +136,21 @@ pub(crate) fn provider(error: &(dyn Error + 'static)) {
     report(None, None, "composition", "provider", error);
 }
 
+/// Reports an instance that lacks what its reader requires (VIEW-80). The page
+/// shows only a gap.
+pub(crate) fn unfit(error: &super::composition::Unfit) {
+    eprintln!("{}", unfit_line(error.reader, error.provider));
+}
+
+fn unfit_line(reader: PlanHash, provider: PlanHash) -> String {
+    let short = |plan: PlanHash| crate::auth::hex(&plan.0[..6]);
+    format!(
+        "Instance unavailable plan={} provider={} reason=shape",
+        short(reader),
+        short(provider)
+    )
+}
+
 /// Reports a wish for another type than the one on offer (VIEW-79). The page
 /// shows only a gap. The line has the input's number and not the wished name,
 /// because not everyone who reads the log may read the pattern's source.
@@ -187,6 +202,10 @@ mod tests {
         assert_eq!(refusal(&limited(true)), named);
         assert_eq!(refusal(&limited(false)), protocol::Refusal::Refused);
         assert_eq!(refusal(&failure), protocol::Refusal::Refused);
+        assert_eq!(
+            unfit_line(PlanHash([0xab; 32]), PlanHash([0xcd; 32])),
+            "Instance unavailable plan=abababababab provider=cdcdcdcdcdcd reason=shape"
+        );
         assert_eq!(
             misfit_line(PlanHash([0xab; 32]), InputId(3)),
             "Wish unavailable plan=abababababab input=3 reason=shape"

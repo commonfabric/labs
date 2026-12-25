@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "TerminalReport",
-    "revision": 2
+    "revision": 3
   },
   "session": "ses_b20c",
   "turn": "turn_q3",

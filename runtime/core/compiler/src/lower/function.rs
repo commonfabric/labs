@@ -1779,8 +1779,9 @@ impl<'a> Lower<'a, '_> {
                 let character = TypeDef::Optional { value: string };
                 Ok(self.library(f, Op::StringIndex, character, vec![text, index]))
             }
-            // The first segment of a text and the first row of a group are
-            // always there.
+            // The first segment of a text is always there. So is the first row
+            // of a group, unless it is the group of `NaN`: then this read stops
+            // as `throw` does.
             Expression::ComputedMemberExpression(m)
                 if !matches!(self.graph.checked(&f.file, s)?, Ty::Optional(_)) =>
             {
@@ -3721,7 +3722,15 @@ impl<'a> Lower<'a, '_> {
                     return Ok(());
                 }
                 let Expression::StaticMemberExpression(m) = c.callee.get_inner_expression() else {
-                    return Err(f.fail("call an instance verb"));
+                    return Err(self.graph.error(
+                        &f.file,
+                        c.span,
+                        "LANG-41",
+                        "write the instance and its verb, as in `board.add({ text })`. A \
+                         handler cannot send an event to a handler of its own pattern yet. \
+                         Move the work that both do to a function. If one event cannot do all \
+                         the work, store how far it is and let `once` send the next event",
+                    ));
                 };
                 let receiver = self.expr(f, &m.object)?;
                 let (receiver, interface, verb, ty) =
