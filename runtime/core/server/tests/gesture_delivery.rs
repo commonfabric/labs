@@ -17,6 +17,8 @@ mod socket;
 mod bundle;
 #[path = "support/gesture.rs"]
 mod gesture;
+#[path = "gesture_delivery/missed_changes.rs"]
+mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
 
@@ -2081,11 +2083,13 @@ type State = {
   stops: Default<Stop[], []>;
   photos: Default<Photo[], []>;
   open?: PerSession<Stop>;
+  plan?: { stop: Stop };
 };
 const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
 const photo = handler<void, State>((_, s) => {
   const stop = s.stops.at(0);
   if (stop === undefined) return;
+  s.plan = { stop };
   s.photos.push({ caption: `Boats ${s.photos.length}`, stop, also: stop, after: s.photos.at(0) });
 });
 const remove = handler<void, State>((_, s) => {
@@ -2115,10 +2119,14 @@ async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
     let reads = r#"
   const without = searchText(s.photos.filter((p) => p.also === undefined), "boats", { fields: (p) => [p.caption] });
   const same = searchText(s.photos.filter((p) => p.also === s.open), "boats", { fields: (p) => [p.caption] });
+  const planned = searchText(s.photos.filter((p) => p.also === s.plan?.stop), "boats", { fields: (p) => [p.caption] });
+  const plan = s.plan;
+  const firm = plan === undefined ? 0
+    : searchText(s.photos.filter((p) => p.also === plan.stop), "boats", { fields: (p) => [p.caption] }).length;
   const first = searchText(s.photos, "first", { fields: (p) => [p.after === undefined ? "first" : "later"] });
   const reads = {
     b: s.photos.filter((p) => p.also === undefined).length,
-    i: without.length, em: same.length, strong: first.length,
+    i: without.length, em: `${same.length} ${planned.length} ${firm}`, strong: first.length,
   };"#;
     let compiled = compile(&PHOTOS.replace("READS", reads));
     let texts = |app: &Harness, viewer: usize| {
@@ -2134,9 +2142,10 @@ async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
     }
     let all = "Boats 0, Boats 1, Boats 2";
     for (button, shown) in [
-        (None, ["0", "0", "0", "1", all]),
-        (Some("Remove"), ["3", "3", "3", "1", all]),
-        (Some("Drop"), ["2", "2", "2", "2", "Boats 1, Boats 2"]),
+        (None, ["0", "0", "0 3 3", "1", all]),
+        // The plan has a required reference, which still names the removed row.
+        (Some("Remove"), ["3", "3", "3 0 0", "1", all]),
+        (Some("Drop"), ["2", "2", "2 0 0", "2", "Boats 1, Boats 2"]),
     ] {
         if let Some(name) = button {
             let done = app.fire(0, click(name)).await;
@@ -2150,9 +2159,201 @@ async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
     for viewer in 0..2 {
         assert_eq!(
             texts(&app, viewer),
-            ["2", "2", "2", "2", "Boats 1, Boats 2"]
+            ["2", "2", "2 0 0", "2", "Boats 1, Boats 2"]
         );
     }
+    app.shutdown().await;
+}
+
+/// The page reads nothing of the list whose row is removed, and only tests
+/// whether single values refer to one. The browser evaluates such views.
+#[tokio::test]
+async fn a_page_follows_whether_a_single_value_still_refers_to_a_row() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+type State = {
+  stops: Default<Stop[], []>;
+  shared?: Stop;
+  own?: PerUser<Stop>;
+  open?: PerSession<Stop>;
+  kept?: PerSession<Stop>;
+  asked: Default<number, 0>;
+};
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const choose = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  s.shared = stop;
+  s.own = stop;
+  s.open = stop;
+});
+const open = handler<void, State>((_, s) => { s.open = s.stops.at(0); });
+const keep = handler<void, State>((_, s) => { s.kept = s.open; });
+const next = handler<void, State>((_, s) => {
+  s.shared = s.stops.at(1);
+  s.open = s.stops.at(1);
+});
+const ask = handler<void, State>((_, s) => { s.asked += s.kept === undefined ? 1 : 10; });
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={choose(s)}>Choose</button>
+  <button onClick={open(s)}>Open</button>
+  <button onClick={keep(s)}>Keep</button>
+  <button onClick={next(s)}>Next</button>
+  <button onClick={ask(s)}>Ask</button>
+  <button onClick={remove(s)}>Remove</button>
+  <b>{s.shared === undefined ? "none" : "chosen"}</b>
+  <i>{s.own === undefined ? "none" : "chosen"}</i>
+  <em>{s.open === undefined ? "none" : "chosen"}</em>
+  <strong>{s.kept === undefined ? "none" : "chosen"}</strong>
+  <span>{s.asked}</span>
+</main> }));"#;
+    let (none, chosen) = ("none", "chosen");
+    let texts = |app: &Harness, viewer: usize| {
+        let view = app.view(viewer);
+        assert!(!view.refused, "{viewer}");
+        ["b", "i", "em"].map(|tag| view.one(tag).text.clone())
+    };
+    let compiled = compile(source);
+    let signers = [1, 2];
+    let mut app = Harness::install(compiled.clone(), &signers).await;
+    for (viewer, button, shown) in [
+        (0, "Add", [none; 3]),
+        (0, "Choose", [chosen; 3]),
+        (1, "Choose", [chosen; 3]),
+        (0, "Remove", [none; 3]),
+        (0, "Add", [none; 3]),
+        (0, "Add", [none; 3]),
+        (0, "Choose", [chosen; 3]),
+    ] {
+        let done = app.fire(viewer, click(button)).await;
+        let committed = matches!(done.outcome, Some(Outcome::Committed { .. }));
+        assert!(committed, "{button}, {viewer}");
+        assert_eq!(texts(&app, viewer), shown, "{button}, {viewer}");
+    }
+    // The other page got all of it without an event of its own.
+    assert_eq!(texts(&app, 1), [chosen, none, none]);
+
+    // The page of an earlier build cannot read the names of the removed rows. It
+    // still shows the references to them, and its buttons work.
+    let older = app.join_older(2).await;
+    assert_eq!(texts(&app, older), [chosen, chosen, none]);
+
+    // The tab copies a reference from one of its values to another, and nothing
+    // is sent. The value that it copied then gets another row.
+    app.fire(1, click("Open")).await;
+    let kept = app.fire(1, click("Keep")).await;
+    assert!(kept.submission.event.is_none());
+    app.fire(1, click("Next")).await;
+    // The server does not know of the copy, so the tab goes on showing it. A
+    // handler that reads it finds nothing.
+    app.fire(0, click("Remove")).await;
+    assert_eq!(texts(&app, 0), [chosen, none, none]);
+    assert_eq!(texts(&app, 1), [chosen, none, chosen]);
+    assert_eq!(app.view(1).one("strong").text, chosen);
+    app.fire(1, click("Ask")).await;
+    assert_eq!(app.view(1).one("span").text, "1");
+    assert_eq!(app.view(1).one("strong").text, chosen);
+
+    app.fire(0, click("Remove")).await;
+    assert_eq!(texts(&app, 1), [none; 3]);
+    assert_eq!(texts(&app, older), [chosen, chosen, none]);
+    app.fire(older, click("Ask")).await;
+    assert_eq!(app.view(older).one("span").text, "2");
+
+    // Pages that open after the removal show the same.
+    let app = app.restart(compiled, &signers).await;
+    for viewer in 0..2 {
+        assert_eq!(texts(&app, viewer), [none; 3], "{viewer}");
+    }
+    app.shutdown().await;
+}
+
+/// Only the rows of another list name the removed row, and no value of the tab
+/// changes.
+#[tokio::test]
+async fn a_page_follows_whether_the_rows_of_a_list_still_refer_to_a_row() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, type PerSession, searchText, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+interface Link { stop?: Stop; note: string }
+type State = {
+  stops: Default<Stop[], []>;
+  links: Default<Link[], []>;
+  open?: PerSession<Stop>;
+};
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const link = handler<void, State>((_, s) => { s.links.push({ stop: s.stops.at(0), note: "boat" }); });
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={link(s)}>Link</button>
+  <button onClick={remove(s)}>Remove</button>
+  <b>{s.links.filter((l) => l.stop !== undefined).length}</b>
+  <i>{s.open === undefined ? "none" : "chosen"}</i>
+  <em>{searchText(s.links.filter((l) => l.stop !== undefined), "boat", { fields: (l) => [l.note] }).length}</em>
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    for (button, linked) in [("Add", "0"), ("Link", "1"), ("Link", "2"), ("Remove", "0")] {
+        let done = app.fire(0, click(button)).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+        for viewer in 0..2 {
+            let view = app.view(viewer);
+            assert!(!view.refused, "{button}, {viewer}");
+            assert_eq!(view.one("b").text, linked, "{button}, {viewer}");
+            assert_eq!(view.one("i").text, "none", "{button}, {viewer}");
+            assert_eq!(view.one("em").text, linked, "{button}, {viewer}");
+        }
+    }
+    app.shutdown().await;
+}
+
+/// The index of the search does not know that the row is gone, so the search
+/// reads the list, which has more rows than an array can hold.
+#[tokio::test]
+async fn a_search_for_rows_with_a_reference_reads_a_long_list() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, searchText, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+interface Link { stop?: Stop; note: string }
+type State = {
+  stops: Default<Stop[], []>;
+  links: Default<Link[], []>;
+  chosen?: Stop;
+};
+const add = handler<void, State>((_, s) => {
+  s.stops.push({ name: "Harbor" });
+  s.chosen = s.stops.at(0);
+});
+const link = handler<void, State>((_, s) => {
+  for (let n = 0; n < 1000; n += 1) s.links.push({ stop: s.stops.at(0), note: "boat" });
+});
+const remove = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={link(s)}>Link</button>
+  <button onClick={remove(s)}>Remove</button>
+  <ul>{searchText(s.links.filter((l) => FILTER), "boat", { fields: (l) => [l.note] }).slice(0, 2).map((hit) => <li>{hit.row.note}</li>)}</ul>
+</main> }));"#;
+    let source = source.replace("FILTER", "l.stop !== undefined");
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, click("Add")).await;
+    for _ in 0..5 {
+        let done = app.fire(0, click("Link")).await;
+        assert!(matches!(done.outcome, Some(Outcome::Committed { .. })));
+    }
+    assert!(!app.view(0).refused);
+    assert_eq!(app.view(0).all("li").count(), 2);
+    app.fire(0, click("Remove")).await;
+    assert!(!app.view(0).refused);
+    assert_eq!(app.view(0).all("li").count(), 0);
     app.shutdown().await;
 }
 

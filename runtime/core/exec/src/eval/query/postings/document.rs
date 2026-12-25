@@ -27,9 +27,9 @@ pub(super) struct Functions {
     /// Each comparison of a filter: the row's side and the parameter.
     pub parts: Vec<(FunctionId, QueryArgument)>,
     pub project: Option<FunctionId>,
-    /// The comparisons with an optional reference, by position. The reference
-    /// is absent once its target is removed (DATA-15), and the index keeps it.
-    removable: Vec<usize>,
+    /// The relations whose rows the optional references that the functions
+    /// read can name.
+    targets: BTreeSet<RelationId>,
     /// Every column that decides the document of a row.
     reads: PlanKeys<FieldId>,
 }
@@ -96,14 +96,14 @@ impl Functions {
             return None;
         }
         let mut reads = PlanKeys::new();
-        let mut removable = Vec::new();
-        let functions = [key].into_iter().chain(filter).chain(project);
-        let functions = functions.map(|function| (function, None));
-        let compared = parts.iter().enumerate();
-        let compared = compared.map(|(at, (function, _))| (*function, Some(at)));
-        for (function, comparison) in functions.chain(compared) {
-            let body = &plan.functions[function.0 as usize].body;
-            let [parameter] = body.parameters[..] else {
+        let mut targets = BTreeSet::new();
+        let functions = [key]
+            .into_iter()
+            .chain(filter)
+            .chain(parts.iter().map(|(f, _)| *f))
+            .chain(project);
+        for function in functions {
+            let [parameter] = plan.functions[function.0 as usize].body.parameters[..] else {
                 return None;
             };
             if !matches!(
@@ -116,17 +116,8 @@ impl Functions {
             }
             let fields = plan.row_fields(function, relation, |_| true)?;
             let columns = &plan.relations[&relation].fields;
-            if fields
-                .iter()
-                .any(|id| !client::optional_references(plan, &columns[id].ty).is_empty())
-            {
-                // Removing the target writes no row here, so what a function
-                // computes from the reference can be out of date. A comparison
-                // of the reference itself with a row that exists cannot.
-                let column = body.instructions.len() == 1
-                    && matches!(body.instructions[0].operation, Operation::RowGet { .. });
-                removable.push(comparison.filter(|_| column)?);
-            }
+            let types = fields.iter().map(|id| &columns[id].ty);
+            targets.extend(types.flat_map(|ty| client::optional_field_targets(plan, ty)));
             reads.extend(fields);
         }
         Some(Self {
@@ -134,15 +125,22 @@ impl Functions {
             filter,
             parts: parts.into_iter().map(|(f, p)| (f, p.clone())).collect(),
             project,
-            removable,
+            targets,
             reads,
         })
     }
 
-    /// Whether a comparison selects rows whose reference is absent.
-    pub fn selects_absent(&self, parts: &[(FunctionId, Datum)]) -> bool {
-        let mut removable = self.removable.iter();
-        removable.any(|&at| matches!(*parts[at].1.value, Value::Undefined))
+    /// Whether a reference that the functions read can name a row that this
+    /// reader does not find. It reads as absent then (DATA-15), and the
+    /// documents still have it, since removing its target writes no row here.
+    /// A document is made from the stored row alone, so it has the reference
+    /// also if the row is written while the target is gone. The documents are
+    /// therefore right again as soon as the reader finds every target.
+    pub fn outdated(&self, world: &World) -> bool {
+        self.targets.iter().any(|&relation| {
+            let mut gone = world.tombstones.range(RowKey::start(relation)..);
+            gone.next().is_some_and(|(key, _)| key.relation == relation)
+        })
     }
 
     fn document(
