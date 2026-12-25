@@ -844,7 +844,7 @@ const LISTS: [(u32, u8); 6] = [(10, 1), (100, 1), (1000, 1), (10, 3), (100, 3), 
 
 /// The page of an instance loads a list when it first shows it. A change to one
 /// row then reads that row, however long the list is. This holds for one open
-/// page; of several, the server computes all but one without their rows.
+/// page. Of several, those that another thread computes have no kept rows.
 #[test]
 fn a_page_reads_only_the_changed_row_of_a_long_list() {
     const NAME: &str = "a_page_reads_only_the_changed_row_of_a_long_list";
