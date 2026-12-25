@@ -1386,6 +1386,16 @@ impl BrowserCore {
         })
     }
 
+    /// The instance that gets the events of a painted template. A child that is
+    /// installed on its own keeps its state there, and not where it is shown.
+    fn receiver<'a>(&'a self, place: &slots::Occurrence<'a>) -> &'a [u8] {
+        let targets = &self.snapshots[&place.subscription].policy.targets;
+        match targets.get(&place.plan) {
+            Some(target) if !matches!(place.owner, slots::Owner::Page) => target.as_bytes(),
+            _ => place.instance,
+        }
+    }
+
     /// The address of a template that the page shows now, as a press on it
     /// would use it.
     pub fn locate(&self, painted: &InstanceRef) -> Option<Location<'_>> {
@@ -1394,7 +1404,7 @@ impl BrowserCore {
         Some(Location {
             subscription: place.subscription,
             space: &self.snapshots[&place.subscription].request.space,
-            instance: place.instance,
+            instance: self.receiver(&place),
             path: place.path,
             plan,
             view: self.plans.get(&plan)?.verified().templates[&template].view,

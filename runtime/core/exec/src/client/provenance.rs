@@ -277,7 +277,7 @@ impl BrowserCore {
                 node: gesture.binding,
                 mount: *slots::explicit(&mut painted),
                 space: self.snapshots[&id].request.space.clone(),
-                instance: place.instance.to_vec(),
+                instance: self.receiver(&place).to_vec(),
                 path: place.path.to_vec(),
                 plan: place.plan,
                 template: place.template,
