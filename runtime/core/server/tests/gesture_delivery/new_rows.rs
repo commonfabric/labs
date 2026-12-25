@@ -147,31 +147,37 @@ async fn a_row_of_a_loop_cannot_be_named_before_the_answer() {
     }
 }
 
-/// The connection is lost after the press, so the page gets the stored answer.
-/// That one has no values of the tab, and the page keeps its own choice.
+/// The server adds rows, and the connection is lost with its answer. Another
+/// person then closes the list, so the page predicts other rows than the server
+/// added. The stored answer has no session values (CLIENT-54), so the page
+/// keeps its own choice. It must not become a row that the page did not choose.
 #[tokio::test]
-async fn a_choice_names_no_other_row_after_a_lost_connection() {
-    let pass =
-        r#"for (const text of ["other", "mine"]) if (!s.open || text !== "other") put(text);"#;
-    let skipped = r#"if (!s.open) put("other"); put("mine");"#;
-    let branch = r#"put(s.open ? "mine" : "other");"#;
+async fn a_choice_becomes_no_other_row_when_the_stored_answer_comes() {
+    let looped =
+        r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") put(text);"#;
+    let skipped = r#"if (s.open) put("other"); put("mine");"#;
+    let branch = r#"put(s.open ? "other" : "mine");"#;
+    let both = ["other:", "mine:struck"].as_slice();
     let mut wrong = vec![];
-    for add in [pass, skipped, branch] {
+    for (add, kept) in [(looped, both), (skipped, both), (branch, &["other:"][..])] {
         for list in [List::Kept, List::Closed] {
             let source = lines("PerSpace", &format!("{add} {CHOOSE}"));
             let mut app = Harness::install(compile(&source), &[1, 2]).await;
             let added = app.submit(1, click("Add"));
+            app.lose_reply(&added).await;
             if list == List::Closed {
                 app.fire(0, click("Close")).await;
             }
-            app.lose_reply(&added).await;
-            app.settle(added).await;
+            let answer = app.settle(added).await;
+            assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
             app.fire(1, click("Strike")).await;
             let shown = texts(app.view(1), "p");
-            // Without a difference between the two runs the press must count.
-            let mine = shown.iter().any(|line| line == "mine:struck");
-            let other = shown.iter().any(|line| line == "other:struck");
-            if other || list == List::Kept && !mine {
+            let right = match list {
+                List::Kept => shown == kept,
+                // The page may forget its choice.
+                List::Closed => shown.first().is_some_and(|line| line == "other:"),
+            };
+            if !right {
                 wrong.push(format!("{list:?} {add}: {shown:?}"));
             }
             app.shutdown().await;
