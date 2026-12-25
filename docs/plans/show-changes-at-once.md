@@ -8,8 +8,9 @@ how they were made.
 
 - [x] Step 0: a sign on a control that waits
       ([#11262](https://github.com/commonfabric/labs/pull/11262))
-- [ ] Exact count from the compiled plans, and a trial that measures the drawing
-- [ ] Step 1: send the rows of a short list instead of its finished views
+- [x] Exact count from the compiled plans
+- [ ] Step 1: send the rows of a short list instead of its finished views. It
+      measures the drawing, and the bound for "short" follows from that
 - [ ] Step 2: draw choices, ticks, new rows and removed rows at once
 - [ ] Step 3: time in a new row
 - [ ] Step 4: handlers that read a whole list
@@ -116,12 +117,12 @@ and a fixed length, if every field of the row is already on the page.
 
 The other 199 controls have a predicted handler, for example for typed text.
 
-Of all 442 controls, 177 change only views that the browser can compute once it
-has the rows. For 237, at least one of the changed views needs the server,
+Of all 442 controls, 175 change only views that the browser can compute once it
+has the rows. For 239, at least one of the changed views needs the server,
 mostly for an address, for a private field, or because it shows a value of
 another space. The other 28 change nothing that a view of their page reads.
 
-The plans have 112 lists. 86 of them need nothing but rows. The source gives a
+The plans have 112 lists. 84 of them need nothing but rows. The source gives a
 bound for only 10, and it is 200 or less for 8 of these. So whether a list is
 short depends almost always on its rows, and the server has to count them.
 
@@ -196,10 +197,13 @@ may switch to the server when a withheld row arrives. That request proposes a
 stricter rule and is open. Until it records the decision, the code of this step
 carries `// SPEC-PENDING https://github.com/commonfabric/specs/pull/143`.
 
-A browser that holds the rows does the same work as the server. In a check list
-each row looks for its own position in the list (`indexOf`), so the work grows
-with the square of the length. The evaluator has to answer such a search without
-reading the whole list before longer lists are sent as rows.
+A browser that holds the rows does the same work as the server. The bound for
+"short" is therefore measured in the browser module, on a page that gets its
+rows: the time and the counted steps with 50, 200 and 1,000 rows, also where
+each row looks for its own position in the list (`indexOf`). The positions of
+one list are found once for all of its rows
+([#11307](https://github.com/commonfabric/labs/pull/11307)), so that work grows
+with the length and not with its square.
 
 ### 2. Choices, ticks, new rows and removed rows
 
@@ -325,9 +329,9 @@ those of the finished views and the page's own fields.
 
 The last column is calculated from the encoding of a row with title, done and
 quantity. Compare it with the first figure, 45,555, and not with the one for
-gzip. How small the rows get with gzip is not measured yet. That check list
-opens with 200 items and not with 300, because of the search that step 1
-describes.
+gzip. How small the rows get with gzip is not measured yet. The server of
+89ba795313 opened that check list with 200 items and not with 300. The one of
+d446443222 opens it with 300. More were not tried.
 
 | Step | Browser module, estimated |
 | --- | --- |

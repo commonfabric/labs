@@ -13,8 +13,7 @@ use super::{
     *,
 };
 use crate::directory::application::input_columns;
-use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_verify::BootstrapLibraryOp;
+use commonfabric_core_compiler::{PlanLock, needs::needs as functions_need};
 
 pub use super::demand::Finished;
 
@@ -353,23 +352,9 @@ impl Facts<'_> {
         });
         let mut needs: BTreeSet<_> = needs.collect();
         let functions = query.dependencies(self.plan).functions;
-        self.operations(functions, &mut |operation| {
-            // The value or the role comes from an instance or a space that a
-            // reference names.
-            let elsewhere = match operation {
-                Operation::MyRole { reference, .. } => reference.is_some(),
-                // The first argument of `VIEWER_MEMBERS` is the viewer.
-                Operation::Library { op, arguments, .. } => match *op {
-                    LibraryOpId::SPACE_MEMBERS => !arguments.is_empty(),
-                    LibraryOpId::VIEWER_MEMBERS => arguments.len() > 1,
-                    op => op.member_parts().is_some(),
-                },
-                _ => false,
-            };
-            if elsewhere {
-                needs.insert(Need::Instances);
-            }
-        });
+        if functions_need(self.plan, functions).elsewhere {
+            needs.insert(Need::Instances);
+        }
         needs
     }
 
@@ -434,23 +419,6 @@ impl Facts<'_> {
             Literal::Int { value } => Some(*value as f64),
             Literal::Number { value } => Some(f64::from_bits(value.bits())),
             _ => None,
-        }
-    }
-
-    /// The operations of `functions` and of the functions that they call.
-    fn operations(
-        &self,
-        functions: impl IntoIterator<Item = FunctionId>,
-        visit: &mut impl FnMut(&Operation),
-    ) {
-        let mut pending: Vec<_> = functions.into_iter().collect();
-        let mut seen = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if seen.insert(id) {
-                let function = &self.plan.functions[id.0 as usize];
-                pending.extend(&function.calls);
-                function.body.operations(visit);
-            }
         }
     }
 
@@ -577,7 +545,7 @@ impl Facts<'_> {
         let plan = self.plan;
         let effects = &handler.effects;
         let reads = &effects.reads;
-        let mut server = matches!(event.target, EventBindingTarget::Reviewed { .. })
+        let server = matches!(event.target, EventBindingTarget::Reviewed { .. })
             || plan.interface.reviewed_writers.contains(&id)
             || plan.field_actions(id).next().is_some()
             || plan.interface.owner_handlers.contains(&id)
@@ -593,42 +561,19 @@ impl Facts<'_> {
             || !effects.creates_instances.is_empty()
             || effects.context.contains(&ContextValue::Random)
             || effects.context.contains(&ContextValue::SessionKey);
-        let mut whole = false;
-        let mut row = !effects.creates.is_empty() || !effects.removes.is_empty();
-        let mut lookup = false;
-        self.operations([handler.function], &mut |operation| match operation {
-            Operation::Library { op, .. } => {
-                server |= BootstrapLibraryOp::server_only(op.0);
-            }
-            Operation::OutputRead { .. } => server = true,
-            Operation::RowSeek { .. } => lookup = true,
-            Operation::RowScan { .. }
-            | Operation::CollectionRead { .. }
-            | Operation::QueryRef { .. }
-            | Operation::TextSearch { .. }
-            | Operation::Nearest { .. }
-            | Operation::SearchRanks { .. } => whole = true,
-            Operation::Query { query, .. } => {
-                whole |= !plan.queries[query].reads_presence();
-            }
-            Operation::CollectionPointRead { .. }
-            | Operation::RowResolve { .. }
-            | Operation::RowRemove { .. }
-            | Operation::CollectionAppend { .. }
-            | Operation::CollectionInsert { .. }
-            | Operation::CollectionMove { .. }
-            | Operation::CollectionRemove { .. } => row = true,
-            _ => {}
-        });
+        let needs = functions_need(plan, [handler.function]);
         let read = reads.fields.iter().map(|field| field.relation);
-        row |= read
-            .chain(written.relations())
-            .any(|relation| !self.is_own(relation));
-        if server {
+        let row = needs.row
+            || !effects.creates.is_empty()
+            || !effects.removes.is_empty()
+            || read
+                .chain(written.relations())
+                .any(|relation| !self.is_own(relation));
+        if server || needs.server {
             Step::Server
-        } else if whole {
+        } else if needs.whole_list {
             Step::WholeList
-        } else if lookup {
+        } else if needs.lookup {
             Step::Lookup
         } else if effects.context.contains(&ContextValue::Time) {
             Step::Time
