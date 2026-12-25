@@ -127,8 +127,8 @@ still accepted and ignored, with one line in the log. The paragraphs of
 requests only from a space that everybody may read: the test on
 `Subject::Everyone` in `members_label` (`server/src/directory/views.rs`), as a
 function of `SpaceRoles`, asked in `Requests::key`, `submit_using` and `verify`.
-Otherwise nothing is sent, with the reason "not supported yet" (`unsupported` in
-plan 1). Whichever of 2a and plan 2, change 2 lands second removes this
+Otherwise nothing is sent, with the reason "not supported yet" (`unsupported`,
+CALL-14). Whichever of 2a and plan 2, change 2 lands second removes this
 condition. A `deployment` service needs none: a value from another space or with
 declared readers has a label and is refused, and the answer stays in the space.
 _Removed:_ `Binding` in `sinks.rs`, `SinkBinding`, `Registries::spaces`,
